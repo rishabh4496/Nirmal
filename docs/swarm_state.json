@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "63ba1573fc18c7e40592f0f3f22b640b95e073ec",
+      "last_checkpoint_sha": "a7d2c2d26e01102e4746aa31c528fed45c067b12",
       "failover_active": false
     },
     {
@@ -80,15 +80,33 @@
       "agent_id": "BM-5",
       "model": "claudeAgent/claude-haiku-5-5",
       "reasoning_effort": "high",
-      "branch": "pending T3 worktree metadata",
-      "status": "active",
-      "last_checkpoint_sha": "c9219fc",
+      "branch": "t3/bm-5-stage-1-qa-scaffold",
+      "status": "completed",
+      "last_checkpoint_sha": "fb81aecb7b5b86e175277fe09bcb6962d56032c6",
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Anirmal-stage1-bm5-qa-scaffold-20261228",
+      "failover_active": false
+    },
+    {
+      "agent_id": "BM-5-worker-A",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/bm-5-worker-a-tests-pytest-suite",
+      "status": "completed",
+      "last_checkpoint_sha": "0377e8639ec6aa3118f5b518ab3f942e69edd26f",
+      "failover_active": false
+    },
+    {
+      "agent_id": "BM-5-worker-B",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/bm-5-worker-b-legal-packaging-benchmark",
+      "status": "completed",
+      "last_checkpoint_sha": "1eb3cfea5aa104522721e954185b8e43076b2240",
       "failover_active": false
     }
   ],
   "failovers": [],
   "quota_visibility": "T3 exposes delegated run status and terminal errors; remaining-token counters are unavailable.",
   "current_stage": "stage-1",
-  "stage_status": "in_progress"
+  "stage_status": "completed"
 }
