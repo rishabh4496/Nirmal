@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "3632703",
+      "last_checkpoint_sha": "pending stage-1 checkpoint",
       "failover_active": false
     },
     {
@@ -21,16 +21,36 @@
       "failover_active": false
     },
     {
-      "agent_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A9b92a967-4b9f-47f5-bb70-06cfe6603f53",
+      "agent_id": "BM-1",
       "model": "claudeAgent/claude-opus-5-6",
       "reasoning_effort": "high",
-      "branch": "pending T3 worktree metadata",
+      "branch": "t3/opus-core-runtime-lead",
       "role": "BM-1 core runtime lead",
-      "status": "active",
-      "last_checkpoint_sha": "8fb1b07",
+      "status": "completed",
+      "last_checkpoint_sha": "9a2d912e9f81895b96077a792615f0fed31290aa",
+      "failover_active": false
+    },
+    {
+      "agent_id": "BM-1-worker-A",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/nirmal-core-domain-models-sqlite-store",
+      "status": "completed",
+      "last_checkpoint_sha": "b5a24f7c448c38df9504f8db28a54a75a6a6e2e4",
+      "failover_active": false
+    },
+    {
+      "agent_id": "BM-1-worker-B",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/nirmal-api-fastapi-websocket-auth",
+      "status": "completed",
+      "last_checkpoint_sha": "a1837d869e39ea27a0543e152410d6a000243c4f",
       "failover_active": false
     }
   ],
   "failovers": [],
-  "quota_visibility": "T3 exposes delegated run status and terminal errors; remaining-token counters are unavailable."
+  "quota_visibility": "T3 exposes delegated run status and terminal errors; remaining-token counters are unavailable.",
+  "current_stage": "stage-1",
+  "stage_status": "in_progress"
 }

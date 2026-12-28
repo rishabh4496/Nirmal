@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "nirmal-core"
 description = "Local HTTP/WebSocket core for the Nirmal video restoration desktop app"
+readme = "README.md"
 # 3.12 is the interpreter this project is developed and smoke-tested on. The
 # binding floor is av 19.1.0, which itself requires Python >=3.12.
 requires-python = ">=3.12"
@@ -30,12 +31,16 @@ dependencies = [
 [project.optional-dependencies]
 detect = [
     "rfdetr==1.14.1",
-    "torch==2.14.1",
-    "torchvision==0.29.1",
+    "torch==2.14.0",
+    "torchvision==0.29.0",
 ]
 video = [
     "av==19.1.0",
     "PyNvVideoCodec==3.0.0; sys_platform == 'win32' or sys_platform == 'linux'",
+]
+cuda-windows = [
+    "tensorrt-cu13==11.5.0.63; sys_platform == 'win32'",
+    "triton-windows==3.9.0.post30; sys_platform == 'win32'",
 ]
 # Deliberately absent:
 # - LTX (pending provenance): do NOT install ltx-core / ltx-pipelines from PyPI.
@@ -44,8 +49,10 @@ video = [
 #   of the official repository, github.com/Lightricks/LTX-2, with the code license and
 #   the separate LTX-2.x Community model-weight license both reviewed for the user's
 #   setup. ltx-core also needs torchaudio, whose newest cu130 build is 2.11.0.
-# - tensorrt-cu13 11.5.0.63 (proprietary license) and triton-windows 3.9.0.post30:
-#   both exist on PyPI but need a runtime check before they are pinned.
+# - TensorRT is an optional NVIDIA runtime dependency with its own license terms;
+#   it is not bundled. Version 11.5.0.63 imports and creates a Builder on Windows.
+# - triton-windows 3.9.0.post30 imports on Windows/Python 3.12 with the pinned
+#   torch 2.14.0+cu130 runtime.
 
 [tool.setuptools.dynamic]
 version = { attr = "nirmal.__version__" }
@@ -61,6 +68,13 @@ name = "pytorch-cu130"
 url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+explicit = true
+
 [tool.uv.sources]
 torch = { index = "pytorch-cu130" }
 torchvision = { index = "pytorch-cu130" }
+PyNvVideoCodec = { index = "nvidia" }
+tensorrt-cu13 = { index = "nvidia" }
