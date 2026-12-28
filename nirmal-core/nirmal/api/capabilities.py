@@ -19,7 +19,7 @@ OPTIONAL_BACKENDS = {
     "tensorrt": "tensorrt",
     "PyNvVideoCodec": "PyNvVideoCodec",
     "rfdetr": "rfdetr",
-    "ltx": "ltx",
+    "ltx": "ltx_core",
 }
 
 
@@ -101,7 +101,7 @@ def _gpu_probe() -> tuple[list[dict[str, Any]], dict[str, Any]]:
         records.append({
             "capability_id": fields[0],
             "name": fields[1],
-            "compute_capability": fields[2] if fields[2].casefold() != "n/a" else None,
+            "compute_capability": fields[2] if fields[2].casefold() not in {"n/a", "[n/a]"} else None,
             "vram_total_bytes": int(total_mib * 1024 * 1024) if total_mib is not None else None,
             "vram_free_bytes": int(free_mib * 1024 * 1024) if free_mib is not None else None,
             "decode_encode_paths": {

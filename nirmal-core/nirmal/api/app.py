@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -24,6 +25,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from nirmal import __version__
 from nirmal.core import (
     CapacityError,
     ConflictError,
@@ -42,6 +44,8 @@ from nirmal.core import (
 from .capabilities import CapabilityCache
 from .registry import BY_ID, REGISTRY, ArtifactSpec, ModelSpec, model_descriptor
 
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_BODY_LIMIT = 1024 * 1024
 WS_AUTH_TIMEOUT_SECONDS = 3.0
@@ -127,6 +131,15 @@ class _SecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
+        async def send_utf8(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": [
+                    (key, b"application/json; charset=utf-8") if key.lower() == b"content-type" and value == b"application/json"
+                    else (key, value)
+                    for key, value in message.get("headers", [])
+                ]}
+            await send(message)
+
         authorization = _header_values(scope, b"authorization")
         presented: bytes | None = None
         if len(authorization) == 1 and authorization[0].startswith(b"Bearer "):
@@ -178,7 +191,7 @@ class _SecurityMiddleware:
                 return {"type": "http.request", "body": body, "more_body": False}
             return {"type": "http.disconnect"}
 
-        await self.app(scope, replay_receive, send)
+        await self.app(scope, replay_receive, send_utf8)
 
 
 def _pydantic_dump(value: Any) -> Any:
@@ -190,9 +203,14 @@ def _pydantic_dump(value: Any) -> Any:
 def _error_field(errors: list[dict[str, Any]]) -> str | None:
     if not errors:
         return None
+    if errors[0].get("type") == "json_invalid":  # its location is a byte offset
+        return None
     loc = list(errors[0].get("loc", ()))
     if loc and loc[0] in {"body", "query", "path", "header"}:
         loc.pop(0)
+    # Pydantic inserts the union tag; the wire path is selection.end, not selection.range.end.
+    if len(loc) > 1 and loc[0] == "selection" and loc[1] in {"whole", "range", "start_duration"}:
+        loc.pop(1)
     return ".".join(str(part) for part in loc) or None
 
 
@@ -341,22 +359,27 @@ def _scan_root_sizes(root: Path) -> list[ModelArtifactRecord]:
 
 
 def _model_verification(model: ModelSpec, records: list[dict[str, Any]]) -> tuple[str, bool]:
+    """Summarize a model from its best local copy of each expected artifact."""
     if not model.artifacts:
         return "unverified", False
-    model_records = [record for record in records if record.get("model_id") == model.model_id]
-    states = [str(record.get("verification_state")) for record in model_records]
-    if any(state == "mismatch" for state in states):
+    found: dict[str, set[str]] = {}
+    for record in records:
+        if record.get("model_id") == model.model_id:
+            path = str(record.get("artifact_path", "")).replace("\\", "/").casefold()
+            found.setdefault(path, set()).add(str(record.get("verification_state")))
+
+    best: list[str] = []
+    for artifact in model.artifacts:
+        suffix = "/" + artifact.relative_path.casefold()
+        states = {state for path, values in found.items() if path.endswith(suffix) for state in values}
+        best.append(next((s for s in ("verified", "unverified", "mismatch") if s in states), "missing"))
+    if "mismatch" in best:
         return "mismatch", False
-    if not model_records or all(state == "missing" for state in states):
+    if "missing" in best:
         return "missing", False
-    names_present = {Path(str(record.get("artifact_path", ""))).name for record in model_records if record.get("observed_bytes") is not None}
-    present = sum(1 for artifact in model.artifacts if artifact.name in names_present)
-    local_available = present == len(model.artifacts)
-    if not local_available:
-        return "missing", False
-    if model.license_status == "verified" and all(state == "verified" for state in states) and local_available:
+    if model.license_status == "verified" and all(state == "verified" for state in best):
         return "verified", True
-    return "unverified", local_available
+    return "unverified", True
 
 
 def create_app(
@@ -376,6 +399,7 @@ def create_app(
     import_stop = threading.Event()
     import_lock = asyncio.Lock()
     import_busy = False
+    import_tasks: set[asyncio.Task[None]] = set()
     closing = False
 
     async def startup() -> None:
@@ -430,13 +454,8 @@ def create_app(
     @app.exception_handler(NirmalError)
     async def nirmal_error(_: Request, exc: NirmalError) -> JSONResponse:
         status = _core_error_status(exc)
-        message = {
-            400: "Request validation failed.",
-            404: "The requested resource was not found.",
-            409: "The request conflicts with current state or a prerequisite is unavailable.",
-            503: "The service is temporarily unavailable.",
-            500: "An internal error occurred.",
-        }.get(status, "The request could not be completed.")
+        # Core messages are written for clients, and 409s must carry their reason.
+        message = exc.message if status != 500 else "An internal error occurred."
         retryable = bool(getattr(exc, "retryable", status == 503))
         return JSONResponse(status_code=status, content=_error_content(_core_error_code(exc, status), message, retryable, _safe_core_details(getattr(exc, "details", None))))
 
@@ -459,16 +478,7 @@ def create_app(
     async def internal_error(_: Request, __: Exception) -> JSONResponse:
         return JSONResponse(status_code=500, content=_error_content("internal_error", "An internal error occurred."))
 
-    @app.get("/api/v1/health")
-    async def health() -> dict[str, Any]:
-        return {"protocol_version": 1, "session_id": session_id, "state": "ready", "core_version": "0.1.0"}
-
-    @app.get("/api/v1/capabilities")
-    async def capabilities() -> dict[str, Any]:
-        return await capability_cache.get(credentials["huggingface"] is not None)
-
-    @app.get("/api/v1/models")
-    async def models() -> dict[str, Any]:
+    async def describe_models() -> list[dict[str, Any]]:
         stored = await asyncio.to_thread(store.list_model_artifacts)
         records = [_artifact_record_dump(record) for record in stored]
         result: list[dict[str, Any]] = []
@@ -481,7 +491,33 @@ def create_app(
                 "local_artifacts": [record for record in records if record.get("model_id") == model.model_id],
             })
             result.append(descriptor)
-        return {"models": result}
+        return result
+
+    @app.get("/api/v1/health")
+    async def health() -> dict[str, Any]:
+        return {"protocol_version": 1, "session_id": session_id, "state": "ready", "core_version": __version__}
+
+    @app.get("/api/v1/capabilities")
+    async def capabilities() -> dict[str, Any]:
+        observed = await capability_cache.get(credentials["huggingface"] is not None)
+        observed["models"] = [
+            {
+                "model_id": model["model_id"],
+                "license_id": model["license_id"],
+                "local_available": model["local_available"],
+                "verification_state": model["verification_state"],
+                "verified_artifacts": [
+                    {"artifact_path": record["artifact_path"], "sha256": record["sha256"]}
+                    for record in model["local_artifacts"] if record["verification_state"] == "verified"
+                ],
+            }
+            for model in await describe_models()
+        ]
+        return observed
+
+    @app.get("/api/v1/models")
+    async def models() -> dict[str, Any]:
+        return {"models": await describe_models()}
 
     @app.post("/api/v1/models/import", status_code=202)
     async def import_models(body: _ImportBody) -> JSONResponse:
@@ -514,13 +550,16 @@ def create_app(
                     if closing or import_stop.is_set():
                         break
                     await asyncio.to_thread(store.upsert_model_artifact, record)
-            except Exception:
-                return
+            except Exception as exc:
+                logger.error("Model import %s failed (%s).", operation_id, type(exc).__name__)
             finally:
                 async with import_lock:
                     import_busy = False
 
-        asyncio.create_task(run_import(), name=f"nirmal-model-import-{operation_id}")
+        # The event loop keeps only weak task references.
+        task = asyncio.create_task(run_import(), name=f"nirmal-model-import-{operation_id}")
+        import_tasks.add(task)
+        task.add_done_callback(import_tasks.discard)
         return JSONResponse(status_code=202, content={"operation_id": operation_id})
 
     @app.post("/api/v1/models/{model_id}/download", status_code=409)
@@ -549,6 +588,13 @@ def create_app(
 
     @app.post("/api/v1/jobs", status_code=202)
     async def create_job(body: JobCreateRequest) -> JSONResponse:
+        if body.settings.device_policy == "explicit":
+            observed = await capability_cache.get(credentials["huggingface"] is not None)
+            if not set(body.settings.device_ids) <= {gpu["capability_id"] for gpu in observed["gpus"]}:
+                raise _ApiFault(
+                    409, "prerequisite_unavailable", "A requested device is not in this host's capabilities.",
+                    details={"field": "settings.device_ids"},
+                )
         snapshot = await asyncio.to_thread(store.create_job, body)
         return JSONResponse(status_code=202, content={
             "job_id": snapshot.job_id,
@@ -598,7 +644,7 @@ def create_app(
         await websocket.accept()
         try:
             frame = await asyncio.wait_for(websocket.receive_json(), timeout=WS_AUTH_TIMEOUT_SECONDS)
-        except (asyncio.TimeoutError, ValueError, RuntimeError, WebSocketDisconnect):
+        except (asyncio.TimeoutError, KeyError, TypeError, ValueError, RuntimeError, WebSocketDisconnect):
             await websocket.close(code=1008)
             return
         if (
@@ -752,7 +798,10 @@ def create_app(
                 if receive_task in done:
                     try:
                         incoming = receive_task.result()
-                    except (RuntimeError, ValueError, WebSocketDisconnect):
+                    except (KeyError, TypeError, ValueError):  # binary or malformed frame
+                        await websocket.close(code=1008)
+                        break
+                    except (RuntimeError, WebSocketDisconnect):
                         break
                     if not isinstance(incoming, dict) or incoming.get("type") != "subscribe":
                         await websocket.close(code=1008)

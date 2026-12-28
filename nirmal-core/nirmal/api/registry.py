@@ -34,7 +34,7 @@ _V4 = (
     ArtifactSpec("detector-b32-fp16.onnx", "v4/export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "a9371a3a7899cc22e6be127cb1fb7b61e7cc79e2eeb5523a3eb13afbd2c107e0"),
     ArtifactSpec("detector-restore.safetensors", "v4/restore/detector.safetensors", 141176868, "97a73959ace88973a9eb4a1bf7aab931ef3c8ce9671b979597521dd4986f5340"),
     ArtifactSpec("detector-restore.json", "v4/restore/detector.json", 2326, "4b6536e9df401d62b49b0df81a803ad5e74ad29e7294ea3c83de2a156d0d85f4"),
-    ArtifactSpec("detector-restore-b32-fp16.onnx", "v4/restore/export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "a4dfc5adfce2a720d8da5bbcfb1d8c05f7ffdde2eeb5523a3eb13afbd2c107e0"),
+    ArtifactSpec("detector-restore-b32-fp16.onnx", "v4/restore/export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "a4dfc5adfce2a720d8da5bbcfb1d8c05f7ffdde8a2c119cad2fe05e492cdaa77"),
 )
 
 _LTX_V12 = (
@@ -48,7 +48,7 @@ _LTX_V12 = (
     ArtifactSpec("detector-b32-fp16.onnx", "ltx-v1.2/export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "a9371a3a7899cc22e6be127cb1fb7b61e7cc79e2eeb5523a3eb13afbd2c107e0"),
     ArtifactSpec("detector-restore.safetensors", "ltx-v1.2/restore/detector.safetensors", 141176868, "97a73959ace88973a9eb4a1bf7aab931ef3c8ce9671b979597521dd4986f5340"),
     ArtifactSpec("detector-restore.json", "ltx-v1.2/restore/detector.json", 2326, "4b6536e9df401d62b49b0df81a803ad5e74ad29e7294ea3c83de2a156d0d85f4"),
-    ArtifactSpec("detector-restore-b32-fp16.onnx", "ltx-v1.2/restore/export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "a4dfc5adfce2a720d8da5bbcfb1d8c05f7ffdde2eeb5523a3eb13afbd2c107e0"),
+    ArtifactSpec("detector-restore-b32-fp16.onnx", "ltx-v1.2/restore/export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "a4dfc5adfce2a720d8da5bbcfb1d8c05f7ffdde8a2c119cad2fe05e492cdaa77"),
 )
 
 

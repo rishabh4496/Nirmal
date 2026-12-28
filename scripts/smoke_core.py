@@ -91,9 +91,9 @@ class Core:
         finally:
             conn.close()
 
-    def websocket(self, token: str | None = None):
+    def websocket(self, first_frame: str | bytes | None = None):
         ws = connect(f"ws://127.0.0.1:{self.port}/api/v1/events", open_timeout=10, proxy=None)
-        ws.send(json.dumps({"type": "auth", "protocol_version": 1, "token": token or self.token}))
+        ws.send(first_frame or json.dumps({"type": "auth", "protocol_version": 1, "token": self.token}))
         return ws
 
     def shutdown(self) -> tuple[int, int | None, float]:
@@ -179,6 +179,8 @@ def main() -> int:
             status, caps = core.request("GET", "/capabilities")
             check("capabilities respond", status == 200 and isinstance(caps, dict), (status, caps))
             print("      capabilities:", json.dumps(caps)[:1500])
+            check("capabilities include model records", {"model_id", "license_id", "verification_state"}
+                  <= set((caps.get("models") or [{}])[0]), caps.get("models"))
             status, models = core.request("GET", "/models")
             listed = models.get("models") if isinstance(models, dict) else models
             check("model registry lists RFC ids", status == 200 and
@@ -199,8 +201,17 @@ def main() -> int:
             check("unknown field is 400", is_error(core.request("POST", "/jobs", job(extra=1)), 400, "validation_error"))
             check("missing input is 400", is_error(core.request("POST", "/jobs", job(input=str(root / "no.mkv"))), 400))
             check("output colliding with input is 400", is_error(core.request("POST", "/jobs", job(output=str(source))), 400))
-            check("inverted range is 400", is_error(core.request("POST", "/jobs", job(
-                selection={"kind": "range", "start": "00:00:02.000", "end": "00:00:01.000"})), 400))
+            inverted = core.request("POST", "/jobs", job(
+                selection={"kind": "range", "start": "00:00:02.000", "end": "00:00:01.000"}))
+            check("inverted range is 400 at selection.end", is_error(inverted, 400, "validation_error")
+                  and inverted[1]["error"]["details"].get("field") == "selection.end", inverted)
+            unknown_gpu = core.request("POST", "/jobs", job(
+                settings={**job()["settings"], "device_policy": "explicit", "device_ids": ["GPU-none"]}))
+            check("unknown device is 409 with a reason", is_error(unknown_gpu, 409, "prerequisite_unavailable"), unknown_gpu)
+            unknown_model = core.request("POST", "/jobs", job(
+                settings={**job()["settings"], "model_id": "never-registered"}))
+            check("unregistered model is refused", unknown_model[0] in (400, 409)
+                  and is_error(unknown_model, unknown_model[0]), unknown_model)
             settings = job()["settings"]
             check("string for a number is 400", is_error(core.request(
                 "POST", "/jobs", job(settings={**settings, "ltx_strength": "1.05"})), 400))
@@ -208,7 +219,7 @@ def main() -> int:
                 "POST", "/jobs", job(settings={**settings, "ltx_window_frames": 121})), 400))
             check("memory cap above 90 is 400", is_error(core.request(
                 "POST", "/jobs", job(settings={**settings, "gpu_memory_cap_percent": 91})), 400))
-            with sqlite3.connect(next(data_dir.glob("*.db*"))) as db:
+            with sqlite3.connect(data_dir / "nirmal.sqlite3") as db:
                 rows = db.execute("SELECT count(*) FROM jobs").fetchone()[0]
             db.close()
             check("rejected requests stored nothing", rows == 0, rows)
@@ -231,8 +242,14 @@ def main() -> int:
                 {"expected_revision": spans["revision"], "enabled": False}), 404))
 
             # WebSocket authentication, live delivery, then replay.
-            for label, bad in (("wrong token", "x" * 43),):
-                with core.websocket(bad) as ws:
+            for label, first_frame in (
+                ("wrong token", json.dumps({"type": "auth", "protocol_version": 1, "token": "x" * 43})),
+                ("wrong protocol version", json.dumps({"type": "auth", "protocol_version": 2, "token": token})),
+                ("subscribe before auth", json.dumps({"type": "subscribe", "job_ids": [job_id], "after_seq": 0})),
+                ("malformed frame", "{nope"),
+                ("binary frame", b"\x00\x01"),
+            ):
+                with core.websocket(first_frame) as ws:
                     try:
                         ws.recv(timeout=10)
                         code = None
