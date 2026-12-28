@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "a4c167b",
+      "last_checkpoint_sha": "de27067",
       "failover_active": false
     },
     {
@@ -54,7 +54,7 @@
       "reasoning_effort": "high",
       "branch": "pending T3 worktree metadata",
       "status": "active",
-      "last_checkpoint_sha": "a4c0932",
+      "last_checkpoint_sha": "c9219fc",
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Anirmal-stage1-bm4-studio-scaffold-20261228",
       "failover_active": false
     },
@@ -64,7 +64,7 @@
       "reasoning_effort": "high",
       "branch": "pending T3 worktree metadata",
       "status": "active",
-      "last_checkpoint_sha": "a4c0932",
+      "last_checkpoint_sha": "c9219fc",
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Anirmal-stage1-bm5-qa-scaffold-20261228",
       "failover_active": false
     }
