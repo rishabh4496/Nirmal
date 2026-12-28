@@ -24,6 +24,10 @@ The `uv` and Python install did not modify `F:\kukkiri` or its embedded Python. 
 
 `pip index versions` against the configured indexes returned distributions for `torch==2.14.0+cu130` (CUDA 13.0 PyTorch index), `tensorrt-cu13`, `triton-windows`, `PyNvVideoCodec`, `av`, `rfdetr`, `ltx-core`, `ltx-pipelines`, `fastapi`, and `uvicorn`. Availability was verified; package installation and runtime compatibility remain separate gates.
 
+## Stage 1 CUDA runtime smoke check
+
+In the isolated `F:\Nirmal\.venv`, installed `torch==2.14.0+cu130` and `numpy==2.5.5` from verified indexes. A real CUDA tensor matrix multiplication completed on `NVIDIA GeForce RTX 4070`; PyTorch reported CUDA runtime `13.0` and `torch.cuda.is_available() == True`. The printed checksum was `8662556672.0`. `python -m pip check` reported `No broken requirements found.` This verifies the base CUDA runtime only; it is not an inference, TensorRT, or video decode/encode test.
+
 ## Kukkiri and REA audit
 
 The source and installed layout audit is recorded in `kukkiri_architecture_audit.md`. REA evidence covers the installed application tree, its bundled Python PE imports/resources, and a focused package inventory. The installed-tree scan is marked partial; the Python package inventory is complete. No model weights were copied or modified.
