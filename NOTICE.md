@@ -25,21 +25,20 @@ The following are declared in optional extras in `nirmal-core/pyproject.toml` fo
 - `video`: `av==19.1.0` and `PyNvVideoCodec==3.0.0`.
 - `cuda-windows`: `tensorrt-cu13==11.5.0.63` and `triton-windows==3.9.0.post30`.
 
-`ltx-core` and `ltx-pipelines` are excluded from the project dependencies. The project file describes their PyPI uploads as having no license or project URL and says their provenance and the separate model-weight license need review. LTX remains planned, unverified, and blocked; this notice does not verify an LTX code or weights license.
+`ltx-core` and `ltx-pipelines` are excluded from the project dependencies. Their code provenance and distribution metadata still need review before integration. The Kukkiri model-weight terms below are independently documented by the checked-out Kukkiri v0.19.8 source; this does not establish a license for those Python packages.
 
 ## Model weights
 
-Model-weight files are not included in this repository. The Stage 1 registry in `nirmal-core/nirmal/api/registry.py` records metadata, not a repository verification of those weights' licenses:
+Model-weight files are not included in this repository. The following license records are based on the checked-out Kukkiri v0.19.8 source and its declared release artifact table. They are separate from local file integrity: inference is available only after every required artifact's size and SHA-256 are checked.
 
-- `kiyo-ltx-v1.2` has registry license id `ltx-community-non-commercial`, label `LTX-2.x Community — Non-Commercial`, and status `unverified`. Its registry evidence says the weights' separate `NOTICE.md` is not present and their terms were not checked.
-- `kiyo-v4` has no registry license id and status `unknown`.
-- `rfdetr-seg-medium` has no registry license id and status `unknown`. Its registry evidence says the reference notice identifies the RF-DETR library as Apache-2.0 but does not establish a license for this fine-tuned weight artifact.
+- `kiyo-ltx-v1.2` is `ltx-community-non-commercial` (`LTX-2.x Community — Non-Commercial`), documented by `reference/kukkiri/docs/weights.md` and `docs/kiyo-ltx.md`, with the model license and Hugging Face notice linked there.
+- `kiyo-v4` and Kukkiri's fine-tuned `rfdetr-seg-medium` artifact are `gpl-3.0-only` (`GPL-3.0`) under `reference/kukkiri/docs/weights.md`; the NVIDIA exception in `reference/kukkiri/LICENSE-EXCEPTION.md` explicitly covers Kukkiri-owned model weights. The upstream RF-DETR library is Apache-2.0, as separately recorded in Kukkiri's `NOTICE.md`; that library license does not replace the terms for Kukkiri's fine-tuned artifact.
 - `open-jasna-ltx`, `seedvr2-3b`, `flashvsr-plus`, and `ltx-2.5-ic-loras` have no registry license id and status `unknown`.
 
-The registry's license ids and labels are quoted as recorded; this repository has not verified the model-weight licenses.
+These license statuses identify the documented terms for the upstream artifacts. They do not certify that local files match the artifacts; that check requires the declared sizes and SHA-256 values to pass during read-only import.
 
 ## Vendored source and reference checkout
 
 No third-party source code was found vendored into the tracked `nirmal-core/` or `scripts/` files. Searches for vendoring and attribution markers and for MMagic/BasicVSR/SPyNet names returned no matches in those paths.
 
-The local `reference/kukkiri` checkout is gitignored and is not part of Nirmal's tracked source. Its `NOTICE.md` describes Apache-2.0 MMagic-derived files and other third-party components for that separate checkout. No such MMagic code was found copied into Nirmal's tracked `nirmal-core/` or `scripts/` paths. The reference checkout's `NOTICE.md`, `pyproject.toml`, and `LICENSE-EXCEPTION.md` are attribution sources for the local reference only; they are not authoritative evidence of upstream licenses.
+The local `reference/kukkiri` checkout is gitignored and is not part of Nirmal's tracked source. Its v0.19.8 `docs/weights.md`, `docs/kiyo-ltx.md`, `LICENSE-EXCEPTION.md`, and release artifact table provide the license and identity evidence recorded above. Its `NOTICE.md` describes Apache-2.0 MMagic-derived files and other third-party components for that separate checkout. No such MMagic code was found copied into Nirmal's tracked `nirmal-core/` or `scripts/` paths.

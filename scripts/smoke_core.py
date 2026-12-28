@@ -209,6 +209,13 @@ def main() -> int:
             check("model registry lists RFC ids", status == 200 and
                   {"kiyo-ltx-v1.2", "open-jasna-ltx", "seedvr2-3b", "flashvsr-plus", "ltx-2.5-ic-loras", "kiyo-v4"}
                   <= {m["model_id"] for m in listed}, (status, models))
+            license_tags = {m["model_id"]: (m.get("license_id"), m.get("license_label"), m.get("license_status"))
+                            for m in listed}
+            check("audited Kukkiri license tags are exposed", license_tags.get("kiyo-ltx-v1.2") == (
+                "ltx-community-non-commercial", "LTX-2.x Community — Non-Commercial", "verified")
+                and license_tags.get("kiyo-v4") == ("gpl-3.0-only", "GPL-3.0", "verified")
+                and license_tags.get("rfdetr-seg-medium") == ("gpl-3.0-only", "GPL-3.0", "verified"),
+                license_tags)
             check("no model claims verification without weights",
                   not any(m.get("verification_state") == "verified" for m in listed), listed)
             ltx = next((m for m in listed if m.get("model_id") == "kiyo-ltx-v1.2"), {})

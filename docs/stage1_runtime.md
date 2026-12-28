@@ -43,12 +43,17 @@ Installed and observed versions:
 - Read-only scan of `F:\kukkiri\models`: all 11 expected Kiyo LTX v1.2 artifacts
   were found with no size or SHA-256 mismatches. The 3 default restore-detector
   artifacts are shared at `detectors/detector-v2`; their hashes match Kukkiri's
-  `RESTORE_DETECTORS["v2"]` table. All 11 remain license-unverified because the
-  referenced model-weights notice has not been found or reviewed.
-- `python scripts/smoke_core.py`: **65 passed, 0 failed**. It started the actual
+  `RESTORE_DETECTORS["v2"]` table. License terms are documented in the checked-out
+  Kukkiri v0.19.8 `docs/weights.md` and `docs/kiyo-ltx.md`; matching license ids
+  are recorded in the registry. Local artifact identity is checked independently
+  at import before inference is enabled.
+- `python scripts/smoke_core.py`: **66 passed, 0 failed** after the registry
+  license-evidence update. It started the actual
   server process, exercised authenticated HTTP and WebSocket behavior, checked
   SQLite recovery, confirmed credentials do not appear in logs or data files, and
   checked the Kukkiri default restore-detector path in the registry.
+- `python -m pytest tests -q`: **18 passed, 0 failed**. One existing
+  `StarletteDeprecationWarning` recommends `httpx2` for `TestClient`.
 - The smoke test uses a placeholder input and no inference. It does not verify model
   quality, video decoding, NVDEC/NVENC, TensorRT engines, or pipeline performance.
 - The same **65 passed, 0 failed** after building and installing the Nirmal Core
@@ -94,8 +99,9 @@ Installed and observed versions:
 - Add automatic discovery of configured Kukkiri roots at startup. The current
   service accepts explicit roots and an import request; no default F: path is
   hard-coded or auto-discovered.
-- Keep LTX integration blocked on verified official source and license evidence;
-  the unverified PyPI uploads remain excluded.
+- Keep the `ltx-core` and `ltx-pipelines` Python packages excluded until their
+  source provenance and distribution metadata are verified. This does not block
+  recognizing the separately documented Kukkiri model-weight license.
 
 The host reports one RTX 4070. No RTX 3060 is currently visible, so dual-GPU and
 6-GB profile checks remain unverified on this machine.

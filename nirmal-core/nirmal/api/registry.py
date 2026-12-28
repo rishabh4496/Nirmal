@@ -59,16 +59,16 @@ REGISTRY: tuple[ModelSpec, ...] = (
     ModelSpec(
         "kiyo-ltx-v1.2", "Kiyo LTX v1.2", "ltx-v1.2",
         "ltx-community-non-commercial", "LTX-2.x Community — Non-Commercial",
-        "unverified",
-        "NOTICE.md says the weights have a separate LTX-2.x Community License and refers to a weights NOTICE.md that is not present here; its terms were not checked.",
+        "verified",
+        "Kukkiri v0.19.8 docs/weights.md identifies kiyo-ltx weights as LTX-2.x Community License; docs/kiyo-ltx.md links the model license and Hugging Face NOTICE. The local artifact table matches weights.py RELEASES['ltx-v1.2'].",
         None, _LTX_V12,
-        "reference/kukkiri/kukkiri/weights.py RELEASES['ltx-v1.2']; reference/kukkiri/NOTICE.md",
+        "reference/kukkiri/docs/weights.md; reference/kukkiri/docs/kiyo-ltx.md; reference/kukkiri/kukkiri/weights.py RELEASES['ltx-v1.2']",
     ),
     ModelSpec(
-        "kiyo-v4", "Kiyo v4", "v4", None, None, "unknown",
-        "The checked-in notices establish the repository code license, not the v4 weights license.",
+        "kiyo-v4", "Kiyo v4", "v4", "gpl-3.0-only", "GPL-3.0", "verified",
+        "Kukkiri v0.19.8 docs/weights.md licenses kiyo weights under GPL-3.0-only with the NVIDIA exception; LICENSE-EXCEPTION.md explicitly applies to Kukkiri-owned model weights. The artifact table matches weights.py RELEASES['v4'].",
         None, _V4,
-        "reference/kukkiri/kukkiri/weights.py RELEASES['v4']; reference/kukkiri/LICENSE; reference/kukkiri/NOTICE.md",
+        "reference/kukkiri/docs/weights.md; reference/kukkiri/LICENSE-EXCEPTION.md; reference/kukkiri/kukkiri/weights.py RELEASES['v4']",
     ),
     ModelSpec(
         "open-jasna-ltx", "Open Jasna LTX", None, None, None, "unknown",
@@ -95,11 +95,11 @@ REGISTRY: tuple[ModelSpec, ...] = (
         "No matching artifact table in reference/kukkiri/kukkiri/weights.py RELEASES['v4'] or RELEASES['ltx-v1.2'].",
     ),
     ModelSpec(
-        "rfdetr-seg-medium", "RF-DETR Seg Medium", "seg_medium", None, None, "unknown",
-        "NOTICE.md identifies the RF-DETR library as Apache-2.0 but does not establish a license for this fine-tuned weight artifact.",
+        "rfdetr-seg-medium", "RF-DETR Seg Medium", "seg_medium", "gpl-3.0-only", "GPL-3.0", "verified",
+        "This is Kukkiri's fine-tuned detector artifact, not the upstream RF-DETR default checkpoint. Kukkiri v0.19.8 docs/weights.md licenses kiyo weights under GPL-3.0-only with the NVIDIA exception; LICENSE-EXCEPTION.md includes Kukkiri-owned model weights. The detector artifact table matches weights.py RELEASES['v4'].",
         None,
         tuple(a for a in _V4 if a.name in {"detector.safetensors", "detector.json", "detector-b32-fp16.onnx"}),
-        "reference/kukkiri/kukkiri/weights.py RELEASES['v4']; reference/kukkiri/NOTICE.md",
+        "reference/kukkiri/docs/weights.md; reference/kukkiri/NOTICE.md; reference/kukkiri/LICENSE-EXCEPTION.md; reference/kukkiri/kukkiri/weights.py RELEASES['v4']",
     ),
 )
 

@@ -68,6 +68,23 @@ detector `v2`; this rewrites the restore-detector artifacts to the shared
 SHA-256 values matching the Kukkiri `RESTORE_DETECTORS["v2"]` table. No weight or
 binary payload was decoded or otherwise inspected.
 
+### License evidence for reusable Kukkiri models
+
+The checked-out `v0.19.8` source documents that Kiyo weights use GPL-3.0-only
+with the NVIDIA exception, while Kiyo LTX weights use the LTX-2.x Community
+License. `LICENSE-EXCEPTION.md` explicitly includes Kukkiri-owned model weights.
+`NOTICE.md` separately identifies the upstream RF-DETR library as Apache-2.0;
+Kukkiri's fine-tuned detector artifact follows the Kiyo weight terms. The local
+release tables in `kukkiri/weights.py` provide the artifact sizes and SHA-256
+values used by Nirmal's read-only import checks. This identifies license terms;
+it does not substitute for checking an imported file's size and hash.
+
+Sources: `reference/kukkiri/docs/weights.md`,
+`reference/kukkiri/docs/kiyo-ltx.md`,
+`reference/kukkiri/LICENSE-EXCEPTION.md`,
+`reference/kukkiri/NOTICE.md`, and
+`reference/kukkiri/kukkiri/weights.py` at tag `v0.19.8`.
+
 ## Concrete gaps against Nirmal `main`
 
 The master README states the product outcomes but leaves the architecture contract
