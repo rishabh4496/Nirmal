@@ -145,7 +145,7 @@ Proposed v2 concepts (names are illustrative until the RFC is updated):
 - Store model ID/revision/hash, effective precision/device, target geometry, temporal policy, and actual runtime metrics in the job snapshot.
 - Store resumable checkpoints at engine window/chunk boundaries, including source and model hashes, adapter version, effective settings, and per-window seed/RNG state where supported. Reject stale checkpoints after source/model/settings identity changes.
 - Add WebSocket events for `upscale.progress`, `upscale.profile`, and `output_verification.result`, with durable state committed before publication as in RFC v1.
-- Preserve existing v1 behavior and clients. Versioned endpoint/types and migration rules require a separate review before implementation.
+- Preserve existing v1 behavior and clients. The concrete versioned endpoint/types and migration contract are in [nirmal_rfc_v2_upscaler.md](nirmal_rfc_v2_upscaler.md); implementation should follow that contract.
 
 ## 7. Verification and acceptance gates
 
