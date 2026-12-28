@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "6b7efdb85d9c",
+      "last_checkpoint_sha": "6b7efdb4f5db1b97cd645f4853a5549743b7a65e",
       "failover_active": false
     },
     {
@@ -120,7 +120,7 @@
       "reasoning_effort": "xhigh",
       "branch": "pending T3 worktree metadata",
       "status": "active",
-      "last_checkpoint_sha": "6b7efdb85d9c",
+      "last_checkpoint_sha": "6b7efdb4f5db1b97cd645f4853a5549743b7a65e",
       "failover_active": true,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Ad32b97dd-ef0f-4710-ac16-e37724c2d25b"
     }
