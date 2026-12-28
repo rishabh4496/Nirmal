@@ -3,7 +3,6 @@ name = "nirmal-studio"
 version = "0.1.0"
 edition = "2021"
 description = "Nirmal Studio desktop shell"
-license = "MIT"
 
 [lib]
 name = "nirmal_studio_lib"

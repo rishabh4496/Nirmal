@@ -1,3 +1,6 @@
 node_modules/
 dist/
 .vite/
+
+# Override root *.ts (MPEG-TS media) rule for TypeScript sources in nirmal-studio.
+!*.ts
