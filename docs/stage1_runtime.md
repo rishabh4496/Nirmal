@@ -53,13 +53,23 @@ Installed and observed versions:
   quality, video decoding, NVDEC/NVENC, TensorRT engines, or pipeline performance.
 - The same **65 passed, 0 failed** after building and installing the Nirmal Core
   wheel to a separate temporary import path.
+- BM-4's Tauri v2/React 19 shell is merged into `main` from
+  `2401e990cc50270877110c14411fe7ff2ae968d8`; the branch scope is 23 files under
+  `nirmal-studio/`.
+- `npm ci`: exit 0; 55 packages added, 62 audited, zero vulnerabilities.
+- `npx tsc --noEmit`: exit 0 with no output or warnings.
+- `npm run build`: exit 0 with no warnings; Vite 8.4.6 transformed 470 modules.
+- `npx tauri --version`: `tauri-cli 2.13.1`.
+- `cargo check --manifest-path nirmal-studio/src-tauri/Cargo.toml`: exit 0 with no
+  warnings.
 
 ## Remaining Stage 1 gates
 
-- BM-4 is building the isolated `nirmal-studio/` Tauri/React scaffold; BM-5 is
-  building isolated test, benchmark, packaging, licensing, and README scaffolds.
-- Run the requested `pytest`, TypeScript, Vite, and Cargo checks after those files
-  land. None of those checks is claimed as passed yet.
+- BM-5 is building isolated test, benchmark, packaging, licensing, and README
+  scaffolds. The pytest gate remains pending.
+- The Studio shell is only a Stage 1 scaffold. It has not launched a desktop window,
+  connected to the core process, implemented the Windows Job Object, or built a
+  production installer. No Stage 5 UI feature is claimed as implemented.
 - BM-2 and BM-3 work must wait until the Stage 1 scaffold gate is reviewed and
   passed.
 - Keep the Kukkiri model import read-only. Its Kiyo LTX artifacts are present, but

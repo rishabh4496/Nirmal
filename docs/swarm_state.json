@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "de27067",
+      "last_checkpoint_sha": "63ba1573fc18c7e40592f0f3f22b640b95e073ec",
       "failover_active": false
     },
     {
@@ -52,10 +52,28 @@
       "agent_id": "BM-4",
       "model": "antigravity/gemini-helium",
       "reasoning_effort": "high",
-      "branch": "pending T3 worktree metadata",
-      "status": "active",
-      "last_checkpoint_sha": "c9219fc",
+      "branch": "t3/bm-4-stage-1-studio-scaffold",
+      "status": "completed",
+      "last_checkpoint_sha": "2401e990cc50270877110c14411fe7ff2ae968d8",
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Anirmal-stage1-bm4-studio-scaffold-20261228",
+      "failover_active": false
+    },
+    {
+      "agent_id": "BM-4-worker-A",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/bm-4-worker-a-studio-frontend-scaffold",
+      "status": "completed",
+      "last_checkpoint_sha": "1226a4a5e4df67be8fb55577c5b63c3341dd413c",
+      "failover_active": false
+    },
+    {
+      "agent_id": "BM-4-worker-B",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/bm-4-worker-b-studio-tauri-v2-shell",
+      "status": "completed",
+      "last_checkpoint_sha": "f708acaa5004117016c32e73a15acfeaec8b18ab",
       "failover_active": false
     },
     {
