@@ -47,6 +47,26 @@
       "status": "completed",
       "last_checkpoint_sha": "a1837d869e39ea27a0543e152410d6a000243c4f",
       "failover_active": false
+    },
+    {
+      "agent_id": "BM-4",
+      "model": "antigravity/gemini-helium",
+      "reasoning_effort": "high",
+      "branch": "pending T3 worktree metadata",
+      "status": "active",
+      "last_checkpoint_sha": "a4c0932",
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Anirmal-stage1-bm4-studio-scaffold-20261228",
+      "failover_active": false
+    },
+    {
+      "agent_id": "BM-5",
+      "model": "claudeAgent/claude-haiku-5-5",
+      "reasoning_effort": "high",
+      "branch": "pending T3 worktree metadata",
+      "status": "active",
+      "last_checkpoint_sha": "a4c0932",
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Anirmal-stage1-bm5-qa-scaffold-20261228",
+      "failover_active": false
     }
   ],
   "failovers": [],

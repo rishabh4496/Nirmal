@@ -48,12 +48,12 @@ Installed and observed versions:
 
 ## Remaining Stage 1 gates
 
-- Add the remaining monorepo scaffold: `nirmal-studio/`, `tests/`, `benchmarks/`,
-  `packaging/`, and their real project configuration.
-- Run the requested `pytest`, TypeScript, Vite, and Cargo checks after their project
-  files exist. None of those checks is claimed as passed yet.
-- Create the remaining isolated branch-manager worktrees from the published main
-  checkpoint and record their status in `docs/swarm_state.json`.
+- BM-4 is building the isolated `nirmal-studio/` Tauri/React scaffold; BM-5 is
+  building isolated test, benchmark, packaging, licensing, and README scaffolds.
+- Run the requested `pytest`, TypeScript, Vite, and Cargo checks after those files
+  land. None of those checks is claimed as passed yet.
+- BM-2 and BM-3 work must wait until the Stage 1 scaffold gate is reviewed and
+  passed.
 - Resolve the Kukkiri model artifact paths through the read-only import flow. The
   initial registry currently reports some of the eleven Kiyo LTX artifacts missing.
 - Keep LTX integration blocked on verified official source and license evidence;
