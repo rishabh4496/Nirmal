@@ -2,7 +2,7 @@
 
 Date: 2026-12-29
 Host: Windows 11 x64; workspace `F:\Nirmal`
-Status: in progress
+Status: passed (Stage 1 scaffold gates)
 
 ## Python core
 
@@ -62,16 +62,33 @@ Installed and observed versions:
 - `npx tauri --version`: `tauri-cli 2.13.1`.
 - `cargo check --manifest-path nirmal-studio/src-tauri/Cargo.toml`: exit 0 with no
   warnings.
+- `.venv\Scripts\uv.exe --version`: `uv 0.14.0` (installed in the project
+  environment after no standalone `uv.exe` was found on PATH or in the checked
+  install locations).
+- `uv lock --project nirmal-core --check`: exit 0; dependency lock remains current
+  with 74 resolved packages.
+- `uv build --project nirmal-core`: exit 0; source distribution and wheel built.
+  The wheel metadata reports `License-Expression: GPL-3.0-only` and
+  `Requires-Python: >=3.12`.
+- `python -m pytest tests -q`: **18 passed**, 1 Starlette deprecation warning because
+  this TestClient version uses `httpx` and recommends `httpx2`.
+- `python -m compileall -q nirmal-core scripts tests`: exit 0.
+- `python -m pip check`: `No broken requirements found.`
+- The committed `LICENSE` blob SHA-256 is
+  `3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986` (35,149
+  bytes, LF); it is the GPL-3.0 text.
 
-## Remaining Stage 1 gates
+## Stage 1 boundaries and follow-on work
 
-- BM-5 is building isolated test, benchmark, packaging, licensing, and README
-  scaffolds. The pytest gate remains pending.
+- The Stage 1 scaffold gate is passed. BM-5's isolated test, benchmark, packaging,
+  license, and README scaffolds are integrated. The pytest suite exercises actual
+  Stage 1 code and does not mock inference.
 - The Studio shell is only a Stage 1 scaffold. It has not launched a desktop window,
   connected to the core process, implemented the Windows Job Object, or built a
   production installer. No Stage 5 UI feature is claimed as implemented.
-- BM-2 and BM-3 work must wait until the Stage 1 scaffold gate is reviewed and
-  passed.
+- BM-2 and BM-3 runtime work is not included in this gate; Stage 2 starts with the
+  scanner and muxer implementation, followed by the model engine and verification
+  stages.
 - Keep the Kukkiri model import read-only. Its Kiyo LTX artifacts are present, but
   the unverified weights license prevents an inference-ready verification claim.
 - Add automatic discovery of configured Kukkiri roots at startup. The current
