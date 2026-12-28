@@ -10,12 +10,11 @@ import re
 import socket
 import sys
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from uvicorn import Config
 from uvicorn.server import Server
-
 
 _URLSAFE_TOKEN = re.compile(r"^[A-Za-z0-9_-]{43,}$")
 _HEX_TOKEN = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -35,6 +34,7 @@ class _ReadyServer(Server):
             ready = {
                 "type": "nirmal.server.ready",
                 "protocol_version": self._protocol_version,
+                "protocol_versions": [1, 2],
                 "port": self._port,
                 "session_id": self._session_id,
             }
@@ -88,7 +88,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.host != "127.0.0.1":
         print("The server only accepts --host 127.0.0.1.", file=sys.stderr)
         return 2
-    if args.protocol_version != 1:
+    if args.protocol_version not in {1, 2}:
         print("Unsupported protocol version.", file=sys.stderr)
         return 2
     if not 0 <= args.port <= 65535:
@@ -136,13 +136,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             server_header=False,
             timeout_graceful_shutdown=3,
         )
-        server = _ReadyServer(config, protocol_version=1, session_id=session_id, port=bound_port)
+        server = _ReadyServer(config, protocol_version=args.protocol_version, session_id=session_id, port=bound_port)
         server.run(sockets=[listener])
         return 0 if server.ready_emitted else 1
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
         return code if code != 0 else 1
-    except BaseException as exc:
+    except BaseException as exc:  # noqa: BLE001 — startup errors are sanitized at the process boundary.
         # Do not include exception text because path or environment details may be sensitive.
         print(f"Nirmal server startup failed ({type(exc).__name__}).", file=sys.stderr)
         return 1

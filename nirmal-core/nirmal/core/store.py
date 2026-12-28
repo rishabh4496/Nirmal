@@ -2,23 +2,32 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import threading
 import uuid
 from collections import deque
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from types import TracebackType
+from typing import Any, Self
 
 from pydantic import BaseModel, ValidationError
 
-from .errors import ConflictError, NotFoundError, RevisionConflictError, ValidationFailure
+from .errors import (
+    ConflictError,
+    NotFoundError,
+    RevisionConflictError,
+    ValidationFailure,
+)
 from .models import (
     ControlResult,
     EventEnvelope,
@@ -41,7 +50,7 @@ from .models import (
     VerificationVerdict,
 )
 from .paths import resolve_temp_root, validate_job_paths
-from .schema import SCHEMA_SQL, SCHEMA_VERSION
+from .schema import SCHEMA_SQL, SCHEMA_VERSION, migrate_v1_to_v2
 
 _ACTIVE_STATES = {
     JobState.PROBING.value,
@@ -97,7 +106,7 @@ _SPAN_TRANSITIONS = {
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _json(value: Any) -> str:
@@ -121,7 +130,7 @@ def _parse(model: type[BaseModel], value: Any) -> Any:
 
 def _enum_value(enum_type: type, value: Any, label: str) -> str:
     try:
-        return (value if isinstance(value, enum_type) else enum_type(value)).value
+        return getattr(value if isinstance(value, enum_type) else enum_type(value), "value")  # noqa: B009 — enum_type is dynamic.
     except (ValueError, TypeError) as exc:
         raise ValidationFailure(f"Invalid {label}", details={"field": label}) from exc
 
@@ -159,6 +168,64 @@ def _deep_merge(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, An
     return result
 
 
+def _segment_plan(probe: dict[str, Any] | None, settings: dict[str, Any]) -> list[dict[str, Any]]:
+    if not isinstance(probe, dict):
+        return []
+    frame_count = probe.get("frame_count")
+    duration = probe.get("duration_seconds")
+    fps_num, fps_den = probe.get("fps_num"), probe.get("fps_den")
+    if not isinstance(frame_count, int) or frame_count <= 0 or not isinstance(fps_num, int) or not isinstance(fps_den, int) or fps_num <= 0 or fps_den <= 0:
+        return []
+    enabled = settings.get("enabled", "auto")
+    enabled = duration is not None and duration > 300 if enabled == "auto" else bool(enabled)
+    if not enabled:
+        spans = [(0, frame_count - 1)]
+    else:
+        target_seconds = int(settings.get("target_part_duration_seconds", 300))
+        frames_per_part = max(1, round(target_seconds * fps_num / fps_den))
+        spans = [(start, min(frame_count - 1, start + frames_per_part - 1)) for start in range(0, frame_count, frames_per_part)]
+    return [
+        {
+            "part_index": index,
+            "start_frame": start,
+            "end_frame": end,
+            "frame_count": end - start + 1,
+            "state": "queued",
+            "boundary_strategy": "fixed_duration",
+            "hard_cut_snap_tolerance_seconds": int(settings.get("hard_cut_snap_tolerance_seconds", 30)),
+        }
+        for index, (start, end) in enumerate(spans)
+    ]
+
+
+def _verify_partial_media(path: Path, frame_count: int, first_pts: int, last_pts: int, time_base_num: int, time_base_den: int) -> bool:
+    try:
+        import av
+    except ImportError:
+        return False
+    try:
+        with av.open(path, mode="r") as media:
+            if not media.streams.video:
+                return False
+            stream = media.streams.video[0]
+            count = 0
+            first = last = None
+            for frame in media.decode(video=0):
+                if count == 0:
+                    first = frame.pts
+                last = frame.pts
+                count += 1
+            return (
+                count == frame_count
+                and first == first_pts
+                and last == last_pts
+                and stream.time_base.numerator == time_base_num
+                and stream.time_base.denominator == time_base_den
+            )
+    except (OSError, ValueError, av.error.FFmpegError):
+        return False
+
+
 class JobStore:
     """SQLite-backed job store with serialized writes and post-commit listeners."""
 
@@ -193,7 +260,11 @@ class JobStore:
             if version == SCHEMA_VERSION:
                 self._initialized = True
                 return
-            connection.executescript(SCHEMA_SQL)
+            if version == 0:
+                connection.executescript(SCHEMA_SQL)
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version == 1:
+                migrate_v1_to_v2(connection)
             self._initialized = True
 
     def close(self) -> None:
@@ -203,11 +274,11 @@ class JobStore:
                 self._connection = None
             self._closed = True
 
-    def __enter__(self) -> "JobStore":
+    def __enter__(self) -> Self:
         self.initialize()
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None:
         self.close()
 
     @contextmanager
@@ -243,7 +314,7 @@ class JobStore:
                 for callback in listeners:
                     try:
                         callback(event)
-                    except Exception:
+                    except Exception:  # noqa: BLE001, S112 — listener failures cannot undo a committed write.
                         # A subscriber must never roll back or break a committed write.
                         continue
 
@@ -343,7 +414,7 @@ class JobStore:
     def create_job(self, request: JobCreateRequest) -> JobSnapshot:
         if not isinstance(request, JobCreateRequest):
             request = _parse(JobCreateRequest, request)
-        with self._tx() as (connection, emitted):
+        with self._tx() as (connection, _emitted):
             effective = request
             if request.profile_id is not None:
                 profile = connection.execute(
@@ -391,6 +462,808 @@ class JobStore:
                 (job_id, at, at, JobState.QUEUED.value, None, _json(request_data), effective.output),
             )
             return self._snapshot(connection, job_id)
+
+    def _v2_emit(
+        self,
+        connection: sqlite3.Connection,
+        batch_id: str,
+        event_type: str,
+        data: dict[str, Any],
+        *,
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
+        _check_secret_keys(data)
+        row = connection.execute("SELECT COALESCE(MAX(batch_seq),0)+1 FROM v2_events WHERE batch_id=?", (batch_id,)).fetchone()
+        batch_seq = int(row[0])
+        job_seq: int | None = None
+        if job_id is not None:
+            current = connection.execute("SELECT event_seq FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if current is None:
+                raise NotFoundError("Job not found")
+            job_seq = int(current[0]) + 1
+            connection.execute("UPDATE v2_jobs SET event_seq=?,updated_at=? WHERE job_id=?", (job_seq, _now(), job_id))
+        at = _now()
+        connection.execute(
+            "INSERT INTO v2_events(batch_id,job_id,batch_seq,job_seq,at,type,payload_json) VALUES(?,?,?,?,?,?,?)",
+            (batch_id, job_id, batch_seq, job_seq, at, event_type, _json(data)),
+        )
+        return {
+            "protocol_version": 2,
+            "batch_id": batch_id,
+            "job_id": job_id,
+            "seq": batch_seq,
+            "job_seq": job_seq,
+            "batch_seq": batch_seq,
+            "at": at,
+            "type": event_type,
+            "data": data,
+        }
+
+    @staticmethod
+    def _v2_counts(manifest: list[dict[str, Any]]) -> dict[str, int]:
+        counts = {key: 0 for key in ("queued", "active", "completed", "failed", "cancelled", "rejected")}
+        for item in manifest:
+            state = str(item.get("state", "rejected"))
+            if state == "paused":
+                state = "queued"
+            elif state == "cancelling":
+                state = "active"
+            key = state if state in counts else "failed"
+            counts[key] += 1
+        return counts
+
+    @staticmethod
+    def _v2_job_id(job_id: str) -> None:
+        if not _valid_job_id(job_id):
+            raise NotFoundError("Job not found")
+
+    def create_v2_batch(
+        self,
+        batch_id: str,
+        request_data: dict[str, Any],
+        manifest: list[dict[str, Any]],
+        *,
+        excluded: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Persist a frozen API v2 manifest and all valid sibling jobs atomically."""
+        self._v2_job_id(batch_id)
+        at = _now()
+        request = dict(request_data)
+        sources = request.get("sources", [])
+        output = request.get("output", {})
+        upscale = request.get("upscale")
+        restoration_settings = request.get("restoration_settings")
+        segmentation = request.get("segmentation") or (upscale.get("segmentation") if isinstance(upscale, dict) else None) or {
+            "enabled": "auto", "target_part_duration_seconds": 300, "hard_cut_snap_tolerance_seconds": 30, "keep_parts": True,
+        }
+        expansion = {"recursive": bool(request.get("recursive", False)), "excluded": list(excluded or [])}
+        prepared_items = [dict(item) for item in manifest]
+        frozen_manifest = [
+            {key: item.get(key) for key in ("input", "size_bytes", "mtime_ns", "state", "job_id", "error")}
+            for item in prepared_items
+        ]
+        counts = self._v2_counts(frozen_manifest)
+        with self._tx() as (connection, _emitted):
+            connection.execute(
+                "INSERT INTO v2_batches(batch_id,created_at,settings_revision,settings_json,output_json,sources_json,expansion_json,manifest_json,counts_json,state) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (batch_id, at, 1, _json({"mode": request.get("mode"), "restoration_settings": restoration_settings, "upscale": upscale, "segmentation": segmentation}), _json(output), _json(sources), _json(expansion), _json(frozen_manifest), _json(counts), "queued"),
+            )
+            for ordinal, item in enumerate(prepared_items):
+                job_id = item.get("job_id")
+                if item.get("state") != "queued" or not isinstance(job_id, str):
+                    continue
+                self._v2_job_id(job_id)
+                job_request = {
+                    "mode": request.get("mode"),
+                    "source": {"kind": "file", "path": item["input"]},
+                    "restoration_settings": restoration_settings,
+                    "upscale": upscale,
+                    "segmentation": segmentation,
+                    "output": output,
+                    "input_identity": {"size_bytes": item.get("size_bytes"), "mtime_ns": item.get("mtime_ns")},
+                    "probe": item.get("probe"),
+                    "overwrite_existing": bool(item.get("overwrite_existing", False)),
+                }
+                output_path = str(item["output_path"])
+                plan = _segment_plan(item.get("probe"), segmentation)
+                connection.execute(
+                    "INSERT INTO v2_jobs(job_id,batch_id,item_ordinal,created_at,updated_at,state,stage,request_json,input_path,output_path,segment_plan_json) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (job_id, batch_id, ordinal, at, at, "queued", None, _json(job_request), str(item["input"]), output_path, _json(plan)),
+                )
+                if request.get("mode") == "upscale_only":
+                    skipped = {"scan", "restore", "verify"}
+                    skipped_reason = "standalone_upscale"
+                elif request.get("mode") == "restore_only":
+                    skipped = {"upscale"}
+                    skipped_reason = "restore_only"
+                else:
+                    skipped = set()
+                    skipped_reason = None
+                for stage in ("scan", "restore", "verify", "upscale", "assemble", "output_verify"):
+                    is_skipped = stage in skipped
+                    connection.execute("INSERT INTO v2_stage_runs(job_id,stage,attempt,state,created_at,finished_at,reason) VALUES(?,?,?,?,?,?,?)",
+                        (job_id, stage, 1, "skipped" if is_skipped else "queued", at, at if is_skipped else None, skipped_reason if is_skipped else None))
+            self._v2_emit(
+                connection,
+                batch_id,
+                "batch.snapshot",
+                {"batch_id": batch_id, "settings_revision": 1, "manifest": frozen_manifest, "counts": counts},
+            )
+            for item in frozen_manifest:
+                self._v2_emit(
+                    connection,
+                    batch_id,
+                    "batch.item",
+                    {"batch_id": batch_id, "input": item["input"], "job_id": item.get("job_id"), "state": item["state"], "error": item.get("error")},
+                    job_id=item.get("job_id") if item.get("state") == "queued" else None,
+                )
+        return self.get_v2_batch(batch_id)
+
+    def get_v2_batch(self, batch_id: str) -> dict[str, Any]:
+        self._v2_job_id(batch_id)
+        with self._lock:
+            connection = self._require_connection()
+            row = connection.execute("SELECT * FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Batch not found")
+            manifest = json.loads(row["manifest_json"])
+            return {
+                "batch_id": batch_id,
+                "created_at": row["created_at"],
+                "state": row["state"],
+                "settings_revision": row["settings_revision"],
+                "settings": json.loads(row["settings_json"]),
+                "output": json.loads(row["output_json"]),
+                "sources": json.loads(row["sources_json"]),
+                "expansion": json.loads(row["expansion_json"]),
+                "manifest": manifest,
+                "counts": self._v2_counts(manifest),
+                "event_cursor": int(connection.execute("SELECT COALESCE(MAX(batch_seq),0) FROM v2_events WHERE batch_id=?", (batch_id,)).fetchone()[0]),
+            }
+
+    def get_v2_job(self, job_id: str) -> dict[str, Any]:
+        self._v2_job_id(job_id)
+        with self._lock:
+            connection = self._require_connection()
+            row = connection.execute("SELECT * FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            stages = [dict(item) for item in connection.execute(
+                "SELECT stage,attempt,state,created_at AS at,finished_at,reason,checkpoint_json,error_json FROM v2_stage_runs WHERE job_id=? ORDER BY rowid",
+                (job_id,),
+            ).fetchall()]
+            for stage in stages:
+                stage["checkpoint"] = json.loads(stage.pop("checkpoint_json")) if stage.get("checkpoint_json") else None
+                stage["error"] = json.loads(stage.pop("error_json")) if stage.get("error_json") else None
+            request = json.loads(row["request_json"])
+            probe = request.get("probe") or {}
+            upscale = request.get("upscale")
+            if request.get("mode") == "restore_only":
+                target_geometry = {"width": probe.get("width"), "height": probe.get("height")} if probe else None
+                selected_model = (request.get("restoration_settings") or {}).get("model_id")
+            elif isinstance(upscale, dict):
+                scale = upscale.get("scale", {})
+                if scale.get("kind") == "target":
+                    target_geometry = {"width": scale.get("width"), "height": scale.get("height")}
+                elif scale.get("kind") == "factor" and probe.get("width") and probe.get("height"):
+                    factor = float(scale["value"])
+                    target_geometry = {"width": round(probe["width"] * factor), "height": round(probe["height"] * factor)}
+                else:
+                    target_geometry = None
+                selected_model = upscale.get("model_id")
+            else:
+                target_geometry, selected_model = None, None
+            parts = [self._part_dict(item) for item in connection.execute("SELECT * FROM job_parts WHERE job_id=? ORDER BY part_index", (job_id,)).fetchall()]
+            return {
+                "job_id": job_id,
+                "batch_id": row["batch_id"],
+                "item_ordinal": row["item_ordinal"],
+                "state": row["state"],
+                "stage": row["stage"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "request": request,
+                "output_path": row["output_path"],
+                "progress": json.loads(row["progress_json"]),
+                "effective_engine_settings": {
+                    "model_id": selected_model,
+                    "revision": None,
+                    "sha256": None,
+                    "precision": None,
+                    "device": None,
+                    "target_geometry": target_geometry,
+                },
+                "outputs": [],
+                "metrics": json.loads(row["metrics_json"]) if row["metrics_json"] else None,
+                "error": json.loads(row["error_json"]) if row["error_json"] else None,
+                "requested_action": row["requested_action"],
+                "event_cursor": row["event_seq"],
+                "stages": stages,
+                "segment_plan": json.loads(row["segment_plan_json"]),
+                "parts": parts,
+                "ready_part_paths": [part["output_relpath"] for part in parts if part["state"] in {"ready", "partial_ready"}],
+                "partial_output_path": row["partial_output_path"],
+                "resume_eligible": bool(row["resume_eligible"]),
+            }
+
+    def v2_events_after(self, batch_id: str, after_seq: int, limit: int = 500) -> list[dict[str, Any]]:
+        self._v2_job_id(batch_id)
+        if isinstance(after_seq, bool) or not isinstance(after_seq, int) or after_seq < 0 or limit <= 0:
+            raise ValidationFailure("Invalid event cursor", details={"field": "after_seq"})
+        with self._lock:
+            rows = self._require_connection().execute(
+                "SELECT batch_id,job_id,batch_seq,job_seq,at,type,payload_json FROM v2_events WHERE batch_id=? AND batch_seq>? ORDER BY batch_seq LIMIT ?",
+                (batch_id, after_seq, limit),
+            ).fetchall()
+            return [{
+                "protocol_version": 2,
+                "batch_id": row["batch_id"],
+                "job_id": row["job_id"],
+                "seq": row["batch_seq"],
+                "job_seq": row["job_seq"],
+                "batch_seq": row["batch_seq"],
+                "at": row["at"],
+                "type": row["type"],
+                "data": json.loads(row["payload_json"]),
+            } for row in rows]
+
+    def v2_event_cursor(self, batch_id: str) -> int:
+        self._v2_job_id(batch_id)
+        with self._lock:
+            row = self._require_connection().execute("SELECT COALESCE(MAX(batch_seq),0) FROM v2_events WHERE batch_id=?", (batch_id,)).fetchone()
+            return int(row[0])
+
+    def _write_v2_manifest_item(self, connection: sqlite3.Connection, job_id: str, state: str, error: dict[str, Any] | None = None) -> None:
+        row = connection.execute("SELECT batch_id FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row is None:
+            raise NotFoundError("Job not found")
+        batch_id = str(row["batch_id"])
+        batch = connection.execute("SELECT manifest_json FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone()
+        manifest = json.loads(batch["manifest_json"])
+        for item in manifest:
+            if item.get("job_id") == job_id:
+                item["state"] = state
+                if error is not None:
+                    item["error"] = error
+                break
+        connection.execute("UPDATE v2_batches SET manifest_json=?,counts_json=? WHERE batch_id=?", (_json(manifest), _json(self._v2_counts(manifest)), batch_id))
+
+    def control_v2_job(self, job_id: str, action: str) -> dict[str, Any]:
+        if action not in {"pause", "resume", "cancel"}:
+            raise ValidationFailure("Invalid job action", details={"field": "action"})
+        with self._tx() as (connection, _emitted):
+            row = connection.execute("SELECT * FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            state = str(row["state"])
+            changed = False
+            now = _now()
+            if action == "pause":
+                if state == "paused":
+                    pass
+                elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"}:
+                    if row["requested_action"] != "pause":
+                        connection.execute("UPDATE v2_jobs SET requested_action='pause',updated_at=? WHERE job_id=?", (now, job_id))
+                        changed = True
+                else:
+                    raise ConflictError(f"Cannot pause a job in state {state}")
+            elif action == "resume":
+                if state == "paused":
+                    target = row["paused_from_state"] or "queued"
+                    connection.execute("UPDATE v2_jobs SET state=?,stage=NULL,requested_action=NULL,paused_from_state=NULL,updated_at=? WHERE job_id=?", (target, now, job_id))
+                    connection.execute("UPDATE v2_stage_runs SET state='queued' WHERE job_id=? AND state='paused'", (job_id,))
+                    changed = True
+                elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"} and row["requested_action"] == "pause":
+                    connection.execute("UPDATE v2_jobs SET requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+                    changed = True
+                elif state == "stopped" and bool(row["resume_eligible"]):
+                    connection.execute("UPDATE v2_jobs SET state='queued',requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+                    changed = True
+                elif state not in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"}:
+                    raise ConflictError(f"Cannot resume a job in state {state}")
+            elif state == "cancelled":
+                pass
+            elif state in {"completed", "failed"}:
+                raise ConflictError(f"Cannot cancel a job in state {state}")
+            elif state in {"queued", "paused"}:
+                connection.execute("UPDATE v2_jobs SET state='cancelled',stage=NULL,requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+                self._write_v2_manifest_item(connection, job_id, "cancelled")
+                changed = True
+            elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"}:
+                if row["requested_action"] != "cancel":
+                    connection.execute("UPDATE v2_jobs SET state='cancelling',requested_action='cancel',updated_at=? WHERE job_id=?", (now, job_id))
+                    changed = True
+            elif state == "cancelling":
+                pass
+            else:
+                raise ConflictError(f"Cannot cancel a job in state {state}")
+            batch_row = connection.execute("SELECT batch_id FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if changed:
+                self._v2_emit(connection, str(batch_row["batch_id"]), "job.state", {"job_id": job_id, "state": connection.execute("SELECT state FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()[0], "action": action}, job_id=job_id)
+        return {"changed": changed, "snapshot": self.get_v2_job(job_id)}
+
+    def control_v2_batch(self, batch_id: str, action: str) -> dict[str, Any]:
+        if action not in {"pause", "resume", "stop", "cancel"}:
+            raise ValidationFailure("Invalid batch action", details={"field": "action"})
+        if action == "cancel":
+            action = "stop"
+        self._v2_job_id(batch_id)
+        changed = False
+        with self._tx() as (connection, _emitted):
+            if connection.execute("SELECT 1 FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone() is None:
+                raise NotFoundError("Batch not found")
+            rows = connection.execute("SELECT * FROM v2_jobs WHERE batch_id=? ORDER BY item_ordinal", (batch_id,)).fetchall()
+            now = _now()
+            for row in rows:
+                job_id, state = str(row["job_id"]), str(row["state"])
+                if action == "pause":
+                    if state == "queued":
+                        connection.execute("UPDATE v2_jobs SET state='paused',paused_from_state='queued',updated_at=? WHERE job_id=?", (now, job_id))
+                        self._write_v2_manifest_item(connection, job_id, "paused")
+                        changed = True
+                    elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"} and row["requested_action"] != "pause":
+                        connection.execute("UPDATE v2_jobs SET requested_action='pause',updated_at=? WHERE job_id=?", (now, job_id))
+                        changed = True
+                elif action == "resume":
+                    if state == "paused":
+                        connection.execute("UPDATE v2_jobs SET state='queued',stage=NULL,paused_from_state=NULL,requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+                        connection.execute("UPDATE v2_stage_runs SET state='queued' WHERE job_id=? AND state='paused'", (job_id,))
+                        self._write_v2_manifest_item(connection, job_id, "queued")
+                        changed = True
+                    elif state == "stopped" and bool(row["resume_eligible"]):
+                        connection.execute("UPDATE v2_jobs SET state='queued',stage=NULL,requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+                        self._write_v2_manifest_item(connection, job_id, "queued")
+                        changed = True
+                    elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"} and row["requested_action"] == "pause":
+                        connection.execute("UPDATE v2_jobs SET requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+                        changed = True
+                elif action == "stop":
+                    if state == "queued":
+                        connection.execute("UPDATE v2_jobs SET state='stopped',stage=NULL,requested_action=NULL,resume_eligible=0,updated_at=? WHERE job_id=?", (now, job_id))
+                        self._write_v2_manifest_item(connection, job_id, "cancelled")
+                        self._v2_emit(connection, batch_id, "job.stopped", {"job_id": job_id, "state": "stopped", "completed_percent": 0, "ready_part_ids": [], "partial_ready_part_ids": [], "partial_output_path": None, "resume_eligible": False, "assembly_error": None}, job_id=job_id)
+                        changed = True
+                    elif state in {"completed", "failed", "cancelled", "stopped", "stopping"}:
+                        pass
+                    else:
+                        connection.execute("UPDATE v2_jobs SET state='stopping',requested_action='stop',updated_at=? WHERE job_id=?", (now, job_id))
+                        self._v2_emit(connection, batch_id, "job.stopping", {"job_id": job_id, "state": "stopping", "draining": state != "paused", "last_committed_frame": None, "last_committed_pts": None}, job_id=job_id)
+                        changed = True
+            if action == "stop":
+                pending = connection.execute("SELECT 1 FROM v2_jobs WHERE batch_id=? AND state IN ('stopping','probing','scanning','restoring','verifying','upscaling','output_verifying','assembling') LIMIT 1", (batch_id,)).fetchone()
+                batch_state = "stopping" if pending is not None else "stopped"
+            else:
+                batch_state = "paused" if action == "pause" else "queued"
+            connection.execute("UPDATE v2_batches SET state=? WHERE batch_id=?", (batch_state, batch_id))
+            batch = connection.execute("SELECT manifest_json FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone()
+            manifest = json.loads(batch["manifest_json"])
+            connection.execute("UPDATE v2_batches SET counts_json=? WHERE batch_id=?", (_json(self._v2_counts(manifest)), batch_id))
+            self._v2_emit(connection, batch_id, "batch.snapshot", {"batch_id": batch_id, "action": action, "manifest": manifest, "counts": self._v2_counts(manifest)})
+        return {"changed": changed, "snapshot": self.get_v2_batch(batch_id)}
+
+    def create_job_part(
+        self,
+        job_id: str,
+        part_index: int,
+        start_frame: int,
+        end_frame: int,
+        first_pts: int,
+        last_pts: int,
+        time_base_num: int,
+        time_base_den: int,
+        engine_context_start: int,
+        engine_context_end: int,
+        output_relpath: str,
+        *,
+        part_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a queued inclusive frame range for a v1 or v2 job."""
+        if not _valid_job_id(job_id):
+            raise NotFoundError("Job not found")
+        numeric = (part_index, start_frame, end_frame, time_base_num, time_base_den, engine_context_start, engine_context_end)
+        if any(isinstance(value, bool) or not isinstance(value, int) for value in numeric):
+            raise ValidationFailure("Part frame and time-base fields must be integers")
+        if part_index < 0 or start_frame < 0 or end_frame < start_frame or time_base_num <= 0 or time_base_den <= 0:
+            raise ValidationFailure("Part frame range or time base is invalid")
+        if engine_context_start < 0 or engine_context_start > start_frame or engine_context_end < end_frame:
+            raise ValidationFailure("Engine context must contain the assigned inclusive frame range")
+        if not output_relpath or "\x00" in output_relpath:
+            raise ValidationFailure("output_relpath is required", details={"field": "output_relpath"})
+        selected_id = part_id or str(uuid.uuid4())
+        if not _valid_job_id(selected_id):
+            raise ValidationFailure("part_id must be a lowercase UUIDv4 string", details={"field": "part_id"})
+        at = _now()
+        with self._tx() as (connection, _emitted):
+            if connection.execute("SELECT 1 FROM jobs WHERE job_id=? UNION ALL SELECT 1 FROM v2_jobs WHERE job_id=?", (job_id, job_id)).fetchone() is None:
+                raise NotFoundError("Job not found")
+            connection.execute(
+                "INSERT INTO job_parts(part_id,job_id,part_index,start_frame,end_frame,first_pts,last_pts,time_base_num,time_base_den,engine_context_start,engine_context_end,output_relpath,state,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (selected_id, job_id, part_index, start_frame, end_frame, first_pts, last_pts, time_base_num, time_base_den,
+                 engine_context_start, engine_context_end, output_relpath, "queued", at, at),
+            )
+        return self.get_job_part(selected_id)
+
+    def get_job_part(self, part_id: str) -> dict[str, Any]:
+        self._v2_job_id(part_id)
+        with self._lock:
+            row = self._require_connection().execute("SELECT * FROM job_parts WHERE part_id=?", (part_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Part not found")
+            return self._part_dict(row)
+
+    @staticmethod
+    def _part_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "part_id": row["part_id"],
+            "job_id": row["job_id"],
+            "part_index": row["part_index"],
+            "start_frame": row["start_frame"],
+            "end_frame": row["end_frame"],
+            "first_pts": row["first_pts"],
+            "last_pts": row["last_pts"],
+            "time_base_num": row["time_base_num"],
+            "time_base_den": row["time_base_den"],
+            "engine_context_start": row["engine_context_start"],
+            "engine_context_end": row["engine_context_end"],
+            "state": row["state"],
+            "output_relpath": row["output_relpath"],
+            "sha256": row["sha256"],
+            "frame_count": row["frame_count"],
+            "verification_result": json.loads(row["verification_result_json"]) if row["verification_result_json"] else None,
+            "failure_details": json.loads(row["failure_details_json"]) if row["failure_details_json"] else None,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def transition_job_part(
+        self,
+        part_id: str,
+        new_state: str,
+        *,
+        failure_details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        allowed = {
+            "queued": {"processing", "failed"},
+            "processing": {"finalizing", "failed"},
+            "finalizing": {"failed"},
+            "ready": set(),
+            "partial_ready": set(),
+            "failed": set(),
+        }
+        if new_state not in {"queued", "processing", "finalizing", "ready", "partial_ready", "failed"}:
+            raise ValidationFailure("Invalid part state", details={"field": "state"})
+        with self._tx() as (connection, _emitted):
+            row = connection.execute("SELECT * FROM job_parts WHERE part_id=?", (part_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Part not found")
+            old_state = str(row["state"])
+            if old_state != new_state and new_state not in allowed[old_state]:
+                raise ConflictError(f"Cannot move a part from {old_state} to {new_state}")
+            if new_state in {"ready", "partial_ready"}:
+                raise ValidationFailure("Ready parts must be atomically published with publish_job_part")
+            connection.execute(
+                "UPDATE job_parts SET state=?,failure_details_json=?,updated_at=? WHERE part_id=?",
+                (new_state, _json(failure_details) if failure_details is not None else None, _now(), part_id),
+            )
+        return self.get_job_part(part_id)
+
+    def publish_job_part(
+        self,
+        part_id: str,
+        temporary_path: str | Path,
+        output_path: str | Path,
+        *,
+        frame_count: int,
+        partial: bool = False,
+    ) -> dict[str, Any]:
+        """Decode-check a completed part, atomically rename it, then persist ready state."""
+        if isinstance(frame_count, bool) or not isinstance(frame_count, int) or frame_count <= 0:
+            raise ValidationFailure("frame_count must be a positive integer", details={"field": "frame_count"})
+        part = self.get_job_part(part_id)
+        if part["state"] not in {"processing", "finalizing"}:
+            raise ConflictError("Only a processing or finalizing part can be published")
+        if part["state"] == "processing":
+            part = self.transition_job_part(part_id, "finalizing")
+        if frame_count != part["end_frame"] - part["start_frame"] + 1:
+            raise ValidationFailure("frame_count must match the assigned inclusive frame range", details={"field": "frame_count"})
+        temp = Path(temporary_path)
+        destination = Path(output_path)
+        if not temp.is_file() or temp.resolve() == destination.resolve(strict=False):
+            raise ValidationFailure("A separate temporary part file is required")
+        with self._lock:
+            connection = self._require_connection()
+            v2_job = connection.execute("SELECT request_json,output_path FROM v2_jobs WHERE job_id=?", (part["job_id"],)).fetchone()
+            if v2_job is not None:
+                job_request = json.loads(v2_job["request_json"])
+                output_settings = job_request.get("output", {})
+                input_path = job_request.get("source", {}).get("path")
+                final_output = v2_job["output_path"]
+            else:
+                v1_job = connection.execute("SELECT request_json,output_path FROM jobs WHERE job_id=?", (part["job_id"],)).fetchone()
+                if v1_job is None:
+                    raise NotFoundError("Job not found")
+                job_request = json.loads(v1_job["request_json"])
+                output_settings = {"temp_root": job_request.get("settings", {}).get("temp_root"), "output_root": job_request.get("settings", {}).get("output_root")}
+                input_path = job_request.get("input")
+                final_output = v1_job["output_path"]
+        root_text = output_settings.get("temp_root") or output_settings.get("output_root")
+        if not root_text:
+            raise ValidationFailure("The job has no configured root for part outputs")
+        root = Path(root_text).resolve(strict=False)
+        relative = Path(part["output_relpath"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValidationFailure("Part output path escapes the configured job root")
+        expected = (root / relative).resolve(strict=False)
+        try:
+            expected.relative_to(root)
+        except ValueError:
+            raise ValidationFailure("Part output path escapes the configured job root") from None
+        if expected != destination.resolve(strict=False) or temp.resolve(strict=False).parent != expected.parent:
+            raise ValidationFailure("Temporary and final part paths must share the configured part directory")
+        for candidate in (temp, *temp.parents):
+            if candidate == root.parent:
+                break
+            if candidate.exists():
+                metadata = os.lstat(candidate)
+                if stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & 0x400):
+                    raise ValidationFailure("Part paths cannot contain symlinks or reparse points")
+            if candidate == root:
+                break
+        if input_path is not None and expected == Path(input_path).resolve(strict=False):
+            raise ValidationFailure("Part output cannot replace the source input")
+        if final_output is not None and expected == Path(final_output).resolve(strict=False):
+            raise ValidationFailure("Part output cannot replace the final output")
+        if destination.exists():
+            raise ConflictError("The part output path already exists")
+        try:
+            import av
+
+            with av.open(temp, mode="r") as media:
+                if not media.streams.video:
+                    raise ValueError("part has no video stream")
+                stream = media.streams.video[0]
+                count = 0
+                first_pts = last_pts = None
+                for frame in media.decode(video=0):
+                    if count == 0:
+                        first_pts = frame.pts
+                    last_pts = frame.pts
+                    count += 1
+                if count != frame_count:
+                    raise ValueError("decoded frame count does not match the part manifest")
+                if first_pts != part["first_pts"] or last_pts != part["last_pts"]:
+                    raise ValueError("decoded PTS bounds do not match the part manifest")
+                if stream.time_base.numerator != part["time_base_num"] or stream.time_base.denominator != part["time_base_den"]:
+                    raise ValueError("decoded time base does not match the part manifest")
+        except (OSError, ValueError, av.error.FFmpegError) as exc:
+            self.transition_job_part(part_id, "failed", failure_details={"code": "part_verification_failed", "message": "The part could not be verified as playable."})
+            raise ValidationFailure("The part could not be verified as playable.", details={"field": "part_id"}) from exc
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(temp, destination)
+        digest = hashlib.sha256()
+        with destination.open("rb") as file_stream:
+            for block in iter(lambda: file_stream.read(1024 * 1024), b""):
+                digest.update(block)
+        state = "partial_ready" if partial else "ready"
+        verification = {
+            "verdict": "pass",
+            "playable": True,
+            "frame_count": frame_count,
+            "first_pts": part["first_pts"],
+            "last_pts": part["last_pts"],
+            "time_base_num": part["time_base_num"],
+            "time_base_den": part["time_base_den"],
+        }
+        with self._tx() as (connection, _emitted):
+            current = connection.execute("SELECT state FROM job_parts WHERE part_id=?", (part_id,)).fetchone()
+            if current is None or current["state"] not in {"processing", "finalizing"}:
+                raise ConflictError("Part state changed while its output was being finalized")
+            connection.execute(
+                "UPDATE job_parts SET state=?,sha256=?,frame_count=?,verification_result_json=?,failure_details_json=NULL,updated_at=? WHERE part_id=?",
+                (state, digest.hexdigest(), frame_count, _json(verification), _now(), part_id),
+            )
+            v2_job = connection.execute("SELECT batch_id FROM v2_jobs WHERE job_id=?", (part["job_id"],)).fetchone()
+            if v2_job is not None:
+                self._v2_emit(connection, str(v2_job["batch_id"]), "part.ready", {**part, "state": state, "sha256": digest.hexdigest(), "frame_count": frame_count, "verification_result": verification}, job_id=part["job_id"])
+        return self.get_job_part(part_id)
+
+    def list_job_parts(self, job_id: str) -> list[dict[str, Any]]:
+        if not _valid_job_id(job_id):
+            raise NotFoundError("Job not found")
+        with self._lock:
+            rows = self._require_connection().execute("SELECT * FROM job_parts WHERE job_id=? ORDER BY part_index", (job_id,)).fetchall()
+            return [self._part_dict(row) for row in rows]
+
+    def list_committed_parts(self, job_id: str) -> list[dict[str, Any]]:
+        """Return only ready ranges, rejecting any gap in the committed prefix."""
+        rows = self.list_job_parts(job_id)
+        ready = [row for row in rows if row["state"] in {"ready", "partial_ready"}]
+        for expected_index, part in enumerate(ready):
+            if part["part_index"] != expected_index:
+                raise ConflictError("Committed part ranges contain a gap")
+        return ready
+
+    def discard_job_parts(self, job_id: str, part_ids: list[str]) -> None:
+        """Forget explicitly selected, non-active part records after filesystem cleanup."""
+        if not _valid_job_id(job_id) or not part_ids or len(set(part_ids)) != len(part_ids):
+            raise ValidationFailure("part_ids must be a non-empty unique list")
+        with self._tx() as (connection, _emitted):
+            for part_id in part_ids:
+                row = connection.execute("SELECT state FROM job_parts WHERE job_id=? AND part_id=?", (job_id, part_id)).fetchone()
+                if row is None:
+                    raise NotFoundError("Part not found")
+                if row["state"] in {"queued", "processing", "finalizing"}:
+                    raise ConflictError("An active part cannot be discarded")
+            connection.executemany("DELETE FROM job_parts WHERE job_id=? AND part_id=?", [(job_id, part_id) for part_id in part_ids])
+
+    def request_v2_stop(self, job_id: str) -> dict[str, Any]:
+        """Persist graceful Stop; queued work ends immediately and active work drains."""
+        with self._tx() as (connection, _emitted):
+            row = connection.execute("SELECT * FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            state = str(row["state"])
+            changed = False
+            now = _now()
+            if state in {"completed", "failed", "stopped", "cancelled"}:
+                pass
+            elif state == "queued":
+                connection.execute("UPDATE v2_jobs SET state='stopped',requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+                self._write_v2_manifest_item(connection, job_id, "cancelled")
+                changed = True
+                batch_id = str(row["batch_id"])
+                self._v2_emit(connection, batch_id, "job.stopped", {"job_id": job_id, "state": "stopped", "completed_percent": 0, "ready_part_ids": [], "partial_ready_part_ids": [], "partial_output_path": None, "resume_eligible": False, "assembly_error": None}, job_id=job_id)
+            elif state in {"stopping", "cancelling"}:
+                pass
+            else:
+                if state != "stopping" or row["requested_action"] != "stop":
+                    connection.execute("UPDATE v2_jobs SET state='stopping',requested_action='stop',updated_at=? WHERE job_id=?", (now, job_id))
+                    changed = True
+                    self._v2_emit(connection, str(row["batch_id"]), "job.stopping", {"job_id": job_id, "state": "stopping", "draining": state != "paused", "last_committed_frame": None, "last_committed_pts": None}, job_id=job_id)
+            batch_pending = connection.execute("SELECT 1 FROM v2_jobs WHERE batch_id=? AND state IN ('stopping','probing','scanning','restoring','verifying','upscaling','output_verifying','assembling') LIMIT 1", (row["batch_id"],)).fetchone()
+            connection.execute("UPDATE v2_batches SET state=? WHERE batch_id=?", ("stopping" if batch_pending is not None else "stopped", row["batch_id"]))
+        return {"changed": changed, "snapshot": self.get_v2_job(job_id)}
+
+    def complete_v2_stop(
+        self,
+        job_id: str,
+        *,
+        partial_output_path: str | None = None,
+        assembly_verified: bool = False,
+        assembly_error: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Commit stopped state and publish a partial path only after verification."""
+        with self._tx() as (connection, _emitted):
+            row = connection.execute("SELECT * FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            if row["state"] == "stopped":
+                return self.get_v2_job(job_id)
+            if row["state"] != "stopping":
+                raise ConflictError("Job is not stopping")
+            connection.execute(
+                "UPDATE job_parts SET state='failed',failure_details_json=?,updated_at=? WHERE job_id=? AND state IN ('queued','processing','finalizing')",
+                (_json({"code": "stopped_before_part_commit", "message": "The part did not reach verified atomic publication."}), _now(), job_id),
+            )
+            ready = [self._part_dict(item) for item in connection.execute("SELECT * FROM job_parts WHERE job_id=? AND state IN ('ready','partial_ready') ORDER BY part_index", (job_id,)).fetchall()]
+            ready_ids = [item["part_id"] for item in ready]
+            contiguous = all(item["part_index"] == index for index, item in enumerate(ready))
+            ready_frames = sum(int(item.get("frame_count", 0) or 0) for item in ready)
+            if partial_output_path is not None:
+                request = json.loads(row["request_json"])
+                output_settings = request.get("output", {})
+                source_stem = Path(request.get("source", {}).get("path", "input")).stem
+                suffix = Path(row["output_path"]).suffix
+                expected_partial = (Path(output_settings.get("output_root", "")) / f"{source_stem}.partial{suffix}").resolve(strict=False)
+                candidate = Path(partial_output_path).resolve(strict=False)
+                verified = False
+                if assembly_verified and contiguous and ready and candidate == expected_partial:
+                    verified = _verify_partial_media(
+                        candidate,
+                        ready_frames,
+                        int(ready[0]["first_pts"]),
+                        int(ready[-1]["last_pts"]),
+                        int(ready[0]["time_base_num"]),
+                        int(ready[0]["time_base_den"]),
+                    )
+                if not verified:
+                    partial_output_path = None
+                    assembly_error = assembly_error or {"code": "output_verification_failed", "message": "Partial assembly did not pass verification."}
+            has_checkpoint = connection.execute("SELECT 1 FROM upscale_checkpoints WHERE job_id=? LIMIT 1", (job_id,)).fetchone() is not None
+            plan = json.loads(row["segment_plan_json"])
+            total_frames = sum(int(item.get("frame_count", 0)) for item in plan)
+            percent = round(100 * ready_frames / total_frames) if total_frames else 0
+            connection.execute("UPDATE v2_jobs SET state='stopped',requested_action=NULL,partial_output_path=?,resume_eligible=?,updated_at=? WHERE job_id=?", (partial_output_path, int(has_checkpoint), _now(), job_id))
+            self._write_v2_manifest_item(connection, job_id, "cancelled")
+            pending = connection.execute("SELECT 1 FROM v2_jobs WHERE batch_id=? AND job_id<>? AND state IN ('stopping','probing','scanning','restoring','verifying','upscaling','output_verifying','assembling') LIMIT 1", (row["batch_id"], job_id)).fetchone()
+            connection.execute("UPDATE v2_batches SET state=? WHERE batch_id=?", ("stopping" if pending is not None else "stopped", row["batch_id"]))
+            if partial_output_path is not None:
+                self._v2_emit(connection, str(row["batch_id"]), "output.partial_ready", {
+                    "job_id": job_id,
+                    "output_path": partial_output_path,
+                    "included_part_ids": ready_ids,
+                    "start_frame": ready[0]["start_frame"],
+                    "end_frame": ready[-1]["end_frame"],
+                    "first_pts": ready[0]["first_pts"],
+                    "last_pts": ready[-1]["last_pts"],
+                    "time_base_num": ready[-1]["time_base_num"],
+                    "time_base_den": ready[-1]["time_base_den"],
+                    "frame_count": ready_frames,
+                    "verification": {"verdict": "pass", "playable": True},
+                }, job_id=job_id)
+            self._v2_emit(connection, str(row["batch_id"]), "job.stopped", {
+                "job_id": job_id,
+                "state": "stopped",
+                "completed_percent": percent,
+                "ready_part_ids": [item["part_id"] for item in ready if item["state"] == "ready"],
+                "partial_ready_part_ids": [item["part_id"] for item in ready if item["state"] == "partial_ready"],
+                "partial_output_path": partial_output_path,
+                "resume_eligible": has_checkpoint,
+                "assembly_error": assembly_error,
+                "committed_part_ids": ready_ids,
+            }, job_id=job_id)
+        return self.get_v2_job(job_id)
+
+    def save_upscale_checkpoint(
+        self,
+        job_id: str,
+        *,
+        attempt: int,
+        window_index: int,
+        window_start: int,
+        window_end: int,
+        pts: int,
+        time_base_num: int,
+        time_base_den: int,
+        identity: dict[str, Any],
+        output_relpath: str,
+        output_sha256: str,
+        rng_state: Any = None,
+    ) -> dict[str, Any]:
+        from .checkpoints import (
+            canonical_json,
+            identity_fingerprint,
+            validate_rng_state,
+        )
+
+        self._v2_job_id(job_id)
+        if attempt <= 0 or window_index < 0 or window_start < 0 or window_end < window_start or time_base_num <= 0 or time_base_den <= 0:
+            raise ValidationFailure("Checkpoint window or time base is invalid")
+        if not re.fullmatch(r"[0-9a-f]{64}", output_sha256):
+            raise ValidationFailure("output_sha256 must be lowercase SHA-256")
+        if not output_relpath or "\x00" in output_relpath:
+            raise ValidationFailure("output_relpath is required", details={"field": "output_relpath"})
+        identity_json = canonical_json(identity)
+        rng_json = validate_rng_state(rng_state)
+        created_at = _now()
+        with self._tx() as (connection, _emitted):
+            if connection.execute("SELECT 1 FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone() is None:
+                raise NotFoundError("Job not found")
+            connection.execute(
+                "INSERT INTO upscale_checkpoints(job_id,attempt,window_index,window_start,window_end,pts,time_base_num,time_base_den,identity_json,identity_fingerprint,output_relpath,output_sha256,rng_state_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (job_id, attempt, window_index, window_start, window_end, pts, time_base_num, time_base_den, identity_json,
+                 identity_fingerprint(identity), output_relpath, output_sha256, rng_json, created_at),
+            )
+        return {
+            "job_id": job_id, "attempt": attempt, "window_index": window_index, "window_start": window_start,
+            "window_end": window_end, "pts": pts, "time_base_num": time_base_num, "time_base_den": time_base_den,
+            "identity_json": identity_json, "identity_fingerprint": identity_fingerprint(identity),
+            "output_relpath": output_relpath, "output_sha256": output_sha256, "rng_state_json": rng_json, "created_at": created_at,
+        }
+
+    def list_upscale_checkpoints(self, job_id: str, attempt: int | None = None) -> list[dict[str, Any]]:
+        self._v2_job_id(job_id)
+        with self._lock:
+            connection = self._require_connection()
+            if attempt is None:
+                rows = connection.execute("SELECT * FROM upscale_checkpoints WHERE job_id=? ORDER BY attempt,window_index", (job_id,)).fetchall()
+            else:
+                rows = connection.execute("SELECT * FROM upscale_checkpoints WHERE job_id=? AND attempt=? ORDER BY window_index", (job_id, attempt)).fetchall()
+            return [dict(row) for row in rows]
 
     def get_job(self, job_id: str) -> JobSnapshot:
         with self._lock:
@@ -859,8 +1732,8 @@ class JobStore:
             for roi in span.rois:
                 if not min_frame <= roi.frame <= max_frame:
                     raise ValidationFailure("ROI frame exceeds resolved media", details={"field": "spans.rois"})
-        for roi in span.manual_rois:
-            self._validate_manual_roi(roi, data.get("width"), data.get("height"), min_frame, max_frame)
+        for manual_roi in span.manual_rois:
+            self._validate_manual_roi(manual_roi, data.get("width"), data.get("height"), min_frame, max_frame)
         width, height = data.get("width"), data.get("height")
         if isinstance(width, int) and isinstance(height, int):
             for roi in span.rois:
@@ -875,7 +1748,7 @@ class JobStore:
         if width is None or height is None:
             return
         if shape.kind == "rect":
-            x0, y0, x1, y1 = shape.rect
+            _x0, _y0, x1, y1 = shape.rect
             if x1 > width or y1 > height:
                 raise ValidationFailure("Manual ROI exceeds source pixel bounds", details={"field": "manual_rois"})
         else:
@@ -1134,7 +2007,7 @@ class JobStore:
     def prune_events(self, job_id: str, keep_last: int) -> None:
         if isinstance(keep_last, bool) or not isinstance(keep_last, int) or keep_last < 0:
             raise ValidationFailure("keep_last must be a non-negative integer", details={"field": "keep_last"})
-        with self._tx() as (connection, emitted):
+        with self._tx() as (connection, _emitted):
             self._job_row(connection, job_id)
             if keep_last == 0:
                 connection.execute("DELETE FROM events WHERE job_id=?", (job_id,))
@@ -1145,7 +2018,7 @@ class JobStore:
         if not isinstance(record, ModelArtifactRecord):
             record = _parse(ModelArtifactRecord, record)
         data = record.model_dump(mode="json")
-        with self._tx() as (connection, emitted):
+        with self._tx() as (connection, _emitted):
             connection.execute(
                 "INSERT INTO model_artifacts(model_id,artifact_path,expected_bytes,observed_bytes,sha256,license_id,verification_state,verified_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(model_id,artifact_path) DO UPDATE SET expected_bytes=excluded.expected_bytes,observed_bytes=excluded.observed_bytes,sha256=excluded.sha256,license_id=excluded.license_id,verification_state=excluded.verification_state,verified_at=excluded.verified_at",
                 (data["model_id"], data["artifact_path"], data["expected_bytes"], data["observed_bytes"], data["sha256"], data["license_id"], data["verification_state"], data["verified_at"]),
@@ -1170,7 +2043,7 @@ class JobStore:
         if profile_kind not in {"system", "user"}:
             raise ValidationFailure("invalid profile_kind", details={"field": "profile_kind"})
         at = _now()
-        with self._tx() as (connection, emitted):
+        with self._tx() as (connection, _emitted):
             connection.execute(
                 "INSERT INTO settings_profiles(profile_id,name,profile_kind,revision,settings_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(profile_id) DO UPDATE SET name=excluded.name,profile_kind=excluded.profile_kind,revision=excluded.revision,settings_json=excluded.settings_json,updated_at=excluded.updated_at",
                 (profile_id, name, profile_kind, revision, _json(settings), at, at),

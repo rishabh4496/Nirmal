@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import hashlib
+import importlib
 import json
 import logging
 import os
 import re
 import secrets
+import stat
 import threading
 import uuid
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Callable
-from urllib.parse import parse_qsl
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal, cast
+from urllib.parse import parse_qsl
 
 from fastapi import Depends, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
@@ -33,17 +36,31 @@ from nirmal.core import (
     JobCreateRequest,
     JobStore,
     ModelArtifactRecord,
-    NotFoundError,
     NirmalError,
+    NotFoundError,
     PrerequisiteUnavailableError,
     RevisionConflictError,
     SpanPatch,
     ValidationFailure,
 )
+from nirmal.core.models_v2 import (
+    BatchCreateRequest,
+    DiscardRequest,
+    JobCreateV2Request,
+    SegmentationSettings,
+    UpscaleSettings,
+    validate_upscale_against_model,
+)
 
 from .capabilities import CapabilityCache
-from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, model_descriptor
-
+from .registry import (
+    BY_ID,
+    REGISTRY,
+    RESTORATION_MODEL_IDS,
+    ArtifactSpec,
+    ModelSpec,
+    model_descriptor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +68,7 @@ DEFAULT_BODY_LIMIT = 1024 * 1024
 WS_AUTH_TIMEOUT_SECONDS = 3.0
 WS_QUEUE_SIZE = 256
 UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+VIDEO_EXTENSIONS = (".mkv", ".mp4", ".mov", ".m4v", ".webm")
 
 
 class _ApiFault(Exception):
@@ -205,10 +223,44 @@ def _json_body(model: type[BaseModel]) -> Any:
         try:
             return model.model_validate_json(await request.body())
         except ValidationError as exc:
-            errors = exc.errors(include_url=False, include_context=False, include_input=False)
+            errors = [dict(error) for error in exc.errors(include_url=False, include_context=False, include_input=False)]
             raise RequestValidationError(errors) from None
 
     return Depends(parse)
+
+
+def _v2_json_body(model: type[BaseModel]) -> Any:
+    """Parse strict v2 JSON and keep its documented 422 validation status."""
+    async def parse(request: Request) -> Any:
+        try:
+            return model.model_validate_json(await request.body())
+        except ValidationError as exc:
+            errors = [dict(error) for error in exc.errors(include_url=False, include_context=False, include_input=False)]
+            field = _error_field(errors)
+            message = str(errors[0]["msg"]).removeprefix("Value error, ") if errors else "The request is invalid."
+            if field is None:
+                for name, path in (
+                    ("restoration_settings", "restoration_settings"),
+                    ("upscale", "upscale"),
+                    ("device_policy", "upscale.device_policy"),
+                    ("device_ids", "upscale.device_ids"),
+                    ("tile_size", "upscale.tile_size"),
+                    ("segmentation", "segmentation"),
+                ):
+                    if name in message:
+                        field = path
+                        break
+            raise _ApiFault(422, "validation_error", message, details={"field": field} if field else {}) from None
+    return Depends(parse)
+
+
+_V1_IMPORT_BODY = _json_body(_ImportBody)
+_V1_CREDENTIAL_BODY = _json_body(_CredentialBody)
+_V1_JOB_BODY = _json_body(JobCreateRequest)
+_V1_SPAN_PATCH_BODY = _json_body(SpanPatch)
+_V2_BATCH_BODY = _v2_json_body(BatchCreateRequest)
+_V2_JOB_BODY = _v2_json_body(JobCreateV2Request)
+_V2_DISCARD_BODY = _v2_json_body(DiscardRequest)
 
 
 def _pydantic_dump(value: Any) -> Any:
@@ -274,7 +326,7 @@ def _canonical_uuid4(value: Any) -> bool:
 
 
 def _at_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _artifact_record_dump(record: Any) -> dict[str, Any]:
@@ -315,7 +367,7 @@ def _make_record(model: ModelSpec, artifact: ArtifactSpec, path: Path, observed:
         observed_bytes=observed,
         sha256=digest,
         license_id=model.license_id,
-        verification_state=state,
+        verification_state=cast(Literal["verified", "unverified", "mismatch", "missing"], state),
         verified_at=_at_now() if state == "verified" else None,
     )
 
@@ -397,6 +449,107 @@ def _model_verification(model: ModelSpec, records: list[dict[str, Any]]) -> tupl
     return "unverified", True
 
 
+def _load_upscale_api() -> Any:
+    try:
+        return importlib.import_module("nirmal.upscale")
+    except ImportError as exc:
+        raise _ApiFault(503, "engine_not_available", "The upscale registry is not available in this build.") from exc
+
+
+def _status_state(status: Any) -> str:
+    state = getattr(status, "state", "unknown_model")
+    return str(getattr(state, "value", state))
+
+
+def _validate_upscale_engine(settings: UpscaleSettings, provider: Callable[[str], Any] | None) -> Any:
+    package = _load_upscale_api()
+    model = package.get_model(settings.model_id)
+    if model is None:
+        raise _ApiFault(422, "validation_error", "model_id is not registered.", details={"field": "upscale.model_id"})
+    status = provider(settings.model_id) if provider is not None else package.engine_status(settings.model_id)
+    state = _status_state(status)
+    if state == "unknown_model":
+        raise _ApiFault(422, "validation_error", "model_id is not registered.", details={"field": "upscale.model_id"})
+    if state == "unverified":
+        raise _ApiFault(409, "model_unverified", "The selected model is not verified for execution.", details={"model_id": settings.model_id})
+    if state != "available" or not bool(getattr(status, "available", False)):
+        details = {"model_id": settings.model_id}
+        reason_code = getattr(status, "reason_code", None)
+        if isinstance(reason_code, str) and re.fullmatch(r"[a-z0-9_.-]{1,80}", reason_code):
+            details["reason_code"] = reason_code
+        raise _ApiFault(409, "engine_not_available", "The selected engine is not available.", details=details)
+    try:
+        validate_upscale_against_model(settings, model)
+    except ValueError as exc:
+        raise _ApiFault(422, "model_incompatible", str(exc), details={"field": "upscale"}) from None
+    return package
+
+
+def _probe_json(probe: Any) -> dict[str, Any]:
+    fields = (
+        "path", "container", "video_codec", "width", "height", "fps_num", "fps_den", "duration_seconds",
+        "frame_count", "pix_fmt", "bit_depth", "color_primaries", "color_transfer", "color_space", "color_range",
+        "audio_stream_count", "subtitle_stream_count",
+    )
+    return {name: getattr(probe, name, None) for name in fields}
+
+
+def _is_reparse_or_symlink(path: Path, metadata: os.stat_result | None = None) -> bool:
+    try:
+        metadata = metadata or os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & 0x400)
+
+
+def _normalized_path_key(path: Path) -> str:
+    try:
+        value = str(path.resolve(strict=False))
+    except OSError:
+        value = os.path.abspath(str(path))
+    value = os.path.normcase(value)
+    return value.casefold() if os.name == "nt" else value
+
+
+def _expand_directory(path: Path, recursive: bool) -> tuple[list[Path], list[dict[str, str]]]:
+    supported: list[Path] = []
+    excluded: list[dict[str, str]] = []
+
+    def visit(directory: Path) -> None:
+        try:
+            with os.scandir(directory) as scan:
+                entries = sorted(scan, key=lambda entry: _normalized_path_key(Path(entry.path)))
+        except OSError:
+            excluded.append({"input": str(directory), "reason": "path_error"})
+            return
+        for entry in entries:
+            candidate = Path(entry.path)
+            try:
+                metadata = os.lstat(candidate)
+            except OSError:
+                excluded.append({"input": str(candidate), "reason": "path_error"})
+                continue
+            if _is_reparse_or_symlink(candidate, metadata):
+                excluded.append({"input": str(candidate), "reason": "reparse_point"})
+                continue
+            if stat.S_ISDIR(metadata.st_mode):
+                if recursive:
+                    visit(candidate)
+                continue
+            if not stat.S_ISREG(metadata.st_mode):
+                excluded.append({"input": str(candidate), "reason": "not_regular_file"})
+                continue
+            if candidate.suffix.casefold() in VIDEO_EXTENSIONS:
+                supported.append(candidate)
+            else:
+                excluded.append({"input": str(candidate), "reason": "unsupported_extension"})
+
+    visit(path)
+    supported.sort(key=_normalized_path_key)
+    excluded.sort(key=lambda item: _normalized_path_key(Path(item["input"])))
+    return supported, excluded
+
+
 def create_app(
     *,
     store: JobStore,
@@ -405,8 +558,13 @@ def create_app(
     session_id: str,
     on_shutdown: Callable[[], None],
     max_body_bytes: int = DEFAULT_BODY_LIMIT,
+    engine_status_provider: Callable[[str], Any] | None = None,
 ) -> FastAPI:
-    """Build an isolated API instance around injected runtime dependencies."""
+    """Build an isolated API instance around injected runtime dependencies.
+
+    ``engine_status_provider`` is a test seam for v2 preflight branching only; it
+    is never used for inference, checkpoint validation, or output publication.
+    """
     allowed_origin = os.environ.get("NIRMAL_ALLOWED_ORIGIN")
     capability_cache = CapabilityCache()
     credentials: dict[str, str | None] = {"huggingface": None}
@@ -511,6 +669,283 @@ def create_app(
             result.append(descriptor)
         return result
 
+    def _v2_segmentation(body: BatchCreateRequest | JobCreateV2Request) -> dict[str, Any]:
+        selected = body.segmentation or (body.upscale.segmentation if body.upscale is not None else SegmentationSettings())
+        return selected.model_dump(mode="json")
+
+    def _v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+        candidates: list[tuple[Path, int]] = []
+        excluded: list[dict[str, str]] = []
+        for index, source in enumerate(body.sources):
+            path = Path(source.path)
+            if source.kind == "directory":
+                try:
+                    root_stat = os.lstat(path)
+                except OSError:
+                    raise _ApiFault(422, "validation_error", "Directory source must exist and be readable.", details={"field": f"sources.{index}.path"}) from None
+                if not stat.S_ISDIR(root_stat.st_mode) or _is_reparse_or_symlink(path, root_stat):
+                    raise _ApiFault(422, "validation_error", "Directory source must be a regular local directory.", details={"field": f"sources.{index}.path"})
+                found, skipped = _expand_directory(path, body.recursive)
+                if not found:
+                    raise _ApiFault(422, "validation_error", "Directory has no supported video files.", details={"field": f"sources.{index}.path"})
+                candidates.extend((candidate, index) for candidate in found)
+                excluded.extend(skipped)
+            else:
+                candidates.append((path, index))
+        candidates.sort(key=lambda pair: _normalized_path_key(pair[0]))
+
+        manifest: list[dict[str, Any]] = []
+        seen_inputs: set[str] = set()
+        seen_outputs: set[str] = set()
+        output_root = Path(body.output.output_root)
+
+        def rejected(path: Path, message: str, *, details: dict[str, Any] | None = None, metadata: os.stat_result | None = None) -> None:
+            manifest.append({
+                "input": str(path),
+                "size_bytes": metadata.st_size if metadata is not None else None,
+                "mtime_ns": metadata.st_mtime_ns if metadata is not None else None,
+                "state": "rejected",
+                "job_id": None,
+                "error": {"code": "validation_error", "message": message, "details": details or {}},
+            })
+
+        for path, source_index in candidates:
+            key = _normalized_path_key(path)
+            try:
+                metadata = os.lstat(path)
+            except OSError:
+                rejected(path, "Input file is missing.", details={"field": f"sources.{source_index}.path"})
+                continue
+            if key in seen_inputs:
+                rejected(path, "Duplicate input path.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
+                continue
+            seen_inputs.add(key)
+            if _is_reparse_or_symlink(path, metadata):
+                rejected(path, "Input must not be a symlink or reparse point.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
+                continue
+            if not stat.S_ISREG(metadata.st_mode):
+                rejected(path, "Input must be a regular file.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
+                continue
+            if path.suffix.casefold() not in VIDEO_EXTENSIONS:
+                rejected(path, "Input extension is not supported.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
+                continue
+            try:
+                probe = package.probe_video(str(path))
+            except (ValueError, OSError):
+                rejected(path, "Input could not be probed.", metadata=metadata)
+                continue
+            try:
+                verdict = package.classify_color(probe)
+            except (ValueError, OSError):
+                rejected(path, "Input could not be probed.", metadata=metadata)
+                continue
+            if not bool(getattr(verdict, "accepted", False)):
+                reason_code = getattr(verdict, "reason_code", "unknown")
+                rejected(path, "Input color profile is not supported.", details={"reason_code": str(reason_code)}, metadata=metadata)
+                manifest[-1]["error"]["code"] = "unsupported_color_profile"
+                continue
+            subtitle_count = int(getattr(probe, "subtitle_stream_count", 0) or 0)
+            container = body.output.container
+            if container == "auto":
+                container = "mkv" if subtitle_count > 0 else "mp4"
+            extension = ".mkv" if container == "mkv" else ".mp4"
+            output_label = "restored" if body.mode == "restore_only" else "upscaled"
+            output_path = output_root / f"{path.stem}.{output_label}{extension}"
+            output_key = _normalized_path_key(output_path)
+            if output_key in seen_outputs:
+                rejected(path, "Another input maps to the same output name.", details={"code": "output_collision"}, metadata=metadata)
+                manifest[-1]["error"]["code"] = "output_collision"
+                continue
+            seen_outputs.add(output_key)
+            exists = output_path.exists()
+            if exists and body.output.overwrite == "reject":
+                rejected(path, "Output file already exists.", details={"code": "output_collision"}, metadata=metadata)
+                manifest[-1]["error"]["code"] = "output_collision"
+                continue
+            manifest.append({
+                "input": str(path.resolve(strict=False)),
+                "size_bytes": metadata.st_size,
+                "mtime_ns": metadata.st_mtime_ns,
+                "state": "queued",
+                "job_id": str(uuid.uuid4()),
+                "error": None,
+                "output_path": str(output_path),
+                "probe": _probe_json(probe),
+                "overwrite_existing": exists,
+            })
+        manifest.sort(key=lambda item: (_normalized_path_key(Path(item["input"])), 1 if item["state"] == "rejected" else 0))
+        return manifest, excluded
+
+    async def accept_v2_batch(body: BatchCreateRequest) -> dict[str, Any]:
+        if body.mode == "restore_then_upscale":
+            raise _ApiFault(422, "unsupported_mode", "restore_then_upscale is not implemented in this slice.", details={"field": "mode"})
+        if body.upscale is not None:
+            package = _validate_upscale_engine(body.upscale, engine_status_provider)
+        else:
+            package = _load_upscale_api()
+        manifest, excluded = await asyncio.to_thread(_v2_manifest, body, package)
+        request_data = body.model_dump(mode="json")
+        request_data["segmentation"] = _v2_segmentation(body)
+        result = await asyncio.to_thread(store.create_v2_batch, str(uuid.uuid4()), request_data, manifest, excluded=excluded)
+        items = [{key: item.get(key) for key in ("input", "job_id", "state", "error")} for item in result["manifest"]]
+        return {
+            "batch_id": result["batch_id"],
+            "state": result["state"],
+            "accepted_count": result["counts"]["queued"] + result["counts"]["active"] + result["counts"]["completed"],
+            "rejected_count": result["counts"]["rejected"],
+            "items": items,
+        }
+
+    @app.get("/api/v2/health")
+    async def health_v2() -> dict[str, Any]:
+        return {"protocol_version": 2, "session_id": session_id, "state": "ready", "core_version": __version__}
+
+    @app.get("/api/v2/models")
+    async def models_v2() -> dict[str, Any]:
+        package = _load_upscale_api()
+        result: list[dict[str, Any]] = []
+        for model in package.list_models():
+            status = package.engine_status(model.model_id)
+            result.append({
+                "model_id": model.model_id,
+                "display_name": model.display_name,
+                "family": model.family,
+                "supported_scales": list(model.supported_scales),
+                "temporal_stability_modes": list(model.temporal_stability_modes),
+                "detail_levels": list(model.detail_levels),
+                "tile_support": model.tile_support,
+                "precision_options": list(model.precision_options),
+                "temporal_context": model.temporal_context,
+                "generative": model.generative,
+                "source_repository": model.source_repository,
+                "pinned_revision": model.pinned_revision,
+                "artifact_filename": model.artifact_filename,
+                "expected_bytes": model.expected_bytes,
+                "sha256": model.sha256,
+                "code_license": model.code_license,
+                "checkpoint_license": model.checkpoint_license,
+                "notes": model.notes,
+                "verification_state": _status_state(status),
+                "selectable": _status_state(status) == "available" and bool(getattr(status, "available", False)),
+            })
+        return {"models": result}
+
+    @app.post("/api/v2/batches", status_code=202)
+    async def create_v2_batch(body: BatchCreateRequest = _V2_BATCH_BODY) -> JSONResponse:
+        accepted = await accept_v2_batch(body)
+        return JSONResponse(status_code=202, content=accepted)
+
+    @app.get("/api/v2/batches/{batch_id}")
+    async def get_v2_batch(batch_id: str) -> Any:
+        return await asyncio.to_thread(store.get_v2_batch, batch_id)
+
+    async def control_v2_batch(action: str, batch_id: str) -> JSONResponse:
+        result = await asyncio.to_thread(store.control_v2_batch, batch_id, action)
+        return JSONResponse(status_code=202 if result["changed"] else 200, content=result["snapshot"])
+
+    @app.post("/api/v2/batches/{batch_id}/pause")
+    async def pause_v2_batch(batch_id: str) -> JSONResponse:
+        return await control_v2_batch("pause", batch_id)
+
+    @app.post("/api/v2/batches/{batch_id}/resume")
+    async def resume_v2_batch(batch_id: str) -> JSONResponse:
+        return await control_v2_batch("resume", batch_id)
+
+    @app.post("/api/v2/batches/{batch_id}/stop")
+    async def stop_v2_batch(batch_id: str) -> JSONResponse:
+        return await control_v2_batch("stop", batch_id)
+
+    @app.post("/api/v2/batches/{batch_id}/cancel")
+    async def cancel_v2_batch(batch_id: str) -> JSONResponse:
+        return await control_v2_batch("cancel", batch_id)
+
+    @app.post("/api/v2/jobs", status_code=202)
+    async def create_v2_job(body: JobCreateV2Request = _V2_JOB_BODY) -> JSONResponse:
+        batch_body = BatchCreateRequest.model_validate_json(json.dumps({
+            "sources": [body.source.model_dump(mode="json")],
+            "recursive": False,
+            "on_error": "continue",
+            "mode": body.mode,
+            "profile_id": None,
+            "restoration_settings": body.restoration_settings.model_dump(mode="json") if body.restoration_settings else None,
+            "upscale": body.upscale.model_dump(mode="json") if body.upscale else None,
+            "segmentation": body.segmentation.model_dump(mode="json") if body.segmentation else None,
+            "output": body.output.model_dump(mode="json"),
+        }))
+        result = await accept_v2_batch(batch_body)
+        item = result["items"][0]
+        if item["job_id"] is None:
+            error = item["error"] or {}
+            code = error.get("code", "validation_error")
+            status_code = 409 if code == "output_collision" else 422
+            raise _ApiFault(status_code, code, error.get("message", "The input was rejected."), details=error.get("details", {}))
+        snapshot = await asyncio.to_thread(store.get_v2_job, item["job_id"])
+        return JSONResponse(status_code=202, content={"job_id": item["job_id"], "batch_id": result["batch_id"], "state": snapshot["state"], "created_at": snapshot["created_at"], "event_cursor": snapshot["event_cursor"]})
+
+    @app.get("/api/v2/jobs/{job_id}")
+    async def get_v2_job(job_id: str) -> Any:
+        return await asyncio.to_thread(store.get_v2_job, job_id)
+
+    @app.post("/api/v2/jobs/{job_id}/pause")
+    async def pause_v2_job(job_id: str) -> JSONResponse:
+        result = await asyncio.to_thread(store.control_v2_job, job_id, "pause")
+        return JSONResponse(status_code=202 if result["changed"] else 200, content=result["snapshot"])
+
+    @app.post("/api/v2/jobs/{job_id}/resume")
+    async def resume_v2_job(job_id: str) -> JSONResponse:
+        result = await asyncio.to_thread(store.control_v2_job, job_id, "resume")
+        return JSONResponse(status_code=202 if result["changed"] else 200, content=result["snapshot"])
+
+    @app.post("/api/v2/jobs/{job_id}/stop")
+    async def stop_v2_job(job_id: str) -> JSONResponse:
+        result = await asyncio.to_thread(store.request_v2_stop, job_id)
+        return JSONResponse(status_code=202 if result["changed"] else 200, content=result["snapshot"])
+
+    @app.post("/api/v2/jobs/{job_id}/cancel")
+    async def cancel_v2_job(job_id: str) -> JSONResponse:
+        result = await asyncio.to_thread(store.request_v2_stop, job_id)
+        return JSONResponse(status_code=202 if result["changed"] else 200, content=result["snapshot"])
+
+    @app.post("/api/v2/jobs/{job_id}/discard")
+    async def discard_v2_job(job_id: str, body: DiscardRequest = _V2_DISCARD_BODY) -> dict[str, Any]:
+        snapshot = await asyncio.to_thread(store.get_v2_job, job_id)
+        parts_by_id = {part["part_id"]: part for part in snapshot["parts"]}
+        if any(artifact_id not in parts_by_id for artifact_id in body.artifact_ids):
+            raise _ApiFault(422, "validation_error", "artifact_ids must be returned by this job snapshot.", details={"field": "artifact_ids"})
+        source_path = Path(snapshot["request"]["source"]["path"]).resolve(strict=False)
+        output_path = Path(snapshot["output_path"]).resolve(strict=False)
+        output = snapshot["request"]["output"]
+        root_text = output.get("temp_root") or output.get("output_root")
+        if not root_text:
+            raise _ApiFault(409, "conflict", "No configured root is available for part cleanup.")
+        root = Path(root_text).resolve(strict=False)
+        discarded: list[str] = []
+        for artifact_id in body.artifact_ids:
+            part = parts_by_id[artifact_id]
+            relpath = Path(part["output_relpath"])
+            if relpath.is_absolute() or ".." in relpath.parts:
+                raise _ApiFault(409, "conflict", "The part path is outside the configured job root.")
+            lexical = root / relpath
+            cursor = lexical
+            while cursor != root:
+                if cursor.exists() and _is_reparse_or_symlink(cursor):
+                    raise _ApiFault(409, "conflict", "A reparse point cannot be discarded as a part artifact.")
+                cursor = cursor.parent
+            candidate = lexical.resolve(strict=False)
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                raise _ApiFault(409, "conflict", "The part path is outside the configured job root.") from None
+            if candidate == source_path or candidate == output_path:
+                raise _ApiFault(409, "conflict", "The source and final output cannot be discarded.")
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                raise _ApiFault(409, "conflict", "The selected part artifact could not be discarded.") from None
+            discarded.append(artifact_id)
+        await asyncio.to_thread(store.discard_job_parts, job_id, body.artifact_ids)
+        return {"job_id": job_id, "discarded_artifact_ids": discarded}
+
     @app.get("/api/v1/health")
     async def health() -> dict[str, Any]:
         return {"protocol_version": 1, "session_id": session_id, "state": "ready", "core_version": __version__}
@@ -538,7 +973,7 @@ def create_app(
         return {"models": await describe_models()}
 
     @app.post("/api/v1/models/import", status_code=202)
-    async def import_models(body: _ImportBody = _json_body(_ImportBody)) -> JSONResponse:
+    async def import_models(body: _ImportBody = _V1_IMPORT_BODY) -> JSONResponse:
         nonlocal import_busy
         if closing:
             raise _ApiFault(503, "service_shutting_down", "The service is shutting down.", True)
@@ -568,7 +1003,7 @@ def create_app(
                     if closing or import_stop.is_set():
                         break
                     await asyncio.to_thread(store.upsert_model_artifact, record)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — model import must log and clear its busy flag for all failures.
                 logger.error("Model import %s failed (%s).", operation_id, type(exc).__name__)
             finally:
                 async with import_lock:
@@ -595,7 +1030,7 @@ def create_app(
         raise _ApiFault(404, "not_found", "The requested model download was not found.")
 
     @app.put("/api/v1/credentials/huggingface")
-    async def put_huggingface_credential(body: _CredentialBody = _json_body(_CredentialBody)) -> dict[str, bool]:
+    async def put_huggingface_credential(body: _CredentialBody = _V1_CREDENTIAL_BODY) -> dict[str, bool]:
         credentials["huggingface"] = body.token
         return {"configured": True}
 
@@ -605,7 +1040,7 @@ def create_app(
         return {"configured": False}
 
     @app.post("/api/v1/jobs", status_code=202)
-    async def create_job(body: JobCreateRequest = _json_body(JobCreateRequest)) -> JSONResponse:
+    async def create_job(body: JobCreateRequest = _V1_JOB_BODY) -> JSONResponse:
         if body.settings.model_id not in RESTORATION_MODEL_IDS:
             raise _ApiFault(400, "validation_error", "model_id is not a registered restoration model.", details={"field": "settings.model_id"})
         if body.settings.device_policy == "explicit":
@@ -649,7 +1084,7 @@ def create_app(
         return _pydantic_dump(await asyncio.to_thread(store.get_spans, job_id))
 
     @app.patch("/api/v1/jobs/{job_id}/spans/{span_id}")
-    async def patch_span(job_id: str, span_id: str, body: SpanPatch = _json_body(SpanPatch)) -> Any:
+    async def patch_span(job_id: str, span_id: str, body: SpanPatch = _V1_SPAN_PATCH_BODY) -> Any:
         return _pydantic_dump(await asyncio.to_thread(store.patch_span, job_id, span_id, body))
 
     @app.post("/api/v1/shutdown", status_code=202)
@@ -659,12 +1094,107 @@ def create_app(
             loop.call_later(0.05, on_shutdown)
         return JSONResponse(status_code=202, content={"state": "shutting_down"})
 
+    @app.websocket("/api/v2/events")
+    async def events_v2(websocket: WebSocket) -> None:
+        await websocket.accept()
+        try:
+            frame = await asyncio.wait_for(websocket.receive_json(), timeout=WS_AUTH_TIMEOUT_SECONDS)
+        except (TimeoutError, KeyError, TypeError, ValueError, RuntimeError, WebSocketDisconnect):
+            await websocket.close(code=1008)
+            return
+        if (
+            not isinstance(frame, dict)
+            or set(frame) != {"type", "protocol_version", "token"}
+            or frame.get("type") != "auth"
+            or type(frame.get("protocol_version")) is not int
+            or frame.get("protocol_version") != 2
+            or not isinstance(frame.get("token"), str)
+        ):
+            await websocket.close(code=1008)
+            return
+        try:
+            presented = frame["token"].encode("utf-8")
+        except UnicodeEncodeError:
+            await websocket.close(code=1008)
+            return
+        if not secrets.compare_digest(presented, session_token.encode("utf-8")):
+            await websocket.close(code=1008)
+            return
+        await websocket.send_json({"type": "auth.ok", "session_id": session_id})
+        cursors: dict[str, int] = {}
+
+        async def drain(batch_id: str) -> None:
+            cursor = cursors.get(batch_id, 0)
+            rows = await asyncio.to_thread(store.v2_events_after, batch_id, cursor, 500)
+            for event in rows:
+                await websocket.send_json(event)
+                cursors[batch_id] = int(event["batch_seq"])
+
+        try:
+            while True:
+                try:
+                    incoming = await asyncio.wait_for(websocket.receive_json(), timeout=0.25)
+                except TimeoutError:
+                    for batch_id in tuple(cursors):
+                        await drain(batch_id)
+                    continue
+                except (RuntimeError, WebSocketDisconnect):
+                    break
+                if not isinstance(incoming, dict) or incoming.get("type") != "subscribe":
+                    await websocket.close(code=1008)
+                    break
+                after_seq = incoming.get("after_seq")
+                batch_ids = incoming.get("batch_ids")
+                job_ids = incoming.get("job_ids")
+                if (
+                    isinstance(after_seq, bool)
+                    or not isinstance(after_seq, int)
+                    or after_seq < 0
+                    or (batch_ids is None) == (job_ids is None)
+                ):
+                    await websocket.close(code=1008)
+                    break
+                if batch_ids is not None:
+                    if set(incoming) != {"type", "batch_ids", "after_seq"} or not isinstance(batch_ids, list) or not batch_ids or len(batch_ids) > 128 or any(not _canonical_uuid4(value) for value in batch_ids):
+                        await websocket.close(code=1008)
+                        break
+                    selected_batches = list(dict.fromkeys(batch_ids))
+                else:
+                    if set(incoming) != {"type", "job_ids", "after_seq"} or not isinstance(job_ids, list) or not job_ids or len(job_ids) > 128 or any(not _canonical_uuid4(value) for value in job_ids):
+                        await websocket.close(code=1008)
+                        break
+                    try:
+                        selected_batches = list(dict.fromkeys([
+                            (await asyncio.to_thread(store.get_v2_job, job_id))["batch_id"] for job_id in job_ids
+                        ]))
+                    except NirmalError as exc:
+                        status = _core_error_status(exc)
+                        await websocket.send_json(_error_content(_core_error_code(exc, status), "The subscription could not be completed."))
+                        continue
+                for batch_id in selected_batches:
+                    try:
+                        highwater = await asyncio.to_thread(store.v2_event_cursor, batch_id)
+                    except NirmalError as exc:
+                        status = _core_error_status(exc)
+                        await websocket.send_json(_error_content(_core_error_code(exc, status), "The subscription could not be completed."))
+                        continue
+                    if after_seq > highwater:
+                        await websocket.close(code=1008)
+                        return
+                    cursors[batch_id] = max(cursors.get(batch_id, after_seq), after_seq)
+                    await drain(batch_id)
+        finally:
+            try:
+                await websocket.close()
+            except RuntimeError:
+                pass
+
     @app.websocket("/api/v1/events")
     async def events(websocket: WebSocket) -> None:
         await websocket.accept()
         try:
             frame = await asyncio.wait_for(websocket.receive_json(), timeout=WS_AUTH_TIMEOUT_SECONDS)
-        except (asyncio.TimeoutError, KeyError, TypeError, ValueError, RuntimeError, WebSocketDisconnect):
+        except (TimeoutError, KeyError, TypeError, ValueError, RuntimeError, WebSocketDisconnect):
             await websocket.close(code=1008)
             return
         if (

@@ -1,0 +1,253 @@
+"""Strict request and response models for the additive API v2 surface."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path, PureWindowsPath
+from typing import Annotated, Any, Literal, TypeAlias
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from .models import (
+    DevicePolicy,
+    JobSettings,
+    Quality,
+    Quantization,
+    RescueMode,
+    Sensitivity,
+    TeaCache,
+    VerificationSettings,
+)
+
+
+class StrictV2Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, validate_assignment=True)
+
+
+_MODEL_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+
+
+def _absolute_local_path(value: str, field: str) -> str:
+    if not value or "\x00" in value or value.startswith(("\\\\", "//")) or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):
+        raise ValueError(f"{field} must be an absolute local path")
+    segments = re.split(r"[\\/]", value)
+    if ".." in segments:
+        raise ValueError(f"{field} must not contain parent traversal segments")
+    if not (PureWindowsPath(value).is_absolute() or Path(value).is_absolute()):
+        raise ValueError(f"{field} must be an absolute local path")
+    return value
+
+
+class FactorScale(StrictV2Model):
+    kind: Literal["factor"]
+    value: Literal[1.5, 2.0, 4.0]  # type: ignore[valid-type]
+
+
+class TargetScale(StrictV2Model):
+    kind: Literal["target"]
+    width: Annotated[int, Field(strict=True, gt=0)]
+    height: Annotated[int, Field(strict=True, gt=0)]
+
+
+Scale: TypeAlias = Annotated[FactorScale | TargetScale, Field(discriminator="kind")]
+
+
+class SegmentationSettings(StrictV2Model):
+    enabled: Literal["auto"] | bool = "auto"
+    target_part_duration_seconds: Annotated[int, Field(strict=True, ge=60, le=1800)] = 300
+    hard_cut_snap_tolerance_seconds: Annotated[int, Field(strict=True, ge=0, le=60)] = 30
+    keep_parts: bool = True
+
+
+class UpscaleSettings(StrictV2Model):
+    family: Literal["fast", "temporal", "generative"]
+    model_id: Annotated[str, Field(min_length=1, max_length=128)]
+    quality_preset: Literal["fast", "balanced", "detail"] = "balanced"
+    scale: Scale
+    target_policy: Literal["preserve_aspect", "crop", "pad"] = "preserve_aspect"
+    temporal_stability: Literal["native", "off", "flow_confidence"]
+    detail_synthesis: Literal["conservative", "balanced", "high"]
+    device_policy: Literal["auto", "explicit"]
+    device_ids: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(default_factory=list)
+    tile_size: Annotated[int, Field(strict=True, gt=0)] | None = None
+    tile_overlap: Annotated[int, Field(strict=True, gt=0)] | None = None
+    segmentation: SegmentationSettings = Field(default_factory=SegmentationSettings)
+
+    @field_validator("model_id")
+    @classmethod
+    def valid_model_id(cls, value: str) -> str:
+        if not _MODEL_ID.fullmatch(value):
+            raise ValueError("model_id must be a registered-style lowercase identifier")
+        return value
+
+    @model_validator(mode="after")
+    def valid_device_and_tiles(self) -> UpscaleSettings:
+        if self.device_policy == "explicit" and not self.device_ids:
+            raise ValueError("explicit device_policy requires at least one device_id")
+        if self.device_policy == "auto" and self.device_ids:
+            raise ValueError("device_ids must be empty when device_policy is auto")
+        if len(set(self.device_ids)) != len(self.device_ids):
+            raise ValueError("device_ids must be unique")
+        if (self.tile_size is None) != (self.tile_overlap is None):
+            raise ValueError("tile_size and tile_overlap must both be null or positive integers")
+        return self
+
+
+class RestorationSettings(StrictV2Model):
+    """Restoration-only subset; output paths and final encoding stay in v2 output."""
+    detector_id: Literal["rfdetr-seg-medium"] = "rfdetr-seg-medium"
+    model_id: str = "kiyo-ltx-v1.2"
+    sensitivity: Sensitivity = Sensitivity.NORMAL
+    prior_demosaic_sensitivity: Sensitivity = Sensitivity.NORMAL
+    minimum_area_percent: Annotated[float, Field(strict=True, ge=0.0, le=100.0, allow_inf_nan=False)] = 2.0
+    gap_bridge_frames: Annotated[int, Field(strict=True, ge=0)] = 18
+    context_padding_frames: Annotated[int, Field(strict=True, ge=0)] = 12
+    respect_hard_cuts: bool = True
+    protect_faces: bool = True
+    restore_even_if_uncensored: bool = False
+    rescue_mode: RescueMode = RescueMode.AUTO_GUIDED
+    ltx_strength: Annotated[float, Field(strict=True, ge=0.50, le=1.40, allow_inf_nan=False)] | None = None
+    ltx_window_frames: Annotated[int, Field(strict=True, gt=0)] | None = None
+    ltx_overlap_frames: Annotated[int, Field(strict=True, gt=0)] | None = None
+    tail_reflect_pad_frames: Annotated[int, Field(strict=True, ge=0)] | None = None
+    full_frame: bool = False
+    lora_paths: list[str] = Field(default_factory=list)
+    quantization: Quantization = Quantization.AUTO
+    tea_cache: TeaCache = Field(default_factory=TeaCache)
+    verification: VerificationSettings = Field(default_factory=VerificationSettings)
+    device_policy: DevicePolicy = DevicePolicy.AUTO
+    device_ids: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(default_factory=list)
+    gpu_memory_cap_percent: Annotated[int, Field(strict=True, ge=1, le=90)] = 90
+    ram_cap_bytes: Annotated[int, Field(strict=True, gt=0)] | None = None
+    gpu_time_cap_seconds: Annotated[int, Field(strict=True, gt=0)] | None = None
+
+    @model_validator(mode="after")
+    def valid_device_policy(self) -> RestorationSettings:
+        if self.device_policy is DevicePolicy.EXPLICIT and not self.device_ids:
+            raise ValueError("explicit device_policy requires at least one device_id")
+        if self.device_policy is DevicePolicy.AUTO and self.device_ids:
+            raise ValueError("device_ids must be empty when device_policy is auto")
+        try:
+            values = self.model_dump(mode="json")
+            for name in ("ltx_strength", "ltx_window_frames", "ltx_overlap_frames", "tail_reflect_pad_frames"):
+                if values[name] is None and name not in self.model_fields_set:
+                    values.pop(name)
+            JobSettings.model_validate_json(json.dumps(values))
+        except ValidationError as exc:
+            raise ValueError("restoration_settings is not a valid v1 restoration settings subset") from exc
+        return self
+
+
+def validate_upscale_against_model(settings: UpscaleSettings, model: Any) -> None:
+    """Raise a client-facing ValueError when settings exceed a model descriptor."""
+    if settings.family != model.family:
+        raise ValueError("family does not match the selected model")
+    if isinstance(settings.scale, FactorScale) and settings.scale.value not in model.supported_scales:
+        raise ValueError("scale.value is not supported by the selected model")
+    if settings.temporal_stability not in model.temporal_stability_modes:
+        raise ValueError("temporal_stability is not supported by the selected model")
+    if not model.detail_levels:
+        raise ValueError("detail_synthesis is not supported by the selected model")
+    if settings.detail_synthesis not in model.detail_levels:
+        raise ValueError("detail_synthesis is not supported by the selected model")
+    if settings.tile_size is not None and not model.tile_support:
+        raise ValueError("tiling is not supported by the selected model")
+
+
+class BatchSource(StrictV2Model):
+    kind: Literal["directory", "file"]
+    path: Annotated[str, Field(min_length=1, max_length=4096)]
+
+    @field_validator("path")
+    @classmethod
+    def valid_path(cls, value: str) -> str:
+        return _absolute_local_path(value, "sources.path")
+
+
+class OutputSettings(StrictV2Model):
+    output_root: Annotated[str, Field(min_length=1, max_length=4096)]
+    temp_root: Annotated[str, Field(min_length=1, max_length=4096)] | None = None
+    container: Literal["auto", "mp4", "mkv"] = "auto"
+    codec: Literal["h264", "hevc", "av1"]
+    quality: Quality
+    overwrite: Literal["reject", "replace"] = "reject"
+    color_policy: Literal["sdr_bt709_only"]
+
+    @field_validator("output_root")
+    @classmethod
+    def valid_output_root(cls, value: str) -> str:
+        return _absolute_local_path(value, "output.output_root")
+
+    @field_validator("temp_root")
+    @classmethod
+    def valid_temp_root(cls, value: str | None) -> str | None:
+        return _absolute_local_path(value, "output.temp_root") if value is not None else None
+
+
+class BatchCreateRequest(StrictV2Model):
+    sources: Annotated[list[BatchSource], Field(min_length=1)]
+    recursive: bool = False
+    on_error: Literal["continue"] = "continue"
+    mode: Literal["restore_only", "upscale_only", "restore_then_upscale"]
+    profile_id: str | None = None
+    restoration_settings: RestorationSettings | None
+    upscale: UpscaleSettings | None
+    segmentation: SegmentationSettings | None = None
+    output: OutputSettings
+
+    @model_validator(mode="after")
+    def valid_mode_fields(self) -> BatchCreateRequest:
+        if self.mode == "restore_only" and (self.restoration_settings is None or self.upscale is not None):
+            raise ValueError("restore_only requires restoration_settings and upscale=null")
+        if self.mode == "upscale_only" and (self.restoration_settings is not None or self.upscale is None):
+            raise ValueError("upscale_only requires restoration_settings=null and upscale settings")
+        if self.mode == "restore_then_upscale" and (self.restoration_settings is None or self.upscale is None):
+            raise ValueError("restore_then_upscale requires restoration_settings and upscale settings")
+        if self.segmentation is not None and self.upscale is not None and self.segmentation != self.upscale.segmentation:
+            raise ValueError("top-level and upscale segmentation settings must match")
+        return self
+
+
+class JobCreateV2Request(StrictV2Model):
+    source: BatchSource
+    restoration_settings: RestorationSettings | None
+    upscale: UpscaleSettings | None
+    segmentation: SegmentationSettings | None = None
+    output: OutputSettings
+    mode: Literal["restore_only", "upscale_only", "restore_then_upscale"]
+
+    @model_validator(mode="after")
+    def file_only(self) -> JobCreateV2Request:
+        if self.source.kind != "file":
+            raise ValueError("source.kind must be file for POST /api/v2/jobs")
+        if self.mode == "restore_only" and (self.restoration_settings is None or self.upscale is not None):
+            raise ValueError("restore_only requires restoration_settings and upscale=null")
+        if self.mode == "upscale_only" and (self.restoration_settings is not None or self.upscale is None):
+            raise ValueError("upscale_only requires restoration_settings=null and upscale settings")
+        if self.mode == "restore_then_upscale" and (self.restoration_settings is None or self.upscale is None):
+            raise ValueError("restore_then_upscale requires restoration_settings and upscale settings")
+        if self.segmentation is not None and self.upscale is not None and self.segmentation != self.upscale.segmentation:
+            raise ValueError("top-level and upscale segmentation settings must match")
+        return self
+
+
+class DiscardRequest(StrictV2Model):
+    artifact_ids: Annotated[list[Annotated[str, Field(min_length=1, max_length=128)]], Field(min_length=1, max_length=256)]
+
+    @model_validator(mode="after")
+    def unique_artifacts(self) -> DiscardRequest:
+        if len(set(self.artifact_ids)) != len(self.artifact_ids):
+            raise ValueError("artifact_ids must be unique")
+        return self
+
+
+def model_dump_jsonable(value: BaseModel) -> dict[str, Any]:
+    return value.model_dump(mode="json")
