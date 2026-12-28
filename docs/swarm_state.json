@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "4d8a37c",
+      "last_checkpoint_sha": "831e655",
       "failover_active": false
     },
     {
@@ -31,5 +31,6 @@
       "failover_active": false
     }
   ],
-  "failovers": []
+  "failovers": [],
+  "quota_visibility": "T3 exposes delegated run status and terminal errors; remaining-token counters are unavailable."
 }
