@@ -38,10 +38,12 @@ video = [
     "PyNvVideoCodec==3.0.0; sys_platform == 'win32' or sys_platform == 'linux'",
 ]
 # Deliberately absent:
-# - ltx-core / ltx-pipelines: the PyPI 1.0.0 uploads belong to an account unrelated
-#   to Lightricks and carry no provenance. Upstream is github.com/Lightricks/LTX-2
-#   (packages/ltx-core, 1.6.3 on its default branch); pin a reviewed commit there.
-#   It also needs torchaudio, whose newest cu130 build is 2.11.0, not 2.14.x.
+# - LTX (pending provenance): do NOT install ltx-core / ltx-pipelines from PyPI.
+#   Those 1.0.0 uploads have no license or project URL and their owner account shows
+#   no link to Lightricks. LTX stays optional until it is pinned to a verified commit
+#   of the official repository, github.com/Lightricks/LTX-2, with the code license and
+#   the separate LTX-2.x Community model-weight license both reviewed for the user's
+#   setup. ltx-core also needs torchaudio, whose newest cu130 build is 2.11.0.
 # - tensorrt-cu13 11.5.0.63 (proprietary license) and triton-windows 3.9.0.post30:
 #   both exist on PyPI but need a runtime check before they are pinned.
 
