@@ -161,6 +161,30 @@ export type BatchItemView = {
   draining?: boolean | null;
 };
 
+export type BatchSettingsSnapshotView = {
+  mode: UpscaleMode;
+  upscale_family?: UpscaleFamily | null;
+  upscale_model_id?: string | null;
+  upscale_scale?: string | null;
+  segmentation_summary?: string | null;
+  output_root: string;
+  container: OutputContainer;
+  codec: OutputCodec;
+  overwrite: OverwritePolicy;
+  color_policy: ColorPolicy;
+  restoration_profile_id?: string | null;
+};
+
+export type DraftBatchView = {
+  id: string;
+  label: string;
+  mode: UpscaleMode;
+  recursive: boolean;
+  sources: DraftSourceItem[];
+  settings_snapshot: BatchSettingsSnapshotView;
+  blocker_reason?: string | null;
+};
+
 export type BatchSummaryView = {
   batch_id: string;
   state: string;
@@ -168,6 +192,8 @@ export type BatchSummaryView = {
   rejected_count: number;
   settings_revision?: number | null;
   last_event_cursor?: number | null;
+  mode?: UpscaleMode | null;
+  settings_snapshot?: BatchSettingsSnapshotView | null;
   items: BatchItemView[];
 };
 
@@ -230,6 +256,12 @@ export const STAGE_ORDER: readonly StageKey[] = [
   'output_verify',
   'assemble',
 ] as const;
+
+export const MODE_DISPLAY_LABELS: Record<UpscaleMode, string> = {
+  restore_only: 'Demosaic only',
+  upscale_only: 'Upscale only',
+  restore_then_upscale: 'Demosaic + Upscale',
+};
 
 export const PRESET_FAMILY_MAP: Record<QualityPreset, UpscaleFamily> = {
   fast: 'fast',

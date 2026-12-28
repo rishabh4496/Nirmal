@@ -4,7 +4,9 @@ import {
   DEFAULT_SEGMENTATION_SETTINGS,
   PROTOCOL_VERSION_V2,
   applyWsV2EventToBatch,
+  applyWsV2EventToBatches,
   createUpscaleApiV2Client,
+  freezeCreateBatchRequest,
   serializeCreateBatchRequest,
   serializeCreateJobRequest,
   validateCreateBatchRequest,
@@ -506,5 +508,174 @@ describe('Durable WS v2 event reducer', () => {
       'F:\\out\\long.part001.mkv',
       'F:\\out\\long.part002.partial.mkv',
     ])
+  })
+})
+
+describe('Multi-batch isolation and immutable settings snapshots', () => {
+  it('prevents draft mutations from leaking into staged batches across all three modes', () => {
+    const draftOutput = {
+      output_root: 'F:\\Out\\A',
+      temp_root: null,
+      container: 'mkv' as const,
+      codec: 'h264' as const,
+      quality: 'same_as_source' as const,
+      overwrite: 'reject' as const,
+      color_policy: 'sdr_bt709_only' as const,
+    }
+    const draftSources = [{ kind: 'file' as const, path: 'F:\\media\\clip_a.mkv' }]
+    const draftUpscale = baseUpscaleSettings({
+      device_policy: 'explicit',
+      device_ids: ['cuda:0'],
+    })
+    const draftRestore = {
+      detector_id: 'rfdetr-seg-medium' as const,
+      sensitivity: 'normal' as const,
+      lora_paths: ['F:\\loras\\base.safetensors'],
+    }
+
+    const batchRestore = freezeCreateBatchRequest({
+      sources: draftSources,
+      recursive: false,
+      on_error: 'continue',
+      mode: 'restore_only',
+      profile_id: null,
+      restoration_settings: draftRestore,
+      upscale: null,
+      output: draftOutput,
+    })
+    const batchUpscale = freezeCreateBatchRequest({
+      sources: draftSources,
+      recursive: false,
+      on_error: 'continue',
+      mode: 'upscale_only',
+      profile_id: null,
+      restoration_settings: null,
+      upscale: draftUpscale,
+      output: draftOutput,
+    })
+    const batchCombined = freezeCreateBatchRequest({
+      sources: draftSources,
+      recursive: true,
+      on_error: 'continue',
+      mode: 'restore_then_upscale',
+      profile_id: null,
+      restoration_settings: draftRestore,
+      upscale: draftUpscale,
+      output: draftOutput,
+    })
+
+    // Mutate all draft inputs after freezing
+    draftSources.push({ kind: 'file', path: 'F:\\media\\leaked.mkv' })
+    draftOutput.output_root = 'F:\\Out\\LEAKED'
+    draftUpscale.device_ids.push('cuda:1')
+    draftUpscale.segmentation.target_part_duration_seconds = 1800
+    draftRestore.lora_paths.push('F:\\loras\\leaked.safetensors')
+
+    assert.equal(batchRestore.sources.length, 1)
+    assert.equal(batchRestore.upscale, null)
+    assert.equal(batchRestore.output.output_root, 'F:\\Out\\A')
+    assert.deepEqual(batchRestore.restoration_settings?.lora_paths, ['F:\\loras\\base.safetensors'])
+    assert.deepEqual(batchUpscale.upscale?.device_ids, ['cuda:0'])
+    assert.equal(batchUpscale.upscale?.segmentation.target_part_duration_seconds, 300)
+    assert.equal(batchCombined.recursive, true)
+    assert.equal(batchCombined.mode, 'restore_then_upscale')
+    assert.equal(Object.isFrozen(batchUpscale.upscale), true)
+    assert.equal(Object.isFrozen(batchUpscale.upscale?.segmentation), true)
+    assert.equal(Object.isFrozen(batchRestore.output), true)
+  })
+
+  it('routes durable WS v2 events strictly to the owning batch without touching siblings', () => {
+    const initial: BatchSnapshot[] = [
+      {
+        batch_id: 'batch-demosaic',
+        state: 'running',
+        settings_revision: 1,
+        accepted_count: 1,
+        rejected_count: 0,
+        items: [{ input: 'F:\\media\\d.mkv', job_id: 'job-d', state: 'restoring', error: null }],
+        settings: {
+          mode: 'restore_only',
+          profile_id: null,
+          restoration_settings: { sensitivity: 'normal' },
+          upscale: null,
+          output: {
+            output_root: 'F:\\Out\\Demosaic',
+            temp_root: null,
+            container: 'mkv',
+            codec: 'h264',
+            quality: 'same_as_source',
+            overwrite: 'reject',
+            color_policy: 'sdr_bt709_only',
+          },
+        },
+      },
+      {
+        batch_id: 'batch-upscale',
+        state: 'running',
+        settings_revision: 1,
+        accepted_count: 1,
+        rejected_count: 0,
+        items: [{ input: 'F:\\media\\u.mkv', job_id: 'job-u', state: 'upscaling', error: null }],
+        settings: {
+          mode: 'upscale_only',
+          profile_id: null,
+          restoration_settings: null,
+          upscale: baseUpscaleSettings(),
+          output: {
+            output_root: 'F:\\Out\\Upscale',
+            temp_root: null,
+            container: 'mp4',
+            codec: 'hevc',
+            quality: 'higher',
+            overwrite: 'reject',
+            color_policy: 'sdr_bt709_only',
+          },
+        },
+      },
+    ]
+
+    const res1 = applyWsV2EventToBatches(initial, 1, {
+      protocol_version: PROTOCOL_VERSION_V2,
+      job_id: 'job-d',
+      seq: 2,
+      at: '2026-12-29T00:05:00Z',
+      type: 'part.ready',
+      data: {
+        part_id: 'd-part-1',
+        part_index: 0,
+        state: 'ready',
+        output_path: 'F:\\Out\\Demosaic\\d.part001.mkv',
+        frame_count: 9000,
+      },
+    })
+    assert.equal(res1.applied, true)
+    assert.deepEqual(res1.batches[0].items[0].ready_part_paths, [
+      'F:\\Out\\Demosaic\\d.part001.mkv',
+    ])
+    // Sibling upscale batch must be completely untouched (same object reference)
+    assert.equal(res1.batches[1], initial[1])
+    assert.equal(res1.batches[0].settings?.mode, 'restore_only')
+    assert.equal(res1.batches[1].settings?.mode, 'upscale_only')
+
+    // Stop event on job-u must not touch batch-demosaic
+    const res2 = applyWsV2EventToBatches(res1.batches, res1.lastSeq, {
+      protocol_version: PROTOCOL_VERSION_V2,
+      job_id: 'job-u',
+      seq: 3,
+      at: '2026-12-29T00:06:00Z',
+      type: 'job.stopped',
+      data: {
+        state: 'stopped',
+        completed_percent: 42.0,
+        ready_part_ids: [],
+        partial_output_path: null,
+        resume_eligible: true,
+        assembly_error: null,
+      },
+    })
+    assert.equal(res2.applied, true)
+    assert.equal(res2.batches[0], res1.batches[0])
+    assert.equal(res2.batches[1].items[0].state, 'stopped')
+    assert.equal(res2.batches[1].items[0].resume_eligible, true)
   })
 })

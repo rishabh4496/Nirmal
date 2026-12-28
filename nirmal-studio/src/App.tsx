@@ -2,6 +2,7 @@ import { MotionConfig, motion } from 'framer-motion'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
 import {
   BatchQueuePanel,
+  MODE_DISPLAY_LABELS,
   OutputPreflightPanel,
   PresetModePanel,
   createDefaultOutputSettings,
@@ -9,7 +10,9 @@ import {
   type ApiV2Error,
   type BackendAvailability,
   type BatchItemState,
+  type BatchSettingsSnapshotView,
   type BatchSummaryView,
+  type DraftBatchView,
   type DraftSourceItem,
   type ModelDescriptorView,
   type OutputSettings,
@@ -23,12 +26,14 @@ import { loadShellStatus, type ShellStatus } from './lib/shell'
 import {
   PROTOCOL_VERSION_V2,
   createUpscaleApiV2Client,
+  freezeCreateBatchRequest,
   isValidLocalAbsolutePath,
   validateCreateBatchRequest,
   validateCreateJobRequest,
   validateSegmentationSettings,
   type BatchCreateResponse,
   type BatchSnapshot,
+  type CreateBatchRequest,
   type JobSnapshotV2,
   type PartManifest,
   type PartialOutputInfo,
@@ -137,10 +142,44 @@ function sanitizePartialOutputForView(partial: PartialOutputInfo | null | undefi
   }
 }
 
+function buildBatchSettingsSnapshotView(
+  mode: UpscaleMode,
+  upscale: UpscaleSettings | null,
+  output: OutputSettings,
+  profileId: string | null = null,
+): BatchSettingsSnapshotView {
+  const scaleText =
+    upscale === null
+      ? null
+      : upscale.scale.kind === 'factor'
+        ? `${upscale.scale.value}x`
+        : `${upscale.scale.width}x${upscale.scale.height}`
+  const segSummary =
+    upscale === null
+      ? 'seg=backend-default(>300s/300s/±30s/keep)'
+      : `seg=${String(upscale.segmentation.enabled)}/${upscale.segmentation.target_part_duration_seconds}s/±${upscale.segmentation.hard_cut_snap_tolerance_seconds}s/keep=${String(upscale.segmentation.keep_parts)}`
+
+  return Object.freeze({
+    mode,
+    upscale_family: upscale?.family ?? null,
+    upscale_model_id: upscale?.model_id ?? null,
+    upscale_scale: scaleText,
+    segmentation_summary: segSummary,
+    output_root: output.output_root,
+    container: output.container,
+    codec: output.codec,
+    overwrite: output.overwrite,
+    color_policy: output.color_policy,
+    restoration_profile_id: profileId,
+  })
+}
+
 function toBatchSummary(
   resp: BatchCreateResponse | BatchSnapshot,
   lastEventCursor: number | null = null,
+  fallbackSnapshot: BatchSettingsSnapshotView | null = null,
 ): BatchSummaryView {
+  const mode = fallbackSnapshot?.mode ?? ('settings' in resp && resp.settings ? resp.settings.mode : null)
   return {
     batch_id: resp.batch_id,
     state: resp.state,
@@ -148,6 +187,8 @@ function toBatchSummary(
     rejected_count: resp.rejected_count,
     settings_revision: 'settings_revision' in resp ? resp.settings_revision : null,
     last_event_cursor: lastEventCursor,
+    mode,
+    settings_snapshot: fallbackSnapshot,
     items: resp.items.map((item) => ({
       input: item.input,
       job_id: item.job_id,
@@ -175,7 +216,11 @@ function toBatchSummary(
   }
 }
 
-function toSingleJobBatchSummary(job: JobSnapshotV2, inputPath: string): BatchSummaryView {
+function toSingleJobBatchSummary(
+  job: JobSnapshotV2,
+  inputPath: string,
+  snapshot: BatchSettingsSnapshotView,
+): BatchSummaryView {
   const errObj =
     job.error && typeof job.error === 'object' && 'code' in job.error && 'message' in job.error
       ? ({
@@ -191,6 +236,8 @@ function toSingleJobBatchSummary(job: JobSnapshotV2, inputPath: string): BatchSu
     accepted_count: 1,
     rejected_count: 0,
     last_event_cursor: Number.isInteger(job.event_cursor) ? job.event_cursor : null,
+    mode: snapshot.mode,
+    settings_snapshot: snapshot,
     items: [
       {
         input: inputPath,
@@ -212,6 +259,44 @@ function toSingleJobBatchSummary(job: JobSnapshotV2, inputPath: string): BatchSu
       },
     ],
   }
+}
+
+interface DraftBatchEntry {
+  view: DraftBatchView
+  request: CreateBatchRequest
+}
+
+function upsertBatchSummaryInList(
+  prev: BatchSummaryView[],
+  next: BatchSummaryView,
+): BatchSummaryView[] {
+  const idx = prev.findIndex((b) => b.batch_id === next.batch_id)
+  if (idx < 0) return [...prev, next]
+  const existing = prev[idx]
+  const merged: BatchSummaryView = {
+    ...next,
+    mode: next.mode ?? existing.mode ?? null,
+    settings_snapshot: next.settings_snapshot ?? existing.settings_snapshot ?? null,
+  }
+  const copy = [...prev]
+  copy[idx] = merged
+  return copy
+}
+
+function updateJobAcrossBatches(
+  prev: BatchSummaryView[],
+  jobId: string,
+  next: JobSnapshotV2,
+): BatchSummaryView[] {
+  return prev.map((batchItem) => {
+    if (!batchItem.items.some((item) => item.job_id === jobId)) return batchItem
+    return {
+      ...batchItem,
+      items: batchItem.items.map((item) =>
+        item.job_id === jobId ? mergeJobSnapshotIntoItem(item, next) : item,
+      ),
+    }
+  })
 }
 
 function mergeJobSnapshotIntoItem(
@@ -282,7 +367,9 @@ export default function App() {
   } | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<ApiV2Error | null>(null)
-  const [batch, setBatch] = useState<BatchSummaryView | null>(null)
+  const [batchErrors, setBatchErrors] = useState<Record<string, ApiV2Error>>({})
+  const [draftBatches, setDraftBatches] = useState<DraftBatchEntry[]>([])
+  const [batches, setBatches] = useState<BatchSummaryView[]>([])
   const [progressByJobId] = useState<Record<string, UpscaleProgressSnapshot>>({})
   const [models] = useState<ModelDescriptorView[]>([])
 
@@ -624,22 +711,130 @@ export default function App() {
     return null
   }, [backend.connected, mode, outputSettings.output_root, preflightBlocked, sources.length])
 
-  const handleSubmitBatch = useCallback(async () => {
-    const request = {
+  const handleStageDraftBatch = useCallback(() => {
+    if (sources.length === 0) {
+      setSubmitError({
+        code: 'validation_error',
+        message: 'Add at least one file or folder before staging a batch.',
+        retryable: false,
+      })
+      return
+    }
+    const frozenRequest = freezeCreateBatchRequest({
       sources: sources.map((s) => ({ kind: s.kind, path: s.path })),
       recursive,
-      on_error: 'continue' as const,
+      on_error: 'continue',
       mode,
       profile_id: null,
       restoration_settings: null,
       upscale: mode === 'restore_only' ? null : upscaleSettings,
       output: outputSettings,
+    })
+    const snapshotView = buildBatchSettingsSnapshotView(
+      mode,
+      frozenRequest.upscale,
+      frozenRequest.output,
+      frozenRequest.profile_id,
+    )
+    const draftId = createDraftId()
+    const blockerReason = !backend.connected
+      ? 'Core backend API v2 is not connected.'
+      : mode === 'restore_only' || mode === 'restore_then_upscale'
+        ? `${MODE_DISPLAY_LABELS[mode]} requires restoration_settings or profile_id before submitting.`
+        : !frozenRequest.output.output_root.trim() ||
+            !isValidLocalAbsolutePath(frozenRequest.output.output_root)
+          ? 'Set a valid local absolute output_root before submitting.'
+          : null
+
+    const entry: DraftBatchEntry = {
+      request: frozenRequest,
+      view: {
+        id: draftId,
+        label: `Draft Batch ${draftBatches.length + 1}`,
+        mode,
+        recursive,
+        sources: sources.map((s) => ({ ...s })),
+        settings_snapshot: snapshotView,
+        blocker_reason: blockerReason,
+      },
     }
+    setDraftBatches((prev) => [...prev, entry])
+    setSources([])
+    setSubmitError(null)
+    setPickerNotice({
+      tone: 'info',
+      text: `Staged ${entry.view.label} (${MODE_DISPLAY_LABELS[mode]}) with ${entry.view.sources.length} source${entry.view.sources.length === 1 ? '' : 's'}. Later edits will not affect this batch.`,
+    })
+  }, [backend.connected, draftBatches.length, mode, outputSettings, recursive, sources, upscaleSettings])
+
+  const handleRemoveDraftBatch = useCallback((draftId: string) => {
+    setDraftBatches((prev) => prev.filter((d) => d.view.id !== draftId))
+    setBatchErrors((prev) => {
+      if (!(draftId in prev)) return prev
+      const next = { ...prev }
+      delete next[draftId]
+      return next
+    })
+  }, [])
+
+  const handleSubmitDraftBatch = useCallback(
+    async (draftId: string) => {
+      const target = draftBatches.find((d) => d.view.id === draftId)
+      if (!target) return
+      const localErrors = validateCreateBatchRequest(target.request)
+      if (localErrors.length > 0) {
+        setBatchErrors((prev) => ({ ...prev, [draftId]: localErrors[0] }))
+        return
+      }
+      setSubmitting(true)
+      setBatchErrors((prev) => {
+        if (!(draftId in prev)) return prev
+        const next = { ...prev }
+        delete next[draftId]
+        return next
+      })
+      try {
+        const res = await apiClient.createBatch(target.request)
+        if (!res.ok) {
+          setBatchErrors((prev) => ({ ...prev, [draftId]: res.error }))
+          return
+        }
+        setBatches((prev) =>
+          upsertBatchSummaryInList(
+            prev,
+            toBatchSummary(res.data, null, target.view.settings_snapshot),
+          ),
+        )
+        setDraftBatches((prev) => prev.filter((d) => d.view.id !== draftId))
+      } finally {
+        setSubmitting(false)
+      }
+    },
+    [apiClient, draftBatches],
+  )
+
+  const handleSubmitBatch = useCallback(async () => {
+    const request = freezeCreateBatchRequest({
+      sources: sources.map((s) => ({ kind: s.kind, path: s.path })),
+      recursive,
+      on_error: 'continue',
+      mode,
+      profile_id: null,
+      restoration_settings: null,
+      upscale: mode === 'restore_only' ? null : upscaleSettings,
+      output: outputSettings,
+    })
     const localErrors = validateCreateBatchRequest(request)
     if (localErrors.length > 0) {
       setSubmitError(localErrors[0])
       return
     }
+    const snapshotView = buildBatchSettingsSnapshotView(
+      mode,
+      request.upscale,
+      request.output,
+      request.profile_id,
+    )
 
     setSubmitting(true)
     setSubmitError(null)
@@ -649,7 +844,9 @@ export default function App() {
         setSubmitError(res.error)
         return
       }
-      setBatch(toBatchSummary(res.data))
+      setBatches((prev) =>
+        upsertBatchSummaryInList(prev, toBatchSummary(res.data, null, snapshotView)),
+      )
     } finally {
       setSubmitting(false)
     }
@@ -665,19 +862,35 @@ export default function App() {
       return
     }
     const inputPath = sources[0].path
-    const request = {
-      input: inputPath,
+    const frozenBatch = freezeCreateBatchRequest({
+      sources: [{ kind: 'file', path: inputPath }],
+      recursive: false,
+      on_error: 'continue',
       mode,
       profile_id: null,
       restoration_settings: null,
       upscale: mode === 'restore_only' ? null : upscaleSettings,
       output: outputSettings,
+    })
+    const request = {
+      input: inputPath,
+      mode: frozenBatch.mode,
+      profile_id: frozenBatch.profile_id,
+      restoration_settings: frozenBatch.restoration_settings,
+      upscale: frozenBatch.upscale,
+      output: frozenBatch.output,
     }
     const localErrors = validateCreateJobRequest(request)
     if (localErrors.length > 0) {
       setSubmitError(localErrors[0])
       return
     }
+    const snapshotView = buildBatchSettingsSnapshotView(
+      frozenBatch.mode,
+      frozenBatch.upscale,
+      frozenBatch.output,
+      frozenBatch.profile_id,
+    )
 
     setSubmitting(true)
     setSubmitError(null)
@@ -688,9 +901,19 @@ export default function App() {
         return
       }
       if ('batch_id' in res.data && 'items' in res.data && Array.isArray(res.data.items)) {
-        setBatch(toBatchSummary(res.data))
+        setBatches((prev) =>
+          upsertBatchSummaryInList(
+            prev,
+            toBatchSummary(res.data as BatchCreateResponse, null, snapshotView),
+          ),
+        )
       } else {
-        setBatch(toSingleJobBatchSummary(res.data as JobSnapshotV2, inputPath))
+        setBatches((prev) =>
+          upsertBatchSummaryInList(
+            prev,
+            toSingleJobBatchSummary(res.data as JobSnapshotV2, inputPath, snapshotView),
+          ),
+        )
       }
     } finally {
       setSubmitting(false)
@@ -701,10 +924,10 @@ export default function App() {
     async (batchId: string) => {
       const res = await apiClient.pauseBatch(batchId)
       if (!res.ok) {
-        setSubmitError(res.error)
+        setBatchErrors((prev) => ({ ...prev, [batchId]: res.error }))
         return
       }
-      setBatch(toBatchSummary(res.data))
+      setBatches((prev) => upsertBatchSummaryInList(prev, toBatchSummary(res.data)))
     },
     [apiClient],
   )
@@ -713,10 +936,10 @@ export default function App() {
     async (batchId: string) => {
       const res = await apiClient.resumeBatch(batchId)
       if (!res.ok) {
-        setSubmitError(res.error)
+        setBatchErrors((prev) => ({ ...prev, [batchId]: res.error }))
         return
       }
-      setBatch(toBatchSummary(res.data))
+      setBatches((prev) => upsertBatchSummaryInList(prev, toBatchSummary(res.data)))
     },
     [apiClient],
   )
@@ -725,10 +948,10 @@ export default function App() {
     async (batchId: string) => {
       const res = await apiClient.stopBatch(batchId)
       if (!res.ok) {
-        setSubmitError(res.error)
+        setBatchErrors((prev) => ({ ...prev, [batchId]: res.error }))
         return
       }
-      setBatch(toBatchSummary(res.data))
+      setBatches((prev) => upsertBatchSummaryInList(prev, toBatchSummary(res.data)))
     },
     [apiClient],
   )
@@ -737,10 +960,10 @@ export default function App() {
     async (batchId: string) => {
       const res = await apiClient.cancelBatch(batchId)
       if (!res.ok) {
-        setSubmitError(res.error)
+        setBatchErrors((prev) => ({ ...prev, [batchId]: res.error }))
         return
       }
-      setBatch(toBatchSummary(res.data))
+      setBatches((prev) => upsertBatchSummaryInList(prev, toBatchSummary(res.data)))
     },
     [apiClient],
   )
@@ -752,17 +975,7 @@ export default function App() {
         setSubmitError(res.error)
         return
       }
-      const next = res.data
-      setBatch((prev) =>
-        prev
-          ? {
-              ...prev,
-              items: prev.items.map((item) =>
-                item.job_id === jobId ? mergeJobSnapshotIntoItem(item, next) : item,
-              ),
-            }
-          : prev,
-      )
+      setBatches((prev) => updateJobAcrossBatches(prev, jobId, res.data))
     },
     [apiClient],
   )
@@ -774,17 +987,7 @@ export default function App() {
         setSubmitError(res.error)
         return
       }
-      const next = res.data
-      setBatch((prev) =>
-        prev
-          ? {
-              ...prev,
-              items: prev.items.map((item) =>
-                item.job_id === jobId ? mergeJobSnapshotIntoItem(item, next) : item,
-              ),
-            }
-          : prev,
-      )
+      setBatches((prev) => updateJobAcrossBatches(prev, jobId, res.data))
     },
     [apiClient],
   )
@@ -796,17 +999,7 @@ export default function App() {
         setSubmitError(res.error)
         return
       }
-      const next = res.data
-      setBatch((prev) =>
-        prev
-          ? {
-              ...prev,
-              items: prev.items.map((item) =>
-                item.job_id === jobId ? mergeJobSnapshotIntoItem(item, next) : item,
-              ),
-            }
-          : prev,
-      )
+      setBatches((prev) => updateJobAcrossBatches(prev, jobId, res.data))
     },
     [apiClient],
   )
@@ -818,17 +1011,7 @@ export default function App() {
         setSubmitError(res.error)
         return
       }
-      const next = res.data
-      setBatch((prev) =>
-        prev
-          ? {
-              ...prev,
-              items: prev.items.map((item) =>
-                item.job_id === jobId ? mergeJobSnapshotIntoItem(item, next) : item,
-              ),
-            }
-          : prev,
-      )
+      setBatches((prev) => updateJobAcrossBatches(prev, jobId, res.data))
     },
     [apiClient],
   )
@@ -911,9 +1094,9 @@ export default function App() {
                 <p className="eyebrow">API v2 Upscaler Workspace</p>
                 <h1>Video upscaling &amp; batch queue.</h1>
                 <p className="upscale-workspace-subtitle">
-                  Configure Demosaic-only, Standalone upscale, or Restore + Upscale runs with
-                  Balanced temporal defaults, explicit SDR BT.709 preflight gating, durable
-                  ~5-minute parts, and graceful Stop.
+                  Stage or submit independent batches in Demosaic only, Upscale only, or Demosaic +
+                  Upscale mode. Each batch locks its own settings snapshot with durable ~5-minute
+                  parts and graceful Stop.
                 </p>
               </div>
               <span className="protocol-label">Protocol {PROTOCOL_VERSION_V2} contract</span>
@@ -958,6 +1141,7 @@ export default function App() {
               sources={sources}
               recursive={recursive}
               onRecursiveChange={setRecursive}
+              activeMode={mode}
               onAddFiles={() => {
                 void handleAddFiles()
               }}
@@ -966,10 +1150,17 @@ export default function App() {
               }}
               onAddManualPath={handleAddManualPath}
               onRemoveSource={handleRemoveSource}
+              draftBatches={draftBatches.map((d) => d.view)}
+              onStageDraftBatch={handleStageDraftBatch}
+              onRemoveDraftBatch={handleRemoveDraftBatch}
+              onSubmitDraftBatch={(draftId) => {
+                void handleSubmitDraftBatch(draftId)
+              }}
               backend={backend}
               preflightBlocked={preflightBlocked}
               submitBlockerReason={submitBlockerReason}
               submitError={submitError}
+              batchErrors={batchErrors}
               submitting={submitting}
               onSubmitBatch={() => {
                 void handleSubmitBatch()
@@ -977,7 +1168,7 @@ export default function App() {
               onSubmitSingle={() => {
                 void handleSubmitSingle()
               }}
-              batch={batch}
+              batches={batches}
               progressByJobId={progressByJobId}
               controlsDisabled={!backend.connected}
               onPauseBatch={(id) => {

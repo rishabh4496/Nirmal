@@ -35,19 +35,19 @@ export type PresetModePanelProps = {
 const MODE_OPTIONS: Array<{ value: UpscaleMode; title: string; badge: string; desc: string }> = [
   {
     value: 'restore_only',
-    title: 'Demosaic-only',
+    title: 'Demosaic only',
     badge: 'restore_only',
     desc: 'Restore/demosaic only with upscale: null. Keeps source dimensions with segmented parts and graceful Stop.',
   },
   {
     value: 'upscale_only',
-    title: 'Standalone',
+    title: 'Upscale only',
     badge: 'upscale_only',
     desc: 'Upscale ordinary video without mosaic detection or restoration.',
   },
   {
     value: 'restore_then_upscale',
-    title: 'Restore + Upscale',
+    title: 'Demosaic + Upscale',
     badge: 'restore_then_upscale',
     desc: 'Run Nirmal restoration stages first, verify spans, then upscale the combined sequence.',
   },
@@ -285,7 +285,10 @@ export function PresetModePanel({
         <div className="nirmal-upscale-section">
           <div className="nirmal-upscale-label-row">
             <span id={`${baseId}-mode-label`} className="nirmal-upscale-label">
-              Workflow Mode
+              Batch Pipeline Mode
+            </span>
+            <span className="nirmal-upscale-help">
+              Every file in one batch inherits that batch&apos;s mode.
             </span>
           </div>
           <div
@@ -348,12 +351,13 @@ export function PresetModePanel({
               <code className="nirmal-upscale-mono">restore</code>, and{' '}
               <code className="nirmal-upscale-mono">verify</code> are recorded as{' '}
               <strong>skipped</strong> with reason:{' '}
-              <em>&ldquo;Standalone upscale mode — restoration not requested.&rdquo;</em>
+              <em>&ldquo;Upscale only mode — restoration not requested.&rdquo;</em>
+              {' '}Stage or submit another batch to run a different mode without affecting this batch.
             </p>
           ) : mode === 'restore_only' ? (
             <div className="nirmal-upscale-callout nirmal-upscale-callout-warning" role="status">
               <span className="nirmal-upscale-callout-title">
-                Demosaic-only mode (upscale: null) — restoration subset required
+                Demosaic only (upscale: null) — restoration subset required
               </span>
               <span>
                 <code className="nirmal-upscale-mono">restore_only</code> runs{' '}

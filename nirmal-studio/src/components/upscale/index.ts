@@ -12,6 +12,7 @@ export {
 } from './PresetModePanel.tsx';
 export {
   DEFAULT_SEGMENTATION_SETTINGS,
+  MODE_DISPLAY_LABELS,
   PRESET_FAMILY_MAP,
   STAGE_ORDER,
   createDefaultOutputSettings,
@@ -20,10 +21,12 @@ export {
   type BackendAvailability,
   type BatchItemState,
   type BatchItemView,
+  type BatchSettingsSnapshotView,
   type BatchSummaryView,
   type ColorPolicy,
   type DetailSynthesis,
   type DevicePolicy,
+  type DraftBatchView,
   type DraftSourceItem,
   type ModelDescriptorView,
   type OutputCodec,

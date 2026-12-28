@@ -293,7 +293,7 @@ export interface BatchSnapshot {
     mode: UpscaleMode
     profile_id: string | null
     restoration_settings: RestorationSettingsSubset | null
-    upscale: UpscaleSettings
+    upscale: UpscaleSettings | null
     output: OutputSettings
   }
 }
@@ -1897,4 +1897,113 @@ export function applyWsV2EventToBatch(
   const nextItems = [...batch.items]
   nextItems[idx] = updatedItem
   return { applied: true, lastSeq: nextSeq, batch: { ...batch, items: nextItems } }
+}
+
+/**
+ * Creates a deeply cloned, frozen `CreateBatchRequest` snapshot so later edits
+ * to the draft editor or sibling batches can never leak into this batch.
+ */
+export function freezeCreateBatchRequest(req: CreateBatchRequest): CreateBatchRequest {
+  const serialized = serializeCreateBatchRequest(req)
+  if (serialized.upscale !== null) {
+    Object.freeze(serialized.upscale.scale)
+    Object.freeze(serialized.upscale.device_ids)
+    Object.freeze(serialized.upscale.segmentation)
+    Object.freeze(serialized.upscale)
+  }
+  if (serialized.restoration_settings !== null) {
+    if (serialized.restoration_settings.lora_paths) {
+      Object.freeze(serialized.restoration_settings.lora_paths)
+    }
+    if (serialized.restoration_settings.device_ids) {
+      Object.freeze(serialized.restoration_settings.device_ids)
+    }
+    if (serialized.restoration_settings.tea_cache) {
+      Object.freeze(serialized.restoration_settings.tea_cache)
+    }
+    if (serialized.restoration_settings.verification) {
+      Object.freeze(serialized.restoration_settings.verification)
+    }
+    Object.freeze(serialized.restoration_settings)
+  }
+  Object.freeze(serialized.output)
+  serialized.sources.forEach((source) => Object.freeze(source))
+  Object.freeze(serialized.sources)
+  return Object.freeze(serialized)
+}
+
+export interface AppliedWsV2BatchesEventResult {
+  applied: boolean
+  lastSeq: number | null
+  batches: BatchSnapshot[]
+}
+
+/**
+ * Routes a durable WS v2 event strictly to the owning batch inside a
+ * multi-batch queue so events for one batch never mutate sibling batches.
+ */
+export function applyWsV2EventToBatches(
+  batches: BatchSnapshot[],
+  lastSeq: number | null,
+  event: WsV2Envelope<unknown>,
+): AppliedWsV2BatchesEventResult {
+  if (!isPlainObject(event) || event.protocol_version !== PROTOCOL_VERSION_V2) {
+    return { applied: false, lastSeq, batches }
+  }
+  if (typeof event.seq !== 'number' || !Number.isInteger(event.seq) || event.seq < 0) {
+    return { applied: false, lastSeq, batches }
+  }
+  if (lastSeq !== null && event.seq <= lastSeq) {
+    return { applied: false, lastSeq, batches }
+  }
+
+  const data = isPlainObject(event.data) ? event.data : null
+  if (!data) {
+    return { applied: false, lastSeq: event.seq, batches }
+  }
+
+  if (event.type === 'batch.snapshot') {
+    if (typeof data.batch_id !== 'string' || !Array.isArray(data.items)) {
+      return { applied: false, lastSeq: event.seq, batches }
+    }
+    const existingIdx = batches.findIndex((b) => b.batch_id === data.batch_id)
+    const existing = existingIdx >= 0 ? batches[existingIdx] : null
+    const res = applyWsV2EventToBatch(existing, lastSeq, event)
+    if (!res.applied || !res.batch) {
+      return { applied: false, lastSeq: res.lastSeq, batches }
+    }
+    const nextBatch: BatchSnapshot =
+      existing?.settings && !res.batch.settings
+        ? { ...res.batch, settings: existing.settings }
+        : res.batch
+    const nextBatches = [...batches]
+    if (existingIdx >= 0) {
+      nextBatches[existingIdx] = nextBatch
+    } else {
+      nextBatches.push(nextBatch)
+    }
+    return { applied: true, lastSeq: res.lastSeq, batches: nextBatches }
+  }
+
+  const targetBatchId = typeof data.batch_id === 'string' ? data.batch_id : null
+  const targetJobId =
+    typeof data.job_id === 'string' && data.job_id.length > 0 ? data.job_id : event.job_id
+  const targetIdx = batches.findIndex(
+    (b) =>
+      (targetBatchId !== null && b.batch_id === targetBatchId) ||
+      b.items.some((item) => item.job_id !== null && item.job_id === targetJobId),
+  )
+  if (targetIdx < 0) {
+    return { applied: false, lastSeq: event.seq, batches }
+  }
+
+  const target = batches[targetIdx]
+  const res = applyWsV2EventToBatch(target, lastSeq, event)
+  if (!res.applied || !res.batch) {
+    return { applied: false, lastSeq: res.lastSeq, batches }
+  }
+
+  const nextBatches = [...batches]
+  nextBatches[targetIdx] = res.batch
+  return { applied: true, lastSeq: res.lastSeq, batches: nextBatches }
 }
