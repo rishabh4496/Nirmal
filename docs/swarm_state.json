@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "last_checkpoint_sha": "0f94c77ad994d11e47de20c1786035de4c8d5bf4",
       "failover_active": false
     },
     {
@@ -118,7 +118,7 @@
       "agent_id": "BM-3-failover",
       "model": "codex/gpt-6-luna",
       "reasoning_effort": "xhigh",
-      "branch": "pending T3 worktree metadata",
+      "branch": "t3/bm-3-stage-2-scanner-and-muxer-failover",
       "status": "active",
       "last_checkpoint_sha": "6b7efdb4f5db1b97cd645f4853a5549743b7a65e",
       "failover_active": true,
@@ -130,7 +130,7 @@
       "reasoning_effort": "high",
       "branch": "t3/bm-5-stage-2-qa-gates",
       "role": "BM-5 Stage 2 QA and benchmark gate prep",
-      "status": "active",
+      "status": "waiting",
       "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Aa2824b32-934c-4851-8de7-1d862b5ef1c9"
@@ -141,10 +141,87 @@
       "reasoning_effort": "high",
       "branch": "t3/bm-4-studio-stage-5-design-prep",
       "role": "BM-4 Stage 5 Studio design prep (not implementation)",
-      "status": "active",
+      "status": "waiting",
       "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Abad20b04-ba4e-4dac-a56a-6653182e463c"
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3A736df043-a10c-4f13-a14b-fe870eed490d%3Adelegate-task%3Abm4-design-worker-a-visualizer-20261229",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/worker-a-visualizer-cuda-auto-pause",
+      "role": "BM-4 co-worker A: visualizer and CUDA auto-pause design",
+      "status": "active",
+      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3A736df043-a10c-4f13-a14b-fe870eed490d%3Adelegate-task%3Abm4-design-worker-a-visualizer-20261229"
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3A736df043-a10c-4f13-a14b-fe870eed490d%3Adelegate-task%3Abm4-design-worker-b-timeline-player-20261229",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/worker-b-timeline-roi-brush-player",
+      "role": "BM-4 co-worker B: timeline, ROI brush, and player design",
+      "status": "active",
+      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3A736df043-a10c-4f13-a14b-fe870eed490d%3Adelegate-task%3Abm4-design-worker-b-timeline-player-20261229"
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Af93f1d77-0741-4a16-b511-e4b8cc9b615a%3Adelegate-task%3Abm5-stage2-worker-a-scan-continuity-v1",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/stage-2-scan-continuity-qa-worker-a",
+      "role": "BM-5 co-worker A: Stage 2 scan continuity QA",
+      "status": "active",
+      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Af93f1d77-0741-4a16-b511-e4b8cc9b615a%3Adelegate-task%3Abm5-stage2-worker-a-scan-continuity-v1"
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Af93f1d77-0741-4a16-b511-e4b8cc9b615a%3Adelegate-task%3Abm5-stage2-worker-b-mux-av-v1",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/stage-2-mux-and-a-v-verification-design",
+      "role": "BM-5 co-worker B: mux and A/V QA design",
+      "status": "active",
+      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Af93f1d77-0741-4a16-b511-e4b8cc9b615a%3Adelegate-task%3Abm5-stage2-worker-b-mux-av-v1"
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A0c9afd0c-6c5e-4133-b6be-d4964f0f01aa",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/stage-2-span-continuity-review",
+      "role": "Stage 2 independent span continuity reviewer",
+      "status": "active",
+      "last_checkpoint_sha": "0f94c77ad994d11e47de20c1786035de4c8d5bf4",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A0c9afd0c-6c5e-4133-b6be-d4964f0f01aa"
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A70fa736f-1c28-4751-9f78-9ed110f22311",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/stage-2-packet-and-a-v-sync-review",
+      "role": "Stage 2 independent packet and A/V sync reviewer",
+      "status": "active",
+      "last_checkpoint_sha": "0f94c77ad994d11e47de20c1786035de4c8d5bf4",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A70fa736f-1c28-4751-9f78-9ed110f22311"
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A4236eed1-444b-48f0-a10d-084f699faadd",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/stage-2-backend-api-audit",
+      "role": "Stage 2 independent installed backend API auditor",
+      "status": "active",
+      "last_checkpoint_sha": "0f94c77ad994d11e47de20c1786035de4c8d5bf4",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A4236eed1-444b-48f0-a10d-084f699faadd"
     }
   ],
   "failovers": [
