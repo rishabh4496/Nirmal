@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "pending stage-1 checkpoint",
+      "last_checkpoint_sha": "a4c167b",
       "failover_active": false
     },
     {
