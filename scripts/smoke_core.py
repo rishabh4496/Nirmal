@@ -1,0 +1,297 @@
+"""End-to-end smoke check of the real Nirmal core over real HTTP and WebSocket.
+
+Starts ``python -m nirmal.api.server`` as Tauri would, drives it from outside, and
+restarts it on the same database to prove persistence. It performs no inference:
+the input is a placeholder file and the job is expected to stay queued.
+
+Usage: .venv\\Scripts\\python scripts\\smoke_core.py   (exit code 0 = all passed)
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import connect
+
+READY = "NIRMAL_READY "
+failures: list[str] = []
+passed = 0
+
+
+def check(name: str, ok: bool, detail: object = "") -> None:
+    global passed
+    if ok:
+        passed += 1
+    else:
+        failures.append(name)
+    print(f"{'PASS' if ok else 'FAIL'}  {name}" + ("" if ok else f"  -> {detail!r}"))
+
+
+class Core:
+    """One server process, with both output streams captured in full."""
+
+    def __init__(self, data_dir: Path, token: str) -> None:
+        self.token = token
+        env = dict(os.environ, NIRMAL_SESSION_TOKEN=token)
+        for name in ("KUKKIRI_WEIGHTS_ROOT", "NIRMAL_WEIGHTS_ROOTS", "NIRMAL_ALLOWED_ORIGIN"):
+            env.pop(name, None)
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "nirmal.api.server", "--host", "127.0.0.1", "--port", "0",
+             "--protocol-version", "1", "--data-dir", str(data_dir)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env,
+        )
+        self.stdout: list[str] = []
+        self.stderr: list[str] = []
+        self._ready = threading.Event()
+        self._readers = [
+            threading.Thread(target=self._read, args=(self.proc.stdout, self.stdout), daemon=True),
+            threading.Thread(target=self._read, args=(self.proc.stderr, self.stderr), daemon=True),
+        ]
+        for reader in self._readers:
+            reader.start()
+        if not self._ready.wait(20) or not self.stdout:
+            self.proc.kill()
+            raise SystemExit("server gave no ready line:\n" + "".join(self.stderr))
+        self.ready_line = self.stdout[0].rstrip("\r\n")
+        self.ready = json.loads(self.ready_line.removeprefix(READY))
+        self.port = self.ready["port"]
+
+    def _read(self, stream, sink: list[str]) -> None:
+        for line in stream:
+            sink.append(line)
+            if sink is self.stdout:
+                self._ready.set()
+        self._ready.set()
+
+    def request(self, method: str, path: str, body: object = None, *, raw: bytes | None = None,
+                headers: dict[str, str] | None = None, auth: bool = True) -> tuple[int, object]:
+        send = {"Content-Type": "application/json"}
+        if auth:
+            send["Authorization"] = f"Bearer {self.token}"
+        send.update(headers or {})
+        data = raw if raw is not None else None if body is None else json.dumps(body).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            conn.request(method, "/api/v1" + path, body=data, headers=send)
+            response = conn.getresponse()
+            content = response.read()
+            return response.status, json.loads(content) if content else None
+        finally:
+            conn.close()
+
+    def websocket(self, token: str | None = None):
+        ws = connect(f"ws://127.0.0.1:{self.port}/api/v1/events", open_timeout=10, proxy=None)
+        ws.send(json.dumps({"type": "auth", "protocol_version": 1, "token": token or self.token}))
+        return ws
+
+    def shutdown(self) -> tuple[int, int | None, float]:
+        started = time.monotonic()
+        status, _ = self.request("POST", "/shutdown")
+        try:
+            code = self.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            code = None
+        for reader in self._readers:
+            reader.join(5)
+        return status, code, time.monotonic() - started
+
+
+def receive_until(ws, wanted: str, seconds: float = 10) -> list[dict]:
+    """Collect messages up to and including the first of type ``wanted``."""
+    got, deadline = [], time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            got.append(json.loads(ws.recv(timeout=max(0.01, deadline - time.monotonic()))))
+        except TimeoutError:
+            break
+        if got[-1].get("type") == wanted:
+            break
+    return got
+
+
+def is_error(result: tuple[int, object], status: int, code: str | None = None) -> bool:
+    got, body = result
+    error = body.get("error") if isinstance(body, dict) else None
+    return (got == status and isinstance(error, dict)
+            and set(error) == {"code", "message", "retryable", "details"}
+            and (code is None or error["code"] == code))
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="nirmal-smoke-") as tmp:
+        root = Path(tmp)
+        source = root / "source.mkv"
+        source.write_bytes(b"placeholder, not a video")
+        output_root = root / "out"
+        output_root.mkdir()
+        weights_root = root / "weights"
+        weights_root.mkdir()
+        data_dir = root / "data"
+        token = secrets.token_urlsafe(32)
+
+        def job(**overrides) -> dict:
+            return {
+                "input": str(source), "output": str(output_root / "restored.mkv"),
+                "selection": {"kind": "range", "start": "00:00:01.000", "end": "00:00:02.000"},
+                "profile_id": None,
+                "settings": {"weights_root": str(weights_root), "output_root": str(output_root)},
+                **overrides,
+            }
+
+        core = Core(data_dir, token)
+        try:
+            check("ready line is well formed",
+                  core.ready_line.startswith(READY)
+                  and set(core.ready) == {"type", "protocol_version", "port", "session_id"}
+                  and core.ready["type"] == "nirmal.server.ready" and core.ready["protocol_version"] == 1
+                  and 1 <= core.port <= 65535 and uuid.UUID(core.ready["session_id"]).version == 4,
+                  core.ready_line)
+
+            # Authentication and local-endpoint checks.
+            status, health = core.request("GET", "/health")
+            check("authenticated health", status == 200 and health == {
+                "protocol_version": 1, "session_id": core.ready["session_id"],
+                "state": "ready", "core_version": "0.1.0"}, (status, health))
+            check("missing bearer is 401", is_error(core.request("GET", "/health", auth=False), 401))
+            check("wrong bearer is 401", is_error(core.request(
+                "GET", "/health", headers={"Authorization": "Bearer " + "x" * 43}), 401))
+            check("unknown path without bearer is 401", is_error(core.request("GET", "/nope", auth=False), 401))
+            check("unknown path is 404", is_error(core.request("GET", "/nope"), 404))
+            rebind = core.request("GET", "/health", headers={"Host": "evil.example"})
+            check("foreign Host is rejected", 400 <= rebind[0] < 500 and is_error(rebind, rebind[0]), rebind)
+            origin = core.request("GET", "/health", headers={"Origin": "https://evil.example"})
+            check("foreign Origin is rejected", 400 <= origin[0] < 500 and is_error(origin, origin[0]), origin)
+
+            # Observed capabilities and registry.
+            status, caps = core.request("GET", "/capabilities")
+            check("capabilities respond", status == 200 and isinstance(caps, dict), (status, caps))
+            print("      capabilities:", json.dumps(caps)[:1500])
+            status, models = core.request("GET", "/models")
+            listed = models.get("models") if isinstance(models, dict) else models
+            check("model registry lists RFC ids", status == 200 and
+                  {"kiyo-ltx-v1.2", "open-jasna-ltx", "seedvr2-3b", "flashvsr-plus", "ltx-2.5-ic-loras", "kiyo-v4"}
+                  <= {m["model_id"] for m in listed}, (status, models))
+            check("no model claims verification without weights",
+                  not any(m.get("verification_state") == "verified" for m in listed), listed)
+            secret = "hf_" + secrets.token_hex(16)
+            check("credential set", core.request("PUT", "/credentials/huggingface", {"token": secret})
+                  == (200, {"configured": True}))
+            check("credential cleared", core.request("DELETE", "/credentials/huggingface")
+                  == (200, {"configured": False}))
+            check("download has no side effect",
+                  is_error(core.request("POST", "/models/kiyo-v4/download"), 409))
+
+            # Validation: each failure must leave no job row behind.
+            check("malformed JSON is 400", is_error(core.request("POST", "/jobs", raw=b"{nope"), 400, "validation_error"))
+            check("unknown field is 400", is_error(core.request("POST", "/jobs", job(extra=1)), 400, "validation_error"))
+            check("missing input is 400", is_error(core.request("POST", "/jobs", job(input=str(root / "no.mkv"))), 400))
+            check("output colliding with input is 400", is_error(core.request("POST", "/jobs", job(output=str(source))), 400))
+            check("inverted range is 400", is_error(core.request("POST", "/jobs", job(
+                selection={"kind": "range", "start": "00:00:02.000", "end": "00:00:01.000"})), 400))
+            settings = job()["settings"]
+            check("string for a number is 400", is_error(core.request(
+                "POST", "/jobs", job(settings={**settings, "ltx_strength": "1.05"})), 400))
+            check("wrong LTX window is 400", is_error(core.request(
+                "POST", "/jobs", job(settings={**settings, "ltx_window_frames": 121})), 400))
+            check("memory cap above 90 is 400", is_error(core.request(
+                "POST", "/jobs", job(settings={**settings, "gpu_memory_cap_percent": 91})), 400))
+            with sqlite3.connect(next(data_dir.glob("*.db*"))) as db:
+                rows = db.execute("SELECT count(*) FROM jobs").fetchone()[0]
+            db.close()
+            check("rejected requests stored nothing", rows == 0, rows)
+
+            # Real job, controls and spans.
+            status, created = core.request("POST", "/jobs", job())
+            check("job is queued", status == 202 and set(created) == {"job_id", "state", "created_at", "event_cursor"}
+                  and created["state"] == "queued" and created["event_cursor"] == 0, (status, created))
+            job_id = created["job_id"]
+            status, snapshot = core.request("GET", f"/jobs/{job_id}")
+            effective = snapshot["request"]["settings"]
+            check("effective defaults are snapshotted", status == 200 and effective["ltx_window_frames"] == 96
+                  and effective["ltx_overlap_frames"] == 12 and effective["gap_bridge_frames"] == 18, snapshot)
+            check("unknown job is 404", is_error(core.request("GET", f"/jobs/{uuid.uuid4()}"), 404))
+            check("pausing a queued job is 409", is_error(core.request("POST", f"/jobs/{job_id}/pause"), 409))
+            status, spans = core.request("GET", f"/jobs/{job_id}/spans")
+            check("span manifest is empty before scan", status == 200 and spans["spans"] == [], (status, spans))
+            check("patching an unknown span is 404", is_error(core.request(
+                "PATCH", f"/jobs/{job_id}/spans/{uuid.uuid4()}",
+                {"expected_revision": spans["revision"], "enabled": False}), 404))
+
+            # WebSocket authentication, live delivery, then replay.
+            for label, bad in (("wrong token", "x" * 43),):
+                with core.websocket(bad) as ws:
+                    try:
+                        ws.recv(timeout=10)
+                        code = None
+                    except ConnectionClosed as exc:
+                        code = exc.rcvd.code if exc.rcvd else None
+                check(f"WebSocket {label} closes 1008", code == 1008, code)
+            with core.websocket() as ws:
+                hello = json.loads(ws.recv(timeout=10))
+                check("WebSocket auth.ok", hello == {"type": "auth.ok", "session_id": core.ready["session_id"]}, hello)
+                ws.send(json.dumps({"type": "subscribe", "job_ids": [job_id], "after_seq": 0}))
+                first = receive_until(ws, "job.snapshot")
+                check("subscribe sends a snapshot", bool(first) and first[-1]["type"] == "job.snapshot", first)
+                status, cancelled = core.request("POST", f"/jobs/{job_id}/cancel")
+                check("cancel is accepted", status == 202, (status, cancelled))
+                live = receive_until(ws, "job.cancelled")
+                seqs = [e["seq"] for e in live]
+                check("live events arrive in order", bool(live) and live[-1]["type"] == "job.cancelled"
+                      and seqs == sorted(set(seqs)), live)
+            status, again = core.request("POST", f"/jobs/{job_id}/cancel")
+            check("repeated cancel is 200", status == 200 and again["state"] == "cancelled", (status, again))
+            with core.websocket() as ws:
+                ws.recv(timeout=10)
+                ws.send(json.dumps({"type": "subscribe", "job_ids": [job_id], "after_seq": 0}))
+                replay = [e for e in receive_until(ws, "job.cancelled") if e["type"] != "job.snapshot"]
+                check("reconnect replays the same durable events",
+                      replay == [e for e in live if e["type"] != "job.snapshot"], (live, replay))
+
+            survivor = core.request("POST", "/jobs", job(output=str(output_root / "second.mkv")))[1]["job_id"]
+            with core.websocket() as ws:  # an open socket must not block shutdown
+                ws.recv(timeout=10)
+                status, code, seconds = core.shutdown()
+            check("shutdown is clean and under 5 s", status == 202 and code == 0 and seconds < 5, (status, code, seconds))
+            print(f"      shutdown took {seconds:.2f}s")
+            check("stdout held exactly one line", len(core.stdout) == 1, core.stdout)
+        finally:
+            if core.proc.poll() is None:
+                core.proc.kill()
+
+        second = Core(data_dir, secrets.token_urlsafe(32))
+        try:
+            check("jobs survive a restart",
+                  second.request("GET", f"/jobs/{job_id}")[1]["state"] == "cancelled"
+                  and second.request("GET", f"/jobs/{survivor}")[1]["state"] == "queued")
+            check("restart issues a new session", second.ready["session_id"] != core.ready["session_id"])
+            check("previous token no longer works", is_error(second.request(
+                "GET", "/health", headers={"Authorization": f"Bearer {token}"}), 401))
+            second.shutdown()
+        finally:
+            if second.proc.poll() is None:
+                second.proc.kill()
+
+        stored = b"".join(p.read_bytes() for p in data_dir.rglob("*") if p.is_file())
+        logs = "".join(core.stdout + core.stderr + second.stdout + second.stderr)
+        for label, value in (("session token", token), ("restart token", second.token), ("Hugging Face token", secret)):
+            check(f"{label} is in neither logs nor data files", value not in logs and value.encode() not in stored)
+
+    print(f"\n{passed} passed, {len(failures)} failed" + (": " + "; ".join(failures) if failures else ""))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
