@@ -1,0 +1,119 @@
+"""Local filesystem validation kept outside the request models."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import string
+import tempfile
+import ctypes
+from pathlib import Path, PureWindowsPath
+
+from .errors import PrerequisiteUnavailableError, ValidationFailure
+from .models import JobCreateRequest
+
+
+def _local_absolute(value: str) -> bool:
+    return (
+        bool(value)
+        and not value.startswith(("\\\\", "//"))
+        and not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value)
+        and (PureWindowsPath(value).is_absolute() or Path(value).is_absolute())
+    )
+
+
+def _fail(field: str, message: str) -> None:
+    raise ValidationFailure(message, details={"field": field})
+
+
+def _readable_file(value: str, field: str) -> Path:
+    if not _local_absolute(value):
+        _fail(field, "Path must be an absolute local path")
+    path = Path(value)
+    try:
+        if not path.is_file():
+            _fail(field, "Path must be an existing readable local file")
+        with path.open("rb") as handle:
+            handle.read(1)
+    except ValidationFailure:
+        raise
+    except OSError as exc:
+        _fail(field, f"Path must be an existing readable local file: {exc}")
+    return path
+
+
+def _canonical(path: Path) -> str:
+    try:
+        return os.path.normcase(str(path.resolve(strict=False))).casefold()
+    except OSError:
+        return os.path.normcase(os.path.abspath(str(path))).casefold()
+
+
+def validate_job_paths(request: JobCreateRequest) -> None:
+    """Validate local input/output, configured directories, and LoRA files.
+
+    The output directory itself may not exist yet. No path is created or modified.
+    """
+    input_path = _readable_file(request.input, "input")
+    if not _local_absolute(request.output):
+        _fail("output", "Output must be an absolute local path")
+    output_path = Path(request.output)
+    collision = _canonical(input_path) == _canonical(output_path)
+    if not collision and output_path.exists():
+        try:
+            collision = os.path.samefile(input_path, output_path)
+        except OSError:
+            collision = False
+    if collision:
+        _fail("output", "Output path must not collide with input")
+
+    for field in ("weights_root", "output_root"):
+        value = getattr(request.settings, field)
+        if not _local_absolute(value):
+            _fail(f"settings.{field}", "Directory must be an absolute local path")
+    if request.settings.temp_root is not None and not _local_absolute(request.settings.temp_root):
+        _fail("settings.temp_root", "Directory must be an absolute local path or null")
+    for index, value in enumerate(request.settings.lora_paths):
+        _readable_file(value, f"settings.lora_paths.{index}")
+
+
+def resolve_temp_root() -> str:
+    """Choose a writable fixed local volume outside the Windows system drive."""
+    if os.name != "nt":
+        return str(Path(tempfile.gettempdir()).resolve() / "nirmal-temp")
+
+    system_drive = PureWindowsPath(os.environ.get("SystemDrive", Path.home().drive)).drive.upper()
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        drive_mask = int(kernel32.GetLogicalDrives())
+        get_drive_type = kernel32.GetDriveTypeW
+        get_drive_type.argtypes = [ctypes.c_wchar_p]
+        get_drive_type.restype = ctypes.c_uint
+    except (AttributeError, OSError) as exc:
+        raise PrerequisiteUnavailableError(
+            "Unable to inspect local volumes for a temporary directory",
+            details={"field": "settings.temp_root"},
+        ) from exc
+
+    candidates: list[tuple[int, str]] = []
+    for index, letter in enumerate(string.ascii_uppercase):
+        if not drive_mask & (1 << index):
+            continue
+        drive = f"{letter}:"
+        root = f"{drive}\\"
+        if drive == system_drive or get_drive_type(root) != 3:  # DRIVE_FIXED
+            continue
+        try:
+            free_bytes = shutil.disk_usage(root).free
+        except OSError:
+            continue
+        if free_bytes > 0:
+            candidates.append((free_bytes, root))
+    if not candidates:
+        raise PrerequisiteUnavailableError(
+            "No non-system fixed local volume is available for temporary files",
+            details={"field": "settings.temp_root"},
+        )
+    _, root = max(candidates)
+    return str(Path(root) / "NirmalTemp")
