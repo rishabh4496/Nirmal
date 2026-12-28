@@ -1,4 +1,4 @@
-﻿# Stage 0 preflight and audit status
+# Stage 0 preflight and audit status
 
 Date: 2026-12-28
 Host: Windows 11 x64; workspace `F:\Nirmal`
@@ -10,7 +10,7 @@ Host: Windows 11 x64; workspace `F:\Nirmal`
 | Python | `Python 3.12.10`, installed at `C:\Users\rishr\AppData\Local\Programs\Python\Python312\python.exe`; Nirmal `.venv` created from it | Pass |
 | uv | `uv 0.14.0`, installed at `C:\Users\rishr\AppData\Local\Microsoft\WinGet\Packages\astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe\uv.exe` | Pass; explicit path is used by this live T3 process |
 | GPU | NVIDIA RTX 4070; `nvidia-smi` available | Pass; RTX 3060 is not enumerated on this host |
-| CUDA compiler | `nvcc` 12.1 was found initially | In progress: CUDA 13.0 compiler/runtime installation was started from NVIDIA's winget package using its documented subpackage names |
+| CUDA compiler/runtime | `nvcc` 13.0.88 at `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\nvcc.exe`; `cudart64_13.dll` is installed under `bin\x64` | Pass |
 | FFmpeg | `ffmpeg` and `ffprobe` available from `D:\ffmpeg\bin` | Pass |
 | Node/npm | Node `v26.15.1`, npm `11.21.3` | Pass |
 | Rust/Cargo | `rustc 1.101.0`, `cargo 1.101.0` | Pass |
@@ -30,4 +30,4 @@ The source and installed layout audit is recorded in `kukkiri_architecture_audit
 
 ## Stage gate
 
-Stage 0 is in progress until CUDA 13.0 compiler/runtime verification and the audit/RFC checkpoint commit complete. Current machine inventory and tool outputs are recorded above; no build or inference result is claimed here.
+Stage 0 passed on 2026-12-28: the private repository and initial push are verified; Python/uv and the isolated Python 3.12 environment are present; Node, Rust/Cargo, FFmpeg, CUDA 13.0 compiler/runtime, NVIDIA GPU, GitHub auth, REA registration, and the source/installed Kukkiri audit are recorded above. REA optional native-provider warnings remain informational for this Codex client. Python package installation and all later build/test gates are tracked separately; no inference or build result is claimed here.
