@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -22,7 +23,7 @@ class MuxStrategy(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class MuxSegment:
-    """Observed evidence for one independently decodable video segment."""
+    """Observed evidence for one independent segment and its source-copy role."""
 
     path: str
     start_frame: int
@@ -33,6 +34,7 @@ class MuxSegment:
     codec_signature_sha256: str | None
     starts_with_keyframe: bool
     closed_gop_verified: bool = False
+    source_passthrough: bool = True
 
     @property
     def frame_count(self) -> int:
@@ -49,13 +51,13 @@ class MuxAssessment:
         return self.strategy is MuxStrategy.STREAM_COPY_CONCAT
 
 
-def _stream_start_time(stream) -> Fraction | None:
-    if stream.start_pts is None or stream.time_base is None:
-        return None
-    return stream.start_pts * stream.time_base
-
-
-def probe_mux_segment(path: str | Path, *, start_frame: int, end_frame: int) -> MuxSegment:
+def probe_mux_segment(
+    path: str | Path,
+    *,
+    start_frame: int,
+    end_frame: int,
+    source_passthrough: bool = True,
+) -> MuxSegment:
     """Measure a segment's actual keyframe, timestamps, codec and frame count."""
 
     if start_frame < 0 or end_frame < start_frame:
@@ -74,10 +76,84 @@ def probe_mux_segment(path: str | Path, *, start_frame: int, end_frame: int) -> 
         time_base=measured.time_base,
         codec_signature_sha256=measured.video_stream.codec_signature_sha256,
         starts_with_keyframe=measured.frame_stamps[0].key_frame,
-        # ffprobe's decoded-frame key_frame flag does not prove an IDR/closed-GOP
-        # boundary. Keep copy concat blocked until packet/bitstream evidence exists.
-        closed_gop_verified=False,
+        closed_gop_verified=_has_independent_random_access_start(path, measured.video_stream.codec_name),
+        source_passthrough=source_passthrough,
     )
+
+
+def _annex_b_nal_types(payload: bytes, *, hevc: bool) -> tuple[int, ...]:
+    starts: list[tuple[int, int]] = []
+    index = 0
+    while index + 3 <= len(payload):
+        if payload[index:index + 4] == b"\x00\x00\x00\x01":
+            starts.append((index, 4))
+            index += 4
+        elif payload[index:index + 3] == b"\x00\x00\x01":
+            starts.append((index, 3))
+            index += 3
+        else:
+            index += 1
+    return tuple(
+        ((payload[start + size] >> 1) & 0x3F) if hevc else (payload[start + size] & 0x1F)
+        for (start, size), (next_start, _) in zip(starts, (*starts[1:], (len(payload), 0)))
+        if start + size < next_start
+    )
+
+
+def _length_prefixed_nal_types(payload: bytes, length_size: int, *, hevc: bool) -> tuple[int, ...]:
+    types: list[int] = []
+    offset = 0
+    while offset + length_size <= len(payload):
+        size = int.from_bytes(payload[offset:offset + length_size], "big")
+        offset += length_size
+        if size <= 0 or offset + size > len(payload):
+            return ()
+        first_byte = payload[offset]
+        types.append((first_byte >> 1) & 0x3F if hevc else first_byte & 0x1F)
+        offset += size
+    return tuple(types) if offset == len(payload) else ()
+
+
+def _has_independent_random_access_start(path: str | Path, codec_name: str | None) -> bool:
+    """Require an actual H.264 IDR or HEVC BLA/IDR packet at the segment start.
+
+    A decoded-frame keyframe flag alone can also describe an open-GOP recovery
+    point. Unsupported codecs and missing PyAV remain ineligible for packet copy.
+    """
+
+    codec = (codec_name or "").casefold()
+    if codec not in {"h264", "hevc", "h265"}:
+        return False
+    try:
+        import av
+
+        with av.open(str(Path(path).resolve(strict=True))) as container:
+            stream = next((item for item in container.streams if item.type == "video"), None)
+            if stream is None:
+                return False
+            extradata = bytes(stream.codec_context.extradata or b"")
+            for packet in container.demux(stream):
+                if packet.size <= 0:
+                    continue
+                if not packet.is_keyframe:
+                    return False
+                payload = bytes(packet)
+                is_hevc = codec in {"hevc", "h265"}
+                if is_hevc and len(extradata) > 21 and extradata[0] == 1:
+                    nal_types = _length_prefixed_nal_types(payload, (extradata[21] & 0x03) + 1, hevc=True)
+                elif not is_hevc and len(extradata) > 4 and extradata[0] == 1:
+                    nal_types = _length_prefixed_nal_types(payload, (extradata[4] & 0x03) + 1, hevc=False)
+                else:
+                    nal_types = _annex_b_nal_types(payload, hevc=is_hevc)
+                safe_types = {16, 17, 18, 19, 20} if is_hevc else {5}
+                return any(nal_type in safe_types for nal_type in nal_types)
+    except (ImportError, OSError, ValueError, StopIteration):
+        return False
+    except Exception:
+        # Codec parsing is evidence-gated; an unrecognized packet never becomes a
+        # packet-copy approval based on an optimistic fallback.
+        return False
+    return False
 
 
 def assess_copy_concat(source: MediaProbe, segments: Iterable[MuxSegment]) -> MuxAssessment:
@@ -141,21 +217,6 @@ def assess_copy_concat(source: MediaProbe, segments: Iterable[MuxSegment]) -> Mu
             if segment.last_pts * segment.time_base != expected_last:
                 reasons.append(f"segment_{segment.start_frame}_last_pts_does_not_match_source")
 
-    # The concat demuxer restarts the video timeline at zero. Reusing source side
-    # streams is proven safe only when their declared starts share the source video's
-    # first display time, so no hidden per-input timestamp offset must be guessed.
-    if source.frame_stamps:
-        video_start = source.frame_stamps[0].display_time
-        if video_start is None:
-            reasons.append("source_video_start_time_unavailable")
-        else:
-            for stream in source.streams:
-                if stream.codec_type == "video":
-                    continue
-                stream_start = _stream_start_time(stream)
-                if stream_start is None or stream_start != video_start:
-                    reasons.append(f"stream_{stream.index}_start_offset_not_proven_for_concat")
-
     unique_reasons = tuple(dict.fromkeys(reasons))
     if unique_reasons:
         return MuxAssessment(MuxStrategy.FULL_STREAM_NVDEC_NVENC, unique_reasons)
@@ -163,7 +224,11 @@ def assess_copy_concat(source: MediaProbe, segments: Iterable[MuxSegment]) -> Mu
 
 
 def verify_full_timeline_video(source: MediaProbe, composed: MediaProbe) -> tuple[str, ...]:
-    """Check a full-timeline Stage 3 render before the NVENC fallback consumes it."""
+    """Check a full-timeline render while allowing one shared timestamp rebase.
+
+    Containers and encoders can quantize or rebase the first timestamp. The same
+    offset must apply to every decoded frame; cadence changes still fail.
+    """
 
     reasons: list[str] = []
     if source.frame_count != composed.frame_count:
@@ -171,13 +236,20 @@ def verify_full_timeline_video(source: MediaProbe, composed: MediaProbe) -> tupl
     if len(source.frame_stamps) != len(composed.frame_stamps):
         reasons.append("composed_video_timestamp_count_differs_from_source")
     else:
-        for frame_index, (expected, actual) in enumerate(zip(source.frame_stamps, composed.frame_stamps)):
-            if expected.display_time is None or actual.display_time is None:
-                reasons.append("composed_video_has_missing_frame_timestamps")
-                break
-            if expected.display_time != actual.display_time:
-                reasons.append(f"composed_video_timestamp_mismatch_at_frame_{frame_index}")
-                break
+        source_start = source.frame_stamps[0].display_time if source.frame_stamps else None
+        composed_start = composed.frame_stamps[0].display_time if composed.frame_stamps else None
+        if source_start is None or composed_start is None:
+            reasons.append("source_or_composed_video_start_time_unavailable")
+        else:
+            common_shift = composed_start - source_start
+            tick = composed.time_base or Fraction(0, 1)
+            for frame_index, (expected, actual) in enumerate(zip(source.frame_stamps, composed.frame_stamps)):
+                if expected.display_time is None or actual.display_time is None:
+                    reasons.append("composed_video_has_missing_frame_timestamps")
+                    break
+                if abs(expected.display_time + common_shift - actual.display_time) > tick:
+                    reasons.append(f"composed_video_timestamp_mismatch_at_frame_{frame_index}")
+                    break
     if source.variable_frame_rate != composed.variable_frame_rate:
         reasons.append("composed_video_frame_cadence_differs_from_source")
     return tuple(dict.fromkeys(reasons))
@@ -220,7 +292,7 @@ def build_stream_copy_command(
         raise FileExistsError(str(output_path))
     return [
         _ffmpeg_executable(ffmpeg_path),
-        "-hide_banner", "-nostdin", "-xerror", "-n",
+        "-hide_banner", "-nostdin", "-xerror", "-n", "-copyts",
         "-f", "concat", "-safe", "0", "-i", str(concat_manifest_path),
         "-i", str(Path(source_path).resolve(strict=True)),
         "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?",
@@ -262,7 +334,7 @@ def build_full_stream_nvenc_command(
         "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?",
         "-map_metadata", "1", "-map_chapters", "1",
         "-c:v", encoders[output_codec], "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0",
-        "-fps_mode:v", "passthrough", "-c:a", "copy", "-c:s", "copy",
+        "-fps_mode:v", "passthrough", "-enc_time_base:v", "-1", "-c:a", "copy", "-c:s", "copy",
         str(output),
     ]
 
@@ -273,6 +345,7 @@ class _StreamTimeline:
     codec_type: str
     time_base: Fraction
     packets: tuple[tuple[int | None, int | None, int | None], ...]
+    packet_hashes: tuple[str | None, ...]
     frame_pts: tuple[int, ...]
     audio_frames: tuple[tuple[int, int], ...]
     sample_rate: int | None
@@ -289,8 +362,9 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
     command = [
         _ffprobe_executable(ffprobe_path), "-v", "error", "-show_streams", "-show_packets", "-show_frames",
         "-show_entries",
-        "stream=index,codec_type,time_base,sample_rate:packet=stream_index,pts,dts,duration:"
+        "stream=index,codec_type,time_base,sample_rate:packet=stream_index,pts,dts,duration,data_hash:"
         "frame=stream_index,media_type,best_effort_timestamp,pkt_pts,nb_samples",
+        "-show_data_hash", "sha256",
         "-of", "json", str(Path(path).resolve(strict=True)),
     ]
     try:
@@ -310,7 +384,7 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
         streams[index] = {
             "type": str(raw.get("codec_type", "unknown")), "time_base": time_base,
             "sample_rate": int(raw["sample_rate"]) if raw.get("sample_rate") else None,
-            "packets": [], "frames": [], "audio_frames": [],
+            "packets": [], "packet_hashes": [], "frames": [], "audio_frames": [],
         }
     packet_records = payload.get("packets")
     frame_records = payload.get("frames")
@@ -324,6 +398,8 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
                 value = packet.get(key)
                 return None if value in (None, "N/A") else int(value)
             streams[index]["packets"].append((optional_int("pts"), optional_int("dts"), optional_int("duration")))
+            data_hash = packet.get("data_hash")
+            streams[index]["packet_hashes"].append(str(data_hash) if data_hash is not None else None)
     for frame in frame_records or []:
         index = frame.get("stream_index")
         if index in streams and frame.get("media_type") in {"video", "audio"}:
@@ -343,6 +419,7 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
             codec_type=str(info["type"]),
             time_base=info["time_base"],
             packets=tuple(info["packets"]),
+            packet_hashes=tuple(info["packet_hashes"]),
             frame_pts=tuple(info["frames"]),
             audio_frames=tuple(info["audio_frames"]),
             sample_rate=info["sample_rate"],
@@ -357,11 +434,13 @@ def verify_full_stream_output(
     output_path: str | Path,
     ffprobe_path: str | None = None,
 ) -> tuple[str, ...]:
-    """Verify re-encoded video timing, copied side-stream packets, and A/V offset.
+    """Verify re-encoded video timing, copied side-stream content, and A/V offset.
 
     Comparisons use exact rational seconds (`timestamp * stream time_base`). The
     output's one-tick clock is the explicit quantization allowance; source streams
-    are never independently rebased to zero for the A/V-offset check.
+    are never independently rebased to zero for the A/V-offset check. Audio is
+    compared as decoded sample frames because TS-to-Matroska remuxing removes ADTS
+    transport headers while retaining the exact AAC access units.
     """
 
     source = _probe_stream_timelines(source_path, ffprobe_path=ffprobe_path)
@@ -402,12 +481,27 @@ def verify_full_stream_output(
             if len(original.packets) != len(rendered.packets):
                 reasons.append(f"output_{codec_type}_{ordinal}_packet_count_differs_from_source")
                 continue
+            if codec_type == "subtitle" and original.packet_hashes != rendered.packet_hashes:
+                reasons.append(f"output_{codec_type}_{ordinal}_packet_payloads_differ_from_source")
             if codec_type == "audio":
                 if len(original.audio_frames) != len(rendered.audio_frames):
                     reasons.append(f"output_audio_{ordinal}_decoded_frame_count_differs_from_source")
                 elif original.sample_rate != rendered.sample_rate:
                     reasons.append(f"output_audio_{ordinal}_sample_rate_differs_from_source")
                 else:
+                    try:
+                        source_samples = _decoded_audio_frame_hashes(source_path, original.index)
+                        output_samples = _decoded_audio_frame_hashes(output_path, rendered.index)
+                    except ImportError:
+                        reasons.append("PyAV is required to verify copied audio sample identity")
+                        source_samples = output_samples = ()
+                    except Exception as exc:
+                        reasons.append(f"PyAV could not verify copied audio sample identity ({type(exc).__name__})")
+                        source_samples = output_samples = ()
+                    if not source_samples or not output_samples:
+                        reasons.append(f"output_audio_{ordinal}_decoded_samples_unavailable")
+                    elif source_samples != output_samples:
+                        reasons.append(f"output_audio_{ordinal}_decoded_samples_differ_from_source")
                     for frame_index, (source_frame, output_frame) in enumerate(zip(original.audio_frames, rendered.audio_frames)):
                         if source_frame[1] != output_frame[1]:
                             reasons.append(f"output_audio_{ordinal}_sample_count_differs_at_frame_{frame_index}")
@@ -451,6 +545,100 @@ def verify_full_stream_output(
     elif source_by_type["audio"] != output_by_type["audio"]:
         reasons.append("output_audio_stream_count_differs_from_source")
     return tuple(dict.fromkeys(reasons))
+
+
+def verify_stream_copy_video_content(
+    *,
+    source_path: str | Path,
+    output_path: str | Path,
+    segments: Iterable[MuxSegment],
+    ffprobe_path: str | None = None,
+) -> tuple[str, ...]:
+    """Prove decoded video content and packet timing for the copy path.
+
+    FFmpeg may re-inject existing codec parameter sets into keyframe packets while
+    concatenating MP4 segments. Packet hashes can differ even though the coded
+    pictures are unchanged, so decoded frame hashes provide the content proof.
+    """
+
+    source = _probe_stream_timelines(source_path, ffprobe_path=ffprobe_path)
+    output = _probe_stream_timelines(output_path, ffprobe_path=ffprobe_path)
+    source_video = [stream for stream in source if stream.codec_type == "video"]
+    output_video = [stream for stream in output if stream.codec_type == "video"]
+    if len(source_video) != 1 or len(output_video) != 1:
+        return ("stream-copy verification requires exactly one source and output video stream",)
+    original, rendered = source_video[0], output_video[0]
+    if len(original.packets) != len(rendered.packets):
+        return ("stream-copy output video packet count differs from source",)
+    if len(original.frame_pts) != len(rendered.frame_pts):
+        return ("stream-copy output video frame count differs from source",)
+    if not original.frame_pts or not rendered.frame_pts:
+        return ("stream-copy source or output video frame timestamps are empty",)
+    common_shift = rendered.frame_pts[0] * rendered.time_base - original.frame_pts[0] * original.time_base
+    tick = rendered.time_base
+    for packet_index, (source_packet, output_packet) in enumerate(zip(original.packets, rendered.packets)):
+        for field_index, label in enumerate(("pts", "dts", "duration")):
+            source_value, output_value = source_packet[field_index], output_packet[field_index]
+            if source_value is None or output_value is None:
+                if source_value != output_value:
+                    return (f"stream-copy output video {label} presence differs at packet {packet_index}",)
+                continue
+            shift = common_shift if label in {"pts", "dts"} else Fraction(0, 1)
+            difference = abs(source_value * original.time_base + shift - output_value * rendered.time_base)
+            if difference > tick:
+                return (f"stream-copy output video {label} differs by more than one output tick at packet {packet_index}",)
+    try:
+        source_hashes = _decoded_video_frame_hashes(source_path)
+        output_hashes = _decoded_video_frame_hashes(output_path)
+    except ImportError:
+        return ("PyAV is required to prove decoded clean-span frame identity",)
+    except Exception as exc:
+        return (f"PyAV could not verify decoded clean-span frame identity ({type(exc).__name__})",)
+    if len(source_hashes) != len(output_hashes):
+        return ("stream-copy output decoded frame count differs from source",)
+    for segment in segments:
+        if not segment.source_passthrough:
+            continue
+        for frame_index in range(segment.start_frame, segment.end_frame + 1):
+            if source_hashes[frame_index] != output_hashes[frame_index]:
+                return (f"stream-copy clean frame differs from source at frame {frame_index}",)
+    return ()
+
+
+def _decoded_video_frame_hashes(path: str | Path) -> tuple[str, ...]:
+    import av
+
+    with av.open(str(Path(path).resolve(strict=True))) as container:
+        stream = next((item for item in container.streams if item.type == "video"), None)
+        if stream is None:
+            return ()
+        hashes: list[str] = []
+        for frame in container.decode(streams=stream.index):
+            image = frame.to_ndarray()
+            digest = hashlib.sha256()
+            digest.update(str(image.dtype).encode("ascii"))
+            digest.update(repr(image.shape).encode("ascii"))
+            digest.update(image.tobytes(order="C"))
+            hashes.append(digest.hexdigest())
+        return tuple(hashes)
+
+
+def _decoded_audio_frame_hashes(path: str | Path, stream_index: int) -> tuple[str, ...]:
+    import av
+
+    with av.open(str(Path(path).resolve(strict=True))) as container:
+        stream = next((item for item in container.streams if item.index == stream_index), None)
+        if stream is None or stream.type != "audio":
+            return ()
+        hashes: list[str] = []
+        for frame in container.decode(streams=stream.index):
+            samples = frame.to_ndarray()
+            digest = hashlib.sha256()
+            digest.update(str(samples.dtype).encode("ascii"))
+            digest.update(repr(samples.shape).encode("ascii"))
+            digest.update(samples.tobytes(order="C"))
+            hashes.append(digest.hexdigest())
+        return tuple(hashes)
 
 
 def stream_signature_digest(stream) -> str:

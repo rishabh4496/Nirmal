@@ -10,8 +10,9 @@ from .planner import (
     probe_mux_segment,
     verify_full_timeline_video,
     verify_full_stream_output,
+    verify_stream_copy_video_content,
 )
-from .runner import MuxExecution, MuxExecutionError, run_full_stream_nvenc, run_stream_copy
+from .runner import MuxExecution, MuxExecutionError, run_full_stream_nvenc, run_mux, run_stream_copy
 
 __all__ = [
     "MuxAssessment",
@@ -24,7 +25,9 @@ __all__ = [
     "build_stream_copy_command",
     "probe_mux_segment",
     "run_full_stream_nvenc",
+    "run_mux",
     "run_stream_copy",
     "verify_full_timeline_video",
     "verify_full_stream_output",
+    "verify_stream_copy_video_content",
 ]
