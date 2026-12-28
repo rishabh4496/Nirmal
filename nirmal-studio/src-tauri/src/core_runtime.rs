@@ -18,6 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const TARGET_PROTOCOL_VERSION: u32 = 2;
+const MIN_PYTHON_MAJOR: u32 = 3;
+const MIN_PYTHON_MINOR: u32 = 12;
 const READY_PREFIX: &str = "NIRMAL_READY ";
 const READY_EVENT_TYPE: &str = "nirmal.server.ready";
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -273,18 +275,23 @@ impl CoreRuntimeManager {
         };
 
         let python_cmd = match resolve_python_executable(&core_dir) {
-            Some(py) => py,
-            None => {
+            Ok(py) => py,
+            Err(err_msg) => {
                 if let Ok(mut guard) = self.state.lock() {
                     guard.core_runtime_present = true;
-                    guard.clear_connection(
-                        "No Python executable found for nirmal-core. Install Python or bundle a runtime and set NIRMAL_PYTHON."
-                            .to_string(),
-                    );
+                    guard.clear_connection(err_msg);
                 }
                 return;
             }
         };
+
+        if let Err(err_msg) = verify_python_version(&python_cmd) {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.core_runtime_present = true;
+                guard.clear_connection(err_msg);
+            }
+            return;
+        }
 
         let data_dir = default_core_data_dir();
         if let Err(err) = std::fs::create_dir_all(&data_dir) {
@@ -500,35 +507,135 @@ fn resolve_nirmal_core_dir() -> Option<PathBuf> {
     None
 }
 
-fn resolve_python_executable(core_dir: &Path) -> Option<PathBuf> {
-    if let Ok(override_py) = std::env::var("NIRMAL_PYTHON") {
-        let candidate = PathBuf::from(override_py.trim());
-        if candidate.is_file() {
-            return Some(candidate);
+fn venv_python_rel_paths() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        &[".venv/Scripts/python.exe", "venv/Scripts/python.exe"]
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        &[".venv/bin/python", "venv/bin/python"]
+    }
+}
+
+fn path_fallback_python() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        PathBuf::from("python")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from("python3")
+    }
+}
+
+fn resolve_python_executable(core_dir: &Path) -> Result<PathBuf, String> {
+    let override_py = std::env::var("NIRMAL_PYTHON").ok();
+    resolve_python_executable_from(core_dir, override_py.as_deref())
+}
+
+fn resolve_python_executable_from(
+    core_dir: &Path,
+    nirmal_python_override: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(raw) = nirmal_python_override {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            return Err(format!(
+                "NIRMAL_PYTHON points to a missing file ({trimmed}). Fix or unset NIRMAL_PYTHON."
+            ));
         }
     }
+
+    // 1. Packaged / local venv inside nirmal-core.
+    for rel in venv_python_rel_paths() {
+        let candidate = core_dir.join(rel);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    // 2. Development workspace sibling venv beside nirmal-core (e.g. F:\Nirmal\.venv).
+    if let Some(parent) = core_dir.parent() {
+        for rel in venv_python_rel_paths() {
+            let candidate = parent.join(rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    // 3. PATH fallback (version-verified before spawning the core server).
+    Ok(path_fallback_python())
+}
+
+fn parse_python_version_output(raw: &str) -> Result<(u32, u32), String> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split('.');
+    let major_str = parts
+        .next()
+        .ok_or_else(|| "Python version output was empty.".to_string())?;
+    let minor_str = parts
+        .next()
+        .ok_or_else(|| format!("Python version output did not include minor version ({trimmed})."))?;
+    let major: u32 = major_str
+        .parse()
+        .map_err(|_| format!("Invalid Python major version ({major_str})."))?;
+    let minor: u32 = minor_str
+        .parse()
+        .map_err(|_| format!("Invalid Python minor version ({minor_str})."))?;
+    Ok((major, minor))
+}
+
+fn is_supported_python_version(major: u32, minor: u32) -> bool {
+    major == MIN_PYTHON_MAJOR && minor >= MIN_PYTHON_MINOR
+}
+
+fn verify_python_version(python_cmd: &Path) -> Result<(u32, u32), String> {
+    let mut cmd = Command::new(python_cmd);
+    cmd.args([
+        "-c",
+        "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
 
     #[cfg(target_os = "windows")]
     {
-        for rel in [".venv/Scripts/python.exe", "venv/Scripts/python.exe"] {
-            let candidate = core_dir.join(rel);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        return Some(PathBuf::from("python"));
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        for rel in [".venv/bin/python", "venv/bin/python"] {
-            let candidate = core_dir.join(rel);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        Some(PathBuf::from("python3"))
+    let output = cmd.output().map_err(|err| {
+        format!(
+            "Failed to run Python interpreter '{}' ({:?}). Use the project .venv (>=3.12) or set NIRMAL_PYTHON.",
+            python_cmd.display(),
+            err.kind()
+        )
+    })?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "Python interpreter '{}' failed version check (exit status {}).",
+            python_cmd.display(),
+            output.status
+        ));
     }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (major, minor) = parse_python_version_output(&stdout)?;
+    if !is_supported_python_version(major, minor) {
+        return Err(format!(
+            "Selected Python interpreter '{}' is {major}.{minor}, but nirmal-core requires Python >={MIN_PYTHON_MAJOR}.{MIN_PYTHON_MINOR} (per pyproject.toml). Use the project .venv or set NIRMAL_PYTHON.",
+            python_cmd.display()
+        ));
+    }
+    Ok((major, minor))
 }
 
 fn default_core_data_dir() -> PathBuf {
@@ -805,6 +912,67 @@ mod tests {
         let clean = redact_token(&msg, &secret);
         assert!(!clean.contains(&secret));
         assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn resolves_sibling_project_venv_before_path_and_respects_precedence() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("nirmal_venv_test_{stamp}"));
+        let core_dir = root.join("nirmal-core");
+        let server_py = core_dir.join("nirmal").join("api").join("server.py");
+        std::fs::create_dir_all(server_py.parent().unwrap()).expect("mkdir server");
+        std::fs::write(&server_py, "# stub").expect("write server.py");
+
+        let rel = venv_python_rel_paths()[0];
+        let sibling_py = root.join(rel);
+        std::fs::create_dir_all(sibling_py.parent().unwrap()).expect("mkdir sibling venv");
+        std::fs::write(&sibling_py, b"").expect("write sibling python");
+
+        // 1. Sibling project .venv beside nirmal-core is selected before PATH.
+        let picked = resolve_python_executable_from(&core_dir, None).expect("sibling venv");
+        assert_eq!(picked, sibling_py);
+
+        // 2. Packaged/local core_dir/.venv takes precedence over sibling .venv.
+        let inner_py = core_dir.join(rel);
+        std::fs::create_dir_all(inner_py.parent().unwrap()).expect("mkdir inner venv");
+        std::fs::write(&inner_py, b"").expect("write inner python");
+        let picked_inner = resolve_python_executable_from(&core_dir, None).expect("inner venv");
+        assert_eq!(picked_inner, inner_py);
+
+        // 3. Explicit NIRMAL_PYTHON override takes precedence over both.
+        let override_py = root.join("custom_python.exe");
+        std::fs::write(&override_py, b"").expect("write override python");
+        let picked_override =
+            resolve_python_executable_from(&core_dir, Some(&override_py.to_string_lossy()))
+                .expect("override python");
+        assert_eq!(picked_override, override_py);
+
+        // 4. Invalid explicit NIRMAL_PYTHON returns error instead of silently falling back.
+        let missing_override = root.join("does_not_exist_python.exe");
+        assert!(
+            resolve_python_executable_from(&core_dir, Some(&missing_override.to_string_lossy()))
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_python_major_minor_requirement() {
+        assert_eq!(parse_python_version_output("3.12\n").unwrap(), (3, 12));
+        assert_eq!(parse_python_version_output("3.13").unwrap(), (3, 13));
+        assert!(is_supported_python_version(3, 12));
+        assert!(is_supported_python_version(3, 13));
+        assert!(is_supported_python_version(3, 14));
+        assert!(!is_supported_python_version(3, 11));
+        assert!(!is_supported_python_version(3, 10));
+        assert!(!is_supported_python_version(2, 7));
+        assert!(parse_python_version_output("").is_err());
+        assert!(parse_python_version_output("3").is_err());
+        assert!(parse_python_version_output("not-a-version").is_err());
     }
 
     #[cfg(target_os = "windows")]
