@@ -8,7 +8,7 @@ from enum import Enum
 from pathlib import Path, PureWindowsPath
 from typing import Annotated, Any, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_serializer, model_validator
 
 
 class StrictModel(BaseModel):
@@ -182,8 +182,10 @@ class JobSettings(StrictModel):
     keep_full_frame_rate: bool = False
     vr_video: bool = False
     export_patch: bool = False
-    weights_root: str = r"F:\NirmalWeights"
-    output_root: str = r"F:\Restored"
+    # No machine path is assumed: a request or its profile must supply both roots, and
+    # JobStore.create_job rejects the effective settings when either is still missing.
+    weights_root: str | None = None
+    output_root: str | None = None
     temp_root: str | None = None
     post_job_action: PostJobAction = PostJobAction.NONE
 
@@ -245,7 +247,8 @@ class JobSettings(StrictModel):
         if len(set(self.device_ids)) != len(self.device_ids):
             raise ValueError("device_ids must be unique")
         for field_name in ("weights_root", "output_root"):
-            if not _valid_local_absolute_path(getattr(self, field_name)):
+            value = getattr(self, field_name)
+            if value is not None and not _valid_local_absolute_path(value):
                 raise ValueError(f"{field_name} must be an absolute local directory")
         if self.temp_root is not None and not _valid_local_absolute_path(self.temp_root):
             raise ValueError("temp_root must be an absolute local directory or null")
@@ -269,11 +272,14 @@ class RangeSelection(StrictModel):
     def validate_time(cls, value: str) -> str:
         return _parse_time(value)
 
-    @model_validator(mode="after")
-    def increasing(self) -> "RangeSelection":
-        if _time_millis(self.start) >= _time_millis(self.end):
-            raise ValueError("selection.end must follow selection.start")
-        return self
+    @field_validator("end")
+    @classmethod
+    def increasing(cls, value: str, info: ValidationInfo) -> str:
+        # Checked on the field so the error is reported at selection.end.
+        start = info.data.get("start")
+        if start is not None and _time_millis(start) >= _time_millis(value):
+            raise ValueError("The end time must follow the start time.")
+        return value
 
 
 class StartDurationSelection(StrictModel):

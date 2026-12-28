@@ -18,11 +18,11 @@ from typing import Any, Callable
 from urllib.parse import parse_qsl
 from concurrent.futures import ThreadPoolExecutor
 
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from nirmal import __version__
@@ -42,7 +42,7 @@ from nirmal.core import (
 )
 
 from .capabilities import CapabilityCache
-from .registry import BY_ID, REGISTRY, ArtifactSpec, ModelSpec, model_descriptor
+from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, model_descriptor
 
 
 logger = logging.getLogger(__name__)
@@ -194,6 +194,23 @@ class _SecurityMiddleware:
         await self.app(scope, replay_receive, send_utf8)
 
 
+def _json_body(model: type[BaseModel]) -> Any:
+    """Validate the raw JSON body.
+
+    FastAPI validates already decoded Python objects, where strict models reject the
+    strings and arrays that JSON uses for enums and tuples.
+    """
+
+    async def parse(request: Request) -> Any:
+        try:
+            return model.model_validate_json(await request.body())
+        except ValidationError as exc:
+            errors = exc.errors(include_url=False, include_context=False, include_input=False)
+            raise RequestValidationError(errors) from None
+
+    return Depends(parse)
+
+
 def _pydantic_dump(value: Any) -> Any:
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json")
@@ -206,8 +223,6 @@ def _error_field(errors: list[dict[str, Any]]) -> str | None:
     if errors[0].get("type") == "json_invalid":  # its location is a byte offset
         return None
     loc = list(errors[0].get("loc", ()))
-    if loc and loc[0] in {"body", "query", "path", "header"}:
-        loc.pop(0)
     # Pydantic inserts the union tag; the wire path is selection.end, not selection.range.end.
     if len(loc) > 1 and loc[0] == "selection" and loc[1] in {"whole", "range", "start_duration"}:
         loc.pop(1)
@@ -446,10 +461,13 @@ def create_app(
     @app.exception_handler(RequestValidationError)
     async def request_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
         details: dict[str, Any] = {}
-        field = _error_field(exc.errors())
+        errors = list(exc.errors())
+        field = _error_field(errors)
         if field:
             details["field"] = field
-        return JSONResponse(status_code=400, content=_error_content("validation_error", "Request body is malformed or does not match the expected schema.", details=details))
+        # Pydantic messages describe the rule; the submitted value was stripped above.
+        message = str(errors[0]["msg"]).removeprefix("Value error, ") if errors else "The request is invalid."
+        return JSONResponse(status_code=400, content=_error_content("validation_error", message, details=details))
 
     @app.exception_handler(NirmalError)
     async def nirmal_error(_: Request, exc: NirmalError) -> JSONResponse:
@@ -520,7 +538,7 @@ def create_app(
         return {"models": await describe_models()}
 
     @app.post("/api/v1/models/import", status_code=202)
-    async def import_models(body: _ImportBody) -> JSONResponse:
+    async def import_models(body: _ImportBody = _json_body(_ImportBody)) -> JSONResponse:
         nonlocal import_busy
         if closing:
             raise _ApiFault(503, "service_shutting_down", "The service is shutting down.", True)
@@ -577,7 +595,7 @@ def create_app(
         raise _ApiFault(404, "not_found", "The requested model download was not found.")
 
     @app.put("/api/v1/credentials/huggingface")
-    async def put_huggingface_credential(body: _CredentialBody) -> dict[str, bool]:
+    async def put_huggingface_credential(body: _CredentialBody = _json_body(_CredentialBody)) -> dict[str, bool]:
         credentials["huggingface"] = body.token
         return {"configured": True}
 
@@ -587,7 +605,9 @@ def create_app(
         return {"configured": False}
 
     @app.post("/api/v1/jobs", status_code=202)
-    async def create_job(body: JobCreateRequest) -> JSONResponse:
+    async def create_job(body: JobCreateRequest = _json_body(JobCreateRequest)) -> JSONResponse:
+        if body.settings.model_id not in RESTORATION_MODEL_IDS:
+            raise _ApiFault(400, "validation_error", "model_id is not a registered restoration model.", details={"field": "settings.model_id"})
         if body.settings.device_policy == "explicit":
             observed = await capability_cache.get(credentials["huggingface"] is not None)
             if not set(body.settings.device_ids) <= {gpu["capability_id"] for gpu in observed["gpus"]}:
@@ -629,7 +649,7 @@ def create_app(
         return _pydantic_dump(await asyncio.to_thread(store.get_spans, job_id))
 
     @app.patch("/api/v1/jobs/{job_id}/spans/{span_id}")
-    async def patch_span(job_id: str, span_id: str, body: SpanPatch) -> Any:
+    async def patch_span(job_id: str, span_id: str, body: SpanPatch = _json_body(SpanPatch)) -> Any:
         return _pydantic_dump(await asyncio.to_thread(store.patch_span, job_id, span_id, body))
 
     @app.post("/api/v1/shutdown", status_code=202)

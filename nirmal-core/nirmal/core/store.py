@@ -248,6 +248,7 @@ class JobStore:
                         continue
 
     def add_listener(self, callback: Callable[[EventEnvelope], None]) -> Callable[[], None]:
+        """Call ``callback`` after each commit. It must hand off, never write to the store."""
         with self._lock:
             self._listeners.append(callback)
 
@@ -379,9 +380,9 @@ class JobStore:
                     )
                 except ValidationError as exc:
                     raise ValidationFailure("Effective profile settings are invalid", details={"field": "settings"}) from exc
+            validate_job_paths(effective)
             if effective.settings.temp_root is None:
                 effective.settings.temp_root = resolve_temp_root()
-            validate_job_paths(effective)
             job_id = str(uuid.uuid4())
             at = _now()
             request_data = effective.model_dump(mode="json")
@@ -449,6 +450,18 @@ class JobStore:
                 skipped_checkpoint = json.loads(stage_row["checkpoint_json"] or "{}")
                 if not skipped_checkpoint.get("reason"):
                     raise ConflictError(f"Skipped stage {required_stage} must include a reason")
+        if state == JobState.ASSEMBLING.value and old != JobState.PAUSED.value:
+            # From scanning only clean spans may be assembled; from verifying every restored
+            # span must already carry a verification outcome.
+            unfinished = (
+                "state NOT IN ('disabled')" if old == JobState.SCANNING.value
+                else "state IN ('detected','restoring','verifying','retry_pending')"
+            )
+            blocking = connection.execute(
+                f"SELECT count(*) FROM spans WHERE job_id=? AND kind<>'clean_passthrough' AND {unfinished}", (job_id,)
+            ).fetchone()[0]
+            if blocking:
+                raise ConflictError(f"{blocking} span(s) have no verification outcome and cannot be assembled")
         stage = _STATE_STAGE.get(state)
         if state == JobState.PAUSED.value:
             stage = row["stage"]
@@ -1107,11 +1120,16 @@ class JobStore:
             ]
 
     def event_bounds(self, job_id: str) -> tuple[int, int]:
+        """Return the oldest retained and newest assigned sequence numbers."""
         with self._lock:
             connection = self._require_connection()
-            self._job_row(connection, job_id)
-            row = connection.execute("SELECT MIN(seq),MAX(seq) FROM events WHERE job_id=?", (job_id,)).fetchone()
-            return (int(row[0]) if row[0] is not None else 0, int(row[1]) if row[1] is not None else 0)
+            job = self._job_row(connection, job_id)
+            oldest = connection.execute("SELECT MIN(seq) FROM events WHERE job_id=?", (job_id,)).fetchone()[0]
+            newest = int(job["event_seq"])
+            if oldest is None:
+                # Fully pruned history starts after the newest event, so older cursors read as stale.
+                return (newest + 1 if newest else 0, newest)
+            return int(oldest), newest
 
     def prune_events(self, job_id: str, keep_last: int) -> None:
         if isinstance(keep_last, bool) or not isinstance(keep_last, int) or keep_last < 0:

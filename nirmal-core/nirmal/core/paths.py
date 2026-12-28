@@ -70,6 +70,8 @@ def validate_job_paths(request: JobCreateRequest) -> None:
 
     for field in ("weights_root", "output_root"):
         value = getattr(request.settings, field)
+        if value is None:
+            _fail(f"settings.{field}", f"{field} is required: no default location is assumed")
         if not _local_absolute(value):
             _fail(f"settings.{field}", "Directory must be an absolute local path")
     if request.settings.temp_root is not None and not _local_absolute(request.settings.temp_root):

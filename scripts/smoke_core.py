@@ -20,10 +20,13 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
+
+from nirmal.core import JobStore
 
 READY = "NIRMAL_READY "
 failures: list[str] = []
@@ -91,10 +94,11 @@ class Core:
         finally:
             conn.close()
 
+    @contextmanager
     def websocket(self, first_frame: str | bytes | None = None):
-        ws = connect(f"ws://127.0.0.1:{self.port}/api/v1/events", open_timeout=10, proxy=None)
-        ws.send(first_frame or json.dumps({"type": "auth", "protocol_version": 1, "token": self.token}))
-        return ws
+        with connect(f"ws://127.0.0.1:{self.port}/api/v1/events", open_timeout=10, proxy=None) as ws:
+            ws.send(first_frame or json.dumps({"type": "auth", "protocol_version": 1, "token": self.token}))
+            yield ws
 
     def shutdown(self) -> tuple[int, int | None, float]:
         started = time.monotonic()
@@ -128,6 +132,25 @@ def is_error(result: tuple[int, object], status: int, code: str | None = None) -
     return (got == status and isinstance(error, dict)
             and set(error) == {"code", "message", "retryable", "details"}
             and (code is None or error["code"] == code))
+
+
+def advance_to_scanning(database: Path, job_id: str) -> str:
+    """Record what a scan worker would commit, using the real store while the server is down.
+
+    No worker exists yet, so this fixture is the only way to reach an active state. The
+    span and media numbers are made up; nothing here was detected in a video.
+    """
+    span_id = str(uuid.uuid4())
+    with JobStore(database) as store:
+        store.transition_job(job_id, "probing")
+        store.set_resolved_media(job_id, {
+            "sha256": "0" * 64, "width": 1920, "height": 1080, "fps_num": 30000, "fps_den": 1001,
+            "time_base_num": 1, "time_base_den": 90000, "start_frame": 0, "end_frame": 99})
+        store.transition_job(job_id, "scanning")
+        store.start_stage(job_id, "scan", 1)
+        store.checkpoint_stage(job_id, "scan", 1, {"decoded_frame": 50})
+        store.replace_spans(job_id, [{"span_id": span_id, "start_frame": 10, "end_frame": 40, "kind": "mosaic_ltx"}])
+    return span_id
 
 
 def main() -> int:
@@ -224,7 +247,32 @@ def main() -> int:
             db.close()
             check("rejected requests stored nothing", rows == 0, rows)
 
-            # Real job, controls and spans.
+            no_roots = core.request("POST", "/jobs", job(settings={}))
+            check("no default weights location is assumed", is_error(no_roots, 400)
+                  and no_roots[1]["error"]["details"].get("field") == "settings.weights_root", no_roots)
+
+            # Real job, controls and spans. This body carries every field of RFC section 3.3.
+            full = {
+                "detector_id": "rfdetr-seg-medium", "model_id": "kiyo-ltx-v1.2", "sensitivity": "normal",
+                "prior_demosaic_sensitivity": "normal", "minimum_area_percent": 2.0, "gap_bridge_frames": 18,
+                "context_padding_frames": 12, "respect_hard_cuts": True, "protect_faces": True,
+                "restore_even_if_uncensored": False, "rescue_mode": "auto_guided", "ltx_strength": 1.05,
+                "ltx_window_frames": 96, "ltx_overlap_frames": 12, "tail_reflect_pad_frames": 8,
+                "full_frame": False, "lora_paths": [], "quantization": "auto",
+                "tea_cache": {"mode": "auto", "threshold": None},
+                "verification": {"residual_block_threshold": 0.15, "minimum_sharpness_gain": 0.10, "max_retries": 2},
+                "device_policy": "auto", "device_ids": [], "gpu_memory_cap_percent": 90, "ram_cap_bytes": None,
+                "gpu_time_cap_seconds": None, "output_codec": "h264", "quality": "same_as_source",
+                "limit_1080p": False, "keep_full_frame_rate": False, "vr_video": False, "export_patch": False,
+                "weights_root": str(weights_root), "output_root": str(output_root), "temp_root": None,
+                "post_job_action": "none",
+            }
+            status, rfc_job = core.request("POST", "/jobs", job(settings=full, output=str(output_root / "rfc.mkv")))
+            check("the full RFC example is accepted", status == 202, (status, rfc_job))
+            if status == 202:
+                stored_settings = core.request("GET", f"/jobs/{rfc_job['job_id']}")[1]["request"]["settings"]
+                check("the RFC example round-trips", {k: v for k, v in stored_settings.items() if k != "temp_root"}
+                      == {k: v for k, v in full.items() if k != "temp_root"} and stored_settings["temp_root"], stored_settings)
             status, created = core.request("POST", "/jobs", job())
             check("job is queued", status == 202 and set(created) == {"job_id", "state", "created_at", "event_cursor"}
                   and created["state"] == "queued" and created["event_cursor"] == 0, (status, created))
@@ -288,11 +336,38 @@ def main() -> int:
             if core.proc.poll() is None:
                 core.proc.kill()
 
+        span_id = advance_to_scanning(data_dir / "nirmal.sqlite3", survivor)
         second = Core(data_dir, secrets.token_urlsafe(32))
         try:
             check("jobs survive a restart",
                   second.request("GET", f"/jobs/{job_id}")[1]["state"] == "cancelled"
-                  and second.request("GET", f"/jobs/{survivor}")[1]["state"] == "queued")
+                  and second.request("GET", f"/jobs/{rfc_job['job_id']}")[1]["state"] == "queued")
+            recovered = second.request("GET", f"/jobs/{survivor}")[1]
+            check("an interrupted job is paused with its checkpoint", recovered["state"] == "paused"
+                  and recovered["stage"] == "scan"
+                  and recovered["stage_runs"][0]["checkpoint"] == {"decoded_frame": 50}, recovered)
+
+            spans_path = f"/jobs/{survivor}/spans"
+            revision = second.request("GET", spans_path)[1]["revision"]
+
+            def patch(expected: int, rect: list[int]) -> tuple[int, object]:
+                return second.request("PATCH", f"{spans_path}/{span_id}", {"expected_revision": expected, "manual_rois": [{
+                    "roi_id": str(uuid.uuid4()), "start_frame": 10, "end_frame": 20, "forced_kind": "mosaic_ltx",
+                    "enabled": True, "shape": {"kind": "rect", "rect": rect}}]})
+
+            edited = patch(revision, [0, 0, 1920, 1080])
+            check("manual ROI edit is stored", edited[0] == 200 and edited[1]["revision"] == revision + 1
+                  and len(edited[1]["spans"][0]["manual_rois"]) == 1, edited)
+            stale = patch(revision, [0, 0, 10, 10])
+            check("stale edit is 409 with the latest revision", is_error(stale, 409)
+                  and stale[1]["error"]["details"].get("current_revision") == revision + 1, stale)
+            check("ROI outside the frame is 400", is_error(patch(revision + 1, [0, 0, 1921, 1080]), 400))
+
+            for action, expected in (("resume", (202, "scanning")), ("resume", (200, "scanning")),
+                                     ("pause", (202, "scanning")), ("pause", (200, "scanning")),
+                                     ("cancel", (202, "cancelling")), ("cancel", (200, "cancelling"))):
+                status, body = second.request("POST", f"/jobs/{survivor}/{action}")
+                check(f"{action} gives {expected[0]} {expected[1]}", (status, body.get("state")) == expected, (status, body))
             check("restart issues a new session", second.ready["session_id"] != core.ready["session_id"])
             check("previous token no longer works", is_error(second.request(
                 "GET", "/health", headers={"Authorization": f"Bearer {token}"}), 401))

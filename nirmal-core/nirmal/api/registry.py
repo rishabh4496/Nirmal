@@ -101,6 +101,8 @@ REGISTRY: tuple[ModelSpec, ...] = (
 )
 
 BY_ID = {model.model_id: model for model in REGISTRY}
+DETECTOR_IDS = frozenset({"rfdetr-seg-medium"})
+RESTORATION_MODEL_IDS = frozenset(BY_ID) - DETECTOR_IDS
 
 
 def model_descriptor(model: ModelSpec) -> dict[str, object]:
