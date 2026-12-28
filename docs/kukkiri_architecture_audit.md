@@ -24,10 +24,9 @@ Read-only sources inspected:
 - `F:\kukkiri\models`, metadata only. No model was opened, loaded, hashed, copied,
   or changed. No inference or tests were run.
 
-The task note says the REA Codex registration reports aligned. In this session the
-active tool inventory exposes `mcp__rea` operations, contrary to the note that the
-catalog exposes none. No REA operation was used, and no REA binary inspection is
-claimed.
+REA tools became available in T3 after the client restart. Read-only installed
+artifact inspections are recorded below; they did not launch Kukkiri or inspect
+model payloads.
 
 ## Verified Kukkiri architecture
 
@@ -93,5 +92,6 @@ REA was available in T3 after the client restart. The following were static insp
 | `inspect_pe_imports` | `F:\kukkiri\python.exe` | Complete PE import-directory coverage: PE32+ AMD64, 8 DLLs and 44 imports, including `python312.dll`, `VCRUNTIME140.dll`, UCRT API sets, and `KERNEL32.dll`; no delay-load imports. Static imports do not establish what is loaded or reachable at runtime. | `ev_1242b68ceee7554ecdda176fe1434ba8c728d430d6e7a2b8f240b583d2fc478d` |
 | `inspect_pe_resources` | `F:\kukkiri\python.exe` | Complete resource-directory coverage: 15 resources, 4 resource types, English (1033), and one icon-group candidate. Icon relationships do not establish what the shell or app loads. | `ev_274a30aadda0bec151359b547cc0e14a2aa69216d07df38c4a13d70aeb8ad6ce` |
 | `inspect_artifact` | `F:\kukkiri\Lib\site-packages\kukkiri` | Complete package-directory inventory: 88 occurrences (86 files, 2 directories), no integrity contradictions. The inventory includes installed `.py` and Python 3.12 `.pyc` files; it establishes file layout and content hashes, not execution. | `ev_5053bd20104d7c9196201a5753a53c2463172d092b566ea7ae6cb3959501279c` |
+| `inspect_python_pyc` | Installed `__main__`, `cli`, `staged`, `restorer`, `mux`, `ltx`, `video_io_gpu`, and `gui` bytecode under `F:\kukkiri\Lib\site-packages\kukkiri\__pycache__` | All eight headers report CPython 3.12 magic `3531` and complete nested-code-object coverage. Object counts: 1, 68, 24, 15, 43, 81, 38, and 193 respectively. REA retains bytecode only as lengths and SHA-256; it does not disassemble or recover source. | `ev_85d0fb6ea5053c423a2edc6ea6b885b424556652b91f748d79316c505f59f518`, `ev_7146d444e3299b54e5df314b1cd3365a62fdcf55791a1a0788f627554b3e3909`, `ev_54c9b4e132c0dfa0e536a9ec706a807fe4c1d28c56e164754592bc3b6bcaee9a`, `ev_afda84b851652abbb29e865e62fc9c2ffaea2e7acce7b1326f4aeabaa4b6cbee`, `ev_b225fc08aec7d32df63b2e9876e9984c8a8d11aa0c051951dd97beb265d5dd4f`, `ev_5510cee926984774c849b539129ceeb974e766fbc8bb27f99c15ebca134e2ac2`, `ev_82f6ba770f6a679590439a1d1930f17e4e3a90c19d5d08fff54ab4760989ea33`, `ev_969313190dbe90d22b1029628490dda22a6f35807697ac32022c715be6b67` |
 
 The REA observations corroborate that the installed package is a Python 3.12 layout and identify its native launcher/runtime artifacts. The architecture and IPC findings above remain based on the inspected Python source, because these REA operations did not capture a running app or its process activity. The installed Python package source matches the tagged source after line-ending normalization, except for the `__version__` marker noted above.
