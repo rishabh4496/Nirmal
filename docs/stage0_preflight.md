@@ -31,7 +31,7 @@ In the isolated `F:\Nirmal\.venv`, installed `torch==2.14.0+cu130` and `numpy==2
 
 ## Native CUDA compiler smoke gate
 
-The first real NVCC compile attempt on the RTX 4070 returned exit code `1`. It used the CUDA 13.0.88 compiler and the supported VS 2022 MSVC 14.44.35207 host compiler. The CUDA runtime and `crt/host_config.h` were present, but the NVCC trace showed the `cicc` executable under the missing `nvvm` component. NVIDIA's documented `nvvm_13.0`, `nvptxcompiler_13.0`, and `nvfatbin_13.0` components are being installed; the compile-and-run gate remains open until the same kernel test succeeds.
+After adding NVIDIA's documented `crt_13.0`, `nvvm_13.0`, `nvptxcompiler_13.0`, and `nvfatbin_13.0` components, the CUDA 13.0.88 NVCC compile-and-run check passed with the supported VS 2022 MSVC 14.44.35207 host compiler. The test compiled for `sm_89`, launched a one-thread kernel on the RTX 4070, copied back the value, and printed `cuda_kernel_result=42`; NVCC and the test executable both returned 0. The VS environment script printed a `vswhere.exe` lookup warning but completed initialization, and the compiler/runtime test passed. This is a native toolchain smoke check, not an application inference or video pipeline benchmark.
 
 ## Kukkiri and REA audit
 
