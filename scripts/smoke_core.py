@@ -211,6 +211,13 @@ def main() -> int:
                   <= {m["model_id"] for m in listed}, (status, models))
             check("no model claims verification without weights",
                   not any(m.get("verification_state") == "verified" for m in listed), listed)
+            ltx = next((m for m in listed if m.get("model_id") == "kiyo-ltx-v1.2"), {})
+            restore_v2 = next((a for a in ltx.get("expected_artifacts", [])
+                               if a.get("name") == "detector-restore.safetensors"), {})
+            check("Kukkiri default restore detector resolves to shared v2 weights",
+                  restore_v2.get("relative_path") == "detectors/detector-v2/detector.safetensors"
+                  and restore_v2.get("sha256") == "7b312f555dbe758cd97dfb7ee2ca3dc13b3c4017aa3138509ab944eb5c3e2ee4",
+                  restore_v2)
             secret = "hf_" + secrets.token_hex(16)
             check("credential set", core.request("PUT", "/credentials/huggingface", {"token": secret})
                   == (200, {"configured": True}))

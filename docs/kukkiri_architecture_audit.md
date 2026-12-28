@@ -63,8 +63,11 @@ The inspected model artifacts are:
 The two inspected detector JSON files identify `RFDETRSegMedium`, RF-DETR
 `1.9.4`, resolution `384`. The LTX v1.2 folder also contains its detector JSON,
 detector export, and SHA sidecar. `ltx-v1.2/inductor` contains generated compiler
-cache artifacts. These are filename/size/metadata observations only; file
-contents of model weights and binaries were not inspected.
+cache artifacts. `weights.py` calls `select_detector()` at import and defaults to
+detector `v2`; this rewrites the restore-detector artifacts to the shared
+`detectors/detector-v2` folder. The three installed files there have sizes and
+SHA-256 values matching the Kukkiri `RESTORE_DETECTORS["v2"]` table. No weight or
+binary payload was decoded or otherwise inspected.
 
 ## Concrete gaps against Nirmal `main`
 

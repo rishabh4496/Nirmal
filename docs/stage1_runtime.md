@@ -1,6 +1,6 @@
 # Stage 1 runtime checkpoint
 
-Date: 2026-12-28
+Date: 2026-12-29
 Host: Windows 11 x64; workspace `F:\Nirmal`
 Status: in progress
 
@@ -40,11 +40,19 @@ Installed and observed versions:
 - The built wheel was installed to a separate temporary target path. The smoke suite
   then started the server through that wheel and passed **64 checks again**.
 - PyTorch/torchvision CUDA smoke: CUDA available; GPU NMS returned `[0]`.
-- `python scripts/smoke_core.py`: **64 passed, 0 failed**. It started the actual
+- Read-only scan of `F:\kukkiri\models`: all 11 expected Kiyo LTX v1.2 artifacts
+  were found with no size or SHA-256 mismatches. The 3 default restore-detector
+  artifacts are shared at `detectors/detector-v2`; their hashes match Kukkiri's
+  `RESTORE_DETECTORS["v2"]` table. All 11 remain license-unverified because the
+  referenced model-weights notice has not been found or reviewed.
+- `python scripts/smoke_core.py`: **65 passed, 0 failed**. It started the actual
   server process, exercised authenticated HTTP and WebSocket behavior, checked
-  SQLite recovery, and confirmed credentials do not appear in logs or data files.
+  SQLite recovery, confirmed credentials do not appear in logs or data files, and
+  checked the Kukkiri default restore-detector path in the registry.
 - The smoke test uses a placeholder input and no inference. It does not verify model
   quality, video decoding, NVDEC/NVENC, TensorRT engines, or pipeline performance.
+- The same **65 passed, 0 failed** after building and installing the Nirmal Core
+  wheel to a separate temporary import path.
 
 ## Remaining Stage 1 gates
 
@@ -54,8 +62,11 @@ Installed and observed versions:
   land. None of those checks is claimed as passed yet.
 - BM-2 and BM-3 work must wait until the Stage 1 scaffold gate is reviewed and
   passed.
-- Resolve the Kukkiri model artifact paths through the read-only import flow. The
-  initial registry currently reports some of the eleven Kiyo LTX artifacts missing.
+- Keep the Kukkiri model import read-only. Its Kiyo LTX artifacts are present, but
+  the unverified weights license prevents an inference-ready verification claim.
+- Add automatic discovery of configured Kukkiri roots at startup. The current
+  service accepts explicit roots and an import request; no default F: path is
+  hard-coded or auto-discovered.
 - Keep LTX integration blocked on verified official source and license evidence;
   the unverified PyPI uploads remain excluded.
 
