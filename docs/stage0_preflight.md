@@ -29,6 +29,10 @@ The `uv` and Python install did not modify `F:\kukkiri` or its embedded Python. 
 
 In the isolated `F:\Nirmal\.venv`, installed `torch==2.14.0+cu130` and `numpy==2.5.5` from verified indexes. A real CUDA tensor matrix multiplication completed on `NVIDIA GeForce RTX 4070`; PyTorch reported CUDA runtime `13.0` and `torch.cuda.is_available() == True`. The printed checksum was `8662556672.0`. `python -m pip check` reported `No broken requirements found.` This verifies the base CUDA runtime only; it is not an inference, TensorRT, or video decode/encode test.
 
+## Native CUDA compiler smoke gate
+
+The first real NVCC compile attempt on the RTX 4070 returned exit code `1`. It used the CUDA 13.0.88 compiler and the supported VS 2022 MSVC 14.44.35207 host compiler. The CUDA runtime and `crt/host_config.h` were present, but the NVCC trace showed the `cicc` executable under the missing `nvvm` component. NVIDIA's documented `nvvm_13.0`, `nvptxcompiler_13.0`, and `nvfatbin_13.0` components are being installed; the compile-and-run gate remains open until the same kernel test succeeds.
+
 ## Kukkiri and REA audit
 
 The source and installed layout audit is recorded in `kukkiri_architecture_audit.md`. REA evidence covers the installed application tree, its bundled Python PE imports/resources, and a focused package inventory. The installed-tree scan is marked partial; the Python package inventory is complete. No model weights were copied or modified.
