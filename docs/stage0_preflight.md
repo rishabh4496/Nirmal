@@ -25,6 +25,10 @@ The `uv` and Python install did not modify `F:\kukkiri` or its embedded Python. 
 
 `pip index versions` against the configured indexes returned distributions for `torch==2.14.0+cu130` (CUDA 13.0 PyTorch index), `tensorrt-cu13`, `triton-windows`, `PyNvVideoCodec`, `av`, `rfdetr`, `ltx-core`, `ltx-pipelines`, `fastapi`, and `uvicorn`. Availability was verified; package installation and runtime compatibility remain separate gates.
 
+### LTX package provenance
+
+The PyPI names `ltx-core` and `ltx-pipelines` resolve to version `1.0.0`, but the PyPI JSON metadata has no license or project URLs. Lightricks' open issue #228 asks whether those releases were officially published; it reports missing maintainer/project metadata and Trusted Publishing attestations, and remains open. These artifacts are not installed or approved as dependencies. Lightricks documents the LTX-2 source repository as Apache-2.0 and its LTX-2.5 model weights under the separate LTX-2.x Community License. Any LTX integration must come from verified official source at a pinned commit, with the model license tracked separately.
+
 ## Stage 1 CUDA runtime smoke check
 
 In the isolated `F:\Nirmal\.venv`, installed `torch==2.14.0+cu130` and `numpy==2.5.5` from verified indexes. A real CUDA tensor matrix multiplication completed on `NVIDIA GeForce RTX 4070`; PyTorch reported CUDA runtime `13.0` and `torch.cuda.is_available() == True`. The printed checksum was `8662556672.0`. `python -m pip check` reported `No broken requirements found.` This verifies the base CUDA runtime only; it is not an inference, TensorRT, or video decode/encode test.
