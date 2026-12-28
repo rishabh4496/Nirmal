@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "04c2602",
+      "last_checkpoint_sha": "5a44ce3",
       "failover_active": false
     },
     {
@@ -229,10 +229,10 @@
       "reasoning_effort": "high",
       "branch": "t3/bm-upscaler-core-and-api-v2",
       "role": "upscaler backend/API v2 manager",
-      "status": "waiting",
+      "status": "active",
       "last_checkpoint_sha": "e9610bc",
       "failover_active": false,
-      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Afbdecf83-d9c1-49cc-8d9b-5f055e611f68"
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Athread-send%3A8e297500-c405-4519-baec-a0762c354f82"
     },
     {
       "agent_id": "BM-Upscaler-Core-worker-A",
@@ -252,7 +252,7 @@
       "branch": "t3/worker-b-api-v2-batches-store",
       "role": "API v2 batch/store/checkpoint implementation",
       "status": "active",
-      "last_checkpoint_sha": "fe44858",
+      "last_checkpoint_sha": "5e8cad1abbf7fb4b2eedb5104703dfeeec5191b9",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Afee38547-f8d8-400b-9071-13adf7b2a682%3Adelegate-task%3Ae0797839-7479-4ac4-bdc2-e17e1eb71689"
     },
