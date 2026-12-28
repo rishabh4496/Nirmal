@@ -541,11 +541,40 @@ def _load_upscale_api() -> Any:
         raise _ApiFault(503, "engine_not_available", "The upscale registry is not available in this build.") from exc
 
 
+def _weight_root_candidates() -> list[str]:
+    """Configured read-only weight roots, shared by the v1 import scan and v2 upscaler status."""
+    roots: list[str] = []
+    if os.environ.get("KUKKIRI_WEIGHTS_ROOT"):
+        roots.append(os.environ["KUKKIRI_WEIGHTS_ROOT"])
+    roots.extend(part for part in os.environ.get("NIRMAL_WEIGHTS_ROOTS", "").split(os.pathsep) if part)
+    return list(dict.fromkeys(roots))
+
+
+def _upscale_engine_status(package: Any, model_id: str) -> Any:
+    """Best registry status across configured roots; an ``available`` result wins.
+
+    Discovery is read-only: the registry only looks for the pinned artifact filename under
+    each root and hashes it. A matching file never makes an unverified entry available,
+    because the registry requires a pinned SHA-256 and license evidence first.
+    """
+    roots = [Path(root) for root in _weight_root_candidates() if Path(root).is_dir()]
+    if not roots:
+        return package.engine_status(model_id)
+    statuses = [package.engine_status(model_id, weights_root=root) for root in roots]
+    for status in statuses:
+        if bool(getattr(status, "available", False)):
+            return status
+    for status in statuses:
+        if _status_state(status) != "missing":
+            return status
+    return package.engine_status(model_id)
+
+
 def _available_engine_count() -> int:
     """Count registry engines whose status is ``available``; fail closed to zero."""
     try:
         package = _load_upscale_api()
-        return sum(1 for model in package.list_models() if bool(getattr(package.engine_status(model.model_id), "available", False)))
+        return sum(1 for model in package.list_models() if bool(getattr(_upscale_engine_status(package, model.model_id), "available", False)))
     except Exception:  # noqa: BLE001 - health must never fail or leak detail; unknown means zero
         return 0
 
@@ -560,7 +589,7 @@ def _validate_upscale_engine(settings: UpscaleSettings, provider: Callable[[str]
     model = package.get_model(settings.model_id)
     if model is None:
         raise _ApiFault(422, "validation_error", "model_id is not registered.", details={"field": "upscale.model_id"})
-    status = provider(settings.model_id) if provider is not None else package.engine_status(settings.model_id)
+    status = provider(settings.model_id) if provider is not None else _upscale_engine_status(package, settings.model_id)
     state = _status_state(status)
     if state == "unknown_model":
         raise _ApiFault(422, "validation_error", "model_id is not registered.", details={"field": "upscale.model_id"})
@@ -672,11 +701,7 @@ def create_app(
     async def startup() -> None:
         await asyncio.to_thread(store.initialize)
         await asyncio.to_thread(store.recover_interrupted)
-        roots: list[str] = []
-        if os.environ.get("KUKKIRI_WEIGHTS_ROOT"):
-            roots.append(os.environ["KUKKIRI_WEIGHTS_ROOT"])
-        roots.extend(part for part in os.environ.get("NIRMAL_WEIGHTS_ROOTS", "").split(os.pathsep) if part)
-        for configured in dict.fromkeys(roots):
+        for configured in _weight_root_candidates():
             try:
                 root = Path(configured).resolve(strict=True)
                 if root.is_dir():
@@ -911,7 +936,7 @@ def create_app(
         package = _load_upscale_api()
         result: list[dict[str, Any]] = []
         for model in package.list_models():
-            status = package.engine_status(model.model_id)
+            status = _upscale_engine_status(package, model.model_id)
             result.append({
                 "model_id": model.model_id,
                 "display_name": model.display_name,
