@@ -39,6 +39,16 @@ video = [
     "av==19.1.0",
     "PyNvVideoCodec==3.0.0; sys_platform == 'win32' or sys_platform == 'linux'",
 ]
+# Upscaler engine boundary (nirmal.upscale). Spandrel loads per-model PyTorch image
+# architectures; the registry still ships every model as unverified, so these
+# packages are needed only to run an engine whose weights were verified. Versions
+# were installed from the package indexes and smoke-imported on 2026-12-29
+# (spandrel 0.4.2 imports; torch 2.14.0+cu130 reports CUDA available on RTX 4070).
+upscale = [
+    "spandrel==0.4.2",
+    "torch==2.14.0",
+    "torchvision==0.29.0",
+]
 cuda-windows = [
     "tensorrt-cu13==11.5.0.63; sys_platform == 'win32'",
     "triton-windows==3.9.0.post30; sys_platform == 'win32'",
