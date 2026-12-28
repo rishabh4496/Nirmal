@@ -13,7 +13,8 @@ Host: Windows 11 x64; workspace `F:\Nirmal`
 | CUDA compiler/runtime | `nvcc` 13.0.88 at `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\nvcc.exe`; `cudart64_13.dll` is installed under `bin\x64` | Pass |
 | FFmpeg | `ffmpeg` and `ffprobe` available from `D:\ffmpeg\bin` | Pass |
 | Node/npm | Node `v26.15.1`, npm `11.21.3` | Pass |
-| Rust/Cargo | `rustc 1.101.0`, `cargo 1.101.0` | Pass |
+| Rust/Cargo | `rustc 1.101.0`, `cargo 1.101.0`; installed target `x86_64-pc-windows-msvc` | Pass |
+| MSVC/WebView2 | Visual Studio Build Tools `18\BuildTools`, MSVC `14.52.37025` (`cl.exe` present); WebView2 runtime `159.0.4402.78` | Pass |
 | GitHub CLI | `gh 2.108.0`; authenticated as `rishabh4496` with `repo` scope | Pass |
 | GitHub repository | Private repository `rishabh4496/Nirmal`; initial scaffold commit already exists on `origin/main` | Pass |
 | REA | `rea-agents@latest doctor --client codex --json`: `healthy: true`, Codex registration aligned, Node 26.15.1 detected | Pass for this client; optional native-provider diagnostics leave `environment_healthy: false` |
