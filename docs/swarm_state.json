@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "fdd0e66",
+      "last_checkpoint_sha": "04c2602",
       "failover_active": false
     },
     {
@@ -230,7 +230,7 @@
       "branch": "t3/bm-upscaler-core-and-api-v2",
       "role": "upscaler backend/API v2 manager",
       "status": "waiting",
-      "last_checkpoint_sha": "eb32416",
+      "last_checkpoint_sha": "e9610bc",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Afbdecf83-d9c1-49cc-8d9b-5f055e611f68"
     },
@@ -240,8 +240,8 @@
       "reasoning_effort": "xhigh",
       "branch": "t3/worker-a-upscale-engine-boundary-nirmal",
       "role": "upscaler engine adapter and registry",
-      "status": "active",
-      "last_checkpoint_sha": "eb32416",
+      "status": "completed",
+      "last_checkpoint_sha": "648f330",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Afee38547-f8d8-400b-9071-13adf7b2a682%3Adelegate-task%3A6ccbe622-d723-4309-b066-eb7e33af6272"
     },
@@ -252,7 +252,7 @@
       "branch": "t3/worker-b-api-v2-batches-store",
       "role": "API v2 batch/store/checkpoint implementation",
       "status": "active",
-      "last_checkpoint_sha": "eb32416",
+      "last_checkpoint_sha": "fe44858",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Afee38547-f8d8-400b-9071-13adf7b2a682%3Adelegate-task%3Ae0797839-7479-4ac4-bdc2-e17e1eb71689"
     },
@@ -263,9 +263,9 @@
       "branch": "t3/bm-upscaler-studio-and-batch-ui",
       "role": "upscaler Studio UI manager",
       "status": "completed",
-      "last_checkpoint_sha": "3a10ced5e6b551d6c2470127e43e53d8e53744f5",
+      "last_checkpoint_sha": "c59156798baca24064a70a9b2a039d3401f51620",
       "failover_active": false,
-      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A1da2fe78-bec2-4277-8940-344ab6532085"
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Athread-send%3A77c69718-c5a3-4526-a55d-f6333cdf1ee4"
     },
     {
       "agent_id": "upscaler-studio-reviewer",
@@ -310,6 +310,16 @@
       "last_checkpoint_sha": "08e7acd9ae1e09facfe96cc79793dd2b50d00ea8",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Ac8e9e697-e420-4409-886e-9af4a7769d77%3Adelegate-task%3Ad5d4e099-3a3f-4ad1-ba6d-70a7afd9e763"
+    },
+    {
+      "agent_id": "studio-branch-reviewer",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "read-only:t3/bm-upscaler-studio-and-batch-ui",
+      "role": "independent read-only review of Studio integration",
+      "status": "active",
+      "last_checkpoint_sha": "c59156798baca24064a70a9b2a039d3401f51620",
+      "failover_active": false
     }
   ],
   "failovers": [

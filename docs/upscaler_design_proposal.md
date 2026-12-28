@@ -161,6 +161,7 @@ Proposed v2 concepts (the versioned RFC is binding):
 ```
 
 - Keep one input per durable job. Add a batch endpoint or explicit batch group object to create multiple jobs with one shared settings snapshot. Folder expansion must be deterministic and return per-file validation errors.
+- For restoration modes, accept either an existing v1 profile ID or an inline strict restoration settings subset, never both; resolve and snapshot the effective profile settings at batch creation. Upscale-only requests carry neither restoration field.
 - Batch creation stores the discovered input manifest, expansion options, and shared settings revision. Per-file failures do not invalidate successful sibling jobs. Batch operations expose queued/active/completed/failed/cancelled counts.
 - Add persisted `upscale` and `output_verify` stages. Standalone mode records scan, restore, and restoration verify as skipped with a reason; combined mode records the full path.
 - Store model ID/revision/hash, effective precision/device, target geometry, temporal policy, and actual runtime metrics in the job snapshot.
