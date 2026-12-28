@@ -1,8 +1,46 @@
 import { MotionConfig, motion } from 'framer-motion'
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  BatchQueuePanel,
+  OutputPreflightPanel,
+  PresetModePanel,
+  createDefaultOutputSettings,
+  createDefaultUpscaleSettings,
+  type ApiV2Error,
+  type BackendAvailability,
+  type BatchItemState,
+  type BatchSummaryView,
+  type DraftSourceItem,
+  type ModelDescriptorView,
+  type OutputSettings,
+  type PreflightCheck,
+  type SourceEntry,
+  type UpscaleMode,
+  type UpscaleProgressSnapshot,
+  type UpscaleSettings,
+} from './components/upscale'
 import { loadShellStatus, type ShellStatus } from './lib/shell'
+import {
+  PROTOCOL_VERSION_V2,
+  createUpscaleApiV2Client,
+  isValidLocalAbsolutePath,
+  validateCreateBatchRequest,
+  validateCreateJobRequest,
+  type BatchCreateResponse,
+  type BatchSnapshot,
+  type JobSnapshotV2,
+} from './lib/upscaleApiV2'
+import {
+  inspectUpscaleSourcePath,
+  pickOutputDirectory,
+  pickUpscaleFiles,
+  pickUpscaleFolder,
+  type SourcePathInspection,
+} from './lib/upscalePicker'
 
 const StudioEmblem = lazy(() => import('./components/StudioEmblem'))
+
+type WorkspaceView = 'upscaler' | 'status'
 
 const initialStatus: ShellStatus = {
   appName: 'Nirmal Studio',
@@ -24,8 +62,129 @@ function StatusValue({ ready, children }: { ready: boolean; children: string }) 
   )
 }
 
+function normalizeSourceKey(kind: SourceEntry['kind'], path: string): string {
+  return `${kind}:${path.trim().toLowerCase()}`
+}
+
+function mapInspectionToLocalCheck(
+  inspection: SourcePathInspection,
+  expectedKind: SourceEntry['kind'],
+): NonNullable<DraftSourceItem['localCheck']> {
+  if (!inspection.is_absolute) {
+    return { status: 'invalid', message: inspection.note }
+  }
+  if (inspection.is_reparse_point) {
+    return { status: 'reparse_blocked', message: inspection.note }
+  }
+  if (!inspection.exists || inspection.kind === 'missing') {
+    return { status: 'missing', message: inspection.note }
+  }
+  if (inspection.kind === 'invalid') {
+    return { status: 'invalid', message: inspection.note }
+  }
+  if (inspection.kind !== expectedKind) {
+    return {
+      status: 'invalid',
+      message: `Expected ${expectedKind} but found ${inspection.kind}. ${inspection.note}`,
+    }
+  }
+  return { status: 'exists', message: inspection.note }
+}
+
+function toBatchSummary(resp: BatchCreateResponse | BatchSnapshot): BatchSummaryView {
+  return {
+    batch_id: resp.batch_id,
+    state: resp.state,
+    accepted_count: resp.accepted_count,
+    rejected_count: resp.rejected_count,
+    settings_revision: 'settings_revision' in resp ? resp.settings_revision : null,
+    items: resp.items.map((item) => ({
+      input: item.input,
+      job_id: item.job_id,
+      state: item.state as BatchItemState,
+      error: item.error
+        ? {
+            code: item.error.code,
+            message: item.error.message,
+            retryable: item.error.retryable,
+            details: item.error.details,
+          }
+        : null,
+      output_path: item.output_path ?? null,
+    })),
+  }
+}
+
+function toSingleJobBatchSummary(job: JobSnapshotV2, inputPath: string): BatchSummaryView {
+  const errObj =
+    job.error && typeof job.error === 'object' && 'code' in job.error && 'message' in job.error
+      ? ({
+          code: String(job.error.code),
+          message: String(job.error.message),
+          retryable: Boolean((job.error as { retryable?: unknown }).retryable),
+        } satisfies ApiV2Error)
+      : null
+
+  return {
+    batch_id: job.batch_id ?? `single-${job.job_id}`,
+    state: job.state,
+    accepted_count: 1,
+    rejected_count: 0,
+    items: [
+      {
+        input: inputPath,
+        job_id: job.job_id,
+        state: job.state as BatchItemState,
+        stage: job.stage,
+        output_path: job.output_path ?? null,
+        error: errObj,
+      },
+    ],
+  }
+}
+
+function createDraftId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  return `src-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
+}
+
 export default function App() {
+  const [view, setView] = useState<WorkspaceView>('upscaler')
   const [status, setStatus] = useState(initialStatus)
+
+  // Upscaler draft state (RFC v2)
+  const [mode, setMode] = useState<UpscaleMode>('upscale_only')
+  const [upscaleSettings, setUpscaleSettings] = useState<UpscaleSettings>(() =>
+    createDefaultUpscaleSettings(),
+  )
+  const [outputSettings, setOutputSettings] = useState<OutputSettings>(() =>
+    createDefaultOutputSettings(''),
+  )
+  const [sources, setSources] = useState<DraftSourceItem[]>([])
+  const [recursive, setRecursive] = useState(false)
+
+  // Honest picker & submission feedback
+  const [pickerNotice, setPickerNotice] = useState<{
+    tone: 'info' | 'warn'
+    text: string
+  } | null>(null)
+  const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState<ApiV2Error | null>(null)
+  const [batch, setBatch] = useState<BatchSummaryView | null>(null)
+  const [progressByJobId] = useState<Record<string, UpscaleProgressSnapshot>>({})
+  const [models] = useState<ModelDescriptorView[]>([])
+
+  // API v2 client: no loopback session exists in this desktop shell yet.
+  const apiClient = useMemo(
+    () =>
+      createUpscaleApiV2Client({
+        baseUrl: null,
+        token: null,
+      }),
+    [],
+  )
 
   useEffect(() => {
     let active = true
@@ -37,6 +196,470 @@ export default function App() {
     }
   }, [])
 
+  const backend = useMemo<BackendAvailability>(() => {
+    if (status.coreProcessConnected && status.processingWorkersReady) {
+      return {
+        connected: true,
+        protocolVersion: PROTOCOL_VERSION_V2,
+        statusMessage: 'Core process connected for API v2.',
+      }
+    }
+    return {
+      connected: false,
+      protocolVersion: null,
+      statusMessage:
+        'Core backend API v2 is not connected (no loopback session wired in this shell yet). Model registry, media probing, and submission remain unavailable.',
+    }
+  }, [status.coreProcessConnected, status.processingWorkersReady])
+
+  const addSourceEntries = useCallback(
+    async (entries: SourceEntry[]) => {
+      if (entries.length === 0) return
+
+      const toAdd: DraftSourceItem[] = []
+      const existingKeys = new Set(sources.map((s) => normalizeSourceKey(s.kind, s.path)))
+      let skippedDuplicates = 0
+
+      for (const entry of entries) {
+        const trimmed = entry.path.trim()
+        if (!trimmed) continue
+        const key = normalizeSourceKey(entry.kind, trimmed)
+        if (existingKeys.has(key)) {
+          skippedDuplicates += 1
+          continue
+        }
+        existingKeys.add(key)
+        toAdd.push({
+          id: createDraftId(),
+          kind: entry.kind,
+          path: trimmed,
+          localCheck: { status: 'unchecked', message: 'Inspecting local path…' },
+        })
+      }
+
+      if (toAdd.length === 0) {
+        if (skippedDuplicates > 0) {
+          setPickerNotice({
+            tone: 'info',
+            text: `Skipped ${skippedDuplicates} duplicate source${skippedDuplicates === 1 ? '' : 's'}.`,
+          })
+        }
+        return
+      }
+
+      setSources((prev) => [...prev, ...toAdd])
+      setSubmitError(null)
+      if (skippedDuplicates > 0) {
+        setPickerNotice({
+          tone: 'info',
+          text: `Added ${toAdd.length} source${toAdd.length === 1 ? '' : 's'} (skipped ${skippedDuplicates} duplicate${skippedDuplicates === 1 ? '' : 's'}).`,
+        })
+      } else {
+        setPickerNotice(null)
+      }
+
+      const inspections = await Promise.all(
+        toAdd.map(async (item) => {
+          const inspection = await inspectUpscaleSourcePath(item.path)
+          return {
+            id: item.id,
+            localCheck: mapInspectionToLocalCheck(inspection, item.kind),
+          }
+        }),
+      )
+
+      const byId = new Map(inspections.map((r) => [r.id, r.localCheck]))
+      setSources((prev) =>
+        prev.map((item) => {
+          const nextCheck = byId.get(item.id)
+          return nextCheck ? { ...item, localCheck: nextCheck } : item
+        }),
+      )
+    },
+    [sources],
+  )
+
+  const handleAddFiles = useCallback(async () => {
+    const result = await pickUpscaleFiles('Select video files to upscale')
+    if (result.status === 'selected') {
+      await addSourceEntries(result.paths.map((path) => ({ kind: 'file', path })))
+      return
+    }
+    if (result.status === 'cancelled') {
+      return
+    }
+    setPickerNotice({
+      tone: 'warn',
+      text:
+        result.message ??
+        `File picker returned status "${result.status}". Use manual absolute path entry if needed.`,
+    })
+  }, [addSourceEntries])
+
+  const handleAddFolder = useCallback(async () => {
+    const result = await pickUpscaleFolder('Select source folder to upscale')
+    if (result.status === 'selected') {
+      await addSourceEntries(result.paths.map((path) => ({ kind: 'directory', path })))
+      return
+    }
+    if (result.status === 'cancelled') {
+      return
+    }
+    setPickerNotice({
+      tone: 'warn',
+      text:
+        result.message ??
+        `Folder picker returned status "${result.status}". Use manual absolute path entry if needed.`,
+    })
+  }, [addSourceEntries])
+
+  const handleAddManualPath = useCallback(
+    (entry: SourceEntry) => {
+      void addSourceEntries([entry])
+    },
+    [addSourceEntries],
+  )
+
+  const handleRemoveSource = useCallback((id: string) => {
+    setSources((prev) => prev.filter((item) => item.id !== id))
+    setSubmitError(null)
+  }, [])
+
+  const handleBrowseOutputRoot = useCallback(async () => {
+    const result = await pickOutputDirectory('Select output root directory')
+    if (result.status === 'selected' && result.paths[0]) {
+      setOutputSettings((prev) => ({ ...prev, output_root: result.paths[0] }))
+      setPickerNotice(null)
+      return
+    }
+    if (result.status === 'cancelled') return
+    setPickerNotice({
+      tone: 'warn',
+      text: result.message ?? `Output directory picker returned status "${result.status}".`,
+    })
+  }, [])
+
+  const handleBrowseTempRoot = useCallback(async () => {
+    const result = await pickOutputDirectory('Select temporary workspace directory')
+    if (result.status === 'selected' && result.paths[0]) {
+      setOutputSettings((prev) => ({ ...prev, temp_root: result.paths[0] }))
+      setPickerNotice(null)
+      return
+    }
+    if (result.status === 'cancelled') return
+    setPickerNotice({
+      tone: 'warn',
+      text: result.message ?? `Temporary directory picker returned status "${result.status}".`,
+    })
+  }, [])
+
+  const preflightChecks = useMemo<PreflightCheck[]>(() => {
+    const checks: PreflightCheck[] = []
+
+    checks.push({
+      id: 'core-connection',
+      label: 'Core backend API v2',
+      status: backend.connected ? 'ready' : 'blocked',
+      detail: backend.connected
+        ? `Connected using protocol_version ${PROTOCOL_VERSION_V2}.`
+        : 'Not connected. No loopback API v2 session is active in this desktop shell.',
+    })
+
+    const blockedSources = sources.filter(
+      (s) =>
+        s.localCheck?.status === 'missing' ||
+        s.localCheck?.status === 'reparse_blocked' ||
+        s.localCheck?.status === 'invalid',
+    )
+    if (sources.length === 0) {
+      checks.push({
+        id: 'sources',
+        label: 'Source manifest',
+        status: 'pending',
+        detail: 'Add one or more absolute local files or folders to prepare a batch.',
+      })
+    } else if (blockedSources.length > 0) {
+      checks.push({
+        id: 'sources',
+        label: 'Source manifest',
+        status: 'blocked',
+        detail: `${blockedSources.length} source${blockedSources.length === 1 ? '' : 's'} failed non-authoritative local checks (missing, invalid, or reparse point).`,
+      })
+    } else {
+      checks.push({
+        id: 'sources',
+        label: 'Source manifest',
+        status: 'pending',
+        detail: `${sources.length} draft source${sources.length === 1 ? '' : 's'} queued. Authoritative directory expansion and media probing await backend.`,
+      })
+    }
+
+    if (!outputSettings.output_root.trim()) {
+      checks.push({
+        id: 'output-root',
+        label: 'Output root & collision check',
+        status: 'blocked',
+        detail: 'Set an absolute output_root directory before submitting.',
+      })
+    } else if (!isValidLocalAbsolutePath(outputSettings.output_root)) {
+      checks.push({
+        id: 'output-root',
+        label: 'Output root & collision check',
+        status: 'blocked',
+        detail: 'output_root must be a valid local absolute path.',
+      })
+    } else {
+      checks.push({
+        id: 'output-root',
+        label: 'Output root & collision check',
+        status: 'pending',
+        detail: `overwrite=${outputSettings.overwrite}. Collision verification awaits backend preflight.`,
+      })
+    }
+
+    checks.push({
+      id: 'color-policy',
+      label: 'Color policy (sdr_bt709_only)',
+      status: 'pending',
+      detail:
+        'Unprobed. Backend preflight will reject HDR or wide-gamut inputs with unsupported_color_profile.',
+    })
+
+    checks.push({
+      id: 'model-registry',
+      label: 'Model verification & license',
+      status: models.length > 0 ? 'pending' : 'blocked',
+      detail:
+        models.length > 0
+          ? `${models.length} model descriptor(s) received; server validates compatibility before job creation.`
+          : 'Unavailable. GET /api/v2/models has not returned verified model descriptors.',
+    })
+
+    if (mode === 'restore_then_upscale') {
+      checks.push({
+        id: 'restoration-subset',
+        label: 'Restoration settings snapshot',
+        status: 'blocked',
+        detail:
+          'Combined mode requires restoration_settings or profile_id from the restoration workflow before submission.',
+      })
+    }
+
+    return checks
+  }, [
+    backend.connected,
+    mode,
+    models.length,
+    outputSettings.output_root,
+    outputSettings.overwrite,
+    sources,
+  ])
+
+  const preflightBlocked = useMemo(
+    () => preflightChecks.some((check) => check.status === 'blocked'),
+    [preflightChecks],
+  )
+
+  const submitBlockerReason = useMemo(() => {
+    if (!backend.connected) {
+      return 'Core backend API v2 is not connected. Submission is disabled until a loopback session is active.'
+    }
+    if (sources.length === 0) {
+      return 'Add at least one file or folder before submitting.'
+    }
+    if (!outputSettings.output_root.trim() || !isValidLocalAbsolutePath(outputSettings.output_root)) {
+      return 'Enter a valid local absolute output_root directory.'
+    }
+    if (mode === 'restore_then_upscale') {
+      return 'Restore + Upscale requires restoration_settings or profile_id before submitting.'
+    }
+    if (preflightBlocked) {
+      return 'Resolve blocked preflight checks before submitting.'
+    }
+    return null
+  }, [backend.connected, mode, outputSettings.output_root, preflightBlocked, sources.length])
+
+  const handleSubmitBatch = useCallback(async () => {
+    const request = {
+      sources: sources.map((s) => ({ kind: s.kind, path: s.path })),
+      recursive,
+      on_error: 'continue' as const,
+      mode,
+      profile_id: null,
+      restoration_settings: null,
+      upscale: upscaleSettings,
+      output: outputSettings,
+    }
+    const localErrors = validateCreateBatchRequest(request)
+    if (localErrors.length > 0) {
+      setSubmitError(localErrors[0])
+      return
+    }
+
+    setSubmitting(true)
+    setSubmitError(null)
+    try {
+      const res = await apiClient.createBatch(request)
+      if (!res.ok) {
+        setSubmitError(res.error)
+        return
+      }
+      setBatch(toBatchSummary(res.data))
+    } finally {
+      setSubmitting(false)
+    }
+  }, [apiClient, mode, outputSettings, recursive, sources, upscaleSettings])
+
+  const handleSubmitSingle = useCallback(async () => {
+    if (sources.length !== 1 || sources[0].kind !== 'file') {
+      setSubmitError({
+        code: 'validation_error',
+        message: 'Submit Single requires exactly one explicit file entry.',
+        retryable: false,
+      })
+      return
+    }
+    const inputPath = sources[0].path
+    const request = {
+      input: inputPath,
+      mode,
+      profile_id: null,
+      restoration_settings: null,
+      upscale: upscaleSettings,
+      output: outputSettings,
+    }
+    const localErrors = validateCreateJobRequest(request)
+    if (localErrors.length > 0) {
+      setSubmitError(localErrors[0])
+      return
+    }
+
+    setSubmitting(true)
+    setSubmitError(null)
+    try {
+      const res = await apiClient.createJob(request)
+      if (!res.ok) {
+        setSubmitError(res.error)
+        return
+      }
+      if ('batch_id' in res.data && 'items' in res.data && Array.isArray(res.data.items)) {
+        setBatch(toBatchSummary(res.data))
+      } else {
+        setBatch(toSingleJobBatchSummary(res.data as JobSnapshotV2, inputPath))
+      }
+    } finally {
+      setSubmitting(false)
+    }
+  }, [apiClient, mode, outputSettings, sources, upscaleSettings])
+
+  const handlePauseBatch = useCallback(
+    async (batchId: string) => {
+      const res = await apiClient.pauseBatch(batchId)
+      if (!res.ok) {
+        setSubmitError(res.error)
+        return
+      }
+      setBatch(toBatchSummary(res.data))
+    },
+    [apiClient],
+  )
+
+  const handleResumeBatch = useCallback(
+    async (batchId: string) => {
+      const res = await apiClient.resumeBatch(batchId)
+      if (!res.ok) {
+        setSubmitError(res.error)
+        return
+      }
+      setBatch(toBatchSummary(res.data))
+    },
+    [apiClient],
+  )
+
+  const handleCancelBatch = useCallback(
+    async (batchId: string) => {
+      const res = await apiClient.cancelBatch(batchId)
+      if (!res.ok) {
+        setSubmitError(res.error)
+        return
+      }
+      setBatch(toBatchSummary(res.data))
+    },
+    [apiClient],
+  )
+
+  const handlePauseJob = useCallback(
+    async (jobId: string) => {
+      const res = await apiClient.pauseJob(jobId)
+      if (!res.ok) {
+        setSubmitError(res.error)
+        return
+      }
+      const next = res.data
+      setBatch((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((item) =>
+                item.job_id === jobId
+                  ? { ...item, state: next.state as BatchItemState, stage: next.stage }
+                  : item,
+              ),
+            }
+          : prev,
+      )
+    },
+    [apiClient],
+  )
+
+  const handleResumeJob = useCallback(
+    async (jobId: string) => {
+      const res = await apiClient.resumeJob(jobId)
+      if (!res.ok) {
+        setSubmitError(res.error)
+        return
+      }
+      const next = res.data
+      setBatch((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((item) =>
+                item.job_id === jobId
+                  ? { ...item, state: next.state as BatchItemState, stage: next.stage }
+                  : item,
+              ),
+            }
+          : prev,
+      )
+    },
+    [apiClient],
+  )
+
+  const handleCancelJob = useCallback(
+    async (jobId: string) => {
+      const res = await apiClient.cancelJob(jobId)
+      if (!res.ok) {
+        setSubmitError(res.error)
+        return
+      }
+      const next = res.data
+      setBatch((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((item) =>
+                item.job_id === jobId
+                  ? { ...item, state: next.state as BatchItemState, stage: next.stage }
+                  : item,
+              ),
+            }
+          : prev,
+      )
+    },
+    [apiClient],
+  )
+
   return (
     <MotionConfig reducedMotion="user">
       <motion.main
@@ -46,81 +669,216 @@ export default function App() {
         transition={{ duration: 0.32, ease: 'easeOut' }}
       >
         <header className="topbar">
-          <a className="brand" href="#overview" aria-label="Nirmal Studio home">
+          <a
+            className="brand"
+            href="#upscaler"
+            onClick={(e) => {
+              e.preventDefault()
+              setView('upscaler')
+            }}
+            aria-label="Nirmal Studio home"
+          >
             <span className="brand-mark" aria-hidden="true">
               N
             </span>
             <span>{status.appName}</span>
           </a>
+
+          <nav className="workspace-nav" aria-label="Studio workspace views">
+            <button
+              type="button"
+              className={`workspace-tab${view === 'upscaler' ? ' workspace-tab-active' : ''}`}
+              aria-pressed={view === 'upscaler'}
+              onClick={() => setView('upscaler')}
+            >
+              Upscaler
+            </button>
+            <button
+              type="button"
+              className={`workspace-tab${view === 'status' ? ' workspace-tab-active' : ''}`}
+              aria-pressed={view === 'status'}
+              onClick={() => setView('status')}
+            >
+              Runtime Status
+            </button>
+          </nav>
+
           <div className="topbar-meta">
-            <span className="stage-tag">{status.stage}</span>
+            <span className="topbar-connection">
+              <span
+                className={`status-dot${backend.connected ? ' status-dot-ready' : ''}`}
+                aria-hidden="true"
+              />
+              {backend.connected ? 'API v2 connected' : 'Backend offline'}
+            </span>
+            <span className="stage-tag">API v{PROTOCOL_VERSION_V2}</span>
             <span className="version-label">v{status.appVersion}</span>
           </div>
         </header>
 
-        <section className="hero" id="overview" aria-labelledby="hero-title">
-          <div className="hero-copy">
-            <p className="eyebrow">Local video restoration · desktop shell</p>
-            <h1 id="hero-title">A foundation for careful restoration.</h1>
-            <p className="hero-description">
-              Nirmal Studio is being built as a local-first workspace for video restoration.
-              This Stage 1 shell establishes the desktop frontend and its runtime status contract.
-            </p>
+        {view === 'upscaler' ? (
+          <div className="upscale-workspace" id="upscaler">
+            <div className="upscale-workspace-header">
+              <div>
+                <p className="eyebrow">API v2 Upscaler Workspace</p>
+                <h1>Video upscaling &amp; batch queue.</h1>
+                <p className="upscale-workspace-subtitle">
+                  Configure Standalone or Restore + Upscale runs with Balanced temporal defaults,
+                  explicit SDR BT.709 preflight gating, and immutable per-file batch manifests.
+                </p>
+              </div>
+              <span className="protocol-label">Protocol {PROTOCOL_VERSION_V2} contract</span>
+            </div>
+
+            {pickerNotice && (
+              <p
+                className={`upscale-notice${pickerNotice.tone === 'warn' ? ' upscale-notice-warn' : ''}`}
+                role="status"
+              >
+                {pickerNotice.text}
+              </p>
+            )}
+
+            <PresetModePanel
+              mode={mode}
+              onModeChange={setMode}
+              settings={upscaleSettings}
+              onSettingsChange={setUpscaleSettings}
+              models={models}
+              modelsStatus="unavailable"
+              backend={backend}
+              hasRestorationSettings={false}
+              restorationProfileId={null}
+              disabled={submitting}
+            />
+
+            <OutputPreflightPanel
+              output={outputSettings}
+              onOutputChange={setOutputSettings}
+              preflightChecks={preflightChecks}
+              onBrowseOutputRoot={() => {
+                void handleBrowseOutputRoot()
+              }}
+              onBrowseTempRoot={() => {
+                void handleBrowseTempRoot()
+              }}
+              disabled={submitting}
+            />
+
+            <BatchQueuePanel
+              sources={sources}
+              recursive={recursive}
+              onRecursiveChange={setRecursive}
+              onAddFiles={() => {
+                void handleAddFiles()
+              }}
+              onAddFolder={() => {
+                void handleAddFolder()
+              }}
+              onAddManualPath={handleAddManualPath}
+              onRemoveSource={handleRemoveSource}
+              backend={backend}
+              preflightBlocked={preflightBlocked}
+              submitBlockerReason={submitBlockerReason}
+              submitError={submitError}
+              submitting={submitting}
+              onSubmitBatch={() => {
+                void handleSubmitBatch()
+              }}
+              onSubmitSingle={() => {
+                void handleSubmitSingle()
+              }}
+              batch={batch}
+              progressByJobId={progressByJobId}
+              controlsDisabled={!backend.connected}
+              onPauseBatch={(id) => {
+                void handlePauseBatch(id)
+              }}
+              onResumeBatch={(id) => {
+                void handleResumeBatch(id)
+              }}
+              onCancelBatch={(id) => {
+                void handleCancelBatch(id)
+              }}
+              onPauseJob={(id) => {
+                void handlePauseJob(id)
+              }}
+              onResumeJob={(id) => {
+                void handleResumeJob(id)
+              }}
+              onCancelJob={(id) => {
+                void handleCancelJob(id)
+              }}
+            />
           </div>
-          <div className="emblem-panel" aria-label="Decorative wireframe emblem">
-            <Suspense fallback={<div className="emblem-fallback" aria-hidden="true" />}>
-              <StudioEmblem />
-            </Suspense>
-            <span className="emblem-caption">NIRMAL / STUDIO</span>
-          </div>
-        </section>
+        ) : (
+          <>
+            <section className="hero" id="overview" aria-labelledby="hero-title">
+              <div className="hero-copy">
+                <p className="eyebrow">Local video restoration · desktop shell</p>
+                <h1 id="hero-title">A foundation for careful restoration.</h1>
+                <p className="hero-description">
+                  Nirmal Studio is being built as a local-first workspace for video restoration.
+                  This shell reports the desktop runtime status contract honestly while API v2
+                  backend workers are being integrated.
+                </p>
+              </div>
+              <div className="emblem-panel" aria-label="Decorative wireframe emblem">
+                <Suspense fallback={<div className="emblem-fallback" aria-hidden="true" />}>
+                  <StudioEmblem />
+                </Suspense>
+                <span className="emblem-caption">NIRMAL / STUDIO</span>
+              </div>
+            </section>
 
-        <section className="status-panel" aria-labelledby="status-title">
-          <div className="panel-heading">
-            <div>
-              <p className="eyebrow">Current system state</p>
-              <h2 id="status-title">Runtime connection</h2>
-            </div>
-            <span className="protocol-label">Protocol {status.protocolVersion}</span>
-          </div>
+            <section className="status-panel" aria-labelledby="status-title">
+              <div className="panel-heading">
+                <div>
+                  <p className="eyebrow">Current system state</p>
+                  <h2 id="status-title">Runtime connection</h2>
+                </div>
+                <span className="protocol-label">Shell Protocol {status.protocolVersion}</span>
+              </div>
 
-          <dl className="status-list">
-            <div className="status-row">
-              <dt>Core runtime scaffold</dt>
-              <dd>
-                <StatusValue ready={status.coreRuntimePresent}>
-                  {status.coreRuntimePresent ? 'Present in repository' : 'Not detected'}
-                </StatusValue>
-              </dd>
-            </div>
-            <div className="status-row">
-              <dt>Core process</dt>
-              <dd>
-                <StatusValue ready={status.coreProcessConnected}>
-                  {status.coreProcessConnected ? 'Connected' : 'Not connected'}
-                </StatusValue>
-              </dd>
-            </div>
-            <div className="status-row">
-              <dt>Video processing workers</dt>
-              <dd>
-                <StatusValue ready={status.processingWorkersReady}>
-                  {status.processingWorkersReady ? 'Ready' : 'Not implemented'}
-                </StatusValue>
-              </dd>
-            </div>
-          </dl>
+              <dl className="status-list">
+                <div className="status-row">
+                  <dt>Core runtime scaffold</dt>
+                  <dd>
+                    <StatusValue ready={status.coreRuntimePresent}>
+                      {status.coreRuntimePresent ? 'Present in repository' : 'Not detected'}
+                    </StatusValue>
+                  </dd>
+                </div>
+                <div className="status-row">
+                  <dt>Core process</dt>
+                  <dd>
+                    <StatusValue ready={status.coreProcessConnected}>
+                      {status.coreProcessConnected ? 'Connected' : 'Not connected'}
+                    </StatusValue>
+                  </dd>
+                </div>
+                <div className="status-row">
+                  <dt>Video processing workers</dt>
+                  <dd>
+                    <StatusValue ready={status.processingWorkersReady}>
+                      {status.processingWorkersReady ? 'Ready' : 'Not implemented'}
+                    </StatusValue>
+                  </dd>
+                </div>
+              </dl>
 
-          <p className="status-message">{status.statusMessage}</p>
-        </section>
+              <p className="status-message">{status.statusMessage}</p>
+            </section>
 
-        <footer className="stage-note">
-          <span className="note-marker" aria-hidden="true">01</span>
-          <p>
-            This shell has not connected to <code>nirmal-core</code>. Video processing workers and
-            the Stage 5 product interface are not implemented yet.
-          </p>
-        </footer>
+            <footer className="stage-note">
+              <span className="note-marker" aria-hidden="true">01</span>
+              <p>
+                This shell has not connected to <code>nirmal-core</code>. Video processing workers
+                and the full Stage 5 product interface are not implemented yet.
+              </p>
+            </footer>
+          </>
+        )}
       </motion.main>
     </MotionConfig>
   )

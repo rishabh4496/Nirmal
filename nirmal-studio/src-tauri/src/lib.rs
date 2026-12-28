@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+mod upscale_picker;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ShellStatus {
@@ -29,7 +31,13 @@ fn get_shell_status() -> ShellStatus {
 
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![get_shell_status])
+        .invoke_handler(tauri::generate_handler![
+            get_shell_status,
+            upscale_picker::pick_upscale_files,
+            upscale_picker::pick_upscale_folder,
+            upscale_picker::pick_output_directory,
+            upscale_picker::inspect_upscale_source_path,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Nirmal Studio");
 }

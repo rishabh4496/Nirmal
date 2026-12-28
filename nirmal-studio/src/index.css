@@ -63,9 +63,114 @@ a {
 }
 
 .brand,
-.topbar-meta {
+.topbar-meta,
+.workspace-nav {
   display: inline-flex;
   align-items: center;
+}
+
+.workspace-nav {
+  gap: 6px;
+  padding: 4px;
+  border: 1px solid rgb(223 232 224 / 10%);
+  border-radius: 999px;
+  background: rgb(24 27 25 / 72%);
+}
+
+.workspace-tab {
+  padding: 6px 14px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: #8f9690;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease, border-color 140ms ease;
+}
+
+.workspace-tab:hover {
+  color: #dce2dc;
+}
+
+.workspace-tab:focus-visible {
+  outline: 2px solid #95ba9c;
+  outline-offset: 2px;
+}
+
+.workspace-tab-active {
+  border-color: rgb(188 211 194 / 24%);
+  background: rgb(123 158 132 / 14%);
+  color: #e8ebe7;
+}
+
+.upscale-workspace {
+  display: grid;
+  gap: 20px;
+  padding-top: 28px;
+}
+
+.upscale-workspace-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.upscale-workspace-header h1 {
+  margin-bottom: 8px;
+  font-size: clamp(26px, 3vw, 34px);
+  letter-spacing: -0.035em;
+}
+
+.upscale-workspace-subtitle {
+  max-width: 660px;
+  margin-bottom: 0;
+  color: #9ca29d;
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.upscale-notice {
+  margin: 0;
+  padding: 10px 14px;
+  border: 1px solid rgb(188 211 194 / 16%);
+  border-left: 2px solid #8eab95;
+  border-radius: 8px;
+  background: rgb(120 150 126 / 7%);
+  color: #c2cbc3;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.upscale-notice-warn {
+  border-color: rgb(219 180 112 / 24%);
+  border-left-color: #d4a85f;
+  background: rgb(212 168 95 / 8%);
+  color: #e5d2ab;
+}
+
+.topbar-connection {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #9da39e;
+}
+
+@media (max-width: 700px) {
+  .topbar {
+    flex-wrap: wrap;
+    gap: 12px;
+    padding-block: 12px;
+  }
+
+  .workspace-nav {
+    order: 3;
+    width: 100%;
+    justify-content: center;
+  }
 }
 
 .brand {
