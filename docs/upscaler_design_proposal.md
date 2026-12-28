@@ -28,7 +28,7 @@ The UI should offer quality/speed presets while keeping the exact model selectab
 
 The user selects one mode for each batch: **Demosaic only**, **Upscale only**, or **Demosaic + Upscale**. The selected mode and settings are snapshotted for every file in that batch. Users can queue several batches with different modes and settings; a folder or multi-file selection produces one durable job per input within its selected batch. Recursion is opt-in. Folder intake snapshots the deterministic list of discovered supported files when the batch is created; files added later are not silently included. Each job gets an independent status, retry, Stop, output path, parts list, and checkpoint. A batch/group ID links queue items for shared controls and progress summaries. The default is continue-on-error, with failed items shown individually. Batch pause/Stop applies to queued jobs immediately and active jobs at their next safe checkpoint. Output names are deterministic, and collisions require an explicit overwrite/rename decision before processing.
 
-For inputs longer than five minutes, the default target part length is five minutes (configurable in Advanced Settings). The UI lists each part as `processing`, `finalizing`, `ready`, or `failed`; only atomically finalized, playable parts are openable. Parts are written below a per-job `parts` directory and retained by default. Disk estimates include retained parts plus final merged output. A user may turn off retention after a verified final merge, but Stop always retains committed parts.
+For inputs longer than five minutes, the default target part length is five minutes (configurable in Advanced Settings). Exactly 300 seconds remains one part; automatic segmentation begins only above 300 seconds. The UI lists each part as `queued`, `processing`, `finalizing`, `ready`, `partial_ready`, or `failed`; `ready` and `partial_ready` parts are openable only after atomic finalization and media verification. Parts are written below a per-job `parts` directory and retained by default. Disk estimates include retained parts plus final merged output. A user may turn off retention after a verified final merge, but Stop always retains committed parts.
 
 Before starting, show:
 
@@ -48,15 +48,15 @@ The existing detection/restoration workflow remains available as a standalone mo
 
 The existing restoration stages run first. Every restored span must pass Stage 3 before its output is accepted; clean spans contribute their original frames. The combined frame sequence then enters the upscaler, since clean spans also need the requested spatial-resolution change. For inputs over five minutes, the coordinator partitions by exact source timeline near the five-minute target, preferring a nearby hard cut when available. Temporal engines receive required context around boundaries; context frames are removed by global frame identity before part finalization so the parts have no gap or duplicate. Each part is encoded as a complete playable file with correct timestamps and compatible audio/subtitle streams where possible. On success, parts are merged into one final output. The target is one final lossy encode per completed part and no intermediate lossy encode between restoration and upscaling; a full-file single encode is not promised for segmented work.
 
-Stop is graceful. It transitions the job to `stopping`, asks the active engine to drain to its next safe window/frame boundary, closes and verifies the current partial part when it has usable output, then merges all ready parts into a playable `<name>.partial.<container>` file. Previously finalized parts are never removed by Stop. If no part is ready, no partial file is claimed. The job ends in `stopped` with progress, ready part paths, partial output path if present, and resume eligibility recorded. Pause preserves checkpoints; Pause followed by Stop runs the same finalization. An explicit user discard action is separate and must never be invoked by Stop.
+Stop is graceful. It transitions the job to `stopping`, asks the active engine to drain to its next safe window/frame boundary, closes and verifies the current partial part when it has usable output, then assembles the longest contiguous source prefix starting at global frame 0 from `ready` parts and the active `partial_ready` part through the last safe global frame. It publishes a playable `<name>.partial.<container>` only after assembled-output verification passes. Previously finalized parts are never removed by Stop. If no contiguous prefix is available or final verification fails, no partial output is claimed and the individual committed parts remain openable. The job ends in `stopped` with progress, ready/partial-ready part paths, partial output path if present, and resume eligibility recorded. Pause preserves checkpoints; Pause followed by Stop runs the same finalization. An explicit user discard action is separate and must never be invoked by Stop.
 
 Proposed flow:
 
 ```text
-probe → scan → restore → restoration verify → upscale → output verify → assemble
+probe → scan → restore → restoration verify → upscale → assemble → output verify
 ```
 
-For standalone jobs, `scan` and `restore` are explicitly skipped; output verification still checks the upscaled result. Temporary intermediates must be lossless or frame/chunk based; do not create an intermediate lossy encode between restoration and upscaling.
+For upscale-only jobs, `scan`, `restore`, and restoration verify are explicitly skipped. For demosaic-only jobs, `upscale` is skipped. In all modes, output verification checks the assembled output after merge. Each individual part also receives media verification before it becomes openable. Temporary intermediates must be lossless or frame/chunk based; do not create an intermediate lossy encode between restoration and upscaling.
 
 ### 2.4 Resolution and frame policy
 
@@ -132,20 +132,30 @@ An adapter must prove frame-count and temporal-window behavior on an input clip.
 
 The current API RFC v1 is marked locked, rejects unknown request fields, and fixes the persisted stage list as `scan`, `restore`, `verify`, and `assemble`. This feature must use an explicit API v2 contract rather than silently adding incompatible fields or stages to v1.
 
-Proposed v2 concepts (names are illustrative until the RFC is updated):
+Proposed v2 concepts (the versioned RFC is binding):
 
 ```json
 {
   "mode": "upscale_only",
+  "restoration_settings": null,
   "upscale": {
-    "enabled": true,
     "family": "temporal",
     "model_id": "registered-model-id",
-    "scale": "x2",
-    "target_width": null,
-    "target_height": null,
     "quality_preset": "balanced",
-    "device_policy": "auto"
+    "scale": {"kind": "factor", "value": 2.0},
+    "target_policy": "preserve_aspect",
+    "temporal_stability": "native",
+    "detail_synthesis": "balanced",
+    "device_policy": "auto",
+    "device_ids": [],
+    "tile_size": null,
+    "tile_overlap": null,
+    "segmentation": {
+      "enabled": "auto",
+      "target_part_duration_seconds": 300,
+      "hard_cut_snap_tolerance_seconds": 30,
+      "keep_parts": true
+    }
   }
 }
 ```

@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "a7e10f1",
+      "last_checkpoint_sha": "fdd0e66",
       "failover_active": false
     },
     {
@@ -262,10 +262,32 @@
       "reasoning_effort": "high",
       "branch": "t3/bm-upscaler-studio-and-batch-ui",
       "role": "upscaler Studio UI manager",
-      "status": "running",
-      "last_checkpoint_sha": "14bb1eb",
+      "status": "completed",
+      "last_checkpoint_sha": "3a10ced5e6b551d6c2470127e43e53d8e53744f5",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A1da2fe78-bec2-4277-8940-344ab6532085"
+    },
+    {
+      "agent_id": "upscaler-studio-reviewer",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/review-segmented-studio-branch",
+      "role": "read-only review of Studio segmented batch, runtime, and Stop implementation",
+      "status": "completed",
+      "last_checkpoint_sha": "fdd0e66",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Ae738f7a9-33eb-4f50-9a19-10e86b9952d6"
+    },
+    {
+      "agent_id": "upscaler-contract-reviewer",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/review-v2-batch-and-stop-contract",
+      "role": "read-only review of API v2 batch modes, segmented parts, and graceful Stop contract",
+      "status": "completed",
+      "last_checkpoint_sha": "fdd0e66",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Ab5633995-fe8f-4cde-937f-c3ebad62dc66"
     },
     {
       "agent_id": "BM-Upscaler-Studio-worker-A",

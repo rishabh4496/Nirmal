@@ -9,7 +9,7 @@
 - API v1 routes, models, SQLite rows, event envelopes, and behavior remain unchanged.
 - API v2 uses `/api/v2` HTTP routes and `/api/v2/events`; a v2 client authenticates with `protocol_version: 2`.
 - Request models are strict and reject unknown fields. API v2 must not change v1 schema definitions to accept new fields.
-- One local server process may expose both `/api/v1/*` and `/api/v2/*`. Its startup-ready handshake identifies the negotiated v2 session and ephemeral loopback port; it does not disable v1 routes. The Tauri shell supplies a fresh bearer token through `NIRMAL_SESSION_TOKEN`, keeps it in memory, and binds the core process to a Windows Job Object configured to terminate child processes when the shell closes.
+- One local server process may expose both `/api/v1/*` and `/api/v2/*`. Its startup-ready handshake identifies the negotiated v2 session and ephemeral loopback port; it does not disable v1 routes. The Tauri shell supplies a fresh bearer token through `NIRMAL_SESSION_TOKEN`, keeps it in memory, and binds the core process to a Windows Job Object configured to terminate child processes when the shell closes. Every `/api/v2/*` HTTP request requires `Authorization: Bearer <session-token>`; `/api/v2/events` requires that token in its first auth frame and never in the URL. The unauthenticated process-ready line is private child stdout and is not an HTTP endpoint.
 - All frame ranges remain zero-based and inclusive. Preserve exact PTS and rational time base.
 - Persist job/batch state before emitting WebSocket events.
 
@@ -48,7 +48,7 @@ Rules:
 - `device_policy`: `auto` or `explicit`. Explicit selection requires non-empty valid capability IDs in `device_ids`.
 - `tile_size` and `tile_overlap` are both `null` for engine defaults or both positive integers accepted by the selected model. The server never silently changes unsupported geometry.
 - Scale, precision, tiling, and temporal settings are validated against the verified model descriptor before a job is created.
-- `segmentation.enabled` is `auto`, `true`, or `false`. `auto` segments inputs longer than 300 seconds and keeps shorter inputs as one part. `target_part_duration_seconds` is an integer from 60 through 1800; the default is 300. `hard_cut_snap_tolerance_seconds` is an integer from 0 through 60; the default is 30. A split may snap to the nearest detected hard cut only within that tolerance. Parts cover the source timeline without gaps or duplicate output frames. `keep_parts` defaults to `true`; Stop always retains committed parts regardless of this value.
+- `segmentation.enabled` is `auto`, `true`, or `false`. `auto` segments inputs longer than 300 seconds and keeps inputs of exactly 300 seconds or less as one part. `target_part_duration_seconds` is an integer from 60 through 1800; the default is 300. `hard_cut_snap_tolerance_seconds` is an integer from 0 through 60; the default is 30. A split may snap to the nearest detected hard cut only within that tolerance. Parts cover the source timeline without gaps or duplicate output frames. `keep_parts` defaults to `true`; Stop always retains committed parts regardless of this value.
 
 ## 3. Batch and job creation
 
@@ -147,17 +147,17 @@ Response:
 API v2 stage order:
 
 ```text
-scan → restore → verify → upscale → output_verify → assemble
+scan → restore → verify → upscale → assemble → output_verify
 ```
 
-- `restore_only` runs `scan`, `restore`, and restoration `verify`; it records `upscale` as skipped with a reason, then runs `output_verify` and `assemble`.
-- `upscale_only` records `scan`, `restore`, and restoration `verify` as skipped with a reason, then runs `upscale`, `output_verify`, and `assemble`.
+- `restore_only` runs `scan`, `restore`, and restoration `verify`; it records `upscale` as skipped with a reason, then runs `assemble` and `output_verify`.
+- `upscale_only` records `scan`, `restore`, and restoration `verify` as skipped with a reason, then runs `upscale`, `assemble`, and `output_verify`.
 - `restore_then_upscale` runs restoration stages first. A failed restored span cannot enter upscale. Clean spans contribute source frames to the combined frame sequence.
-- `output_verify` checks output dimensions/frame identity, timestamps/duration, color policy, and temporal stability where applicable for the final output in each mode. It cannot prove semantic truth or guarantee no hallucination.
+- `output_verify` runs after `assemble` and checks the final merged output's dimensions/frame identity, timestamps/duration, color policy, and temporal stability where applicable. It cannot prove semantic truth or guarantee no hallucination. Each part must separately pass media integrity checks before the part is published as openable; this is not a substitute for verifying the assembled final or partial output.
 - V2 job states include `stopping` and `stopped`, plus `upscaling` and `output_verifying`; v1 states remain unchanged. A stopped job is terminal for that run but may be resumed as a new run from its durable checkpoint.
 - Segmentation is a persisted job execution plan applied across all active stages in all three modes; `restore_only` therefore receives the same visible parts and Stop behavior as upscale jobs. It does not add or reorder the v2 stage names. Per-part state values are `queued`, `processing`, `finalizing`, `ready`, `partial_ready`, or `failed`.
-- A successful run verifies every part, assembles one final output, and retains part files according to `keep_parts`. If retention is disabled, ready parts may be removed only after the final output passes verification. A Stop request always retains all ready/partial-ready parts.
-- Stop first prevents new parts from starting. The active adapter drains to its next safe boundary and reports the last complete global frame/PTS. The coordinator finalizes that usable range as a partial-ready part if it contains output, then attempts assembly from contiguous ready ranges only. It never fills missing frames with fabricated content. A partial output uses the deterministic `<stem>.partial.<container>` name and is published only after its timestamps, frame count, and A/V bounds verify. If no usable range exists, the partial output path is null. If assembly cannot be verified, parts remain available and the job reports the assembly error rather than claiming a playable partial.
+- A successful run verifies every part, assembles one final output, and runs `output_verify` over that assembled file. It retains part files according to `keep_parts`. If retention is disabled, ready parts may be removed only after the final output passes verification. A Stop request always retains all ready/partial-ready parts.
+- Stop first prevents new parts from starting. The active adapter drains to its next safe boundary and reports the last complete global frame/PTS. The coordinator finalizes that usable range as a `partial_ready` part if it contains output. It then attempts a partial assembly from the longest contiguous source prefix starting at global frame 0, including every `ready` part and the active `partial_ready` part through the last safe frame. It never fills missing frames with fabricated content. A partial output uses the deterministic `<stem>.partial.<container>` name and is published only after `output_verify` confirms its frame count, timestamps, and A/V bounds. If there is no contiguous prefix or final verification fails, the partial output path is null; all committed parts remain available and the job reports the assembly/verification error rather than claiming a playable partial.
 - Pause followed by Stop follows the same procedure. A Stop sent during a pause does not wait for a resume action.
 - Part manifests persist part ID/index, inclusive global frame bounds, exact first/last PTS and time base, engine context bounds, state, output path, content hash, frame count, verification result, and failure details. Part writes use a temporary name and atomic rename before `ready`/`partial_ready` publication. Disk estimates account for retained parts plus a final/partial assembly.
 - Migration adds v2 tables/columns without dropping or rewriting existing v1 records. Existing v1 jobs remain readable and controllable via v1 endpoints.
@@ -200,6 +200,8 @@ V2 errors retain the v1 envelope and add stable codes as needed, including `unsu
 ## 9. Implementation and acceptance gates
 
 - Add v2 tests for strict validation of all three modes, mixed-validity batch expansion, immutable manifests, no-reparse-point recursion, collision handling, independent job durability, pause/resume/stop semantics, and v1 compatibility.
-- Add segmentation tests for exact timeline coverage/no duplicates, cut snapping within tolerance, temporal context trimming, visible atomic parts, Stop while processing and while paused, crash recovery, and verified playable partial assembly from contiguous completed ranges.
+- Add explicit batch-isolation tests proving separate batches can hold different modes/settings, later draft edits cannot change an accepted snapshot, and a failure/Stop/event in one batch does not mutate a sibling batch.
+- Add segmentation tests for exactly 300 seconds versus more than 300 seconds, exact timeline coverage/no duplicates, cut snapping within tolerance, temporal context trimming, visible atomic parts, Stop while processing and while paused, crash recovery, full successful merge, and a verified playable partial assembly containing the active `partial_ready` range through the last safe global frame.
+- Add local runtime security tests for 127.0.0.1-only binding, ephemeral-port readiness handshake, bearer-token rejection/acceptance on v2 HTTP endpoints, WebSocket auth, secret redaction, Python version resolution, and Windows Job Object child-tree termination.
 - Test all media and engine paths with actual FFmpeg and real installed weights. No mock inference can count as an engine pass.
 - Mark a model supported only after Windows execution, real inference, frame/timestamp integrity, temporal inspection, hardware measurement, and license/hash evidence are recorded for that exact artifact revision.
