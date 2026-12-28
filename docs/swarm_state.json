@@ -19,6 +19,16 @@
       "status": "completed",
       "last_checkpoint_sha": "81737bab2edf0be16d0dee82cd529b67e2691be3",
       "failover_active": false
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A9b92a967-4b9f-47f5-bb70-06cfe6603f53",
+      "model": "claudeAgent/claude-opus-5-6",
+      "reasoning_effort": "high",
+      "branch": "pending T3 worktree metadata",
+      "role": "BM-1 core runtime lead",
+      "status": "active",
+      "last_checkpoint_sha": "8fb1b07",
+      "failover_active": false
     }
   ],
   "failovers": []
