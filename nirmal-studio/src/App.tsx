@@ -1,5 +1,5 @@
 import { MotionConfig, motion } from 'framer-motion'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BatchQueuePanel,
   MODE_DISPLAY_LABELS,
@@ -22,9 +22,16 @@ import {
   type UpscaleProgressSnapshot,
   type UpscaleSettings,
 } from './components/upscale'
-import { loadShellStatus, type ShellStatus } from './lib/shell'
+import {
+  loadCoreSession,
+  loadShellStatus,
+  retryCoreConnection,
+  type CoreSessionCredentials,
+  type ShellStatus,
+} from './lib/shell'
 import {
   PROTOCOL_VERSION_V2,
+  applyWsV2EventToBatches,
   createUpscaleApiV2Client,
   freezeCreateBatchRequest,
   isValidLocalAbsolutePath,
@@ -37,6 +44,7 @@ import {
   type JobSnapshotV2,
   type PartManifest,
   type PartialOutputInfo,
+  type WsV2Envelope,
 } from './lib/upscaleApiV2'
 import {
   inspectUpscaleSourcePath,
@@ -55,11 +63,24 @@ const initialStatus: ShellStatus = {
   appName: 'Nirmal Studio',
   appVersion: '0.1.0',
   stage: 'Stage 1',
-  protocolVersion: 1,
-  coreRuntimePresent: true,
+  protocolVersion: 2,
+  coreRuntimePresent: false,
   coreProcessConnected: false,
   processingWorkersReady: false,
+  sessionId: null,
+  baseUrl: null,
+  port: null,
   statusMessage: 'Reading desktop shell status…',
+}
+
+const initialCoreSession: CoreSessionCredentials = {
+  connected: false,
+  baseUrl: null,
+  token: null,
+  protocolVersion: null,
+  sessionId: null,
+  port: null,
+  statusMessage: 'Reading local core session…',
 }
 
 function StatusValue({ ready, children }: { ready: boolean; children: string }) {
@@ -371,43 +392,194 @@ export default function App() {
   const [draftBatches, setDraftBatches] = useState<DraftBatchEntry[]>([])
   const [batches, setBatches] = useState<BatchSummaryView[]>([])
   const [progressByJobId] = useState<Record<string, UpscaleProgressSnapshot>>({})
-  const [models] = useState<ModelDescriptorView[]>([])
+  const [models, setModels] = useState<ModelDescriptorView[]>([])
+  const [modelsStatus, setModelsStatus] = useState<'idle' | 'loading' | 'available' | 'unavailable'>(
+    'unavailable',
+  )
+  const [coreSession, setCoreSession] = useState<CoreSessionCredentials>(initialCoreSession)
+  const [retryingCore, setRetryingCore] = useState(false)
+  const lastEventCursorRef = useRef<number | null>(null)
+  const batchSnapshotsRef = useRef<BatchSnapshot[]>([])
 
-  // API v2 client: no loopback session exists in this desktop shell yet.
+  // Keep WS reducer ref synced with HTTP-created/updated batches.
+  useEffect(() => {
+    const existingById = new Map(batchSnapshotsRef.current.map((b) => [b.batch_id, b]))
+    batchSnapshotsRef.current = batches.map((b) => {
+      const prev = existingById.get(b.batch_id)
+      return {
+        batch_id: b.batch_id,
+        state: b.state,
+        settings_revision: b.settings_revision ?? prev?.settings_revision ?? 0,
+        accepted_count: b.accepted_count,
+        rejected_count: b.rejected_count,
+        settings: prev?.settings,
+        items: b.items.map((item) => ({
+          input: item.input,
+          job_id: item.job_id,
+          state: item.state,
+          error: item.error ? { ...item.error, retryable: item.error.retryable ?? false } : null,
+          output_path: item.output_path ?? null,
+          parts: item.parts as BatchSnapshot['items'][number]['parts'],
+          ready_part_paths: item.ready_part_paths,
+          partial_output_path: item.partial_output_path ?? null,
+          partial_output: item.partial_output as BatchSnapshot['items'][number]['partial_output'],
+          resume_eligible: item.resume_eligible ?? null,
+          completed_percent: item.completed_percent ?? null,
+          last_committed_frame: item.last_committed_frame ?? null,
+          last_committed_pts: item.last_committed_pts ?? null,
+          assembly_error: item.assembly_error ?? null,
+          draining: item.draining ?? null,
+        })),
+      }
+    })
+  }, [batches])
+
+  // API v2 client bound strictly to the in-memory Tauri loopback session.
+  // In browser preview, baseUrl and token remain null (explicitly offline).
   const apiClient = useMemo(
     () =>
       createUpscaleApiV2Client({
-        baseUrl: null,
-        token: null,
+        baseUrl: coreSession.connected ? coreSession.baseUrl : null,
+        token: coreSession.connected ? coreSession.token : null,
       }),
-    [],
+    [coreSession.baseUrl, coreSession.connected, coreSession.token],
   )
 
   useEffect(() => {
     let active = true
-    void loadShellStatus().then((loadedStatus) => {
-      if (active) setStatus(loadedStatus)
+    let timer: number | undefined
+
+    const refresh = async () => {
+      const [loadedStatus, loadedSession] = await Promise.all([
+        loadShellStatus(),
+        loadCoreSession(),
+      ])
+      if (!active) return
+      setStatus(loadedStatus)
+      setCoreSession(loadedSession)
+
+      const stillStarting =
+        !loadedSession.connected &&
+        /starting|spawning|reading/i.test(loadedSession.statusMessage)
+      if (stillStarting) {
+        timer = window.setTimeout(() => {
+          void refresh()
+        }, 600)
+      }
+    }
+
+    void refresh()
+    return () => {
+      active = false
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [])
+
+  // Load real verified model registry only once API v2 session is connected.
+  useEffect(() => {
+    if (!coreSession.connected || coreSession.protocolVersion !== PROTOCOL_VERSION_V2) {
+      setModels([])
+      setModelsStatus('unavailable')
+      return
+    }
+    let active = true
+    setModelsStatus('loading')
+    void apiClient.listModels().then((res) => {
+      if (!active) return
+      if (!res.ok) {
+        setModels([])
+        setModelsStatus('unavailable')
+        return
+      }
+      setModels(
+        res.data.map((m) => ({
+          model_id: m.model_id,
+          display_name: m.display_name,
+          family: m.family,
+          verification_state: m.verification_state,
+          license_summary: m.license_id ?? m.license_status ?? null,
+        })),
+      )
+      setModelsStatus('available')
     })
     return () => {
       active = false
     }
+  }, [apiClient, coreSession.connected, coreSession.protocolVersion])
+
+  // Subscribe to durable /api/v2/events WebSocket using auth frame (never URL token).
+  useEffect(() => {
+    if (!coreSession.connected || coreSession.protocolVersion !== PROTOCOL_VERSION_V2) {
+      return
+    }
+    const wsUrl = apiClient.buildEventsWebSocketUrl()
+    const authFrame = apiClient.createEventsAuthFrame()
+    if (!wsUrl || !authFrame || typeof WebSocket === 'undefined') {
+      return
+    }
+
+    const socket = new WebSocket(wsUrl)
+    socket.addEventListener('open', () => {
+      socket.send(JSON.stringify(authFrame))
+    })
+    socket.addEventListener('message', (msg) => {
+      if (typeof msg.data !== 'string') return
+      let parsed: WsV2Envelope<unknown>
+      try {
+        parsed = JSON.parse(msg.data) as WsV2Envelope<unknown>
+      } catch {
+        return
+      }
+      const res = applyWsV2EventToBatches(
+        batchSnapshotsRef.current,
+        lastEventCursorRef.current,
+        parsed,
+      )
+      if (!res.applied) return
+      lastEventCursorRef.current = res.lastSeq
+      batchSnapshotsRef.current = res.batches
+      setBatches((prev) => {
+        let nextList = prev
+        for (const snap of res.batches) {
+          nextList = upsertBatchSummaryInList(
+            nextList,
+            toBatchSummary(snap, res.lastSeq),
+          )
+        }
+        return nextList
+      })
+    })
+    return () => {
+      socket.close()
+    }
+  }, [apiClient, coreSession.connected, coreSession.protocolVersion])
+
+  const handleRetryCore = useCallback(async () => {
+    setRetryingCore(true)
+    try {
+      const nextSession = await retryCoreConnection()
+      const nextStatus = await loadShellStatus()
+      setCoreSession(nextSession)
+      setStatus(nextStatus)
+    } finally {
+      setRetryingCore(false)
+    }
   }, [])
 
   const backend = useMemo<BackendAvailability>(() => {
-    if (status.coreProcessConnected && status.processingWorkersReady) {
+    if (coreSession.connected && coreSession.protocolVersion === PROTOCOL_VERSION_V2) {
       return {
         connected: true,
-        protocolVersion: PROTOCOL_VERSION_V2,
-        statusMessage: 'Core process connected for API v2.',
+        protocolVersion: coreSession.protocolVersion,
+        statusMessage: coreSession.statusMessage,
       }
     }
     return {
       connected: false,
-      protocolVersion: null,
-      statusMessage:
-        'Core backend API v2 is not connected (no loopback session wired in this shell yet). Model registry, media probing, and submission remain unavailable.',
+      protocolVersion: coreSession.protocolVersion,
+      statusMessage: coreSession.statusMessage,
     }
-  }, [status.coreProcessConnected, status.processingWorkersReady])
+  }, [coreSession.connected, coreSession.protocolVersion, coreSession.statusMessage])
 
   const addSourceEntries = useCallback(
     async (entries: SourceEntry[]) => {
@@ -1117,7 +1289,7 @@ export default function App() {
               settings={upscaleSettings}
               onSettingsChange={setUpscaleSettings}
               models={models}
-              modelsStatus="unavailable"
+              modelsStatus={modelsStatus}
               backend={backend}
               hasRestorationSettings={false}
               restorationProfileId={null}
@@ -1257,6 +1429,23 @@ export default function App() {
               </dl>
 
               <p className="status-message">{status.statusMessage}</p>
+              <div style={{ padding: '0 30px 24px', display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="nirmal-upscale-btn nirmal-upscale-btn-sm"
+                  disabled={retryingCore}
+                  onClick={() => {
+                    void handleRetryCore()
+                  }}
+                >
+                  {retryingCore ? 'Reconnecting…' : 'Reconnect Core Server'}
+                </button>
+                {status.sessionId && (
+                  <code style={{ fontSize: 11, color: '#9ca29d' }}>
+                    session: {status.sessionId}
+                  </code>
+                )}
+              </div>
             </section>
 
             <footer className="stage-note">
