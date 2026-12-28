@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "e3a6deb5167a03bfe8f36be9634084af0b8c9cfa",
+      "last_checkpoint_sha": "d9ea73e51333ee21888d474f4dda9511f532efd5",
       "failover_active": false
     },
     {
@@ -196,8 +196,8 @@
       "reasoning_effort": "xhigh",
       "branch": "t3/stage-2-span-continuity-review",
       "role": "Stage 2 independent span continuity reviewer",
-      "status": "active",
-      "last_checkpoint_sha": "0f94c77ad994d11e47de20c1786035de4c8d5bf4",
+      "status": "completed",
+      "last_checkpoint_sha": "e9b30537812bdb73689b8cabe4776f9b67105003",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A0c9afd0c-6c5e-4133-b6be-d4964f0f01aa"
     },
