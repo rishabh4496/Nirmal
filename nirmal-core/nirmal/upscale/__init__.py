@@ -1,0 +1,82 @@
+"""Frame-oriented video upscaling boundaries and verified model metadata."""
+
+from nirmal.upscale.contract import (
+    AdapterCapabilities,
+    ContractViolation,
+    EngineAdapter,
+    FrameIdentity,
+    FrameOutput,
+    StreamGeometry,
+    WindowSpec,
+    check_window_output,
+)
+from nirmal.upscale.decode import DecodeError, iter_windows
+from nirmal.upscale.probe import (
+    ColorVerdict,
+    ProbeError,
+    VideoProbe,
+    classify_color,
+    probe_video,
+)
+from nirmal.upscale.registry import (
+    QUALITY_PRESETS,
+    EngineStatus,
+    ModelSpec,
+    engine_status,
+    get_model,
+    list_models,
+)
+from nirmal.upscale.segmentation import (
+    HARD_CUT_MEAN_ABS_DIFF_THRESHOLD,
+    PartialVerdict,
+    PartPlanningError,
+    PartRecord,
+    PartSpec,
+    PartVerdict,
+    SegmentationPolicy,
+    detect_hard_cuts,
+    next_safe_boundary,
+    plan_parts,
+    snap_to_cut,
+    verify_part,
+    verify_partial,
+)
+from nirmal.upscale.spandrel_adapter import SpandrelFrameAdapter
+
+__all__ = [
+    "HARD_CUT_MEAN_ABS_DIFF_THRESHOLD",
+    "QUALITY_PRESETS",
+    "AdapterCapabilities",
+    "ColorVerdict",
+    "ContractViolation",
+    "DecodeError",
+    "EngineAdapter",
+    "EngineStatus",
+    "FrameIdentity",
+    "FrameOutput",
+    "ModelSpec",
+    "PartPlanningError",
+    "PartRecord",
+    "PartSpec",
+    "PartVerdict",
+    "PartialVerdict",
+    "ProbeError",
+    "SegmentationPolicy",
+    "SpandrelFrameAdapter",
+    "StreamGeometry",
+    "VideoProbe",
+    "WindowSpec",
+    "check_window_output",
+    "classify_color",
+    "detect_hard_cuts",
+    "engine_status",
+    "get_model",
+    "iter_windows",
+    "list_models",
+    "next_safe_boundary",
+    "plan_parts",
+    "probe_video",
+    "snap_to_cut",
+    "verify_part",
+    "verify_partial",
+]
