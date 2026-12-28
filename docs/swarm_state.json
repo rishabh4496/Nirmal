@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "project": "Nirmal",
+  "active_agents": [
+    {
+      "agent_id": "root",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "main",
+      "status": "active",
+      "last_checkpoint_sha": "81737bab2edf0be16d0dee82cd529b67e2691be3",
+      "failover_active": false
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Af977ea94-d50e-45f9-aecd-5d8b206a9426%3Adelegate-task%3A4706bdcb-3710-4c53-971b-e5631da13444",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/audit-kukkiri-0-19-8-architecture",
+      "status": "completed",
+      "last_checkpoint_sha": "81737bab2edf0be16d0dee82cd529b67e2691be3",
+      "failover_active": false
+    }
+  ],
+  "failovers": []
+}
