@@ -26,7 +26,13 @@
   "device_policy": "auto",
   "device_ids": [],
   "tile_size": null,
-  "tile_overlap": null
+  "tile_overlap": null,
+  "segmentation": {
+    "enabled": "auto",
+    "target_part_duration_seconds": 300,
+    "hard_cut_snap_tolerance_seconds": 30,
+    "keep_parts": true
+  }
 }
 ```
 
@@ -41,6 +47,7 @@ Rules:
 - `device_policy`: `auto` or `explicit`. Explicit selection requires non-empty valid capability IDs in `device_ids`.
 - `tile_size` and `tile_overlap` are both `null` for engine defaults or both positive integers accepted by the selected model. The server never silently changes unsupported geometry.
 - Scale, precision, tiling, and temporal settings are validated against the verified model descriptor before a job is created.
+- `segmentation.enabled` is `auto`, `true`, or `false`. `auto` segments inputs longer than 300 seconds and keeps shorter inputs as one part. `target_part_duration_seconds` is an integer from 60 through 1800; the default is 300. `hard_cut_snap_tolerance_seconds` is an integer from 0 through 60; the default is 30. A split may snap to the nearest detected hard cut only within that tolerance. Parts cover the source timeline without gaps or duplicate output frames. `keep_parts` defaults to `true`; Stop always retains committed parts regardless of this value.
 
 ## 3. Batch and job creation
 
@@ -68,7 +75,13 @@ Rules:
     "device_policy":"auto",
     "device_ids":[],
     "tile_size":null,
-    "tile_overlap":null
+    "tile_overlap":null,
+    "segmentation": {
+      "enabled":"auto",
+      "target_part_duration_seconds":300,
+      "hard_cut_snap_tolerance_seconds":30,
+      "keep_parts":true
+    }
   },
   "output": {
     "output_root":"F:\\Restored\\Upscaled",
@@ -92,6 +105,7 @@ Contract:
 - `output.container`: `auto`, `mp4`, or `mkv`; `auto` selects MKV when needed to preserve supported subtitle/attachment streams.
 - `output.codec`: `h264`, `hevc`, or `av1`; quality values follow the existing v1 output contract.
 - `output.color_policy`: first supported policy is `sdr_bt709_only`. HDR/wide-gamut inputs fail preflight with a typed reason unless a later registered engine explicitly supports a tested color-managed policy.
+- Segmentation options are stored in the immutable batch/job settings snapshot. Part boundaries use exact source frame identities and PTS/time base. Engine context may overlap across boundaries, but only globally assigned frames are written to each part.
 - The batch stores one shared settings snapshot, exact expanded inputs, per-item validation errors, and the input revision/identity. Each valid item gets one durable job ID and independent checkpoint/retry/output.
 - A folder whose supported-file expansion is empty returns a validation error. Unsupported files and path errors are reported per item.
 
@@ -117,9 +131,12 @@ Response:
 - `GET /api/v2/batches/{batch_id}` returns the frozen manifest, item states, counts, and settings revision.
 - `POST /api/v2/batches/{batch_id}/pause` stops queued jobs and asks active jobs to pause at an engine-safe checkpoint.
 - `POST /api/v2/batches/{batch_id}/resume` resumes paused jobs from their durable checkpoints.
-- `POST /api/v2/batches/{batch_id}/cancel` cancels queued jobs immediately and asks active jobs to cancel at a safe checkpoint. Completed items remain completed.
+- `POST /api/v2/batches/{batch_id}/stop` stops queued jobs without starting them and requests graceful Stop for active jobs. Active jobs drain to a safe frame/window boundary, finalize usable work, retain ready parts, and attempt a playable partial assembly. Completed items remain completed.
+- `POST /api/v2/batches/{batch_id}/cancel` is a compatibility alias for the same non-destructive graceful Stop semantics. It must not delete completed parts or checkpoints.
 - `GET /api/v2/jobs/{job_id}` returns the full snapshot, stage, progress, effective engine settings, outputs, metrics, and error details.
-- `POST /api/v2/jobs/{job_id}/pause|resume|cancel` uses the v1 idempotent job-control semantics.
+- `POST /api/v2/jobs/{job_id}/pause|resume` uses the idempotent checkpoint semantics. `POST /api/v2/jobs/{job_id}/stop` is an idempotent graceful terminal request. `POST /api/v2/jobs/{job_id}/cancel` is a compatibility alias for Stop and never means delete/discard.
+- `POST /api/v2/jobs/{job_id}/discard` is a separate explicit destructive operation. It accepts only enumerated artifact IDs returned by the job snapshot; it cannot remove the source or final successful output. Stop never calls it.
+- Job and batch snapshots include segment plan, per-part state and progress, ready part paths, partial output path, and resume eligibility. An active part becomes visible/openable only after atomic finalization and media verification.
 - `GET /api/v2/models` returns model family, exact code/checkpoint/dependency license evidence, revision and hashes, OS compatibility, scale constraints, temporal/tiling support, required hardware, and verification state. Unknown-license or unverified artifacts cannot be selected for a verified job.
 
 ## 5. Persisted stages
@@ -133,7 +150,12 @@ scan → restore → verify → upscale → output_verify → assemble
 - `upscale_only` records `scan`, `restore`, and restoration `verify` as skipped with a reason, then runs `upscale`, `output_verify`, and `assemble`.
 - `restore_then_upscale` runs restoration stages first. A failed restored span cannot enter upscale. Clean spans contribute source frames to the combined frame sequence.
 - `output_verify` checks output dimensions/frame identity, timestamps/duration, color policy, and temporal stability after upscaling. It cannot prove semantic truth or guarantee no hallucination.
-- V2 job states add `upscaling` and `output_verifying`; v1 states remain unchanged.
+- V2 job states include `stopping` and `stopped`, plus `upscaling` and `output_verifying`; v1 states remain unchanged. A stopped job is terminal for that run but may be resumed as a new run from its durable checkpoint.
+- Segmentation is a persisted job execution plan applied across all active stages; it does not add or reorder the v2 stage names. Per-part state values are `queued`, `processing`, `finalizing`, `ready`, `partial_ready`, or `failed`.
+- A successful run verifies every part, assembles one final output, and retains part files according to `keep_parts`. If retention is disabled, ready parts may be removed only after the final output passes verification. A Stop request always retains all ready/partial-ready parts.
+- Stop first prevents new parts from starting. The active adapter drains to its next safe boundary and reports the last complete global frame/PTS. The coordinator finalizes that usable range as a partial-ready part if it contains output, then attempts assembly from contiguous ready ranges only. It never fills missing frames with fabricated content. A partial output uses the deterministic `<stem>.partial.<container>` name and is published only after its timestamps, frame count, and A/V bounds verify. If no usable range exists, the partial output path is null. If assembly cannot be verified, parts remain available and the job reports the assembly error rather than claiming a playable partial.
+- Pause followed by Stop follows the same procedure. A Stop sent during a pause does not wait for a resume action.
+- Part manifests persist part ID/index, inclusive global frame bounds, exact first/last PTS and time base, engine context bounds, state, output path, content hash, frame count, verification result, and failure details. Part writes use a temporary name and atomic rename before `ready`/`partial_ready` publication. Disk estimates account for retained parts plus a final/partial assembly.
 - Migration adds v2 tables/columns without dropping or rewriting existing v1 records. Existing v1 jobs remain readable and controllable via v1 endpoints.
 
 ## 6. Checkpoint identity
@@ -159,6 +181,11 @@ Add event types:
 - `upscale.progress`: job ID, model ID, current frame/window, completed/total windows, effective resolution and device.
 - `upscale.profile`: measured VRAM/RAM/time and selected-device rationale; unavailable fields are `null`.
 - `output_verification.result`: named checks, measured values, and pass/borderline/fail verdict.
+- `part.progress`: part ID/index, global frame bounds, current frame, state, and per-part progress.
+- `part.ready`: committed part manifest with output path, hash, frame count, PTS/time-base bounds, and verification summary.
+- `output.partial_ready`: partial output path, included part IDs, contiguous global frame/PTS range, frame count, and verification summary.
+- `job.stopping`: Stop accepted, whether the engine is draining, and the last committed frame/PTS.
+- `job.stopped`: terminal state, completed percentage, ready/partial-ready part IDs, partial output path or null, resume eligibility, and any assembly error.
 
 State and verification events are durable and never coalesced. Telemetry may be coalesced.
 
@@ -169,5 +196,6 @@ V2 errors retain the v1 envelope and add stable codes as needed, including `unsu
 ## 9. Implementation and acceptance gates
 
 - Add v2 tests for strict validation, mixed-validity batch expansion, immutable manifests, no-reparse-point recursion, collision handling, independent job durability, pause/resume/cancel semantics, and v1 compatibility.
+- Add segmentation tests for exact timeline coverage/no duplicates, cut snapping within tolerance, temporal context trimming, visible atomic parts, Stop while processing and while paused, crash recovery, and verified playable partial assembly from contiguous completed ranges.
 - Test all media and engine paths with actual FFmpeg and real installed weights. No mock inference can count as an engine pass.
 - Mark a model supported only after Windows execution, real inference, frame/timestamp integrity, temporal inspection, hardware measurement, and license/hash evidence are recorded for that exact artifact revision.

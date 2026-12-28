@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "50ee3a7f2315fb338fe0559cb635edf1141ea514",
+      "last_checkpoint_sha": "eb32416",
       "failover_active": false
     },
     {
@@ -111,7 +111,7 @@
       "branch": "t3/bm-3-stage-2-scanner-and-muxer",
       "status": "failed",
       "last_checkpoint_sha": "953c795826eecd7f79cc850ba38960083f677870",
-      "failover_active": true,
+      "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Aa02386ce-ae1a-407b-88e3-dbfdc2bdac33"
     },
     {
@@ -119,9 +119,9 @@
       "model": "codex/gpt-6-luna",
       "reasoning_effort": "xhigh",
       "branch": "t3/bm-3-stage-2-scanner-and-muxer-failover",
-      "status": "active",
-      "last_checkpoint_sha": "6b7efdb4f5db1b97cd645f4853a5549743b7a65e",
-      "failover_active": true,
+      "status": "completed",
+      "last_checkpoint_sha": "51661f7a9d733e1042574139aae848574e0070cc",
+      "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Ad32b97dd-ef0f-4710-ac16-e37724c2d25b"
     },
     {
@@ -130,8 +130,8 @@
       "reasoning_effort": "high",
       "branch": "t3/bm-5-stage-2-qa-gates",
       "role": "BM-5 Stage 2 QA and benchmark gate prep",
-      "status": "waiting",
-      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "status": "completed",
+      "last_checkpoint_sha": "17db57fa0529d33cdbbc72e76e9fe7639a90f6b1",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Aa2824b32-934c-4851-8de7-1d862b5ef1c9"
     },
@@ -174,8 +174,8 @@
       "reasoning_effort": "xhigh",
       "branch": "t3/stage-2-scan-continuity-qa-worker-a",
       "role": "BM-5 co-worker A: Stage 2 scan continuity QA",
-      "status": "active",
-      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "status": "completed",
+      "last_checkpoint_sha": "56d61b2",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Af93f1d77-0741-4a16-b511-e4b8cc9b615a%3Adelegate-task%3Abm5-stage2-worker-a-scan-continuity-v1"
     },
@@ -185,8 +185,8 @@
       "reasoning_effort": "xhigh",
       "branch": "t3/stage-2-mux-and-a-v-verification-design",
       "role": "BM-5 co-worker B: mux and A/V QA design",
-      "status": "active",
-      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "status": "completed",
+      "last_checkpoint_sha": "7b69e42",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Af93f1d77-0741-4a16-b511-e4b8cc9b615a%3Adelegate-task%3Abm5-stage2-worker-b-mux-av-v1"
     },
@@ -222,6 +222,72 @@
       "last_checkpoint_sha": "b7516c8fb4f7ff51dc7d2614eac61475993c0c23",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A4236eed1-444b-48f0-a10d-084f699faadd"
+    },
+    {
+      "agent_id": "BM-Upscaler-Core",
+      "model": "claudeAgent/claude-haiku-5-5",
+      "reasoning_effort": "high",
+      "branch": "t3/bm-upscaler-core-and-api-v2",
+      "role": "upscaler backend/API v2 manager",
+      "status": "waiting",
+      "last_checkpoint_sha": "eb32416",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Afbdecf83-d9c1-49cc-8d9b-5f055e611f68"
+    },
+    {
+      "agent_id": "BM-Upscaler-Core-worker-A",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/worker-a-upscale-engine-boundary-nirmal",
+      "role": "upscaler engine adapter and registry",
+      "status": "active",
+      "last_checkpoint_sha": "eb32416",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Afee38547-f8d8-400b-9071-13adf7b2a682%3Adelegate-task%3A6ccbe622-d723-4309-b066-eb7e33af6272"
+    },
+    {
+      "agent_id": "BM-Upscaler-Core-worker-B",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/worker-b-api-v2-batches-store",
+      "role": "API v2 batch/store/checkpoint implementation",
+      "status": "active",
+      "last_checkpoint_sha": "eb32416",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Afee38547-f8d8-400b-9071-13adf7b2a682%3Adelegate-task%3Ae0797839-7479-4ac4-bdc2-e17e1eb71689"
+    },
+    {
+      "agent_id": "BM-Upscaler-Studio",
+      "model": "antigravity_antigravity_premlata/gemini-helium",
+      "reasoning_effort": "high",
+      "branch": "t3/bm-upscaler-studio-and-batch-ui",
+      "role": "upscaler Studio UI manager",
+      "status": "waiting",
+      "last_checkpoint_sha": "eb32416",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A1da2fe78-bec2-4277-8940-344ab6532085"
+    },
+    {
+      "agent_id": "BM-Upscaler-Studio-worker-A",
+      "model": "antigravity_antigravity_premlata/gemini-helium",
+      "reasoning_effort": "high",
+      "branch": "t3/worker-a-agy-upscaler-react-ui",
+      "role": "upscaler React components",
+      "status": "active",
+      "last_checkpoint_sha": "eb32416",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Ac8e9e697-e420-4409-886e-9af4a7769d77%3Adelegate-task%3A1ca1af08-26d3-401a-8f97-ff8405dc33f9"
+    },
+    {
+      "agent_id": "BM-Upscaler-Studio-worker-B",
+      "model": "antigravity_antigravity_premlata/gemini-helium",
+      "reasoning_effort": "high",
+      "branch": "t3/worker-b-agy-tauri-picker-and-api-v2",
+      "role": "Tauri file/folder picker and API v2 client",
+      "status": "active",
+      "last_checkpoint_sha": "eb32416",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Ac8e9e697-e420-4409-886e-9af4a7769d77%3Adelegate-task%3Ad5d4e099-3a3f-4ad1-ba6d-70a7afd9e763"
     }
   ],
   "failovers": [

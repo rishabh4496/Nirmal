@@ -17,13 +17,17 @@ The engine registry groups choices by behavior:
 - **Temporal:** video-native restoration/upscaling models designed to use neighboring frames.
 - **Generative detail:** video diffusion/restoration models that can synthesize plausible fine texture and may change source detail.
 
+For sources longer than five minutes, both restoration and upscale jobs process and publish verified, playable parts with a default target duration of five minutes. Successful completion merges them to one final output. A graceful Stop preserves all published parts and creates a playable partial output through the last safe completed frame/window. Pause followed by Stop has the same preservation behavior. Shorter inputs remain one part.
+
 The UI should offer quality/speed presets while keeping the exact model selectable in Advanced Settings. Use **Balanced/Temporal** as the default for full-length videos. Fast and Generative Detail are explicit alternatives. Auto selects the fastest validated model within the chosen tier and explains the choice. “Faithful” means lower generative alteration risk; no learned upscaler can guarantee that it will never change or invent detail.
 
 ## 2. User workflows
 
 ### 2.1 Standalone queue
 
-Users can add individual video files or a folder. Recursion is opt-in. Folder intake snapshots the deterministic list of discovered supported files when the batch is created; files added later are not silently included. It creates one durable job per input. Each job gets an independent status, retry, cancel, output path, and checkpoint. A batch/group ID links queue items for shared controls and progress summaries. The default is continue-on-error, with failed items shown individually. Batch pause/cancel applies to queued items immediately and active items at their next safe checkpoint. Output names are deterministic, and collisions require an explicit overwrite/rename decision before processing.
+Users can add individual video files or a folder. Recursion is opt-in. Folder intake snapshots the deterministic list of discovered supported files when the batch is created; files added later are not silently included. It creates one durable job per input. Each job gets an independent status, retry, Stop, output path, parts list, and checkpoint. A batch/group ID links queue items for shared controls and progress summaries. The default is continue-on-error, with failed items shown individually. Batch pause/Stop applies to queued jobs immediately and active jobs at their next safe checkpoint. Output names are deterministic, and collisions require an explicit overwrite/rename decision before processing.
+
+For inputs longer than five minutes, the default target part length is five minutes (configurable in Advanced Settings). The UI lists each part as `processing`, `finalizing`, `ready`, or `failed`; only atomically finalized, playable parts are openable. Parts are written below a per-job `parts` directory and retained by default. Disk estimates include retained parts plus final merged output. A user may turn off retention after a verified final merge, but Stop always retains committed parts.
 
 Before starting, show:
 
@@ -37,7 +41,9 @@ Do not start model downloads implicitly when a queue is created.
 
 ### 2.2 Restore + upscale
 
-The existing restoration stages run first. Every restored span must pass Stage 3 before its output is accepted; clean spans contribute their original frames. The combined frame sequence then enters the upscaler, since clean spans also need the requested spatial-resolution change. The target is one final lossy video encode. Engines must expose a frame/chunk adapter or a verified lossless intermediate path; an engine that only emits an intermediate lossy video cannot claim one-encode operation. The final renderer copies compatible audio and other streams from the source where possible.
+The existing restoration stages run first. Every restored span must pass Stage 3 before its output is accepted; clean spans contribute their original frames. The combined frame sequence then enters the upscaler, since clean spans also need the requested spatial-resolution change. For inputs over five minutes, the coordinator partitions by exact source timeline near the five-minute target, preferring a nearby hard cut when available. Temporal engines receive required context around boundaries; context frames are removed by global frame identity before part finalization so the parts have no gap or duplicate. Each part is encoded as a complete playable file with correct timestamps and compatible audio/subtitle streams where possible. On success, parts are merged into one final output. The target is one final lossy encode per completed part and no intermediate lossy encode between restoration and upscaling; a full-file single encode is not promised for segmented work.
+
+Stop is graceful. It transitions the job to `stopping`, asks the active engine to drain to its next safe window/frame boundary, closes and verifies the current partial part when it has usable output, then merges all ready parts into a playable `<name>.partial.<container>` file. Previously finalized parts are never removed by Stop. If no part is ready, no partial file is claimed. The job ends in `stopped` with progress, ready part paths, partial output path if present, and resume eligibility recorded. Pause preserves checkpoints; Pause followed by Stop runs the same finalization. An explicit user discard action is separate and must never be invoked by Stop.
 
 Proposed flow:
 
@@ -144,7 +150,10 @@ Proposed v2 concepts (names are illustrative until the RFC is updated):
 - Add persisted `upscale` and `output_verify` stages. Standalone mode records scan, restore, and restoration verify as skipped with a reason; combined mode records the full path.
 - Store model ID/revision/hash, effective precision/device, target geometry, temporal policy, and actual runtime metrics in the job snapshot.
 - Store resumable checkpoints at engine window/chunk boundaries, including source and model hashes, adapter version, effective settings, and per-window seed/RNG state where supported. Reject stale checkpoints after source/model/settings identity changes.
+- Persist each part's source frame/PTS bounds, engine context bounds, output path/hash, frame count, timestamps, verification result, and state. Publish the part only after media verification and atomic rename. Retain parts by default; do not delete ready parts on Stop or crash recovery.
+- Add `stop` controls separate from pause. Stop is an idempotent graceful terminal request that drains/finalizes/merges available work; it is not destructive cancel. V2 `cancel` maps to the same preservation semantics. Any destructive discard action must be explicit, separate, and scoped to a listed partial artifact.
 - Add WebSocket events for `upscale.progress`, `upscale.profile`, and `output_verification.result`, with durable state committed before publication as in RFC v1.
+- Add durable `part.progress`, `part.ready`, `output.partial_ready`, and `job.stopped` events. UI consumers can reopen the latest partial output and individual ready parts after reconnect or process restart.
 - Preserve existing v1 behavior and clients. The concrete versioned endpoint/types and migration contract are in [nirmal_rfc_v2_upscaler.md](nirmal_rfc_v2_upscaler.md); implementation should follow that contract.
 
 ## 7. Verification and acceptance gates
@@ -155,7 +164,7 @@ Before any engine is labeled supported, run it on real Windows hardware with rea
 2. **Image quality:** side-by-side selected frames and short clips across live action, animation, text/graphics, grain, compression, low-light, and high-motion footage. Use reference metrics only where a true high-resolution reference exists; record sharpness/detail metrics elsewhere as diagnostics, not proof of better perceived quality.
 3. **Temporal stability:** measure motion-compensated frame differences and inspect high-motion edges, cuts, fine text, and faces for flicker, ghosting, or drift.
 4. **Resource use:** peak VRAM, system RAM, GPU time, throughput, temporary disk footprint, and behavior when the safety cap is reached.
-5. **Resume and batch:** interrupt at a window boundary, resume without changing earlier completed output, process mixed resolutions, and ensure one failed item does not corrupt sibling jobs.
+5. **Resume, Stop, and batch:** finish and verify multiple parts; Stop during a model window and after Pause; verify ready parts remain playable, partial merge has correct A/V timing through the last safe frame, progress is not lost, and resume uses exact part/model/settings identity. Process mixed resolutions and ensure one failed item does not corrupt sibling jobs.
 6. **License and integrity:** verify source revision, artifact hash, code/checkpoint/dependency licenses, and required notices before a card is marked available.
 
 Initial benchmarks should compare at least one Fast, one Temporal, and one Generative candidate on the same licensed clip set at 480p→1080p, 720p→1440p, and 1080p→4K where the tested model supports those sizes. Include a multi-minute run, not only a crop, to expose memory growth, thermal throttling, and temporary-storage cost. Record results separately for RTX 4070 and RTX 3060; do not infer 4K or long-video fit from a small crop.
