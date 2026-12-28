@@ -82,7 +82,7 @@ def _span_to_dict(span: ScanSpan) -> dict[str, Any]:
         "shot_id": span.shot_id,
         "confidence": span.confidence,
         "rois": [
-            {"frame": frame, "x0": round(box.x0), "y0": round(box.y0), "x1": round(box.x1), "y1": round(box.y1)}
+            {"frame": frame, "x0": box.x0, "y0": box.y0, "x1": box.x1, "y1": box.y1}
             for frame, box in span.rois
         ],
         "context_start_frame": span.context_start_frame,
@@ -96,9 +96,13 @@ def _span_from_dict(value: Any) -> ScanSpan:
         raise ValueError("span records must be objects")
     rois: list[tuple[int, Box]] = []
     for roi in value.get("rois", []):
-        if not isinstance(roi, dict) or any(type(roi.get(key)) is not int for key in ("frame", "x0", "y0", "x1", "y1")):
-            raise ValueError("ROI entries must contain integer frame and rectangle coordinates")
-        rois.append((roi["frame"], Box(roi["x0"], roi["y0"], roi["x1"], roi["y1"])))
+        if (
+            not isinstance(roi, dict)
+            or type(roi.get("frame")) is not int
+            or any(type(roi.get(key)) not in {int, float} for key in ("x0", "y0", "x1", "y1"))
+        ):
+            raise ValueError("ROI entries must contain an integer frame and numeric rectangle coordinates")
+        rois.append((roi["frame"], Box(float(roi["x0"]), float(roi["y0"]), float(roi["x1"]), float(roi["y1"]))))
     kind = value.get("kind")
     if kind not in {"clean_passthrough", "mosaic_ltx", "prior_demosaic_rescue"}:
         raise ValueError("unsupported span kind")

@@ -132,6 +132,10 @@ def scan_video(
         raise ValueError("coarse_stride or detector threshold is invalid")
     if not 0.0 < hard_cut_threshold <= 1.0:
         raise ValueError("hard_cut_threshold must be in (0, 1]")
+    if not respect_hard_cuts:
+        raise ValueError("Stage 2 requires hard-cut barriers; respect_hard_cuts=False is unsafe")
+    if not detect_hard_cuts and not hard_cut_frames:
+        raise ValueError("disable automatic hard-cut detection only when explicit hard_cut_frames are supplied")
     probe = probe_media(path)
     if not probe.frame_count:
         raise MediaProbeError("scanner cannot process a zero-frame video")
@@ -187,7 +191,7 @@ def scan_video(
         for frame_index, image in iter_pyav_rgb_frames(probe.path, probe.video_stream_index):
             seen_frames = frame_index + 1
             thumbnail = _thumbnail_rgb(image)
-            if detect_hard_cuts and respect_hard_cuts and _large_global_change(
+            if detect_hard_cuts and _large_global_change(
                 previous_thumbnail, thumbnail, hard_cut_threshold
             ):
                 detected_cuts.add(frame_index)
@@ -237,6 +241,8 @@ def scan_video(
             minimum_area_percent=minimum_area_percent,
             roi_ema_alpha=roi_ema_alpha,
         )
+        if sha256_file(probe.path) != source_sha256:
+            raise MediaProbeError("source SHA-256 changed during scanning; refusing to commit this scan result")
         manifest = SpanManifest.from_probe(
             job_id=job_id,
             probe=probe,

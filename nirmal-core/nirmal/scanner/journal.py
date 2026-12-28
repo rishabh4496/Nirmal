@@ -66,6 +66,7 @@ class ScanJournal:
             );
             """
         )
+        mismatch = False
         with self._connection:
             row = self._connection.execute(
                 "SELECT source_sha256, identity_sha256 FROM scan_runs WHERE job_id = ?", (job_id,)
@@ -76,8 +77,10 @@ class ScanJournal:
                     (job_id, source_sha256, identity_sha256, identity_json),
                 )
             elif row != (source_sha256, identity_sha256):
-                self._connection.close()
-                raise ScanJournalError("scan journal source or detector/config identity changed; refusing resume")
+                mismatch = True
+        if mismatch:
+            self._connection.close()
+            raise ScanJournalError("scan journal source or detector/config identity changed; refusing resume")
         self.job_id = job_id
 
     def close(self) -> None:

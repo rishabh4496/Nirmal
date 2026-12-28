@@ -274,6 +274,8 @@ class _StreamTimeline:
     time_base: Fraction
     packets: tuple[tuple[int | None, int | None, int | None], ...]
     frame_pts: tuple[int, ...]
+    audio_frames: tuple[tuple[int, int], ...]
+    sample_rate: int | None
 
 
 def _ffprobe_executable(ffprobe_path: str | None) -> str:
@@ -287,8 +289,8 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
     command = [
         _ffprobe_executable(ffprobe_path), "-v", "error", "-show_streams", "-show_packets", "-show_frames",
         "-show_entries",
-        "stream=index,codec_type,time_base:packet=stream_index,pts,dts,duration:"
-        "frame=stream_index,media_type,best_effort_timestamp,pkt_pts",
+        "stream=index,codec_type,time_base,sample_rate:packet=stream_index,pts,dts,duration:"
+        "frame=stream_index,media_type,best_effort_timestamp,pkt_pts,nb_samples",
         "-of", "json", str(Path(path).resolve(strict=True)),
     ]
     try:
@@ -305,22 +307,36 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
             time_base = Fraction(str(raw["time_base"]))
         except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
             raise ValueError("ffprobe returned invalid stream identity or time base") from exc
-        streams[index] = {"type": str(raw.get("codec_type", "unknown")), "time_base": time_base,
-                          "packets": [], "frames": []}
-    for packet in payload.get("packets", []):
+        streams[index] = {
+            "type": str(raw.get("codec_type", "unknown")), "time_base": time_base,
+            "sample_rate": int(raw["sample_rate"]) if raw.get("sample_rate") else None,
+            "packets": [], "frames": [], "audio_frames": [],
+        }
+    packet_records = payload.get("packets")
+    frame_records = payload.get("frames")
+    if packet_records is None and frame_records is None:
+        packet_records = [item for item in payload.get("packets_and_frames", []) if item.get("type") == "packet"]
+        frame_records = [item for item in payload.get("packets_and_frames", []) if item.get("type") == "frame"]
+    for packet in packet_records or []:
         index = packet.get("stream_index")
         if index in streams:
             def optional_int(key: str) -> int | None:
                 value = packet.get(key)
                 return None if value in (None, "N/A") else int(value)
             streams[index]["packets"].append((optional_int("pts"), optional_int("dts"), optional_int("duration")))
-    for frame in payload.get("frames", []):
+    for frame in frame_records or []:
         index = frame.get("stream_index")
-        if index in streams and frame.get("media_type") == "video":
+        if index in streams and frame.get("media_type") in {"video", "audio"}:
             value = frame.get("best_effort_timestamp", frame.get("pkt_pts"))
             if value in (None, "N/A"):
-                raise ValueError("ffprobe returned a decoded video frame without a presentation timestamp")
-            streams[index]["frames"].append(int(value))
+                raise ValueError("ffprobe returned a decoded audio/video frame without a presentation timestamp")
+            if frame.get("media_type") == "video":
+                streams[index]["frames"].append(int(value))
+            else:
+                samples = frame.get("nb_samples")
+                if samples in (None, "N/A"):
+                    raise ValueError("ffprobe returned a decoded audio frame without its sample count")
+                streams[index]["audio_frames"].append((int(value), int(samples)))
     return tuple(
         _StreamTimeline(
             index=index,
@@ -328,6 +344,8 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
             time_base=info["time_base"],
             packets=tuple(info["packets"]),
             frame_pts=tuple(info["frames"]),
+            audio_frames=tuple(info["audio_frames"]),
+            sample_rate=info["sample_rate"],
         )
         for index, info in sorted(streams.items())
     )
@@ -354,12 +372,15 @@ def verify_full_stream_output(
         return ("full-stream mux requires exactly one source and output video stream",)
     source_video, output_video = source_video[0], output_video[0]
     reasons: list[str] = []
+    if not source_video.frame_pts or not output_video.frame_pts:
+        return ("source or output video frame timestamps are empty",)
+    common_shift = output_video.frame_pts[0] * output_video.time_base - source_video.frame_pts[0] * source_video.time_base
     if len(source_video.frame_pts) != len(output_video.frame_pts):
         reasons.append("output_video_frame_count_differs_from_source")
     else:
         tick = output_video.time_base
         for index, (source_pts, output_pts) in enumerate(zip(source_video.frame_pts, output_video.frame_pts)):
-            difference = abs(source_pts * source_video.time_base - output_pts * output_video.time_base)
+            difference = abs(source_pts * source_video.time_base + common_shift - output_pts * output_video.time_base)
             if difference > tick:
                 reasons.append(f"output_video_frame_time_exceeds_one_output_tick_at_{index}")
                 break
@@ -381,15 +402,35 @@ def verify_full_stream_output(
             if len(original.packets) != len(rendered.packets):
                 reasons.append(f"output_{codec_type}_{ordinal}_packet_count_differs_from_source")
                 continue
+            if codec_type == "audio":
+                if len(original.audio_frames) != len(rendered.audio_frames):
+                    reasons.append(f"output_audio_{ordinal}_decoded_frame_count_differs_from_source")
+                elif original.sample_rate != rendered.sample_rate:
+                    reasons.append(f"output_audio_{ordinal}_sample_rate_differs_from_source")
+                else:
+                    for frame_index, (source_frame, output_frame) in enumerate(zip(original.audio_frames, rendered.audio_frames)):
+                        if source_frame[1] != output_frame[1]:
+                            reasons.append(f"output_audio_{ordinal}_sample_count_differs_at_frame_{frame_index}")
+                            break
+                        if abs(source_frame[0] * original.time_base + common_shift - output_frame[0] * rendered.time_base) > rendered.time_base:
+                            reasons.append(f"output_audio_{ordinal}_frame_time_exceeds_one_output_tick_at_{frame_index}")
+                            break
             tick = rendered.time_base
             for packet_index, (source_packet, output_packet) in enumerate(zip(original.packets, rendered.packets)):
                 for field_index, label in enumerate(("pts", "dts", "duration")):
                     source_value, output_value = source_packet[field_index], output_packet[field_index]
+                    if codec_type == "audio" and label == "duration" and (source_value is None or output_value is None):
+                        # Containers such as Matroska omit packet duration even when
+                        # decoded sample counts and audio frame times are intact.
+                        continue
                     if source_value is None or output_value is None:
                         if source_value != output_value:
                             reasons.append(f"output_{codec_type}_{ordinal}_{label}_presence_differs_at_packet_{packet_index}")
                             break
-                    elif abs(source_value * original.time_base - output_value * rendered.time_base) > tick:
+                    else:
+                        packet_shift = common_shift if label in {"pts", "dts"} else Fraction(0, 1)
+                        if abs(source_value * original.time_base + packet_shift - output_value * rendered.time_base) <= tick:
+                            continue
                         reasons.append(f"output_{codec_type}_{ordinal}_{label}_exceeds_one_output_tick_at_packet_{packet_index}")
                         break
                 if reasons and reasons[-1].startswith(f"output_{codec_type}_{ordinal}_"):
@@ -398,9 +439,9 @@ def verify_full_stream_output(
     if source_side and output_side:
         source_audio = source_by_type["audio"]
         output_audio = output_by_type["audio"]
-        if source_audio and output_audio and source_video.frame_pts and output_video.frame_pts and source_audio[0].packets and output_audio[0].packets:
-            source_audio_start = source_audio[0].packets[0][0]
-            output_audio_start = output_audio[0].packets[0][0]
+        if source_audio and output_audio and source_video.frame_pts and output_video.frame_pts and source_audio[0].audio_frames and output_audio[0].audio_frames:
+            source_audio_start = source_audio[0].audio_frames[0][0]
+            output_audio_start = output_audio[0].audio_frames[0][0]
             if source_audio_start is not None and output_audio_start is not None:
                 source_offset = source_audio_start * source_audio[0].time_base - source_video.frame_pts[0] * source_video.time_base
                 output_offset = output_audio_start * output_audio[0].time_base - output_video.frame_pts[0] * output_video.time_base

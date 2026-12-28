@@ -85,6 +85,7 @@ def run_stream_copy(
     output_path: str | Path,
     source_probe: MediaProbe,
     ffmpeg_path: str | None = None,
+    ffprobe_path: str | None = None,
     timeout_seconds: float = 3600.0,
 ) -> MuxExecution:
     """Run copy concat only after the planner proves all packet boundaries safe."""
@@ -110,6 +111,16 @@ def run_stream_copy(
             ffmpeg_path=ffmpeg_path,
         )
         stderr = _run(command, partial, timeout_seconds=timeout_seconds)
+        problems = verify_full_stream_output(
+            source_path=source_path,
+            output_path=partial,
+            ffprobe_path=(
+                ffprobe_path
+                or (str(Path(ffmpeg_path).with_name("ffprobe" + Path(ffmpeg_path).suffix)) if ffmpeg_path else None)
+            ),
+        )
+        if problems:
+            raise MuxExecutionError("stream-copy output failed timeline verification: " + ", ".join(problems))
         _publish_partial(partial, output)
         return MuxExecution(MuxStrategy.STREAM_COPY_CONCAT, str(output), tuple(command), stderr)
     finally:
