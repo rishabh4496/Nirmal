@@ -102,14 +102,54 @@ def _header_values(scope: dict[str, Any], name: bytes) -> list[bytes]:
     return [value for key, value in scope.get("headers", []) if key.lower() == name]
 
 
-def _error_response(send: Callable[..., Any], status: int, code: str, message: str, retryable: bool = False, details: dict[str, Any] | None = None) -> Any:
+_ORIGIN_RE = re.compile(r"^(https?)://(tauri\.localhost|localhost)(:[0-9]{1,5})?$")
+CORS_ALLOWED_METHODS = ("GET", "POST")
+CORS_ALLOWED_REQUEST_HEADERS = ("authorization", "content-type")
+CORS_MAX_AGE_SECONDS = 600
+
+
+def _validated_allowed_origin(value: str | None) -> str | None:
+    """Accept exactly one webview origin: Tauri production or dev, never a wildcard.
+
+    Accepted shapes are ``http(s)://tauri.localhost``, ``http(s)://localhost`` and an
+    optional decimal port. Anything else, including ``*``, paths, or userinfo, fails
+    closed at startup so a misconfigured launch cannot widen the CORS boundary.
+    """
+    if value is None or value == "":
+        return None
+    match = _ORIGIN_RE.fullmatch(value)
+    if match is None:
+        raise ValueError("NIRMAL_ALLOWED_ORIGIN must be one exact http(s) Tauri or localhost origin.")
+    port = match.group(3)
+    if port is not None and not 1 <= int(port[1:]) <= 65535:
+        raise ValueError("NIRMAL_ALLOWED_ORIGIN has an invalid port.")
+    return value
+
+
+def _cors_headers(origin: str) -> list[tuple[bytes, bytes]]:
+    return [(b"access-control-allow-origin", origin.encode("ascii")), (b"vary", b"Origin")]
+
+
+def _error_response(
+    send: Callable[..., Any],
+    status: int,
+    code: str,
+    message: str,
+    retryable: bool = False,
+    details: dict[str, Any] | None = None,
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
+) -> Any:
     body = json.dumps(_error_content(code, message, retryable, details), separators=(",", ":")).encode("utf-8")
 
     async def respond() -> None:
         await send({
             "type": "http.response.start",
             "status": status,
-            "headers": [(b"content-type", b"application/json; charset=utf-8"), (b"content-length", str(len(body)).encode("ascii"))],
+            "headers": [
+                (b"content-type", b"application/json; charset=utf-8"),
+                (b"content-length", str(len(body)).encode("ascii")),
+                *(extra_headers or []),
+            ],
         })
         await send({"type": "http.response.body", "body": body})
 
@@ -151,13 +191,56 @@ class _SecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
+        # CORS is v2-only and exact-origin only. v1 routes never receive these headers,
+        # and no wildcard is ever emitted.
+        is_v2_path = str(scope.get("path", "")).startswith("/api/v2/")
+        origin_matches = len(origins) == 1 and self._origin is not None and secrets.compare_digest(origins[0], self._origin)
+        cors_active = is_v2_path and origin_matches
+        cors_headers = _cors_headers(self._origin.decode("ascii")) if cors_active and self._origin is not None else []
+
+        if cors_active and scope.get("method") == "OPTIONS" and _header_values(scope, b"access-control-request-method"):
+            # Browser preflight carries no credentials, so only the loopback Host and the
+            # requested method and headers are checked here; bearer auth applies to the
+            # actual request that follows.
+            requested_method = _header_values(scope, b"access-control-request-method")
+            requested_headers = _header_values(scope, b"access-control-request-headers")
+            method_ok = len(requested_method) == 1 and requested_method[0].decode("ascii", "replace") in CORS_ALLOWED_METHODS
+            header_names = [
+                name.strip().lower()
+                for value in requested_headers
+                for name in value.decode("ascii", "replace").split(",")
+                if name.strip()
+            ]
+            headers_ok = all(name in CORS_ALLOWED_REQUEST_HEADERS for name in header_names)
+            if not host_ok:
+                await _error_response(send, 400, "host_rejected", "The Host header is not the bound loopback endpoint.", extra_headers=cors_headers)
+                return
+            if not method_ok or not headers_ok:
+                await _error_response(send, 403, "cors_rejected", "The requested method or header is not allowed.", extra_headers=cors_headers)
+                return
+            await send({
+                "type": "http.response.start",
+                "status": 204,
+                "headers": [
+                    *cors_headers,
+                    (b"vary", b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers"),
+                    (b"access-control-allow-methods", ", ".join(CORS_ALLOWED_METHODS).encode("ascii")),
+                    (b"access-control-allow-headers", ", ".join(name.title() for name in CORS_ALLOWED_REQUEST_HEADERS).encode("ascii")),
+                    (b"access-control-max-age", str(CORS_MAX_AGE_SECONDS).encode("ascii")),
+                    (b"content-length", b"0"),
+                ],
+            })
+            await send({"type": "http.response.body", "body": b""})
+            return
+
         async def send_utf8(message: dict[str, Any]) -> None:
             if message["type"] == "http.response.start":
-                message = {**message, "headers": [
+                headers = [
                     (key, b"application/json; charset=utf-8") if key.lower() == b"content-type" and value == b"application/json"
                     else (key, value)
                     for key, value in message.get("headers", [])
-                ]}
+                ]
+                message = {**message, "headers": [*headers, *cors_headers]}
             await send(message)
 
         authorization = _header_values(scope, b"authorization")
@@ -165,10 +248,10 @@ class _SecurityMiddleware:
         if len(authorization) == 1 and authorization[0].startswith(b"Bearer "):
             presented = authorization[0][7:]
         if presented is None or not secrets.compare_digest(presented, self._token):
-            await _error_response(send, 401, "unauthorized", "A valid bearer token is required.")
+            await _error_response(send, 401, "unauthorized", "A valid bearer token is required.", extra_headers=cors_headers)
             return
         if not host_ok:
-            await _error_response(send, 400, "host_rejected", "The Host header is not the bound loopback endpoint.")
+            await _error_response(send, 400, "host_rejected", "The Host header is not the bound loopback endpoint.", extra_headers=cors_headers)
             return
         if not origin_ok:
             await _error_response(send, 403, "origin_rejected", "The Origin header is not allowed.")
@@ -178,10 +261,10 @@ class _SecurityMiddleware:
             if key.lower() == b"content-length":
                 try:
                     if int(value) > self._max_body_bytes:
-                        await _error_response(send, 413, "request_too_large", "The request body is too large.")
+                        await _error_response(send, 413, "request_too_large", "The request body is too large.", extra_headers=cors_headers)
                         return
                 except ValueError:
-                    await _error_response(send, 400, "validation_error", "The Content-Length header is malformed.")
+                    await _error_response(send, 400, "validation_error", "The Content-Length header is malformed.", extra_headers=cors_headers)
                     return
 
         chunks: list[bytes] = []
@@ -576,7 +659,7 @@ def create_app(
     ``engine_status_provider`` is a test seam for v2 preflight branching only; it
     is never used for inference, checkpoint validation, or output publication.
     """
-    allowed_origin = os.environ.get("NIRMAL_ALLOWED_ORIGIN")
+    allowed_origin = _validated_allowed_origin(os.environ.get("NIRMAL_ALLOWED_ORIGIN"))
     capability_cache = CapabilityCache()
     credentials: dict[str, str | None] = {"huggingface": None}
     import_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nirmal-model-import")
