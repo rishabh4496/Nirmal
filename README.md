@@ -33,14 +33,14 @@ After setup, run the HTTP/WebSocket smoke check with the created environment:
 
 ## Tests
 
-Once the test files and requirements are available, see [`tests/README.md`](tests/README.md), install the listed test dependencies, and run from the repository root:
+The pytest suite in [`tests/`](tests/) covers the Stage 1 domain models, the SQLite store, and the HTTP API. It uses the real `nirmal-core` code, with no inference. Test-only packages are pinned in [`tests/requirements.txt`](tests/requirements.txt). From the repository root, with the `.venv` created above (or the one created by the commands in [`tests/README.md`](tests/README.md)):
 
 ```powershell
-python -m pip install -r tests/requirements.txt
-python -m pytest tests
+.\.venv\Scripts\python.exe -m pip install -e nirmal-core -r tests\requirements.txt
+.\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
-No test result is reported here.
+This README does not report test results.
 
 ## Legal and build notes
 

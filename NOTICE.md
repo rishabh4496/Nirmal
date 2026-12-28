@@ -6,14 +6,16 @@ Nirmal is licensed under GPL-3.0-only. See [`LICENSE`](LICENSE) for the license 
 
 ## Stage 1 runtime dependencies
 
-The direct runtime dependencies pinned by [`nirmal-core/pyproject.toml`](nirmal-core/pyproject.toml) are listed below. The PyPI JSON release metadata was checked for each pinned version. In every case, `info.license` is `null` and `info.classifiers` contains no `License ::` classifier. That metadata does not identify a license, so the license is unresolved here; no license is inferred.
+The direct runtime dependencies pinned by [`nirmal-core/pyproject.toml`](nirmal-core/pyproject.toml) are listed below. The licenses were read from the installed distributions in this checkout's Python 3.12.10 `.venv` (`License-Expression` in each wheel's `METADATA`, and the license file shipped in each `dist-info`). The same versions are the pins in `nirmal-core/uv.lock`.
 
-| Package | Pinned version | PyPI release metadata |
-| --- | --- | --- |
-| FastAPI | `0.170.0` | [`PyPI JSON`](https://pypi.org/pypi/fastapi/0.170.0/json): `info.license = null`; no `License ::` classifier |
-| Pydantic | `2.14.4` | [`PyPI JSON`](https://pypi.org/pypi/pydantic/2.14.4/json): `info.license = null`; no `License ::` classifier |
-| Uvicorn | `0.58.0` | [`PyPI JSON`](https://pypi.org/pypi/uvicorn/0.58.0/json): `info.license = null`; no `License ::` classifier |
-| websockets | `17.4` | [`PyPI JSON`](https://pypi.org/pypi/websockets/17.4/json): `info.license = null`; no `License ::` classifier |
+| Package | Pinned version | License (`License-Expression`) | License file shipped in the distribution |
+| --- | --- | --- | --- |
+| FastAPI | `0.170.0` | MIT | `fastapi-0.170.0.dist-info/licenses/LICENSE` (The MIT License, Copyright (c) 2018 Sebastián Ramírez) |
+| Pydantic | `2.14.4` | MIT | `pydantic-2.14.4.dist-info/licenses/LICENSE` (The MIT License, Copyright (c) 2017 to present Pydantic Services Inc. and individual contributors) |
+| Uvicorn | `0.58.0` | BSD-3-Clause | `uvicorn-0.58.0.dist-info/licenses/LICENSE.md` (Copyright © 2017-present, Encode OSS Ltd) |
+| websockets | `17.4` | BSD-3-Clause | `websockets-17.4.dist-info/licenses/LICENSE` (Copyright (c) Aymeric Augustin and contributors) |
+
+The PyPI JSON release record for each of these versions reports `info.license = null` and no `License ::` classifier. The license above comes from the distribution's own metadata and bundled license file, not from the PyPI JSON `info.license` field.
 
 ## Optional and planned dependencies
 
@@ -38,6 +40,6 @@ The registry's license ids and labels are quoted as recorded; this repository ha
 
 ## Vendored source and reference checkout
 
-No third-party source code was found vendored into the tracked `nirmal-core/` or `scripts/` files. Searches for vendoring and attribution markers and for MMagic/BasicVSR/SPyNet names returned no matches in those paths; the tracked file list contains the Nirmal core modules and two project scripts only.
+No third-party source code was found vendored into the tracked `nirmal-core/` or `scripts/` files. Searches for vendoring and attribution markers and for MMagic/BasicVSR/SPyNet names returned no matches in those paths.
 
 The local `reference/kukkiri` checkout is gitignored and is not part of Nirmal's tracked source. Its `NOTICE.md` describes Apache-2.0 MMagic-derived files and other third-party components for that separate checkout. No such MMagic code was found copied into Nirmal's tracked `nirmal-core/` or `scripts/` paths. The reference checkout's `NOTICE.md`, `pyproject.toml`, and `LICENSE-EXCEPTION.md` are attribution sources for the local reference only; they are not authoritative evidence of upstream licenses.
