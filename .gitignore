@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# JavaScript / desktop builds
+node_modules/
+dist/
+coverage/
+target/
+
+# Local secrets and runtime state
+.env
+.env.*
+!.env.example
+logs/
+*.log
+
+# Model weights and generated inference assets
+models/
+**/models/
+weights/
+**/weights/
+*.safetensors
+*.pt
+*.pth
+*.engine
+*.onnx
+*.ep
+
+# Source/reference media and downloaded upstream projects
+reference/
+*.mp4
+*.mkv
+*.ts
+*.mov
+*.avi
+*.webm
+
+# Temporary output
+.temp/
+temp/
+tmp/
+
+# Editors and OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
