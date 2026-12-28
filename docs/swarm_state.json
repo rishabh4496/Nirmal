@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "ca426a2201e72b6b34947cb0405c79612ef6f66e",
+      "last_checkpoint_sha": "6b7efdb85d9c",
       "failover_active": false
     },
     {
@@ -119,9 +119,10 @@
       "model": "codex/gpt-6-luna",
       "reasoning_effort": "xhigh",
       "branch": "pending T3 worktree metadata",
-      "status": "queued",
-      "last_checkpoint_sha": "ca426a2201e72b6b34947cb0405c79612ef6f66e",
-      "failover_active": true
+      "status": "active",
+      "last_checkpoint_sha": "6b7efdb85d9c",
+      "failover_active": true,
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Ad32b97dd-ef0f-4710-ac16-e37724c2d25b"
     }
   ],
   "failovers": [
