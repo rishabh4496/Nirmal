@@ -194,6 +194,125 @@ pub async fn pick_output_directory(title: Option<String>) -> Result<PickerResult
         .map_err(|err| format!("Failed to join output directory picker task: {err}"))?
 }
 
+/// Outcome status returned by opening a local verified output file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenPathStatus {
+    Opened,
+    Unsupported,
+    Rejected,
+}
+
+/// Response payload returned when opening a finalized local output file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpenPathResult {
+    pub status: OpenPathStatus,
+    pub path: String,
+    pub message: Option<String>,
+}
+
+/// Opens an existing local regular file (such as a verified part or partial output)
+/// with the system default handler. Rejects empty paths, NUL bytes, URI schemes,
+/// UNC/network prefixes, relative paths, missing files, directories, and reparse points.
+///
+/// On Windows, the path is passed strictly via the `NIRMAL_OPEN_PATH` environment
+/// variable to `Invoke-Item -LiteralPath` with `CREATE_NO_WINDOW`.
+#[tauri::command]
+pub async fn open_local_output_path(path: String) -> Result<OpenPathResult, String> {
+    tauri::async_runtime::spawn_blocking(move || open_local_output_path_inner(path))
+        .await
+        .map_err(|err| format!("Failed to join open output task: {err}"))?
+}
+
+fn validate_openable_output_path(path: &str) -> Result<(), &'static str> {
+    validate_local_absolute_path(path)?;
+    let path_ref = Path::new(path);
+    let metadata = match std::fs::symlink_metadata(path_ref) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err("Output file does not exist on disk.");
+        }
+        Err(_) => {
+            return Err("Output file metadata could not be read.");
+        }
+    };
+    if is_metadata_reparse_point(&metadata) {
+        return Err("Refusing to open a symlink or reparse point.");
+    }
+    if !metadata.file_type().is_file() {
+        return Err("Only regular local files can be opened from the part/output view.");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+const OPEN_LOCAL_FILE_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($env:NIRMAL_OPEN_PATH)) {
+    throw 'NIRMAL_OPEN_PATH is empty.'
+}
+if (-not (Test-Path -LiteralPath $env:NIRMAL_OPEN_PATH -PathType Leaf)) {
+    throw 'Output file was not found.'
+}
+Invoke-Item -LiteralPath $env:NIRMAL_OPEN_PATH
+"#;
+
+#[cfg(target_os = "windows")]
+fn open_local_output_path_inner(path: String) -> Result<OpenPathResult, String> {
+    if let Err(reason) = validate_openable_output_path(&path) {
+        return Ok(OpenPathResult {
+            status: OpenPathStatus::Rejected,
+            path,
+            message: Some(reason.to_string()),
+        });
+    }
+
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", OPEN_LOCAL_FILE_SCRIPT])
+        .env("NIRMAL_OPEN_PATH", &path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|err| format!("Failed to launch Windows file opener: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(format!("Failed to open output file ({detail})."));
+    }
+
+    Ok(OpenPathResult {
+        status: OpenPathStatus::Opened,
+        path,
+        message: None,
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_local_output_path_inner(path: String) -> Result<OpenPathResult, String> {
+    if let Err(reason) = validate_openable_output_path(&path) {
+        return Ok(OpenPathResult {
+            status: OpenPathStatus::Rejected,
+            path,
+            message: Some(reason.to_string()),
+        });
+    }
+
+    Ok(OpenPathResult {
+        status: OpenPathStatus::Unsupported,
+        path,
+        message: Some(
+            "Opening local output files is currently supported only on Windows.".to_string(),
+        ),
+    })
+}
+
 /// Performs a pure local filesystem metadata check on `path` without following
 /// symlinks, junctions, or other reparse points.
 ///
@@ -628,5 +747,37 @@ mod tests {
         assert!(!is_posix_absolute("//server/share"));
         assert!(!has_uri_scheme(r"C:\media\clip.mp4"));
         assert!(has_uri_scheme("http://127.0.0.1:8000/file"));
+    }
+
+    #[test]
+    fn open_output_path_rejects_unsafe_and_missing_paths() {
+        for raw in [
+            "",
+            "clip.mp4",
+            "http://example.com/clip.mp4",
+            "file:///C:/media/clip.mp4",
+            r"\\server\share\clip.mp4",
+            "C:\\media\\bad\0.mp4",
+        ] {
+            assert!(
+                validate_openable_output_path(raw).is_err(),
+                "expected rejection for {raw}"
+            );
+        }
+
+        let temp_dir = std::env::temp_dir();
+        assert!(
+            validate_openable_output_path(&temp_dir.to_string_lossy()).is_err(),
+            "directories should be rejected by regular-file opener"
+        );
+
+        let missing = temp_dir.join("nirmal_missing_output_part_5f2a9c10.mkv");
+        assert!(validate_openable_output_path(&missing.to_string_lossy()).is_err());
+
+        let existing = temp_dir.join("nirmal_test_open_output_5f2a9c10.mkv");
+        std::fs::write(&existing, b"test").expect("write temp file");
+        let res = validate_openable_output_path(&existing.to_string_lossy());
+        let _ = std::fs::remove_file(&existing);
+        assert!(res.is_ok(), "existing regular absolute file should be allowed");
     }
 }

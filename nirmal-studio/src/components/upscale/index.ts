@@ -11,6 +11,7 @@ export {
   type PresetModePanelProps,
 } from './PresetModePanel.tsx';
 export {
+  DEFAULT_SEGMENTATION_SETTINGS,
   PRESET_FAMILY_MAP,
   STAGE_ORDER,
   createDefaultOutputSettings,
@@ -30,8 +31,14 @@ export {
   type OutputQuality,
   type OutputSettings,
   type OverwritePolicy,
+  type PartManifestView,
+  type PartState,
+  type PartVerificationSummaryView,
+  type PartialOutputView,
   type PreflightCheck,
   type QualityPreset,
+  type SegmentationMode,
+  type SegmentationSettings,
   type SourceEntry,
   type StageKey,
   type TargetPolicy,

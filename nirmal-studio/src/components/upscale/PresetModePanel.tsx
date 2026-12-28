@@ -6,6 +6,7 @@ import type {
   DevicePolicy,
   ModelDescriptorView,
   QualityPreset,
+  SegmentationMode,
   StageKey,
   TargetPolicy,
   TemporalStability,
@@ -88,10 +89,24 @@ function parseDeviceIds(raw: string): string[] {
 
 function parseNullablePositiveInt(raw: string): { value: number | null; valid: boolean } {
   const trimmed = raw.trim();
-  if (trimmed === '') return { value: null, valid: true };
+    if (trimmed === '') return { value: null, valid: true };
   if (!/^\d+$/.test(trimmed)) return { value: null, valid: false };
   const parsed = Number.parseInt(trimmed, 10);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) return { value: null, valid: false };
+  return { value: parsed, valid: true };
+}
+
+function parseBoundedInt(
+  raw: string,
+  min: number,
+  max: number,
+): { value: number | null; valid: boolean } {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return { value: null, valid: false };
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    return { value: null, valid: false };
+  }
   return { value: parsed, valid: true };
 }
 
@@ -862,6 +877,162 @@ export function PresetModePanel({
               </motion.div>
             )}
           </AnimatePresence>
+        </div>
+
+        {/* Durable ~5-minute segmentation (applies to both standalone & combined modes) */}
+        <div className="nirmal-upscale-section" aria-labelledby={`${baseId}-seg-heading`}>
+          <div className="nirmal-upscale-section-header">
+            <h3 id={`${baseId}-seg-heading`} className="nirmal-upscale-section-title">
+              Long-Video Segmentation (Durable Parts)
+            </h3>
+            <span className="nirmal-upscale-badge nirmal-upscale-badge-pending">
+              {settings.segmentation.enabled === 'auto'
+                ? 'auto (>300s)'
+                : settings.segmentation.enabled
+                  ? 'always segmented'
+                  : 'single part'}
+            </span>
+          </div>
+          <p className="nirmal-upscale-help">
+            Applies to both restore and upscale stages. Sources longer than 300 seconds are split
+            into playable, atomically verified ~5-minute parts with zero timeline gaps or duplicate
+            frames. Each part becomes openable only after finalization and media verification.
+          </p>
+
+          <div className="nirmal-upscale-grid-3">
+            <div>
+              <label htmlFor={`${baseId}-seg-enabled`} className="nirmal-upscale-field-label">
+                Segmentation Mode
+              </label>
+              <select
+                id={`${baseId}-seg-enabled`}
+                className="nirmal-upscale-select"
+                value={String(settings.segmentation.enabled)}
+                disabled={disabled}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  const enabled: SegmentationMode =
+                    raw === 'auto' ? 'auto' : raw === 'true' ? true : false;
+                  onSettingsChange({
+                    ...settings,
+                    segmentation: { ...settings.segmentation, enabled },
+                  });
+                }}
+              >
+                <option value="auto">auto (segment inputs &gt; 300s)</option>
+                <option value="true">true (always segment)</option>
+                <option value="false">false (single part)</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor={`${baseId}-seg-target`} className="nirmal-upscale-field-label">
+                Target Part Duration (seconds)
+              </label>
+              <input
+                id={`${baseId}-seg-target`}
+                type="number"
+                min={60}
+                max={1800}
+                step={1}
+                className="nirmal-upscale-input nirmal-upscale-mono"
+                value={settings.segmentation.target_part_duration_seconds}
+                disabled={disabled}
+                aria-invalid={
+                  !Number.isInteger(settings.segmentation.target_part_duration_seconds) ||
+                  settings.segmentation.target_part_duration_seconds < 60 ||
+                  settings.segmentation.target_part_duration_seconds > 1800
+                }
+                onChange={(e) => {
+                  const parsed = parseBoundedInt(e.target.value, 60, 1800);
+                  const numeric = Number.parseInt(e.target.value, 10);
+                  onSettingsChange({
+                    ...settings,
+                    segmentation: {
+                      ...settings.segmentation,
+                      target_part_duration_seconds: parsed.valid
+                        ? parsed.value!
+                        : Number.isFinite(numeric)
+                          ? numeric
+                          : 0,
+                    },
+                  });
+                }}
+              />
+              {(!Number.isInteger(settings.segmentation.target_part_duration_seconds) ||
+                settings.segmentation.target_part_duration_seconds < 60 ||
+                settings.segmentation.target_part_duration_seconds > 1800) && (
+                <p className="nirmal-upscale-field-error" role="alert">
+                  Must be an integer from 60 through 1800 (default 300).
+                </p>
+              )}
+            </div>
+
+            <div>
+              <label htmlFor={`${baseId}-seg-snap`} className="nirmal-upscale-field-label">
+                Hard-Cut Snap Tolerance (seconds)
+              </label>
+              <input
+                id={`${baseId}-seg-snap`}
+                type="number"
+                min={0}
+                max={60}
+                step={1}
+                className="nirmal-upscale-input nirmal-upscale-mono"
+                value={settings.segmentation.hard_cut_snap_tolerance_seconds}
+                disabled={disabled}
+                aria-invalid={
+                  !Number.isInteger(settings.segmentation.hard_cut_snap_tolerance_seconds) ||
+                  settings.segmentation.hard_cut_snap_tolerance_seconds < 0 ||
+                  settings.segmentation.hard_cut_snap_tolerance_seconds > 60
+                }
+                onChange={(e) => {
+                  const parsed = parseBoundedInt(e.target.value, 0, 60);
+                  const numeric = Number.parseInt(e.target.value, 10);
+                  onSettingsChange({
+                    ...settings,
+                    segmentation: {
+                      ...settings.segmentation,
+                      hard_cut_snap_tolerance_seconds: parsed.valid
+                        ? parsed.value!
+                        : Number.isFinite(numeric)
+                          ? numeric
+                          : -1,
+                    },
+                  });
+                }}
+              />
+              {(!Number.isInteger(settings.segmentation.hard_cut_snap_tolerance_seconds) ||
+                settings.segmentation.hard_cut_snap_tolerance_seconds < 0 ||
+                settings.segmentation.hard_cut_snap_tolerance_seconds > 60) && (
+                <p className="nirmal-upscale-field-error" role="alert">
+                  Must be an integer from 0 through 60 (default 30).
+                </p>
+              )}
+            </div>
+          </div>
+
+          <label className="nirmal-upscale-checkbox-row">
+            <input
+              type="checkbox"
+              checked={settings.segmentation.keep_parts}
+              disabled={disabled}
+              onChange={(e) =>
+                onSettingsChange({
+                  ...settings,
+                  segmentation: { ...settings.segmentation, keep_parts: e.target.checked },
+                })
+              }
+            />
+            <span>
+              Keep verified part files after final assembly (<code>keep_parts</code>).{' '}
+              <span className="nirmal-upscale-help">
+                Graceful Stop always retains committed ready and partial-ready parts regardless of
+                this setting. If disabled, ready parts may be removed only after final output
+                verification passes.
+              </span>
+            </span>
+          </label>
         </div>
       </div>
     </section>

@@ -1,10 +1,12 @@
-import { useId, useState } from 'react';
+import { Fragment, useId, useState } from 'react';
 import type {
   ApiV2Error,
   BackendAvailability,
   BatchItemState,
   BatchSummaryView,
   DraftSourceItem,
+  PartManifestView,
+  PartState,
   SourceEntry,
   UpscaleProgressSnapshot,
 } from './types.ts';
@@ -30,10 +32,15 @@ export type BatchQueuePanelProps = {
   controlsDisabled?: boolean;
   onPauseBatch?: (batchId: string) => void;
   onResumeBatch?: (batchId: string) => void;
+  onStopBatch?: (batchId: string) => void;
+  /** Compatibility alias for non-destructive graceful Stop. */
   onCancelBatch?: (batchId: string) => void;
   onPauseJob?: (jobId: string) => void;
   onResumeJob?: (jobId: string) => void;
+  onStopJob?: (jobId: string) => void;
+  /** Compatibility alias for non-destructive graceful Stop. */
   onCancelJob?: (jobId: string) => void;
+  onOpenOutputPath?: (path: string) => void;
 };
 
 type LocalCheckStatus = NonNullable<DraftSourceItem['localCheck']>['status'];
@@ -65,18 +72,54 @@ const ITEM_STATE_BADGE_CLASS: Record<BatchItemState, string> = {
   output_verifying: 'nirmal-upscale-badge-ready',
   assembling: 'nirmal-upscale-badge-ready',
   paused: 'nirmal-upscale-badge-warning',
+  stopping: 'nirmal-upscale-badge-warning',
+  stopped: 'nirmal-upscale-badge-warning',
   cancelling: 'nirmal-upscale-badge-warning',
   completed: 'nirmal-upscale-badge-ready',
   failed: 'nirmal-upscale-badge-blocked',
   cancelled: 'nirmal-upscale-badge-skipped',
 };
 
+const PART_STATE_BADGE_CLASS: Record<PartState, string> = {
+  queued: 'nirmal-upscale-badge-pending',
+  processing: 'nirmal-upscale-badge-ready',
+  finalizing: 'nirmal-upscale-badge-warning',
+  ready: 'nirmal-upscale-badge-ready',
+  partial_ready: 'nirmal-upscale-badge-warning',
+  failed: 'nirmal-upscale-badge-blocked',
+};
+
 const TERMINAL_STATES: ReadonlySet<BatchItemState> = new Set([
   'rejected',
+  'stopped',
   'completed',
   'failed',
   'cancelled',
 ]);
+
+function isOpenablePart(part: PartManifestView): boolean {
+  return (
+    (part.state === 'ready' || part.state === 'partial_ready') &&
+    typeof part.output_path === 'string' &&
+    part.output_path.trim().length > 0
+  );
+}
+
+function formatVerificationLabel(
+  verification: PartManifestView['verification'],
+): string | null {
+  if (!verification) return null;
+  if (typeof verification === 'string') return verification;
+  if (verification.summary) return verification.summary;
+  if (verification.verdict) return `verify: ${verification.verdict}`;
+  return null;
+}
+
+function formatPartError(error: PartManifestView['error']): string | null {
+  if (!error) return null;
+  if (typeof error === 'string') return error;
+  return `${error.code}: ${error.message}`;
+}
 
 const KNOWN_ERROR_HINTS: Record<string, string> = {
   unsupported_color_profile:
@@ -129,11 +172,16 @@ export function BatchQueuePanel({
   controlsDisabled = false,
   onPauseBatch,
   onResumeBatch,
+  onStopBatch,
   onCancelBatch,
   onPauseJob,
   onResumeJob,
+  onStopJob,
   onCancelJob,
+  onOpenOutputPath,
 }: BatchQueuePanelProps) {
+  const stopBatchHandler = onStopBatch ?? onCancelBatch;
+  const stopJobHandler = onStopJob ?? onCancelJob;
   const baseId = useId();
   const [manualKind, setManualKind] = useState<SourceEntry['kind']>('file');
   const [manualPath, setManualPath] = useState('');
@@ -488,14 +536,28 @@ export function BatchQueuePanel({
                   </button>
                   <button
                     type="button"
-                    className="nirmal-upscale-btn nirmal-upscale-btn-danger nirmal-upscale-btn-sm"
-                    disabled={controlsDisabled || !onCancelBatch}
-                    onClick={() => onCancelBatch?.(batch.batch_id)}
+                    className="nirmal-upscale-btn nirmal-upscale-btn-stop nirmal-upscale-btn-sm"
+                    disabled={controlsDisabled || !stopBatchHandler}
+                    onClick={() => stopBatchHandler?.(batch.batch_id)}
                   >
-                    Cancel Batch
+                    Stop Batch
                   </button>
                 </div>
               </div>
+
+              <p className="nirmal-upscale-help" style={{ margin: 0 }}>
+                Graceful Stop drains active jobs to a safe boundary, retains all committed ready
+                and partial-ready parts, and attempts verified partial assembly (
+                <code className="nirmal-upscale-mono">&lt;stem&gt;.partial.&lt;container&gt;</code>
+                ). Stop never deletes committed parts or checkpoints.
+                {batch.last_event_cursor != null && (
+                  <>
+                    {' '}
+                    Last durable cursor:{' '}
+                    <code className="nirmal-upscale-mono">{batch.last_event_cursor}</code>.
+                  </>
+                )}
+              </p>
 
               <div className="nirmal-upscale-table-wrap">
                 <table className="nirmal-upscale-table">
@@ -515,125 +577,389 @@ export function BatchQueuePanel({
                       const hasProgress = snapshot !== undefined && hasAnyProgressField(snapshot);
                       const isTerminal = TERMINAL_STATES.has(item.state);
                       const jobId = item.job_id;
+                      const canResume =
+                        !controlsDisabled &&
+                        Boolean(onResumeJob) &&
+                        (item.state === 'paused' ||
+                          (item.state === 'stopped' && item.resume_eligible === true));
+                      const canStop =
+                        !controlsDisabled &&
+                        Boolean(stopJobHandler) &&
+                        !isTerminal &&
+                        item.state !== 'stopping' &&
+                        item.state !== 'cancelling';
+                      const parts = item.parts ?? [];
+                      const showPartsOrStopRow =
+                        parts.length > 0 ||
+                        item.state === 'stopping' ||
+                        item.state === 'stopped' ||
+                        Boolean(item.partial_output_path) ||
+                        Boolean(item.assembly_error) ||
+                        item.resume_eligible != null;
+
+                      const readyCount = parts.filter((p) => p.state === 'ready').length;
+                      const partialReadyCount = parts.filter(
+                        (p) => p.state === 'partial_ready',
+                      ).length;
+                      const activeCount = parts.filter(
+                        (p) => p.state === 'processing' || p.state === 'finalizing',
+                      ).length;
+                      const failedCount = parts.filter((p) => p.state === 'failed').length;
+                      const partialOutput = item.partial_output ?? null;
+                      const partialVerification = formatVerificationLabel(
+                        partialOutput?.verification,
+                      );
 
                       return (
-                        <tr key={rowKey}>
-                          <td>
-                            <div className="nirmal-upscale-path">{item.input}</div>
-                            {item.output_path && (
-                              <div className="nirmal-upscale-cell-sub nirmal-upscale-mono">
-                                Output: {item.output_path}
-                              </div>
-                            )}
-                            {item.note && (
-                              <div className="nirmal-upscale-cell-sub">{item.note}</div>
-                            )}
-                            {item.error && (
-                              <div className="nirmal-upscale-cell-error" role="alert">
-                                <code className="nirmal-upscale-mono">{item.error.code}</code>:{' '}
-                                {item.error.message}
-                              </div>
-                            )}
-                          </td>
-                          <td>
-                            <span
-                              className={`nirmal-upscale-badge ${
-                                ITEM_STATE_BADGE_CLASS[item.state]
-                              }`}
-                            >
-                              {item.state}
-                            </span>
-                            {item.stage && (
-                              <div className="nirmal-upscale-cell-sub nirmal-upscale-mono">
-                                stage: {item.stage}
-                              </div>
-                            )}
-                          </td>
-                          <td>
-                            {jobId ? (
-                              <code className="nirmal-upscale-mono">{jobId}</code>
-                            ) : (
-                              <span className="nirmal-upscale-help">—</span>
-                            )}
-                          </td>
-                          <td>
-                            {hasProgress && snapshot ? (
-                              <div className="nirmal-upscale-progress-grid">
-                                {snapshot.model_id != null && (
-                                  <span>model: {snapshot.model_id}</span>
-                                )}
-                                {snapshot.current_frame != null && (
-                                  <span>frame: {snapshot.current_frame}</span>
-                                )}
-                                {(snapshot.completed_windows != null ||
-                                  snapshot.total_windows != null) && (
-                                  <span>
-                                    windows: {snapshot.completed_windows ?? '—'} /{' '}
-                                    {snapshot.total_windows ?? '—'}
+                        <Fragment key={rowKey}>
+                          <tr>
+                            <td>
+                              <div className="nirmal-upscale-path">{item.input}</div>
+                              {item.output_path && (
+                                <div
+                                  className="nirmal-upscale-actions-inline"
+                                  style={{ marginTop: 4, alignItems: 'center' }}
+                                >
+                                  <span className="nirmal-upscale-cell-sub nirmal-upscale-mono">
+                                    Output: {item.output_path}
                                   </span>
-                                )}
-                                {snapshot.effective_resolution != null && (
-                                  <span>res: {snapshot.effective_resolution}</span>
-                                )}
-                                {snapshot.effective_device != null && (
-                                  <span>dev: {snapshot.effective_device}</span>
-                                )}
-                              </div>
-                            ) : (
-                              <span className="nirmal-upscale-help">
-                                No backend progress reported yet
+                                  {item.state === 'completed' && onOpenOutputPath && (
+                                    <button
+                                      type="button"
+                                      className="nirmal-upscale-btn nirmal-upscale-btn-sm"
+                                      onClick={() => onOpenOutputPath(item.output_path!)}
+                                    >
+                                      Open Output
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                              {item.note && (
+                                <div className="nirmal-upscale-cell-sub">{item.note}</div>
+                              )}
+                              {item.error && (
+                                <div className="nirmal-upscale-cell-error" role="alert">
+                                  <code className="nirmal-upscale-mono">{item.error.code}</code>:{' '}
+                                  {item.error.message}
+                                </div>
+                              )}
+                            </td>
+                            <td>
+                              <span
+                                className={`nirmal-upscale-badge ${
+                                  ITEM_STATE_BADGE_CLASS[item.state]
+                                }`}
+                              >
+                                {item.state}
                               </span>
-                            )}
-                          </td>
-                          <td>
-                            {jobId ? (
-                              <div className="nirmal-upscale-actions-inline">
-                                <button
-                                  type="button"
-                                  className="nirmal-upscale-btn nirmal-upscale-btn-sm"
-                                  disabled={
-                                    controlsDisabled ||
-                                    !onPauseJob ||
-                                    isTerminal ||
-                                    item.state === 'paused' ||
-                                    item.state === 'cancelling'
-                                  }
-                                  onClick={() => onPauseJob?.(jobId)}
-                                >
-                                  Pause
-                                </button>
-                                <button
-                                  type="button"
-                                  className="nirmal-upscale-btn nirmal-upscale-btn-sm"
-                                  disabled={
-                                    controlsDisabled ||
-                                    !onResumeJob ||
-                                    isTerminal ||
-                                    item.state !== 'paused'
-                                  }
-                                  onClick={() => onResumeJob?.(jobId)}
-                                >
-                                  Resume
-                                </button>
-                                <button
-                                  type="button"
-                                  className="nirmal-upscale-btn nirmal-upscale-btn-danger nirmal-upscale-btn-sm"
-                                  disabled={
-                                    controlsDisabled ||
-                                    !onCancelJob ||
-                                    isTerminal ||
-                                    item.state === 'cancelling'
-                                  }
-                                  onClick={() => onCancelJob?.(jobId)}
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            ) : (
-                              <span className="nirmal-upscale-help">—</span>
-                            )}
-                          </td>
-                        </tr>
+                              {item.stage && (
+                                <div className="nirmal-upscale-cell-sub nirmal-upscale-mono">
+                                  stage: {item.stage}
+                                </div>
+                              )}
+                              {item.completed_percent != null && (
+                                <div className="nirmal-upscale-cell-sub nirmal-upscale-mono">
+                                  completed: {item.completed_percent.toFixed(1)}%
+                                </div>
+                              )}
+                            </td>
+                            <td>
+                              {jobId ? (
+                                <code className="nirmal-upscale-mono">{jobId}</code>
+                              ) : (
+                                <span className="nirmal-upscale-help">—</span>
+                              )}
+                            </td>
+                            <td>
+                              {hasProgress && snapshot ? (
+                                <div className="nirmal-upscale-progress-grid">
+                                  {snapshot.model_id != null && (
+                                    <span>model: {snapshot.model_id}</span>
+                                  )}
+                                  {snapshot.current_frame != null && (
+                                    <span>frame: {snapshot.current_frame}</span>
+                                  )}
+                                  {(snapshot.completed_windows != null ||
+                                    snapshot.total_windows != null) && (
+                                    <span>
+                                      windows: {snapshot.completed_windows ?? '—'} /{' '}
+                                      {snapshot.total_windows ?? '—'}
+                                    </span>
+                                  )}
+                                  {snapshot.effective_resolution != null && (
+                                    <span>res: {snapshot.effective_resolution}</span>
+                                  )}
+                                  {snapshot.effective_device != null && (
+                                    <span>dev: {snapshot.effective_device}</span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="nirmal-upscale-help">
+                                  No backend progress reported yet
+                                </span>
+                              )}
+                            </td>
+                            <td>
+                              {jobId ? (
+                                <div className="nirmal-upscale-actions-inline">
+                                  <button
+                                    type="button"
+                                    className="nirmal-upscale-btn nirmal-upscale-btn-sm"
+                                    disabled={
+                                      controlsDisabled ||
+                                      !onPauseJob ||
+                                      isTerminal ||
+                                      item.state === 'paused' ||
+                                      item.state === 'stopping' ||
+                                      item.state === 'cancelling'
+                                    }
+                                    onClick={() => onPauseJob?.(jobId)}
+                                  >
+                                    Pause
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="nirmal-upscale-btn nirmal-upscale-btn-sm"
+                                    disabled={!canResume}
+                                    onClick={() => onResumeJob?.(jobId)}
+                                  >
+                                    Resume
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="nirmal-upscale-btn nirmal-upscale-btn-stop nirmal-upscale-btn-sm"
+                                    disabled={!canStop}
+                                    onClick={() => stopJobHandler?.(jobId)}
+                                  >
+                                    Stop
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="nirmal-upscale-help">—</span>
+                              )}
+                            </td>
+                          </tr>
+
+                          {showPartsOrStopRow && (
+                            <tr className="nirmal-upscale-parts-row">
+                              <td colSpan={5}>
+                                <div className="nirmal-upscale-parts-panel">
+                                  {(item.state === 'stopping' ||
+                                    item.state === 'stopped' ||
+                                    item.partial_output_path ||
+                                    item.assembly_error ||
+                                    item.resume_eligible != null) && (
+                                    <div
+                                      className={`nirmal-upscale-partial-box${
+                                        item.partial_output_path
+                                          ? ' nirmal-upscale-partial-box-ready'
+                                          : ''
+                                      }`}
+                                    >
+                                      <div className="nirmal-upscale-partial-details">
+                                        {item.state === 'stopping' && (
+                                          <div>
+                                            <strong>Graceful Stop in progress</strong>
+                                            {item.draining
+                                              ? ' — draining active engine to safe boundary…'
+                                              : ' — finalizing ready parts…'}
+                                          </div>
+                                        )}
+                                        {item.last_committed_frame != null && (
+                                          <div className="nirmal-upscale-mono">
+                                            Last committed frame: {item.last_committed_frame}
+                                            {item.last_committed_pts != null
+                                              ? ` (PTS ${item.last_committed_pts})`
+                                              : ''}
+                                          </div>
+                                        )}
+                                        {item.partial_output_path ? (
+                                          <>
+                                            <div>
+                                              <strong>Verified partial output ready:</strong>{' '}
+                                              <code className="nirmal-upscale-mono">
+                                                {item.partial_output_path}
+                                              </code>
+                                            </div>
+                                            {partialOutput && (
+                                              <div className="nirmal-upscale-help nirmal-upscale-mono">
+                                                parts: {partialOutput.included_part_ids.length}
+                                                {partialOutput.start_frame != null &&
+                                                  partialOutput.end_frame != null &&
+                                                  ` · frames ${partialOutput.start_frame}–${partialOutput.end_frame}`}
+                                                {partialOutput.frame_count != null &&
+                                                  ` (${partialOutput.frame_count} frames)`}
+                                                {partialVerification && ` · ${partialVerification}`}
+                                              </div>
+                                            )}
+                                          </>
+                                        ) : (
+                                          item.state === 'stopped' && (
+                                            <div className="nirmal-upscale-help">
+                                              No verified partial output available (no usable
+                                              contiguous range was finalized).
+                                            </div>
+                                          )
+                                        )}
+                                        {item.assembly_error && (
+                                          <div className="nirmal-upscale-cell-error" role="alert">
+                                            Assembly error: {item.assembly_error}. Committed ready
+                                            parts remain preserved.
+                                          </div>
+                                        )}
+                                        {item.resume_eligible != null && (
+                                          <div>
+                                            <span
+                                              className={`nirmal-upscale-badge ${
+                                                item.resume_eligible
+                                                  ? 'nirmal-upscale-badge-ready'
+                                                  : 'nirmal-upscale-badge-pending'
+                                              }`}
+                                            >
+                                              {item.resume_eligible
+                                                ? 'resume eligible'
+                                                : 'not resumable'}
+                                            </span>
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      {item.partial_output_path && onOpenOutputPath && (
+                                        <button
+                                          type="button"
+                                          className="nirmal-upscale-btn nirmal-upscale-btn-sm"
+                                          onClick={() =>
+                                            onOpenOutputPath(item.partial_output_path!)
+                                          }
+                                        >
+                                          Open Partial Output
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+
+                                  {parts.length > 0 && (
+                                    <>
+                                      <div className="nirmal-upscale-parts-header">
+                                        <span className="nirmal-upscale-parts-title">
+                                          Durable Parts ({parts.length})
+                                        </span>
+                                        <div className="nirmal-upscale-parts-counts">
+                                          {readyCount > 0 && (
+                                            <span className="nirmal-upscale-badge nirmal-upscale-badge-ready">
+                                              ready: {readyCount}
+                                            </span>
+                                          )}
+                                          {partialReadyCount > 0 && (
+                                            <span className="nirmal-upscale-badge nirmal-upscale-badge-warning">
+                                              partial_ready: {partialReadyCount}
+                                            </span>
+                                          )}
+                                          {activeCount > 0 && (
+                                            <span className="nirmal-upscale-badge nirmal-upscale-badge-pending">
+                                              active: {activeCount}
+                                            </span>
+                                          )}
+                                          {failedCount > 0 && (
+                                            <span className="nirmal-upscale-badge nirmal-upscale-badge-blocked">
+                                              failed: {failedCount}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      <ul className="nirmal-upscale-parts-list">
+                                        {parts.map((part) => {
+                                          const openable = isOpenablePart(part);
+                                          const verificationText = formatVerificationLabel(
+                                            part.verification,
+                                          );
+                                          const partError = formatPartError(part.error);
+
+                                          return (
+                                            <li
+                                              key={part.part_id}
+                                              className="nirmal-upscale-part-item"
+                                            >
+                                              <div className="nirmal-upscale-part-meta">
+                                                <div className="nirmal-upscale-part-headline">
+                                                  <strong className="nirmal-upscale-mono">
+                                                    Part {part.part_index + 1}
+                                                  </strong>
+                                                  <span
+                                                    className={`nirmal-upscale-badge ${
+                                                      PART_STATE_BADGE_CLASS[part.state]
+                                                    }`}
+                                                  >
+                                                    {part.state}
+                                                  </span>
+                                                  <span className="nirmal-upscale-help nirmal-upscale-mono">
+                                                    {part.start_frame != null &&
+                                                    part.end_frame != null
+                                                      ? `frames ${part.start_frame}–${part.end_frame}`
+                                                      : 'frame range pending'}
+                                                  </span>
+                                                  {part.current_frame != null &&
+                                                    !openable && (
+                                                      <span className="nirmal-upscale-help nirmal-upscale-mono">
+                                                        current: {part.current_frame}
+                                                      </span>
+                                                    )}
+                                                  {part.progress_percent != null && (
+                                                    <span className="nirmal-upscale-help nirmal-upscale-mono">
+                                                      {part.progress_percent.toFixed(1)}%
+                                                    </span>
+                                                  )}
+                                                </div>
+                                                {openable && part.output_path ? (
+                                                  <div className="nirmal-upscale-help nirmal-upscale-mono">
+                                                    {part.output_path}
+                                                    {part.frame_count != null &&
+                                                      ` · ${part.frame_count} frames`}
+                                                    {part.first_pts != null &&
+                                                      part.last_pts != null &&
+                                                      ` · PTS ${part.first_pts}–${part.last_pts}`}
+                                                    {verificationText && ` · ${verificationText}`}
+                                                  </div>
+                                                ) : (
+                                                  <div className="nirmal-upscale-help">
+                                                    {part.state === 'failed'
+                                                      ? 'Part failed before verification.'
+                                                      : 'Hidden until finalized and media-verified.'}
+                                                  </div>
+                                                )}
+                                                {partError && (
+                                                  <div
+                                                    className="nirmal-upscale-cell-error"
+                                                    role="alert"
+                                                  >
+                                                    {partError}
+                                                  </div>
+                                                )}
+                                              </div>
+
+                                              {openable && part.output_path && onOpenOutputPath && (
+                                                <button
+                                                  type="button"
+                                                  className="nirmal-upscale-btn nirmal-upscale-btn-sm"
+                                                  onClick={() =>
+                                                    onOpenOutputPath(part.output_path!)
+                                                  }
+                                                >
+                                                  Open Part
+                                                </button>
+                                              )}
+                                            </li>
+                                          );
+                                        })}
+                                      </ul>
+                                    </>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
                       );
                     })}
                   </tbody>

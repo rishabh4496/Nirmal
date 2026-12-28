@@ -37,6 +37,7 @@ pub fn run() {
             upscale_picker::pick_upscale_folder,
             upscale_picker::pick_output_directory,
             upscale_picker::inspect_upscale_source_path,
+            upscale_picker::open_local_output_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nirmal Studio");

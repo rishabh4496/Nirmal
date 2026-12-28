@@ -27,12 +27,27 @@ export type TargetPolicy = 'preserve_aspect' | 'crop' | 'pad'
 export type TemporalStability = 'native' | 'off' | 'flow_confidence'
 export type DetailSynthesis = 'conservative' | 'balanced' | 'high'
 export type DevicePolicy = 'auto' | 'explicit'
+export type SegmentationMode = 'auto' | boolean
 export type OutputContainer = 'auto' | 'mp4' | 'mkv'
 export type OutputCodec = 'h264' | 'hevc' | 'av1'
 export type OutputQuality = 'same_as_source' | 'higher'
 export type OverwritePolicy = 'reject' | 'replace'
 export type ColorPolicy = 'sdr_bt709_only'
 export type UpscaleSourceKind = 'file' | 'directory'
+
+export interface SegmentationSettings {
+  enabled: SegmentationMode
+  target_part_duration_seconds: number
+  hard_cut_snap_tolerance_seconds: number
+  keep_parts: boolean
+}
+
+export const DEFAULT_SEGMENTATION_SETTINGS: SegmentationSettings = {
+  enabled: 'auto',
+  target_part_duration_seconds: 300,
+  hard_cut_snap_tolerance_seconds: 30,
+  keep_parts: true,
+}
 
 export interface UpscaleSource {
   kind: UpscaleSourceKind
@@ -51,6 +66,7 @@ export interface UpscaleSettings {
   device_ids: string[]
   tile_size: number | null
   tile_overlap: number | null
+  segmentation: SegmentationSettings
 }
 
 export interface OutputSettings {
@@ -169,6 +185,8 @@ export type JobStateV2 =
   | 'output_verifying'
   | 'assembling'
   | 'paused'
+  | 'stopping'
+  | 'stopped'
   | 'cancelling'
   | 'completed'
   | 'failed'
@@ -176,12 +194,80 @@ export type JobStateV2 =
 
 export type BatchItemState = JobStateV2 | 'rejected'
 
+export type PartState =
+  | 'queued'
+  | 'processing'
+  | 'finalizing'
+  | 'ready'
+  | 'partial_ready'
+  | 'failed'
+
+export interface PartVerificationSummary {
+  verdict?: OutputVerificationVerdict | string | null
+  summary?: string | null
+  checks?: OutputVerificationCheck[]
+}
+
+export interface PartManifest {
+  part_id: string
+  part_index: number
+  start_frame: number | null
+  end_frame: number | null
+  first_pts?: string | number | null
+  last_pts?: string | number | null
+  time_base?: string | null
+  context_start_frame?: number | null
+  context_end_frame?: number | null
+  state: PartState
+  output_path: string | null
+  content_hash?: string | null
+  frame_count?: number | null
+  current_frame?: number | null
+  progress_percent?: number | null
+  verification?: PartVerificationSummary | string | null
+  error?: ApiV2Error | string | null
+}
+
+export interface PartialOutputInfo {
+  output_path: string | null
+  included_part_ids: string[]
+  start_frame?: number | null
+  end_frame?: number | null
+  first_pts?: string | number | null
+  last_pts?: string | number | null
+  time_base?: string | null
+  frame_count?: number | null
+  verification?: PartVerificationSummary | string | null
+  assembly_error?: string | null
+}
+
+export interface SegmentPlan {
+  enabled: SegmentationMode
+  target_part_duration_seconds: number
+  hard_cut_snap_tolerance_seconds: number
+  keep_parts: boolean
+  part_count?: number | null
+  total_frames?: number | null
+}
+
 export interface BatchItem {
   input: string
   job_id: string | null
   state: BatchItemState
   error: ApiV2Error | null
   output_path?: string | null
+  segment_plan?: SegmentPlan | null
+  parts?: PartManifest[]
+  ready_part_paths?: string[]
+  partial_output_path?: string | null
+  partial_output?: PartialOutputInfo | null
+  resume_eligible?: boolean | null
+  completed_percent?: number | null
+  last_committed_frame?: number | null
+  last_committed_pts?: string | number | null
+  assembly_error?: string | null
+  draining?: boolean | null
+  discardable_artifact_ids?: string[]
 }
 
 export interface BatchCreateResponse {
@@ -238,9 +324,21 @@ export interface JobSnapshotV2 {
   retry_count?: number
   output_path?: string | null
   outputs?: Record<string, unknown> | string[] | null
+  segment_plan?: SegmentPlan | null
+  parts?: PartManifest[]
+  ready_part_paths?: string[]
+  partial_output_path?: string | null
+  partial_output?: PartialOutputInfo | null
+  resume_eligible?: boolean | null
+  completed_percent?: number | null
+  last_committed_frame?: number | null
+  last_committed_pts?: string | number | null
+  assembly_error?: string | null
+  draining?: boolean | null
+  discardable_artifact_ids?: string[]
   metrics?: Record<string, unknown> | null
   error: ApiV2Error | Record<string, unknown> | null
-  requested_action?: 'pause' | 'cancel' | null
+  requested_action?: 'pause' | 'stop' | 'cancel' | null
   event_cursor: number
   stage_runs?: StageRunRecordV2[]
 }
@@ -277,11 +375,16 @@ export type WsV2EventType =
   | 'job.completed'
   | 'job.failed'
   | 'job.cancelled'
+  | 'job.stopping'
+  | 'job.stopped'
   | 'batch.snapshot'
   | 'batch.item'
   | 'upscale.progress'
   | 'upscale.profile'
   | 'output_verification.result'
+  | 'part.progress'
+  | 'part.ready'
+  | 'output.partial_ready'
 
 export interface WsV2Envelope<T = Record<string, unknown>> {
   protocol_version: typeof PROTOCOL_VERSION_V2
@@ -334,6 +437,64 @@ export interface OutputVerificationEventData {
   verdict: OutputVerificationVerdict
 }
 
+export interface PartProgressEventData {
+  job_id?: string
+  part_id: string
+  part_index: number
+  start_frame: number | null
+  end_frame: number | null
+  current_frame: number | null
+  state: PartState
+  progress_percent: number | null
+}
+
+export interface PartReadyEventData {
+  job_id?: string
+  part_id: string
+  part_index: number
+  state?: 'ready' | 'partial_ready'
+  output_path: string
+  content_hash?: string | null
+  frame_count?: number | null
+  start_frame?: number | null
+  end_frame?: number | null
+  first_pts?: string | number | null
+  last_pts?: string | number | null
+  time_base?: string | null
+  verification?: PartVerificationSummary | string | null
+}
+
+export interface OutputPartialReadyEventData {
+  job_id?: string
+  output_path: string
+  included_part_ids: string[]
+  start_frame?: number | null
+  end_frame?: number | null
+  first_pts?: string | number | null
+  last_pts?: string | number | null
+  time_base?: string | null
+  frame_count?: number | null
+  verification?: PartVerificationSummary | string | null
+}
+
+export interface JobStoppingEventData {
+  job_id?: string
+  draining: boolean
+  last_committed_frame: number | null
+  last_committed_pts: string | number | null
+}
+
+export interface JobStoppedEventData {
+  job_id?: string
+  state: 'stopped'
+  completed_percent: number | null
+  ready_part_ids: string[]
+  partial_ready_part_ids?: string[]
+  partial_output_path: string | null
+  resume_eligible: boolean
+  assembly_error: string | null
+}
+
 export interface UpscaleApiV2Config {
   baseUrl: string | null
   token: string | null
@@ -346,11 +507,17 @@ export interface UpscaleApiV2Client {
   getBatch(batchId: string): Promise<ApiV2Result<BatchSnapshot>>
   pauseBatch(batchId: string): Promise<ApiV2Result<BatchSnapshot>>
   resumeBatch(batchId: string): Promise<ApiV2Result<BatchSnapshot>>
+  stopBatch(batchId: string): Promise<ApiV2Result<BatchSnapshot>>
+  /** Compatibility alias for non-destructive graceful Stop (`POST /api/v2/batches/{id}/cancel`). */
   cancelBatch(batchId: string): Promise<ApiV2Result<BatchSnapshot>>
   getJob(jobId: string): Promise<ApiV2Result<JobSnapshotV2>>
   pauseJob(jobId: string): Promise<ApiV2Result<JobSnapshotV2>>
   resumeJob(jobId: string): Promise<ApiV2Result<JobSnapshotV2>>
+  stopJob(jobId: string): Promise<ApiV2Result<JobSnapshotV2>>
+  /** Compatibility alias for non-destructive graceful Stop (`POST /api/v2/jobs/{id}/cancel`). */
   cancelJob(jobId: string): Promise<ApiV2Result<JobSnapshotV2>>
+  /** Separate explicit destructive artifact discard. Never invoked by Stop. */
+  discardJobArtifacts(jobId: string, artifactIds: string[]): Promise<ApiV2Result<JobSnapshotV2>>
   listModels(): Promise<ApiV2Result<ModelDescriptorV2[]>>
   createEventsAuthFrame(): WsV2AuthFrame | null
   buildEventsWebSocketUrl(): string | null
@@ -547,6 +714,58 @@ export function validateUpscaleSettings(settings: UpscaleSettings): ApiV2Error[]
         validationError('tile_overlap must be a positive integer or null.', 'tile_overlap'),
       )
     }
+  }
+
+  errors.push(...prefixErrors('segmentation', validateSegmentationSettings(settings.segmentation)))
+
+  return errors
+}
+
+export function validateSegmentationSettings(segmentation: SegmentationSettings): ApiV2Error[] {
+  const errors: ApiV2Error[] = []
+  if (!isPlainObject(segmentation)) {
+    return [validationError('segmentation must be an object.', 'segmentation')]
+  }
+
+  const enabled = segmentation.enabled
+  if (enabled !== 'auto' && typeof enabled !== 'boolean') {
+    errors.push(validationError('enabled must be "auto", true, or false.', 'enabled'))
+  }
+
+  const target = segmentation.target_part_duration_seconds
+  if (
+    typeof target !== 'number' ||
+    !Number.isInteger(target) ||
+    !Number.isSafeInteger(target) ||
+    target < 60 ||
+    target > 1800
+  ) {
+    errors.push(
+      validationError(
+        'target_part_duration_seconds must be an integer between 60 and 1800.',
+        'target_part_duration_seconds',
+      ),
+    )
+  }
+
+  const tolerance = segmentation.hard_cut_snap_tolerance_seconds
+  if (
+    typeof tolerance !== 'number' ||
+    !Number.isInteger(tolerance) ||
+    !Number.isSafeInteger(tolerance) ||
+    tolerance < 0 ||
+    tolerance > 60
+  ) {
+    errors.push(
+      validationError(
+        'hard_cut_snap_tolerance_seconds must be an integer between 0 and 60.',
+        'hard_cut_snap_tolerance_seconds',
+      ),
+    )
+  }
+
+  if (typeof segmentation.keep_parts !== 'boolean') {
+    errors.push(validationError('keep_parts must be a boolean.', 'keep_parts'))
   }
 
   return errors
@@ -920,6 +1139,17 @@ export function validateCreateJobRequest(req: CreateJobRequest): ApiV2Error[] {
   return errors
 }
 
+export function serializeSegmentationSettings(
+  segmentation: SegmentationSettings,
+): SegmentationSettings {
+  return {
+    enabled: segmentation.enabled,
+    target_part_duration_seconds: segmentation.target_part_duration_seconds,
+    hard_cut_snap_tolerance_seconds: segmentation.hard_cut_snap_tolerance_seconds,
+    keep_parts: segmentation.keep_parts,
+  }
+}
+
 export function serializeUpscaleSettings(settings: UpscaleSettings): UpscaleSettings {
   const scale: UpscaleScale =
     settings.scale.kind === 'factor'
@@ -938,6 +1168,7 @@ export function serializeUpscaleSettings(settings: UpscaleSettings): UpscaleSett
     device_ids: [...settings.device_ids],
     tile_size: settings.tile_size,
     tile_overlap: settings.tile_overlap,
+    segmentation: serializeSegmentationSettings(settings.segmentation),
   }
 }
 
@@ -1296,6 +1527,12 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
       return request<BatchSnapshot>('POST', `/api/v2/batches/${encodeURIComponent(batchId)}/resume`)
     },
 
+    async stopBatch(batchId: string): Promise<ApiV2Result<BatchSnapshot>> {
+      const idErr = validateIdParam(batchId, 'batch_id')
+      if (idErr) return { ok: false, status: null, error: idErr }
+      return request<BatchSnapshot>('POST', `/api/v2/batches/${encodeURIComponent(batchId)}/stop`)
+    },
+
     async cancelBatch(batchId: string): Promise<ApiV2Result<BatchSnapshot>> {
       const idErr = validateIdParam(batchId, 'batch_id')
       if (idErr) return { ok: false, status: null, error: idErr }
@@ -1320,10 +1557,43 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
       return request<JobSnapshotV2>('POST', `/api/v2/jobs/${encodeURIComponent(jobId)}/resume`)
     },
 
+    async stopJob(jobId: string): Promise<ApiV2Result<JobSnapshotV2>> {
+      const idErr = validateIdParam(jobId, 'job_id')
+      if (idErr) return { ok: false, status: null, error: idErr }
+      return request<JobSnapshotV2>('POST', `/api/v2/jobs/${encodeURIComponent(jobId)}/stop`)
+    },
+
     async cancelJob(jobId: string): Promise<ApiV2Result<JobSnapshotV2>> {
       const idErr = validateIdParam(jobId, 'job_id')
       if (idErr) return { ok: false, status: null, error: idErr }
       return request<JobSnapshotV2>('POST', `/api/v2/jobs/${encodeURIComponent(jobId)}/cancel`)
+    },
+
+    async discardJobArtifacts(
+      jobId: string,
+      artifactIds: string[],
+    ): Promise<ApiV2Result<JobSnapshotV2>> {
+      const idErr = validateIdParam(jobId, 'job_id')
+      if (idErr) return { ok: false, status: null, error: idErr }
+      if (
+        !Array.isArray(artifactIds) ||
+        artifactIds.length === 0 ||
+        artifactIds.some((id) => typeof id !== 'string' || id.trim().length === 0)
+      ) {
+        return {
+          ok: false,
+          status: null,
+          error: validationError(
+            'artifact_ids must be a non-empty array of enumerated artifact IDs.',
+            'artifact_ids',
+          ),
+        }
+      }
+      return request<JobSnapshotV2>(
+        'POST',
+        `/api/v2/jobs/${encodeURIComponent(jobId)}/discard`,
+        { artifact_ids: [...new Set(artifactIds)] },
+      )
     },
 
     async listModels(): Promise<ApiV2Result<ModelDescriptorV2[]>> {
@@ -1348,4 +1618,254 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
       return `ws://${parsedBaseUrl.hostname}:${parsedBaseUrl.port}/api/v2/events`
     },
   }
+}
+
+export interface AppliedWsV2EventResult {
+  applied: boolean
+  lastSeq: number | null
+  batch: BatchSnapshot | null
+}
+
+function isReadyPartState(state: PartState): state is 'ready' | 'partial_ready' {
+  return state === 'ready' || state === 'partial_ready'
+}
+
+function upsertPartManifest(existing: PartManifest[] | undefined, next: PartManifest): PartManifest[] {
+  const list = existing ? [...existing] : []
+  const idx = list.findIndex((p) => p.part_id === next.part_id)
+  if (idx >= 0) {
+    list[idx] = { ...list[idx], ...next }
+  } else {
+    list.push(next)
+  }
+  list.sort((a, b) => a.part_index - b.part_index)
+  return list
+}
+
+function collectReadyPartPaths(parts: PartManifest[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of parts) {
+    if (isReadyPartState(part.state) && typeof part.output_path === 'string' && part.output_path.length > 0) {
+      if (!seen.has(part.output_path)) {
+        seen.add(part.output_path)
+        out.push(part.output_path)
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Pure durable event reducer for WebSocket v2 events.
+ * - Rejects non-v2 events and stale/duplicate sequence cursors (`seq <= lastSeq`).
+ * - Never fabricates missing fields or exposes `output_path` for unverified/non-ready parts.
+ * - Handles `batch.snapshot`, `batch.item`, `part.progress`, `part.ready`,
+ *   `output.partial_ready`, `job.stopping`, and `job.stopped` durably.
+ */
+export function applyWsV2EventToBatch(
+  batch: BatchSnapshot | null,
+  lastSeq: number | null,
+  event: WsV2Envelope<unknown>,
+): AppliedWsV2EventResult {
+  if (!isPlainObject(event) || event.protocol_version !== PROTOCOL_VERSION_V2) {
+    return { applied: false, lastSeq, batch }
+  }
+  if (typeof event.seq !== 'number' || !Number.isInteger(event.seq) || event.seq < 0) {
+    return { applied: false, lastSeq, batch }
+  }
+  if (lastSeq !== null && event.seq <= lastSeq) {
+    return { applied: false, lastSeq, batch }
+  }
+
+  const nextSeq = event.seq
+  const data = isPlainObject(event.data) ? event.data : null
+  if (!data) {
+    return { applied: false, lastSeq: nextSeq, batch }
+  }
+
+  if (event.type === 'batch.snapshot') {
+    if (typeof data.batch_id === 'string' && Array.isArray(data.items)) {
+      const nextBatch = data as unknown as BatchSnapshot
+      return {
+        applied: true,
+        lastSeq: nextSeq,
+        batch: {
+          ...nextBatch,
+          items: nextBatch.items.map((item) => {
+            const safeParts = Array.isArray(item.parts)
+              ? item.parts.map((part) => ({
+                  ...part,
+                  output_path: isReadyPartState(part.state) ? part.output_path ?? null : null,
+                }))
+              : undefined
+            return {
+              ...item,
+              parts: safeParts,
+              ready_part_paths: safeParts ? collectReadyPartPaths(safeParts) : item.ready_part_paths,
+            }
+          }),
+        },
+      }
+    }
+    return { applied: false, lastSeq: nextSeq, batch }
+  }
+
+  if (!batch) {
+    return { applied: false, lastSeq: nextSeq, batch: null }
+  }
+
+  if (event.type === 'batch.item') {
+    const targetJobId = typeof data.job_id === 'string' ? data.job_id : null
+    const targetInput = typeof data.input === 'string' ? data.input : null
+    const nextItems = batch.items.map((item) => {
+      const match =
+        (targetJobId !== null && item.job_id === targetJobId) ||
+        (targetInput !== null && item.input === targetInput)
+      if (!match) return item
+      const updated = { ...item, ...(data as Partial<BatchItem>) }
+      if (Array.isArray(updated.parts)) {
+        updated.parts = updated.parts.map((part) => ({
+          ...part,
+          output_path: isReadyPartState(part.state) ? part.output_path ?? null : null,
+        }))
+        updated.ready_part_paths = collectReadyPartPaths(updated.parts)
+      }
+      return updated
+    })
+    return { applied: true, lastSeq: nextSeq, batch: { ...batch, items: nextItems } }
+  }
+
+  const targetJobId =
+    typeof data.job_id === 'string' && data.job_id.length > 0 ? data.job_id : event.job_id
+  const idx = batch.items.findIndex((item) => item.job_id === targetJobId)
+  if (idx < 0) {
+    return { applied: false, lastSeq: nextSeq, batch }
+  }
+
+  const item = batch.items[idx]
+  let updatedItem: BatchItem = item
+
+  if (event.type === 'part.progress') {
+    const p = data as unknown as PartProgressEventData
+    if (typeof p.part_id === 'string' && typeof p.part_index === 'number') {
+      const existingPart = item.parts?.find((part) => part.part_id === p.part_id)
+      const safeOutputPath =
+        existingPart && isReadyPartState(p.state) ? existingPart.output_path : null
+      const nextParts = upsertPartManifest(item.parts, {
+        part_id: p.part_id,
+        part_index: p.part_index,
+        start_frame: p.start_frame ?? existingPart?.start_frame ?? null,
+        end_frame: p.end_frame ?? existingPart?.end_frame ?? null,
+        current_frame: p.current_frame ?? null,
+        state: p.state,
+        progress_percent:
+          typeof p.progress_percent === 'number' && Number.isFinite(p.progress_percent)
+            ? p.progress_percent
+            : null,
+        output_path: safeOutputPath,
+      })
+      updatedItem = {
+        ...item,
+        parts: nextParts,
+        ready_part_paths: collectReadyPartPaths(nextParts),
+      }
+    }
+  } else if (event.type === 'part.ready') {
+    const p = data as unknown as PartReadyEventData
+    if (
+      typeof p.part_id === 'string' &&
+      typeof p.part_index === 'number' &&
+      typeof p.output_path === 'string' &&
+      p.output_path.length > 0
+    ) {
+      const existingPart = item.parts?.find((part) => part.part_id === p.part_id)
+      const state: PartState = p.state === 'partial_ready' ? 'partial_ready' : 'ready'
+      const nextParts = upsertPartManifest(item.parts, {
+        part_id: p.part_id,
+        part_index: p.part_index,
+        start_frame: p.start_frame ?? existingPart?.start_frame ?? null,
+        end_frame: p.end_frame ?? existingPart?.end_frame ?? null,
+        first_pts: p.first_pts ?? existingPart?.first_pts ?? null,
+        last_pts: p.last_pts ?? existingPart?.last_pts ?? null,
+        time_base: p.time_base ?? existingPart?.time_base ?? null,
+        state,
+        output_path: p.output_path,
+        content_hash: p.content_hash ?? existingPart?.content_hash ?? null,
+        frame_count: p.frame_count ?? existingPart?.frame_count ?? null,
+        progress_percent: state === 'ready' ? 100 : (existingPart?.progress_percent ?? null),
+        verification: p.verification ?? existingPart?.verification ?? null,
+      })
+      updatedItem = {
+        ...item,
+        parts: nextParts,
+        ready_part_paths: collectReadyPartPaths(nextParts),
+      }
+    }
+  } else if (event.type === 'output.partial_ready') {
+    const p = data as unknown as OutputPartialReadyEventData
+    if (typeof p.output_path === 'string' && p.output_path.length > 0) {
+      updatedItem = {
+        ...item,
+        partial_output_path: p.output_path,
+        partial_output: {
+          output_path: p.output_path,
+          included_part_ids: Array.isArray(p.included_part_ids) ? [...p.included_part_ids] : [],
+          start_frame: p.start_frame ?? null,
+          end_frame: p.end_frame ?? null,
+          first_pts: p.first_pts ?? null,
+          last_pts: p.last_pts ?? null,
+          time_base: p.time_base ?? null,
+          frame_count: p.frame_count ?? null,
+          verification: p.verification ?? null,
+        },
+      }
+    }
+  } else if (event.type === 'job.stopping') {
+    const p = data as unknown as JobStoppingEventData
+    updatedItem = {
+      ...item,
+      state: 'stopping',
+      draining: p.draining === true,
+      last_committed_frame: p.last_committed_frame ?? item.last_committed_frame ?? null,
+      last_committed_pts: p.last_committed_pts ?? item.last_committed_pts ?? null,
+    }
+  } else if (event.type === 'job.stopped') {
+    const p = data as unknown as JobStoppedEventData
+    const readyIds = new Set([
+      ...(Array.isArray(p.ready_part_ids) ? p.ready_part_ids : []),
+      ...(Array.isArray(p.partial_ready_part_ids) ? p.partial_ready_part_ids : []),
+    ])
+    const preservedParts = item.parts
+      ? item.parts.filter((part) => readyIds.size === 0 || readyIds.has(part.part_id) || isReadyPartState(part.state))
+      : undefined
+    const nextPartialPath =
+      typeof p.partial_output_path === 'string' && p.partial_output_path.length > 0
+        ? p.partial_output_path
+        : null
+    updatedItem = {
+      ...item,
+      state: 'stopped',
+      draining: false,
+      completed_percent:
+        typeof p.completed_percent === 'number' && Number.isFinite(p.completed_percent)
+          ? p.completed_percent
+          : null,
+      partial_output_path: nextPartialPath,
+      resume_eligible: p.resume_eligible === true,
+      assembly_error: typeof p.assembly_error === 'string' ? p.assembly_error : null,
+      parts: item.parts,
+      ready_part_paths: preservedParts ? collectReadyPartPaths(preservedParts) : item.ready_part_paths,
+    }
+  } else {
+    return { applied: false, lastSeq: nextSeq, batch }
+  }
+
+  if (updatedItem === item) {
+    return { applied: false, lastSeq: nextSeq, batch }
+  }
+
+  const nextItems = [...batch.items]
+  nextItems[idx] = updatedItem
+  return { applied: true, lastSeq: nextSeq, batch: { ...batch, items: nextItems } }
 }

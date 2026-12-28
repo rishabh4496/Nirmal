@@ -26,12 +26,16 @@ import {
   isValidLocalAbsolutePath,
   validateCreateBatchRequest,
   validateCreateJobRequest,
+  validateSegmentationSettings,
   type BatchCreateResponse,
   type BatchSnapshot,
   type JobSnapshotV2,
+  type PartManifest,
+  type PartialOutputInfo,
 } from './lib/upscaleApiV2'
 import {
   inspectUpscaleSourcePath,
+  openLocalOutputPath,
   pickOutputDirectory,
   pickUpscaleFiles,
   pickUpscaleFolder,
@@ -91,13 +95,59 @@ function mapInspectionToLocalCheck(
   return { status: 'exists', message: inspection.note }
 }
 
-function toBatchSummary(resp: BatchCreateResponse | BatchSnapshot): BatchSummaryView {
+function sanitizePartsForView(parts: PartManifest[] | undefined) {
+  if (!Array.isArray(parts)) return undefined
+  return parts.map((part) => {
+    const isReady = part.state === 'ready' || part.state === 'partial_ready'
+    return {
+      part_id: part.part_id,
+      part_index: part.part_index,
+      start_frame: part.start_frame,
+      end_frame: part.end_frame,
+      first_pts: part.first_pts ?? null,
+      last_pts: part.last_pts ?? null,
+      time_base: part.time_base ?? null,
+      state: part.state,
+      output_path: isReady ? part.output_path ?? null : null,
+      content_hash: part.content_hash ?? null,
+      frame_count: part.frame_count ?? null,
+      current_frame: part.current_frame ?? null,
+      progress_percent: part.progress_percent ?? null,
+      verification: part.verification ?? null,
+      error: part.error ?? null,
+    }
+  })
+}
+
+function sanitizePartialOutputForView(partial: PartialOutputInfo | null | undefined) {
+  if (!partial) return null
+  return {
+    output_path: partial.output_path ?? null,
+    included_part_ids: Array.isArray(partial.included_part_ids)
+      ? [...partial.included_part_ids]
+      : [],
+    start_frame: partial.start_frame ?? null,
+    end_frame: partial.end_frame ?? null,
+    first_pts: partial.first_pts ?? null,
+    last_pts: partial.last_pts ?? null,
+    time_base: partial.time_base ?? null,
+    frame_count: partial.frame_count ?? null,
+    verification: partial.verification ?? null,
+    assembly_error: partial.assembly_error ?? null,
+  }
+}
+
+function toBatchSummary(
+  resp: BatchCreateResponse | BatchSnapshot,
+  lastEventCursor: number | null = null,
+): BatchSummaryView {
   return {
     batch_id: resp.batch_id,
     state: resp.state,
     accepted_count: resp.accepted_count,
     rejected_count: resp.rejected_count,
     settings_revision: 'settings_revision' in resp ? resp.settings_revision : null,
+    last_event_cursor: lastEventCursor,
     items: resp.items.map((item) => ({
       input: item.input,
       job_id: item.job_id,
@@ -111,6 +161,16 @@ function toBatchSummary(resp: BatchCreateResponse | BatchSnapshot): BatchSummary
           }
         : null,
       output_path: item.output_path ?? null,
+      parts: sanitizePartsForView(item.parts),
+      ready_part_paths: item.ready_part_paths,
+      partial_output_path: item.partial_output_path ?? null,
+      partial_output: sanitizePartialOutputForView(item.partial_output),
+      resume_eligible: item.resume_eligible ?? null,
+      completed_percent: item.completed_percent ?? null,
+      last_committed_frame: item.last_committed_frame ?? null,
+      last_committed_pts: item.last_committed_pts ?? null,
+      assembly_error: item.assembly_error ?? null,
+      draining: item.draining ?? null,
     })),
   }
 }
@@ -130,6 +190,7 @@ function toSingleJobBatchSummary(job: JobSnapshotV2, inputPath: string): BatchSu
     state: job.state,
     accepted_count: 1,
     rejected_count: 0,
+    last_event_cursor: Number.isInteger(job.event_cursor) ? job.event_cursor : null,
     items: [
       {
         input: inputPath,
@@ -138,8 +199,57 @@ function toSingleJobBatchSummary(job: JobSnapshotV2, inputPath: string): BatchSu
         stage: job.stage,
         output_path: job.output_path ?? null,
         error: errObj,
+        parts: sanitizePartsForView(job.parts),
+        ready_part_paths: job.ready_part_paths,
+        partial_output_path: job.partial_output_path ?? null,
+        partial_output: sanitizePartialOutputForView(job.partial_output),
+        resume_eligible: job.resume_eligible ?? null,
+        completed_percent: job.completed_percent ?? null,
+        last_committed_frame: job.last_committed_frame ?? null,
+        last_committed_pts: job.last_committed_pts ?? null,
+        assembly_error: job.assembly_error ?? null,
+        draining: job.draining ?? null,
       },
     ],
+  }
+}
+
+function mergeJobSnapshotIntoItem(
+  item: BatchSummaryView['items'][number],
+  next: JobSnapshotV2,
+): BatchSummaryView['items'][number] {
+  return {
+    ...item,
+    state: next.state as BatchItemState,
+    stage: next.stage,
+    output_path: next.output_path ?? item.output_path ?? null,
+    parts: next.parts ? sanitizePartsForView(next.parts) : item.parts,
+    ready_part_paths: next.ready_part_paths ?? item.ready_part_paths,
+    partial_output_path:
+      next.partial_output_path !== undefined
+        ? next.partial_output_path
+        : item.partial_output_path ?? null,
+    partial_output:
+      next.partial_output !== undefined
+        ? sanitizePartialOutputForView(next.partial_output)
+        : item.partial_output ?? null,
+    resume_eligible:
+      next.resume_eligible !== undefined ? next.resume_eligible : item.resume_eligible ?? null,
+    completed_percent:
+      next.completed_percent !== undefined
+        ? next.completed_percent
+        : item.completed_percent ?? null,
+    last_committed_frame:
+      next.last_committed_frame !== undefined
+        ? next.last_committed_frame
+        : item.last_committed_frame ?? null,
+    last_committed_pts:
+      next.last_committed_pts !== undefined
+        ? next.last_committed_pts
+        : item.last_committed_pts ?? null,
+    assembly_error:
+      next.assembly_error !== undefined ? next.assembly_error : item.assembly_error ?? null,
+    draining: next.draining !== undefined ? next.draining : item.draining ?? null,
   }
 }
 
@@ -435,6 +545,23 @@ export default function App() {
           : 'Unavailable. GET /api/v2/models has not returned verified model descriptors.',
     })
 
+    const segErrors = validateSegmentationSettings(upscaleSettings.segmentation)
+    if (segErrors.length > 0) {
+      checks.push({
+        id: 'segmentation',
+        label: 'Long-video segmentation plan',
+        status: 'blocked',
+        detail: segErrors[0].message,
+      })
+    } else {
+      checks.push({
+        id: 'segmentation',
+        label: 'Long-video segmentation plan',
+        status: 'ready',
+        detail: `enabled=${String(upscaleSettings.segmentation.enabled)}, target=${upscaleSettings.segmentation.target_part_duration_seconds}s, snap=±${upscaleSettings.segmentation.hard_cut_snap_tolerance_seconds}s, keep_parts=${String(upscaleSettings.segmentation.keep_parts)}.`,
+      })
+    }
+
     if (mode === 'restore_then_upscale') {
       checks.push({
         id: 'restoration-subset',
@@ -453,6 +580,7 @@ export default function App() {
     outputSettings.output_root,
     outputSettings.overwrite,
     sources,
+    upscaleSettings.segmentation,
   ])
 
   const preflightBlocked = useMemo(
@@ -576,6 +704,18 @@ export default function App() {
     [apiClient],
   )
 
+  const handleStopBatch = useCallback(
+    async (batchId: string) => {
+      const res = await apiClient.stopBatch(batchId)
+      if (!res.ok) {
+        setSubmitError(res.error)
+        return
+      }
+      setBatch(toBatchSummary(res.data))
+    },
+    [apiClient],
+  )
+
   const handleCancelBatch = useCallback(
     async (batchId: string) => {
       const res = await apiClient.cancelBatch(batchId)
@@ -601,9 +741,7 @@ export default function App() {
           ? {
               ...prev,
               items: prev.items.map((item) =>
-                item.job_id === jobId
-                  ? { ...item, state: next.state as BatchItemState, stage: next.stage }
-                  : item,
+                item.job_id === jobId ? mergeJobSnapshotIntoItem(item, next) : item,
               ),
             }
           : prev,
@@ -625,9 +763,29 @@ export default function App() {
           ? {
               ...prev,
               items: prev.items.map((item) =>
-                item.job_id === jobId
-                  ? { ...item, state: next.state as BatchItemState, stage: next.stage }
-                  : item,
+                item.job_id === jobId ? mergeJobSnapshotIntoItem(item, next) : item,
+              ),
+            }
+          : prev,
+      )
+    },
+    [apiClient],
+  )
+
+  const handleStopJob = useCallback(
+    async (jobId: string) => {
+      const res = await apiClient.stopJob(jobId)
+      if (!res.ok) {
+        setSubmitError(res.error)
+        return
+      }
+      const next = res.data
+      setBatch((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((item) =>
+                item.job_id === jobId ? mergeJobSnapshotIntoItem(item, next) : item,
               ),
             }
           : prev,
@@ -649,9 +807,7 @@ export default function App() {
           ? {
               ...prev,
               items: prev.items.map((item) =>
-                item.job_id === jobId
-                  ? { ...item, state: next.state as BatchItemState, stage: next.stage }
-                  : item,
+                item.job_id === jobId ? mergeJobSnapshotIntoItem(item, next) : item,
               ),
             }
           : prev,
@@ -659,6 +815,21 @@ export default function App() {
     },
     [apiClient],
   )
+
+  const handleOpenOutputPath = useCallback(async (path: string) => {
+    const result = await openLocalOutputPath(path)
+    if (result.status === 'opened') {
+      setPickerNotice({
+        tone: 'info',
+        text: `Opened verified local output: ${result.path}`,
+      })
+      return
+    }
+    setPickerNotice({
+      tone: 'warn',
+      text: result.message ?? `Could not open local output (${result.status}): ${path}`,
+    })
+  }, [])
 
   return (
     <MotionConfig reducedMotion="user">
@@ -797,6 +968,9 @@ export default function App() {
               onResumeBatch={(id) => {
                 void handleResumeBatch(id)
               }}
+              onStopBatch={(id) => {
+                void handleStopBatch(id)
+              }}
               onCancelBatch={(id) => {
                 void handleCancelBatch(id)
               }}
@@ -806,8 +980,14 @@ export default function App() {
               onResumeJob={(id) => {
                 void handleResumeJob(id)
               }}
+              onStopJob={(id) => {
+                void handleStopJob(id)
+              }}
               onCancelJob={(id) => {
                 void handleCancelJob(id)
+              }}
+              onOpenOutputPath={(path) => {
+                void handleOpenOutputPath(path)
               }}
             />
           </div>

@@ -162,3 +162,55 @@ export async function inspectUpscaleSourcePath(path: string): Promise<SourcePath
     }
   }
 }
+
+export type OpenLocalPathStatus = 'opened' | 'unsupported' | 'rejected' | 'unavailable' | 'error'
+
+export interface OpenLocalPathResult {
+  status: OpenLocalPathStatus
+  path: string
+  message: string | null
+}
+
+const BROWSER_OPEN_UNAVAILABLE_MESSAGE =
+  'Opening local output files is available only in the Nirmal Studio desktop shell.'
+
+export async function openLocalOutputPath(path: string): Promise<OpenLocalPathResult> {
+  if (!isTauri()) {
+    return {
+      status: 'unavailable',
+      path,
+      message: BROWSER_OPEN_UNAVAILABLE_MESSAGE,
+    }
+  }
+
+  try {
+    const raw = await invoke<unknown>('open_local_output_path', { path })
+    if (typeof raw !== 'object' || raw === null) {
+      return {
+        status: 'error',
+        path,
+        message: 'The desktop shell returned an invalid response when opening the output file.',
+      }
+    }
+    const record = raw as Record<string, unknown>
+    const status = record.status
+    if (status !== 'opened' && status !== 'unsupported' && status !== 'rejected') {
+      return {
+        status: 'error',
+        path,
+        message: 'The desktop shell returned an unrecognized open status.',
+      }
+    }
+    return {
+      status,
+      path: typeof record.path === 'string' ? record.path : path,
+      message: typeof record.message === 'string' ? record.message : null,
+    }
+  } catch (err) {
+    return {
+      status: 'error',
+      path,
+      message: formatInvokeError(err),
+    }
+  }
+}

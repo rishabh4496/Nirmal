@@ -23,6 +23,15 @@ export type DetailSynthesis = 'conservative' | 'balanced' | 'high';
 
 export type DevicePolicy = 'auto' | 'explicit';
 
+export type SegmentationMode = 'auto' | boolean;
+
+export type SegmentationSettings = {
+  enabled: SegmentationMode;
+  target_part_duration_seconds: number;
+  hard_cut_snap_tolerance_seconds: number;
+  keep_parts: boolean;
+};
+
 export type OutputContainer = 'auto' | 'mp4' | 'mkv';
 
 export type OutputCodec = 'h264' | 'hevc' | 'av1';
@@ -50,6 +59,7 @@ export type UpscaleSettings = {
   device_ids: string[];
   tile_size: number | null;
   tile_overlap: number | null;
+  segmentation: SegmentationSettings;
 };
 
 export type OutputSettings = {
@@ -80,10 +90,56 @@ export type BatchItemState =
   | 'output_verifying'
   | 'assembling'
   | 'paused'
+  | 'stopping'
+  | 'stopped'
   | 'cancelling'
   | 'completed'
   | 'failed'
   | 'cancelled';
+
+export type PartState =
+  | 'queued'
+  | 'processing'
+  | 'finalizing'
+  | 'ready'
+  | 'partial_ready'
+  | 'failed';
+
+export type PartVerificationSummaryView = {
+  verdict?: string | null;
+  summary?: string | null;
+};
+
+export type PartManifestView = {
+  part_id: string;
+  part_index: number;
+  start_frame: number | null;
+  end_frame: number | null;
+  first_pts?: string | number | null;
+  last_pts?: string | number | null;
+  time_base?: string | null;
+  state: PartState;
+  output_path: string | null;
+  content_hash?: string | null;
+  frame_count?: number | null;
+  current_frame?: number | null;
+  progress_percent?: number | null;
+  verification?: PartVerificationSummaryView | string | null;
+  error?: ApiV2Error | string | null;
+};
+
+export type PartialOutputView = {
+  output_path: string | null;
+  included_part_ids: string[];
+  start_frame?: number | null;
+  end_frame?: number | null;
+  first_pts?: string | number | null;
+  last_pts?: string | number | null;
+  time_base?: string | null;
+  frame_count?: number | null;
+  verification?: PartVerificationSummaryView | string | null;
+  assembly_error?: string | null;
+};
 
 export type BatchItemView = {
   input: string;
@@ -93,6 +149,16 @@ export type BatchItemView = {
   stage?: string | null;
   output_path?: string | null;
   note?: string | null;
+  parts?: PartManifestView[];
+  ready_part_paths?: string[];
+  partial_output_path?: string | null;
+  partial_output?: PartialOutputView | null;
+  resume_eligible?: boolean | null;
+  completed_percent?: number | null;
+  last_committed_frame?: number | null;
+  last_committed_pts?: string | number | null;
+  assembly_error?: string | null;
+  draining?: boolean | null;
 };
 
 export type BatchSummaryView = {
@@ -101,6 +167,7 @@ export type BatchSummaryView = {
   accepted_count: number;
   rejected_count: number;
   settings_revision?: number | null;
+  last_event_cursor?: number | null;
   items: BatchItemView[];
 };
 
@@ -170,6 +237,13 @@ export const PRESET_FAMILY_MAP: Record<QualityPreset, UpscaleFamily> = {
   detail: 'generative',
 };
 
+export const DEFAULT_SEGMENTATION_SETTINGS: SegmentationSettings = {
+  enabled: 'auto',
+  target_part_duration_seconds: 300,
+  hard_cut_snap_tolerance_seconds: 30,
+  keep_parts: true,
+};
+
 export function createDefaultUpscaleSettings(): UpscaleSettings {
   return {
     family: 'temporal',
@@ -183,6 +257,7 @@ export function createDefaultUpscaleSettings(): UpscaleSettings {
     device_ids: [],
     tile_size: null,
     tile_overlap: null,
+    segmentation: { ...DEFAULT_SEGMENTATION_SETTINGS },
   };
 }
 
