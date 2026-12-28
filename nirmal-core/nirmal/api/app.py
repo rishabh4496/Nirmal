@@ -458,6 +458,15 @@ def _load_upscale_api() -> Any:
         raise _ApiFault(503, "engine_not_available", "The upscale registry is not available in this build.") from exc
 
 
+def _available_engine_count() -> int:
+    """Count registry engines whose status is ``available``; fail closed to zero."""
+    try:
+        package = _load_upscale_api()
+        return sum(1 for model in package.list_models() if bool(getattr(package.engine_status(model.model_id), "available", False)))
+    except Exception:  # noqa: BLE001 - health must never fail or leak detail; unknown means zero
+        return 0
+
+
 def _status_state(status: Any) -> str:
     state = getattr(status, "state", "unknown_model")
     return str(getattr(state, "value", state))
@@ -800,7 +809,19 @@ def create_app(
 
     @app.get("/api/v2/health")
     async def health_v2() -> dict[str, Any]:
-        return {"protocol_version": 2, "session_id": session_id, "state": "ready", "core_version": __version__}
+        # ``state`` means the HTTP/WebSocket service is up. It does not imply that
+        # processing workers or models are ready: ``processing_workers_ready`` is false
+        # until a runner exists, and ``available_engine_count`` counts only engines whose
+        # registry status is ``available`` (every shipped model is unverified today).
+        return {
+            "protocol_version": 2,
+            "session_id": session_id,
+            "state": "ready",
+            "http_ready": True,
+            "processing_workers_ready": False,
+            "available_engine_count": await asyncio.to_thread(_available_engine_count),
+            "core_version": __version__,
+        }
 
     @app.get("/api/v2/models")
     async def models_v2() -> dict[str, Any]:
