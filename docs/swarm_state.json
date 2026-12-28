@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "eb32416",
+      "last_checkpoint_sha": "34c3ee3",
       "failover_active": false
     },
     {
@@ -262,8 +262,8 @@
       "reasoning_effort": "high",
       "branch": "t3/bm-upscaler-studio-and-batch-ui",
       "role": "upscaler Studio UI manager",
-      "status": "waiting",
-      "last_checkpoint_sha": "eb32416",
+      "status": "running",
+      "last_checkpoint_sha": "80ff10c",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A1da2fe78-bec2-4277-8940-344ab6532085"
     },
@@ -273,8 +273,8 @@
       "reasoning_effort": "high",
       "branch": "t3/worker-a-agy-upscaler-react-ui",
       "role": "upscaler React components",
-      "status": "active",
-      "last_checkpoint_sha": "eb32416",
+      "status": "completed",
+      "last_checkpoint_sha": "bdff75f1a833b5c183cd29d13689681f8da120e4",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Ac8e9e697-e420-4409-886e-9af4a7769d77%3Adelegate-task%3A1ca1af08-26d3-401a-8f97-ff8405dc33f9"
     },
@@ -284,8 +284,8 @@
       "reasoning_effort": "high",
       "branch": "t3/worker-b-agy-tauri-picker-and-api-v2",
       "role": "Tauri file/folder picker and API v2 client",
-      "status": "active",
-      "last_checkpoint_sha": "eb32416",
+      "status": "completed",
+      "last_checkpoint_sha": "08e7acd9ae1e09facfe96cc79793dd2b50d00ea8",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Ac8e9e697-e420-4409-886e-9af4a7769d77%3Adelegate-task%3Ad5d4e099-3a3f-4ad1-ba6d-70a7afd9e763"
     }
@@ -303,6 +303,6 @@
     }
   ],
   "quota_visibility": "T3 exposes delegated run status and terminal errors; remaining-token counters are unavailable.",
-  "current_stage": "stage-2",
+  "current_stage": "upscaler-segmented-processing",
   "stage_status": "in_progress"
 }

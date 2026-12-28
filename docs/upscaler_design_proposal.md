@@ -6,10 +6,11 @@
 
 ## 1. Summary
 
-Add a pluggable video-upscaling capability with two workflows:
+Add a pluggable video-upscaling capability with three workflows:
 
-1. **Upscale video** — process ordinary videos without mosaic detection or restoration.
-2. **Restore, then upscale** — run Nirmal's detection/restoration/verification path, then upscale the verified result before final assembly.
+1. **Demosaic video** — run Nirmal's existing detection/restoration/verification path and assemble a same-resolution restored output.
+2. **Upscale video** — process ordinary videos without mosaic detection or restoration.
+3. **Restore, then upscale** — run Nirmal's detection/restoration/verification path, then upscale the verified result before final assembly.
 
 The engine registry groups choices by behavior:
 
@@ -39,7 +40,11 @@ Before starting, show:
 
 Do not start model downloads implicitly when a queue is created.
 
-### 2.2 Restore + upscale
+### 2.2 Demosaic only
+
+The existing detection/restoration workflow remains available as a standalone mode. For inputs over five minutes, it uses the same exact-timeline part plan as upscaling, publishes verified playable parts, and merges ready parts into one final same-resolution output on success. Stop drains at a safe frame/window boundary and preserves the playable completed prefix as described in the segmented Stop contract. API v1 remains unchanged; new Studio controls use the strict v2 `restore_only` mode.
+
+### 2.3 Restore + upscale
 
 The existing restoration stages run first. Every restored span must pass Stage 3 before its output is accepted; clean spans contribute their original frames. The combined frame sequence then enters the upscaler, since clean spans also need the requested spatial-resolution change. For inputs over five minutes, the coordinator partitions by exact source timeline near the five-minute target, preferring a nearby hard cut when available. Temporal engines receive required context around boundaries; context frames are removed by global frame identity before part finalization so the parts have no gap or duplicate. Each part is encoded as a complete playable file with correct timestamps and compatible audio/subtitle streams where possible. On success, parts are merged into one final output. The target is one final lossy encode per completed part and no intermediate lossy encode between restoration and upscaling; a full-file single encode is not promised for segmented work.
 
@@ -53,7 +58,7 @@ probe → scan → restore → restoration verify → upscale → output verify 
 
 For standalone jobs, `scan` and `restore` are explicitly skipped; output verification still checks the upscaled result. Temporary intermediates must be lossless or frame/chunk based; do not create an intermediate lossy encode between restoration and upscaling.
 
-### 2.3 Resolution and frame policy
+### 2.4 Resolution and frame policy
 
 - Keep the source frame rate and frame count by default. Frame interpolation is a separate feature and is out of scope.
 - Preserve aspect ratio. For exact target sizes, scale to a supported model factor and use a documented high-quality final resize where needed.

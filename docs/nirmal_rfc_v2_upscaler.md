@@ -97,8 +97,9 @@ Rules:
 
 Contract:
 
-- `mode`: `upscale_only` or `restore_then_upscale`.
-- `restoration_settings` is `null` for standalone upscale. For combined work, it is the strict restoration-only subset of v1 `JobSettings`, including `detector_id`, `model_id`, detector sensitivities, area/gap/context/cut/face controls, rescue mode, LTX settings, LoRA paths, quantization/TeaCache, verification, device policy/IDs, and hardware caps. V2 `output` is authoritative for final output and temp paths. The complete restoration settings/profile values are snapshotted when the batch is created.
+- `mode`: `restore_only`, `upscale_only`, or `restore_then_upscale`.
+- `restoration_settings` is required for `restore_only` and `restore_then_upscale`, and `null` for `upscale_only`. When present, it is the strict restoration-only subset of v1 `JobSettings`, including `detector_id`, `model_id`, detector sensitivities, area/gap/context/cut/face controls, rescue mode, LTX settings, LoRA paths, quantization/TeaCache, verification, device policy/IDs, and hardware caps. V2 `output` is authoritative for final output and temp paths. The complete restoration settings/profile values are snapshotted when the batch is created.
+- `upscale` is `null` for `restore_only` and required for the other two modes. Restore-only keeps source spatial dimensions and uses the restoration output codec/container settings in `output`.
 - `sources` contains absolute local file paths and/or directory roots. `recursive` is a boolean. Directory expansion occurs once at batch acceptance and is persisted as the concrete ordered file manifest. Do not follow Windows reparse points/junctions during recursion. Newly added files do not join an existing batch.
 - `on_error` is initially `continue`; a bad input creates a per-item error and does not discard valid siblings.
 - `output.overwrite`: `reject` or `replace`; initial default is `reject`. Output-name collisions are resolved before any job starts. Use the configured output root by default.
@@ -147,11 +148,12 @@ API v2 stage order:
 scan → restore → verify → upscale → output_verify → assemble
 ```
 
+- `restore_only` runs `scan`, `restore`, and restoration `verify`; it records `upscale` as skipped with a reason, then runs `output_verify` and `assemble`.
 - `upscale_only` records `scan`, `restore`, and restoration `verify` as skipped with a reason, then runs `upscale`, `output_verify`, and `assemble`.
 - `restore_then_upscale` runs restoration stages first. A failed restored span cannot enter upscale. Clean spans contribute source frames to the combined frame sequence.
-- `output_verify` checks output dimensions/frame identity, timestamps/duration, color policy, and temporal stability after upscaling. It cannot prove semantic truth or guarantee no hallucination.
+- `output_verify` checks output dimensions/frame identity, timestamps/duration, color policy, and temporal stability where applicable for the final output in each mode. It cannot prove semantic truth or guarantee no hallucination.
 - V2 job states include `stopping` and `stopped`, plus `upscaling` and `output_verifying`; v1 states remain unchanged. A stopped job is terminal for that run but may be resumed as a new run from its durable checkpoint.
-- Segmentation is a persisted job execution plan applied across all active stages; it does not add or reorder the v2 stage names. Per-part state values are `queued`, `processing`, `finalizing`, `ready`, `partial_ready`, or `failed`.
+- Segmentation is a persisted job execution plan applied across all active stages in all three modes; `restore_only` therefore receives the same visible parts and Stop behavior as upscale jobs. It does not add or reorder the v2 stage names. Per-part state values are `queued`, `processing`, `finalizing`, `ready`, `partial_ready`, or `failed`.
 - A successful run verifies every part, assembles one final output, and retains part files according to `keep_parts`. If retention is disabled, ready parts may be removed only after the final output passes verification. A Stop request always retains all ready/partial-ready parts.
 - Stop first prevents new parts from starting. The active adapter drains to its next safe boundary and reports the last complete global frame/PTS. The coordinator finalizes that usable range as a partial-ready part if it contains output, then attempts assembly from contiguous ready ranges only. It never fills missing frames with fabricated content. A partial output uses the deterministic `<stem>.partial.<container>` name and is published only after its timestamps, frame count, and A/V bounds verify. If no usable range exists, the partial output path is null. If assembly cannot be verified, parts remain available and the job reports the assembly error rather than claiming a playable partial.
 - Pause followed by Stop follows the same procedure. A Stop sent during a pause does not wait for a resume action.
@@ -195,7 +197,7 @@ V2 errors retain the v1 envelope and add stable codes as needed, including `unsu
 
 ## 9. Implementation and acceptance gates
 
-- Add v2 tests for strict validation, mixed-validity batch expansion, immutable manifests, no-reparse-point recursion, collision handling, independent job durability, pause/resume/cancel semantics, and v1 compatibility.
+- Add v2 tests for strict validation of all three modes, mixed-validity batch expansion, immutable manifests, no-reparse-point recursion, collision handling, independent job durability, pause/resume/stop semantics, and v1 compatibility.
 - Add segmentation tests for exact timeline coverage/no duplicates, cut snapping within tolerance, temporal context trimming, visible atomic parts, Stop while processing and while paused, crash recovery, and verified playable partial assembly from contiguous completed ranges.
 - Test all media and engine paths with actual FFmpeg and real installed weights. No mock inference can count as an engine pass.
 - Mark a model supported only after Windows execution, real inference, frame/timestamp integrity, temporal inspection, hardware measurement, and license/hash evidence are recorded for that exact artifact revision.
