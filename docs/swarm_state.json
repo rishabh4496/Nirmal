@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "fc07d03b33831d6b13a95618fae01ebaf555e57f",
+      "last_checkpoint_sha": "ca426a2201e72b6b34947cb0405c79612ef6f66e",
       "failover_active": false
     },
     {
@@ -103,10 +103,40 @@
       "status": "completed",
       "last_checkpoint_sha": "1eb3cfea5aa104522721e954185b8e43076b2240",
       "failover_active": false
+    },
+    {
+      "agent_id": "BM-3",
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "reasoning_effort": "high",
+      "branch": "t3/bm-3-stage-2-scanner-and-muxer",
+      "status": "failed",
+      "last_checkpoint_sha": "953c795826eecd7f79cc850ba38960083f677870",
+      "failover_active": true,
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Aa02386ce-ae1a-407b-88e3-dbfdc2bdac33"
+    },
+    {
+      "agent_id": "BM-3-failover",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "pending T3 worktree metadata",
+      "status": "queued",
+      "last_checkpoint_sha": "ca426a2201e72b6b34947cb0405c79612ef6f66e",
+      "failover_active": true
     }
   ],
-  "failovers": [],
+  "failovers": [
+    {
+      "timestamp": "2026-12-28T18:59:25Z",
+      "failed_agent": "BM-3",
+      "failed_model": "opencode/deepseek-v4.1-flash-free",
+      "error": "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
+      "checkpoint_sha": "953c795826eecd7f79cc850ba38960083f677870",
+      "takeover_model": "codex/gpt-6-luna",
+      "takeover_reasoning_effort": "xhigh",
+      "takeover_confirmed": true
+    }
+  ],
   "quota_visibility": "T3 exposes delegated run status and terminal errors; remaining-token counters are unavailable.",
-  "current_stage": "stage-1",
-  "stage_status": "completed"
+  "current_stage": "stage-2",
+  "stage_status": "in_progress"
 }

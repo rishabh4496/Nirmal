@@ -54,3 +54,5 @@ tmp/
 Thumbs.db
 .vscode/
 .idea/
+
+!docs/swarm_telemetry.log

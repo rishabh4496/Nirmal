@@ -1,0 +1,1 @@
+2026-12-28T18:59:25Z failed_agent=BM-3 model=opencode/deepseek-v4.1-flash-free error="Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models." takeover=codex/gpt-6-luna reasoning_effort=xhigh confirmed=true
