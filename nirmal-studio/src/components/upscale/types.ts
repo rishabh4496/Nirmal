@@ -3,7 +3,7 @@
  * Self-contained mirror of `docs/nirmal_rfc_v2_upscaler.md` (protocol_version: 2).
  */
 
-export type UpscaleMode = 'upscale_only' | 'restore_then_upscale';
+export type UpscaleMode = 'restore_only' | 'upscale_only' | 'restore_then_upscale';
 
 export type UpscaleFamily = 'fast' | 'temporal' | 'generative';
 

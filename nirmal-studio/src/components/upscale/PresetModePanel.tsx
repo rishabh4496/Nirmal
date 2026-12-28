@@ -34,6 +34,12 @@ export type PresetModePanelProps = {
 
 const MODE_OPTIONS: Array<{ value: UpscaleMode; title: string; badge: string; desc: string }> = [
   {
+    value: 'restore_only',
+    title: 'Demosaic-only',
+    badge: 'restore_only',
+    desc: 'Restore/demosaic only with upscale: null. Keeps source dimensions with segmented parts and graceful Stop.',
+  },
+  {
     value: 'upscale_only',
     title: 'Standalone',
     badge: 'upscale_only',
@@ -270,7 +276,7 @@ export function PresetModePanel({
           </p>
         </div>
         <span className="nirmal-upscale-badge">
-          family: {settings.family}
+          {mode === 'restore_only' ? 'upscale: null' : `family: ${settings.family}`}
         </span>
       </header>
 
@@ -283,7 +289,7 @@ export function PresetModePanel({
             </span>
           </div>
           <div
-            className="nirmal-upscale-choice-grid"
+            className="nirmal-upscale-choice-grid nirmal-upscale-choice-grid-3"
             role="group"
             aria-labelledby={`${baseId}-mode-label`}
           >
@@ -307,7 +313,9 @@ export function PresetModePanel({
 
           <ol className="nirmal-upscale-stage-strip" aria-label="Persisted stage order">
             {STAGE_ORDER.map((stage, idx) => {
-              const skipped = mode === 'upscale_only' && RESTORATION_STAGES.has(stage);
+              const skipped =
+                (mode === 'upscale_only' && RESTORATION_STAGES.has(stage)) ||
+                (mode === 'restore_only' && stage === 'upscale');
               return (
                 <li key={stage} className="nirmal-upscale-stage-item">
                   <span
@@ -316,7 +324,7 @@ export function PresetModePanel({
                     }`}
                     title={
                       skipped
-                        ? 'Skipped in standalone upscale_only mode with recorded reason'
+                        ? `Skipped in ${mode} mode with recorded reason`
                         : `Persisted stage: ${stage}`
                     }
                   >
@@ -342,6 +350,32 @@ export function PresetModePanel({
               <strong>skipped</strong> with reason:{' '}
               <em>&ldquo;Standalone upscale mode — restoration not requested.&rdquo;</em>
             </p>
+          ) : mode === 'restore_only' ? (
+            <div className="nirmal-upscale-callout nirmal-upscale-callout-warning" role="status">
+              <span className="nirmal-upscale-callout-title">
+                Demosaic-only mode (upscale: null) — restoration subset required
+              </span>
+              <span>
+                <code className="nirmal-upscale-mono">restore_only</code> runs{' '}
+                <code className="nirmal-upscale-mono">scan → restore → verify → output_verify → assemble</code>,
+                records <code className="nirmal-upscale-mono">upscale</code> as{' '}
+                <strong>skipped</strong>, keeps source spatial dimensions, and sends{' '}
+                <code className="nirmal-upscale-mono">upscale: null</code>. It uses the same
+                durable ~5-minute part plan, ready-part links, and graceful Stop behavior.
+                {hasRestorationSettings || restorationProfileId ? (
+                  <>
+                    {' '}
+                    Current snapshot:{' '}
+                    <code className="nirmal-upscale-mono">
+                      {restorationProfileId ?? 'restoration_settings provided'}
+                    </code>
+                    .
+                  </>
+                ) : (
+                  <> No restoration profile or subset is currently attached.</>
+                )}
+              </span>
+            </div>
           ) : (
             <div className="nirmal-upscale-callout nirmal-upscale-callout-warning" role="status">
               <span className="nirmal-upscale-callout-title">
@@ -368,8 +402,10 @@ export function PresetModePanel({
           )}
         </div>
 
-        {/* Quality preset selector */}
-        <div className="nirmal-upscale-section">
+        {mode !== 'restore_only' && (
+          <>
+            {/* Quality preset selector */}
+            <div className="nirmal-upscale-section">
           <div className="nirmal-upscale-label-row">
             <span id={`${baseId}-preset-label`} className="nirmal-upscale-label">
               Quality Preset
@@ -878,8 +914,10 @@ export function PresetModePanel({
             )}
           </AnimatePresence>
         </div>
+          </>
+        )}
 
-        {/* Durable ~5-minute segmentation (applies to both standalone & combined modes) */}
+        {/* Durable ~5-minute segmentation (applies to all three v2 modes) */}
         <div className="nirmal-upscale-section" aria-labelledby={`${baseId}-seg-heading`}>
           <div className="nirmal-upscale-section-header">
             <h3 id={`${baseId}-seg-heading`} className="nirmal-upscale-section-title">
@@ -894,9 +932,21 @@ export function PresetModePanel({
             </span>
           </div>
           <p className="nirmal-upscale-help">
-            Applies to both restore and upscale stages. Sources longer than 300 seconds are split
-            into playable, atomically verified ~5-minute parts with zero timeline gaps or duplicate
-            frames. Each part becomes openable only after finalization and media verification.
+            Applies across all three modes (<code className="nirmal-upscale-mono">restore_only</code>,{' '}
+            <code className="nirmal-upscale-mono">upscale_only</code>, and{' '}
+            <code className="nirmal-upscale-mono">restore_then_upscale</code>). Sources longer than
+            300 seconds are split into playable, atomically verified ~5-minute parts with zero
+            timeline gaps or duplicate frames. Each part becomes openable only after finalization
+            and media verification.
+            {mode === 'restore_only' && (
+              <>
+                {' '}
+                <strong>Note:</strong> <code className="nirmal-upscale-mono">restore_only</code>{' '}
+                requests send <code className="nirmal-upscale-mono">upscale: null</code> per RFC v2,
+                so backend segmentation defaults apply (auto &gt;300s, 300s target, ±30s hard-cut
+                snap, keep_parts=true).
+              </>
+            )}
           </p>
 
           <div className="nirmal-upscale-grid-3">
@@ -908,7 +958,7 @@ export function PresetModePanel({
                 id={`${baseId}-seg-enabled`}
                 className="nirmal-upscale-select"
                 value={String(settings.segmentation.enabled)}
-                disabled={disabled}
+                disabled={disabled || mode === 'restore_only'}
                 onChange={(e) => {
                   const raw = e.target.value;
                   const enabled: SegmentationMode =
@@ -937,7 +987,7 @@ export function PresetModePanel({
                 step={1}
                 className="nirmal-upscale-input nirmal-upscale-mono"
                 value={settings.segmentation.target_part_duration_seconds}
-                disabled={disabled}
+                disabled={disabled || mode === 'restore_only'}
                 aria-invalid={
                   !Number.isInteger(settings.segmentation.target_part_duration_seconds) ||
                   settings.segmentation.target_part_duration_seconds < 60 ||
@@ -980,7 +1030,7 @@ export function PresetModePanel({
                 step={1}
                 className="nirmal-upscale-input nirmal-upscale-mono"
                 value={settings.segmentation.hard_cut_snap_tolerance_seconds}
-                disabled={disabled}
+                disabled={disabled || mode === 'restore_only'}
                 aria-invalid={
                   !Number.isInteger(settings.segmentation.hard_cut_snap_tolerance_seconds) ||
                   settings.segmentation.hard_cut_snap_tolerance_seconds < 0 ||
@@ -1016,7 +1066,7 @@ export function PresetModePanel({
             <input
               type="checkbox"
               checked={settings.segmentation.keep_parts}
-              disabled={disabled}
+              disabled={disabled || mode === 'restore_only'}
               onChange={(e) =>
                 onSettingsChange({
                   ...settings,

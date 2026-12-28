@@ -6,10 +6,14 @@ import {
   applyWsV2EventToBatch,
   createUpscaleApiV2Client,
   serializeCreateBatchRequest,
+  serializeCreateJobRequest,
+  validateCreateBatchRequest,
+  validateCreateJobRequest,
   validateSegmentationSettings,
   validateUpscaleSettings,
   type BatchSnapshot,
   type CreateBatchRequest,
+  type CreateJobRequest,
   type UpscaleSettings,
   type WsV2Envelope,
 } from '../src/lib/upscaleApiV2.ts'
@@ -152,12 +156,86 @@ describe('RFC v2 segmentation defaults and validation', () => {
     } as unknown as CreateBatchRequest
 
     const serialized = serializeCreateBatchRequest(req)
+    assert.ok(serialized.upscale !== null)
     assert.deepEqual(Object.keys(serialized.upscale.segmentation).sort(), [
       'enabled',
       'hard_cut_snap_tolerance_seconds',
       'keep_parts',
       'target_part_duration_seconds',
     ])
+  })
+
+  it('validates and serializes restore_only, upscale_only, and restore_then_upscale modes', () => {
+    const baseOutput = {
+      output_root: 'F:\\Restored\\Out',
+      temp_root: null,
+      container: 'auto' as const,
+      codec: 'h264' as const,
+      quality: 'same_as_source' as const,
+      overwrite: 'reject' as const,
+      color_policy: 'sdr_bt709_only' as const,
+    }
+
+    const restoreOnlyBatch: CreateBatchRequest = {
+      sources: [{ kind: 'file', path: 'F:\\media\\movie.mkv' }],
+      recursive: false,
+      on_error: 'continue',
+      mode: 'restore_only',
+      profile_id: null,
+      restoration_settings: { detector_id: 'rfdetr-seg-medium', sensitivity: 'normal' },
+      upscale: null,
+      output: baseOutput,
+    }
+    assert.deepEqual(validateCreateBatchRequest(restoreOnlyBatch), [])
+    const serializedBatch = serializeCreateBatchRequest(restoreOnlyBatch)
+    assert.equal(serializedBatch.mode, 'restore_only')
+    assert.equal(serializedBatch.upscale, null)
+    assert.deepEqual(serializedBatch.restoration_settings, {
+      detector_id: 'rfdetr-seg-medium',
+      sensitivity: 'normal',
+    })
+
+    const restoreOnlyJob: CreateJobRequest = {
+      input: 'F:\\media\\movie.mkv',
+      mode: 'restore_only',
+      profile_id: null,
+      restoration_settings: { sensitivity: 'high' },
+      upscale: null,
+      output: baseOutput,
+    }
+    assert.deepEqual(validateCreateJobRequest(restoreOnlyJob), [])
+    assert.equal(serializeCreateJobRequest(restoreOnlyJob).upscale, null)
+
+    // Rejects upscale settings on restore_only
+    const badRestoreOnlyUpscale = validateCreateBatchRequest({
+      ...restoreOnlyBatch,
+      upscale: baseUpscaleSettings(),
+    })
+    assert.ok(badRestoreOnlyUpscale.some((e) => e.details?.field === 'upscale'))
+
+    // Rejects missing restoration_settings and profile_id on restore_only
+    const badRestoreOnlyMissing = validateCreateBatchRequest({
+      ...restoreOnlyBatch,
+      restoration_settings: null,
+      profile_id: null,
+    })
+    assert.ok(badRestoreOnlyMissing.some((e) => e.details?.field === 'restoration_settings'))
+
+    // Rejects null upscale on upscale_only and restore_then_upscale
+    const badUpscaleOnly = validateCreateJobRequest({
+      ...restoreOnlyJob,
+      mode: 'upscale_only',
+      restoration_settings: null,
+      upscale: null,
+    })
+    assert.ok(badUpscaleOnly.some((e) => e.details?.field === 'upscale'))
+
+    const badCombined = validateCreateJobRequest({
+      ...restoreOnlyJob,
+      mode: 'restore_then_upscale',
+      upscale: null,
+    })
+    assert.ok(badCombined.some((e) => e.details?.field === 'upscale'))
   })
 })
 

@@ -538,37 +538,51 @@ export default function App() {
     checks.push({
       id: 'model-registry',
       label: 'Model verification & license',
-      status: models.length > 0 ? 'pending' : 'blocked',
+      status: mode === 'restore_only' ? 'pending' : models.length > 0 ? 'pending' : 'blocked',
       detail:
-        models.length > 0
-          ? `${models.length} model descriptor(s) received; server validates compatibility before job creation.`
-          : 'Unavailable. GET /api/v2/models has not returned verified model descriptors.',
+        mode === 'restore_only'
+          ? 'Upscale skipped (upscale: null). Restoration model verification awaits backend.'
+          : models.length > 0
+            ? `${models.length} model descriptor(s) received; server validates compatibility before job creation.`
+            : 'Unavailable. GET /api/v2/models has not returned verified model descriptors.',
     })
 
-    const segErrors = validateSegmentationSettings(upscaleSettings.segmentation)
-    if (segErrors.length > 0) {
-      checks.push({
-        id: 'segmentation',
-        label: 'Long-video segmentation plan',
-        status: 'blocked',
-        detail: segErrors[0].message,
-      })
-    } else {
+    if (mode === 'restore_only') {
       checks.push({
         id: 'segmentation',
         label: 'Long-video segmentation plan',
         status: 'ready',
-        detail: `enabled=${String(upscaleSettings.segmentation.enabled)}, target=${upscaleSettings.segmentation.target_part_duration_seconds}s, snap=±${upscaleSettings.segmentation.hard_cut_snap_tolerance_seconds}s, keep_parts=${String(upscaleSettings.segmentation.keep_parts)}.`,
+        detail:
+          'restore_only sends upscale: null per RFC v2; backend applies segmented durable part defaults (>300s auto, 300s target, ±30s hard-cut snap, keep_parts=true).',
       })
+    } else {
+      const segErrors = validateSegmentationSettings(upscaleSettings.segmentation)
+      if (segErrors.length > 0) {
+        checks.push({
+          id: 'segmentation',
+          label: 'Long-video segmentation plan',
+          status: 'blocked',
+          detail: segErrors[0].message,
+        })
+      } else {
+        checks.push({
+          id: 'segmentation',
+          label: 'Long-video segmentation plan',
+          status: 'ready',
+          detail: `enabled=${String(upscaleSettings.segmentation.enabled)}, target=${upscaleSettings.segmentation.target_part_duration_seconds}s, snap=±${upscaleSettings.segmentation.hard_cut_snap_tolerance_seconds}s, keep_parts=${String(upscaleSettings.segmentation.keep_parts)}.`,
+        })
+      }
     }
 
-    if (mode === 'restore_then_upscale') {
+    if (mode === 'restore_then_upscale' || mode === 'restore_only') {
       checks.push({
         id: 'restoration-subset',
         label: 'Restoration settings snapshot',
         status: 'blocked',
         detail:
-          'Combined mode requires restoration_settings or profile_id from the restoration workflow before submission.',
+          mode === 'restore_only'
+            ? 'Demosaic-only mode requires restoration_settings or profile_id from the restoration workflow before submission.'
+            : 'Combined mode requires restoration_settings or profile_id from the restoration workflow before submission.',
       })
     }
 
@@ -598,6 +612,9 @@ export default function App() {
     if (!outputSettings.output_root.trim() || !isValidLocalAbsolutePath(outputSettings.output_root)) {
       return 'Enter a valid local absolute output_root directory.'
     }
+    if (mode === 'restore_only') {
+      return 'Demosaic-only mode requires restoration_settings or profile_id before submitting.'
+    }
     if (mode === 'restore_then_upscale') {
       return 'Restore + Upscale requires restoration_settings or profile_id before submitting.'
     }
@@ -615,7 +632,7 @@ export default function App() {
       mode,
       profile_id: null,
       restoration_settings: null,
-      upscale: upscaleSettings,
+      upscale: mode === 'restore_only' ? null : upscaleSettings,
       output: outputSettings,
     }
     const localErrors = validateCreateBatchRequest(request)
@@ -653,7 +670,7 @@ export default function App() {
       mode,
       profile_id: null,
       restoration_settings: null,
-      upscale: upscaleSettings,
+      upscale: mode === 'restore_only' ? null : upscaleSettings,
       output: outputSettings,
     }
     const localErrors = validateCreateJobRequest(request)
@@ -894,8 +911,9 @@ export default function App() {
                 <p className="eyebrow">API v2 Upscaler Workspace</p>
                 <h1>Video upscaling &amp; batch queue.</h1>
                 <p className="upscale-workspace-subtitle">
-                  Configure Standalone or Restore + Upscale runs with Balanced temporal defaults,
-                  explicit SDR BT.709 preflight gating, and immutable per-file batch manifests.
+                  Configure Demosaic-only, Standalone upscale, or Restore + Upscale runs with
+                  Balanced temporal defaults, explicit SDR BT.709 preflight gating, durable
+                  ~5-minute parts, and graceful Stop.
                 </p>
               </div>
               <span className="protocol-label">Protocol {PROTOCOL_VERSION_V2} contract</span>

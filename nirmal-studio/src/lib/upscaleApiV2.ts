@@ -14,7 +14,7 @@ export type StageOrderV2 = typeof STAGE_ORDER_V2
 
 export type StageRunStateV2 = 'running' | 'paused' | 'completed' | 'failed' | 'skipped'
 
-export type UpscaleMode = 'upscale_only' | 'restore_then_upscale'
+export type UpscaleMode = 'restore_only' | 'upscale_only' | 'restore_then_upscale'
 export type UpscaleFamily = 'fast' | 'temporal' | 'generative'
 export type QualityPreset = 'fast' | 'balanced' | 'detail'
 export type UpscaleFactor = 1.5 | 2.0 | 4.0
@@ -132,7 +132,7 @@ export interface CreateBatchRequest {
   mode: UpscaleMode
   profile_id: string | null
   restoration_settings: RestorationSettingsSubset | null
-  upscale: UpscaleSettings
+  upscale: UpscaleSettings | null
   output: OutputSettings
 }
 
@@ -141,7 +141,7 @@ export interface CreateJobRequest {
   mode: UpscaleMode
   profile_id: string | null
   restoration_settings: RestorationSettingsSubset | null
-  upscale: UpscaleSettings
+  upscale: UpscaleSettings | null
   output: OutputSettings
 }
 
@@ -539,7 +539,7 @@ const VALID_CONTAINERS = new Set<string>(['auto', 'mp4', 'mkv'])
 const VALID_CODECS = new Set<string>(['h264', 'hevc', 'av1'])
 const VALID_OUTPUT_QUALITIES = new Set<string>(['same_as_source', 'higher'])
 const VALID_OVERWRITE_POLICIES = new Set<string>(['reject', 'replace'])
-const VALID_MODES = new Set<string>(['upscale_only', 'restore_then_upscale'])
+const VALID_MODES = new Set<string>(['restore_only', 'upscale_only', 'restore_then_upscale'])
 const VALID_SOURCE_KINDS = new Set<string>(['file', 'directory'])
 const VALID_SENSITIVITIES = new Set<string>(['normal', 'high'])
 const VALID_RESCUE_MODES = new Set<string>(['auto_guided', 'direct_diffusion', 'two_stage'])
@@ -1033,11 +1033,14 @@ function validateModeAndRestoration(
   mode: UpscaleMode,
   profileId: string | null,
   restorationSettings: RestorationSettingsSubset | null,
+  upscale: UpscaleSettings | null,
 ): ApiV2Error[] {
   const errors: ApiV2Error[] = []
 
   if (!VALID_MODES.has(mode)) {
-    errors.push(validationError('mode must be upscale_only or restore_then_upscale.', 'mode'))
+    errors.push(
+      validationError('mode must be restore_only, upscale_only, or restore_then_upscale.', 'mode'),
+    )
   }
 
   if (profileId !== null && (typeof profileId !== 'string' || !UUID_V4_RE.test(profileId))) {
@@ -1053,11 +1056,29 @@ function validateModeAndRestoration(
         ),
       )
     }
-  } else if (mode === 'restore_then_upscale') {
+    if (upscale === null) {
+      errors.push(
+        validationError('upscale settings are required when mode is upscale_only.', 'upscale'),
+      )
+    }
+  } else if (mode === 'restore_only' || mode === 'restore_then_upscale') {
+    if (mode === 'restore_only' && upscale !== null) {
+      errors.push(
+        validationError('upscale must be null when mode is restore_only.', 'upscale'),
+      )
+    }
+    if (mode === 'restore_then_upscale' && upscale === null) {
+      errors.push(
+        validationError(
+          'upscale settings are required when mode is restore_then_upscale.',
+          'upscale',
+        ),
+      )
+    }
     if (restorationSettings === null && profileId === null) {
       errors.push(
         validationError(
-          'restore_then_upscale requires restoration_settings or a profile_id.',
+          `${mode} requires restoration_settings or a profile_id.`,
           'restoration_settings',
         ),
       )
@@ -1118,8 +1139,12 @@ export function validateCreateBatchRequest(req: CreateBatchRequest): ApiV2Error[
     errors.push(validationError('on_error must be "continue".', 'on_error'))
   }
 
-  errors.push(...validateModeAndRestoration(req.mode, req.profile_id, req.restoration_settings))
-  errors.push(...prefixErrors('upscale', validateUpscaleSettings(req.upscale)))
+  errors.push(
+    ...validateModeAndRestoration(req.mode, req.profile_id, req.restoration_settings, req.upscale),
+  )
+  if (req.upscale !== null) {
+    errors.push(...prefixErrors('upscale', validateUpscaleSettings(req.upscale)))
+  }
   errors.push(...prefixErrors('output', validateOutputSettings(req.output)))
 
   return errors
@@ -1132,8 +1157,12 @@ export function validateCreateJobRequest(req: CreateJobRequest): ApiV2Error[] {
     errors.push(validationError('input must be an absolute local file path.', 'input'))
   }
 
-  errors.push(...validateModeAndRestoration(req.mode, req.profile_id, req.restoration_settings))
-  errors.push(...prefixErrors('upscale', validateUpscaleSettings(req.upscale)))
+  errors.push(
+    ...validateModeAndRestoration(req.mode, req.profile_id, req.restoration_settings, req.upscale),
+  )
+  if (req.upscale !== null) {
+    errors.push(...prefixErrors('upscale', validateUpscaleSettings(req.upscale)))
+  }
   errors.push(...prefixErrors('output', validateOutputSettings(req.output)))
 
   return errors
@@ -1257,7 +1286,7 @@ export function serializeCreateBatchRequest(req: CreateBatchRequest): CreateBatc
       req.restoration_settings === null
         ? null
         : serializeRestorationSettingsSubset(req.restoration_settings),
-    upscale: serializeUpscaleSettings(req.upscale),
+    upscale: req.upscale === null ? null : serializeUpscaleSettings(req.upscale),
     output: serializeOutputSettings(req.output),
   }
 }
@@ -1271,7 +1300,7 @@ export function serializeCreateJobRequest(req: CreateJobRequest): CreateJobReque
       req.restoration_settings === null
         ? null
         : serializeRestorationSettingsSubset(req.restoration_settings),
-    upscale: serializeUpscaleSettings(req.upscale),
+    upscale: req.upscale === null ? null : serializeUpscaleSettings(req.upscale),
     output: serializeOutputSettings(req.output),
   }
 }
