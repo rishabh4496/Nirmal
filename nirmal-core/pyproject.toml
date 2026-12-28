@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=84,<85"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nirmal-core"
+description = "Local HTTP/WebSocket core for the Nirmal video restoration desktop app"
+# 3.12 is the interpreter this project is developed and smoke-tested on. The
+# binding floor is av 19.1.0, which itself requires Python >=3.12.
+requires-python = ">=3.12"
+dynamic = ["version"]
+
+# Runtime of the Stage 1 service. Exact pins: these versions were installed from
+# PyPI on 2026-12-28 and are what scripts/smoke_core.py runs against.
+# websockets is direct because plain uvicorn has no WebSocket protocol without it.
+dependencies = [
+    "fastapi==0.170.0",
+    "pydantic==2.14.4",
+    "uvicorn==0.58.0",
+    "websockets==17.4",
+]
+
+# Optional stacks for later stages. Nothing in this build imports them, and no
+# compatibility or inference result is claimed: versions were checked against the
+# package indexes and dependency-resolved only, never installed or run here.
+#
+# torch and torchvision must come from the CUDA 13.0 index. With uv the index is
+# configured below; with pip add:
+#   --extra-index-url https://download.pytorch.org/whl/cu130
+[project.optional-dependencies]
+detect = [
+    "rfdetr==1.14.1",
+    "torch==2.14.1",
+    "torchvision==0.29.1",
+]
+video = [
+    "av==19.1.0",
+    "PyNvVideoCodec==3.0.0; sys_platform == 'win32' or sys_platform == 'linux'",
+]
+# Deliberately absent:
+# - LTX (pending provenance): do NOT install ltx-core / ltx-pipelines from PyPI.
+#   Those 1.0.0 uploads have no license or project URL and their owner account shows
+#   no link to Lightricks. LTX stays optional until it is pinned to a verified commit
+#   of the official repository, github.com/Lightricks/LTX-2, with the code license and
+#   the separate LTX-2.x Community model-weight license both reviewed for the user's
+#   setup. ltx-core also needs torchaudio, whose newest cu130 build is 2.11.0.
+# - tensorrt-cu13 11.5.0.63 (proprietary license) and triton-windows 3.9.0.post30:
+#   both exist on PyPI but need a runtime check before they are pinned.
+
+[tool.setuptools.dynamic]
+version = { attr = "nirmal.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["nirmal", "nirmal.*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.json", "*.sql"]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
