@@ -9,6 +9,7 @@
 - API v1 routes, models, SQLite rows, event envelopes, and behavior remain unchanged.
 - API v2 uses `/api/v2` HTTP routes and `/api/v2/events`; a v2 client authenticates with `protocol_version: 2`.
 - Request models are strict and reject unknown fields. API v2 must not change v1 schema definitions to accept new fields.
+- One local server process may expose both `/api/v1/*` and `/api/v2/*`. Its startup-ready handshake identifies the negotiated v2 session and ephemeral loopback port; it does not disable v1 routes. The Tauri shell supplies a fresh bearer token through `NIRMAL_SESSION_TOKEN`, keeps it in memory, and binds the core process to a Windows Job Object configured to terminate child processes when the shell closes.
 - All frame ranges remain zero-based and inclusive. Preserve exact PTS and rational time base.
 - Persist job/batch state before emitting WebSocket events.
 

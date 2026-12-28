@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "34c3ee3",
+      "last_checkpoint_sha": "33bbf57",
       "failover_active": false
     },
     {
@@ -263,7 +263,7 @@
       "branch": "t3/bm-upscaler-studio-and-batch-ui",
       "role": "upscaler Studio UI manager",
       "status": "running",
-      "last_checkpoint_sha": "80ff10c",
+      "last_checkpoint_sha": "aedb81842ceba05ad24b866794a5641979a474fd",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3A1da2fe78-bec2-4277-8940-344ab6532085"
     },

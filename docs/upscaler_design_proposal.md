@@ -160,6 +160,7 @@ Proposed v2 concepts (names are illustrative until the RFC is updated):
 - Add WebSocket events for `upscale.progress`, `upscale.profile`, and `output_verification.result`, with durable state committed before publication as in RFC v1.
 - Add durable `part.progress`, `part.ready`, `output.partial_ready`, and `job.stopped` events. UI consumers can reopen the latest partial output and individual ready parts after reconnect or process restart.
 - Preserve existing v1 behavior and clients. The concrete versioned endpoint/types and migration contract are in [nirmal_rfc_v2_upscaler.md](nirmal_rfc_v2_upscaler.md); implementation should follow that contract.
+- Nirmal Studio launches the core on an ephemeral loopback port with a fresh per-session token, confirms the server-ready handshake, and kills the process tree when the desktop shell closes through a Windows Job Object. API v1 and v2 routes remain available from the same core process.
 
 ## 7. Verification and acceptance gates
 
