@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "0a822278d9cdfc57752bc7d48db85470decb65ca",
+      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
       "failover_active": false
     },
     {
@@ -123,6 +123,28 @@
       "last_checkpoint_sha": "6b7efdb4f5db1b97cd645f4853a5549743b7a65e",
       "failover_active": true,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Ad32b97dd-ef0f-4710-ac16-e37724c2d25b"
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Aa2824b32-934c-4851-8de7-1d862b5ef1c9",
+      "model": "claudeAgent/claude-haiku-5-5",
+      "reasoning_effort": "high",
+      "branch": "t3/bm-5-stage-2-qa-gates",
+      "role": "BM-5 Stage 2 QA and benchmark gate prep",
+      "status": "active",
+      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Aa2824b32-934c-4851-8de7-1d862b5ef1c9"
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Abad20b04-ba4e-4dac-a56a-6653182e463c",
+      "model": "antigravity/gemini-helium",
+      "reasoning_effort": "high",
+      "branch": "t3/bm-4-studio-stage-5-design-prep",
+      "role": "BM-4 Stage 5 Studio design prep (not implementation)",
+      "status": "active",
+      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "failover_active": false,
+      "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Abad20b04-ba4e-4dac-a56a-6653182e463c"
     }
   ],
   "failovers": [
