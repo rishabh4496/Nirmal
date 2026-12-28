@@ -92,4 +92,3 @@ REA was available in T3 after the client restart. The following were static insp
 | `inspect_artifact` | `F:\kukkiri\Lib\site-packages\kukkiri` | Complete package-directory inventory: 88 occurrences (86 files, 2 directories), no integrity contradictions. The inventory includes installed `.py` and Python 3.12 `.pyc` files; it establishes file layout and content hashes, not execution. | `ev_5053bd20104d7c9196201a5753a53c2463172d092b566ea7ae6cb3959501279c` |
 
 The REA observations corroborate that the installed package is a Python 3.12 layout and identify its native launcher/runtime artifacts. The architecture and IPC findings above remain based on the inspected Python source, because these REA operations did not capture a running app or its process activity. The installed Python package source matches the tagged source after line-ending normalization, except for the `__version__` marker noted above.
-

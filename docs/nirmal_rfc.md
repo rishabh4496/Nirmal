@@ -1,7 +1,7 @@
 # Nirmal Runtime, API, WebSocket, and IPC RFC
 
-**Protocol version:** 1  
-**Status:** Locked for the Stage 1 implementation. A wire-compatible change may add optional fields; a breaking change requires a new `/api/v2` namespace and `protocol_version`.  
+**Protocol version:** 1
+**Status:** Locked for the Stage 1 implementation. A wire-compatible change may add optional fields; a breaking change requires a new `/api/v2` namespace and `protocol_version`.
 **Scope:** Rust/Tauri lifecycle, local HTTP API, WebSocket events, job state, span manifest, and durable checkpoints.
 
 ## 1. Contract rules
