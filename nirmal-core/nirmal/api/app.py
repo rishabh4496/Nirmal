@@ -68,7 +68,9 @@ DEFAULT_BODY_LIMIT = 1024 * 1024
 WS_AUTH_TIMEOUT_SECONDS = 3.0
 WS_QUEUE_SIZE = 256
 UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-VIDEO_EXTENSIONS = (".mkv", ".mp4", ".mov", ".m4v", ".webm")
+# Keep candidate suffixes aligned with the Studio picker filter in
+# nirmal-studio/src-tauri/src/upscale_picker.rs; probe and color checks decide validity.
+VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".ts", ".m2ts", ".wmv")
 
 
 class _ApiFault(Exception):
