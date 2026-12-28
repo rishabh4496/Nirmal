@@ -100,7 +100,11 @@ class PartRecord:
 
 @dataclass(frozen=True)
 class PartialVerdict:
-    """Result of checking that ready parts are verified and contiguous."""
+    """Result of checking verified part records and their frame-range continuity.
+
+    This verdict is about part manifests only; it does not say an assembled
+    output exists or can be opened.
+    """
 
     verified: bool
     reason_code: str
@@ -108,6 +112,23 @@ class PartialVerdict:
     start_frame: int | None = None
     end_frame: int | None = None
     frame_count: int = 0
+
+
+@dataclass(frozen=True)
+class PrefixVerdict:
+    """Longest verified ready-frame prefix, without asserting output assembly."""
+
+    start_frame: int | None
+    last_safe_frame: int | None
+    frame_count: int
+    part_count: int
+    reason_code: str
+    detail: str
+
+    @property
+    def is_empty(self) -> bool:
+        """Whether frame zero is not covered by a verified ready part."""
+        return self.frame_count == 0
 
 
 class PartPlanningError(ValueError):
@@ -195,12 +216,15 @@ def plan_parts(
         raise PartPlanningError("window_size must be positive.")
     if context < 0:
         raise PartPlanningError("context must be non-negative.")
+    pts_values: Sequence[int] | None
+    pts_step: int | None
     if frame_pts is not None:
         if len(frame_pts) != frame_count:
             raise PartPlanningError("frame_pts must contain one PTS per source frame.")
         if any(right <= left for left, right in pairwise(frame_pts)):
             raise PartPlanningError("frame_pts must be strictly increasing.")
-        pts_values = tuple(int(pts) for pts in frame_pts)
+        pts_values = frame_pts
+        pts_step = None
     else:
         ticks_per_frame = Fraction(fps_den * time_base_den, fps_num * time_base_num)
         if ticks_per_frame.denominator != 1:
@@ -208,7 +232,13 @@ def plan_parts(
                 "Exact frame PTS require frame_pts when the frame interval is fractional in the stream time base."
             )
         pts_step = ticks_per_frame.numerator
-        pts_values = tuple(first_pts + index * pts_step for index in range(frame_count))
+        pts_values = None
+
+    def source_pts_at(index: int) -> int:
+        if pts_values is not None:
+            return int(pts_values[index])
+        assert pts_step is not None
+        return first_pts + index * pts_step
 
     source_is_longer_than_auto_threshold = frame_count * fps_den > 300 * fps_num
     segmentation_enabled = policy.enabled == "true" or (
@@ -240,8 +270,8 @@ def plan_parts(
         PartSpec(
             start_frame=start,
             end_frame=end_exclusive - 1,
-            first_pts=pts_values[start],
-            last_pts=pts_values[end_exclusive - 1],
+            first_pts=source_pts_at(start),
+            last_pts=source_pts_at(end_exclusive - 1),
             time_base_num=time_base_num,
             time_base_den=time_base_den,
             context_before=min(context, start),
@@ -368,7 +398,11 @@ def verify_part(path: str | Path, spec: PartSpec) -> PartVerdict:
 
 
 def verify_partial(parts: Sequence[PartRecord]) -> PartialVerdict:
-    """Verify that finalized ready parts are individually verified and contiguous."""
+    """Check ready-part records for verification and contiguous frame ranges.
+
+    This does not inspect or certify an assembled output file; that belongs to
+    the coordinator's output verification after assembly.
+    """
     if not parts:
         return PartialVerdict(False, "no_ready_parts", "No finalized parts are available.")
     allowed_states = {"ready", "partial_ready"}
@@ -421,6 +455,54 @@ def verify_partial(parts: Sequence[PartRecord]) -> PartialVerdict:
         start_frame=start_frame,
         end_frame=end_frame,
         frame_count=end_frame - start_frame + 1,
+    )
+
+
+def longest_contiguous_prefix(parts: Sequence[PartRecord]) -> PrefixVerdict:
+    """Return the longest verified ready range beginning at global frame zero.
+
+    Only ``ready`` and ``partial_ready`` records with successful per-part
+    verification extend the prefix. The result identifies safe frame bounds; it
+    makes no claim about an assembled or playable file.
+    """
+    ordered_parts = sorted(parts, key=lambda part: part.spec.start_frame)
+    expected_start = 0
+    included_parts = 0
+    for part in ordered_parts:
+        if part.spec.start_frame != expected_start:
+            break
+        if part.state not in {"ready", "partial_ready"} or not part.verdict.verified:
+            break
+        if (
+            part.spec.end_frame < part.spec.start_frame
+            or (
+                part.verdict.frame_count is not None
+                and part.verdict.frame_count != part.spec.frame_count
+            )
+            or (part.verdict.first_pts is not None and part.verdict.first_pts != part.spec.first_pts)
+            or (part.verdict.last_pts is not None and part.verdict.last_pts != part.spec.last_pts)
+        ):
+            break
+        expected_start = part.spec.end_frame + 1
+        included_parts += 1
+
+    if included_parts == 0:
+        return PrefixVerdict(
+            start_frame=None,
+            last_safe_frame=None,
+            frame_count=0,
+            part_count=0,
+            reason_code="empty_prefix",
+            detail="No verified ready part covers global frame zero.",
+        )
+    last_safe_frame = expected_start - 1
+    return PrefixVerdict(
+        start_frame=0,
+        last_safe_frame=last_safe_frame,
+        frame_count=last_safe_frame + 1,
+        part_count=included_parts,
+        reason_code="contiguous_prefix",
+        detail="Verified ready parts cover a contiguous frame prefix beginning at zero.",
     )
 
 

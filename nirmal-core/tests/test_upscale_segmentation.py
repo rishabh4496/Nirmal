@@ -5,7 +5,9 @@ from nirmal.upscale import (
     PartRecord,
     PartSpec,
     PartVerdict,
+    PrefixVerdict,
     SegmentationPolicy,
+    longest_contiguous_prefix,
     snap_to_cut,
     verify_partial,
 )
@@ -62,3 +64,80 @@ def test_partial_verification_requires_verified_contiguous_ready_parts() -> None
     )
     assert not unverified.verified
     assert unverified.reason_code == "part_unverified"
+
+
+def test_longest_contiguous_prefix_stops_at_gap_before_partial_part() -> None:
+    first = _spec(0, 4)
+    after_gap = _spec(7, 10)
+    records = [
+        PartRecord(
+            first,
+            "ready",
+            PartVerdict(True, "verified", "fully decoded", first.frame_count, first.first_pts, first.last_pts),
+        ),
+        PartRecord(
+            after_gap,
+            "partial_ready",
+            PartVerdict(
+                True,
+                "verified",
+                "fully decoded",
+                after_gap.frame_count,
+                after_gap.first_pts,
+                after_gap.last_pts,
+            ),
+        ),
+    ]
+
+    prefix = longest_contiguous_prefix(records)
+
+    assert prefix.start_frame == 0
+    assert prefix.last_safe_frame == 4
+    assert prefix.frame_count == 5
+    assert prefix.part_count == 1
+    assert prefix.reason_code == "contiguous_prefix"
+
+
+def test_longest_contiguous_prefix_is_empty_when_frame_zero_is_missing() -> None:
+    spec = _spec(1, 4)
+    record = PartRecord(
+        spec,
+        "ready",
+        PartVerdict(True, "verified", "fully decoded", spec.frame_count, spec.first_pts, spec.last_pts),
+    )
+
+    prefix = longest_contiguous_prefix([record])
+
+    assert prefix == PrefixVerdict(
+        start_frame=None,
+        last_safe_frame=None,
+        frame_count=0,
+        part_count=0,
+        reason_code="empty_prefix",
+        detail="No verified ready part covers global frame zero.",
+    )
+
+
+def test_longest_contiguous_prefix_returns_full_range() -> None:
+    first = _spec(0, 4)
+    second = _spec(5, 9)
+    records = [
+        PartRecord(
+            first,
+            "ready",
+            PartVerdict(True, "verified", "fully decoded", first.frame_count, first.first_pts, first.last_pts),
+        ),
+        PartRecord(
+            second,
+            "partial_ready",
+            PartVerdict(True, "verified", "fully decoded", second.frame_count, second.first_pts, second.last_pts),
+        ),
+    ]
+
+    prefix = longest_contiguous_prefix(records)
+
+    assert prefix.start_frame == 0
+    assert prefix.last_safe_frame == 9
+    assert prefix.frame_count == 10
+    assert prefix.part_count == 2
+    assert not prefix.is_empty

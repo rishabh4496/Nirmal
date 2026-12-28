@@ -237,6 +237,37 @@ def test_part_planner_uses_supplied_nonzero_exact_pts() -> None:
     assert (parts[0].first_pts, parts[0].last_pts) == (10, 135)
 
 
+def test_auto_segmentation_uses_strict_300_second_threshold() -> None:
+    exactly_300_seconds = plan_parts(
+        300_000,
+        1000,
+        1,
+        1,
+        1000,
+        policy=SegmentationPolicy(enabled="auto"),
+        window_size=1000,
+        context=0,
+    )
+    just_over_300_seconds = plan_parts(
+        300_001,
+        1000,
+        1,
+        1,
+        1000,
+        policy=SegmentationPolicy(enabled="auto"),
+        window_size=1000,
+        context=0,
+    )
+
+    assert 300_000 * 1 == 300 * 1000
+    assert len(exactly_300_seconds) == 1
+    assert 300_001 * 1 > 300 * 1000
+    assert len(just_over_300_seconds) > 1
+    assert just_over_300_seconds[0].start_frame == 0
+    assert just_over_300_seconds[-1].end_frame == 300_000
+    assert sum(part.frame_count for part in just_over_300_seconds) == 300_001
+
+
 def test_frame_difference_detector_finds_real_two_scene_cut(tmp_path: Path) -> None:
     clip = tmp_path / "two-scenes.mp4"
     _write_clip(clip, [(0, 0, 0)] * 3 + [(255, 255, 255)] * 3)
