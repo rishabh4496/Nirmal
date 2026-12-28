@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "0f94c77ad994d11e47de20c1786035de4c8d5bf4",
+      "last_checkpoint_sha": "e3a6deb5167a03bfe8f36be9634084af0b8c9cfa",
       "failover_active": false
     },
     {
@@ -141,8 +141,8 @@
       "reasoning_effort": "high",
       "branch": "t3/bm-4-studio-stage-5-design-prep",
       "role": "BM-4 Stage 5 Studio design prep (not implementation)",
-      "status": "waiting",
-      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "status": "completed",
+      "last_checkpoint_sha": "96dcfe8ef4dfbd7ce176b2c892483871154345f8",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3Aff664f68-ba61-47ff-90e2-81333fc16aa0%3Adelegate-task%3Abad20b04-ba4e-4dac-a56a-6653182e463c"
     },
@@ -152,8 +152,8 @@
       "reasoning_effort": "xhigh",
       "branch": "t3/worker-a-visualizer-cuda-auto-pause",
       "role": "BM-4 co-worker A: visualizer and CUDA auto-pause design",
-      "status": "active",
-      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "status": "completed",
+      "last_checkpoint_sha": "3e6ff7bf309e5e2924e3d17379828da4e3d3b97d",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3A736df043-a10c-4f13-a14b-fe870eed490d%3Adelegate-task%3Abm4-design-worker-a-visualizer-20261229"
     },
@@ -163,8 +163,8 @@
       "reasoning_effort": "xhigh",
       "branch": "t3/worker-b-timeline-roi-brush-player",
       "role": "BM-4 co-worker B: timeline, ROI brush, and player design",
-      "status": "active",
-      "last_checkpoint_sha": "8df59373c74409a8aff31e0c349430e5cca736d8",
+      "status": "completed",
+      "last_checkpoint_sha": "642e50413ba25a2d8837898cc664d7f469250488",
       "failover_active": false,
       "task_id": "node:delegated-task:command%3Amcp%3A736df043-a10c-4f13-a14b-fe870eed490d%3Adelegate-task%3Abm4-design-worker-b-timeline-player-20261229"
     },
