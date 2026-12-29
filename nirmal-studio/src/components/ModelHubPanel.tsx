@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FxSurface3D } from './FxSurface3D'
 
 export type ModelCategory = 'all' | 'restoration' | 'detector' | 'upscale' | 'subtitle' | 'lora'
@@ -15,10 +15,13 @@ export interface HubModelEntry {
   ready: boolean
   requires_hf_token: boolean
   size_label: string
+  vram_badge: '6 GB Safe' | '12 GB FP8'
+  sha256_badge: string
   local_path: string | null
   download_supported: boolean
   download_state: string
   download_percent: number
+  download_id?: string | null
   description: string
   reason?: string | null
 }
@@ -31,7 +34,16 @@ export interface CustomLoraItem {
   sha256: string | null
 }
 
-const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
+export const MODEL_HUB_CATEGORIES: ReadonlyArray<{ id: ModelCategory; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'restoration', label: 'De-Mosaic / LTX' },
+  { id: 'detector', label: 'Detectors' },
+  { id: 'upscale', label: 'Upscalers' },
+  { id: 'subtitle', label: 'Subtitles' },
+  { id: 'lora', label: 'LoRA' },
+]
+
+export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
   {
     model_id: 'kiyo-ltx-v1.2',
     display_name: 'Kiyo LTX v1.2 (Default Generative)',
@@ -44,6 +56,8 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     ready: true,
     requires_hf_token: false,
     size_label: '~17.0 GB (Auto-import from Kukkiri)',
+    vram_badge: '12 GB FP8',
+    sha256_badge: 'SHA-256 43e7d04b…bfb09',
     local_path: 'F:\\kukkiri\\models\\ltx-v1.2',
     download_supported: true,
     download_state: 'idle',
@@ -62,6 +76,8 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     ready: true,
     requires_hf_token: false,
     size_label: '141 MB + FP16 ONNX/TRT',
+    vram_badge: '6 GB Safe',
+    sha256_badge: 'SHA-256 43a37ca6…1327',
     local_path: 'F:\\kukkiri\\models\\ltx-v1.2\\detector.safetensors',
     download_supported: true,
     download_state: 'idle',
@@ -80,6 +96,8 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     ready: true,
     requires_hf_token: false,
     size_label: '63.8 MB',
+    vram_badge: '6 GB Safe',
+    sha256_badge: 'SHA-256 Pinned (Comfy-Org)',
     local_path: 'nirmal-core/models/upscale/RealESRGAN_x4plus.safetensors',
     download_supported: true,
     download_state: 'idle',
@@ -98,6 +116,8 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     ready: true,
     requires_hf_token: false,
     size_label: '4.3 MB',
+    vram_badge: '6 GB Safe',
+    sha256_badge: 'SHA-256 Pinned',
     local_path: 'nirmal-core/models/upscale/4xNomosUni_span_multijpg.safetensors',
     download_supported: true,
     download_state: 'idle',
@@ -116,6 +136,8 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     ready: true,
     requires_hf_token: false,
     size_label: '28.2 MB',
+    vram_badge: '6 GB Safe',
+    sha256_badge: 'SHA-256 Pinned',
     local_path: 'nirmal-core/models/upscale/4x_webphoto_realplksr.safetensors',
     download_supported: true,
     download_state: 'idle',
@@ -134,6 +156,8 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     ready: true,
     requires_hf_token: false,
     size_label: '461 MB',
+    vram_badge: '6 GB Safe',
+    sha256_badge: 'SHA-256 Pinned (Systran)',
     local_path: 'nirmal-core/models/subtitles/faster-whisper-small',
     download_supported: true,
     download_state: 'idle',
@@ -152,6 +176,8 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     ready: false,
     requires_hf_token: false,
     size_label: '~15.7 GB',
+    vram_badge: '12 GB FP8',
+    sha256_badge: 'Repo fe7b38bc (Pin on fetch)',
     local_path: null,
     download_supported: true,
     download_state: 'idle',
@@ -170,6 +196,8 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     ready: false,
     requires_hf_token: false,
     size_label: '~14.5 GB',
+    vram_badge: '12 GB FP8',
+    sha256_badge: 'SHA-256 6bcc5ac5…604b',
     local_path: null,
     download_supported: true,
     download_state: 'idle',
@@ -188,6 +216,8 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     ready: false,
     requires_hf_token: false,
     size_label: '~7.3 GB',
+    vram_badge: '6 GB Safe',
+    sha256_badge: 'SHA-256 7862b921…ec8b',
     local_path: null,
     download_supported: true,
     download_state: 'idle',
@@ -206,6 +236,8 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     ready: false,
     requires_hf_token: true,
     size_label: 'Quantized FP8/INT8 IC-LoRAs',
+    vram_badge: '12 GB FP8',
+    sha256_badge: 'Auth SHA-256 on fetch',
     local_path: null,
     download_supported: true,
     download_state: 'idle',
@@ -224,6 +256,8 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     ready: true,
     requires_hf_token: false,
     size_label: '39 MB',
+    vram_badge: '6 GB Safe',
+    sha256_badge: 'SHA-256 c7480977…f766',
     local_path: 'F:\\kukkiri\\models\\ltx-v1.2\\restorer.safetensors',
     download_supported: true,
     download_state: 'idle',
@@ -232,24 +266,337 @@ const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
   },
 ]
 
+const M3_HUB_CSS = `
+.m3-hub-scope {
+  --m3-surface-container: rgba(18, 27, 46, 0.88);
+  --m3-surface-container-high: rgba(26, 38, 64, 0.92);
+  --m3-on-surface: #eef4ff;
+  --m3-on-surface-variant: #a8b8d4;
+  --m3-outline: rgba(148, 185, 255, 0.22);
+  --m3-outline-strong: rgba(56, 217, 255, 0.56);
+  --m3-primary: #38d9ff;
+  --m3-on-primary: #04212b;
+  --m3-primary-container: rgba(34, 211, 238, 0.18);
+  --m3-on-primary-container: #b7f5ff;
+  --m3-secondary-container: rgba(139, 92, 246, 0.2);
+  --m3-on-secondary-container: #e4dcff;
+  --m3-tertiary-container: rgba(16, 185, 129, 0.18);
+  --m3-on-tertiary-container: #a7f3d0;
+  --m3-warning-container: rgba(245, 158, 11, 0.18);
+  --m3-on-warning-container: #fde68a;
+  --m3-error-container: rgba(244, 63, 94, 0.18);
+  --m3-on-error-container: #fecdd3;
+  --m3-input-bg: rgba(7, 12, 24, 0.78);
+  --m3-switch-track: #2e3e5c;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  color: var(--m3-on-surface);
+}
+
+html[data-nirmal-theme="paper"] .m3-hub-scope {
+  --m3-surface-container: #ffffff;
+  --m3-surface-container-high: #edf2f8;
+  --m3-on-surface: #0f172a;
+  --m3-on-surface-variant: #3b4b63;
+  --m3-outline: rgba(15, 23, 42, 0.15);
+  --m3-outline-strong: rgba(8, 127, 155, 0.52);
+  --m3-primary: #087f9b;
+  --m3-on-primary: #ffffff;
+  --m3-primary-container: #d8f3fa;
+  --m3-on-primary-container: #064152;
+  --m3-secondary-container: #ece6ff;
+  --m3-on-secondary-container: #2e1576;
+  --m3-tertiary-container: #d7f6ea;
+  --m3-on-tertiary-container: #064e3b;
+  --m3-warning-container: #fef3c7;
+  --m3-on-warning-container: #78350f;
+  --m3-error-container: #ffe4e6;
+  --m3-on-error-container: #881337;
+  --m3-input-bg: #f8fafc;
+  --m3-switch-track: #cbd5e1;
+}
+
+.m3-hub-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 22px;
+  background: var(--m3-surface-container-high);
+  border: 1px solid var(--m3-outline);
+}
+
+.m3-hub-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.m3-hub-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--m3-outline);
+  background: var(--m3-surface-container);
+  color: var(--m3-on-surface-variant);
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 200ms cubic-bezier(0.2, 0.9, 0.25, 1.2), background 180ms ease, border-color 180ms ease, color 180ms ease;
+}
+
+.m3-hub-chip:hover {
+  transform: translateY(-1px);
+  color: var(--m3-on-surface);
+  border-color: var(--m3-outline-strong);
+}
+
+.m3-hub-chip-active {
+  background: var(--m3-primary);
+  border-color: var(--m3-primary);
+  color: var(--m3-on-primary);
+}
+
+.m3-hub-search {
+  flex: 1 1 240px;
+  max-width: 340px;
+  padding: 9px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--m3-outline);
+  background: var(--m3-input-bg);
+  color: var(--m3-on-surface);
+  font-size: 0.84rem;
+}
+
+.m3-hub-search:focus {
+  outline: none;
+  border-color: var(--m3-primary);
+  box-shadow: 0 0 0 3px var(--m3-primary-container);
+}
+
+.m3-hub-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.m3-tonal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.m3-tonal-ready {
+  background: var(--m3-tertiary-container);
+  color: var(--m3-on-tertiary-container);
+}
+
+.m3-tonal-primary {
+  background: var(--m3-primary-container);
+  color: var(--m3-on-primary-container);
+}
+
+.m3-tonal-secondary {
+  background: var(--m3-secondary-container);
+  color: var(--m3-on-secondary-container);
+}
+
+.m3-tonal-warning {
+  background: var(--m3-warning-container);
+  color: var(--m3-on-warning-container);
+}
+
+.m3-tonal-neutral {
+  background: var(--m3-surface-container-high);
+  color: var(--m3-on-surface-variant);
+  border: 1px solid var(--m3-outline);
+}
+
+.m3-hub-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--m3-outline);
+  background: var(--m3-surface-container-high);
+  color: var(--m3-on-surface);
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 200ms cubic-bezier(0.2, 0.9, 0.25, 1.2), border-color 180ms ease;
+}
+
+.m3-hub-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: var(--m3-outline-strong);
+}
+
+.m3-hub-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.m3-hub-btn-primary {
+  background: var(--m3-primary);
+  border-color: var(--m3-primary);
+  color: var(--m3-on-primary);
+}
+
+.m3-hub-btn-danger {
+  background: var(--m3-error-container);
+  border-color: transparent;
+  color: var(--m3-on-error-container);
+}
+
+.m3-hub-input {
+  padding: 9px 13px;
+  border-radius: 14px;
+  border: 1px solid var(--m3-outline);
+  background: var(--m3-input-bg);
+  color: var(--m3-on-surface);
+  font-size: 0.84rem;
+}
+
+.m3-hub-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.m3-lora-row-m3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 18px;
+  background: var(--m3-surface-container);
+  border: 1px solid var(--m3-outline);
+}
+
+.m3-lora-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.m3-lora-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid var(--m3-outline);
+  background: var(--m3-surface-container-high);
+  color: var(--m3-on-surface);
+  font-size: 0.82rem;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.m3-lora-icon-btn:hover:not(:disabled) {
+  border-color: var(--m3-outline-strong);
+}
+
+.m3-lora-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.m3-lora-icon-btn-remove {
+  background: var(--m3-error-container);
+  color: var(--m3-on-error-container);
+  border-color: transparent;
+}
+
+.m3-lora-slider-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.78rem;
+  color: var(--m3-on-surface-variant);
+}
+
+.m3-lora-slider-wrap input[type="range"] {
+  accent-color: var(--m3-primary);
+}
+
+.m3-hub-empty {
+  padding: 26px;
+  border-radius: 20px;
+  border: 1px dashed var(--m3-outline);
+  background: var(--m3-surface-container);
+  text-align: center;
+  color: var(--m3-on-surface-variant);
+}
+
+.m3-hub-scope .nle-model-title,
+.m3-hub-scope h4 {
+  color: var(--m3-on-surface);
+}
+
+.m3-hub-scope .nle-model-desc,
+.m3-hub-scope .nle-muted-text,
+.m3-hub-scope .nle-model-meta,
+.m3-hub-scope .nle-check-inline small {
+  color: var(--m3-on-surface-variant);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .m3-hub-scope * {
+    transition: none !important;
+  }
+}
+
+html[data-nirmal-lite="on"] .m3-hub-scope *,
+html[data-nirmal-gpu-saver="active"] .m3-hub-scope * {
+  transition: none !important;
+  box-shadow: none !important;
+}
+`
+
 export interface ModelHubPanelProps {
   coreBaseUrl: string | null
   sessionToken: string | null
   coreConnected: boolean
+  initialCategory?: ModelCategory
+  initialSearch?: string
 }
 
 export function ModelHubPanel({
   coreBaseUrl,
   sessionToken,
   coreConnected,
+  initialCategory = 'all',
+  initialSearch = '',
 }: ModelHubPanelProps) {
-  const [category, setCategory] = useState<ModelCategory>('all')
+  const [category, setCategory] = useState<ModelCategory>(initialCategory)
+  const [searchQuery, setSearchQuery] = useState(initialSearch)
   const [models, setModels] = useState<HubModelEntry[]>(BUILTIN_MODEL_CATALOG)
   const [kukkiriRoot, setKukkiriRoot] = useState('F:\\kukkiri\\models')
   const [hfTokenInput, setHfTokenInput] = useState('')
   const [hfTokenSaved, setHfTokenSaved] = useState(false)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [busyModelId, setBusyModelId] = useState<string | null>(null)
+  const [activeDownloads, setActiveDownloads] = useState<Record<string, string | null>>({})
+  const abortControllersRef = useRef<Record<string, AbortController>>({})
   const [loraPathInput, setLoraPathInput] = useState('')
   const [customLoras, setCustomLoras] = useState<CustomLoraItem[]>([
     {
@@ -276,27 +623,64 @@ export function ModelHubPanel({
     if (!coreConnected || !coreBaseUrl || !authHeaders) return
     try {
       const response = await fetch(`${coreBaseUrl}/api/v1/models/hub`, { headers: authHeaders })
-      if (!response.ok) return
-      const payload = (await response.json()) as { models?: HubModelEntry[] }
-      if (Array.isArray(payload.models) && payload.models.length > 0) {
-        setModels((prev) => {
-          const byId = new Map(prev.map((m) => [m.model_id, m]))
-          return payload.models!.map((incoming) => ({
-            ...(byId.get(incoming.model_id) ?? {}),
-            ...incoming,
-            size_label:
-              incoming.size_label ??
-              byId.get(incoming.model_id)?.size_label ??
-              'Verified Artifact',
-            description:
-              incoming.description ??
-              byId.get(incoming.model_id)?.description ??
-              '',
-          }))
-        })
+      if (response.ok) {
+        const payload = (await response.json()) as { models?: Partial<HubModelEntry>[] }
+        if (Array.isArray(payload.models) && payload.models.length > 0) {
+          setModels((prev) => {
+            const byId = new Map(prev.map((m) => [m.model_id, m]))
+            const merged = new Map<string, HubModelEntry>()
+            for (const base of prev) {
+              merged.set(base.model_id, base)
+            }
+            for (const incoming of payload.models!) {
+              if (!incoming.model_id) continue
+              const existing = byId.get(incoming.model_id)
+              merged.set(incoming.model_id, {
+                ...(existing ?? {
+                  model_id: incoming.model_id,
+                  display_name: incoming.model_id,
+                  category: 'restoration',
+                  license_id: null,
+                  license_label: 'Unverified',
+                  license_status: 'unverified',
+                  installed: false,
+                  verified: false,
+                  ready: false,
+                  requires_hf_token: false,
+                  size_label: 'Verified Artifact',
+                  vram_badge: '6 GB Safe',
+                  sha256_badge: 'Pending verification',
+                  local_path: null,
+                  download_supported: true,
+                  download_state: 'idle',
+                  download_percent: 0,
+                  description: '',
+                }),
+                ...incoming,
+                size_label: incoming.size_label ?? existing?.size_label ?? 'Verified Artifact',
+                vram_badge: incoming.vram_badge ?? existing?.vram_badge ?? '6 GB Safe',
+                sha256_badge: incoming.sha256_badge ?? existing?.sha256_badge ?? 'Pin verified on fetch',
+                description: incoming.description ?? existing?.description ?? '',
+              })
+            }
+            return [...merged.values()]
+          })
+        }
       }
     } catch {
       // Keep local catalog view when disconnected
+    }
+
+    try {
+      const loraRes = await fetch(`${coreBaseUrl}/api/v1/models/lora`, { headers: authHeaders })
+      if (loraRes.ok) {
+        const loraPayload = (await loraRes.json()) as { loras?: CustomLoraItem[] }
+        if (Array.isArray(loraPayload.loras) && loraPayload.loras.length > 0) {
+          setCustomLoras(loraPayload.loras)
+        }
+      }
+    } catch {
+      // Keep local LoRA stack when endpoint is unavailable
     }
   }, [authHeaders, coreBaseUrl, coreConnected])
 
@@ -312,28 +696,96 @@ export function ModelHubPanel({
         )
         return
       }
+      const controller = new AbortController()
+      abortControllersRef.current[modelId] = controller
       setBusyModelId(modelId)
+      setActiveDownloads((prev) => ({ ...prev, [modelId]: null }))
+      setModels((prev) =>
+        prev.map((m) =>
+          m.model_id === modelId
+            ? { ...m, download_state: 'downloading', download_percent: Math.max(m.download_percent, 5) }
+            : m,
+        ),
+      )
       setStatusMessage(`Starting pinned SHA-256 download for ${modelId}…`)
       try {
         const res = await fetch(`${coreBaseUrl}/api/v1/models/${encodeURIComponent(modelId)}/download`, {
           method: 'POST',
           headers: authHeaders,
           body: JSON.stringify({}),
+          signal: controller.signal,
         })
-        const data = (await res.json().catch(() => ({}))) as { message?: string; status?: string; error?: { message?: string } }
+        const data = (await res.json().catch(() => ({}))) as {
+          message?: string
+          status?: string
+          download_id?: string
+          error?: { message?: string }
+        }
+        if (data.download_id) {
+          setActiveDownloads((prev) => ({ ...prev, [modelId]: data.download_id ?? null }))
+        }
         if (!res.ok) {
+          setModels((prev) =>
+            prev.map((m) =>
+              m.model_id === modelId ? { ...m, download_state: 'idle', download_percent: 0 } : m,
+            ),
+          )
           setStatusMessage(data.error?.message ?? `Download request failed (${res.status}) for ${modelId}.`)
         } else {
           setStatusMessage(data.message ?? `Download ${data.status ?? 'started'} for ${modelId}.`)
           await refreshHub()
         }
       } catch (err) {
-        setStatusMessage(`Network error starting download for ${modelId}: ${String(err)}`)
+        if ((err as Error)?.name === 'AbortError') {
+          setStatusMessage(`Cancelled download request for ${modelId}.`)
+        } else {
+          setStatusMessage(`Network error starting download for ${modelId}: ${String(err)}`)
+        }
+        setModels((prev) =>
+          prev.map((m) =>
+            m.model_id === modelId ? { ...m, download_state: 'idle', download_percent: 0 } : m,
+          ),
+        )
       } finally {
-        setBusyModelId(null)
+        delete abortControllersRef.current[modelId]
+        setBusyModelId((cur) => (cur === modelId ? null : cur))
       }
     },
     [authHeaders, coreBaseUrl, coreConnected, refreshHub],
+  )
+
+  const handleCancelDownload = useCallback(
+    async (modelId: string) => {
+      const controller = abortControllersRef.current[modelId]
+      if (controller) {
+        controller.abort()
+        delete abortControllersRef.current[modelId]
+      }
+      const downloadId = activeDownloads[modelId]
+      if (downloadId && coreConnected && coreBaseUrl && authHeaders) {
+        try {
+          await fetch(`${coreBaseUrl}/api/v1/model-downloads/${encodeURIComponent(downloadId)}`, {
+            method: 'DELETE',
+            headers: authHeaders,
+          })
+        } catch {
+          // Best-effort cancellation
+        }
+      }
+      setActiveDownloads((prev) => {
+        const next = { ...prev }
+        delete next[modelId]
+        return next
+      })
+      setBusyModelId((cur) => (cur === modelId ? null : cur))
+      setModels((prev) =>
+        prev.map((m) =>
+          m.model_id === modelId ? { ...m, download_state: 'idle', download_percent: 0 } : m,
+        ),
+      )
+      setStatusMessage(`Cancelled active download for ${modelId}.`)
+    },
+    [activeDownloads, authHeaders, coreBaseUrl, coreConnected],
   )
 
   const handleImportKukkiri = useCallback(async () => {
@@ -366,7 +818,7 @@ export function ModelHubPanel({
     if (coreConnected && coreBaseUrl && authHeaders) {
       try {
         const res = await fetch(`${coreBaseUrl}/api/v1/credentials/huggingface`, {
-          method: 'POST',
+          method: 'PUT',
           headers: authHeaders,
           body: JSON.stringify({ token: trimmed }),
         })
@@ -422,163 +874,251 @@ export function ModelHubPanel({
     setStatusMessage(`Added ${name} to active custom LoRA stack.`)
   }, [authHeaders, coreBaseUrl, coreConnected, loraPathInput])
 
-  const filteredModels = useMemo(
-    () => (category === 'all' ? models : models.filter((m) => m.category === category)),
-    [category, models],
-  )
+  const moveLora = useCallback((idx: number, direction: -1 | 1) => {
+    setCustomLoras((prev) => {
+      const target = idx + direction
+      if (target < 0 || target >= prev.length) return prev
+      const next = [...prev]
+      const current = next[idx]!
+      next[idx] = next[target]!
+      next[target] = current
+      return next
+    })
+  }, [])
+
+  const removeLora = useCallback((idx: number) => {
+    setCustomLoras((prev) => prev.filter((_, i) => i !== idx))
+  }, [])
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<ModelCategory, number> = {
+      all: models.length,
+      restoration: 0,
+      detector: 0,
+      upscale: 0,
+      subtitle: 0,
+      lora: 0,
+    }
+    for (const model of models) {
+      counts[model.category] += 1
+    }
+    return counts
+  }, [models])
+
+  const filteredModels = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    return models.filter((model) => {
+      if (category !== 'all' && model.category !== category) return false
+      if (!q) return true
+      return (
+        model.model_id.toLowerCase().includes(q) ||
+        model.display_name.toLowerCase().includes(q) ||
+        model.description.toLowerCase().includes(q) ||
+        model.license_label.toLowerCase().includes(q) ||
+        model.vram_badge.toLowerCase().includes(q)
+      )
+    })
+  }, [category, models, searchQuery])
 
   return (
-    <div className="nle-model-hub">
+    <div className="m3-hub-scope nle-model-hub">
+      <style>{M3_HUB_CSS}</style>
+
       {/* Top Action Bar: Import Kukkiri + Optional HF Token */}
       <div className="nle-hub-top-grid">
         <FxSurface3D accent="emerald" intensity="subtle" className="nle-hub-utility-card">
           <p className="nle-eyebrow">Zero-Redownload Weight Adoption</p>
-          <h4>1-Click Import from Existing Kukkiri Weights</h4>
+          <h4>1-Click Import from Kukkiri (F:\kukkiri\models)</h4>
           <p className="nle-muted-text">
             Reads existing Kiyo LTX v1.2, RF-DETR v2, and BasicVSR++ weights read-only without copying 17+ GB.
           </p>
           <div className="nle-inline-form">
             <input
               type="text"
+              className="m3-hub-input"
               value={kukkiriRoot}
               onChange={(e) => setKukkiriRoot(e.target.value)}
               aria-label="Kukkiri weights folder"
             />
-            <button type="button" className="nle-chip-btn nle-chip-btn-primary" onClick={handleImportKukkiri}>
-              Import Read-Only
+            <button type="button" className="m3-hub-btn m3-hub-btn-primary" onClick={handleImportKukkiri}>
+              Import from Kukkiri
             </button>
           </div>
         </FxSurface3D>
 
         <FxSurface3D accent="violet" intensity="subtle" className="nle-hub-utility-card">
           <p className="nle-eyebrow">Optional Gated Lightricks LTX-2.5</p>
-          <h4>Hugging Face Access Token (HF_TOKEN)</h4>
+          <h4>HF_TOKEN Unlock Bar (Gated IC-LoRAs)</h4>
           <p className="nle-muted-text">
             Only needed for optional gated official Lightricks LTX-2.5 IC-LoRAs. All default models require zero login.
           </p>
           <div className="nle-inline-form">
             <input
               type="password"
+              className="m3-hub-input"
               value={hfTokenInput}
               onChange={(e) => setHfTokenInput(e.target.value)}
-              placeholder={hfTokenSaved ? 'Token configured (enter to replace)' : 'hf_••••••••••••••••'}
+              placeholder={hfTokenSaved ? 'HF_TOKEN configured (enter to replace)' : 'hf_••••••••••••••••'}
               aria-label="Hugging Face token"
             />
-            <button type="button" className="nle-chip-btn" onClick={handleSaveHfToken}>
-              {hfTokenSaved ? 'Update Token' : 'Save Token'}
+            <button type="button" className="m3-hub-btn" onClick={handleSaveHfToken}>
+              {hfTokenSaved ? 'Update HF_TOKEN' : 'Save HF_TOKEN'}
             </button>
           </div>
         </FxSurface3D>
       </div>
 
-      {statusMessage ? <p className="nle-inline-note">{statusMessage}</p> : null}
+      {statusMessage ? <p className="nle-inline-note" role="status">{statusMessage}</p> : null}
 
-      {/* Category Filter Pills */}
-      <div className="nle-category-bar" role="tablist" aria-label="Model categories">
-        {(
-          [
-            ['all', 'All Models (11)'],
-            ['restoration', 'Generative LTX & Rescue'],
-            ['detector', 'Detectors'],
-            ['upscale', 'Upscalers'],
-            ['subtitle', 'Subtitles (Whisper)'],
-            ['lora', 'IC-LoRAs & Custom'],
-          ] as const
-        ).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            className={`nle-chip-btn${category === id ? ' nle-chip-btn-active' : ''}`}
-            onClick={() => setCategory(id)}
-          >
-            {label}
-          </button>
-        ))}
+      {/* Material 3 Category Filter Chips + Live Search */}
+      <div className="m3-hub-filter-bar">
+        <div className="m3-hub-chips" role="tablist" aria-label="Model categories">
+          {MODEL_HUB_CATEGORIES.map((cat) => {
+            const active = category === cat.id
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`m3-hub-chip${active ? ' m3-hub-chip-active' : ''}`}
+                onClick={() => setCategory(cat.id)}
+              >
+                {cat.label} ({categoryCounts[cat.id]})
+              </button>
+            )
+          })}
+        </div>
+        <input
+          type="search"
+          className="m3-hub-search"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="Search models, VRAM, license…"
+          aria-label="Search AI models"
+        />
       </div>
 
-      {/* 3D Tilt Model Cards Grid */}
-      <div className="nle-model-grid">
-        {filteredModels.map((model) => {
-          const accent =
-            model.category === 'restoration'
-              ? 'cyan'
-              : model.category === 'upscale'
-                ? 'emerald'
-                : model.category === 'subtitle'
-                  ? 'amber'
-                  : 'violet'
-          return (
-            <FxSurface3D key={model.model_id} accent={accent} intensity="medium" className="nle-model-card">
-              <div className="nle-model-card-top">
-                <span className={`nle-status-pill ${model.ready ? 'nle-pill-ready' : 'nle-pill-idle'}`}>
-                  {model.ready ? '● Verified & Ready' : model.installed ? '◐ Installed' : '○ Downloadable'}
-                </span>
-                <span className="nle-license-badge">{model.license_label}</span>
-              </div>
-
-              <h4 className="nle-model-title">{model.display_name}</h4>
-              <p className="nle-model-desc">{model.description}</p>
-
-              <div className="nle-model-meta">
-                <span>Size: <strong>{model.size_label}</strong></span>
-                <span>ID: <code>{model.model_id}</code></span>
-              </div>
-
-              {model.download_state === 'downloading' ? (
-                <div className="nle-progress-track">
-                  <div className="nle-progress-fill" style={{ width: `${model.download_percent}%` }} />
-                </div>
-              ) : null}
-
-              <div className="nle-model-actions">
-                <button
-                  type="button"
-                  className={`nle-chip-btn${model.ready ? '' : ' nle-chip-btn-primary'}`}
-                  disabled={busyModelId === model.model_id}
-                  onClick={() => handleDownloadModel(model.model_id)}
-                >
-                  {busyModelId === model.model_id
-                    ? 'Working…'
-                    : model.ready
-                      ? 'Re-Verify SHA-256'
-                      : model.requires_hf_token && !hfTokenSaved
-                        ? 'Needs HF_TOKEN'
-                        : 'Download & Verify'}
-                </button>
-                {model.local_path ? (
-                  <span className="nle-path-chip" title={model.local_path}>
-                    Local PIN OK
+      {/* Model Cards Grid */}
+      {filteredModels.length === 0 ? (
+        <div className="m3-hub-empty">
+          No models match “{searchQuery}” in the selected category.
+        </div>
+      ) : (
+        <div className="nle-model-grid">
+          {filteredModels.map((model) => {
+            const isDownloading =
+              model.download_state === 'downloading' || busyModelId === model.model_id
+            const accent =
+              model.category === 'restoration'
+                ? 'cyan'
+                : model.category === 'upscale'
+                  ? 'emerald'
+                  : model.category === 'subtitle'
+                    ? 'amber'
+                    : 'violet'
+            return (
+              <FxSurface3D
+                key={model.model_id}
+                accent={accent}
+                intensity="medium"
+                className="nle-model-card"
+                data-model-id={model.model_id}
+              >
+                <div className="m3-hub-card-badges">
+                  <span className={`m3-tonal-pill ${model.ready ? 'm3-tonal-ready' : 'm3-tonal-neutral'}`}>
+                    {model.ready ? '● Verified & Ready' : model.installed ? '◐ Installed' : '○ Downloadable'}
                   </span>
-                ) : null}
-              </div>
-            </FxSurface3D>
-          )
-        })}
-      </div>
+                  <span
+                    className={`m3-tonal-pill ${
+                      model.vram_badge === '6 GB Safe' ? 'm3-tonal-primary' : 'm3-tonal-warning'
+                    }`}
+                  >
+                    {model.vram_badge}
+                  </span>
+                  <span className="m3-tonal-pill m3-tonal-secondary">{model.license_label}</span>
+                  <span className="m3-tonal-pill m3-tonal-neutral">{model.sha256_badge}</span>
+                </div>
 
-      {/* Custom LoRA Stacker */}
+                <h4 className="nle-model-title">{model.display_name}</h4>
+                <p className="nle-model-desc">{model.description}</p>
+
+                <div className="nle-model-meta">
+                  <span>Size: <strong>{model.size_label}</strong></span>
+                  <span>ID: <code>{model.model_id}</code></span>
+                </div>
+
+                {model.download_state === 'downloading' ? (
+                  <div className="nle-progress-track" role="progressbar" aria-valuenow={model.download_percent} aria-valuemin={0} aria-valuemax={100}>
+                    <div className="nle-progress-fill" style={{ width: `${model.download_percent}%` }} />
+                  </div>
+                ) : null}
+
+                <div className="nle-model-actions">
+                  <div className="m3-hub-actions">
+                    <button
+                      type="button"
+                      className={`m3-hub-btn${model.ready ? '' : ' m3-hub-btn-primary'}`}
+                      disabled={isDownloading}
+                      onClick={() => handleDownloadModel(model.model_id)}
+                    >
+                      {isDownloading
+                        ? 'Downloading…'
+                        : model.ready
+                          ? 'Re-Verify SHA-256'
+                          : model.requires_hf_token && !hfTokenSaved
+                            ? 'Download & Verify (HF_TOKEN)'
+                            : 'Download & Verify (SHA-256)'}
+                    </button>
+                    {isDownloading ? (
+                      <button
+                        type="button"
+                        className="m3-hub-btn m3-hub-btn-danger"
+                        onClick={() => handleCancelDownload(model.model_id)}
+                      >
+                        Cancel
+                      </button>
+                    ) : null}
+                  </div>
+                  {model.local_path ? (
+                    <span className="m3-tonal-pill m3-tonal-ready" title={model.local_path}>
+                      Local PIN OK
+                    </span>
+                  ) : null}
+                </div>
+              </FxSurface3D>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Custom .safetensors LoRA Stacker */}
       <FxSurface3D accent="magenta" intensity="subtle" className="nle-lora-stack-card">
         <div className="nle-card-header">
           <div>
             <p className="nle-eyebrow">Custom LoRA Stacking</p>
-            <h4>LTX-2.5 LoRA Adapter Stack (+ Custom .safetensors)</h4>
+            <h4>LTX-2.5 LoRA Adapter Stack (.safetensors)</h4>
           </div>
+          <span className="m3-tonal-pill m3-tonal-primary">
+            {customLoras.filter((l) => l.enabled).length} / {customLoras.length} Active
+          </span>
         </div>
         <div className="nle-inline-form">
           <input
             type="text"
+            className="m3-hub-input"
             value={loraPathInput}
             onChange={(e) => setLoraPathInput(e.target.value)}
             placeholder="F:\models\loras\custom-detail-v2.safetensors"
             aria-label="Custom LoRA safetensors path"
           />
-          <button type="button" className="nle-chip-btn nle-chip-btn-primary" onClick={handleAddCustomLora}>
+          <button type="button" className="m3-hub-btn m3-hub-btn-primary" onClick={handleAddCustomLora}>
             + Add Custom LoRA
           </button>
         </div>
-        <ul className="nle-lora-list">
+        <ul className="nle-lora-list" aria-label="Custom LoRA stack">
           {customLoras.map((lora, idx) => (
-            <li key={`${lora.path}-${idx}`} className="nle-lora-row">
+            <li key={`${lora.path}-${idx}`} className="m3-lora-row-m3">
               <label className="nle-check-inline">
                 <input
                   type="checkbox"
@@ -591,25 +1131,63 @@ export function ModelHubPanel({
                 />
                 <span>
                   <strong>{lora.name}</strong>
-                  <small>{lora.path}</small>
+                  <small>
+                    {lora.path}
+                    {lora.sha256 ? ` · sha256:${lora.sha256.slice(0, 10)}…` : ''}
+                  </small>
                 </span>
               </label>
-              <label className="nle-slider-inline">
-                <span>Strength {lora.weight.toFixed(2)}</span>
-                <input
-                  type="range"
-                  min={0.2}
-                  max={1.5}
-                  step={0.05}
-                  value={lora.weight}
-                  onChange={(e) => {
-                    const val = Number(e.target.value)
-                    setCustomLoras((prev) =>
-                      prev.map((item, i) => (i === idx ? { ...item, weight: val } : item)),
-                    )
-                  }}
-                />
-              </label>
+
+              <div className="m3-lora-controls">
+                <label className="m3-lora-slider-wrap">
+                  <span>Strength</span>
+                  <span className="m3-tonal-pill m3-tonal-primary">{lora.weight.toFixed(2)}</span>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={1.5}
+                    step={0.05}
+                    value={lora.weight}
+                    aria-label={`Strength for ${lora.name}`}
+                    onChange={(e) => {
+                      const val = Number(e.target.value)
+                      setCustomLoras((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, weight: val } : item)),
+                      )
+                    }}
+                  />
+                </label>
+
+                <button
+                  type="button"
+                  className="m3-lora-icon-btn"
+                  disabled={idx === 0}
+                  aria-label={`Move ${lora.name} up`}
+                  title="Move up"
+                  onClick={() => moveLora(idx, -1)}
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  className="m3-lora-icon-btn"
+                  disabled={idx === customLoras.length - 1}
+                  aria-label={`Move ${lora.name} down`}
+                  title="Move down"
+                  onClick={() => moveLora(idx, 1)}
+                >
+                  ↓
+                </button>
+                <button
+                  type="button"
+                  className="m3-lora-icon-btn m3-lora-icon-btn-remove"
+                  aria-label={`Remove ${lora.name}`}
+                  title="Remove LoRA"
+                  onClick={() => removeLora(idx)}
+                >
+                  ×
+                </button>
+              </div>
             </li>
           ))}
         </ul>
