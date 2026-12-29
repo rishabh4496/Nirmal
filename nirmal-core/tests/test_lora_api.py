@@ -143,7 +143,15 @@ def test_video_scan_waits_for_neMo_gpu_reservation_and_releases_after_failure(
             await asyncio.sleep(0.02)
         assert store.get_job(job.job_id).state is JobState.FAILED
         assert loader_called.is_set() is True
-        assert gate.try_acquire("test:after-scan-failure") is True
+        # The FAILED state is persisted before the worker's finally releases the GPU, so
+        # poll for the release instead of assuming it lands in the same loop turn.
+        released = False
+        for _ in range(100):
+            if gate.try_acquire("test:after-scan-failure"):
+                released = True
+                break
+            await asyncio.sleep(0.01)
+        assert released is True
         assert gate.release("test:after-scan-failure") is True
         await dispatcher.close()
 
