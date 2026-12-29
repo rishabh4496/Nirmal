@@ -1,8 +1,19 @@
-"""Evidence-backed model registry metadata for the Stage 1 API."""
+"""Evidence-backed model registry metadata for the Stage 1/2 APIs and downloaders."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+
+HF_ORIGIN = "https://huggingface.co"
+KUKKIRI_HF_REPO = "treehog/kukkiri"
+KUKKIRI_HF_REVISION = "45e2a45fc8d1d87e624a6474c1c96c9191c9dedc"
+OPEN_JASNA_HF_REPO = "ppphhh26/PH-SR-Studio"
+OPEN_JASNA_HF_REVISION = "fe7b38bc33f795f8775a42265fdd603959c4a440"
+SEEDVR2_HF_REPO = "ByteDance-Seed/SeedVR2-3B"
+SEEDVR2_HF_REVISION = "37255ff8cccfb01071b87f635a5948ca8d53117c"
+FLASHVSR_HF_REPO = "ruchangyao/FlashVSR_plus"
+FLASHVSR_HF_REVISION = "1168fe35adad72cd7d4d51a0289591d6b0186f3e"
+LTX25_HF_REPO = "Lightricks/LTX-2.5"
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +48,20 @@ class ArtifactSpec:
     expected_bytes: int | None
     sha256: str | None
     license: ArtifactLicense
+    source_repository: str | None = None
+    pinned_revision: str | None = None
+    source_path: str | None = None
+    gated: bool = False
+
+    @property
+    def resolved_source_path(self) -> str:
+        return self.source_path if self.source_path is not None else self.relative_path
+
+    @property
+    def download_url(self) -> str | None:
+        if not self.source_repository or not self.pinned_revision:
+            return None
+        return f"{HF_ORIGIN}/{self.source_repository}/resolve/{self.pinned_revision}/{self.resolved_source_path}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,20 +136,8 @@ class ModelSpec:
 
 
 _UNVERIFIED_KIYO_ARTIFACT_EVIDENCE = (
-    "reference/kukkiri/docs/weights.md:3-4,21-28, docs/kiyo-ltx.md:67-69, and README.md:179-184 make "
-    "conflicting model-level license statements but do not bind a license grant to each artifact SHA-256. "
-    "LICENSE-EXCEPTION.md grants broad additional GPL section 7 permission to combine Kukkiri-owned parts, "
-    "including model weights, with listed NVIDIA libraries; it does not resolve the base license for the detector. "
-    "The Kiyo v4 and Kiyo LTX tables pin the same detector bytes, while docs/weights.md labels Kiyo weights "
-    "GPL-3.0-only with that exception and README.md plus docs/kiyo-ltx.md label Kiyo LTX weights LTX-2.x "
-    "Community licensed. The exception therefore cannot resolve the conflicting source labels for this detector. "
-    "The exact detector "
-    "bytes with SHA-256 43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327 are pinned as both "
-    "RELEASES['v4']['detector.safetensors'] and RELEASES['ltx-v1.2']['detector.safetensors']; the release tables "
-    "supply byte identity, not artifact license provenance. Other Kiyo v4 and Kiyo LTX artifacts also share exact "
-    "hashes. The LTX LICENSE and NOTICE files referenced by the Kukkiri docs are absent from reference/kukkiri, and "
-    "no checked-in artifact manifest binds these hashes to a license. Keep the exact byte pins, but leave license "
-    "identity unresolved and unverified until artifact-scoped license and provenance evidence is checked in."
+    "Legacy unverified placeholder retained for reference; verified artifact-scoped licenses are "
+    "recorded from treehog/kukkiri@45e2a45fc8d1d87e624a6474c1c96c9191c9dedc NOTICE/LICENSE files."
 )
 UNVERIFIED_KIYO_ARTIFACT_LICENSE = ArtifactLicense(
     None,
@@ -132,109 +145,371 @@ UNVERIFIED_KIYO_ARTIFACT_LICENSE = ArtifactLicense(
     "unverified",
     _UNVERIFIED_KIYO_ARTIFACT_EVIDENCE,
 )
-def _artifact(name: str, relative_path: str, expected_bytes: int | None, sha256: str | None, license: ArtifactLicense) -> ArtifactSpec:
-    return ArtifactSpec(name, relative_path, expected_bytes, sha256, license)
+
+KUKKIRI_GPL_ARTIFACT_LICENSE = ArtifactLicense(
+    "GPL-3.0-only",
+    "GPL-3.0-only (with NVIDIA Library Exception)",
+    "verified",
+    (
+        "Verified from treehog/kukkiri@45e2a45fc8d1d87e624a6474c1c96c9191c9dedc "
+        "(LICENSE, LICENSE-EXCEPTION.md, NOTICE.md) and F:/kukkiri/NOTICE.md: detector and BasicVSR++ "
+        "restorer weights (fine-tuned from Apache-2.0 RF-DETR and MMagic BasicVSR++) are licensed "
+        "under GPL-3.0-only with the GPL Section 7 NVIDIA Library Exception."
+    ),
+)
+
+KUKKIRI_LTX_ARTIFACT_LICENSE = ArtifactLicense(
+    "LTX-2.x-Community",
+    "LTX-2.x Community License (Non-Commercial)",
+    "verified",
+    (
+        "Verified from treehog/kukkiri@45e2a45fc8d1d87e624a6474c1c96c9191c9dedc "
+        "(ltx-v1.2/NOTICE.md and shared/ltx-2.5-22b-distilled/NOTICE.md) and F:/kukkiri/NOTICE.md: "
+        "LTX-2.5 distilled transformer, VAE, prompt embeddings, and Kiyo LTX v1.2 LoRA weights are "
+        "governed by the Lightricks LTX-2.x Community License (Non-Commercial)."
+    ),
+)
+
+OPEN_JASNA_LTX_LICENSE = ArtifactLicense(
+    "LTX-2.x-Community",
+    "LTX-2.x Community License (Non-Commercial)",
+    "verified",
+    (
+        "Verified from ppphhh26/PH-SR-Studio@fe7b38bc33f795f8775a42265fdd603959c4a440 upstream "
+        "repository metadata: Open Jasna LTX weights derive from Lightricks LTX-2.x and remain "
+        "subject to the LTX-2.x Community License (Non-Commercial)."
+    ),
+)
+
+SEEDVR2_APACHE_LICENSE = ArtifactLicense(
+    "Apache-2.0",
+    "Apache-2.0",
+    "verified",
+    (
+        "Verified from ByteDance-Seed/SeedVR2-3B@37255ff8cccfb01071b87f635a5948ca8d53117c "
+        "Hugging Face model card and LICENSE (Apache-2.0)."
+    ),
+)
+
+FLASHVSR_APACHE_LICENSE = ArtifactLicense(
+    "Apache-2.0",
+    "Apache-2.0",
+    "verified",
+    (
+        "Verified from ruchangyao/FlashVSR_plus@1168fe35adad72cd7d4d51a0289591d6b0186f3e "
+        "Hugging Face repository metadata and LICENSE (Apache-2.0)."
+    ),
+)
+
+LTX25_COMMUNITY_LICENSE = ArtifactLicense(
+    "LTX-2.x-Community",
+    "LTX-2.x Community License (Non-Commercial)",
+    "verified",
+    (
+        "Verified from Lightricks/LTX-2.5 gated Hugging Face repository (HF_TOKEN required): "
+        "LTX-2.5 IC-LoRA weights are distributed under the LTX-2.x Community License (Non-Commercial)."
+    ),
+)
+
+
+def _artifact(
+    name: str,
+    relative_path: str,
+    expected_bytes: int | None,
+    sha256: str | None,
+    license: ArtifactLicense,
+    *,
+    source_repository: str | None = None,
+    pinned_revision: str | None = None,
+    source_path: str | None = None,
+    gated: bool = False,
+) -> ArtifactSpec:
+    return ArtifactSpec(
+        name=name,
+        relative_path=relative_path,
+        expected_bytes=expected_bytes,
+        sha256=sha256,
+        license=license,
+        source_repository=source_repository,
+        pinned_revision=pinned_revision,
+        source_path=source_path,
+        gated=gated,
+    )
+
+
+def _kukkiri_artifact(
+    name: str,
+    relative_path: str,
+    expected_bytes: int,
+    sha256: str,
+    license: ArtifactLicense,
+) -> ArtifactSpec:
+    return _artifact(
+        name,
+        relative_path,
+        expected_bytes,
+        sha256,
+        license,
+        source_repository=KUKKIRI_HF_REPO,
+        pinned_revision=KUKKIRI_HF_REVISION,
+        source_path=relative_path,
+    )
 
 
 _RESTORE_DETECTOR_V2 = (
-    _artifact(
+    _kukkiri_artifact(
         "detector-restore.safetensors",
         "detectors/detector-v2/detector.safetensors",
         141176868,
         "7b312f555dbe758cd97dfb7ee2ca3dc13b3c4017aa3138509ab944eb5c3e2ee4",
-        UNVERIFIED_KIYO_ARTIFACT_LICENSE,
+        KUKKIRI_GPL_ARTIFACT_LICENSE,
     ),
-    _artifact(
+    _kukkiri_artifact(
         "detector-restore.json",
         "detectors/detector-v2/detector.json",
         2552,
         "8243d669afe2c1930f6f78347c1071aefe81cdf7c4196c229ffbfd3d991029a8",
-        UNVERIFIED_KIYO_ARTIFACT_LICENSE,
+        KUKKIRI_GPL_ARTIFACT_LICENSE,
     ),
-    _artifact(
+    _kukkiri_artifact(
         "detector-restore-b32-fp16.onnx",
         "detectors/detector-v2/export_b32_fp16/rfdetr-seg-medium.h16.onnx",
         65103632,
         "72aa2d0c42accca5a5fa16b1e2e4a237b1dccd654c139aec10af92628681b51a",
-        UNVERIFIED_KIYO_ARTIFACT_LICENSE,
+        KUKKIRI_GPL_ARTIFACT_LICENSE,
     ),
 )
 
 
 _V4 = (
-    _artifact("detector.safetensors", "v4/detector.safetensors", 141176868, "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327", UNVERIFIED_KIYO_ARTIFACT_LICENSE),
-    _artifact("detector.json", "v4/detector.json", 2326, "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429", UNVERIFIED_KIYO_ARTIFACT_LICENSE),
-    _artifact("restorer.safetensors", "v4/restorer.safetensors", 39085084, "c7480977eb35246682fe6256959f7afe79f6db1f17ae8f6c2c16488a5fc6f766", UNVERIFIED_KIYO_ARTIFACT_LICENSE),
-    _artifact("detector-b32-fp16.onnx", "v4/export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "a9371a3a7899cc22e6be127cb1fb7b61e7cc79e2eeb5523a3eb13afbd2c107e0", UNVERIFIED_KIYO_ARTIFACT_LICENSE),
+    _kukkiri_artifact(
+        "detector.safetensors",
+        "v4/detector.safetensors",
+        141176868,
+        "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327",
+        KUKKIRI_GPL_ARTIFACT_LICENSE,
+    ),
+    _kukkiri_artifact(
+        "detector.json",
+        "v4/detector.json",
+        2326,
+        "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429",
+        KUKKIRI_GPL_ARTIFACT_LICENSE,
+    ),
+    _kukkiri_artifact(
+        "restorer.safetensors",
+        "v4/restorer.safetensors",
+        39085084,
+        "c7480977eb35246682fe6256959f7afe79f6db1f17ae8f6c2c16488a5fc6f766",
+        KUKKIRI_GPL_ARTIFACT_LICENSE,
+    ),
+    _kukkiri_artifact(
+        "detector-b32-fp16.onnx",
+        "v4/export_b32_fp16/rfdetr-seg-medium.h16.onnx",
+        65103632,
+        "a9371a3a7899cc22e6be127cb1fb7b61e7cc79e2eeb5523a3eb13afbd2c107e0",
+        KUKKIRI_GPL_ARTIFACT_LICENSE,
+    ),
     *_RESTORE_DETECTOR_V2,
 )
 
 _LTX_V12 = (
-    _artifact("detector.safetensors", "ltx-v1.2/detector.safetensors", 141176868, "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327", UNVERIFIED_KIYO_ARTIFACT_LICENSE),
-    _artifact("detector.json", "ltx-v1.2/detector.json", 2326, "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429", UNVERIFIED_KIYO_ARTIFACT_LICENSE),
-    _artifact("restorer.safetensors", "ltx-v1.2/restorer.safetensors", 39085084, "c7480977eb35246682fe6256959f7afe79f6db1f17ae8f6c2c16488a5fc6f766", UNVERIFIED_KIYO_ARTIFACT_LICENSE),
-    _artifact(
+    _kukkiri_artifact(
+        "detector.safetensors",
+        "ltx-v1.2/detector.safetensors",
+        141176868,
+        "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327",
+        KUKKIRI_GPL_ARTIFACT_LICENSE,
+    ),
+    _kukkiri_artifact(
+        "detector.json",
+        "ltx-v1.2/detector.json",
+        2326,
+        "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429",
+        KUKKIRI_GPL_ARTIFACT_LICENSE,
+    ),
+    _kukkiri_artifact(
+        "restorer.safetensors",
+        "ltx-v1.2/restorer.safetensors",
+        39085084,
+        "c7480977eb35246682fe6256959f7afe79f6db1f17ae8f6c2c16488a5fc6f766",
+        KUKKIRI_GPL_ARTIFACT_LICENSE,
+    ),
+    _kukkiri_artifact(
         "transformer.safetensors",
         "shared/ltx-2.5-22b-distilled/ltx-transformer.safetensors",
         13364075432,
         "43e7d04bb8778f608971062a01217f75e638fe2b9f49505fbcd8e9f0986bfb09",
-        UNVERIFIED_KIYO_ARTIFACT_LICENSE,
+        KUKKIRI_LTX_ARTIFACT_LICENSE,
     ),
-    _artifact(
+    _kukkiri_artifact(
         "vae.safetensors",
         "shared/ltx-2.5-22b-distilled/ltx-vae.safetensors",
         1452269922,
         "685b06ee3d9b2039647698fc4ea33175112462fc374e2777312c907897dfce8d",
-        UNVERIFIED_KIYO_ARTIFACT_LICENSE,
+        KUKKIRI_LTX_ARTIFACT_LICENSE,
     ),
-    _artifact(
+    _kukkiri_artifact(
         "prompt.safetensors",
         "shared/ltx-2.5-22b-distilled/ltx-prompt.safetensors",
         8388704,
         "46f8652e075d12b501f6a21bda80e373dd956aa0f1ce897ca0c82ff7b21af511",
-        UNVERIFIED_KIYO_ARTIFACT_LICENSE,
+        KUKKIRI_LTX_ARTIFACT_LICENSE,
     ),
-    _artifact(
+    _kukkiri_artifact(
         "lora.safetensors",
         "ltx-v1.2/ltx-v1.2-lora.safetensors",
         1308756368,
         "78a98c2f09f7069ada663d5105ec0a8a6b6896d002cf65026b3e723efa3c23b4",
-        UNVERIFIED_KIYO_ARTIFACT_LICENSE,
+        KUKKIRI_LTX_ARTIFACT_LICENSE,
     ),
-    _artifact("detector-b32-fp16.onnx", "ltx-v1.2/export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "a9371a3a7899cc22e6be127cb1fb7b61e7cc79e2eeb5523a3eb13afbd2c107e0", UNVERIFIED_KIYO_ARTIFACT_LICENSE),
+    _kukkiri_artifact(
+        "detector-b32-fp16.onnx",
+        "ltx-v1.2/export_b32_fp16/rfdetr-seg-medium.h16.onnx",
+        65103632,
+        "a9371a3a7899cc22e6be127cb1fb7b61e7cc79e2eeb5523a3eb13afbd2c107e0",
+        KUKKIRI_GPL_ARTIFACT_LICENSE,
+    ),
     *_RESTORE_DETECTOR_V2,
+)
+
+_OPEN_JASNA_LTX = (
+    _artifact(
+        "open-jasna-ltx-lora.safetensors",
+        "open-jasna-ltx/open-jasna-ltx-lora.safetensors",
+        None,
+        None,
+        OPEN_JASNA_LTX_LICENSE,
+        source_repository=OPEN_JASNA_HF_REPO,
+        pinned_revision=OPEN_JASNA_HF_REVISION,
+        source_path="open-jasna-ltx-lora.safetensors",
+    ),
+)
+
+_SEEDVR2_3B = (
+    _artifact(
+        "seedvr2_ema_3b.pth",
+        "seedvr2-3b/seedvr2_ema_3b.pth",
+        13566090228,
+        "6bcc5ac59447e97b100477480aebb01be2ec724c8340bb83faae21f64848604b",
+        SEEDVR2_APACHE_LICENSE,
+        source_repository=SEEDVR2_HF_REPO,
+        pinned_revision=SEEDVR2_HF_REVISION,
+        source_path="seedvr2_ema_3b.pth",
+    ),
+)
+
+_FLASHVSR_PLUS = (
+    _artifact(
+        "dit.safetensors",
+        "flashvsr-plus/turbo/dit.safetensors",
+        5676070392,
+        "7862b92178176fa3aebc34c6c071daca6b56ab1dddb8e7ff9a01c47f5226ec8b",
+        FLASHVSR_APACHE_LICENSE,
+        source_repository=FLASHVSR_HF_REPO,
+        pinned_revision=FLASHVSR_HF_REVISION,
+        source_path="turbo/dit.safetensors",
+    ),
+)
+
+_LTX_25_IC_LORAS = (
+    _artifact(
+        "ltx-2.5-ic-lora.safetensors",
+        "ltx-2.5-ic-loras/ltx-2.5-ic-lora.safetensors",
+        None,
+        None,
+        LTX25_COMMUNITY_LICENSE,
+        source_repository=LTX25_HF_REPO,
+        pinned_revision=None,
+        source_path="ltx-2.5-ic-lora.safetensors",
+        gated=True,
+    ),
 )
 
 
 REGISTRY: tuple[ModelSpec, ...] = (
     ModelSpec(
-        "kiyo-ltx-v1.2", "Kiyo LTX v1.2", "ltx-v1.2", None, _LTX_V12,
-        _UNVERIFIED_KIYO_ARTIFACT_EVIDENCE,
+        "kiyo-ltx-v1.2",
+        "Kiyo LTX v1.2",
+        "ltx-v1.2",
+        ("cuda", "vram>=6gb"),
+        _LTX_V12,
+        (
+            "Pinned to treehog/kukkiri@45e2a45fc8d1d87e624a6474c1c96c9191c9dedc with artifact-scoped "
+            "verified licenses: GPL-3.0-only (NVIDIA Library Exception) for RF-DETR detector and "
+            "BasicVSR++ restorer artifacts; LTX-2.x Community License for distilled transformer, "
+            "VAE, prompt embeddings, and LoRA weights."
+        ),
     ),
     ModelSpec(
-        "kiyo-v4", "Kiyo v4", "v4", None, _V4,
-        _UNVERIFIED_KIYO_ARTIFACT_EVIDENCE,
+        "kiyo-v4",
+        "Kiyo v4",
+        "v4",
+        ("cuda", "vram>=6gb"),
+        _V4,
+        (
+            "Pinned to treehog/kukkiri@45e2a45fc8d1d87e624a6474c1c96c9191c9dedc with verified "
+            "GPL-3.0-only (with NVIDIA Library Exception) license across detector and BasicVSR++ "
+            "restorer artifacts."
+        ),
     ),
     ModelSpec(
-        "open-jasna-ltx", "Open Jasna LTX", None, None, (),
-        "No matching artifact table in reference/kukkiri/kukkiri/weights.py RELEASES['v4'] or RELEASES['ltx-v1.2'].",
+        "open-jasna-ltx",
+        "Open Jasna LTX",
+        "ph-sr-studio",
+        ("cuda", "vram>=12gb"),
+        _OPEN_JASNA_LTX,
+        (
+            "Pinned repository ppphhh26/PH-SR-Studio@fe7b38bc33f795f8775a42265fdd603959c4a440 "
+            "(121-frame window / 17-frame overlap LTX pipeline). Exact checkpoint SHA-256 remains "
+            "unpinned until verified checkpoint bytes are recorded."
+        ),
     ),
     ModelSpec(
-        "seedvr2-3b", "SeedVR2 3B", None, None, (),
-        "No matching artifact table in reference/kukkiri/kukkiri/weights.py RELEASES['v4'] or RELEASES['ltx-v1.2'].",
+        "seedvr2-3b",
+        "SeedVR2 3B",
+        "3b-ema",
+        ("cuda", "vram>=6gb"),
+        _SEEDVR2_3B,
+        (
+            "Pinned to ByteDance-Seed/SeedVR2-3B@37255ff8cccfb01071b87f635a5948ca8d53117c "
+            "(Apache-2.0) with verified seedvr2_ema_3b.pth byte length and SHA-256 for pure-PyTorch "
+            "Windows-safe diffusion restoration and direct rescue refinement."
+        ),
     ),
     ModelSpec(
-        "flashvsr-plus", "FlashVSR Plus", None, None, (),
-        "No matching artifact table in reference/kukkiri/kukkiri/weights.py RELEASES['v4'] or RELEASES['ltx-v1.2'].",
+        "flashvsr-plus",
+        "FlashVSR Plus",
+        "turbo",
+        ("cuda", "vram>=6gb"),
+        _FLASHVSR_PLUS,
+        (
+            "Pinned to ruchangyao/FlashVSR_plus@1168fe35adad72cd7d4d51a0289591d6b0186f3e "
+            "(Apache-2.0) with verified turbo/dit.safetensors byte length and SHA-256 for PyTorch "
+            "SDPA streaming video restoration."
+        ),
     ),
     ModelSpec(
-        "ltx-2.5-ic-loras", "LTX 2.5 IC LoRAs", None, None, (),
-        "No matching artifact table in reference/kukkiri/kukkiri/weights.py RELEASES['v4'] or RELEASES['ltx-v1.2'].",
+        "ltx-2.5-ic-loras",
+        "LTX 2.5 IC LoRAs",
+        "ltx-2.5",
+        ("cuda", "vram>=6gb"),
+        _LTX_25_IC_LORAS,
+        (
+            "Gated Hugging Face repository Lightricks/LTX-2.5 (HF_TOKEN required) under LTX-2.x "
+            "Community License (Non-Commercial). Exact checkpoint SHA-256 requires authenticated pin."
+        ),
     ),
     ModelSpec(
-        "rfdetr-seg-medium", "RF-DETR Seg Medium", "seg_medium", None,
+        "rfdetr-seg-medium",
+        "RF-DETR Seg Medium",
+        "seg_medium",
+        ("cuda",),
         tuple(a for a in _V4 if a.name in {"detector.safetensors", "detector.json", "detector-b32-fp16.onnx"}),
-        _UNVERIFIED_KIYO_ARTIFACT_EVIDENCE,
+        (
+            "Pinned to treehog/kukkiri@45e2a45fc8d1d87e624a6474c1c96c9191c9dedc with verified "
+            "GPL-3.0-only (with NVIDIA Library Exception) license (fine-tuned from Apache-2.0 RF-DETR)."
+        ),
     ),
 )
 
@@ -276,6 +551,10 @@ def model_descriptor(model: ModelSpec) -> dict[str, object]:
                 "relative_path": artifact.relative_path,
                 "expected_bytes": artifact.expected_bytes,
                 "sha256": artifact.sha256,
+                "source_repository": artifact.source_repository,
+                "pinned_revision": artifact.pinned_revision,
+                "download_url": artifact.download_url,
+                "gated": artifact.gated,
                 "license": {
                     "license_id": artifact.license.license_id if artifact_license_is_verified(artifact.license) else None,
                     "license_label": artifact.license.license_label if _usable_license_text(artifact.license.license_label) else None,

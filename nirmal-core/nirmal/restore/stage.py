@@ -30,6 +30,18 @@ from nirmal.engines.ltx_protocol import (
     LtxWorkerUnavailableError,
 )
 from nirmal.engines.ltx_worker import LtxRestorationResult, LtxWorkerClient
+from nirmal.engines.prior_demosaic_rescue import (
+    DEFAULT_GUIDED_REANCHOR_STRENGTH,
+    DEFAULT_REANCHOR_BLOCK_SIZE,
+    PriorDemosaicRescueConfig,
+    PriorDemosaicRescueError,
+    PriorDemosaicRescueMode,
+    PriorDemosaicRescueUnavailableError,
+    apply_guided_reanchor_grid,
+    match_source_luminance_and_grain,
+    normalize_rescue_mode,
+    run_direct_diffusion_refine,
+)
 
 from .decode import DecodeRangeError, iter_frame_range, probe_video_stream
 from .roi import (
@@ -307,6 +319,93 @@ def _finalize_frame(
     return out
 
 
+DEFAULT_TAIL_REFLECT_PAD_FRAMES = 8
+
+
+def _reflect_tail_indices(length: int, pad_frames: int) -> list[int]:
+    """Deterministic C0-continuous bounce indices for reflecting ``pad_frames`` off the tail."""
+    if pad_frames <= 0:
+        return []
+    if length <= 1:
+        return [0] * pad_frames
+    period = 2 * (length - 1)
+    indices: list[int] = []
+    for k in range(1, pad_frames + 1):
+        pos = (length - 1 + k) % period
+        indices.append(pos if pos < length else period - pos)
+    return indices
+
+
+def reflect_pad_crop_stack(crop_stack: Any, pad_frames: int) -> Any:
+    """Append ``pad_frames`` reflected tail frames to an ``(N, H, W, 3)`` crop stack.
+
+    Prevents end-of-span LTX temporal VAE/transformer quality drop on the final
+    1-2 frames of a continuous span. Never mutates ``crop_stack``.
+    """
+    if isinstance(pad_frames, bool) or not isinstance(pad_frames, int) or pad_frames < 0:
+        raise RestoreContractError("tail_reflect_pad_frames must be a non-negative integer")
+    np = _require_numpy()
+    if crop_stack.ndim != 4 or crop_stack.shape[3] != 3:
+        raise RestoreContractError(f"crop_stack must have shape (N, H, W, 3), got {crop_stack.shape}")
+    if pad_frames == 0 or crop_stack.shape[0] == 0:
+        return crop_stack
+    tail_indices = _reflect_tail_indices(int(crop_stack.shape[0]), pad_frames)
+    tail = crop_stack[tail_indices]
+    return np.ascontiguousarray(np.concatenate([crop_stack, tail], axis=0), dtype=np.uint8)
+
+
+def trim_reflect_padded_stack(restored_stack: Any, original_frame_count: int) -> Any:
+    """Trim reflected tail frames after restoration so output frame count matches the original window."""
+    if isinstance(original_frame_count, bool) or not isinstance(original_frame_count, int) or original_frame_count < 1:
+        raise RestoreContractError("original_frame_count must be a positive integer")
+    np = _require_numpy()
+    if restored_stack.ndim != 4 or restored_stack.shape[0] < original_frame_count:
+        raise RestoreContractError(
+            f"restored_stack frame count {getattr(restored_stack, 'shape', None)} is smaller than {original_frame_count}"
+        )
+    return np.ascontiguousarray(restored_stack[:original_frame_count], dtype=np.uint8)
+
+
+def _max_tail_pad_for_bounds(
+    frame_count: int,
+    height: int,
+    width: int,
+    requested_pad: int,
+    bounds: LtxBounds,
+) -> int:
+    if requested_pad <= 0:
+        return 0
+    frame_bytes = max(1, height * width * 3)
+    max_by_frames = max(0, bounds.max_frames - frame_count)
+    max_by_bytes = max(0, (bounds.max_tensor_bytes // frame_bytes) - frame_count)
+    return min(requested_pad, max_by_frames, max_by_bytes)
+
+
+def _window_roi_masks(
+    np: Any,
+    window_indices: list[int],
+    crop_rect: CropRect,
+    frame_rois: dict[int, tuple[tuple[CropRect, ...], tuple[Any, ...]]],
+    *,
+    frame_width: int,
+    frame_height: int,
+    feather_px: int,
+) -> Any:
+    masks = []
+    for fi in window_indices:
+        boxes, polys = frame_rois[fi]
+        alpha = build_feather_mask(
+            crop_rect,
+            boxes,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            feather_px=feather_px,
+            polygons=polys,
+        )
+        masks.append(alpha[..., 0])
+    return np.ascontiguousarray(np.stack(masks, axis=0), dtype=np.float32)
+
+
 def restore_span(
     *,
     job_id: str,
@@ -321,6 +420,13 @@ def restore_span(
     cancel_event: threading.Event | None = None,
     cancel_check: Callable[[], bool] | None = None,
     checkpoint_callback: Callable[[RestoreCheckpoint], None] | None = None,
+    tail_reflect_pad_frames: int | None = None,
+    rescue_mode: str | PriorDemosaicRescueMode | None = None,
+    rescue_strength: float = DEFAULT_GUIDED_REANCHOR_STRENGTH,
+    rescue_block_size: int = DEFAULT_REANCHOR_BLOCK_SIZE,
+    direct_refine_engine: Any = None,
+    polisher_engine: Any = None,
+    hardware_profile: Any = None,
 ) -> SpanRestoreResult:
     """Restore one ``SpanRecord`` via bounded decode, isolated LTX worker, and feathered compositing."""
     if span.kind is SpanKind.CLEAN_PASSTHROUGH:
@@ -466,41 +572,171 @@ def restore_span(
             error_message="Span has no usable ROI evidence intersecting source frame bounds.",
         )
 
-    availability = worker.check_availability(adapter_path=config.adapter_path)
-    if not availability.available:
-        err_code = availability.code or LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value
-        err_msg = availability.reason or "LTX restoration runtime or weights are unavailable."
-        _emit_checkpoint(
-            checkpoint_callback,
-            RestoreCheckpoint(
-                job_id=job_id,
-                span_id=span.span_id,
-                window_index=0,
-                window_count=0,
-                start_frame=span.start_frame,
-                end_frame=span.end_frame,
-                last_completed_frame=span.start_frame - 1,
-                phase="span_failed",
-                status=RestoreSpanStatus.UNAVAILABLE,
-            ),
-        )
+    effective_tail_pad = (
+        getattr(config, "tail_reflect_pad_frames", DEFAULT_TAIL_REFLECT_PAD_FRAMES)
+        if tail_reflect_pad_frames is None
+        else tail_reflect_pad_frames
+    )
+    if isinstance(effective_tail_pad, bool) or not isinstance(effective_tail_pad, int) or effective_tail_pad < 0:
         return SpanRestoreResult(
             span_id=span.span_id,
             kind=span.kind,
-            status=RestoreSpanStatus.UNAVAILABLE,
+            status=RestoreSpanStatus.FAILED,
             start_frame=span.start_frame,
             end_frame=span.end_frame,
             inference_calls=0,
             frames_processed=0,
             windows_completed=0,
             window_count=0,
-            error_code=err_code,
-            error_message=err_msg,
-            runtime={
-                "weights_dir": availability.weights_dir,
-                "missing_weights": list(availability.missing_weights),
-            },
+            error_code="restore_contract_error",
+            error_message="tail_reflect_pad_frames must be a non-negative integer.",
         )
+
+    active_rescue_mode: PriorDemosaicRescueMode | None = None
+    if span.kind is SpanKind.PRIOR_DEMOSAIC_RESCUE:
+        try:
+            active_rescue_mode = normalize_rescue_mode(
+                rescue_mode if rescue_mode is not None else PriorDemosaicRescueMode.GUIDED_REANCHOR_LTX
+            )
+        except PriorDemosaicRescueError as exc:
+            return SpanRestoreResult(
+                span_id=span.span_id,
+                kind=span.kind,
+                status=RestoreSpanStatus.FAILED,
+                start_frame=span.start_frame,
+                end_frame=span.end_frame,
+                inference_calls=0,
+                frames_processed=0,
+                windows_completed=0,
+                window_count=0,
+                error_code=exc.code,
+                error_message=exc.message,
+            )
+
+    if active_rescue_mode is PriorDemosaicRescueMode.DIRECT_DIFFUSION_REFINE:
+        if direct_refine_engine is None:
+            _emit_checkpoint(
+                checkpoint_callback,
+                RestoreCheckpoint(
+                    job_id=job_id,
+                    span_id=span.span_id,
+                    window_index=0,
+                    window_count=0,
+                    start_frame=span.start_frame,
+                    end_frame=span.end_frame,
+                    last_completed_frame=span.start_frame - 1,
+                    phase="span_failed",
+                    status=RestoreSpanStatus.UNAVAILABLE,
+                ),
+            )
+            return SpanRestoreResult(
+                span_id=span.span_id,
+                kind=span.kind,
+                status=RestoreSpanStatus.UNAVAILABLE,
+                start_frame=span.start_frame,
+                end_frame=span.end_frame,
+                inference_calls=0,
+                frames_processed=0,
+                windows_completed=0,
+                window_count=0,
+                error_code="rescue_engine_unavailable",
+                error_message="direct_diffusion_refine requires a SeedVR2-3B or LTX-2.5 IC-LoRA engine adapter.",
+            )
+        direct_avail = direct_refine_engine.check_availability(adapter_path=config.adapter_path)
+        if not direct_avail.available:
+            _emit_checkpoint(
+                checkpoint_callback,
+                RestoreCheckpoint(
+                    job_id=job_id,
+                    span_id=span.span_id,
+                    window_index=0,
+                    window_count=0,
+                    start_frame=span.start_frame,
+                    end_frame=span.end_frame,
+                    last_completed_frame=span.start_frame - 1,
+                    phase="span_failed",
+                    status=RestoreSpanStatus.UNAVAILABLE,
+                ),
+            )
+            return SpanRestoreResult(
+                span_id=span.span_id,
+                kind=span.kind,
+                status=RestoreSpanStatus.UNAVAILABLE,
+                start_frame=span.start_frame,
+                end_frame=span.end_frame,
+                inference_calls=0,
+                frames_processed=0,
+                windows_completed=0,
+                window_count=0,
+                error_code=direct_avail.code or "rescue_engine_unavailable",
+                error_message=direct_avail.reason or "Direct diffusion rescue engine is unavailable.",
+            )
+    else:
+        availability = worker.check_availability(adapter_path=config.adapter_path)
+        if not availability.available:
+            err_code = availability.code or LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value
+            err_msg = availability.reason or "LTX restoration runtime or weights are unavailable."
+            _emit_checkpoint(
+                checkpoint_callback,
+                RestoreCheckpoint(
+                    job_id=job_id,
+                    span_id=span.span_id,
+                    window_index=0,
+                    window_count=0,
+                    start_frame=span.start_frame,
+                    end_frame=span.end_frame,
+                    last_completed_frame=span.start_frame - 1,
+                    phase="span_failed",
+                    status=RestoreSpanStatus.UNAVAILABLE,
+                ),
+            )
+            return SpanRestoreResult(
+                span_id=span.span_id,
+                kind=span.kind,
+                status=RestoreSpanStatus.UNAVAILABLE,
+                start_frame=span.start_frame,
+                end_frame=span.end_frame,
+                inference_calls=0,
+                frames_processed=0,
+                windows_completed=0,
+                window_count=0,
+                error_code=err_code,
+                error_message=err_msg,
+                runtime={
+                    "weights_dir": availability.weights_dir,
+                    "missing_weights": list(availability.missing_weights),
+                },
+            )
+        if active_rescue_mode is PriorDemosaicRescueMode.MAX_PHOTOREALISM_TWO_STAGE:
+            if polisher_engine is None:
+                return SpanRestoreResult(
+                    span_id=span.span_id,
+                    kind=span.kind,
+                    status=RestoreSpanStatus.UNAVAILABLE,
+                    start_frame=span.start_frame,
+                    end_frame=span.end_frame,
+                    inference_calls=0,
+                    frames_processed=0,
+                    windows_completed=0,
+                    window_count=0,
+                    error_code="rescue_engine_unavailable",
+                    error_message="max_photorealism_two_stage requires a polisher engine adapter.",
+                )
+            polish_avail = polisher_engine.check_availability()
+            if not polish_avail.available:
+                return SpanRestoreResult(
+                    span_id=span.span_id,
+                    kind=span.kind,
+                    status=RestoreSpanStatus.UNAVAILABLE,
+                    start_frame=span.start_frame,
+                    end_frame=span.end_frame,
+                    inference_calls=0,
+                    frames_processed=0,
+                    windows_completed=0,
+                    window_count=0,
+                    error_code=polish_avail.code or "rescue_engine_unavailable",
+                    error_message=polish_avail.reason or "Stage B polisher engine is unavailable.",
+                )
 
     windows = plan_temporal_windows(
         span.start_frame,
@@ -646,34 +882,153 @@ def restore_span(
                     )
 
                 inference_calls += 1
-                worker_result = worker.restore(
-                    crop_stack,
-                    crops_shape=expected_shape,
-                    crops_dtype="uint8",
-                    input_color_order="RGB",
-                    lead=lead_stack,
-                    lead_shape=tuple(lead_stack.shape) if lead_stack is not None else None,
-                    lead_dtype="uint8" if lead_stack is not None else None,
-                    lead_color_order="RGB" if lead_stack is not None else None,
-                    output_color_order="RGB",
-                    strength=config.strength,
-                    adapter_path=config.adapter_path,
-                    resident_blocks=config.resident_blocks,
-                    map_blocks=config.map_blocks,
-                    low_memory=config.low_memory,
-                    timeout_seconds=config.timeout_seconds,
-                    cancel_event=cancel_event,
-                )
+                if active_rescue_mode is PriorDemosaicRescueMode.DIRECT_DIFFUSION_REFINE:
+                    roi_masks = _window_roi_masks(
+                        np,
+                        window_indices,
+                        crop_rect,
+                        frame_rois,
+                        frame_width=frame_width,
+                        frame_height=frame_height,
+                        feather_px=config.feather_px,
+                    )
+                    rescue_res = run_direct_diffusion_refine(
+                        crop_stack,
+                        roi_masks,
+                        engine=direct_refine_engine,
+                        strength=config.strength,
+                        lead=lead_stack,
+                        adapter_path=config.adapter_path,
+                        hardware_profile=hardware_profile,
+                        cancel_event=cancel_event,
+                    )
+                    restored_stack = rescue_res.crops
+                    req_id = rescue_res.request_ids[-1] if rescue_res.request_ids else f"direct-{window.window_index}"
+                    out_sha = rescue_res.sha256s[-1] if rescue_res.sha256s else hashlib.sha256(restored_stack.tobytes()).hexdigest()
+                    window_rects.append(crop_rect)
+                    request_ids.append(req_id)
+                    output_sha256s.append(out_sha)
+                    last_runtime = {
+                        "rescue_mode": active_rescue_mode.value,
+                        "engine_id": rescue_res.engine_id,
+                        "tail_reflect_pad_frames": 0,
+                        **rescue_res.diagnostics,
+                    }
+                else:
+                    worker_input_stack = crop_stack
+                    call_strength = config.strength
+                    roi_masks_for_rescue = None
 
-                restored_stack = validate_worker_result(
-                    worker_result,
-                    expected_shape=expected_shape,
-                    expected_color_order="RGB",
-                )
-                window_rects.append(crop_rect)
-                request_ids.append(worker_result.request_id)
-                output_sha256s.append(worker_result.sha256.lower())
-                last_runtime = dict(worker_result.runtime)
+                    if active_rescue_mode in {
+                        PriorDemosaicRescueMode.GUIDED_REANCHOR_LTX,
+                        PriorDemosaicRescueMode.MAX_PHOTOREALISM_TWO_STAGE,
+                    }:
+                        roi_masks_for_rescue = _window_roi_masks(
+                            np,
+                            window_indices,
+                            crop_rect,
+                            frame_rois,
+                            frame_width=frame_width,
+                            frame_height=frame_height,
+                            feather_px=config.feather_px,
+                        )
+                        elevated_strength = min(1.40, max(float(config.strength), float(rescue_strength)))
+                        reanchor = apply_guided_reanchor_grid(
+                            crop_stack,
+                            roi_masks_for_rescue,
+                            block_size=rescue_block_size,
+                            strength=elevated_strength,
+                        )
+                        worker_input_stack = reanchor.anchored_crops
+                        call_strength = reanchor.effective_strength
+
+                    applied_tail_pad = 0
+                    if not window.has_child and effective_tail_pad > 0:
+                        applied_tail_pad = _max_tail_pad_for_bounds(
+                            len(window_indices),
+                            crop_rect.height,
+                            crop_rect.width,
+                            effective_tail_pad,
+                            bounds,
+                        )
+                        if applied_tail_pad > 0:
+                            worker_input_stack = reflect_pad_crop_stack(worker_input_stack, applied_tail_pad)
+
+                    padded_shape = tuple(int(d) for d in worker_input_stack.shape)
+                    _validate_tensor_bounds(padded_shape, bounds, label="crops")
+
+                    worker_result = worker.restore(
+                        worker_input_stack,
+                        crops_shape=padded_shape,
+                        crops_dtype="uint8",
+                        input_color_order="RGB",
+                        lead=lead_stack,
+                        lead_shape=tuple(lead_stack.shape) if lead_stack is not None else None,
+                        lead_dtype="uint8" if lead_stack is not None else None,
+                        lead_color_order="RGB" if lead_stack is not None else None,
+                        output_color_order="RGB",
+                        strength=call_strength,
+                        adapter_path=config.adapter_path,
+                        resident_blocks=config.resident_blocks,
+                        map_blocks=config.map_blocks,
+                        low_memory=config.low_memory,
+                        timeout_seconds=config.timeout_seconds,
+                        cancel_event=cancel_event,
+                    )
+
+                    restored_padded = validate_worker_result(
+                        worker_result,
+                        expected_shape=padded_shape,
+                        expected_color_order="RGB",
+                    )
+                    restored_stack = (
+                        trim_reflect_padded_stack(restored_padded, len(window_indices))
+                        if applied_tail_pad > 0
+                        else restored_padded
+                    )
+
+                    req_id = worker_result.request_id
+                    out_sha = worker_result.sha256.lower()
+                    extra_runtime: dict[str, Any] = {
+                        **dict(worker_result.runtime),
+                        "tail_reflect_pad_frames": applied_tail_pad,
+                    }
+                    if active_rescue_mode is not None:
+                        extra_runtime["rescue_mode"] = active_rescue_mode.value
+                        extra_runtime["rescue_strength"] = call_strength
+
+                    if (
+                        active_rescue_mode is PriorDemosaicRescueMode.MAX_PHOTOREALISM_TWO_STAGE
+                        and polisher_engine is not None
+                        and roi_masks_for_rescue is not None
+                    ):
+                        from nirmal.engines.multi_model import EngineExecutionRequest, release_gpu_memory
+                        from nirmal.engines.prior_demosaic_rescue import _resize_stack_to_hw
+
+                        release_gpu_memory()
+                        polish_res = polisher_engine.restore(
+                            EngineExecutionRequest(
+                                crops=restored_stack,
+                                strength=1.0,
+                                hardware_profile=hardware_profile,
+                                cancel_event=cancel_event,
+                            )
+                        )
+                        polished = polish_res.frames
+                        if polished.shape[1:3] != (crop_rect.height, crop_rect.width):
+                            polished = _resize_stack_to_hw(np, polished, crop_rect.height, crop_rect.width)
+                        restored_stack = match_source_luminance_and_grain(
+                            crop_stack,
+                            polished,
+                            roi_masks_for_rescue,
+                        )
+                        out_sha = hashlib.sha256(restored_stack.tobytes()).hexdigest()
+                        extra_runtime["polisher_engine_id"] = polish_res.model_id
+
+                    window_rects.append(crop_rect)
+                    request_ids.append(req_id)
+                    output_sha256s.append(out_sha)
+                    last_runtime = extra_runtime
 
                 weights = seam_blend_weights(window, seam_overlap_frames=config.seam_overlap_frames)
                 next_window_start = (
@@ -702,8 +1057,8 @@ def restore_span(
                         last_completed_frame=last_completed_frame,
                         phase="window_completed",
                         status=None,
-                        worker_request_id=worker_result.request_id,
-                        worker_output_sha256=worker_result.sha256.lower(),
+                        worker_request_id=req_id,
+                        worker_output_sha256=out_sha,
                         crop_rect=crop_rect,
                     ),
                 )
@@ -745,8 +1100,8 @@ def restore_span(
                             end_frame=window.end_frame,
                             last_completed_frame=fi,
                             phase="frame_composited",
-                            worker_request_id=worker_result.request_id,
-                            worker_output_sha256=worker_result.sha256.lower(),
+                            worker_request_id=req_id,
+                            worker_output_sha256=out_sha,
                             crop_rect=crop_rect,
                         ),
                     )
@@ -791,15 +1146,13 @@ def restore_span(
         )
     except RestoreCancelledError as exc:
         return _fail(RestoreSpanStatus.CANCELLED, exc.code, exc.message)
-    except LtxWorkerUnavailableError as exc:
-        return _fail(RestoreSpanStatus.UNAVAILABLE, exc.code, exc.message)
-    except RestoreUnavailableError as exc:
+    except (LtxWorkerUnavailableError, RestoreUnavailableError, PriorDemosaicRescueUnavailableError) as exc:
         return _fail(RestoreSpanStatus.UNAVAILABLE, exc.code, exc.message)
     except LtxWorkerError as exc:
         if exc.code == LtxWorkerErrorCode.CANCELLED.value:
             return _fail(RestoreSpanStatus.CANCELLED, exc.code, exc.message)
         return _fail(RestoreSpanStatus.FAILED, exc.code, exc.message)
-    except (DecodeRangeError, RestoreContractError) as exc:
+    except (DecodeRangeError, RestoreContractError, PriorDemosaicRescueError) as exc:
         return _fail(RestoreSpanStatus.FAILED, exc.code, exc.message)
 
 
@@ -816,6 +1169,13 @@ def restore_manifest(
     cancel_event: threading.Event | None = None,
     cancel_check: Callable[[], bool] | None = None,
     checkpoint_callback: Callable[[RestoreCheckpoint], None] | None = None,
+    tail_reflect_pad_frames: int | None = None,
+    rescue_mode: str | PriorDemosaicRescueMode | None = None,
+    rescue_strength: float = DEFAULT_GUIDED_REANCHOR_STRENGTH,
+    rescue_block_size: int = DEFAULT_REANCHOR_BLOCK_SIZE,
+    direct_refine_engine: Any = None,
+    polisher_engine: Any = None,
+    hardware_profile: Any = None,
 ) -> ManifestRestoreResult:
     """Restore every span in a ``SpanManifest`` in deterministic frame order."""
     ordered_spans = sorted(
@@ -874,6 +1234,13 @@ def restore_manifest(
             cancel_event=cancel_event,
             cancel_check=cancel_check,
             checkpoint_callback=checkpoint_callback,
+            tail_reflect_pad_frames=tail_reflect_pad_frames,
+            rescue_mode=rescue_mode,
+            rescue_strength=rescue_strength,
+            rescue_block_size=rescue_block_size,
+            direct_refine_engine=direct_refine_engine,
+            polisher_engine=polisher_engine,
+            hardware_profile=hardware_profile,
         )
         results.append(res)
         total_inference_calls += res.inference_calls

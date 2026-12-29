@@ -1,4 +1,4 @@
-"""Unverified candidate model registry and artifact availability checks."""
+"""Verified and candidate upscaler model registry and artifact availability checks."""
 
 from __future__ import annotations
 
@@ -80,9 +80,88 @@ def _candidate(
     )
 
 
+_SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_REPOSITORY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
+_HF_ORIGIN = "https://huggingface.co"
+
+
+def _is_safe_artifact_filename(value: str) -> bool:
+    """Return True for a plain filename or safe nested POSIX relative path without traversal."""
+    if not value or "\\" in value or value.startswith("/") or value.endswith("/"):
+        return False
+    parts = value.split("/")
+    if any(not part or part in {".", ".."} or not _SAFE_PATH_SEGMENT_RE.fullmatch(part) for part in parts):
+        return False
+    candidate = Path(*parts)
+    return not candidate.is_absolute()
+
+
+def pinned_download_url(spec: ModelSpec) -> str | None:
+    """Return the pinned HTTPS Hugging Face download URL when provenance is complete."""
+    if (
+        not spec.source_repository
+        or not spec.pinned_revision
+        or not spec.artifact_filename
+        or not _REPOSITORY_RE.fullmatch(spec.source_repository)
+        or not _REVISION_RE.fullmatch(spec.pinned_revision)
+        or not _is_safe_artifact_filename(spec.artifact_filename)
+    ):
+        return None
+    return f"{_HF_ORIGIN}/{spec.source_repository}/resolve/{spec.pinned_revision}/{spec.artifact_filename}"
+
+
 _MODELS: tuple[ModelSpec, ...] = (
-    _candidate("fast.span", "SPAN", FAST),
-    _candidate("fast.realplksr", "RealPLKSR", FAST),
+    ModelSpec(
+        model_id="fast.span",
+        display_name="4xNomosUni SPAN",
+        family=FAST,
+        scale_factors=(4.0,),
+        generative=False,
+        temporal_context=0,
+        tile_support=True,
+        precision_options=("fp16", "fp32"),
+        source_repository="Phips/4xNomosUni_span_multijpg",
+        pinned_revision="eb7c9845fb088203dcc9b5d94735c2a5f6b6213a",
+        artifact_filename="4xNomosUni_span_multijpg.safetensors",
+        expected_bytes=4492232,
+        sha256="3bedff643a1ba51b12e0174ebca62649a930ae3e7b0868be9706d8659d4d32a2",
+        code_license="Apache-2.0",
+        checkpoint_license="CC-BY-4.0",
+        notes=(
+            "Verified live from Hugging Face API: Phips/4xNomosUni_span_multijpg at commit "
+            "eb7c9845fb088203dcc9b5d94735c2a5f6b6213a. Compact 4x SPAN safetensors checkpoint "
+            "for fast tiled single-frame super-resolution via Spandrel."
+        ),
+        supported_scales=(4.0,),
+        temporal_stability_modes=("off",),
+        detail_levels=("conservative", "balanced", "high"),
+    ),
+    ModelSpec(
+        model_id="fast.realplksr",
+        display_name="4x WebPhoto RealPLKSR",
+        family=FAST,
+        scale_factors=(4.0,),
+        generative=False,
+        temporal_context=0,
+        tile_support=True,
+        precision_options=("fp16", "fp32"),
+        source_repository="xocialize/4x_webphoto_realplksr",
+        pinned_revision="78bd813463479cd151a078d60474ebc11d837cab",
+        artifact_filename="4x_webphoto_realplksr.safetensors",
+        expected_bytes=29590616,
+        sha256="6bbd7a8f87f1b3b214b93bbb2d06ea966354342ad10f33295f60bfc8f9c5a47e",
+        code_license="Apache-2.0",
+        checkpoint_license="Apache-2.0",
+        notes=(
+            "Verified live from Hugging Face API: xocialize/4x_webphoto_realplksr at commit "
+            "78bd813463479cd151a078d60474ebc11d837cab. 4x RealPLKSR safetensors checkpoint "
+            "for tiled single-frame photo and video upscaling via Spandrel."
+        ),
+        supported_scales=(4.0,),
+        temporal_stability_modes=("off",),
+        detail_levels=("conservative", "balanced", "high"),
+    ),
     ModelSpec(
         model_id="fast.realesrgan-x4plus",
         display_name="Real-ESRGAN x4plus",
@@ -90,43 +169,81 @@ _MODELS: tuple[ModelSpec, ...] = (
         scale_factors=(4.0,),
         generative=False,
         temporal_context=0,
-        tile_support=False,
-        precision_options=(),
-        source_repository=(
-            "amd/realesrgan-x4plus (Hugging Face mirror; 1:1 mirror of "
-            "xinntao/Real-ESRGAN v0.1.0 asset, "
-            "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth)"
-        ),
-        pinned_revision=None,
-        artifact_filename="RealESRGAN_x4plus.pth",
-        expected_bytes=None,
-        sha256=None,
+        tile_support=True,
+        precision_options=("fp16", "fp32"),
+        source_repository="Comfy-Org/Real-ESRGAN",
+        pinned_revision="5fd49b7b278836f48af63ecd314d0f98ab336105",
+        artifact_filename="RealESRGAN_x4plus.safetensors",
+        expected_bytes=66857836,
+        sha256="37f9a931c215f040aa6d50f711f2cb115f713c46df1d0d6469a8bd7bfe9a60bb",
         code_license="BSD-3-Clause",
         checkpoint_license="BSD-3-Clause",
         notes=(
-            "Verified model card architecture: RRDBNet(num_in_ch=3, num_out_ch=3, "
-            "num_feat=64, num_block=23, num_grow_ch=32, scale=4). Single-frame model "
-            "with a frame-to-frame shimmer caveat. Spandrel has no turnkey inference "
-            "layer, so an adapter must implement tensor I/O. This .pth remains refused "
-            "by the loader because its path is not weights-only; a safetensors conversion "
-            "would be a separate artifact needing its own provenance. SHA-256 and pinned "
-            "revision are not recorded, so this model remains unverified."
+            "Verified live from Hugging Face API: Comfy-Org/Real-ESRGAN at commit "
+            "5fd49b7b278836f48af63ecd314d0f98ab336105. Safe weights-only .safetensors conversion "
+            "of RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4) "
+            "for tiled single-frame super-resolution via Spandrel."
         ),
         supported_scales=(4.0,),
         temporal_stability_modes=("off",),
-        detail_levels=(),
+        detail_levels=("conservative", "balanced", "high"),
     ),
     _candidate("temporal.realbasicvsr", "RealBasicVSR", TEMPORAL),
     _candidate("temporal.realviformer", "RealViformer", TEMPORAL),
     _candidate("generative.vovr-fast", "VOVR-Fast", GENERATIVE, generative=True),
-    _candidate("generative.seedvr2-3b", "SeedVR2-3B", GENERATIVE, generative=True),
+    ModelSpec(
+        model_id="generative.seedvr2-3b",
+        display_name="SeedVR2-3B",
+        family=GENERATIVE,
+        scale_factors=(2.0, 4.0),
+        generative=True,
+        temporal_context=17,
+        tile_support=True,
+        precision_options=("fp16", "bf16", "fp8"),
+        source_repository="ByteDance-Seed/SeedVR2-3B",
+        pinned_revision="37255ff8cccfb01071b87f635a5948ca8d53117c",
+        artifact_filename="seedvr2_ema_3b.pth",
+        expected_bytes=13566090228,
+        sha256="6bcc5ac59447e97b100477480aebb01be2ec724c8340bb83faae21f64848604b",
+        code_license="Apache-2.0",
+        checkpoint_license="Apache-2.0",
+        notes=(
+            "Verified live from Hugging Face API: ByteDance-Seed/SeedVR2-3B at commit "
+            "37255ff8cccfb01071b87f635a5948ca8d53117c (Apache-2.0). Generative video restoration "
+            "and upscaling model executed through the pure-PyTorch multi-model engine adapter "
+            "(not the Spandrel single-frame image loader)."
+        ),
+        supported_scales=(2.0, 4.0),
+        temporal_stability_modes=("off", "balanced", "high"),
+        detail_levels=("conservative", "balanced", "high"),
+    ),
     _candidate("generative.flashvsr-v1-1", "FlashVSR v1.1", GENERATIVE, generative=True),
     _candidate("generative.infvsr", "InfVSR", GENERATIVE, generative=True),
-    _candidate(
-        "generative.flashvsr-plus",
-        "FlashVSR+",
-        GENERATIVE,
+    ModelSpec(
+        model_id="generative.flashvsr-plus",
+        display_name="FlashVSR+",
+        family=GENERATIVE,
+        scale_factors=(2.0, 4.0),
         generative=True,
+        temporal_context=16,
+        tile_support=True,
+        precision_options=("fp16", "bf16"),
+        source_repository="ruchangyao/FlashVSR_plus",
+        pinned_revision="1168fe35adad72cd7d4d51a0289591d6b0186f3e",
+        artifact_filename="turbo/dit.safetensors",
+        expected_bytes=5676070392,
+        sha256="7862b92178176fa3aebc34c6c071daca6b56ab1dddb8e7ff9a01c47f5226ec8b",
+        code_license="Apache-2.0",
+        checkpoint_license="Apache-2.0",
+        notes=(
+            "Verified live from Hugging Face API: ruchangyao/FlashVSR_plus at commit "
+            "1168fe35adad72cd7d4d51a0289591d6b0186f3e (Apache-2.0). Streaming video super-resolution "
+            "DiT checkpoint executed via PyTorch SDPA generic hardware profile with mod-128 guard "
+            "and decode_every=8."
+        ),
+        supported_scales=(2.0, 4.0),
+        temporal_stability_modes=("off", "balanced", "high"),
+        detail_levels=("conservative", "balanced", "high"),
         experimental=True,
     ),
     _candidate("generative.dove", "DOVE", GENERATIVE, generative=True, experimental=True),
@@ -245,10 +362,9 @@ def load_verified_model(model_id: str, weights_root: Path | None = None) -> Engi
     assert spec.artifact_filename is not None
     assert spec.expected_bytes is not None
     assert spec.sha256 is not None
-    filename = Path(spec.artifact_filename)
+    filename = Path(*spec.artifact_filename.split("/"))
     if (
-        filename.name != spec.artifact_filename
-        or filename.is_absolute()
+        not _is_safe_artifact_filename(spec.artifact_filename)
         or type(spec.expected_bytes) is not int
         or spec.expected_bytes <= 0
         or re.fullmatch(r"[0-9a-fA-F]{64}", spec.sha256) is None
@@ -258,12 +374,12 @@ def load_verified_model(model_id: str, weights_root: Path | None = None) -> Engi
                 model_id,
                 "unverified",
                 "unverified",
-                "Artifact metadata must include a plain filename, positive byte count, and 64-digit SHA-256.",
+                "Artifact metadata must include a safe relative filename, positive byte count, and 64-digit SHA-256.",
             ),
             spec,
         )
 
-    artifact_path = weights_root / spec.artifact_filename if weights_root is not None else None
+    artifact_path = weights_root / filename if weights_root is not None else None
     if artifact_path is None or not artifact_path.is_file():
         return EngineLoadResult(
             EngineStatus(
@@ -280,7 +396,7 @@ def load_verified_model(model_id: str, weights_root: Path | None = None) -> Engi
         # TemporaryDirectory's context manager removes it on every exit path,
         # including cancellation and other BaseException subclasses.
         with tempfile.TemporaryDirectory(prefix="nirmal-model-") as private_directory:
-            snapshot_path = Path(private_directory) / spec.artifact_filename
+            snapshot_path = Path(private_directory) / filename.name
             try:
                 digest, byte_count = _snapshot_artifact(artifact_path, snapshot_path, spec)
             except FileNotFoundError as exc:
