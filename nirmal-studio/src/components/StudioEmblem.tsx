@@ -90,7 +90,7 @@ export default function StudioEmblem({ paused = false }: StudioEmblemProps) {
 
       const animate = () => {
         animationFrameId = 0
-        if (disposed || pausedRef.current || document.hidden) return
+        if (disposed || reducedMotionQuery.matches || pausedRef.current || document.hidden) return
         outer.rotation.y += 0.0025
         outer.rotation.x += 0.0008
         inner.rotation.y -= 0.003
@@ -99,10 +99,10 @@ export default function StudioEmblem({ paused = false }: StudioEmblemProps) {
         renderer?.render(scene, camera)
         animationFrameId = window.requestAnimationFrame(animate)
       }
-      const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
       const draw = () => renderer?.render(scene, camera)
       const start = () => {
-        if (reducedMotion || pausedRef.current || document.hidden || animationFrameId !== 0) return
+        if (reducedMotionQuery.matches || pausedRef.current || document.hidden || animationFrameId !== 0) return
         animationFrameId = window.requestAnimationFrame(animate)
       }
       const stop = () => {
@@ -114,7 +114,16 @@ export default function StudioEmblem({ paused = false }: StudioEmblemProps) {
         if (document.hidden || pausedRef.current) stop()
         else start()
       }
+      const onMotionPreferenceChange = (event: MediaQueryListEvent) => {
+        if (event.matches) {
+          stop()
+          draw()
+        } else {
+          start()
+        }
+      }
       document.addEventListener('visibilitychange', onVisibilityChange)
+      reducedMotionQuery.addEventListener('change', onMotionPreferenceChange)
       draw()
       start()
 
@@ -122,6 +131,7 @@ export default function StudioEmblem({ paused = false }: StudioEmblemProps) {
         disposed = true
         stop()
         document.removeEventListener('visibilitychange', onVisibilityChange)
+        reducedMotionQuery.removeEventListener('change', onMotionPreferenceChange)
         resizeObserver?.disconnect()
         for (const geometry of geometries) geometry.dispose()
         for (const material of materials) material.dispose()

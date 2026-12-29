@@ -1758,6 +1758,7 @@ h2 {
   }
 
   .hero {
+    grid-template-columns: minmax(0, 1fr);
     gap: 25px;
     padding-block: 43px 34px;
   }
