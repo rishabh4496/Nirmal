@@ -15,11 +15,12 @@ Concurrency invariants:
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .resources import (
     DEFAULT_MAX_RAM_LOAD_PERCENT,
@@ -166,6 +167,9 @@ class _DeviceSlot:
     weight: float
     queue: deque[_QueuedTask]
     assigned_tasks: int = 0
+    # Scheduler-side reservation for the active task's declared peak VRAM.
+    # This is accounting only; it is not a measurement of actual GPU memory.
+    leased_vram_bytes: int = 0
     tasks_completed: int = 0
     tasks_stolen: int = 0
     tasks_failed: int = 0
@@ -534,6 +538,30 @@ class GpuDispatcher:
             max_ram_load_percent=self._max_ram_load_percent,
         )
 
+    @contextmanager
+    def _vram_lease(self, slot: _DeviceSlot, task: GpuTask) -> Iterator[None]:
+        """Bound scheduler-accounted active VRAM and release it on every exit."""
+        requested = task.required_vram_bytes
+        with self._lock:
+            available = slot.budget.usable_bytes - slot.leased_vram_bytes
+            if requested > available:
+                raise InsufficientVramError(
+                    f"Task {task.task_id} requires {requested} bytes VRAM while "
+                    f"{slot.leased_vram_bytes} bytes are already leased on GPU "
+                    f"{slot.device.uuid} (usable cap {slot.budget.usable_bytes} bytes)."
+                )
+            slot.leased_vram_bytes += requested
+
+        try:
+            yield
+        finally:
+            with self._lock:
+                if slot.leased_vram_bytes < requested:
+                    raise RuntimeError(
+                        f"VRAM lease accounting underflow on GPU {slot.device.uuid}."
+                    )
+                slot.leased_vram_bytes -= requested
+
     def _wait_out_backpressure(self, slot: _DeviceSlot, task: GpuTask) -> tuple[bool, float, str | None]:
         started = time.monotonic()
         waited = False
@@ -653,19 +681,33 @@ class GpuDispatcher:
                         else:
                             exec_start = time.monotonic()
                             try:
-                                value = self._handler(slot.device, item.task, self._cancel_event)
+                                with self._vram_lease(slot, item.task):
+                                    value = self._handler(slot.device, item.task, self._cancel_event)
                                 runtime_seconds = time.monotonic() - exec_start
-                                status_kind = "completed"
-                                result = TaskResult(
-                                    task_id=item.task.task_id,
-                                    status="completed",
-                                    device_uuid=slot.device.uuid,
-                                    cuda_ordinal=slot.device.cuda_ordinal,
-                                    stolen_from_uuid=stolen_from,
-                                    value=value,
-                                    runtime_seconds=runtime_seconds,
-                                    backpressure_seconds=bp_seconds,
-                                )
+                                if self._cancel_event.is_set():
+                                    status_kind = "cancelled"
+                                    result = TaskResult(
+                                        task_id=item.task.task_id,
+                                        status="cancelled",
+                                        device_uuid=slot.device.uuid,
+                                        cuda_ordinal=slot.device.cuda_ordinal,
+                                        stolen_from_uuid=stolen_from,
+                                        error="Cancelled during execution.",
+                                        runtime_seconds=runtime_seconds,
+                                        backpressure_seconds=bp_seconds,
+                                    )
+                                else:
+                                    status_kind = "completed"
+                                    result = TaskResult(
+                                        task_id=item.task.task_id,
+                                        status="completed",
+                                        device_uuid=slot.device.uuid,
+                                        cuda_ordinal=slot.device.cuda_ordinal,
+                                        stolen_from_uuid=stolen_from,
+                                        value=value,
+                                        runtime_seconds=runtime_seconds,
+                                        backpressure_seconds=bp_seconds,
+                                    )
                             except Exception as exc:
                                 runtime_seconds = time.monotonic() - exec_start
                                 status_kind = "failed"
