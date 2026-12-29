@@ -596,3 +596,243 @@ def test_assembly_refuses_active_span_that_was_never_verified(tmp_path: Path, mo
         assert not output.exists()
     finally:
         store.close()
+
+
+def test_inflight_pause_acknowledgement_cannot_land_after_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pause acknowledgement still running in its worker thread must not strand a published job.
+
+    Before the fix the monitor task was cancelled while its acknowledgement was still in a
+    thread. That acknowledgement then landed between the post-publish read and COMPLETED,
+    leaving a published job PAUSED, where the COMPLETED transition is refused.
+    """
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    try:
+        journal = tmp_path / "journals"
+        job_id, output = _assembling_job(store, tmp_path)
+        _seed_restored_frame(tmp_path, job_id)
+
+        original_ack = store.acknowledge_pause
+        ack_started = threading.Event()
+        release_ack = threading.Event()
+        ack_done = threading.Event()
+
+        def slow_ack(target_job_id: str):
+            ack_started.set()
+            # Held in flight until the stage releases it. The timeout only bounds a stage
+            # that never reaches the release point, so the test cannot hang.
+            release_ack.wait(timeout=1.0)
+            try:
+                return original_ack(target_job_id)
+            finally:
+                ack_done.set()
+
+        monkeypatch.setattr(store, "acknowledge_pause", slow_ack)
+
+        def behavior(output_path: Path, _kwargs: dict[str, Any]) -> SimpleNamespace:
+            store.request_pause(job_id)
+            assert ack_started.wait(5), "the monitor never began the pause acknowledgement"
+            return _publish_or_refuse(output_path)
+
+        _install_fake_mux(monkeypatch, behavior)
+        original_finish_stage = store.finish_stage
+
+        def finish_stage_after_ack_lands(target_job_id, stage, attempt, state, checkpoint=None, error=None):
+            if stage is Stage.ASSEMBLE and state is StageRunState.COMPLETED:
+                # The window between the post-publish read and COMPLETED: release the
+                # in-flight acknowledgement here so it can land in that window.
+                release_ack.set()
+                assert ack_done.wait(5)
+            return original_finish_stage(target_job_id, stage, attempt, state, checkpoint, error)
+
+        monkeypatch.setattr(store, "finish_stage", finish_stage_after_ack_lands)
+        dispatcher = ScanJobDispatcher(store, journal_root=journal)
+        asyncio.run(dispatcher._run_assemble_stage(job_id))
+
+        snapshot = store.get_job(job_id)
+        assert snapshot.state is JobState.COMPLETED
+        assert snapshot.requested_action is None
+        assert _assembly_stage(store, job_id).state is StageRunState.COMPLETED
+        assert output.exists()
+    finally:
+        store.close()
+
+
+def test_control_monitor_stop_waits_for_inflight_acknowledgement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    try:
+        job_id, _ = _assembling_job(store, tmp_path)
+        original_ack = store.acknowledge_pause
+        ack_started = threading.Event()
+        release_ack = threading.Event()
+
+        def slow_ack(target_job_id: str):
+            ack_started.set()
+            release_ack.wait(timeout=5)
+            return original_ack(target_job_id)
+
+        monkeypatch.setattr(store, "acknowledge_pause", slow_ack)
+        store.request_pause(job_id)
+        dispatcher = ScanJobDispatcher(store, journal_root=tmp_path / "journals")
+
+        async def scenario() -> None:
+            cancel_event = threading.Event()
+            monitor = asyncio.create_task(dispatcher._watch_restore_controls(job_id, cancel_event))
+            assert await asyncio.to_thread(ack_started.wait, 5)
+            stop = asyncio.create_task(dispatcher._stop_control_monitor(monitor, cancel_event))
+            await asyncio.sleep(0.1)
+            # Stopping must not abandon the acknowledgement thread that is still running.
+            assert not stop.done()
+            release_ack.set()
+            await stop
+            assert monitor.done()
+
+        asyncio.run(scenario())
+        # The acknowledgement landed before the stop returned.
+        assert store.get_job(job_id).state is JobState.PAUSED
+    finally:
+        store.close()
+
+
+def test_submit_during_shutdown_is_refused_and_never_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    try:
+        ran: list[str] = []
+
+        async def fake_run(self, job_id: str) -> None:
+            ran.append(job_id)
+            while not self._closing:
+                await asyncio.sleep(0.01)
+
+        monkeypatch.setattr(ScanJobDispatcher, "_run", fake_run)
+        dispatcher = ScanJobDispatcher(store, journal_root=tmp_path / "journals")
+
+        async def scenario() -> None:
+            await dispatcher.submit("job-a")
+            shutdown_began = asyncio.Event()
+            release = asyncio.Event()
+
+            async def stalled_cancel(self, _job_id: str) -> None:
+                shutdown_began.set()
+                await release.wait()
+
+            monkeypatch.setattr(ScanJobDispatcher, "_request_shutdown_cancel", stalled_cancel)
+            closing = asyncio.create_task(dispatcher.close(timeout_seconds=5))
+            await asyncio.wait_for(shutdown_began.wait(), 5)
+            # close() is suspended in its awaits here. A submit must not slip past its snapshot.
+            await dispatcher.submit("job-b")
+            release.set()
+            await closing
+            assert "job-b" not in dispatcher._tasks
+
+        asyncio.run(scenario())
+        assert ran == ["job-a"]
+    finally:
+        store.close()
+
+
+def test_close_returns_within_its_timeout_when_a_shutdown_request_stalls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    try:
+
+        async def ignores_shutdown(self, _job_id: str) -> None:
+            await asyncio.Event().wait()
+
+        async def stalled_cancel(self, _job_id: str) -> None:
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(ScanJobDispatcher, "_run", ignores_shutdown)
+        monkeypatch.setattr(ScanJobDispatcher, "_request_shutdown_cancel", stalled_cancel)
+        dispatcher = ScanJobDispatcher(store, journal_root=tmp_path / "journals")
+
+        async def scenario() -> float:
+            await dispatcher.submit("job-a")
+            started = time.monotonic()
+            # The outer timeout makes a regression fail the test instead of hanging it.
+            await asyncio.wait_for(dispatcher.close(timeout_seconds=0.2), timeout=5)
+            return time.monotonic() - started
+
+        elapsed = asyncio.run(scenario())
+        assert elapsed < 2.0
+    finally:
+        store.close()
+
+
+def test_cancel_landing_after_publication_keeps_output_and_records_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    try:
+        journal = tmp_path / "journals"
+        job_id, output = _assembling_job(store, tmp_path)
+        _seed_restored_frame(tmp_path, job_id)
+
+        def behavior(output_path: Path, _kwargs: dict[str, Any]) -> SimpleNamespace:
+            result = _publish_or_refuse(output_path)
+            # The cancel arrives after the atomic publish, when it can no longer stop it.
+            store.request_cancel(job_id)
+            return result
+
+        _install_fake_mux(monkeypatch, behavior)
+        dispatcher = ScanJobDispatcher(store, journal_root=journal)
+        asyncio.run(dispatcher._run_assemble_stage(job_id))
+
+        assert store.get_job(job_id).state is JobState.CANCELLED
+        # The verified output is kept, not erased silently, and the stage says it exists.
+        assert output.read_bytes() == b"verified output"
+        assembly = _assembly_stage(store, job_id)
+        assert assembly.state is StageRunState.FAILED
+        assert assembly.error is not None and assembly.error["code"] == "assembly_cancelled"
+        assert assembly.checkpoint is not None
+        assert assembly.checkpoint["output_published"] is True
+        assert assembly.checkpoint["complete"] is False
+        assert assembly.checkpoint["output_path"] == str(output)
+    finally:
+        store.close()
+
+
+def test_clean_copy_honours_cancel_before_publication(tmp_path: Path) -> None:
+    source = tmp_path / "source.mkv"
+    source.write_bytes(SOURCE_BYTES)
+    output = tmp_path / "output" / "restored.mkv"
+    cancel_event = threading.Event()
+    cancel_event.set()
+
+    with pytest.raises(jobs_module.CleanCopyCancelled):
+        ScanJobDispatcher._copy_clean_source(str(source), str(output), SOURCE_SHA256, cancel_event=cancel_event)
+
+    assert not output.exists()
+    assert not list(output.parent.glob(".*.partial"))
+
+
+def test_final_assembly_progress_is_not_repeated_when_the_last_admitted_total_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    try:
+        journal = tmp_path / "journals"
+        job_id, output = _assembling_job(store, tmp_path)
+        _seed_restored_frame(tmp_path, job_id)
+        total_frames = 301  # frames 1 and 301 are both admitted, and 301 is also the final total
+
+        def behavior(output_path: Path, kwargs: dict[str, Any]) -> SimpleNamespace:
+            progress = kwargs["progress_callback"]
+            for done in range(1, total_frames + 1):
+                progress(done, done)
+            result = _publish_or_refuse(output_path)
+            result.total_video_frames = total_frames
+            result.replaced_frame_count = total_frames
+            return result
+
+        _install_fake_mux(monkeypatch, behavior)
+        dispatcher = ScanJobDispatcher(store, journal_root=journal)
+        asyncio.run(dispatcher._run_assemble_stage(job_id))
+
+        assert store.get_job(job_id).state is JobState.COMPLETED
+        progress_events = [event for event in _all_events(store, job_id) if event.type is EventType.ASSEMBLY_PROGRESS]
+        assert [event.data["total_video_frames"] for event in progress_events] == [1, total_frames]
+    finally:
+        store.close()

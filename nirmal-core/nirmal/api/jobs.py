@@ -75,6 +75,10 @@ class PipelineStageControlLost(RuntimeError):
     """A stopping signal arrived without a durable pause or cancel behind it."""
 
 
+class CleanCopyCancelled(RuntimeError):
+    """A cancel or pause reached the clean-copy publication before its atomic link."""
+
+
 # States a shutdown cancels. PAUSED jobs are left as they are, so they can be resumed later.
 _SHUTDOWN_CANCELLABLE_STATES = frozenset(
     {
@@ -400,12 +404,16 @@ class ScanJobDispatcher:
         self._gpu_gate = gpu_gate or GpuWorkGate()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._replacement_stores: dict[str, ReplacementFrameStore] = {}
+        # Admission stops under the lock before close() takes its task snapshot, so no
+        # worker can be created outside that snapshot. _closing is the worker-facing signal
+        # and is raised only after shutdown cancellations are durable.
+        self._admission_closed = False
         self._closing = False
 
     async def submit(self, job_id: str) -> None:
         """Schedule a newly queued or resumed scan exactly once per process."""
         async with self._lock:
-            if self._closing:
+            if self._admission_closed or self._closing:
                 return
             current = self._tasks.get(job_id)
             if current is not None and not current.done():
@@ -842,8 +850,7 @@ class ScanJobDispatcher:
             await self._fail_restore(job_id, "restore_stage_failed", attempt=attempt)
             return
         finally:
-            monitor.cancel()
-            await asyncio.gather(monitor, return_exceptions=True)
+            await self._stop_control_monitor(monitor, cancel_event)
 
         current = await asyncio.to_thread(self._store.get_job, job_id)
         if current.state is JobState.PAUSED:
@@ -944,8 +951,18 @@ class ScanJobDispatcher:
         The worker is released only once a pause is durably acknowledged or the job is
         durably PAUSED or CANCELLING. A pause resumed before its acknowledgement lands is
         refused here, so the watcher keeps polling instead of stopping the stage.
+
+        The watcher stops when the stage sets ``cancel_event``. It is never cancelled as a
+        task, because that would abandon an acknowledgement still running in a thread (see
+        ``_stop_control_monitor``).
         """
-        while not self._closing:
+        while not cancel_event.is_set():
+            if self._closing:
+                # Shutdown: make the cancellation durable before releasing the worker, so
+                # the stage never exits without a control request behind it.
+                await self._request_shutdown_cancel(job_id)
+                cancel_event.set()
+                return
             snapshot = await asyncio.to_thread(self._store.get_job, job_id)
             if snapshot.state in {JobState.CANCELLING, JobState.CANCELLED, JobState.PAUSED}:
                 cancel_event.set()
@@ -961,10 +978,18 @@ class ScanJobDispatcher:
                     cancel_event.set()
                     return
             await asyncio.sleep(0.05)
-        # Shutdown: make the cancellation durable before releasing the worker, so the
-        # stage never exits without a control request behind it.
-        await self._request_shutdown_cancel(job_id)
+
+    @staticmethod
+    async def _stop_control_monitor(monitor: asyncio.Task[None], cancel_event: threading.Event) -> None:
+        """Stop a control monitor cooperatively and wait until it has fully exited.
+
+        Cancelling the task returns at once and abandons an acknowledgement still running in
+        a worker thread. That acknowledgement could then land after the stage has chosen its
+        outcome, leaving a published job PAUSED. Setting the event lets the monitor exit at
+        its next check, and awaiting it guarantees no acknowledgement outlives the stage.
+        """
         cancel_event.set()
+        await asyncio.gather(monitor, return_exceptions=True)
 
     async def _finish_restore_cancel(self, job_id: str, attempt: int, code: str) -> None:
         snapshot = await asyncio.to_thread(self._store.get_job, job_id)
@@ -1241,9 +1266,7 @@ class ScanJobDispatcher:
             await self._fail_pipeline_stage(job_id, Stage.VERIFY, "verification_failed", attempt)
             return
         finally:
-            cancel_event.set()
-            monitor.cancel()
-            await asyncio.gather(monitor, return_exceptions=True)
+            await self._stop_control_monitor(monitor, cancel_event)
         await self._advance_after_verify(job_id)
 
     def _raise_pipeline_control(self, job_id: str, cancel_event: threading.Event) -> None:
@@ -1358,9 +1381,11 @@ class ScanJobDispatcher:
                     expected_clean_ranges=clean_ranges,
                 )
                 progress_throttle = _AssemblyProgressThrottle()
+                last_reported: dict[str, int] = {}
 
                 def emit_assembly_progress(total: int, replaced: int) -> None:
                     if progress_throttle.admit(total):
+                        last_reported.update(total_video_frames=total, replaced_frame_count=replaced)
                         self._store.append_event(
                             job_id,
                             EventType.ASSEMBLY_PROGRESS,
@@ -1383,13 +1408,19 @@ class ScanJobDispatcher:
                     if result.status is FrameMuxStatus.CANCELLED:
                         self._raise_pipeline_control(job_id, cancel_event)
                     raise RuntimeError(result.error_code or "frame_mux_failed")
-                # The throttle can end on a partial window, so report the true final total.
-                await asyncio.to_thread(
-                    self._store.append_event,
-                    job_id,
-                    EventType.ASSEMBLY_PROGRESS,
-                    {"total_video_frames": result.total_video_frames, "replaced_frame_count": result.replaced_frame_count},
-                )
+                # The throttle can end on a partial window, so report the true final total,
+                # unless the last admitted progress already reported exactly that.
+                final_progress = {
+                    "total_video_frames": result.total_video_frames,
+                    "replaced_frame_count": result.replaced_frame_count,
+                }
+                if final_progress != last_reported:
+                    await asyncio.to_thread(
+                        self._store.append_event,
+                        job_id,
+                        EventType.ASSEMBLY_PROGRESS,
+                        final_progress,
+                    )
                 assembly_payload = {
                     "checkpoint_version": 1,
                     "complete": True,
@@ -1405,21 +1436,30 @@ class ScanJobDispatcher:
                     "subtitle_streams_copied": result.subtitle_streams_copied,
                 }
             else:
-                assembly_payload = await asyncio.to_thread(
-                    self._copy_clean_source,
-                    source_path,
-                    output_path,
-                    verify_checkpoint.get("source_sha256"),
-                )
-            # Publication is complete, so no worker boundary remains. Stop the monitor before
-            # the final decision: otherwise a pause could be acknowledged between this read
-            # and COMPLETED, which the store refuses from PAUSED and would strand the job.
-            cancel_event.set()
-            monitor.cancel()
-            await asyncio.gather(monitor, return_exceptions=True)
+                try:
+                    assembly_payload = await asyncio.to_thread(
+                        self._copy_clean_source,
+                        source_path,
+                        output_path,
+                        verify_checkpoint.get("source_sha256"),
+                        cancel_event,
+                    )
+                except CleanCopyCancelled:
+                    self._raise_pipeline_control(job_id, cancel_event)
+                    raise PipelineStageControlLost("clean copy stopped without a durable control request")
+            # Publication is complete, so no worker boundary remains. Stop the monitor and
+            # wait for it before the final decision: an acknowledgement still in flight could
+            # otherwise land between this read and COMPLETED, which the store refuses from
+            # PAUSED and would strand the job.
+            await self._stop_control_monitor(monitor, cancel_event)
             current = await asyncio.to_thread(self._store.get_job, job_id)
             if current.state is JobState.CANCELLING:
-                await self._finish_pipeline_cancel(job_id, Stage.ASSEMBLE, attempt, "assembly_cancelled")
+                # The output was published atomically before this cancel took effect. It is
+                # kept rather than erased, and the stage records that it exists, so the
+                # cancelled state stays truthful about what is on disk.
+                await self._finish_pipeline_cancel(
+                    job_id, Stage.ASSEMBLE, attempt, "assembly_cancelled", published=assembly_payload
+                )
                 return
             if current.state is JobState.PAUSED:
                 # The output was published atomically after its final verification, so no
@@ -1437,12 +1477,20 @@ class ScanJobDispatcher:
             logger.warning("Assembly stage failed for job %s (%s)", job_id, type(exc).__name__)
             await self._fail_pipeline_stage(job_id, Stage.ASSEMBLE, "assembly_failed", attempt)
         finally:
-            cancel_event.set()
-            monitor.cancel()
-            await asyncio.gather(monitor, return_exceptions=True)
+            await self._stop_control_monitor(monitor, cancel_event)
 
     @staticmethod
-    def _copy_clean_source(source_path: str, output_path: str, expected_sha256: Any) -> dict[str, Any]:
+    def _copy_clean_source(
+        source_path: str,
+        output_path: str,
+        expected_sha256: Any,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Publish a bit-exact copy of the source, honouring cancellation until the link.
+
+        ``os.link`` is the publication point. A cancel or pause observed before it leaves no
+        output behind; once it succeeds the output stays, and the caller records it.
+        """
         if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
             raise ValueError("Stage 3 source identity is missing or malformed")
         source = Path(source_path).resolve(strict=True)
@@ -1454,9 +1502,18 @@ class ScanJobDispatcher:
         output.parent.mkdir(parents=True, exist_ok=True)
         partial = output.with_name(f".{output.name}.{os.urandom(8).hex()}.partial")
         digest = hashlib.sha256()
+
+        def stop_requested() -> bool:
+            return cancel_event is not None and cancel_event.is_set()
+
         try:
             with source.open("rb") as reader, partial.open("xb") as writer:
-                while chunk := reader.read(1024 * 1024):
+                while True:
+                    if stop_requested():
+                        raise CleanCopyCancelled("clean copy stopped before publication")
+                    chunk = reader.read(1024 * 1024)
+                    if not chunk:
+                        break
                     writer.write(chunk)
                     digest.update(chunk)
                 writer.flush()
@@ -1465,6 +1522,8 @@ class ScanJobDispatcher:
                 raise IOError("clean passthrough copy size changed")
             if digest.hexdigest() != expected_sha256:
                 raise IOError("source media changed after Stage 3 verification")
+            if stop_requested():
+                raise CleanCopyCancelled("clean copy stopped before publication")
             os.link(partial, output)
             return {
                 "checkpoint_version": 1,
@@ -1480,9 +1539,29 @@ class ScanJobDispatcher:
         finally:
             partial.unlink(missing_ok=True)
 
-    async def _finish_pipeline_cancel(self, job_id: str, stage: Stage, attempt: int, code: str) -> None:
+    async def _finish_pipeline_cancel(
+        self,
+        job_id: str,
+        stage: Stage,
+        attempt: int,
+        code: str,
+        *,
+        published: dict[str, Any] | None = None,
+    ) -> None:
+        """Close a cancelled pipeline stage and its job.
+
+        ``published`` is the record of an output that was already atomically published before
+        the cancel took effect. It is stored on the stage as an incomplete, published result,
+        so the cancelled job still truthfully reports the output that remains on disk.
+        """
         snapshot = await asyncio.to_thread(self._store.get_job, job_id)
         if snapshot.state is JobState.CANCELLING:
+            if published is None:
+                message = "The pipeline stage was cancelled by the user."
+                checkpoint = None
+            else:
+                message = "The pipeline stage was cancelled by the user after its verified output was published. The output was kept."
+                checkpoint = {**published, "complete": False, "output_published": True}
             try:
                 await asyncio.to_thread(
                     self._store.finish_stage,
@@ -1490,7 +1569,8 @@ class ScanJobDispatcher:
                     stage,
                     attempt,
                     StageRunState.FAILED,
-                    error={"code": code, "message": "The pipeline stage was cancelled by the user.", "retryable": False, "details": {}},
+                    checkpoint,
+                    {"code": code, "message": message, "retryable": False, "details": {}},
                 )
             except Exception:
                 logger.debug("Could not finalize cancelled %s stage for job %s", stage.value, job_id)
@@ -1566,20 +1646,35 @@ class ScanJobDispatcher:
             logger.debug("Shutdown cancellation request did not apply for job %s", job_id)
 
     async def close(self, *, timeout_seconds: float = 3.0) -> None:
-        """Request cancellation and let workers reach a scanner control boundary."""
-        active = tuple(self._tasks.items())
-        # Cancellations are made durable before shutdown is visible to workers. A worker
-        # that stops waiting then always finds a CANCELLING job it can settle, rather than
-        # a job that becomes CANCELLING after its worker has already exited.
-        for job_id, task in active:
-            if task.done():
-                continue
-            await self._request_shutdown_cancel(job_id)
+        """Request cancellation and let workers reach a scanner control boundary.
+
+        Admission stops under the lock before the task snapshot is taken, so every worker
+        that can exist is in ``active``. Shutdown cancellations are durable before
+        ``_closing`` is visible to workers, so a worker that stops waiting always finds a
+        CANCELLING job it can settle. One deadline bounds the whole shutdown: a stalled
+        store call or worker is logged and left behind rather than waited for forever.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(timeout_seconds, 0.0)
+        async with self._lock:
+            self._admission_closed = True
+            active = tuple((job_id, task) for job_id, task in self._tasks.items() if not task.done())
+        try:
+            await asyncio.wait_for(
+                self._request_shutdown_cancels(tuple(job_id for job_id, _ in active)),
+                timeout=max(deadline - loop.time(), 0.0),
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Shutdown cancellation requests did not finish before timeout")
         self._closing = True
         tasks = [task for _, task in active if not task.done()]
-        if tasks:
-            try:
-                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=timeout_seconds)
-            except asyncio.TimeoutError:
-                logger.warning("Scan workers did not reach shutdown checkpoint before timeout")
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=max(deadline - loop.time(), 0.0))
+        if pending:
+            logger.warning("Scan workers did not reach shutdown checkpoint before timeout")
+
+    async def _request_shutdown_cancels(self, job_ids: tuple[str, ...]) -> None:
+        for job_id in job_ids:
+            await self._request_shutdown_cancel(job_id)
 
