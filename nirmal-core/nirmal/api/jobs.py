@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import math
@@ -10,6 +11,7 @@ import os
 import re
 import shutil
 import threading
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -401,6 +403,8 @@ class ScanJobDispatcher:
         self._journal_root = Path(journal_root).resolve()
         self._lock = asyncio.Lock()
         self._gpu_slot = asyncio.Semaphore(1)
+        # Workers currently parked behind _gpu_slot. They hold no slot, reservation, or stage.
+        self._parked: dict[str, asyncio.Task[None]] = {}
         self._gpu_gate = gpu_gate or GpuWorkGate()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._replacement_stores: dict[str, ReplacementFrameStore] = {}
@@ -556,8 +560,31 @@ class ScanJobDispatcher:
             except Exception:
                 logger.error("Unhandled scan dispatcher failure for job %s", job_id)
 
+    @contextlib.asynccontextmanager
+    async def _gpu_slot_turn(self, job_id: str) -> AsyncIterator[None]:
+        """Hold the in-process GPU slot, recording the job while it waits behind another worker.
+
+        A parked worker has no slot, reservation, or running stage, so cancelling it cannot
+        disturb the holder. It settles its own cancellation: the holder may stall past the
+        shutdown deadline and never release the slot to wake this worker.
+        """
+        task = asyncio.current_task()
+        self._parked[job_id] = task
+        try:
+            await self._gpu_slot.acquire()
+        except asyncio.CancelledError:
+            await self._settle_cancelling(job_id)
+            raise
+        finally:
+            if self._parked.get(job_id) is task:
+                del self._parked[job_id]
+        try:
+            yield
+        finally:
+            self._gpu_slot.release()
+
     async def _run(self, job_id: str) -> None:
-        async with self._gpu_slot:
+        async with self._gpu_slot_turn(job_id):
             reservation_owner = f"video:{job_id}"
             acquired = await self._wait_for_gpu_reservation(job_id, reservation_owner)
             if not acquired:
@@ -1667,6 +1694,10 @@ class ScanJobDispatcher:
         except asyncio.TimeoutError:
             logger.warning("Shutdown cancellation requests did not finish before timeout")
         self._closing = True
+        # A worker parked on the slot never reaches the GPU wait's shutdown check, so wake it.
+        # It settles its own cancellation inside _gpu_slot_turn; the wait below bounds that too.
+        for parked in tuple(self._parked.values()):
+            parked.cancel()
         tasks = [task for _, task in active if not task.done()]
         if not tasks:
             return

@@ -761,6 +761,64 @@ def test_close_returns_within_its_timeout_when_a_shutdown_request_stalls(tmp_pat
         store.close()
 
 
+@pytest.mark.parametrize(
+    ("start_state", "expected_state"),
+    [(JobState.PROBING, JobState.CANCELLED), (JobState.QUEUED, JobState.QUEUED)],
+)
+def test_shutdown_timeout_does_not_strand_a_job_parked_behind_the_gpu_slot(
+    tmp_path: Path, start_state: JobState, expected_state: JobState
+) -> None:
+    """A worker parked on the GPU slot must not leave its cancelled job CANCELLING.
+
+    The holder stalls past the shutdown deadline and never releases the slot. The parked
+    worker holds no slot, reservation, or stage, so it must settle its own cancellation
+    before close() returns. A job that was only queued is not cancelled by shutdown and
+    stays QUEUED, so a restart can resubmit it.
+    """
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    try:
+        source = tmp_path / "source.mkv"
+        source.write_bytes(SOURCE_BYTES)
+        job_id = store.create_job(
+            JobCreateRequest(
+                input=str(source),
+                output=str(tmp_path / "out.mkv"),
+                selection=WholeSelection(kind="whole"),
+                settings=JobSettings(weights_root=str(tmp_path), output_root=str(tmp_path), temp_root=str(tmp_path)),
+            )
+        ).job_id
+        if start_state is not JobState.QUEUED:
+            store.transition_job(job_id, start_state)
+        dispatcher = ScanJobDispatcher(store, journal_root=tmp_path / "journals")
+
+        async def scenario() -> None:
+            # A stalled holder keeps the in-process slot and a GPU reservation throughout.
+            await dispatcher._gpu_slot.acquire()
+            assert dispatcher._gpu_gate.try_acquire("video:holder")
+            await dispatcher.submit(job_id)
+            for _ in range(1000):
+                if job_id in dispatcher._parked:
+                    break
+                await asyncio.sleep(0)
+            else:
+                pytest.fail("worker never parked behind the GPU slot")
+
+            await asyncio.wait_for(dispatcher.close(timeout_seconds=0.2), timeout=5)
+
+            assert store.get_job(job_id).state is expected_state
+            assert job_id not in dispatcher._parked
+            # Settling the parked job must not touch the holder's slot or reservation.
+            assert dispatcher._gpu_slot.locked()
+            assert not dispatcher._gpu_gate.try_acquire("probe-owner")
+            assert dispatcher._gpu_gate.release("video:holder")
+            dispatcher._gpu_slot.release()
+
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
 def test_cancel_landing_after_publication_keeps_output_and_records_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = JobStore(tmp_path / "jobs.sqlite3")
     store.initialize()
