@@ -19,6 +19,7 @@ from typing import Any
 SCHEMA_VERSION = 1
 RECORD_TYPE = "nirmal-benchmark-record"
 PLAN_TYPE = "nirmal-benchmark-plan"
+STAGE4_DIAGNOSTIC_SCOPE = "assembly_api_only_unattested_artifacts"
 
 STAGES = (
     "stage1_scan",
@@ -1157,6 +1158,10 @@ def _parse_stage3_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _parse_stage4_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    if payload.get("measurement_scope") == STAGE4_DIAGNOSTIC_SCOPE:
+        raise BenchmarkValidationError(
+            "Stage 4 artifact-only assembly timing is diagnostic and cannot be reported as measured product performance"
+        )
     if "status" in payload:
         status = payload["status"]
     elif payload.get("complete") is True:

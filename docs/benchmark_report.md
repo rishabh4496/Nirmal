@@ -20,7 +20,7 @@ The requested benchmark suite command `F:/Nirmal/.venv/Scripts/python.exe -m pyt
 | `nirmal.stage1.scan.prior-demosaiced-rescue` | GATED | Requires an independently confirmed prior-demosaiced fixture and annotations. |
 | `nirmal.stage2.restore.representative` | GATED | Requires the Stage 2 driver, manifest, and verified local restoration model. |
 | `nirmal.stage3.verify.representative` | GATED | Requires paired real restored frames and calibrated production thresholds. |
-| `nirmal.stage4.assemble.representative` | GATED | Requires verified replacement frames and a real assembly result. |
+| `nirmal.stage4.assemble.representative` | GATED | Direct assembly-driver timings use unattested Stage 2/3 artifacts and are diagnostic-only; an independently attested product pipeline result is required. |
 | `nirmal.upscale.representative` | GATED | Requires a verified selectable upscaler artifact and real model execution. |
 | `nirmal.end-to-end.representative` | GATED | The integrated scan-to-output driver is not available in the benchmark contract. |
 | `kukkiri.end-to-end.representative` | GATED | No Kukkiri run on the same representative fixture was made. |

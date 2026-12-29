@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Run and time verified Stage 4 assembly from durable Stage 2/3 artifacts.
+"""Run a Stage 4 assembly diagnostic from supplied Stage 2/3 artifacts.
 
-The input contract is the Stage 3 checkpoint written by
-``ScanJobDispatcher._run_verify_stage`` and the matching RGB spill directory
-written by Stage 2. The benchmark result JSON follows the existing
-``stage4_assemble`` payload contract. Missing or mismatched evidence produces a
-schema-valid gated record and never a measured benchmark record.
+Checkpoint JSON and RGB spill files are not independently authenticated as
+products of Stage 2/3. This driver can report the elapsed assembly operation,
+but its output is diagnostic-only and cannot be used as product performance
+evidence. Missing or mismatched evidence produces a schema-valid gated record.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from benchmark_measure import publish_json, sha256_file
-from benchmark_schema import build_not_run_record
+from benchmark_schema import STAGE4_DIAGNOSTIC_SCOPE, build_not_run_record
 
 from nirmal.core.errors import NirmalError
 from nirmal.muxer.frame_mux import FrameMuxConfig, FrameMuxResult, ReplacementFrameStore
@@ -136,6 +135,10 @@ def _parse_verification_result(value: Any, *, source_sha256: str) -> Verificatio
         status = VerificationStatus(value.get("status"))
     except (TypeError, ValueError) as exc:
         raise Stage4BenchmarkPrerequisiteError("Stage 3 checkpoint contains an invalid verification status") from exc
+    if status is VerificationStatus.PASS and recommended:
+        raise Stage4BenchmarkPrerequisiteError(
+            "Stage 3 checkpoint cannot mark a span PASS while retry is recommended"
+        )
     return VerificationResult(
         status=status,
         metrics=metrics,
@@ -267,6 +270,7 @@ def _replacement_paths(directory: Path, expected: dict[int, str]) -> dict[int, P
 def _as_stage4_payload(result: FrameMuxResult, *, elapsed_seconds: float, evidence: dict[str, Any]) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "status": result.status.value,
+        "measurement_scope": STAGE4_DIAGNOSTIC_SCOPE,
         "total_video_frames": result.total_video_frames,
         "replaced_frame_count": result.replaced_frame_count,
         "passthrough_frame_count": result.passthrough_frame_count,
@@ -386,7 +390,10 @@ def _gated_record(message: str | None = None) -> dict[str, Any]:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Measure only Nirmal Stage 4 verified assembly from Stage 2/3 artifacts."
+        description=(
+            "Run Nirmal Stage 4 assembly and report diagnostic elapsed time; "
+            "unattested Stage 2/3 artifacts cannot establish product performance."
+        )
     )
     parser.add_argument("--source", type=Path, help="source video used by Stage 2 and Stage 3")
     parser.add_argument("--replacement-dir", type=Path, help="directory of Stage 2 frame_XXXXXXXX.rgb spill files")
@@ -439,7 +446,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(json.dumps({
         "status": "completed",
-        "execution_state": "measured",
+        "execution_state": "diagnostic_only",
+        "measurement_scope": STAGE4_DIAGNOSTIC_SCOPE,
         "stage": "stage4_assemble",
         "stage4_assembly_seconds": payload["timing"]["stage4_assembly_seconds"],
         "output_path": result.output_path,

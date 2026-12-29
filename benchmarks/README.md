@@ -39,6 +39,13 @@ and are not application benchmark measurements.
 
 `--temp-dir` must already exist; the CLI sets `TMP`, `TEMP`, and `TMPDIR` for the command and samples its recursive regular-file size. Without it, the record explains that this measurement is unavailable. Use `measure --dry-run` to inspect the command and paths without executing it.
 
+The Stage 4 assembly driver reports diagnostic elapsed time for one assembly
+API call. Its Stage 2 spill files and Stage 3 checkpoint are not authenticated
+as outputs of those product stages, so the result is marked diagnostic-only and
+the benchmark schema rejects it as product performance evidence. The canonical
+Stage 4 benchmark remains gated until an independently attested pipeline
+provenance contract exists.
+
 ## Validate and compare
 
 `--validate-only record.json` runs strict Python schema validation. `validate --verify-artifacts record.json` also checks that each artifact still exists and matches the recorded size and SHA-256. The JSON Schema is at `benchmarks/schema/benchmark.schema.json` and its structure is checked against the Python validator in unit tests.

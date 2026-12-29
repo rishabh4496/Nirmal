@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from fractions import Fraction
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -90,6 +91,30 @@ def _completed_mux(source: Path, output: Path) -> FrameMuxResult:
     )
 
 
+def _write_synthetic_mp4(path: Path) -> None:
+    """Generate synthetic test media for the unattested-checkpoint adversarial case."""
+    av = pytest.importorskip("av")
+    np = pytest.importorskip("numpy")
+    with av.open(str(path), mode="w") as container:
+        video = container.add_stream("libx264", rate=25)
+        video.codec_context.width = 16
+        video.codec_context.height = 16
+        video.codec_context.pix_fmt = "yuv420p"
+        video.codec_context.options = {"preset": "ultrafast", "crf": "23"}
+        video.codec_context.time_base = Fraction(1, 1000)
+        for index in range(3):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((16, 16, 3), 40 + index * 20, dtype=np.uint8),
+                format="rgb24",
+            )
+            frame.pts = index * 40
+            frame.time_base = Fraction(1, 1000)
+            for packet in video.encode(frame):
+                container.mux(packet)
+        for packet in video.encode():
+            container.mux(packet)
+
+
 def test_no_inputs_emits_only_a_gated_not_run_record(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     assert driver.main([]) == 2
     payload = json.loads(capsys.readouterr().out)
@@ -145,9 +170,50 @@ def test_fixture_checkpoint_and_stage2_spill_call_verified_assembly_and_preserve
     assert payload["settings"]["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     assert payload["settings"]["stage3_report_sha256"] == hashlib.sha256(report.read_bytes()).hexdigest()
     assert payload["settings"]["stage3_span_ranges"] == [[0, 0]]
-    parsed = benchmark_schema.parse_stage_result("stage4_assemble", payload)
-    assert parsed["result"]["mux_status"] == "completed"
+    assert payload["measurement_scope"] == driver.STAGE4_DIAGNOSTIC_SCOPE
+    with pytest.raises(
+        benchmark_schema.BenchmarkValidationError,
+        match="cannot be reported as measured product performance",
+    ):
+        benchmark_schema.parse_stage_result("stage4_assemble", payload)
     assert (frame_dir / "frame_00000000.rgb").read_bytes() == FIXTURE_FRAME
+
+
+def test_handwritten_pass_checkpoint_can_only_emit_diagnostic_scope(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A synthetic MP4 plus a hand-written PASS checkpoint exercises the actual
+    # Stage 4 mux path. It is test input only and does not represent Stage 2/3
+    # output or product performance.
+    source = tmp_path / "synthetic-source.mp4"
+    _write_synthetic_mp4(source)
+    frame = bytes((80, 90, 100) * (16 * 16))
+    frame_dir = tmp_path / "handwritten-stage2-spills"
+    report = _write_fixture_checkpoint(source, frame_dir, frame=frame)
+    output = tmp_path / "synthetic-output.mkv"
+    result_json = tmp_path / "diagnostic-result.json"
+
+    assert driver.main([
+        "--source", str(source),
+        "--replacement-dir", str(frame_dir),
+        "--stage3-report", str(report),
+        "--output", str(output),
+        "--result-json", str(result_json),
+    ]) == 0
+
+    cli_result = json.loads(capsys.readouterr().out)
+    payload = json.loads(result_json.read_text(encoding="utf-8"))
+    assert output.is_file()
+    assert payload["status"] == "completed"
+    assert cli_result["execution_state"] == "diagnostic_only"
+    assert cli_result["measurement_scope"] == driver.STAGE4_DIAGNOSTIC_SCOPE
+    assert "execution_state" not in payload
+    with pytest.raises(
+        benchmark_schema.BenchmarkValidationError,
+        match="cannot be reported as measured product performance",
+    ):
+        benchmark_schema.parse_stage_result("stage4_assemble", payload)
 
 
 def test_source_hash_mismatch_is_gated_before_mux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -247,6 +313,22 @@ def test_stage3_retry_count_cannot_exceed_max_retries(tmp_path: Path) -> None:
     report.write_text(json.dumps(checkpoint), encoding="utf-8")
 
     with pytest.raises(driver.Stage4BenchmarkPrerequisiteError, match="must not exceed max_retries"):
+        driver._load_stage3_checkpoint(
+            report,
+            source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        )
+
+
+def test_stage3_pass_with_retry_recommended_is_rejected(tmp_path: Path) -> None:
+    source = tmp_path / "fixture-source.bin"
+    source.write_bytes(b"synthetic source fixture")
+    frame_dir = tmp_path / "fixture-stage2-spills"
+    report = _write_fixture_checkpoint(source, frame_dir)
+    checkpoint = json.loads(report.read_text(encoding="utf-8"))
+    checkpoint["results"][0]["retry"]["recommended"] = True
+    report.write_text(json.dumps(checkpoint), encoding="utf-8")
+
+    with pytest.raises(driver.Stage4BenchmarkPrerequisiteError, match="PASS while retry is recommended"):
         driver._load_stage3_checkpoint(
             report,
             source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
