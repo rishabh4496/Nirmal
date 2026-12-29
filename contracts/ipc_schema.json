@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nirmal.local/contracts/ipc_schema.json",
+  "title": "Nirmal local IPC contract",
+  "description": "Frozen wire envelope definitions for the existing v1 and additive v2 APIs. Payload detail is specified by the corresponding RFC and Pydantic models. The canonical telemetry and worker error definitions are contracts only; they are not proof of a live producer.",
+  "$defs": {
+    "uuid4": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "v1EventType": {
+      "type": "string",
+      "enum": [
+        "job.snapshot",
+        "job.state",
+        "stage.changed",
+        "probe.completed",
+        "scan.progress",
+        "span.updated",
+        "restore.progress",
+        "verification.result",
+        "assembly.progress",
+        "telemetry.sample",
+        "log",
+        "job.completed",
+        "job.failed",
+        "job.cancelled"
+      ]
+    },
+    "v1EventEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol_version", "job_id", "seq", "at", "type", "data"],
+      "properties": {
+        "protocol_version": {"const": 1},
+        "job_id": {"$ref": "#/$defs/uuid4"},
+        "seq": {"type": "integer", "minimum": 1},
+        "at": {"type": "string", "format": "date-time"},
+        "type": {"$ref": "#/$defs/v1EventType"},
+        "data": {"type": "object"}
+      }
+    },
+    "v2PersistedEventType": {
+      "type": "string",
+      "enum": [
+        "batch.snapshot",
+        "batch.item",
+        "upscale.progress",
+        "upscale.profile",
+        "output_verification.result",
+        "part.progress",
+        "part.ready",
+        "output.partial_ready",
+        "job.stopping",
+        "job.stopped",
+        "job.state",
+        "job.snapshot"
+      ]
+    },
+    "v2PersistedEventEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol_version", "batch_id", "job_id", "seq", "batch_seq", "job_seq", "at", "type", "data"],
+      "properties": {
+        "protocol_version": {"const": 2},
+        "batch_id": {"$ref": "#/$defs/uuid4"},
+        "job_id": {"oneOf": [{"$ref": "#/$defs/uuid4"}, {"type": "null"}]},
+        "seq": {"type": "integer", "minimum": 1, "description": "Compatibility alias of batch_seq; consumers must require equality."},
+        "batch_seq": {"type": "integer", "minimum": 1},
+        "job_seq": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+        "at": {"type": "string", "format": "date-time"},
+        "type": {"$ref": "#/$defs/v2PersistedEventType"},
+        "data": {"type": "object"}
+      }
+    },
+    "v2AuthFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "protocol_version", "token"],
+      "properties": {
+        "type": {"const": "auth"},
+        "protocol_version": {"const": 2},
+        "token": {"type": "string", "minLength": 1, "writeOnly": true}
+      }
+    },
+    "v2SubscribeFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "after_seq"],
+      "properties": {
+        "type": {"const": "subscribe"},
+        "after_seq": {"type": "integer", "minimum": 0},
+        "batch_ids": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/uuid4"}},
+        "job_ids": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/uuid4"}}
+      },
+      "oneOf": [
+        {"required": ["batch_ids"], "not": {"required": ["job_ids"]}},
+        {"required": ["job_ids"], "not": {"required": ["batch_ids"]}}
+      ]
+    },
+    "v2AuthOkFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "session_id"],
+      "properties": {"type": {"const": "auth.ok"}, "session_id": {"type": "string", "minLength": 1}}
+    },
+    "apiError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message", "retryable", "details"],
+      "properties": {
+        "code": {"type": "string", "minLength": 1},
+        "message": {"type": "string"},
+        "retryable": {"type": "boolean"},
+        "details": {"type": "object"}
+      }
+    },
+    "v2ErrorFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol_version", "type", "error"],
+      "properties": {
+        "protocol_version": {"const": 2},
+        "type": {"const": "error"},
+        "error": {"$ref": "#/$defs/apiError"}
+      }
+    },
+    "workerErrorEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "stage", "recoverable", "message", "remediation", "trace_id"],
+      "properties": {
+        "code": {"type": "string", "minLength": 1},
+        "stage": {"type": ["string", "null"]},
+        "recoverable": {"type": "boolean"},
+        "message": {"type": "string"},
+        "remediation": {"type": ["string", "null"]},
+        "trace_id": {"type": "string", "minLength": 1}
+      }
+    },
+    "telemetryFrame": {
+      "description": "Canonical normalized telemetry contract. Current v1 and v2 event payloads have protocol-specific shapes; no production producer is claimed by this definition.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fps_current", "fps_avg", "vram_used_mb", "vram_total_mb", "stage_name", "stage_pct", "overall_pct", "eta_sec", "skipped_frames", "reconstructed_frames", "bottleneck_stage", "worker_pid"],
+      "properties": {
+        "fps_current": {"type": ["number", "null"], "minimum": 0},
+        "fps_avg": {"type": ["number", "null"], "minimum": 0},
+        "vram_used_mb": {"type": ["number", "null"], "minimum": 0},
+        "vram_total_mb": {"type": ["number", "null"], "minimum": 0},
+        "stage_name": {"type": ["string", "null"]},
+        "stage_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+        "overall_pct": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+        "eta_sec": {"type": ["number", "null"], "minimum": 0},
+        "skipped_frames": {"type": "integer", "minimum": 0},
+        "reconstructed_frames": {"type": "integer", "minimum": 0},
+        "bottleneck_stage": {"type": ["string", "null"]},
+        "worker_pid": {"type": ["integer", "null"], "minimum": 1}
+      }
+    }
+  }
+}
