@@ -12,7 +12,6 @@ import subprocess
 import time
 from typing import Any
 
-
 PROBE_TIMEOUT_SECONDS = 1.5
 CACHE_SECONDS = 5.0
 
@@ -106,10 +105,11 @@ def _host_memory() -> dict[str, int | None]:
         try:
             import os
 
-            page_size = os.sysconf("SC_PAGE_SIZE")
+            sysconf = getattr(os, "sysconf")  # noqa: B009 — Windows type stubs omit POSIX-only sysconf.
+            page_size = sysconf("SC_PAGE_SIZE")
             return {
-                "total_bytes": int(os.sysconf("SC_PHYS_PAGES") * page_size),
-                "available_bytes": int(os.sysconf("SC_AVPHYS_PAGES") * page_size),
+                "total_bytes": int(sysconf("SC_PHYS_PAGES") * page_size),
+                "available_bytes": int(sysconf("SC_AVPHYS_PAGES") * page_size),
             }
         except (AttributeError, OSError, ValueError):
             pass

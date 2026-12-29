@@ -1,20 +1,27 @@
 # Nirmal Core
 
-The Nirmal Core package hosts the local authenticated HTTP and WebSocket service,
-SQLite job persistence, and runtime capability reporting for Nirmal Studio.
+The Python package provides the authenticated loopback HTTP/WebSocket service, durable SQLite state, Stage 1 scan dispatch, processing capability checks, and Stage 4 muxer libraries. Protocol v1 supports the current scan-only workflow; protocol v2 exposes batch preflight and upscaler metadata.
 
-Stage 1 provides the service and durable queue only. Video scanning, model
-inference, verification, and muxing are added in later stages; accepted jobs remain
-queued while the stage workers are unavailable.
+The repository also contains an isolated LTX subprocess boundary. It is not wired to the scanner manifest or muxer, and this build has no connected v2 processing worker. The server therefore reports `processing_workers_ready: false` and refuses to queue v2 processing requests with `503 workers_not_ready`. This avoids leaving accepted jobs permanently queued.
 
-Create the isolated environment from the repository root with:
+## Install
+
+From the repository root, create or sync the isolated environment with the optional runtime stacks used by the scanner, benchmark, tests, and upscaler registry:
 
 ```powershell
-uv sync --project nirmal-core --locked --extra detect --extra video --extra cuda-windows
+uv sync --project nirmal-core --extra test --extra detect --extra video --extra upscale --extra cuda-windows
 ```
 
-Run the real HTTP/WebSocket smoke check from the repository root with:
+This installs Python dependencies only. It does not download model weights or build the Windows desktop installer. See the root README and `docs/benchmark_report.md` for current runtime limits.
+
+Run the core HTTP/WebSocket smoke check from the repository root with the project's environment:
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\smoke_core.py
+uv run --project nirmal-core python scripts/smoke_core.py
+```
+
+Run the Python checks from the repository root:
+
+```powershell
+uv run --project nirmal-core --extra test --extra detect --extra video --extra upscale pytest nirmal-core/tests tests -q
 ```

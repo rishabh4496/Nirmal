@@ -42,8 +42,22 @@ video = [
     "PyNvVideoCodec==3.0.0; sys_platform == 'win32' or sys_platform == 'linux'",
 ]
 test = [
-    "httpx2==2.18.2",
+    "httpx==0.28.1",
     "pytest==9.2.0",
+]
+# Upscaler engine boundary (nirmal.upscale). Spandrel loads per-model PyTorch image
+# architectures; the registry still ships every model as unverified, so these
+# packages are needed only to run an engine whose weights were verified. Versions
+# were resolved with `uv lock` (lockfile consistency checked with --check) and
+# imported on 2026-12-29: spandrel 0.4.2, torch 2.14.0+cu130, torchvision 0.29.0+cu130.
+# torch.cuda.is_available() reported True on the RTX 4070 (driver CUDA 13.0). No CUDA
+# upscaler inference has been executed with these packages; that gate is open.
+upscale = [
+    "av==19.1.0",
+    "numpy==2.5.5",
+    "spandrel==0.4.2",
+    "torch==2.14.0",
+    "torchvision==0.29.0",
 ]
 cuda-windows = [
     "tensorrt-cu13==11.5.0.63; sys_platform == 'win32'",

@@ -107,14 +107,14 @@ def test_http_cors_preflight_allows_only_exact_origin_and_required_headers() -> 
     accepted_headers = dict(accepted[0]["headers"])
     assert accepted_headers[b"access-control-allow-origin"] == b"http://localhost:1420"
     assert b"authorization" in accepted_headers[b"access-control-allow-headers"].lower()
-    assert accepted_headers[b"vary"] == b"Origin"
+    assert accepted_headers[b"vary"] == b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
 
     rejected_origin = asyncio.run(run(b"http://localhost:14200"))
     assert rejected_origin[0]["status"] == 403
     assert b"access-control-allow-origin" not in dict(rejected_origin[0]["headers"])
 
     rejected_header = asyncio.run(run(b"http://localhost:1420", b"authorization,x-unexpected"))
-    assert rejected_header[0]["status"] == 400
+    assert rejected_header[0]["status"] == 403
 
 
 def test_http_cors_headers_wrap_authenticated_api_responses() -> None:
