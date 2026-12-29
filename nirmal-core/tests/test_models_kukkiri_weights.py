@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -366,6 +367,55 @@ def test_directory_beyond_depth_limit_is_reported_not_silently_dropped(tmp_path)
     assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("a/b", "max_depth_exceeded")]
 
 
+DEEP_TREE_DEPTH = 1200
+
+
+def _make_deep_tree(top: Path, depth: int) -> Path:
+    """Build ``top/d/d/.../d`` with one ``os.mkdir`` per level.
+
+    ``Path.mkdir(parents=True)`` and ``os.makedirs`` both recurse through their parents, which would
+    hit the interpreter recursion limit before the scanner is ever reached.
+    """
+    current = top
+    os.mkdir(current)
+    for _ in range(depth):
+        current = current / "d"
+        try:
+            os.mkdir(current)
+        except OSError as exc:
+            pytest.skip(f"cannot create a {depth}-level tree on this host: {exc}")
+    return current
+
+
+def _remove_deep_tree(top: Path, leaf: Path, depth: int) -> None:
+    """Delete bottom-up without recursion (``shutil.rmtree`` recurses on some Python versions)."""
+    current = leaf
+    for _ in range(depth):
+        os.rmdir(current)
+        current = current.parent
+    os.rmdir(top)
+
+
+def test_deep_tree_is_scanned_without_recursion_limit(tmp_path):
+    """Depth beyond the interpreter recursion limit must not escape discovery as RecursionError.
+
+    The scanner is expected to walk directories with an explicit stack. The file sits at the bottom
+    of a 1200-level chain, which the recursive scanner could not reach under the default limit.
+    """
+    root = tmp_path / "models"
+    leaf = _make_deep_tree(root, DEEP_TREE_DEPTH)
+    try:
+        (leaf / "deep.safetensors").write_bytes(b"abc")
+        report = discover_weights([root], environ={}, documented_root=None, pins=(), max_depth=5000)
+        assert report.rejected == ()
+        assert [candidate.relative_path for candidate in report.candidates] == [
+            "/".join([*["d"] * DEEP_TREE_DEPTH, "deep.safetensors"])
+        ]
+    finally:
+        (leaf / "deep.safetensors").unlink(missing_ok=True)
+        _remove_deep_tree(root, leaf, DEEP_TREE_DEPTH)
+
+
 # --- read-only guarantee --------------------------------------------------------------
 
 def test_discovery_never_modifies_copies_renames_or_creates_anything(tmp_path):
@@ -533,7 +583,7 @@ def test_directory_swapped_for_a_link_before_listing_is_not_enumerated(tmp_path,
         assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("sub", "reparse_point")]
 
 
-def test_directory_swapped_and_restored_during_listing_does_not_leak_outside_name(tmp_path, monkeypatch):
+def test_windows_lease_blocks_junction_swap_during_listing_so_no_outside_name_leaks(tmp_path, monkeypatch):
     """A junction visible only during scandir must not put an outside name in the report."""
     if sys.platform != "win32":
         pytest.skip("the transient junction race is Windows-specific")
@@ -627,6 +677,78 @@ def test_windows_directory_lease_blocks_write_handle_for_in_place_reparse_mutati
             close_handle(write_handle)
         assert write_handle == invalid_handle
         assert error == 32  # ERROR_SHARING_VIOLATION
+
+
+def test_every_ancestor_lease_is_open_while_the_deepest_directory_is_listed(tmp_path, monkeypatch):
+    """Ancestor leases must stay open for the whole descendant scan, not only the current directory.
+
+    Records which directory leases are open at the moment the deepest directory is listed. Every
+    directory on the path from the root down to that leaf must still be leased.
+    """
+    root = tmp_path / "models"
+    depth = 30
+    root.mkdir()
+    leaf = _make_deep_tree(root / "a", depth)
+    try:
+        (leaf / "w.safetensors").write_bytes(b"abc")
+        open_leases: set[str] = set()
+        real_hold = kukkiri_weights._hold_directory
+
+        @contextmanager
+        def recording_hold(path, identity):
+            key = os.path.normcase(path)
+            open_leases.add(key)
+            try:
+                with real_hold(path, identity) as problem:
+                    yield problem
+            finally:
+                open_leases.discard(key)
+
+        real_scandir = os.scandir
+        leaf_key = os.path.normcase(str(leaf))
+        seen_while_leaf_listed: list[set[str]] = []
+
+        def snapshot_when_leaf_is_listed(path="."):
+            if os.path.normcase(os.fspath(path)) == leaf_key and not seen_while_leaf_listed:
+                seen_while_leaf_listed.append(set(open_leases))
+            return real_scandir(path)
+
+        monkeypatch.setattr(kukkiri_weights, "_hold_directory", recording_hold)
+        monkeypatch.setattr(os, "scandir", snapshot_when_leaf_is_listed)
+        report = discover_weights([root], environ={}, documented_root=None, pins=(), max_depth=depth + 2)
+
+        expected_path = [root]
+        current = root / "a"
+        for _ in range(depth + 1):
+            expected_path.append(current)
+            current = current / "d"
+        expected = {os.path.normcase(str(directory)) for directory in expected_path[: depth + 2]}
+        assert len(seen_while_leaf_listed) == 1
+        assert expected <= seen_while_leaf_listed[0]
+        assert [candidate.relative_path for candidate in report.candidates] == [
+            "/".join(["a", *["d"] * depth, "w.safetensors"])
+        ]
+    finally:
+        (leaf / "w.safetensors").unlink(missing_ok=True)
+        _remove_deep_tree(root / "a", leaf, depth)
+        os.rmdir(root)
+
+
+def test_windows_lease_still_allows_creating_entries_inside_held_directory(tmp_path):
+    """Documents the lease boundary: it blocks rename, delete, and write-open, but not new children."""
+    if sys.platform != "win32":
+        pytest.skip("the directory handle lease is Windows-specific")
+
+    leaf = tmp_path / "held"
+    leaf.mkdir()
+    st = os.stat(leaf, follow_symlinks=False)
+
+    with kukkiri_weights._hold_directory(str(leaf), (st.st_dev, st.st_ino)) as problem:
+        assert problem is None
+        created = leaf / "created-while-held.safetensors"
+        created.write_bytes(b"abc")
+
+    assert created.read_bytes() == b"abc"
 
 
 def test_windows_legacy_directory_identity_fallback_uses_same_handle_fstat(tmp_path, monkeypatch):

@@ -5,10 +5,16 @@ explicit arguments, the ``KUKKIRI_WEIGHTS_ROOT`` and ``NIRMAL_WEIGHTS_ROOTS`` en
 variables, or a ``documented_root`` the caller passes explicitly. No location is assumed by
 default. Symlinks and Windows reparse points (junctions included) are rejected for every raw
 component of a root and for every inventoried entry. Each directory is re-checked after it is
-listed and before and after each file is hashed. On Windows, a directory handle stays open while
-the directory is enumerated and its children are scanned; its share mode blocks rename, deletion,
-and write access that could install a reparse point between path checks. Other platforms retain
-the before/after identity checks. Each file is inventoried once even when roots overlap.
+listed and before and after each file is hashed. Traversal uses an explicit stack, so
+directory depth is limited only by ``max_depth``, never by the interpreter's recursion limit.
+On Windows, each directory on the current path holds an open handle from the moment it is entered
+until its whole subtree has been scanned. The handle is opened with ``FILE_SHARE_READ`` only, so
+while it is held other processes cannot rename or delete that directory or open it for write,
+which blocks replacing it with a junction or symlink. The lease does NOT stop other processes from
+creating new entries inside a held directory: an entry created after its directory was listed is
+not inventoried, and each listed entry is still checked by lstat and the reparse-point test before
+use. Other platforms retain only the before/after identity checks. Each file is inventoried once
+even when roots overlap.
 
 Each recognized weight file is hashed locally with SHA-256 and compared against the SHA-256
 values pinned in ``registry.py``. A match is labelled ``hash_matched_registry_pin`` only when
@@ -25,7 +31,7 @@ import hashlib
 import os
 import stat
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -425,6 +431,17 @@ def _hold_directory(path: str, identity: tuple[int, int]) -> Iterator[str | None
             close_handle(handle)
 
 
+@dataclass(slots=True)
+class _DirectoryFrame:
+    """A directory on the explicit scan stack. ``leases`` stays open until ``pending`` is exhausted."""
+
+    path: str
+    parts: tuple[str, ...]
+    identity: tuple[int, int]
+    leases: ExitStack
+    pending: list[tuple[str, tuple[str, ...], tuple[int, int]]]
+
+
 def _scan_root(
     root: str,
     root_identity: tuple[int, int],
@@ -434,97 +451,124 @@ def _scan_root(
     rejected: list[RejectedEntry],
     seen_files: set[tuple[int, int]],
 ) -> None:
-    def scan_directory(directory: str, parts: tuple[str, ...], identity: tuple[int, int]) -> None:
+    """Inventory one root depth-first with an explicit stack.
+
+    The stack, not the call stack, carries the traversal, so directory depth is bounded only by
+    ``max_depth``. A directory's lease is entered when it is pushed and released only after every
+    descendant has been popped, so each ancestor stays pinned for its whole descendant scan.
+    """
+    stack: list[_DirectoryFrame] = []
+
+    def scan_entries(frame: _DirectoryFrame, lease_problem: str | None) -> None:
+        directory = frame.path
+        identity = frame.identity
+        parts = frame.parts
         dir_rel = "/".join(parts) or "."
-        with _hold_directory(directory, identity) as lease_problem:
-            problem = lease_problem or _directory_problem(directory, identity)
-            if problem is not None:
-                rejected.append(RejectedEntry(root, dir_rel, problem))
-                return
+        problem = lease_problem or _directory_problem(directory, identity)
+        if problem is not None:
+            rejected.append(RejectedEntry(root, dir_rel, problem))
+            return
+        try:
+            with os.scandir(directory) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name)
+        except OSError:
+            rejected.append(RejectedEntry(root, dir_rel, "unreadable_directory"))
+            return
+        # The Windows handle blocks a swap during listing. Keep the identity check on every
+        # platform to discard entries if a change was visible around enumeration.
+        problem = _directory_problem(directory, identity)
+        if problem is not None:
+            rejected.append(RejectedEntry(root, dir_rel, problem))
+            return
+
+        children: list[tuple[str, tuple[str, ...], tuple[int, int]]] = []
+        for entry in entries:
+            rel_parts = (*parts, entry.name)
+            rel = "/".join(rel_parts)
+            path = os.path.join(directory, entry.name)
             try:
-                with os.scandir(directory) as iterator:
-                    entries = sorted(iterator, key=lambda entry: entry.name)
+                st = os.lstat(path)
             except OSError:
-                rejected.append(RejectedEntry(root, dir_rel, "unreadable_directory"))
-                return
-            # The Windows handle blocks a swap during listing. Keep the identity check on every
-            # platform to discard entries if a change was visible around enumeration.
-            problem = _directory_problem(directory, identity)
-            if problem is not None:
-                rejected.append(RejectedEntry(root, dir_rel, problem))
-                return
-
-            children: list[tuple[str, tuple[str, ...], tuple[int, int]]] = []
-            for entry in entries:
-                rel_parts = (*parts, entry.name)
-                rel = "/".join(rel_parts)
-                path = os.path.join(directory, entry.name)
-                try:
-                    st = os.lstat(path)
-                except OSError:
-                    rejected.append(RejectedEntry(root, rel, "unreadable_entry"))
-                    continue
-                if _is_link_like(st):
-                    rejected.append(RejectedEntry(root, rel, "reparse_point"))
-                    continue
-                if not _is_within(root, path):
-                    rejected.append(RejectedEntry(root, rel, "path_escape"))
-                    continue
-                if stat.S_ISDIR(st.st_mode):
-                    if len(rel_parts) < max_depth:
-                        children.append((path, rel_parts, (st.st_dev, st.st_ino)))
-                    else:
-                        rejected.append(RejectedEntry(root, rel, "max_depth_exceeded"))
-                    continue
-                if os.path.splitext(entry.name)[1].casefold() not in RECOGNIZED_SUFFIXES:
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    rejected.append(RejectedEntry(root, rel, "not_a_regular_file"))
-                    continue
-                # st_ino 0 means the filesystem gives no file identity, so it cannot prove two paths are one file.
-                file_key = (st.st_dev, st.st_ino)
-                if st.st_ino and file_key in seen_files:
-                    rejected.append(RejectedEntry(root, rel, "already_inventoried"))
-                    continue
-                # The parent remains pinned on Windows while the file is opened and read.
-                guard = _directory_problem(directory, identity)
-                if guard is not None:
-                    rejected.append(RejectedEntry(root, rel, guard))
-                    continue
-                try:
-                    digest = _sha256_stable(path, st)
-                except _ChangedDuringScan:
-                    rejected.append(RejectedEntry(root, rel, "changed_during_scan"))
-                    continue
-                except OSError:
-                    rejected.append(RejectedEntry(root, rel, "unreadable_file"))
-                    continue
-                guard = _directory_problem(directory, identity)
-                if guard is not None:
-                    rejected.append(RejectedEntry(root, rel, guard))
-                    continue
-                if st.st_ino:
-                    seen_files.add(file_key)
-                verdict = classify_candidate(digest, st.st_size, pins)
-                candidates.append(
-                    WeightCandidate(
-                        root=root,
-                        relative_path=rel,
-                        size_bytes=st.st_size,
-                        sha256=digest,
-                        verification_state=verdict.state,
-                        reasons=verdict.reasons,
-                        license=verdict.license,
-                        pinned=verdict.pinned,
-                    )
+                rejected.append(RejectedEntry(root, rel, "unreadable_entry"))
+                continue
+            if _is_link_like(st):
+                rejected.append(RejectedEntry(root, rel, "reparse_point"))
+                continue
+            if not _is_within(root, path):
+                rejected.append(RejectedEntry(root, rel, "path_escape"))
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if len(rel_parts) < max_depth:
+                    children.append((path, rel_parts, (st.st_dev, st.st_ino)))
+                else:
+                    rejected.append(RejectedEntry(root, rel, "max_depth_exceeded"))
+                continue
+            if os.path.splitext(entry.name)[1].casefold() not in RECOGNIZED_SUFFIXES:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                rejected.append(RejectedEntry(root, rel, "not_a_regular_file"))
+                continue
+            # st_ino 0 means the filesystem gives no file identity, so it cannot prove two paths are one file.
+            file_key = (st.st_dev, st.st_ino)
+            if st.st_ino and file_key in seen_files:
+                rejected.append(RejectedEntry(root, rel, "already_inventoried"))
+                continue
+            # The parent remains pinned on Windows while the file is opened and read.
+            guard = _directory_problem(directory, identity)
+            if guard is not None:
+                rejected.append(RejectedEntry(root, rel, guard))
+                continue
+            try:
+                digest = _sha256_stable(path, st)
+            except _ChangedDuringScan:
+                rejected.append(RejectedEntry(root, rel, "changed_during_scan"))
+                continue
+            except OSError:
+                rejected.append(RejectedEntry(root, rel, "unreadable_file"))
+                continue
+            guard = _directory_problem(directory, identity)
+            if guard is not None:
+                rejected.append(RejectedEntry(root, rel, guard))
+                continue
+            if st.st_ino:
+                seen_files.add(file_key)
+            verdict = classify_candidate(digest, st.st_size, pins)
+            candidates.append(
+                WeightCandidate(
+                    root=root,
+                    relative_path=rel,
+                    size_bytes=st.st_size,
+                    sha256=digest,
+                    verification_state=verdict.state,
+                    reasons=verdict.reasons,
+                    license=verdict.license,
+                    pinned=verdict.pinned,
                 )
+            )
 
-            # Keep ancestor leases open while scanning descendants, so their path-based operations
-            # cannot be redirected by replacing an ancestor directory.
-            for child, child_parts, child_identity in reversed(children):
-                scan_directory(child, child_parts, child_identity)
+        # Listing order is kept and children are popped from the end, so the last name is scanned
+        # first, matching the order of the recursive version this replaces.
+        frame.pending.extend(children)
 
-    scan_directory(root, (), root_identity)
+    def push(directory: str, parts: tuple[str, ...], identity: tuple[int, int]) -> None:
+        frame = _DirectoryFrame(directory, parts, identity, ExitStack(), [])
+        stack.append(frame)
+        lease_problem = frame.leases.enter_context(_hold_directory(directory, identity))
+        scan_entries(frame, lease_problem)
+
+    try:
+        push(root, (), root_identity)
+        while stack:
+            frame = stack[-1]
+            if frame.pending:
+                child_path, child_parts, child_identity = frame.pending.pop()
+                push(child_path, child_parts, child_identity)
+            else:
+                stack.pop().leases.close()
+    finally:
+        # Reached on normal completion (already empty) and on any error, so no lease outlives the scan.
+        while stack:
+            stack.pop().leases.close()
 
 
 def _sha256_stable(path: str, before: os.stat_result) -> str:
