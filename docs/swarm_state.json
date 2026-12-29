@@ -1,7 +1,7 @@
 {
     "schema_version":  1,
     "project":  "Nirmal",
-    "updated_at":  "2026-12-29T15:57:36Z",
+    "updated_at":  "2026-12-29T16:03:35Z",
     "active_agents":  [
                           {
                               "agent_id":  "root",
@@ -9,7 +9,7 @@
                               "reasoning_effort":  "xhigh",
                               "branch":  "main",
                               "status":  "active",
-                              "last_checkpoint_sha":  "fcdfdfa",
+                              "last_checkpoint_sha":  "e1b867f",
                               "failover_active":  false
                           },
                           {
@@ -40,10 +40,10 @@
                               "agent_id":  "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ad6557364-25a6-40fd-b08c-1f7052e15027",
                               "model":  "antigravity/gemini-helium",
                               "reasoning_effort":  "high",
-                              "branch":  "T3-managed isolated worktree",
+                              "branch":  "t3/truthful-adaptive-stage-telemetry-fixes",
                               "role":  "truthful adaptive telemetry and capability detail",
-                              "status":  "active",
-                              "last_checkpoint_sha":  "fcdfdfa",
+                              "status":  "completed_unmerged",
+                              "last_checkpoint_sha":  "cb1482b",
                               "failover_active":  false,
                               "task_id":  "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ad6557364-25a6-40fd-b08c-1f7052e15027",
                               "child_thread_id":  "thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ad6557364-25a6-40fd-b08c-1f7052e15027"
