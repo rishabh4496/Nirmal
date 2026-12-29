@@ -218,6 +218,21 @@ def group_positive_spans(
                 Detection(detection.frame_index, detection.kind, detection.score, box)
             )
 
+    # Identical same-frame boxes are duplicate detector evidence, not distinct
+    # mask trajectories. Retain the strongest score so input ordering cannot
+    # create duplicate ROIs or change span confidence.
+    for frame_map in by_kind_frame.values():
+        for frame_index, frame_detections in tuple(frame_map.items()):
+            unique_by_box: dict[Box, Detection] = {}
+            for item in frame_detections:
+                prior = unique_by_box.get(item.box)
+                if prior is None or item.score > prior.score:
+                    unique_by_box[item.box] = item
+            frame_map[frame_index] = sorted(
+                unique_by_box.values(),
+                key=lambda item: (-item.score, item.box.x0, item.box.y0, item.box.x1, item.box.y1),
+            )
+
     positive_spans: list[ScanSpan] = []
     for kind in _POSITIVE_KINDS:
         frame_map = by_kind_frame[kind]
@@ -240,7 +255,18 @@ def group_positive_spans(
                 max_gap_frames=gap_bridge_frames,
                 ema_alpha=roi_ema_alpha,
             )
-            confidence = sum(item.score for item in active_detections) / len(active_detections)
+            # A frame contributes one confidence vote, even when the detector
+            # returns several boxes for that frame. Otherwise crowded frames or
+            # duplicate boxes can shift a span's confidence without changing its
+            # temporal evidence.
+            confidence_by_frame: dict[int, float] = {}
+            for item in active_detections:
+                confidence_by_frame[item.frame_index] = max(
+                    confidence_by_frame.get(item.frame_index, 0.0), item.score
+                )
+            confidence = math.fsum(
+                confidence_by_frame[frame_index] for frame_index in sorted(confidence_by_frame)
+            ) / len(confidence_by_frame)
             positive_spans.append(ScanSpan(
                 span_id=_span_id(kind, active_shot, active_start, active_end),
                 start_frame=active_start,

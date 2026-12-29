@@ -52,9 +52,11 @@ class Detection:
     box: Box
 
     def __post_init__(self) -> None:
-        if self.frame_index < 0:
-            raise ValueError("frame_index must be non-negative")
-        if not math.isfinite(self.score) or not 0.0 <= self.score <= 1.0:
+        if type(self.frame_index) is not int or self.frame_index < 0:
+            raise ValueError("frame_index must be a non-negative integer")
+        if self.kind not in {"mosaic_ltx", "prior_demosaic_rescue"}:
+            raise ValueError("kind must be a supported positive span kind")
+        if isinstance(self.score, bool) or not math.isfinite(self.score) or not 0.0 <= self.score <= 1.0:
             raise ValueError("score must be finite and in [0, 1]")
 
 
