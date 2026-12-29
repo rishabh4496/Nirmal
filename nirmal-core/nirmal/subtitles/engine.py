@@ -13,7 +13,6 @@ import json
 import math
 import os
 import stat
-import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Literal
@@ -52,9 +51,6 @@ _PINNED_FILE_SHA256: tuple[tuple[str, str], ...] = (
     ),
 )
 _VALID_DEVICES = frozenset({"auto", "cpu", "cuda"})
-_CHECKPOINT_HASH_CACHE_LIMIT = 512
-_CHECKPOINT_HASH_CACHE: dict[Path, tuple[tuple[Path, int, int, int | None, int, int], str]] = {}
-_CHECKPOINT_HASH_CACHE_LOCK = threading.Lock()
 _PINNED_CHECKPOINT_FILES = frozenset(filename for filename, _ in _PINNED_FILE_SHA256)
 _ALLOWED_CHECKPOINT_ENTRIES = _PINNED_CHECKPOINT_FILES | frozenset(
     {"nirmal-revision.txt", ".gitattributes"}
@@ -176,17 +172,6 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _stat_identity(path: Path, info: os.stat_result) -> tuple[Path, int, int, int | None, int, int]:
-    return (
-        path.absolute(),
-        int(info.st_size),
-        int(info.st_mtime_ns),
-        int(info.st_ctime_ns) if hasattr(info, "st_ctime_ns") else None,
-        int(info.st_dev),
-        int(info.st_ino),
-    )
-
-
 def _same_open_file(left: os.stat_result, right: os.stat_result) -> bool:
     """Compare descriptor/path identity without Windows ctime's API mismatch."""
     return (
@@ -197,59 +182,6 @@ def _same_open_file(left: os.stat_result, right: os.stat_result) -> bool:
         and int(left.st_dev) == int(right.st_dev)
         and int(left.st_ino) == int(right.st_ino)
     )
-
-
-def _file_identity(path: Path) -> tuple[Path, int, int, int | None, int, int]:
-    """Return metadata used to decide whether a cached file digest is reusable.
-
-    This detects changes visible through the path's file identity, device/inode,
-    size, modification time, or (where supplied by the platform) change time.
-    It cannot detect a content change that deliberately preserves all of those
-    metadata values.
-    """
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode):
-        raise OSError(f"Pinned checkpoint artifact is not a regular file: {path.name}")
-    return _stat_identity(path, info)
-
-
-def _cached_sha256(path: Path) -> str:
-    """Hash once per observable file identity, rechecking identity after reads."""
-    for _attempt in range(2):
-        identity = _file_identity(path)
-        cache_key = identity[0]
-        with _CHECKPOINT_HASH_CACHE_LOCK:
-            cached = _CHECKPOINT_HASH_CACHE.get(cache_key)
-            if cached is not None and cached[0] == identity:
-                return cached[1]
-
-        try:
-            digest = _sha256(path)
-            identity_after_hash = _file_identity(path)
-        except _ArtifactChangedError:
-            with _CHECKPOINT_HASH_CACHE_LOCK:
-                _CHECKPOINT_HASH_CACHE.pop(cache_key, None)
-            continue
-        except OSError:
-            with _CHECKPOINT_HASH_CACHE_LOCK:
-                _CHECKPOINT_HASH_CACHE.pop(cache_key, None)
-            raise
-        if identity_after_hash == identity:
-            with _CHECKPOINT_HASH_CACHE_LOCK:
-                cached = _CHECKPOINT_HASH_CACHE.get(cache_key)
-                if cached is not None and cached[0] == identity:
-                    return cached[1]
-                if _CHECKPOINT_HASH_CACHE_LIMIT > 0:
-                    if cache_key not in _CHECKPOINT_HASH_CACHE:
-                        while len(_CHECKPOINT_HASH_CACHE) >= _CHECKPOINT_HASH_CACHE_LIMIT:
-                            _CHECKPOINT_HASH_CACHE.pop(next(iter(_CHECKPOINT_HASH_CACHE)))
-                    _CHECKPOINT_HASH_CACHE[cache_key] = (identity, digest)
-            return digest
-
-        with _CHECKPOINT_HASH_CACHE_LOCK:
-            _CHECKPOINT_HASH_CACHE.pop(cache_key, None)
-
-    raise _ArtifactChangedError(f"File changed while hashing: {path}")
 
 
 def _regular_file(path: Path) -> bool:
@@ -299,7 +231,10 @@ def _validate_local_checkpoint(model_path: Path) -> tuple[str, str] | None:
         if not _regular_file(artifact):
             return "artifact_missing", f"Pinned checkpoint file is missing or not a regular file: {filename}"
         try:
-            actual_hash = _cached_sha256(artifact)
+            # Rehash on every readiness check. Metadata-only cache keys can be
+            # unchanged for in-place rewrites on Windows when a timestamp is
+            # restored, which would otherwise accept bytes different from the pin.
+            actual_hash = _sha256(artifact)
         except _ArtifactChangedError as exc:
             return "artifact_changed", f"Pinned checkpoint file changed while validating {filename}: {exc}"
         except OSError as exc:

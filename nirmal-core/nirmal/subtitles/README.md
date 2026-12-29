@@ -51,10 +51,14 @@ device selection to the pinned runtime.
 The `faster-whisper` wheel accepts `device`, `compute_type`, and
 `local_files_only` in `WhisperModel`; `transcribe` accepts `language` and
 `task="transcribe" | "translate"` and returns timed segments plus language
-metadata. Generation omits `language` and makes one `task="translate"` pass:
-the pinned API auto-detects the source language and returns it in `info`, while
-English speech remains English. Segments are lazy, so generation consumes them
-before returning. Run the focused tests with both the test and runtime extras:
+metadata. Generation first auto-detects the source language. It uses
+`task="transcribe"` for English speech and `task="translate"` for other
+detected languages, returning timed English SRT cues. Segments are lazy, so
+generation consumes them before returning. Every readiness check hashes the
+five pinned checkpoint files directly; metadata-only digest caching is not
+used because Windows can report unchanged metadata for an in-place rewrite
+with restored timestamps. Run the focused tests with both the test and runtime
+extras:
 
 ```powershell
 uv run --project nirmal-core --extra test --extra subtitle pytest nirmal-core/tests/test_subtitles_engine.py -q

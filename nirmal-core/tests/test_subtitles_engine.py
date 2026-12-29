@@ -4,7 +4,6 @@ import hashlib
 import importlib.metadata
 import os
 import sys
-import threading
 import tomllib
 import wave
 from pathlib import Path
@@ -138,22 +137,17 @@ def test_engine_status_reports_checkpoint_that_changes_during_hash(
     (checkpoint_dir / "README.md").write_text("checkpoint", encoding="utf-8")
     monkeypatch.setattr(engine, "_PINNED_FILE_SHA256", (("README.md", "0" * 64),))
 
-    observed_times = 0
+    def changed_while_hashing(_path: Path) -> str:
+        raise engine._ArtifactChangedError("changed during hash")
 
-    def changing_identity(path: Path) -> tuple[Path, int, int, int | None, int, int]:
-        nonlocal observed_times
-        observed_times += 1
-        info = path.stat()
-        return (path.resolve(strict=True), info.st_size, observed_times, None, info.st_dev, info.st_ino)
-
-    monkeypatch.setattr(engine, "_file_identity", changing_identity)
+    monkeypatch.setattr(engine, "_sha256", changed_while_hashing)
 
     status = engine_status(model_root=tmp_path, device="cpu")
 
     assert status.reason_code == "artifact_changed"
 
 
-def test_engine_status_reuses_and_invalidates_checkpoint_hashes(
+def test_engine_status_rehashes_checkpoint_bytes_after_metadata_preserving_rewrite(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -202,18 +196,19 @@ def test_engine_status_reuses_and_invalidates_checkpoint_hashes(
     first_status = engine_status(model_root=tmp_path, device="cpu")
     second_status = engine_status(model_root=tmp_path, device="cpu")
     assert first_status.available and second_status.available
-    assert len(hash_calls) == len(contents)
+    assert len(hash_calls) == len(contents) * 2
 
     model_path = checkpoint_dir / "model.bin"
     initial_stat = model_path.stat()
     model_path.write_bytes(b"x" * len(contents["model.bin"]))
     os.utime(
         model_path,
-        ns=(initial_stat.st_atime_ns, initial_stat.st_mtime_ns + 10_000_000_000),
+        ns=(initial_stat.st_atime_ns, initial_stat.st_mtime_ns),
     )
     changed_status = engine_status(model_root=tmp_path, device="cpu")
     assert changed_status.reason_code == "artifact_hash_mismatch"
-    assert len(hash_calls) == len(contents) + 1
+    # Validation stops at model.bin after rehashing README.md and config.json.
+    assert len(hash_calls) == len(contents) * 2 + 3
 
     contents["model.bin"] = model_path.read_bytes()
     expected_hashes["model.bin"] = hashlib.sha256(contents["model.bin"]).hexdigest()
@@ -233,114 +228,7 @@ def test_engine_status_reuses_and_invalidates_checkpoint_hashes(
     )
     resized_status = engine_status(model_root=tmp_path, device="cpu")
     assert resized_status.available
-    assert len(hash_calls) == len(contents) + 2
-
-
-def test_checkpoint_hash_cache_stays_within_its_limit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(engine, "_CHECKPOINT_HASH_CACHE_LIMIT", 2)
-    engine._CHECKPOINT_HASH_CACHE.clear()
-    try:
-        paths = [tmp_path / f"artifact-{index}" for index in range(3)]
-        for index, path in enumerate(paths):
-            path.write_bytes(f"artifact {index}".encode("ascii"))
-            assert engine._cached_sha256(path) == hashlib.sha256(path.read_bytes()).hexdigest()
-
-        assert len(engine._CHECKPOINT_HASH_CACHE) <= 2
-        retained_path = paths[-1]
-        retained_stat = retained_path.stat()
-        retained_path.write_bytes(b"replacement artifact 2")
-        os.utime(
-            retained_path,
-            ns=(retained_stat.st_atime_ns, retained_stat.st_mtime_ns + 1_000_000_000),
-        )
-        assert engine._cached_sha256(retained_path) == hashlib.sha256(retained_path.read_bytes()).hexdigest()
-        assert len(engine._CHECKPOINT_HASH_CACHE) == 2
-        assert retained_path.absolute() in engine._CHECKPOINT_HASH_CACHE
-    finally:
-        engine._CHECKPOINT_HASH_CACHE.clear()
-
-
-def test_checkpoint_hash_cache_invalidates_on_atomic_same_size_replacement(
-    tmp_path: Path,
-) -> None:
-    original = tmp_path / "artifact.bin"
-    replacement = tmp_path / "replacement.bin"
-    original.write_bytes(b"first-content")
-    expected_first = hashlib.sha256(original.read_bytes()).hexdigest()
-    assert engine._cached_sha256(original) == expected_first
-    original_identity = engine._file_identity(original)
-
-    replacement.write_bytes(b"other-content")
-    original_stat = original.stat()
-    os.utime(replacement, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
-    os.replace(replacement, original)
-    replacement_identity = engine._file_identity(original)
-    if replacement_identity == original_identity:
-        pytest.skip("filesystem does not expose a distinct file identity after atomic replace")
-
-    expected_replacement = hashlib.sha256(original.read_bytes()).hexdigest()
-    assert engine._cached_sha256(original) == expected_replacement
-    assert expected_replacement != expected_first
-
-
-def test_hashing_one_checkpoint_does_not_block_an_unrelated_cache_hit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cached_path = tmp_path / "cached.bin"
-    slow_path = tmp_path / "slow.bin"
-    cached_path.write_bytes(b"cached")
-    slow_path.write_bytes(b"slow")
-    expected_cached_hash = hashlib.sha256(cached_path.read_bytes()).hexdigest()
-    engine._CHECKPOINT_HASH_CACHE.clear()
-    assert engine._cached_sha256(cached_path) == expected_cached_hash
-
-    entered_hash = threading.Event()
-    release_hash = threading.Event()
-    cache_hit_finished = threading.Event()
-    original_sha256 = engine._sha256
-    errors: list[BaseException] = []
-
-    def blocking_sha256(path: Path) -> str:
-        if path.absolute() == slow_path.absolute():
-            entered_hash.set()
-            if not release_hash.wait(timeout=5):
-                raise TimeoutError("test did not release blocked checkpoint hash")
-        return original_sha256(path)
-
-    def hash_slow_path() -> None:
-        try:
-            engine._cached_sha256(slow_path)
-        except BaseException as exc:  # surfaced on the test thread below
-            errors.append(exc)
-
-    def use_cached_path() -> None:
-        try:
-            assert engine._cached_sha256(cached_path) == expected_cached_hash
-        except BaseException as exc:  # surfaced on the test thread below
-            errors.append(exc)
-        finally:
-            cache_hit_finished.set()
-
-    monkeypatch.setattr(engine, "_sha256", blocking_sha256)
-    slow_thread = threading.Thread(target=hash_slow_path)
-    hit_thread = threading.Thread(target=use_cached_path)
-    try:
-        slow_thread.start()
-        assert entered_hash.wait(timeout=2)
-        hit_thread.start()
-        assert cache_hit_finished.wait(timeout=2), "unrelated cache hit waited behind full-file hashing"
-    finally:
-        release_hash.set()
-        slow_thread.join(timeout=3)
-        hit_thread.join(timeout=3)
-        engine._CHECKPOINT_HASH_CACHE.clear()
-    assert not slow_thread.is_alive()
-    assert not hit_thread.is_alive()
-    assert not errors
+    assert len(hash_calls) == len(contents) * 3 + 3
 
 
 @pytest.mark.parametrize(
