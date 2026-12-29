@@ -729,6 +729,32 @@ def test_combined_mode_preserves_existing_mov_text_track_and_skips_generation(tm
     assert Path(job["output_path"]).name == "combined-mov.restored-subtitled.mp4"
 
 
+def test_combined_mode_preserves_existing_track_without_subtitle_engine(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "combined-no-engine.mp4"
+    _write_mov_text_clip(source, tmp_path, audio=False)
+    monkeypatch.setattr(
+        api_app,
+        "_subtitle_engine_status",
+        lambda _settings: SimpleNamespace(available=False, reason_code="checkpoint_missing"),
+    )
+    _route_fixtures_for_combined(monkeypatch)
+    store = JobStore(tmp_path / "combined-no-engine.sqlite3")
+    executor = _RecordingExecutor()
+    app = _combined_app(store, executor, port=45148)
+    with TestClient(app, base_url="http://127.0.0.1:45148") as client:
+        response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_restore_subtitle_body(source, tmp_path),
+        )
+        assert response.status_code == 202, response.text
+        item = response.json()["items"][0]
+        job = store.get_v2_job(item["job_id"])
+        assert job["request"]["subtitle_action"] == "preserve_existing"
+        assert executor.submitted
+        assert _count(store.db_path, "v2_jobs") == 1
+
+
 def test_combined_mode_auto_keeps_srt_source_in_mkv(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "combined-srt.mkv"
     _write_clip(source, tmp_path, audio=True, existing_subtitle=True)

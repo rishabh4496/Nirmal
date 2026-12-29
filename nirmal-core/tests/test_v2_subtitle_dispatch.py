@@ -412,6 +412,13 @@ def test_submission_error_and_stale_callback_cannot_discard_new_owner(tmp_path) 
         # Simulate a second submission taking ownership while submission 1 is unwinding.
         token_2 = object()
         dispatcher._active_jobs[job_id] = token_2
+        with store._v2_claim_lock:
+            store._v2_dispatch_claims[job_id] = {
+                "token": token_2,
+                "phase": "active",
+                "stop_requested": False,
+                "stop_notified": False,
+            }
         executor.fail_first_ready.set()
         with pytest.raises(Exception):
             await first
@@ -555,9 +562,10 @@ def test_submit_stop_race_between_claim_and_handoff_never_reaches_executor(tmp_p
     assert snapshot["resume_eligible"] is False
 
 
-def test_stop_during_active_executor_submit_transitions_to_stopping_and_notifies(tmp_path) -> None:
+@pytest.mark.parametrize("stop_via", ["job", "batch"])
+def test_stop_during_executor_handoff_is_not_lost_before_acceptance(tmp_path, stop_via: str) -> None:
     store = _initialized_store(tmp_path / "stop-during-submit.sqlite3")
-    _batch_id, job_id = _create_job(store, "restore_only", None)
+    batch_id, job_id = _create_job(store, "restore_only", None)
 
     class _SlowExecutor:
         def __init__(self) -> None:
@@ -580,9 +588,14 @@ def test_stop_during_active_executor_submit_transitions_to_stopping_and_notifies
         submit_task = asyncio.create_task(dispatcher.submit(job_id))
         await executor.entered.wait()
 
-        # Direct store stop during handoff must transition to 'stopping', never 'stopped'.
-        stop_result = await asyncio.to_thread(store.request_v2_stop, job_id)
-        assert stop_result["snapshot"]["state"] == "stopping"
+        # The public dispatcher path sees an active token here, but the executor
+        # has not accepted ownership. It must leave Stop pending for handoff.
+        if stop_via == "job":
+            stop_result = await dispatcher.control_job(job_id, "stop")
+            assert stop_result["snapshot"]["state"] == "stopping"
+        else:
+            stop_result = await dispatcher.control_batch(batch_id, "stop")
+            assert stop_result["snapshot"]["state"] == "stopping"
 
         # Once executor.submit returns, dispatcher must forward the stop notification once.
         executor.release.set()
@@ -593,6 +606,42 @@ def test_stop_during_active_executor_submit_transitions_to_stopping_and_notifies
         assert executor.on_finished is not None
         finished = await executor.on_finished(job_id)
         assert finished["state"] == "stopped"
+        assert job_id not in dispatcher._active_jobs
+        assert job_id not in store._v2_dispatch_claims
+
+    asyncio.run(exercise())
+
+
+def test_cancelled_executor_handoff_completes_pending_stop(tmp_path) -> None:
+    store = _initialized_store(tmp_path / "cancel-stopping-submit.sqlite3")
+    _batch_id, job_id = _create_job(store, "restore_only", None)
+
+    class _CancellableExecutor:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.never = asyncio.Event()
+            self.stop_requests = 0
+
+        async def submit(self, _job_id: str, _snapshot: dict[str, Any], _on_finished) -> None:
+            self.entered.set()
+            await self.never.wait()
+
+        async def request_stop(self, _job_id: str) -> None:
+            self.stop_requests += 1
+
+    async def exercise() -> None:
+        executor = _CancellableExecutor()
+        dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+        submit_task = asyncio.create_task(dispatcher.submit(job_id))
+        await executor.entered.wait()
+        stopping = await dispatcher.control_job(job_id, "stop")
+        assert stopping["snapshot"]["state"] == "stopping"
+        assert executor.stop_requests == 0  # ownership not accepted yet
+        submit_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await submit_task
+
+        assert store.get_v2_job(job_id)["state"] == "stopped"
         assert job_id not in dispatcher._active_jobs
         assert job_id not in store._v2_dispatch_claims
 

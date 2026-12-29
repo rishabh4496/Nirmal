@@ -37,9 +37,10 @@ class V2Executor(Protocol):
     """Runtime hook for a real executor that owns submitted v2 jobs.
 
     ``submit`` must return after the executor accepts ownership. An exception
-    means it did not accept the job. ``request_stop`` asks the owner to drain
-    work; the executor calls the supplied completion callback when ownership
-    ends, including after it drains a requested Stop.
+    or cancellation before it returns means it did not accept the job.
+    ``request_stop`` asks the owner to drain work; the executor calls the
+    supplied completion callback when ownership ends, including after it drains
+    a requested Stop.
     """
 
     async def submit(
@@ -233,7 +234,11 @@ class V2JobDispatcher:
             except asyncio.CancelledError:
                 if self._active_jobs.get(job_id) is token:
                     self._active_jobs.pop(job_id, None)
-                self._store.release_v2_dispatch_claim(job_id, token)
+                stop_requested = self._store.release_v2_dispatch_claim(job_id, token)
+                if stop_requested:
+                    current = await asyncio.to_thread(self._store.get_v2_job, job_id)
+                    if current["state"] == "stopping":
+                        await asyncio.to_thread(self._store.complete_v2_stop, job_id)
                 raise
             except V2WorkerUnavailable:
                 stop_requested = self._store.release_v2_dispatch_claim(job_id, token)
@@ -288,10 +293,12 @@ class V2JobDispatcher:
         if action in {"stop", "cancel"}:
             result = await asyncio.to_thread(self._store.request_v2_stop, job_id)
             if result["snapshot"]["state"] == "stopping":
-                if job_id in self._active_jobs:
-                    self._store.mark_v2_stop_notified(job_id)
+                token = self._active_jobs.get(job_id)
+                if token is not None:
+                    notify = self._store.mark_v2_stop_notified(job_id, token)
                     assert self._executor is not None
-                    await self._executor.request_stop(job_id)
+                    if notify:
+                        await self._executor.request_stop(job_id)
                 else:
                     snapshot = await asyncio.to_thread(self._store.complete_v2_stop, job_id)
                     return {"changed": result["changed"], "snapshot": snapshot}
@@ -355,10 +362,12 @@ class V2JobDispatcher:
                     continue
                 snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
                 if snapshot["state"] == "stopping":
-                    if job_id in self._active_jobs:
-                        self._store.mark_v2_stop_notified(job_id)
+                    token = self._active_jobs.get(job_id)
+                    if token is not None:
+                        notify = self._store.mark_v2_stop_notified(job_id, token)
                         assert self._executor is not None
-                        await self._executor.request_stop(job_id)
+                        if notify:
+                            await self._executor.request_stop(job_id)
                     else:
                         await asyncio.to_thread(self._store.complete_v2_stop, job_id)
             result["snapshot"] = await asyncio.to_thread(self._store.get_v2_batch, batch_id)

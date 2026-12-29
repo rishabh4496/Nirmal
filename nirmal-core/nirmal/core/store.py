@@ -835,12 +835,25 @@ class JobStore:
                 return True
             return False
 
-    def mark_v2_stop_notified(self, job_id: str) -> None:
-        """Record that ``executor.request_stop`` is being invoked for the active claim."""
+    def mark_v2_stop_notified(self, job_id: str, token: object) -> bool:
+        """Claim the one Stop notification for an executor-accepted claim.
+
+        During ``handing_off`` the executor has not accepted ownership yet. In
+        that phase the dispatcher must leave the notification pending so
+        ``finish_v2_dispatch_handoff`` can forward it after ``submit`` returns.
+        """
         with self._v2_claim_lock:
             claim = self._v2_dispatch_claims.get(job_id)
-            if claim is not None:
+            if (
+                claim is not None
+                and claim["token"] is token
+                and claim["phase"] == "active"
+                and claim["stop_requested"]
+                and not claim["stop_notified"]
+            ):
                 claim["stop_notified"] = True
+                return True
+            return False
 
     def release_v2_dispatch_claim(self, job_id: str, token: object) -> bool:
         """Release only the matching claim token; returns whether stop was requested."""

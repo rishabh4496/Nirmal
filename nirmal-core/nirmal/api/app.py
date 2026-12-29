@@ -1189,8 +1189,16 @@ def create_app(
             package = None
         else:
             package = _load_upscale_api()
-        if body.subtitle is not None:
-            # Fail closed before any manifest or durable row exists.
+        manifest, excluded = await asyncio.to_thread(_build_v2_manifest, body, package)
+        # Probe and classify first: existing subtitle tracks are preserved in
+        # combined modes, and subtitle-only inputs that already have tracks are
+        # no-ops. Neither path needs an ASR engine. Check readiness only if this
+        # manifest contains queued work that will actually generate subtitles.
+        subtitle_generation_needed = any(
+            item.get("state") == "queued" and item.get("subtitle_action") == "generate"
+            for item in manifest
+        )
+        if body.subtitle is not None and subtitle_generation_needed:
             reason = await asyncio.to_thread(_subtitle_engine_reason, body.subtitle)
             if reason is not None:
                 raise _ApiFault(
@@ -1199,7 +1207,7 @@ def create_app(
                     "The selected local subtitle engine is not available.",
                     details={"reason_code": reason},
                 )
-        if body.mode == "subtitle_only":
+        if body.mode == "subtitle_only" and subtitle_generation_needed:
             subtitle_data = body.subtitle.model_dump(mode="json") if body.subtitle is not None else None
             if not v2_dispatcher.subtitle_workers_ready_for(subtitle_data):
                 raise _ApiFault(
@@ -1208,14 +1216,13 @@ def create_app(
                     "This build has no connected subtitle processing worker, so the batch cannot be queued.",
                     retryable=True,
                 )
-        elif not v2_dispatcher.processing_workers_ready:
+        elif body.mode != "subtitle_only" and not v2_dispatcher.processing_workers_ready:
             raise _ApiFault(
                 503,
                 "workers_not_ready",
                 "This build has no connected video processing worker, so the batch cannot be queued.",
                 retryable=True,
             )
-        manifest, excluded = await asyncio.to_thread(_build_v2_manifest, body, package)
         if not persist_no_work and not any(item.get("state") == "queued" for item in manifest):
             # Single-job callers get an error without persisting an orphan v2_batches row.
             item = manifest[0]
