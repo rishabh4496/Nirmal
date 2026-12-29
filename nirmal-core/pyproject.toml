@@ -13,7 +13,7 @@ requires-python = ">=3.12"
 dynamic = ["version"]
 
 # Runtime of the Stage 1 service. Exact pins: these versions were installed from
-# PyPI on 2026-12-28 and are what scripts/smoke_core.py runs against.
+# PyPI on 2026-12-28 and are exercised by scripts/smoke_core_bootstrap.py and scripts/smoke_api_v2.py.
 # websockets is direct because plain uvicorn has no WebSocket protocol without it.
 dependencies = [
     "fastapi==0.170.0",

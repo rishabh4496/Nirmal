@@ -1,14 +1,14 @@
 # Nirmal Runtime, API, WebSocket, and IPC RFC
 
 **Protocol version:** 1
-**Status:** Locked for the Stage 1 implementation. A wire-compatible change may add optional fields; a breaking change requires a new `/api/v2` namespace and `protocol_version`.
+**Status:** Locked for the Stage 1 implementation. A wire-compatible change may add optional fields; a breaking change requires a new `/api/v2` namespace and `protocol_version`. The server also exposes `/api/v2/*` HTTP routes and `WS /api/v2/events`; see [nirmal_rfc_v2_upscaler.md](nirmal_rfc_v2_upscaler.md).
 **Scope:** Rust/Tauri lifecycle, local HTTP API, WebSocket events, job state, span manifest, and durable checkpoints.
 
 ## 1. Contract rules
 
 - The Python core listens only on `127.0.0.1` and an OS-assigned port. It never binds `0.0.0.0`.
 - Every HTTP request carries `Authorization: Bearer <session-token>`. The WebSocket authenticates in its first message; tokens never appear in a URL, persisted database row, telemetry event, or log line.
-- JSON is UTF-8. Unknown request fields are rejected with `400`; event consumers ignore unknown optional response fields.
+- JSON is UTF-8. Unknown request fields and validation errors are rejected with `400` on `/api/v1/*` (`nirmal-core/nirmal/api/app.py:813`) and `422` on `/api/v2/*` (`nirmal-core/nirmal/api/app.py:358`); event consumers ignore unknown optional response fields.
 - IDs are lowercase UUIDv4 strings. Timestamps are RFC 3339 UTC strings. Counters and frame indices are integers.
 - Frame ranges are zero-based and inclusive at both ends. Media timing retains exact integer PTS and rational time base alongside derived display time.
 - All API errors use the shape in Section 3.4. A failed request never changes durable state.
@@ -29,10 +29,10 @@ The exact executable is selected from Nirmal's own runtime directory. The shell 
 The child binds the loopback listener and writes exactly one bootstrap line to stdout:
 
 ```text
-NIRMAL_READY {"type":"nirmal.server.ready","protocol_version":1,"port":43127,"session_id":"uuid"}
+NIRMAL_READY {"type":"nirmal.server.ready","protocol_version":1,"protocol_versions":[1,2],"port":43127,"session_id":"uuid"}
 ```
 
-The port in the example is illustrative. The core chooses the actual ephemeral port. The ready object contains no token. Rust accepts a port only in `1..65535`, checks the protocol version, and then probes `GET /api/v1/health` with the bearer token. Runtime logs go to stderr after the bootstrap line. Invalid JSON, duplicate ready lines, an incompatible version, or a failed authenticated health probe stops startup and closes the child Job Object.
+The port in the example is illustrative. The core chooses the actual ephemeral port. As emitted by `nirmal-core/nirmal/api/server.py`, `protocol_version` echoes the requested `--protocol-version` (`1` or `2`), and `protocol_versions: [1, 2]` advertises that the server exposes both `/api/v1/*` and `/api/v2/*` (including `WS /api/v2/events`; see [nirmal_rfc_v2_upscaler.md](nirmal_rfc_v2_upscaler.md)). The ready object contains no token. Rust accepts a port only in `1..65535`, checks the protocol version, and then probes `GET /api/v1/health` with the bearer token. Runtime logs go to stderr after the bootstrap line. Invalid JSON, duplicate ready lines, an incompatible version, or a failed authenticated health probe stops startup and closes the child Job Object.
 
 The child belongs to a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Closing Nirmal closes the Job Object and terminates the core and its descendants. Rust does not detach the server.
 
@@ -40,7 +40,7 @@ The child belongs to a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL
 
 Rust sends `POST /api/v1/shutdown` with the bearer token and waits up to 5 seconds for a clean exit. If the child remains alive or the connection is broken, Rust closes the Job Object. The shutdown endpoint is process-local and returns `202` before cleanup begins.
 
-The shell treats any child exit before a valid ready line as startup failure. It reports the exit code and the last bounded stderr lines; it redacts environment values and the token.
+The shell treats any child exit before a valid ready line as startup failure. Target requirement: report the exit code and the last bounded stderr lines, redacting environment values and the token. **Current implementation status (pending):** `nirmal-studio/src-tauri/src/core_runtime.rs` currently drains child `stderr` to `io::sink()` and does not capture or surface bounded, redacted stderr lines on startup failure.
 
 ## 3. HTTP API
 
@@ -71,9 +71,9 @@ Registry IDs `gpl-3.0-only`, `apache-2.0`, and `ltx-community-non-commercial` ma
 
 `POST /models/import` accepts `{"root_path":"F:\\kukkiri\\models"}` and returns `202` with an import operation ID. The service checks known candidate paths, declared sizes, and SHA-256 values against its registry. It stores canonical read-only path references and verification results; it never moves, renames, copies, or rewrites the source weights. A folder can yield multiple discovered records. Unsupported or mismatched files are reported per artifact and are not marked verified.
 
-At startup, the registry scans configured read-only weight roots, including an existing `KUKKIRI_WEIGHTS_ROOT` and an explicitly configured `F:\kukkiri\models`. A host without that drive uses its own configured roots; no `F:` assumption is made by default.
+At startup, the registry scans configured read-only weight roots from `KUKKIRI_WEIGHTS_ROOT` and `NIRMAL_WEIGHTS_ROOTS` (`os.pathsep`-delimited) via `_weight_root_candidates()` in `nirmal-core/nirmal/api/app.py`. A host without an `F:` drive uses its own configured roots; no hardcoded `F:` path is assumed by default (the `F:\...` paths in RFC examples are illustrative only).
 
-Downloads are always explicit. `POST /models/{model_id}/download` returns `202` with a `download_id`; `GET /model-downloads/{download_id}` returns state, byte counts, and a failure reason; `DELETE /model-downloads/{download_id}` requests cancellation. Job creation never starts or resumes a model download. Gated Hugging Face downloads require a token supplied through the credential endpoint below; non-gated local use does not.
+Downloads are always explicit. Target contract: `POST /models/{model_id}/download` returns `202` with a `download_id`; `GET /model-downloads/{download_id}` returns state, byte counts, and a failure reason; `DELETE /model-downloads/{download_id}` requests cancellation. **Current implementation status (`nirmal-core/nirmal/api/app.py:1222-1234`):** `POST /api/v1/models/{model_id}/download` returns `404` (`not_found`) for unknown `model_id` and `409` (`prerequisite_unavailable`, `"Model downloads are unavailable because this build has no downloader."`) for registered models; `GET /api/v1/model-downloads/{download_id}` and `DELETE /api/v1/model-downloads/{download_id}` currently return `404` (`not_found`). Job creation never starts or resumes a model download. Gated Hugging Face downloads require a token supplied through the credential endpoint below; non-gated local use does not.
 
 ### 3.2.2 Model credentials
 
@@ -164,7 +164,7 @@ The settings object is strict and accepts only these values and constraints:
 | `ram_cap_bytes`, `gpu_time_cap_seconds` | Positive integer or `null` (no user cap). |
 | `output_codec` | `h264`, `hevc`, or `av1`. |
 | `quality` | `same_as_source` or `higher`. |
-| `weights_root`, `output_root` | Absolute local directories. `temp_root` is an absolute local directory or `null`; `null` selects a suitable non-system volume and is returned in the job snapshot. |
+| `weights_root`, `output_root` | Absolute local directories. Defaults in `nirmal-core/nirmal/core/models.py` are `None` for `weights_root`, `output_root`, and `temp_root` (no hardcoded `F:` default exists in core; example `F:\...` paths above are illustrative). `validate_job_paths()` (`nirmal-core/nirmal/core/paths.py`) rejects missing `weights_root`/`output_root`. `temp_root` is an absolute local directory or `null`; when `null`, `resolve_temp_root()` (`nirmal-core/nirmal/core/paths.py`) on Windows selects the non-system fixed drive (`DRIVE_FIXED`) with the most free space and appends `NirmalTemp`, raising `PrerequisiteUnavailableError` (HTTP `409`) if drive inspection fails or no non-system fixed volume is available (such as on single-drive Windows machines). On non-Windows hosts, it returns `<resolved tempdir>/nirmal-temp`. The resolved value is returned in the job snapshot. |
 | `post_job_action` | `none`, `sleep`, or `shutdown`. |
 
 Defaults are applied by the server when a field is omitted. The effective settings are snapshotted into `request_json`; later profile or preference edits do not mutate a queued job. If a quality control is unsupported, the request fails validation instead of silently changing it.
@@ -177,7 +177,7 @@ Response:
 
 Validation rejects missing local inputs, invalid time strings, inverted ranges, unsupported enum values, and output paths that collide with inputs. The API never downloads weights as a side effect of job creation.
 
-`profile_id` is `null` or a profile returned by `GET /profiles`. When a profile is supplied, its stored settings provide the base and explicit `settings` fields override that base. The complete effective settings are validated and snapshotted before the job is queued.
+`profile_id` is `null` or a profile returned by `GET /profiles` (note: `/profiles` is not yet implemented; see Section 3.7). When a profile is supplied, its stored settings provide the base and explicit `settings` fields override that base. The complete effective settings are validated and snapshotted before the job is queued.
 
 ### 3.4 `GET /jobs/{job_id}` and error shape
 
@@ -196,7 +196,7 @@ All errors:
 }
 ```
 
-Bearer failures return `401`; malformed JSON and schema violations return `400`; unavailable hardware/model prerequisites return `409`; capacity or temporary storage pressure returns `503` with `retryable:true` where a retry can succeed.
+Bearer failures return `401`; malformed JSON and schema violations return `400` on `/api/v1/*` (`nirmal-core/nirmal/api/app.py:813`, `request_validation_error`) and `422` on `/api/v2/*` (`nirmal-core/nirmal/api/app.py:358`, `_v2_json_body`); unavailable hardware/model prerequisites return `409`; capacity or temporary storage pressure returns `503` with `retryable:true` where a retry can succeed.
 
 ### 3.5 Job controls
 
@@ -214,7 +214,9 @@ Bearer failures return `401`; malformed JSON and schema violations return `400`;
 - Each manual ROI is `{ "roi_id":"uuid", "start_frame":integer, "end_frame":integer, "forced_kind":"mosaic_ltx|prior_demosaic_rescue", "enabled":true, "shape":... }`. `shape` is `{ "kind":"rect", "rect":[x0,y0,x1,y1] }` or `{ "kind":"polygon", "points":[[x,y],...] }`. Frame bounds are inclusive. Polygon points are integer source-frame pixels inside frame bounds and are rasterized by the core.
 - Editing a span after Stage 2 starts requires canceling that stage and creating a new span revision; existing verified output is never silently reused across a changed ROI.
 
-### 3.7 Preferences and settings profiles
+### 3.7 Preferences and settings profiles (NOT implemented)
+
+> **Implementation status:** None of the `/api/v1/preferences` or `/api/v1/profiles` routes below are currently implemented in `nirmal-core/nirmal/api/app.py`.
 
 - `GET /preferences` returns `weights_root`, `output_root`, `temp_root`, `post_job_action`, and a revision.
 - `PUT /preferences` accepts those same fields plus `expected_revision`; a stale revision returns `409` with the current revision. Preferences never contain credentials.
@@ -224,6 +226,17 @@ Bearer failures return `401`; malformed JSON and schema violations return `400`;
 - `DELETE /profiles/{profile_id}` deletes only a user profile and returns `204`. System presets are read-only; users clone one through `POST /profiles` before editing it.
 
 Profile names are unique under Unicode case-folding. Existing jobs retain their snapshotted settings when a profile changes or is deleted.
+
+### 3.8 LoRA and NeMo RL routes (implemented)
+
+The following authenticated routes are mounted via `create_lora_router()` in `nirmal-core/nirmal/api/lora.py`:
+
+- `GET /api/v1/lora/modules` probes NeMo RL container prerequisites and returns observed status for video LoRA (`verifier_available: true`, `inference_available: false`, `training_available: false`), NeMo RL (`container_plan_available: true`, `execution_available` derived from prerequisites), and NeMo Framework QLoRA (`available: false`).
+- `POST /api/v1/video-adapters/verify` accepts `{ "manifest_path": string, "allowed_root": string }`, performs read-only verification of a local adapter manifest and weights inside `allowed_root`, and returns the descriptor with `inference_available: false`.
+- `POST /api/v1/nemo-lora/plan` accepts a `NeMoRunRequest` body, probes prerequisites for the requested `container_image`, and returns the generated NeMo RL container plan.
+- `POST /api/v1/nemo-lora/runs` (`202`) accepts a `NeMoRunRequest` body, acquires the shared GPU work gate (returning `409` if video work or another NeMo run is active, or when prerequisites/local image are unavailable), and submits a cancellable background NeMo RL run.
+- `GET /api/v1/nemo-lora/runs/{run_id}` returns the current NeMo RL run record (`404` if unknown).
+- `POST /api/v1/nemo-lora/runs/{run_id}/cancel` requests cancellation for an active NeMo RL run (`404` if unknown).
 
 ## 4. WebSocket event stream
 
@@ -333,3 +346,5 @@ The valid forward path is `queued → probing → scanning → restoring → ver
 ## 9. Compatibility and implementation gate
 
 This RFC fixes the wire names, enum values, frame convention, authentication shape, event cursor behavior, and stage order for the first implementation. Before Stage 1 is unlocked, the server and Rust client must share generated/validated request and event types from this document. No passing build or runtime gate is claimed by this RFC.
+
+**Verification scripts:** `scripts/smoke_core.py` is deprecated. Active smoke checks are `scripts/smoke_core_bootstrap.py` (isolated core bootstrap, readiness handshake, auth, and secret hygiene) and `scripts/smoke_api_v2.py` (API v2 HTTP/WebSocket contract checks; inference remains gated).
