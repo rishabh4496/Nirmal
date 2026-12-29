@@ -437,6 +437,42 @@ class JobStore:
             rows = connection.execute("SELECT job_id FROM jobs ORDER BY created_at DESC, job_id LIMIT ?", (limit,)).fetchall()
             return [self._snapshot(connection, row[0]) for row in rows]
 
+    def has_active_video_work(self) -> bool:
+        """Return whether any durable video job could still own or acquire a GPU.
+
+        This is an existence query over the full jobs table, independent of the
+        UI's paginated history. A scanning job stops blocking only after its
+        latest scan attempt is durably completed; paused and cancelling jobs
+        remain blocking because their worker may still be unwinding or resumed.
+        """
+        with self._lock:
+            connection = self._require_connection()
+            row = connection.execute(
+                """
+                SELECT 1
+                FROM jobs AS job
+                WHERE job.state IN ('queued', 'probing', 'restoring', 'verifying', 'assembling', 'paused', 'cancelling')
+                   OR (
+                       job.state = 'scanning'
+                       AND NOT EXISTS (
+                           SELECT 1
+                           FROM stage_runs AS scan
+                           WHERE scan.job_id = job.job_id
+                             AND scan.stage = 'scan'
+                             AND scan.state = 'completed'
+                             AND scan.attempt = (
+                                 SELECT MAX(latest.attempt)
+                                 FROM stage_runs AS latest
+                                 WHERE latest.job_id = job.job_id
+                                   AND latest.stage = 'scan'
+                             )
+                       )
+                   )
+                LIMIT 1
+                """
+            ).fetchone()
+            return row is not None
+
     def _transition_in_tx(
         self,
         connection: sqlite3.Connection,
@@ -600,14 +636,31 @@ class JobStore:
                 changed = False
             elif state not in _ACTIVE_STATES:
                 raise ConflictError(f"Cannot pause a job in state {state}")
-            elif row["requested_action"] == "pause":
-                changed = False
-            elif row["requested_action"] == "cancel":
-                raise ConflictError("A cancelling job cannot be paused")
             else:
-                connection.execute("UPDATE jobs SET requested_action='pause',updated_at=? WHERE job_id=?", (_now(), job_id))
-                self._emit(connection, emitted, job_id, EventType.JOB_STATE, {"state": state, "requested_action": "pause"})
-                changed = True
+                latest_stage = (
+                    connection.execute(
+                        "SELECT state FROM stage_runs WHERE job_id=? AND stage=? ORDER BY attempt DESC LIMIT 1",
+                        (job_id, row["stage"]),
+                    ).fetchone()
+                    if row["stage"] is not None
+                    else None
+                )
+                if latest_stage is not None and latest_stage["state"] in {
+                    StageRunState.COMPLETED.value,
+                    StageRunState.FAILED.value,
+                    StageRunState.SKIPPED.value,
+                }:
+                    # A finished stage has no worker left to acknowledge a pause. In
+                    # Stage 1-only builds this is the normal state after scanning.
+                    raise ConflictError("Cannot pause a job after its current stage has finished")
+                if row["requested_action"] == "pause":
+                    changed = False
+                elif row["requested_action"] == "cancel":
+                    raise ConflictError("A cancelling job cannot be paused")
+                else:
+                    connection.execute("UPDATE jobs SET requested_action='pause',updated_at=? WHERE job_id=?", (_now(), job_id))
+                    self._emit(connection, emitted, job_id, EventType.JOB_STATE, {"state": state, "requested_action": "pause"})
+                    changed = True
             return ControlResult(snapshot=self._snapshot(connection, job_id), changed=changed)
 
     def request_resume(self, job_id: str) -> ControlResult:
@@ -646,7 +699,54 @@ class JobStore:
                 raise ConflictError(f"Cannot cancel a job in state {state}")
             if state == JobState.CANCELLING.value:
                 return ControlResult(snapshot=self._snapshot(connection, job_id), changed=False)
+            latest_stage = None
+            if row["stage"] is not None:
+                latest_stage = connection.execute(
+                    "SELECT attempt,state FROM stage_runs WHERE job_id=? AND stage=? ORDER BY attempt DESC LIMIT 1",
+                    (job_id, row["stage"]),
+                ).fetchone()
+            stage_finished = latest_stage is not None and latest_stage["state"] in {
+                StageRunState.COMPLETED.value,
+                StageRunState.FAILED.value,
+                StageRunState.SKIPPED.value,
+            }
+            if state == JobState.PAUSED.value and latest_stage is not None and latest_stage["state"] == StageRunState.PAUSED.value:
+                # StageRunState has no cancelled variant. Preserve its checkpoint
+                # while closing the paused run with an explicit cancellation error.
+                connection.execute(
+                    "UPDATE stage_runs SET state=?,finished_at=?,error_json=? WHERE job_id=? AND stage=? AND attempt=?",
+                    (
+                        StageRunState.FAILED.value,
+                        _now(),
+                        _json({
+                            "code": "stage_cancelled",
+                            "message": "Stage cancelled by user while paused.",
+                            "retryable": False,
+                            "details": {},
+                        }),
+                        job_id,
+                        row["stage"],
+                        latest_stage["attempt"],
+                    ),
+                )
+                self._emit(
+                    connection,
+                    emitted,
+                    job_id,
+                    EventType.STAGE_CHANGED,
+                    {
+                        "stage_number": _STAGE_NUMBER[row["stage"]],
+                        "stage": row["stage"],
+                        "state": StageRunState.FAILED.value,
+                        "reason": "cancelled_by_user",
+                    },
+                )
             if state in {JobState.QUEUED.value, JobState.PAUSED.value}:
+                changed = self._transition_in_tx(connection, emitted, job_id, JobState.CANCELLED, reason="cancelled_by_user")
+            elif stage_finished:
+                # The worker is gone, so there is nobody who can finish a
+                # cancellation request at a later scanner checkpoint.
+                self._transition_in_tx(connection, emitted, job_id, JobState.CANCELLING, reason="cancel_requested")
                 changed = self._transition_in_tx(connection, emitted, job_id, JobState.CANCELLED, reason="cancelled_by_user")
             else:
                 changed = self._transition_in_tx(connection, emitted, job_id, JobState.CANCELLING, reason="cancel_requested")

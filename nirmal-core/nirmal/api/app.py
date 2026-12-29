@@ -42,7 +42,7 @@ from nirmal.core import (
 )
 
 from .capabilities import CapabilityCache
-from .jobs import ScanJobDispatcher
+from .jobs import GpuWorkGate, ScanJobDispatcher
 from .lora import create_lora_router
 from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, model_descriptor
 
@@ -490,20 +490,19 @@ def create_app(
     import_lock = asyncio.Lock()
     import_busy = False
     import_tasks: set[asyncio.Task[None]] = set()
-    scan_dispatcher = ScanJobDispatcher(store, journal_root=store.db_path.parent / "scan-journals")
+    gpu_work_gate = GpuWorkGate()
+    scan_dispatcher = ScanJobDispatcher(
+        store,
+        journal_root=store.db_path.parent / "scan-journals",
+        gpu_gate=gpu_work_gate,
+    )
     def has_active_video_work() -> bool:
-        active_states = {"queued", "probing", "restoring", "verifying", "assembling"}
-        for snapshot in store.list_jobs(limit=100):
-            state = getattr(snapshot.state, "value", snapshot.state)
-            if state in active_states:
-                return True
-            if state == "scanning":
-                progress = snapshot.progress
-                if not isinstance(progress, dict) or progress.get("phase") != "complete":
-                    return True
-        return False
+        return store.has_active_video_work()
 
-    lora_router, nemo_run_manager = create_lora_router(has_active_video_work=has_active_video_work)
+    lora_router, nemo_run_manager = create_lora_router(
+        has_active_video_work=has_active_video_work,
+        gpu_gate=gpu_work_gate,
+    )
     closing = False
 
     async def startup() -> None:
@@ -753,6 +752,13 @@ def create_app(
 
     @app.post("/api/v1/jobs/{job_id}/resume")
     async def resume_job(job_id: str) -> JSONResponse:
+        before = await asyncio.to_thread(store.get_job, job_id)
+        before_state = getattr(before.state, "value", before.state)
+        if before_state == "paused":
+            # A paused scan worker may still be unwinding its durable checkpoint.
+            # Wait for its dispatcher slot to clear before request_resume and
+            # submit, otherwise submit can see the old task and silently no-op.
+            await scan_dispatcher.wait_idle(job_id)
         result = await asyncio.to_thread(store.request_resume, job_id)
         if result.changed and getattr(result.snapshot.state, "value", result.snapshot.state) in {"probing", "scanning"}:
             await scan_dispatcher.submit(job_id)

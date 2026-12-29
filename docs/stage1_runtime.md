@@ -4,6 +4,8 @@ Date: 2026-12-29
 Host: Windows 11 x64; workspace `F:\Nirmal`
 Status: passed (Stage 1 scaffold gates)
 
+> Historical note: the original Stage 1 scaffold record below predates the Stage 2 scanner branch. The current implementation status and measurements are recorded in the Stage 2 section at the end of this file and in [`benchmark_report.md`](benchmark_report.md).
+
 ## Python core
 
 The BM-1 core-runtime branch was reviewed and merged into `main` from commit
@@ -108,3 +110,19 @@ Installed and observed versions:
 
 The host reports one RTX 4070. No RTX 3060 is currently visible, so dual-GPU and
 6-GB profile checks remain unverified on this machine.
+
+## Stage 2 branch checkpoint — 2026-12-29
+
+The feature branch `t3/advance-stage-2-scanner-and-muxer` adds a real Stage 1
+continuous scanner and timestamp-aware Stage 4 muxer. The scanner loads Kukkiri's
+verified RF-DETR artifact read-only, probes media with PyAV/ffprobe, checkpoints
+scans in SQLite, and emits durable telemetry. A run on Kukkiri's synthetic mosaic
+sample detected one continuous 192-frame mosaic span. The measured scanner and
+minimal LTX smoke results are recorded in [`benchmark_report.md`](benchmark_report.md).
+
+The LTX smoke used Kukkiri's existing isolated interpreter and Kukkiri's
+`LtxRestorer`; it did not run through a Nirmal restoration worker. Nirmal still has
+no connected Stage 2 restore worker, no Stage 3 verification gate, no Stage 4 job
+orchestration, and no integrated AI upscaler job runner. Full Studio-to-core
+processing and release packaging remain open. The Stage 2 branch is not merged to
+`main` in this checkpoint.

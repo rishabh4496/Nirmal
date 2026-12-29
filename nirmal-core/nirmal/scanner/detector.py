@@ -192,6 +192,7 @@ class RfdetrDetector:
                 model = RFDETRSegMedium(
                     pretrain_weights=os.fspath(checkpoint_path),
                     resolution=artifact.resolution,
+                    num_classes=len(artifact.class_names),
                     device=device,
                 )
         except Exception as exc:

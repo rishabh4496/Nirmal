@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 
+import nirmal.api.app as app_module
 from nirmal.api.app import _SecurityMiddleware, _parse_allowed_origins, create_app
-from nirmal.core import JobCreateRequest, JobState, JobStore, JobSettings, WholeSelection
+from nirmal.api.jobs import GpuWorkGate, ScanJobDispatcher
+from nirmal.core import JobCreateRequest, JobState, JobStore, JobSettings, Stage, WholeSelection
 
 
 def test_allowed_origins_are_exact_and_support_dev_and_tauri() -> None:
@@ -204,5 +206,108 @@ def test_create_job_dispatches_real_detector_and_persists_clear_failure_when_wei
         assert "verified detector" in failed.error["message"]
         assert str(weights_root) not in json.dumps(failed.error)
     finally:
+        store.close()
+
+
+def test_resume_waits_for_paused_scan_worker_before_resubmitting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "source.mkv"
+    source.write_bytes(b"source")
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    job = store.create_job(
+        JobCreateRequest(
+            input=str(source),
+            output=str(tmp_path / "out.mkv"),
+            selection=WholeSelection(kind="whole"),
+            settings=JobSettings(weights_root=str(tmp_path), output_root=str(tmp_path), temp_root=str(tmp_path)),
+        )
+    )
+    store.transition_job(job.job_id, JobState.PROBING)
+    store.transition_job(job.job_id, JobState.SCANNING)
+    store.start_stage(job.job_id, Stage.SCAN, 1)
+    store.request_pause(job.job_id)
+    store.acknowledge_pause(job.job_id)
+
+    class ControlledDispatcher:
+        def __init__(self) -> None:
+            self.wait_entered = asyncio.Event()
+            self.release_wait = asyncio.Event()
+            self.actions: list[tuple[str, JobState]] = []
+
+        async def wait_idle(self, job_id: str) -> None:
+            self.actions.append(("wait", store.get_job(job_id).state))
+            self.wait_entered.set()
+            await self.release_wait.wait()
+
+        async def submit(self, job_id: str) -> None:
+            self.actions.append(("submit", store.get_job(job_id).state))
+
+    dispatcher = ControlledDispatcher()
+    monkeypatch.setattr(app_module, "ScanJobDispatcher", lambda *_args, **_kwargs: dispatcher)
+    app = create_app(
+        store=store,
+        session_token="s" * 64,
+        bound_port=43123,
+        session_id="resume-race-test",
+        on_shutdown=lambda: None,
+    )
+    route = next(route for route in app.routes if getattr(route, "path", None) == "/api/v1/jobs/{job_id}/resume")
+
+    async def resume() -> None:
+        pending = asyncio.create_task(route.endpoint(job.job_id))
+        await asyncio.wait_for(dispatcher.wait_entered.wait(), timeout=1)
+        assert store.get_job(job.job_id).state is JobState.PAUSED
+        assert dispatcher.actions == [("wait", JobState.PAUSED)]
+        dispatcher.release_wait.set()
+        response = await pending
+        assert response.status_code == 202
+        assert store.get_job(job.job_id).state is JobState.SCANNING
+        assert dispatcher.actions == [("wait", JobState.PAUSED), ("submit", JobState.SCANNING)]
+
+    try:
+        asyncio.run(resume())
+    finally:
+        store.close()
+
+
+def test_dispatcher_shutdown_releases_waiting_queued_job_without_starting_it(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    source = tmp_path / "source.mkv"
+    source.write_bytes(b"source")
+    job = store.create_job(
+        JobCreateRequest(
+            input=str(source),
+            output=str(tmp_path / "out.mkv"),
+            selection=WholeSelection(kind="whole"),
+            settings=JobSettings(weights_root=str(tmp_path), output_root=str(tmp_path), temp_root=str(tmp_path)),
+        )
+    )
+
+    class ObservedGate(GpuWorkGate):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocked = asyncio.Event()
+
+        def try_acquire(self, owner: str) -> bool:
+            acquired = super().try_acquire(owner)
+            if not acquired:
+                self.blocked.set()
+            return acquired
+
+    gate = ObservedGate()
+    assert gate.try_acquire("nemo:test") is True
+    dispatcher = ScanJobDispatcher(store, journal_root=tmp_path / "journals", gpu_gate=gate)
+
+    async def run() -> None:
+        await dispatcher.submit(job.job_id)
+        await asyncio.wait_for(gate.blocked.wait(), timeout=1)
+        await dispatcher.close(timeout_seconds=1)
+        assert store.get_job(job.job_id).state is JobState.QUEUED
+
+    try:
+        asyncio.run(run())
+    finally:
+        gate.release("nemo:test")
         store.close()
 

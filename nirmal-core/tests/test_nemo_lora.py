@@ -367,6 +367,93 @@ def test_same_host_path_cannot_be_mounted_both_ro_and_rw() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "readonly_source,writable_source",
+    [
+        ("/srv/kukkiri-weights", "/srv/kukkiri-weights/checkpoints"),
+        ("/srv/kukkiri-weights/model", "/srv/kukkiri-weights"),
+        (r"D:\models\weights", r"d:\models"),
+    ],
+)
+def test_readonly_and_writable_mount_sources_cannot_overlap_by_ancestry(
+    readonly_source: str,
+    writable_source: str,
+) -> None:
+    with pytest.raises(ValidationError, match="overlap across read-only and writable"):
+        NeMoRunRequest(
+            workflow=NeMoWorkflow.SFT,
+            backend=NeMoBackend.AUTOMODEL,
+            model_id="Qwen/Qwen2.5-1.5B",
+            mounts=(
+                NeMoMountSpec(
+                    source=readonly_source,
+                    target="/data/model",
+                    role=NeMoMountRole.MODEL,
+                    readonly=True,
+                ),
+                NeMoMountSpec(
+                    source=writable_source,
+                    target="/checkpoints/run",
+                    role=NeMoMountRole.CHECKPOINTS,
+                    readonly=False,
+                ),
+            ),
+        )
+
+
+def test_readonly_and_writable_sibling_sources_do_not_overlap() -> None:
+    request = NeMoRunRequest(
+        workflow=NeMoWorkflow.SFT,
+        backend=NeMoBackend.AUTOMODEL,
+        model_id="Qwen/Qwen2.5-1.5B",
+        mounts=(
+            NeMoMountSpec(
+                source="/srv/weights",
+                target="/data/model",
+                role=NeMoMountRole.MODEL,
+                readonly=True,
+            ),
+            NeMoMountSpec(
+                source="/srv/weights-output",
+                target="/checkpoints/run",
+                role=NeMoMountRole.CHECKPOINTS,
+                readonly=False,
+            ),
+        ),
+    )
+    assert len(request.mounts) == 2
+
+
+def test_runtime_mounts_reject_symlink_alias_overlap(tmp_path: Path) -> None:
+    from nirmal.nemo_lora.runner import _validate_runtime_mounts
+
+    actual_root = tmp_path / "actual"
+    weights_dir = actual_root / "weights"
+    weights_dir.mkdir(parents=True)
+    writable_alias = tmp_path / "writable-alias"
+    try:
+        writable_alias.symlink_to(actual_root, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlinks are unavailable on this host: {exc}")
+
+    mounts = (
+        NeMoMountSpec(
+            source=str(weights_dir),
+            target="/data/model",
+            role=NeMoMountRole.MODEL,
+            readonly=True,
+        ),
+        NeMoMountSpec(
+            source=str(writable_alias),
+            target="/checkpoints/run",
+            role=NeMoMountRole.CHECKPOINTS,
+            readonly=False,
+        ),
+    )
+    with pytest.raises(ValidationFailure, match="overlap across read-only and writable"):
+        _validate_runtime_mounts(mounts, create_output_dirs=False)
+
+
 def test_env_var_allowlist_and_secret_name_only_forwarding() -> None:
     with pytest.raises(ValidationFailure, match="not allowlisted"):
         NeMoRunRequest(

@@ -15,6 +15,8 @@ from typing import Any, Callable, Protocol, Sequence
 from nirmal.core.errors import PrerequisiteUnavailableError, ValidationFailure
 
 from .models import (
+    _host_paths_equal,
+    _readonly_writable_mount_overlap,
     NeMoExecutionResult,
     NeMoExecutionStatus,
     NeMoMountRole,
@@ -87,15 +89,9 @@ def _validate_runtime_mounts(
     *,
     create_output_dirs: bool,
 ) -> None:
-    seen_sources: dict[str, bool] = {}
+    resolved_sources: list[tuple[str, bool]] = []
     for mount in mounts:
         source_text = validate_host_path(mount.source, label="mount.source")
-        key = source_text.casefold()
-        if key in seen_sources and seen_sources[key] != mount.readonly:
-            raise ValidationFailure(
-                f"host path {source_text!r} cannot be mounted both read-only and writable"
-            )
-        seen_sources[key] = mount.readonly
         if mount.role in _READONLY_ROLES and not mount.readonly:
             raise ValidationFailure(
                 f"mount role {mount.role.value!r} must be read-only"
@@ -119,6 +115,18 @@ def _validate_runtime_mounts(
                 raise ValidationFailure(
                     f"read-only {mount.role.value} mount path does not exist: {source_text}"
                 )
+        resolved_sources.append((str(path.resolve(strict=False)), mount.readonly))
+
+    overlap = _readonly_writable_mount_overlap(resolved_sources)
+    if overlap is not None:
+        left, right = overlap
+        if _host_paths_equal(left, right):
+            raise ValidationFailure(
+                f"host path {left!r} cannot be mounted both read-only and writable"
+            )
+        raise ValidationFailure(
+            f"host mount sources overlap across read-only and writable mounts: {left!r} and {right!r}"
+        )
 
 
 def _inject_container_name(

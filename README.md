@@ -1,50 +1,64 @@
 # Nirmal
 
-Nirmal is an in-progress local-first Windows desktop project intended for GPU-assisted video restoration, temporal reconstruction, and lossless passthrough of clean spans.
+Nirmal is a local-first Windows video restoration and upscale workstation in active development. The repository contains the desktop Studio shell, a FastAPI core, a Stage 1 continuous-span scanner, a Stage 4 muxing library, experimental LoRA/NeMo utilities, and benchmark tooling.
 
-## Development status
+## Current implementation status
 
-Stage 0 covers the architecture contract and reference audit. Stage 1 provides the Python core service: an authenticated loopback HTTP and WebSocket server, SQLite job persistence, and capability reporting. Stage workers and inference are not implemented, so accepted jobs remain queued and the pipeline is reported as unavailable.
+- **Stage 0:** repository, architecture contract, Kukkiri source audit, and local environment notes.
+- **Stage 1:** authenticated loopback API, SQLite job state, capability probes, continuous-span scanning, and a real RF-DETR benchmark CLI.
+- **Stage 2:** the scanner and muxer pieces exist, but there is no integrated Nirmal restore worker or scanner-to-restorer-to-output orchestration yet. A separate LTX smoke result used the Kukkiri interpreter and does not establish an integrated Nirmal restore job.
+- **Stage 3:** verification metrics and gates are partial; calibrated production thresholds and a full restore retry loop are not complete.
+- **Stage 4:** mux planning and A/V verification code exist, but end-to-end output assembly with the restoration worker is not complete.
+- **Upscaling:** API and Studio design work exists on separate feature branches. It is not yet a runnable inference path in the integrated application.
+- **Studio and release:** the Tauri/React application is a development shell. A production Windows installer, portable distribution, and private release are not available yet.
 
-The desktop studio and Windows packaging are not implemented. This repository does not establish that any model works or report performance results.
+See [`docs/benchmark_report.md`](docs/benchmark_report.md) for measured Stage 1 runs and the small external LTX smoke test, including scope and limitations. No full Nirmal video restoration or Kukkiri head-to-head benchmark is reported there.
 
 ## Repository layout
 
-- `nirmal-core/` contains the Stage 1 Python service.
-- `scripts/` contains the core setup helper and smoke check.
-- `docs/` contains development and runtime notes.
-- `reference/` is gitignored and holds local upstream checkouts used as reference material.
+- `nirmal-core/` — Python service and processing libraries.
+- `nirmal-studio/` — Tauri and React desktop client.
+- `benchmarks/` — repeatable real-media benchmark commands and reports.
+- `scripts/` — setup and developer utilities.
+- `docs/` — RFC, architecture audit, runtime notes, and stage reports.
+- `reference/kukkiri/` — optional read-only upstream source checkout; it is gitignored.
 
-## Set up and run the core
+## Development setup
 
-From the repository root, the core-only developer setup script creates `.venv` and installs `nirmal-core`:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\setup_core.ps1
-```
-
-The package README at [`nirmal-core/README.md`](nirmal-core/README.md) also documents a `uv sync` setup command. That command requires `uv` to be installed.
-
-After setup, run the HTTP/WebSocket smoke check with the created environment:
+Use the repository's isolated Python 3.12 environment. From the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\smoke_core.py
+uv sync --project nirmal-core --extra test
+uv run --project nirmal-core --extra test pytest nirmal-core/tests tests -q
 ```
 
-## Tests
-
-The pytest suite in [`tests/`](tests/) covers the Stage 1 domain models, the SQLite store, and the HTTP API. It uses the real `nirmal-core` code, with no inference. Test-only packages are pinned in [`tests/requirements.txt`](tests/requirements.txt). From the repository root, with the `.venv` created above (or the one created by the commands in [`tests/README.md`](tests/README.md)):
+For Studio checks:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -e nirmal-core -r tests\requirements.txt
-.\.venv\Scripts\python.exe -m pytest tests -q
+Push-Location nirmal-studio
+npm ci
+npm run typecheck
+npm run build
+Pop-Location
+cargo check --manifest-path nirmal-studio/src-tauri/Cargo.toml
+cargo test --manifest-path nirmal-studio/src-tauri/Cargo.toml
 ```
 
-This README does not report test results.
+The benchmark CLI uses the configured, locally available RF-DETR checkpoint and writes a JSON report:
+
+```powershell
+uv run --project nirmal-core --extra video python benchmarks/run_stage1_scan.py --input input.mp4 --weights-root F:\kukkiri\models --output-json temp\scan-report.json
+```
+
+The configured weights root is opened read-only. Benchmark output must point to a writable Nirmal-owned directory.
+
+## Runtime and weights
+
+Nirmal does not bundle model weights. Configure local model paths explicitly. Do not point write caches or output directories into a Kukkiri installation; model imports are read-only. Current LTX and upscaler capabilities are reported as unavailable unless their isolated runtime and verified model artifacts are configured.
 
 ## Legal and build notes
 
 - [Project license](LICENSE)
-- [Third-party and model-weight notices](NOTICE.md)
+- [Third-party and model notices](NOTICE.md)
 - [Benchmark procedure](benchmarks/README.md)
-- [Packaging instructions](packaging/README.md)
+- [Windows packaging status](packaging/README.md)

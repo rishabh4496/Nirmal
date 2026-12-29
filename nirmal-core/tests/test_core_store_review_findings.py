@@ -120,6 +120,109 @@ def test_pause_resume_emit_stage_state_events(tmp_path: Path) -> None:
         store.close()
 
 
+def test_completed_scan_cannot_be_paused_without_a_worker(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    try:
+        job_id = _create_job(store, tmp_path)
+        _start_scan(store, job_id)
+        store.finish_stage(job_id, Stage.SCAN, 1, StageRunState.COMPLETED, {"frames": 20})
+
+        with pytest.raises(ConflictError, match="after its current stage has finished"):
+            store.request_pause(job_id)
+
+        snapshot = store.get_job(job_id)
+        assert snapshot.state is JobState.SCANNING
+        assert snapshot.requested_action is None
+        assert next(run for run in snapshot.stage_runs if run.stage is Stage.SCAN).state is StageRunState.COMPLETED
+    finally:
+        store.close()
+
+
+def test_completed_scan_cancellation_finishes_without_a_worker(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    try:
+        job_id = _create_job(store, tmp_path)
+        _start_scan(store, job_id)
+        store.finish_stage(job_id, Stage.SCAN, 1, StageRunState.COMPLETED, {"frames": 20})
+
+        result = store.request_cancel(job_id)
+
+        assert result.changed is True
+        assert result.snapshot.state is JobState.CANCELLED
+        assert next(run for run in result.snapshot.stage_runs if run.stage is Stage.SCAN).state is StageRunState.COMPLETED
+        assert any(event.type is EventType.JOB_CANCELLED for event in store.events_after(job_id, 0))
+    finally:
+        store.close()
+
+
+def test_cancelling_paused_scan_closes_its_stage_run(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    try:
+        job_id = _create_job(store, tmp_path)
+        _start_scan(store, job_id)
+        store.request_pause(job_id)
+        paused = store.acknowledge_pause(job_id)
+        assert paused.state is JobState.PAUSED
+
+        cancelled = store.request_cancel(job_id).snapshot
+
+        assert cancelled.state is JobState.CANCELLED
+        scan_run = next(run for run in cancelled.stage_runs if run.stage is Stage.SCAN)
+        assert scan_run.state is StageRunState.FAILED
+        assert scan_run.error is not None
+        assert scan_run.error["code"] == "stage_cancelled"
+    finally:
+        store.close()
+
+
+def test_active_video_work_query_finds_old_job_beyond_history_page(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    store.initialize()
+    try:
+        old_job_id = _create_job(store, tmp_path)
+        _start_scan(store, old_job_id)
+        with store._tx() as (connection, _emitted):
+            connection.execute(
+                "UPDATE jobs SET created_at=? WHERE job_id=?",
+                ("2000-01-01T00:00:00.000Z", old_job_id),
+            )
+
+        for _ in range(105):
+            history_job_id = _create_job(store, tmp_path)
+            store.transition_job(history_job_id, JobState.CANCELLED)
+
+        assert old_job_id not in {job.job_id for job in store.list_jobs(limit=100)}
+        assert store.has_active_video_work() is True
+
+        store.finish_stage(old_job_id, Stage.SCAN, 1, StageRunState.COMPLETED, {"frames": 20})
+        assert store.has_active_video_work() is False
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("terminal_action", ["pause", "cancel"])
+def test_paused_and_cancelling_video_jobs_block_nemo(tmp_path: Path, terminal_action: str) -> None:
+    store = JobStore(tmp_path / f"{terminal_action}.sqlite3")
+    store.initialize()
+    try:
+        job_id = _create_job(store, tmp_path)
+        _start_scan(store, job_id)
+        if terminal_action == "pause":
+            store.request_pause(job_id)
+            store.acknowledge_pause(job_id)
+            assert store.get_job(job_id).state is JobState.PAUSED
+        else:
+            result = store.request_cancel(job_id)
+            assert result.snapshot.state is JobState.CANCELLING
+
+        assert store.has_active_video_work() is True
+    finally:
+        store.close()
+
+
 def test_recovery_emits_paused_stage_state_event(tmp_path: Path) -> None:
     store = JobStore(tmp_path / "jobs.sqlite3")
     store.initialize()

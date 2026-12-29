@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ntpath
+import posixpath
 from enum import Enum
+from pathlib import PureWindowsPath
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -144,6 +147,46 @@ _ROLE_CONTAINER_ROOTS: dict[NeMoMountRole, tuple[str, ...]] = {
 }
 
 
+def _host_paths_overlap(left: str, right: str) -> bool:
+    """Return whether two normalized local mount paths overlap by ancestry."""
+    left_is_windows = bool(PureWindowsPath(left).drive)
+    right_is_windows = bool(PureWindowsPath(right).drive)
+    if left_is_windows != right_is_windows:
+        return False
+    path_module = ntpath if left_is_windows else posixpath
+    try:
+        common = path_module.commonpath((left, right))
+    except ValueError:
+        # Different Windows drives cannot have a common local mount ancestor.
+        return False
+    normalized_common = path_module.normcase(common)
+    return normalized_common in {
+        path_module.normcase(left),
+        path_module.normcase(right),
+    }
+
+
+def _host_paths_equal(left: str, right: str) -> bool:
+    path_module = ntpath if PureWindowsPath(left).drive else posixpath
+    return path_module.normcase(path_module.normpath(left)) == path_module.normcase(
+        path_module.normpath(right)
+    )
+
+
+def _readonly_writable_mount_overlap(
+    mounts: tuple[tuple[str, bool], ...] | list[tuple[str, bool]],
+) -> tuple[str, str] | None:
+    """Return mixed-mode host mount paths that overlap by equality or ancestry."""
+    prior: list[tuple[str, bool]] = []
+    for mount_source, readonly in mounts:
+        source = validate_host_path(mount_source, label="mount.source")
+        for other_source, other_readonly in prior:
+            if other_readonly != readonly and _host_paths_overlap(other_source, source):
+                return other_source, source
+        prior.append((source, readonly))
+    return None
+
+
 class NeMoMountSpec(_StrictModel):
     """Validated bind mount mapping a local host path to an allowed container path.
 
@@ -253,14 +296,18 @@ class NeMoRunRequest(_StrictModel):
         if len(set(targets)) != len(targets):
             raise ValueError("mount targets must be unique")
 
-        source_modes: dict[str, bool] = {}
-        for mount in self.mounts:
-            key = mount.source.casefold()
-            if key in source_modes and source_modes[key] != mount.readonly:
+        overlap = _readonly_writable_mount_overlap(
+            [(mount.source, mount.readonly) for mount in self.mounts]
+        )
+        if overlap is not None:
+            left, right = overlap
+            if _host_paths_equal(left, right):
                 raise ValueError(
-                    f"host path {mount.source!r} cannot be mounted both read-only and writable"
+                    f"host path {left!r} cannot be mounted both read-only and writable"
                 )
-            source_modes[key] = mount.readonly
+            raise ValueError(
+                f"host mount sources overlap across read-only and writable mounts: {left!r} and {right!r}"
+            )
 
         validated_overrides = tuple(
             validate_hydra_override(

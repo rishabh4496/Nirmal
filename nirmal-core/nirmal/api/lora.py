@@ -22,6 +22,7 @@ from nirmal.adapters.video import (
     load_and_verify_adapter_stack,
 )
 from nirmal.core.errors import ConflictError, NotFoundError, PrerequisiteUnavailableError, ValidationFailure
+from nirmal.api.jobs import GpuWorkGate
 from nirmal.nemo_lora import (
     NEMO_ADAPTER_FAMILY,
     LORA_CONFIG_PREFIX_BY_BACKEND,
@@ -173,51 +174,66 @@ class _NemoRun:
 class NemoRunManager:
     """One-at-a-time NeMo run controller with cancellable background execution."""
 
-    def __init__(self, *, has_active_video_work: Callable[[], bool] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        has_active_video_work: Callable[[], bool] | None = None,
+        gpu_gate: GpuWorkGate | None = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._runs: dict[str, _NemoRun] = {}
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nirmal-nemo-rl")
         self._closed = False
         self._has_active_video_work = has_active_video_work
+        self._gpu_gate = gpu_gate or GpuWorkGate()
 
     def submit(self, request: NeMoRunRequest) -> dict[str, Any]:
         if self._has_active_video_work is not None and self._has_active_video_work():
             raise ConflictError("Pause or finish the active video job before starting NeMo RL training.")
-        report = probe_nemo_prerequisites(container_image=request.container_image)
-        blockers = list(report.blockers)
-        if report.container_ready and not report.nemo_rl_image.available:
-            blockers.append(report.nemo_rl_image.reason or "NeMo RL image is not available locally.")
-        if blockers or not report.container_ready or not report.nemo_rl_image.available:
-            detail = "; ".join(blockers) or "NeMo RL container prerequisites are unavailable."
-            raise PrerequisiteUnavailableError(
-                f"Cannot start NeMo RL training: {detail}",
-                details={"blockers": blockers, "qlora_available": False},
+        reservation_owner = f"nemo:{uuid4()}"
+        if not self._gpu_gate.try_acquire(reservation_owner):
+            raise ConflictError("The GPU is reserved by an active video or NeMo workload.")
+        submitted = False
+        try:
+            report = probe_nemo_prerequisites(container_image=request.container_image)
+            blockers = list(report.blockers)
+            if report.container_ready and not report.nemo_rl_image.available:
+                blockers.append(report.nemo_rl_image.reason or "NeMo RL image is not available locally.")
+            if blockers or not report.container_ready or not report.nemo_rl_image.available:
+                detail = "; ".join(blockers) or "NeMo RL container prerequisites are unavailable."
+                raise PrerequisiteUnavailableError(
+                    f"Cannot start NeMo RL training: {detail}",
+                    details={"blockers": blockers, "qlora_available": False},
+                )
+
+            plan = build_nemo_rl_plan(
+                request,
+                prerequisites=report,
+                docker_executable=report.docker_cli.path or "docker",
             )
+            if not plan.can_execute_locally:
+                raise PrerequisiteUnavailableError(
+                    "Cannot start NeMo RL training because the runtime probe is not ready.",
+                    details={"blockers": list(plan.execution_blockers), "qlora_available": False},
+                )
 
-        plan = build_nemo_rl_plan(
-            request,
-            prerequisites=report,
-            docker_executable=report.docker_cli.path or "docker",
-        )
-        if not plan.can_execute_locally:
-            raise PrerequisiteUnavailableError(
-                "Cannot start NeMo RL training because the runtime probe is not ready.",
-                details={"blockers": list(plan.execution_blockers), "qlora_available": False},
-            )
+            with self._lock:
+                if self._closed:
+                    raise PrerequisiteUnavailableError("NeMo RL runner is shutting down.")
+                if any(run.state in {"running", "starting"} for run in self._runs.values()):
+                    raise ConflictError("A NeMo RL training run is already active.")
+                run_id = str(uuid4())
+                cancel_event = threading.Event()
+                record = _NemoRun(run_id, plan.plan_sha256, cancel_event)
+                self._runs[run_id] = record
+                self._executor.submit(self._execute, record, plan, report, reservation_owner)
+                submitted = True
+                return record.to_dict()
+        finally:
+            if not submitted:
+                self._gpu_gate.release(reservation_owner)
 
-        with self._lock:
-            if self._closed:
-                raise PrerequisiteUnavailableError("NeMo RL runner is shutting down.")
-            if any(run.state in {"running", "starting"} for run in self._runs.values()):
-                raise ConflictError("A NeMo RL training run is already active.")
-            run_id = str(uuid4())
-            cancel_event = threading.Event()
-            record = _NemoRun(run_id, plan.plan_sha256, cancel_event)
-            self._runs[run_id] = record
-            self._executor.submit(self._execute, record, plan, report)
-            return record.to_dict()
-
-    def _execute(self, record: _NemoRun, plan: Any, report: NeMoPrerequisiteReport) -> None:
+    def _execute(self, record: _NemoRun, plan: Any, report: NeMoPrerequisiteReport, reservation_owner: str) -> None:
         try:
             result = run_nemo_rl_plan(
                 plan,
@@ -232,6 +248,8 @@ class NemoRunManager:
             with self._lock:
                 record.failure = f"NeMo RL run failed ({type(exc).__name__})."
                 record.state = "failed"
+        finally:
+            self._gpu_gate.release(reservation_owner)
 
     def get(self, run_id: str) -> dict[str, Any]:
         with self._lock:
@@ -258,7 +276,9 @@ class NemoRunManager:
             for record in self._runs.values():
                 if record.state in {"running", "starting"}:
                     record.cancel_event.set()
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        # Keep queued work runnable so it can observe its cancellation event and
+        # release its GPU reservation in _execute's finally block.
+        self._executor.shutdown(wait=False, cancel_futures=False)
 
 
 def create_lora_router(
@@ -266,9 +286,10 @@ def create_lora_router(
     manager: NemoRunManager | None = None,
     probe: Callable[..., NeMoPrerequisiteReport] = probe_nemo_prerequisites,
     has_active_video_work: Callable[[], bool] | None = None,
+    gpu_gate: GpuWorkGate | None = None,
 ) -> tuple[APIRouter, NemoRunManager]:
     router = APIRouter()
-    run_manager = manager or NemoRunManager(has_active_video_work=has_active_video_work)
+    run_manager = manager or NemoRunManager(has_active_video_work=has_active_video_work, gpu_gate=gpu_gate)
 
     @router.get("/api/v1/lora/modules")
     async def lora_modules() -> dict[str, Any]:
