@@ -445,8 +445,24 @@ def _run_request(request_path: Path) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Isolated Nirmal LTX restoration worker")
-    parser.add_argument("--request", required=True, help="Path to bounded request JSON manifest")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--request", help="Path to bounded request JSON manifest")
+    mode.add_argument(
+        "--check-runtime",
+        action="store_true",
+        help="Import and validate the configured LTX runtime without loading model weights",
+    )
     args = parser.parse_args(argv)
+    if args.check_runtime:
+        try:
+            _import_runtime()
+        except _WorkerFailure as exc:
+            sys.stderr.write(f"[{exc.code}] {exc.message}\n")
+            return exc.exit_code
+        except Exception as exc:
+            sys.stderr.write(f"[runtime_unavailable] {type(exc).__name__}: {exc}\n")
+            return 3
+        return 0
     return _run_request(Path(args.request))
 
 

@@ -233,8 +233,36 @@ class LtxWorkerClient:
 
     def __init__(self, config: LtxWorkerConfig) -> None:
         self.config = config
+        self._runtime_probe_lock = threading.Lock()
+        self._runtime_probe_result: tuple[str | None, str | None] | None = None
 
-    def check_availability(self, *, adapter_path: str | Path | None = None) -> LtxAvailability:
+    def check_availability(
+        self,
+        *,
+        adapter_path: str | Path | None = None,
+        probe_runtime: bool = True,
+    ) -> LtxAvailability:
+        availability = self._check_configuration_availability(adapter_path=adapter_path)
+        if not availability.available or not probe_runtime:
+            return availability
+
+        code, reason = self._probe_runtime()
+        if code is not None:
+            return LtxAvailability(
+                available=False,
+                code=code,
+                reason=reason,
+                weights_dir=availability.weights_dir,
+                missing_weights=availability.missing_weights,
+            )
+        return availability
+
+    def _check_configuration_availability(
+        self,
+        *,
+        adapter_path: str | Path | None = None,
+    ) -> LtxAvailability:
+        """Check local configuration and read-only weight presence without importing runtime code."""
         cfg = self.config
         if not cfg.enabled:
             return LtxAvailability(
@@ -312,6 +340,71 @@ class LtxWorkerClient:
 
         return LtxAvailability(available=True, weights_dir=str(weights_dir))
 
+    def _probe_runtime(self) -> tuple[str | None, str | None]:
+        """Use the configured interpreter and entrypoint to verify runtime imports once per client."""
+        with self._runtime_probe_lock:
+            if self._runtime_probe_result is not None:
+                return self._runtime_probe_result
+
+            cfg = self.config
+            assert cfg.python_executable is not None
+            assert cfg.weights_root is not None
+            cache_root, temp_root = _resolve_roots(cfg)
+            try:
+                env = build_worker_env(
+                    work_dir=temp_root,
+                    cache_root=cache_root,
+                    weights_root=Path(cfg.weights_root),
+                    forbidden_roots=cfg.forbidden_write_roots,
+                    extra_env=cfg.extra_env,
+                )
+                kwargs: dict[str, Any] = {
+                    "cwd": str(temp_root),
+                    "env": env,
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.PIPE,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "shell": False,
+                    "timeout": 30.0,
+                    "check": False,
+                }
+                if os.name == "nt":
+                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                result = subprocess.run(
+                    [
+                        str(Path(cfg.python_executable).resolve()),
+                        str(cfg.entry_script.resolve()),
+                        "--check-runtime",
+                    ],
+                    **kwargs,
+                )
+            except subprocess.TimeoutExpired:
+                self._runtime_probe_result = (
+                    LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
+                    "LTX runtime import check timed out after 30 seconds.",
+                )
+            except LtxWorkerError as exc:
+                self._runtime_probe_result = (exc.code, exc.message)
+            except OSError as exc:
+                self._runtime_probe_result = (
+                    LtxWorkerErrorCode.INTERPRETER_UNAVAILABLE.value,
+                    f"Failed to launch the configured worker interpreter: {exc}",
+                )
+            else:
+                if result.returncode == 0:
+                    self._runtime_probe_result = (None, None)
+                else:
+                    detail = (result.stderr or result.stdout).strip()
+                    self._runtime_probe_result = (
+                        LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
+                        _tail(detail, 1024)
+                        or "The configured worker interpreter could not import kukkiri.ltx.LtxRestorer.",
+                    )
+            return self._runtime_probe_result
+
     def restore(
         self,
         crops: Any,
@@ -334,7 +427,9 @@ class LtxWorkerClient:
         request_id: str | None = None,
     ) -> LtxRestorationResult:
         cfg = self.config
-        availability = self.check_availability(adapter_path=adapter_path)
+        # The actual request process performs its own runtime import. Keep this
+        # preflight cheap so direct callers still exercise that real process path.
+        availability = self.check_availability(adapter_path=adapter_path, probe_runtime=False)
         if not availability.available:
             if availability.code == LtxWorkerErrorCode.CACHE_PATH_FORBIDDEN.value:
                 raise LtxWorkerError(
