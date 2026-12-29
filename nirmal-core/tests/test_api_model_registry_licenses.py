@@ -80,6 +80,11 @@ def test_models_api_keeps_byte_pins_but_fails_closed_without_artifact_license_pr
     kiyo_v4 = models["kiyo-v4"]
     assert kiyo_v4["license_id"] is None
     assert kiyo_v4["license_status"] == "unverified"
+    v4_evidence = kiyo_v4["licenses"][0]["license_evidence"]
+    assert "LICENSE-EXCEPTION.md grants broad additional GPL section 7 permission" in v4_evidence
+    assert "Kiyo v4 and Kiyo LTX tables pin the same detector bytes" in v4_evidence
+    assert "label Kiyo LTX weights LTX-2.x Community licensed" in v4_evidence
+    assert "cannot resolve the conflicting source labels for this detector" in v4_evidence
     assert all(
         artifact["license"]["license_id"] is None
         and artifact["license"]["license_status"] == "unverified"

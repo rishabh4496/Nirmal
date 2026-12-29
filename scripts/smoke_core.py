@@ -231,8 +231,10 @@ def main() -> int:
                             for m in listed}
             check("Kukkiri license tags reflect artifact-level evidence", license_tags.get("kiyo-ltx-v1.2") == (
                 None, "Unverified (artifact-specific license evidence missing)", "unverified")
-                and license_tags.get("kiyo-v4") == ("gpl-3.0-only", "GPL-3.0-only", "verified")
-                and license_tags.get("rfdetr-seg-medium") == ("gpl-3.0-only", "GPL-3.0-only", "verified"),
+                and license_tags.get("kiyo-v4") == (
+                    None, "Unverified (artifact-specific license evidence missing)", "unverified")
+                and license_tags.get("rfdetr-seg-medium") == (
+                    None, "Unverified (artifact-specific license evidence missing)", "unverified"),
                 license_tags)
             check("no model claims verification without weights",
                   not any(m.get("verification_state") == "verified" for m in listed), listed)

@@ -97,13 +97,15 @@ Installed and observed versions:
 - BM-2 and BM-3 runtime work is not included in this gate; Stage 2 starts with the
   scanner and muxer implementation, followed by the model engine and verification
   stages.
-- Keep the Kukkiri model import read-only. Kukkiri documentation describes the Kiyo LTX model as
-  using the LTX-2.x Community License, but Nirmal lacks checked-in artifact-specific license proof
-  for the pinned hashes. NIR-019 also found that Kiyo v4 and Kiyo LTX share exact artifact hashes,
-  including `detector.safetensors`, while the local docs make only model-level license statements.
-  The registry keeps exact size/SHA-256 pins but exposes Kiyo v4, Kiyo LTX, and RF-DETR artifact
-  licenses as unverified. The missing evidence is an artifact-scoped source/revision and license
-  grant or notice tied to each hash. TensorRT `.engine` and `.ep` caches have no registry content
+- Keep the Kukkiri model import read-only. Kukkiri documentation makes conflicting model-level
+  license statements for Kiyo v4 and Kiyo LTX: the two models share exact artifact hashes, including
+  `detector.safetensors`, which `docs/weights.md` labels GPL-3.0-only with the NVIDIA exception,
+  while `README.md` and `docs/kiyo-ltx.md` label Kiyo LTX weights LTX-2.x Community licensed.
+  `LICENSE-EXCEPTION.md` grants a broad additional permission to combine Kukkiri-owned weights with
+  listed NVIDIA libraries, but it cannot resolve the conflicting base-license statements. The
+  registry keeps exact size/SHA-256 pins but exposes Kiyo v4, Kiyo LTX, and RF-DETR artifact licenses
+  as unverified. The missing evidence is an artifact-scoped source/revision and license grant or
+  notice tied to each hash. TensorRT `.engine` and `.ep` caches have no registry content
   pin or build record tying output bytes to input artifact hashes and TensorRT identity, so they
   remain unverified too. This does not verify an inference engine or make a model runnable in Nirmal;
   LTX packages remain excluded pending provenance checks below.
@@ -112,7 +114,7 @@ Installed and observed versions:
   hard-coded or auto-discovered.
 - Keep the `ltx-core` and `ltx-pipelines` Python packages excluded until their
   source provenance and distribution metadata are verified. This does not block
-  recognizing the separately documented Kukkiri model-weight license.
+  retaining Kukkiri model byte pins, whose license records remain unverified.
 
 The host reports one RTX 4070. No RTX 3060 is currently visible, so dual-GPU and
 6-GB profile checks remain unverified on this machine.

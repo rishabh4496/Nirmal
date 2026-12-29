@@ -70,16 +70,20 @@ binary payload was decoded or otherwise inspected.
 
 ### License evidence for reusable Kukkiri models
 
-The checked-out `v0.19.8` source documents that Kiyo weights use GPL-3.0-only
-with the NVIDIA exception, while Kiyo LTX weights use the LTX-2.x Community
-License. `LICENSE-EXCEPTION.md` explicitly includes Kukkiri-owned model weights.
-`NOTICE.md` separately identifies the upstream RF-DETR library as Apache-2.0;
-Kukkiri's fine-tuned detector artifact follows the Kiyo weight terms. The local
-release tables in `kukkiri/weights.py` provide artifact sizes and SHA-256 values
-used by Nirmal's read-only import checks. These are upstream model-level license
-statements and artifact identity records; they do not bind the LTX terms to each
-pinned hash. The Nirmal registry therefore keeps Kiyo LTX artifact licenses
-unverified until artifact-specific license evidence is checked in.
+The checked-out `v0.19.8` source contains conflicting model-level statements for
+the detector bytes shared by Kiyo v4 and Kiyo LTX: `docs/weights.md` says Kiyo
+weights use GPL-3.0-only with the NVIDIA exception, while `README.md` and
+`docs/kiyo-ltx.md` say Kiyo LTX weights use the LTX-2.x Community License. The
+SHA-256 pins show these models use identical detector bytes. `LICENSE-EXCEPTION.md`
+grants broad additional permission to combine Kukkiri-owned model weights with
+listed NVIDIA libraries, but that permission cannot resolve the conflicting
+base-license statements. `NOTICE.md` separately identifies the upstream RF-DETR
+library as Apache-2.0; this does not establish a license for Kukkiri's fine-tuned
+detector artifacts. The local release tables in `kukkiri/weights.py` provide
+artifact sizes and SHA-256 values used by Nirmal's read-only import checks, not
+artifact-specific license provenance. Nirmal therefore keeps Kiyo v4, Kiyo LTX,
+and fine-tuned RF-DETR artifact licenses unverified until artifact-scoped license
+and provenance evidence is checked in.
 
 Sources: `reference/kukkiri/docs/weights.md`,
 `reference/kukkiri/docs/kiyo-ltx.md`,

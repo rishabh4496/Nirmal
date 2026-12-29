@@ -112,13 +112,19 @@ class ModelSpec:
 
 _UNVERIFIED_KIYO_ARTIFACT_EVIDENCE = (
     "reference/kukkiri/docs/weights.md:3-4,21-28, docs/kiyo-ltx.md:67-69, and README.md:179-184 make "
-    "model-level license statements but do not bind a license grant to each artifact SHA-256. The exact detector "
+    "conflicting model-level license statements but do not bind a license grant to each artifact SHA-256. "
+    "LICENSE-EXCEPTION.md grants broad additional GPL section 7 permission to combine Kukkiri-owned parts, "
+    "including model weights, with listed NVIDIA libraries; it does not resolve the base license for the detector. "
+    "The Kiyo v4 and Kiyo LTX tables pin the same detector bytes, while docs/weights.md labels Kiyo weights "
+    "GPL-3.0-only with that exception and README.md plus docs/kiyo-ltx.md label Kiyo LTX weights LTX-2.x "
+    "Community licensed. The exception therefore cannot resolve the conflicting source labels for this detector. "
+    "The exact detector "
     "bytes with SHA-256 43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327 are pinned as both "
     "RELEASES['v4']['detector.safetensors'] and RELEASES['ltx-v1.2']['detector.safetensors']; the release tables "
     "supply byte identity, not artifact license provenance. Other Kiyo v4 and Kiyo LTX artifacts also share exact "
     "hashes. The LTX LICENSE and NOTICE files referenced by the Kukkiri docs are absent from reference/kukkiri, and "
     "no checked-in artifact manifest binds these hashes to a license. Keep the exact byte pins, but leave license "
-    "identity unresolved until artifact-scoped license and provenance evidence is checked in."
+    "identity unresolved and unverified until artifact-scoped license and provenance evidence is checked in."
 )
 UNVERIFIED_KIYO_ARTIFACT_LICENSE = ArtifactLicense(
     None,

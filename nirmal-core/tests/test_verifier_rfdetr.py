@@ -7,6 +7,7 @@ real RF-DETR model inference.
 
 from __future__ import annotations
 
+import hashlib
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,7 +15,14 @@ import numpy as np
 import pytest
 
 from nirmal.core.models import SpanROI, VerificationSettings
-from nirmal.scanner.detector import DetectorArtifact, DetectorGateError, RfdetrDetector
+from nirmal.api import registry
+from nirmal.api.registry import ArtifactLicense, ArtifactSpec, ModelSpec
+from nirmal.scanner.detector import (
+    DetectorArtifact,
+    DetectorGateError,
+    RfdetrDetector,
+    inspect_rfdetr_artifact,
+)
 from nirmal.scanner.types import Box, Detection
 from nirmal.verifier.rfdetr import RfdetrResidualBlockDetector
 from nirmal.verifier.stage import (
@@ -31,6 +39,67 @@ def _frame(height: int = 100, width: int = 100, value: int = 96) -> np.ndarray:
 
 def _roi(frame: int, x0: int, y0: int, x1: int, y1: int) -> SpanROI:
     return SpanROI(frame=frame, x0=x0, y0=y0, x1=x1, y1=y1)
+
+
+def test_inspect_rfdetr_artifact_fails_closed_with_current_unverified_registry(tmp_path) -> None:
+    model = registry.BY_ID["rfdetr-seg-medium"]
+
+    assert model.license_status == "unverified"
+    assert model.license_id is None
+    with pytest.raises(DetectorGateError, match="license is not verified"):
+        inspect_rfdetr_artifact(tmp_path)
+
+
+@pytest.mark.parametrize("root_is_weights_file", [False, True])
+def test_inspect_rfdetr_artifact_preserves_verified_fixture_path_resolution(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, root_is_weights_file: bool
+) -> None:
+    weights_payload = b"test-only RF-DETR weights"
+    metadata_payload = (
+        b'{"model_name":"RFDETRSegMedium","rfdetr_version":"fixture-version",'
+        b'"args":{"class_names":["mosaic","face_mosaic"],"resolution":384}}'
+    )
+    artifact_license = ArtifactLicense(
+        "fixture-license", "Fixture-only license", "verified", "test-only injected evidence"
+    )
+    weights_path = tmp_path / "v4" / "detector.safetensors"
+    metadata_path = weights_path.parent / "detector.json"
+    weights_path.parent.mkdir()
+    weights_path.write_bytes(weights_payload)
+    metadata_path.write_bytes(metadata_payload)
+    model = ModelSpec(
+        "rfdetr-seg-medium",
+        "RF-DETR Seg Medium test fixture",
+        "fixture",
+        None,
+        (
+            ArtifactSpec(
+                "detector.safetensors",
+                "v4/detector.safetensors",
+                len(weights_payload),
+                hashlib.sha256(weights_payload).hexdigest(),
+                artifact_license,
+            ),
+            ArtifactSpec(
+                "detector.json",
+                "v4/detector.json",
+                len(metadata_payload),
+                hashlib.sha256(metadata_payload).hexdigest(),
+                artifact_license,
+            ),
+        ),
+        "test-only injected registry row",
+    )
+    monkeypatch.setitem(registry.BY_ID, "rfdetr-seg-medium", model)
+
+    artifact = inspect_rfdetr_artifact(weights_path if root_is_weights_file else tmp_path)
+
+    assert artifact.weights_path == str(weights_path.resolve())
+    assert artifact.metadata_path == str(metadata_path.resolve())
+    assert artifact.class_names == ("mosaic", "face_mosaic")
+    assert artifact.resolution == 384
+    assert artifact.trained_with_rfdetr == "fixture-version"
+    assert artifact.license_id == "fixture-license"
 
 
 class _InjectedDetector:
