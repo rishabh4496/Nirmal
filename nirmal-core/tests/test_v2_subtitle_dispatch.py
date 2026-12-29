@@ -648,6 +648,84 @@ def test_cancelled_executor_handoff_completes_pending_stop(tmp_path) -> None:
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("stop_via", ["job", "batch"])
+def test_failed_active_stop_notification_can_be_retried(tmp_path, stop_via: str) -> None:
+    store = _initialized_store(tmp_path / f"retry-stop-{stop_via}.sqlite3")
+    batch_id, job_id = _create_job(store, "restore_only", None)
+
+    class _RetryExecutor:
+        def __init__(self) -> None:
+            self.stop_requests = 0
+
+        async def submit(self, _job_id: str, _snapshot: dict[str, Any], _on_finished) -> None:
+            return None
+
+        async def request_stop(self, _job_id: str) -> None:
+            self.stop_requests += 1
+            if self.stop_requests == 1:
+                raise RuntimeError("executor did not accept the first Stop notification")
+
+    async def exercise() -> None:
+        executor = _RetryExecutor()
+        dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+        await dispatcher.submit(job_id)
+
+        with pytest.raises(RuntimeError, match="did not accept"):
+            if stop_via == "job":
+                await dispatcher.control_job(job_id, "stop")
+            else:
+                await dispatcher.control_batch(batch_id, "stop")
+        assert executor.stop_requests == 1
+        assert store.get_v2_job(job_id)["state"] == "stopping"
+
+        if stop_via == "job":
+            result = await dispatcher.control_job(job_id, "stop")
+        else:
+            result = await dispatcher.control_batch(batch_id, "stop")
+        assert result["snapshot"]["state"] in {"stopping", "stopped"}
+        assert executor.stop_requests == 2
+
+    asyncio.run(exercise())
+
+
+def test_failed_stop_notification_after_handoff_can_be_retried(tmp_path) -> None:
+    store = _initialized_store(tmp_path / "retry-handoff-stop.sqlite3")
+    _batch_id, job_id = _create_job(store, "restore_only", None)
+
+    class _HandoffExecutor:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.stop_requests = 0
+
+        async def submit(self, _job_id: str, _snapshot: dict[str, Any], _on_finished) -> None:
+            self.entered.set()
+            await self.release.wait()
+
+        async def request_stop(self, _job_id: str) -> None:
+            self.stop_requests += 1
+            if self.stop_requests == 1:
+                raise RuntimeError("executor did not accept the first Stop notification")
+
+    async def exercise() -> None:
+        executor = _HandoffExecutor()
+        dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+        task = asyncio.create_task(dispatcher.submit(job_id))
+        await executor.entered.wait()
+        result = await dispatcher.control_job(job_id, "stop")
+        assert result["snapshot"]["state"] == "stopping"
+        executor.release.set()
+        with pytest.raises(RuntimeError, match="did not accept"):
+            await task
+        assert executor.stop_requests == 1
+
+        await dispatcher.control_job(job_id, "stop")
+        assert executor.stop_requests == 2
+        assert store.get_v2_job(job_id)["state"] == "stopping"
+
+    asyncio.run(exercise())
+
+
 def test_cancelled_submit_releases_ownership_without_swallowing_cancellation(tmp_path) -> None:
     store = _initialized_store(tmp_path / "cancel-submit.sqlite3")
     _batch_id, job_id = _create_job(store, "subtitle_only", {"checkpoint": "faster-whisper-small", "device": "cpu"})

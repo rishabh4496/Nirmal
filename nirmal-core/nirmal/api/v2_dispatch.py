@@ -38,9 +38,9 @@ class V2Executor(Protocol):
 
     ``submit`` must return after the executor accepts ownership. An exception
     or cancellation before it returns means it did not accept the job.
-    ``request_stop`` asks the owner to drain work; the executor calls the
-    supplied completion callback when ownership ends, including after it drains
-    a requested Stop.
+    ``request_stop`` is idempotent and asks the owner to drain work. If it raises
+    or is cancelled, the dispatcher may retry it. The executor calls the supplied
+    completion callback when ownership ends, including after it drains a Stop.
     """
 
     async def submit(
@@ -262,8 +262,7 @@ class V2JobDispatcher:
                 raise V2SubmissionFailed("The processing worker could not accept this job.") from exc
 
             if self._store.finish_v2_dispatch_handoff(job_id, token) and self._active_jobs.get(job_id) is token:
-                assert self._executor is not None
-                await self._executor.request_stop(job_id)
+                await self._send_stop_notification(job_id, token, already_claimed=True)
         finally:
             if not handed_off:
                 cancel_event.set()
@@ -273,6 +272,17 @@ class V2JobDispatcher:
     async def _worker_finished_with_token(self, job_id: str, token: object) -> dict[str, Any]:
         """Release only the matching submission's ownership token."""
         return await self.worker_finished(job_id, token)
+
+    async def _send_stop_notification(self, job_id: str, token: object, *, already_claimed: bool = False) -> None:
+        """Send one claimed Stop and make a failed delivery eligible for retry."""
+        if not already_claimed and not self._store.mark_v2_stop_notified(job_id, token):
+            return
+        assert self._executor is not None
+        try:
+            await self._executor.request_stop(job_id)
+        except BaseException:
+            self._store.retry_v2_stop_notification(job_id, token)
+            raise
 
     async def worker_finished(self, job_id: str, token: object | None = None) -> dict[str, Any]:
         """Release executor ownership for the matching token and finish a pending Stop."""
@@ -295,10 +305,7 @@ class V2JobDispatcher:
             if result["snapshot"]["state"] == "stopping":
                 token = self._active_jobs.get(job_id)
                 if token is not None:
-                    notify = self._store.mark_v2_stop_notified(job_id, token)
-                    assert self._executor is not None
-                    if notify:
-                        await self._executor.request_stop(job_id)
+                    await self._send_stop_notification(job_id, token)
                 else:
                     snapshot = await asyncio.to_thread(self._store.complete_v2_stop, job_id)
                     return {"changed": result["changed"], "snapshot": snapshot}
@@ -364,10 +371,7 @@ class V2JobDispatcher:
                 if snapshot["state"] == "stopping":
                     token = self._active_jobs.get(job_id)
                     if token is not None:
-                        notify = self._store.mark_v2_stop_notified(job_id, token)
-                        assert self._executor is not None
-                        if notify:
-                            await self._executor.request_stop(job_id)
+                        await self._send_stop_notification(job_id, token)
                     else:
                         await asyncio.to_thread(self._store.complete_v2_stop, job_id)
             result["snapshot"] = await asyncio.to_thread(self._store.get_v2_batch, batch_id)

@@ -855,6 +855,13 @@ class JobStore:
                 return True
             return False
 
+    def retry_v2_stop_notification(self, job_id: str, token: object) -> None:
+        """Allow another Stop delivery after the executor call failed or cancelled."""
+        with self._v2_claim_lock:
+            claim = self._v2_dispatch_claims.get(job_id)
+            if claim is not None and claim["token"] is token and claim["phase"] == "active" and claim["stop_requested"]:
+                claim["stop_notified"] = False
+
     def release_v2_dispatch_claim(self, job_id: str, token: object) -> bool:
         """Release only the matching claim token; returns whether stop was requested."""
         with self._v2_claim_lock:
