@@ -462,6 +462,8 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             sys.stderr.write(f"[runtime_unavailable] {type(exc).__name__}: {exc}\n")
             return 3
+        sys.stdout.write("NIRMAL_LTX_RUNTIME_READY\n")
+        sys.stdout.flush()
         return 0
     return _run_request(Path(args.request))
 

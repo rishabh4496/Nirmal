@@ -8,6 +8,7 @@ environment variables. Never imports ``torch``, ``numpy``, ``kukkiri``, or
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -58,6 +59,10 @@ _UNAVAILABLE_CODES = frozenset(
         LtxWorkerErrorCode.WEIGHTS_UNAVAILABLE.value,
     }
 )
+_RUNTIME_READY_SENTINEL = "NIRMAL_LTX_RUNTIME_READY"
+_RUNTIME_PROBE_CACHE_LOCK = threading.Lock()
+_RUNTIME_PROBE_SERIAL_LOCK = threading.Lock()
+_RUNTIME_PROBE_CACHE: dict[str, tuple[float, tuple[str | None, str | None]]] = {}
 
 
 def _finite_number(value: object) -> bool:
@@ -80,6 +85,7 @@ class LtxWorkerConfig:
     device: str = "cuda"
     compile: bool = False
     timeout_seconds: float = 300.0
+    runtime_probe_timeout_seconds: float = 60.0
     kill_grace_seconds: float = 5.0
     forbidden_write_roots: tuple[str | Path, ...] = DEFAULT_FORBIDDEN_WRITE_ROOTS
     bounds: LtxBounds = field(default_factory=LtxBounds)
@@ -89,6 +95,8 @@ class LtxWorkerConfig:
     def __post_init__(self) -> None:
         if not _finite_number(self.timeout_seconds) or self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be greater than zero")
+        if not _finite_number(self.runtime_probe_timeout_seconds) or self.runtime_probe_timeout_seconds <= 0:
+            raise ValueError("runtime_probe_timeout_seconds must be greater than zero")
         if not _finite_number(self.kill_grace_seconds) or self.kill_grace_seconds < 0:
             raise ValueError("kill_grace_seconds must be non-negative")
 
@@ -228,13 +236,57 @@ def _resolve_roots(config: LtxWorkerConfig) -> tuple[Path, Path]:
     return cache_root, temp_root
 
 
+def _runtime_probe_cache_key(config: LtxWorkerConfig) -> str:
+    """Hash the effective interpreter and import environment without retaining secrets."""
+    try:
+        script = config.entry_script.stat()
+        script_identity = (str(config.entry_script), script.st_mtime_ns, script.st_size)
+    except OSError:
+        script_identity = (str(config.entry_script), None, None)
+    host_environment = hashlib.sha256(
+        repr(tuple(sorted(os.environ.items()))).encode("utf-8", errors="replace")
+    ).hexdigest()
+    material = (
+        str(config.python_executable),
+        script_identity,
+        str(config.weights_root),
+        tuple(sorted((str(key), str(value)) for key, value in (config.extra_env or {}).items())),
+        host_environment,
+    )
+    return hashlib.sha256(repr(material).encode("utf-8", errors="replace")).hexdigest()
+
+
+def _cached_runtime_probe(key: str, now: float) -> tuple[str | None, str | None] | None:
+    with _RUNTIME_PROBE_CACHE_LOCK:
+        cached = _RUNTIME_PROBE_CACHE.get(key)
+        if cached is None:
+            return None
+        expires_at, result = cached
+        if expires_at <= now:
+            _RUNTIME_PROBE_CACHE.pop(key, None)
+            return None
+        return result
+
+
+def _store_runtime_probe(key: str, result: tuple[str | None, str | None], now: float) -> None:
+    # Positive readiness is reused briefly across API clients. Negative results have
+    # a short TTL so a transient import/timeout/configuration failure is retried.
+    ttl = 60.0 if result[0] is None else 2.0
+    with _RUNTIME_PROBE_CACHE_LOCK:
+        _RUNTIME_PROBE_CACHE[key] = (now + ttl, result)
+        expired = [cache_key for cache_key, (expiry, _) in _RUNTIME_PROBE_CACHE.items() if expiry <= now]
+        for cache_key in expired:
+            _RUNTIME_PROBE_CACHE.pop(cache_key, None)
+        while len(_RUNTIME_PROBE_CACHE) > 128:
+            _RUNTIME_PROBE_CACHE.pop(next(iter(_RUNTIME_PROBE_CACHE)))
+
+
 class LtxWorkerClient:
     """Executes isolated LTX restoration requests in a separate Python process."""
 
     def __init__(self, config: LtxWorkerConfig) -> None:
         self.config = config
         self._runtime_probe_lock = threading.Lock()
-        self._runtime_probe_result: tuple[str | None, str | None] | None = None
 
     def check_availability(
         self,
@@ -341,69 +393,128 @@ class LtxWorkerClient:
         return LtxAvailability(available=True, weights_dir=str(weights_dir))
 
     def _probe_runtime(self) -> tuple[str | None, str | None]:
-        """Use the configured interpreter and entrypoint to verify runtime imports once per client."""
+        """Verify runtime imports in a bounded subprocess using the same executable path as restore."""
         with self._runtime_probe_lock:
-            if self._runtime_probe_result is not None:
-                return self._runtime_probe_result
-
             cfg = self.config
             assert cfg.python_executable is not None
             assert cfg.weights_root is not None
-            cache_root, temp_root = _resolve_roots(cfg)
+            key = _runtime_probe_cache_key(cfg)
+            cached = _cached_runtime_probe(key, time.monotonic())
+            if cached is not None:
+                return cached
+
+            with _RUNTIME_PROBE_SERIAL_LOCK:
+                cached = _cached_runtime_probe(key, time.monotonic())
+                if cached is not None:
+                    return cached
+
+                result = self._run_runtime_probe(cfg)
+                _store_runtime_probe(key, result, time.monotonic())
+                return result
+
+    def _run_runtime_probe(self, cfg: LtxWorkerConfig) -> tuple[str | None, str | None]:
+        _, temp_root = _resolve_roots(cfg)
+        probe_work_dir: Path | None = None
+        proc: subprocess.Popen[bytes] | None = None
+        stdout_reader: _BoundedPipeReader | None = None
+        stderr_reader: _BoundedPipeReader | None = None
+        result: tuple[str | None, str | None] = (
+            LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
+            "The configured worker runtime check did not complete.",
+        )
+        try:
+            temp_root.mkdir(parents=True, exist_ok=True)
+            probe_work_dir = Path(tempfile.mkdtemp(prefix="ltx_probe_", dir=str(temp_root)))
             try:
                 env = build_worker_env(
-                    work_dir=temp_root,
-                    cache_root=cache_root,
+                    work_dir=probe_work_dir,
+                    cache_root=probe_work_dir / "cache",
                     weights_root=Path(cfg.weights_root),
                     forbidden_roots=cfg.forbidden_write_roots,
                     extra_env=cfg.extra_env,
                 )
-                kwargs: dict[str, Any] = {
-                    "cwd": str(temp_root),
+            except LtxWorkerError as exc:
+                result = (exc.code, exc.message)
+            else:
+                command = [
+                    str(Path(cfg.python_executable)),
+                    str(cfg.entry_script),
+                    "--check-runtime",
+                ]
+                popen_kwargs: dict[str, Any] = {
+                    "cwd": str(probe_work_dir),
                     "env": env,
                     "stdin": subprocess.DEVNULL,
                     "stdout": subprocess.PIPE,
                     "stderr": subprocess.PIPE,
-                    "text": True,
-                    "encoding": "utf-8",
-                    "errors": "replace",
                     "shell": False,
-                    "timeout": 30.0,
-                    "check": False,
                 }
                 if os.name == "nt":
-                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                result = subprocess.run(
-                    [
-                        str(Path(cfg.python_executable).resolve()),
-                        str(cfg.entry_script.resolve()),
-                        "--check-runtime",
-                    ],
-                    **kwargs,
-                )
-            except subprocess.TimeoutExpired:
-                self._runtime_probe_result = (
-                    LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
-                    "LTX runtime import check timed out after 30 seconds.",
-                )
-            except LtxWorkerError as exc:
-                self._runtime_probe_result = (exc.code, exc.message)
-            except OSError as exc:
-                self._runtime_probe_result = (
-                    LtxWorkerErrorCode.INTERPRETER_UNAVAILABLE.value,
-                    f"Failed to launch the configured worker interpreter: {exc}",
-                )
-            else:
-                if result.returncode == 0:
-                    self._runtime_probe_result = (None, None)
-                else:
-                    detail = (result.stderr or result.stdout).strip()
-                    self._runtime_probe_result = (
-                        LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
-                        _tail(detail, 1024)
-                        or "The configured worker interpreter could not import kukkiri.ltx.LtxRestorer.",
+                    popen_kwargs["creationflags"] = (
+                        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
                     )
-            return self._runtime_probe_result
+                else:
+                    popen_kwargs["start_new_session"] = True
+                try:
+                    proc = subprocess.Popen(command, **popen_kwargs)
+                except OSError as exc:
+                    result = (
+                        LtxWorkerErrorCode.INTERPRETER_UNAVAILABLE.value,
+                        f"Failed to launch the configured worker interpreter: {exc}",
+                    )
+                else:
+                    stdout_reader = _BoundedPipeReader(proc.stdout, cfg.bounds.max_output_capture_bytes)
+                    stderr_reader = _BoundedPipeReader(proc.stderr, cfg.bounds.max_output_capture_bytes)
+                    deadline = time.monotonic() + cfg.runtime_probe_timeout_seconds
+                    timed_out = False
+                    while proc.poll() is None:
+                        if time.monotonic() >= deadline:
+                            timed_out = True
+                            _terminate_process_tree(proc, cfg.kill_grace_seconds)
+                            break
+                        time.sleep(0.05)
+
+                    returncode = proc.wait()
+                    stdout = stdout_reader.join()
+                    stderr = stderr_reader.join()
+                    if timed_out:
+                        result = (
+                            LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
+                            f"LTX runtime import check timed out after {cfg.runtime_probe_timeout_seconds:.2f} seconds.",
+                        )
+                    elif returncode == 0 and _RUNTIME_READY_SENTINEL in stdout.splitlines():
+                        result = (None, None)
+                    else:
+                        detail = _tail(stderr or stdout, 1024)
+                        if returncode == 0:
+                            detail = "The runtime check exited successfully without its readiness marker."
+                        result = (
+                            LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
+                            detail or "The configured worker interpreter could not import the LTX runtime.",
+                        )
+        except LtxWorkerError as exc:
+            result = (exc.code, exc.message)
+        except OSError as exc:
+            result = (
+                LtxWorkerErrorCode.INTERPRETER_UNAVAILABLE.value,
+                f"Failed to prepare the configured worker runtime check: {exc}",
+            )
+        finally:
+            if proc is not None and proc.poll() is None:
+                _terminate_process_tree(proc, cfg.kill_grace_seconds)
+            if stdout_reader is not None:
+                stdout_reader.join(timeout=1.0)
+            if stderr_reader is not None:
+                stderr_reader.join(timeout=1.0)
+            if probe_work_dir is not None:
+                cleanup_error = _cleanup_work_dir(probe_work_dir)
+                if cleanup_error:
+                    result = (
+                        LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
+                        "Temporary runtime-probe cleanup failed; check the configured temp root.",
+                    )
+        return result
 
     def restore(
         self,
