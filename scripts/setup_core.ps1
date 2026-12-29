@@ -5,10 +5,12 @@ Creates or validates the isolated Python 3.12 environment for the Nirmal core AP
 .DESCRIPTION
 Bootstraps only the Stage 1 loopback HTTP/WebSocket core dependencies (no AI stack,
 no CUDA wheels, no PyInstaller bundling, and no model weight downloads).
+Non-editable installs are built from a writable copy under the private runtime build directory.
 
 By default this creates `<repo>\.venv` (one of the candidates checked by
 `nirmal-studio/src-tauri/src/core_runtime.rs`). Pass `-VenvDir` to target another
 isolated directory such as `nirmal-core\.venv` or a temporary verification path.
+Pass `-BuildDir` to place the writable non-editable install copy elsewhere under the private runtime root.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\setup_core.ps1
@@ -22,6 +24,8 @@ powershell -ExecutionPolicy Bypass -File scripts\setup_core.ps1 -VenvDir nirmal-
 [CmdletBinding()]
 param(
     [string]$VenvDir = '',
+
+    [string]$BuildDir = '',
 
     [ValidateSet('auto', 'uv', 'pip')]
     [string]$Installer = 'auto',
@@ -52,6 +56,14 @@ if ([string]::IsNullOrWhiteSpace($VenvDir)) {
     $venvPath = [System.IO.Path]::GetFullPath($VenvDir)
 } else {
     $venvPath = [System.IO.Path]::GetFullPath((Join-Path $root $VenvDir))
+}
+
+if ([string]::IsNullOrWhiteSpace($BuildDir)) {
+    $buildPath = [System.IO.Path]::GetFullPath((Join-Path $venvPath 'build'))
+} elseif ([System.IO.Path]::IsPathRooted($BuildDir)) {
+    $buildPath = [System.IO.Path]::GetFullPath($BuildDir)
+} else {
+    $buildPath = [System.IO.Path]::GetFullPath((Join-Path $root $BuildDir))
 }
 
 $python = Join-Path $venvPath 'Scripts\python.exe'
@@ -189,18 +201,86 @@ function Ensure-Python312Venv {
     throw 'Python 3.12 was not found via the Windows py launcher (py -3.12) or uv. Install Python 3.12 x64 and retry.'
 }
 
+function New-WritableCoreBuildCopy {
+    param([Parameter(Mandatory = $true)][string]$DestinationRoot)
+
+    $sourcePath = [System.IO.Path]::GetFullPath($coreDir).TrimEnd('\', '/')
+    $sourceItem = Get-Item -LiteralPath $sourcePath -Force -ErrorAction Stop
+    if (-not $sourceItem.PSIsContainer -or (($sourceItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "Refusing to build from a file or reparse-point core source: $sourcePath"
+    }
+    foreach ($item in @(Get-ChildItem -LiteralPath $sourcePath -Force -Recurse -ErrorAction Stop)) {
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to build from a core source containing a reparse point: $($item.FullName)"
+        }
+    }
+
+    $destinationPath = [System.IO.Path]::GetFullPath($DestinationRoot).TrimEnd('\', '/')
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    $sourcePrefix = $sourcePath + $separator
+    $destinationPrefix = $destinationPath + $separator
+    if ([string]::Equals($sourcePath, $destinationPath, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $sourcePath.StartsWith($destinationPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $destinationPath.StartsWith($sourcePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "The private build directory must be separate from nirmal-core: $destinationPath"
+    }
+
+    if (Test-Path -LiteralPath $destinationPath) {
+        $destinationItem = Get-Item -LiteralPath $destinationPath -Force
+        if (-not $destinationItem.PSIsContainer -or (($destinationItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Refusing to use a file or reparse-point private build directory: $destinationPath"
+        }
+    } else {
+        New-Item -ItemType Directory -Path $destinationPath -Force | Out-Null
+    }
+
+    $buildCorePath = Join-Path $destinationPath 'nirmal-core'
+    if (Test-Path -LiteralPath $buildCorePath) {
+        $buildCoreItem = Get-Item -LiteralPath $buildCorePath -Force
+        if (-not $buildCoreItem.PSIsContainer -or (($buildCoreItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Refusing to replace a file or reparse-point core build copy: $buildCorePath"
+        }
+        foreach ($item in @(Get-ChildItem -LiteralPath $buildCorePath -Force -Recurse -ErrorAction Stop)) {
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing to replace a private core build copy containing a reparse point: $($item.FullName)"
+            }
+        }
+        Remove-Item -LiteralPath $buildCorePath -Recurse -Force
+    }
+
+    Copy-Item -LiteralPath $coreDir -Destination $buildCorePath -Recurse -Force | Out-Null
+    $copiedItems = @((Get-Item -LiteralPath $buildCorePath -Force)) + @(Get-ChildItem -LiteralPath $buildCorePath -Force -Recurse -ErrorAction Stop)
+    foreach ($item in $copiedItems) {
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing a private core build copy containing a reparse point: $($item.FullName)"
+        }
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            $item.Attributes = $item.Attributes -bxor [System.IO.FileAttributes]::ReadOnly
+        }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $buildCorePath 'pyproject.toml') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $buildCorePath 'uv.lock') -PathType Leaf)) {
+        throw "The private core build copy is incomplete: $buildCorePath"
+    }
+    return $buildCorePath
+}
+
 $pyVersion = Ensure-Python312Venv
 if ($null -eq $pyVersion -or $pyVersion.StartsWith('UNSUPPORTED:')) {
     throw "Python 3.12 verification failed for '$python': $pyVersion"
 }
 
 if (-not $VerifyOnly) {
+    $installCoreDir = $coreDir
+    if ($NoEditable) {
+        $installCoreDir = New-WritableCoreBuildCopy -DestinationRoot $buildPath
+    }
     if ($useUv) {
         Write-Output "Syncing core dependencies with uv (--locked, no AI/CUDA extras)..."
         $previousUvEnv = $env:UV_PROJECT_ENVIRONMENT
         try {
             $env:UV_PROJECT_ENVIRONMENT = $venvPath
-            $uvArgs = @('sync', '--project', $coreDir, '--locked', '--no-default-groups', '--python', $python)
+            $uvArgs = @('sync', '--project', $installCoreDir, '--locked', '--no-default-groups', '--python', $python)
             if ($NoEditable) {
                 $uvArgs += '--no-editable'
             }
@@ -219,9 +299,9 @@ if (-not $VerifyOnly) {
     } else {
         Write-Warning 'Using pip fallback: dependencies are NOT lockfile-pinned. Use -Installer uv with nirmal-core/uv.lock for reproducible, pinned installs.'
         Write-Output "Installing core dependencies with pip (unpinned fallback; no AI/CUDA extras)..."
-        $targetSpec = $coreDir
+        $targetSpec = $installCoreDir
         if ($WithTest) {
-            $targetSpec = "${coreDir}[test]"
+            $targetSpec = "${installCoreDir}[test]"
         }
         $pipArgs = @('-m', 'pip', 'install', '--disable-pip-version-check')
         if (-not $NoEditable) {

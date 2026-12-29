@@ -22,6 +22,7 @@ const PACKAGED_ENV_DENYLIST: &[&str] = &[
     "NIRMAL_CORE_DIR",
     "NIRMAL_CORE_PYTHON",
     "NIRMAL_LTX_WORKER_PYTHON",
+    "NIRMAL_SUBTITLE_MODEL_ROOT",
     "KUKKIRI_ROOT",
     "KUKKIRI_MODELS_ROOT",
     "KUKKIRI_WEIGHTS",
@@ -569,6 +570,8 @@ fn bootstrap_packaged_core(
         .arg(setup_script)
         .args(["-Installer", "uv", "-NoEditable", "-VenvDir"])
         .arg(venv)
+        .arg("-BuildDir")
+        .arg(runtime_root.join("build"))
         .arg("-RepairBrokenVenv")
         .env("UV_CACHE_DIR", runtime_root.join("uv-cache"))
         .env("UV_PYTHON_INSTALL_DIR", runtime_root.join("uv-python"));
@@ -1104,6 +1107,10 @@ mod tests {
                 OsString::from("other-python"),
             ),
             (
+                OsString::from("NIRMAL_SUBTITLE_MODEL_ROOT"),
+                OsString::from("other-subtitle-models"),
+            ),
+            (
                 OsString::from("KUKKIRI_WEIGHTS_ROOT"),
                 OsString::from("other-weights"),
             ),
@@ -1121,6 +1128,7 @@ mod tests {
         );
         for name in [
             "NIRMAL_LTX_WORKER_PYTHON",
+            "NIRMAL_SUBTITLE_MODEL_ROOT",
             "KUKKIRI_WEIGHTS",
             "KUKKIRI_WEIGHTS_ROOT",
             "KUKKIRI_MODELS_ROOT",
