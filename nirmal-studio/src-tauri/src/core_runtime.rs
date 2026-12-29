@@ -1,5 +1,6 @@
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -352,6 +353,7 @@ fn packaged_runtime_location(
             "The packaged core manifest does not meet the source-only runtime policy.".to_owned(),
         );
     }
+    verify_packaged_payload(payload_dir, lock_hash, payload_hash)?;
 
     let runtime_root = app_data_dir.join("core-runtime").join(format!(
         "{core_version}-{}-{}",
@@ -377,6 +379,147 @@ fn packaged_runtime_location(
         working_dir: runtime_root,
         packaged: true,
     })
+}
+
+fn verify_packaged_payload(
+    payload_dir: &Path,
+    expected_lock_hash: &str,
+    expected_payload_hash: &str,
+) -> Result<(), String> {
+    let lock_path = payload_dir.join("nirmal-core").join("uv.lock");
+    let actual_lock_hash = sha256_file(&lock_path).map_err(|_| {
+        "The packaged Nirmal Core uv.lock file could not be read. Repair or reinstall Nirmal Studio."
+            .to_owned()
+    })?;
+    if !actual_lock_hash.eq_ignore_ascii_case(expected_lock_hash) {
+        return Err(
+            "The packaged Nirmal Core uv.lock file failed its SHA-256 integrity check. Repair or reinstall Nirmal Studio."
+                .to_owned(),
+        );
+    }
+
+    let actual_payload_hash = packaged_core_payload_hash(payload_dir)?;
+    if !actual_payload_hash.eq_ignore_ascii_case(expected_payload_hash) {
+        return Err(
+            "The packaged Nirmal Core source payload failed its SHA-256 integrity check. Repair or reinstall Nirmal Studio."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn packaged_core_payload_hash(payload_dir: &Path) -> Result<String, String> {
+    let core_root = payload_dir.join("nirmal-core");
+    let core_metadata = fs::symlink_metadata(&core_root).map_err(|_| {
+        "The packaged Nirmal Core source directory could not be read. Repair or reinstall Nirmal Studio."
+            .to_owned()
+    })?;
+    if !core_metadata.is_dir() || core_metadata.file_type().is_symlink() {
+        return Err(
+            "The packaged Nirmal Core source directory is not a regular directory. Repair or reinstall Nirmal Studio."
+                .to_owned(),
+        );
+    }
+    let mut files = Vec::new();
+    collect_core_payload_files(payload_dir, &core_root, &mut files)?;
+
+    let setup_script = payload_dir.join("scripts").join("setup_core.ps1");
+    let setup_metadata = fs::symlink_metadata(&setup_script).map_err(|_| {
+        "The packaged Nirmal Core bootstrap script could not be read. Repair or reinstall Nirmal Studio."
+            .to_owned()
+    })?;
+    if !setup_metadata.is_file() || setup_metadata.file_type().is_symlink() {
+        return Err(
+            "The packaged Nirmal Core bootstrap script is not a regular file. Repair or reinstall Nirmal Studio."
+                .to_owned(),
+        );
+    }
+    files.push(("scripts/setup_core.ps1".to_owned(), setup_script));
+    files.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+
+    let mut manifest_material = Sha256::new();
+    for (relative_path, path) in files {
+        let file_hash = sha256_file(&path).map_err(|_| {
+            "A file in the packaged Nirmal Core source payload could not be read. Repair or reinstall Nirmal Studio."
+                .to_owned()
+        })?;
+        manifest_material.update(file_hash.as_bytes());
+        manifest_material.update(b"  ");
+        manifest_material.update(relative_path.as_bytes());
+        manifest_material.update(b"\n");
+    }
+    Ok(sha256_hex(manifest_material.finalize().iter().copied()))
+}
+
+fn collect_core_payload_files(
+    payload_dir: &Path,
+    directory: &Path,
+    files: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(directory).map_err(|_| {
+        "The packaged Nirmal Core source directory could not be read. Repair or reinstall Nirmal Studio."
+            .to_owned()
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|_| {
+            "The packaged Nirmal Core source directory could not be read. Repair or reinstall Nirmal Studio."
+                .to_owned()
+        })?;
+        let file_type = entry.file_type().map_err(|_| {
+            "A file in the packaged Nirmal Core source payload could not be inspected. Repair or reinstall Nirmal Studio."
+                .to_owned()
+        })?;
+        let path = entry.path();
+        if file_type.is_symlink() {
+            return Err(
+                "The packaged Nirmal Core source payload contains a symbolic link. Repair or reinstall Nirmal Studio."
+                    .to_owned(),
+            );
+        }
+        if file_type.is_dir() {
+            collect_core_payload_files(payload_dir, &path, files)?;
+        } else if file_type.is_file() {
+            let relative_path = path
+                .strip_prefix(payload_dir)
+                .map_err(|_| {
+                    "A file in the packaged Nirmal Core source payload has an invalid path. Repair or reinstall Nirmal Studio."
+                        .to_owned()
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push((relative_path, path));
+        } else {
+            return Err(
+                "The packaged Nirmal Core source payload contains an unsupported filesystem entry. Repair or reinstall Nirmal Studio."
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(sha256_hex(hasher.finalize().iter().copied()))
+}
+
+fn sha256_hex(bytes: impl IntoIterator<Item = u8>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(64);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
 }
 
 #[cfg(windows)]
@@ -863,13 +1006,15 @@ impl Drop for WindowsJob {
 #[cfg(test)]
 mod tests {
     use super::{
-        health_request, is_packaged_environment_denied, is_supported_python_version, parse_ready,
-        project_root, resolve_core_directory, run_command_with_timeout,
-        sanitized_packaged_environment, CoreRuntime, PACKAGED_ENV_DENYLIST,
-        WINDOWS_CREATE_NO_WINDOW,
+        health_request, is_packaged_environment_denied, is_supported_python_version,
+        packaged_core_payload_hash, parse_ready, project_root, resolve_core_directory,
+        run_command_with_timeout, sanitized_packaged_environment, sha256_file,
+        verify_packaged_payload, CoreRuntime, PACKAGED_ENV_DENYLIST, WINDOWS_CREATE_NO_WINDOW,
     };
     use std::ffi::{OsStr, OsString};
+    use std::fs;
     use std::net::TcpStream;
+    use std::path::PathBuf;
     use std::process::Command;
     use std::thread;
     use std::time::Duration;
@@ -898,6 +1043,56 @@ mod tests {
         assert!(!is_supported_python_version("3.14.0\n"));
         assert!(!is_supported_python_version("3.15.0\n"));
         assert!(!is_supported_python_version("Python 3.12.10\n"));
+    }
+
+    #[test]
+    fn packaged_payload_hash_matches_stager_and_rejects_modified_files() {
+        let stage = TestStage::new();
+        fs::create_dir_all(stage.0.join("nirmal-core/nirmal/api")).expect("create core tree");
+        fs::create_dir_all(stage.0.join("scripts")).expect("create scripts tree");
+        fs::write(stage.0.join("nirmal-core/uv.lock"), b"lock fixture\n").expect("write lock file");
+        fs::write(
+            stage.0.join("nirmal-core/pyproject.toml"),
+            b"[project]\nname = 'fixture'\n",
+        )
+        .expect("write project metadata");
+        fs::write(stage.0.join("nirmal-core/nirmal/api/server.py"), b"pass\n")
+            .expect("write server source");
+        fs::write(stage.0.join("scripts/setup_core.ps1"), b"# fixture\n")
+            .expect("write setup script");
+
+        let payload_hash = packaged_core_payload_hash(&stage.0).expect("hash staged payload");
+        assert_eq!(
+            payload_hash,
+            "4d2f3a05bb85d9422691ac684eedb71bfab39a6e9266300779aeeac5af0cd64f"
+        );
+        let lock_hash =
+            sha256_file(&stage.0.join("nirmal-core/uv.lock")).expect("hash staged lock file");
+        assert_eq!(
+            lock_hash,
+            "9acd1fcc324e576627b197e3f6fe4dec1a8692add25159367910753060730947"
+        );
+        verify_packaged_payload(&stage.0, &lock_hash, &payload_hash)
+            .expect("untampered staged payload validates");
+
+        fs::write(
+            stage.0.join("nirmal-core/nirmal/api/server.py"),
+            b"changed\n",
+        )
+        .expect("tamper with core source");
+        assert_eq!(
+            verify_packaged_payload(&stage.0, &lock_hash, &payload_hash)
+                .expect_err("modified source must be rejected"),
+            "The packaged Nirmal Core source payload failed its SHA-256 integrity check. Repair or reinstall Nirmal Studio."
+        );
+
+        fs::write(stage.0.join("nirmal-core/uv.lock"), b"changed lock\n")
+            .expect("tamper with lock file");
+        assert_eq!(
+            verify_packaged_payload(&stage.0, &lock_hash, &payload_hash)
+                .expect_err("modified lock must be rejected"),
+            "The packaged Nirmal Core uv.lock file failed its SHA-256 integrity check. Repair or reinstall Nirmal Studio."
+        );
     }
 
     #[test]
@@ -964,6 +1159,24 @@ mod tests {
     fn timeout_child_process() {
         if std::env::var_os("NIRMAL_TIMEOUT_CHILD").is_some() {
             thread::sleep(Duration::from_secs(5));
+        }
+    }
+
+    struct TestStage(PathBuf);
+
+    impl TestStage {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "nirmal-packaged-payload-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            Self(path)
+        }
+    }
+
+    impl Drop for TestStage {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
