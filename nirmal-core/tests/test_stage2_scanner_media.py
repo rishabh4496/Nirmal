@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import shutil
 import subprocess
 from fractions import Fraction
@@ -8,7 +9,6 @@ from pathlib import Path
 import av
 import numpy as np
 import pytest
-
 from nirmal.scanner import (
     Box,
     Detection,
@@ -78,7 +78,7 @@ def test_grouping_bridges_exact_missing_frame_limit_and_partitions_source() -> N
     assert [(span.start_frame, span.end_frame) for span in positives] == [(20, 20), (40, 40)]
     ranges = sorted((span.start_frame, span.end_frame) for span in split)
     assert ranges[0][0] == 0 and ranges[-1][1] == 79
-    assert all(left[1] + 1 == right[0] for left, right in zip(ranges, ranges[1:]))
+    assert all(left[1] + 1 == right[0] for left, right in itertools.pairwise(ranges))
 
 
 def test_grouping_keeps_positive_spans_and_context_inside_hard_cut_shots() -> None:
@@ -202,6 +202,21 @@ def test_real_irregular_ffv1_mkv_timestamps_remain_flagged(
         assert "timestamp_discontinuity" in probe.fallback_reasons
 
 
+def test_real_uniform_off_rate_mkv_cadence_cumulative_drift_remains_vfr(tmp_path: Path) -> None:
+    path = tmp_path / "uniform-34ms-at-30fps.mkv"
+    _ffmpeg(
+        "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=30",
+        "-vf", "settb=1/1000,setpts=N*34",
+        "-fps_mode", "passthrough", "-enc_time_base:v", "1/1000",
+        "-frames:v", "300", "-c:v", "ffv1", "-an", str(path),
+    )
+
+    probe = probe_media(path)
+    pts = [stamp.pts for stamp in probe.frame_stamps]
+    assert len(pts) == 300
+    assert all(value is not None for value in pts)
+    assert probe.variable_frame_rate
+    assert probe.timeline_source == "pyav"
 def _blurred_target_scene() -> tuple[np.ndarray, np.ndarray, Box]:
     random = np.random.default_rng(44)
     sharp = random.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)

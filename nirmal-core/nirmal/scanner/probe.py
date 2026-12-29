@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import math
 import shutil
 import subprocess
-from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -141,6 +140,14 @@ def _timeline_flags(stamps: tuple[FrameStamp, ...], frame_rate: Fraction | None)
             if abs(delta - expected) >= tolerance:
                 variable = True
                 break
+        # Quantized CFR timestamps may alternate between adjacent integer ticks,
+        # but their cumulative endpoint error stays below one source time_base.
+        # A uniform off-rate cadence can be within one tick per frame while
+        # drifting by many ticks over the clip, so check the aggregate cadence too.
+        if not variable and deltas and len(deltas) == len(pts) - 1:
+            aggregate_error = abs(sum(deltas, Fraction(0, 1)) - expected * len(deltas))
+            if aggregate_error >= tolerance:
+                variable = True
     elif len(set(deltas)) > 1:
         variable = True
     return variable, discontinuity, missing
