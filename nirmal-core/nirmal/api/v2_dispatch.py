@@ -77,7 +77,10 @@ class V2JobDispatcher:
         self._subtitle_engine_is_ready = subtitle_engine_is_ready
         self._active_jobs: dict[str, object] = {}
         self._submitting_jobs: set[str] = set()
-        self._stop_notification_tasks: dict[str, asyncio.Task[None]] = {}
+        # A job can be stopped, resumed, and stopped again while an executor's
+        # prior request_stop coroutine is still unwinding. Keep those deliveries
+        # separate by submission token so a new run never joins an old run's task.
+        self._stop_notification_tasks: dict[tuple[str, object], asyncio.Task[None]] = {}
         self._closed = False
 
     def _executor_ready(self) -> bool:
@@ -277,8 +280,9 @@ class V2JobDispatcher:
     async def _send_stop_notification(self, job_id: str, token: object, *, already_claimed: bool = False) -> None:
         """Serialize Stop delivery so a waiter retries when an in-flight send fails."""
         retried_failed_delivery = False
+        notification_key = (job_id, token)
         while True:
-            in_flight = self._stop_notification_tasks.get(job_id)
+            in_flight = self._stop_notification_tasks.get(notification_key)
             if in_flight is not None:
                 try:
                     await asyncio.shield(in_flight)
@@ -308,11 +312,11 @@ class V2JobDispatcher:
                     self._store.retry_v2_stop_notification(job_id, token)
                     raise
                 finally:
-                    if self._stop_notification_tasks.get(job_id) is asyncio.current_task():
-                        self._stop_notification_tasks.pop(job_id, None)
+                    if self._stop_notification_tasks.get(notification_key) is asyncio.current_task():
+                        self._stop_notification_tasks.pop(notification_key, None)
 
             notification = asyncio.create_task(deliver())
-            self._stop_notification_tasks[job_id] = notification
+            self._stop_notification_tasks[notification_key] = notification
             await asyncio.shield(notification)
             return
 

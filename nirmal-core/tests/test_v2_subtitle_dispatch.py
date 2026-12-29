@@ -772,6 +772,72 @@ def test_concurrent_stop_waiter_retries_failed_notification(tmp_path, stop_via: 
     asyncio.run(exercise())
 
 
+def test_stop_after_resume_does_not_join_prior_submission_notification(tmp_path) -> None:
+    store = _initialized_store(tmp_path / "stop-resume-stop-notification.sqlite3")
+    _batch_id, job_id = _create_job(store, "restore_only", None)
+    store.save_upscale_checkpoint(
+        job_id,
+        attempt=1,
+        window_index=0,
+        window_start=0,
+        window_end=8,
+        pts=0,
+        time_base_num=1,
+        time_base_den=24,
+        identity={"source_sha256": "a" * 64},
+        output_relpath="checkpoint-000.bin",
+        output_sha256="b" * 64,
+    )
+
+    class _UnwindingStopExecutor:
+        def __init__(self) -> None:
+            self.callbacks: list[Any] = []
+            self.stop_requests = 0
+            self.first_finished = asyncio.Event()
+            self.second_entered = asyncio.Event()
+            self.release_first = asyncio.Event()
+
+        async def submit(self, _job_id: str, _snapshot: dict[str, Any], on_finished) -> None:
+            self.callbacks.append(on_finished)
+
+        async def request_stop(self, stopped_id: str) -> None:
+            self.stop_requests += 1
+            callback = self.callbacks[self.stop_requests - 1]
+            if self.stop_requests == 1:
+                await callback(stopped_id)
+                self.first_finished.set()
+                await self.release_first.wait()
+                return
+            self.second_entered.set()
+            await callback(stopped_id)
+
+    async def exercise() -> None:
+        executor = _UnwindingStopExecutor()
+        dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+        await dispatcher.submit(job_id)
+
+        first_stop = asyncio.create_task(dispatcher.control_job(job_id, "stop"))
+        await executor.first_finished.wait()
+        assert store.get_v2_job(job_id)["state"] == "stopped"
+        assert store.get_v2_job(job_id)["resume_eligible"] is True
+
+        resumed = await dispatcher.control_job(job_id, "resume")
+        assert resumed["snapshot"]["state"] == "queued"
+        assert len(executor.callbacks) == 2
+
+        second_stop = asyncio.create_task(dispatcher.control_job(job_id, "stop"))
+        try:
+            await asyncio.wait_for(executor.second_entered.wait(), timeout=1)
+            await second_stop
+            assert executor.stop_requests == 2
+            assert store.get_v2_job(job_id)["state"] == "stopped"
+        finally:
+            executor.release_first.set()
+            await asyncio.gather(first_stop, second_stop, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
 def test_cancelled_submit_releases_ownership_without_swallowing_cancellation(tmp_path) -> None:
     store = _initialized_store(tmp_path / "cancel-submit.sqlite3")
     _batch_id, job_id = _create_job(store, "subtitle_only", {"checkpoint": "faster-whisper-small", "device": "cpu"})
