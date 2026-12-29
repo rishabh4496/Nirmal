@@ -125,11 +125,13 @@ def _terminate_process(process: Any, errors: list[Exception]) -> None:
         errors.append(kill_exc)
         return
 
+    # kill() succeeded, so the process was still present and terminate() really failed.
+    # The kill recovers the teardown, but the terminate failure must still be reported.
+    if terminate_error is not None and terminate_error not in errors:
+        errors.append(terminate_error)
     try:
         process.wait(timeout=5)
     except Exception as wait_exc:
-        if terminate_error is not None and terminate_error not in errors:
-            errors.append(terminate_error)
         errors.append(wait_exc)
 
 
@@ -220,12 +222,15 @@ class V2Server:
             assert 0 < self.port < 65536
             assert str(uuid.UUID(self.session_id)) == self.session_id
             return self
-        except BaseException:
+        except BaseException as startup_exc:
             try:
                 self.stop(graceful=False)
-            except Exception:
-                # Cleanup must not replace the startup failure that caused it.
-                pass
+            except Exception as cleanup_exc:
+                # Cleanup must not replace the startup failure that caused it, and must not
+                # be dropped either: the cleanup failure is attached to the startup failure.
+                startup_exc.add_note(
+                    f"server cleanup after startup failure also failed: {cleanup_exc!r}"
+                )
             raise
 
     @property
@@ -295,8 +300,6 @@ class V2Server:
                     if stream is not None:
                         try:
                             stream.close()
-                        except OSError:
-                            pass
                         except Exception as exc:
                             if not interrupted:
                                 errors.append(exc)
@@ -409,7 +412,7 @@ def test_server_startup_error_survives_cleanup_failure(
 
     monkeypatch.setattr(server, "stop", fail_cleanup)
     try:
-        with pytest.raises(json.JSONDecodeError):
+        with pytest.raises(json.JSONDecodeError) as exc_info:
             server.start()
     finally:
         for reader in server._readers:
@@ -419,6 +422,8 @@ def test_server_startup_error_survives_cleanup_failure(
         process.stderr.close()
 
     assert cleanup_calls == [False]
+    # The startup failure stays primary, but the cleanup failure must not be silently dropped.
+    assert any("cleanup failed" in note for note in exc_info.value.__notes__)
 
 
 @pytest.mark.parametrize("server_cls", [V2Server, smoke_api_v2.V2Server], ids=["integration", "smoke"])
@@ -449,7 +454,7 @@ def test_server_startup_cleanup_does_not_swallow_keyboard_interrupt(
 
 
 @pytest.mark.parametrize("server_cls", [V2Server, smoke_api_v2.V2Server], ids=["integration", "smoke"])
-def test_server_stop_survives_terminate_and_stream_close_failures(
+def test_server_stop_reports_terminate_and_stream_close_failures_after_all_cleanup(
     server_cls: type[V2Server], tmp_path: Path
 ) -> None:
     server = server_cls(tmp_path, token=TOKEN)
@@ -463,8 +468,14 @@ def test_server_stop_survives_terminate_and_stream_close_failures(
     server.process = process
     server._readers = [unstarted_reader, started_reader]
 
-    server.stop(graceful=False)
+    # terminate() failed but kill() recovered the process; both failures must still surface.
+    with pytest.raises(ExceptionGroup) as exc_info:
+        server.stop(graceful=False)
 
+    assert [str(err) for err in exc_info.value.exceptions] == [
+        "terminate failed",
+        "stream close failed",
+    ]
     assert process.terminate_calls == 1
     assert process.kill_calls == 1
     assert process.wait_calls >= 1

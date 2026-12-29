@@ -369,11 +369,13 @@ def _terminate_process(process: Any, errors: list[Exception]) -> None:
         errors.append(kill_exc)
         return
 
+    # kill() succeeded, so the process was still present and terminate() really failed.
+    # The kill recovers the teardown, but the terminate failure must still be reported.
+    if terminate_error is not None and terminate_error not in errors:
+        errors.append(terminate_error)
     try:
         process.wait(timeout=5)
     except Exception as wait_exc:
-        if terminate_error is not None and terminate_error not in errors:
-            errors.append(terminate_error)
         errors.append(wait_exc)
 
 
@@ -467,12 +469,15 @@ class V2Server:
             self.port = int(self.ready["port"])
             self.session_id = str(self.ready["session_id"])
             return self
-        except BaseException:
+        except BaseException as startup_exc:
             try:
                 self.stop(graceful=False)
-            except Exception:
-                # Cleanup must not replace the startup failure that caused it.
-                pass
+            except Exception as cleanup_exc:
+                # Cleanup must not replace the startup failure that caused it, and must not
+                # be dropped either: the cleanup failure is attached to the startup failure.
+                startup_exc.add_note(
+                    f"server cleanup after startup failure also failed: {cleanup_exc!r}"
+                )
             raise
 
     @property
@@ -536,8 +541,6 @@ class V2Server:
                     if stream is not None:
                         try:
                             stream.close()
-                        except OSError:
-                            pass
                         except Exception as exc:
                             if not interrupted:
                                 errors.append(exc)
