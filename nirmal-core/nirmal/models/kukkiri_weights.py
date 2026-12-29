@@ -13,8 +13,9 @@ while it is held other processes cannot rename or delete that directory or open 
 which blocks replacing it with a junction or symlink. The lease does NOT stop other processes from
 creating new entries inside a held directory: an entry created after its directory was listed is
 not inventoried, and each listed entry is still checked by lstat and the reparse-point test before
-use. Other platforms retain only the before/after identity checks. Each file is inventoried once
-even when roots overlap.
+use. Other platforms retain only the before/after identity checks. Files with a stable, nonzero
+filesystem identity are inventoried once even when roots overlap. A filesystem reporting
+``st_ino == 0`` cannot provide cross-root file deduplication.
 
 Each recognized weight file is hashed locally with SHA-256 and compared against the SHA-256
 values pinned in ``registry.py``. A match is labelled ``hash_matched_registry_pin`` only when
