@@ -10,6 +10,7 @@
 
 ## Canonical domain terms
 - job_state: IDLE | QUEUED | PROBING | DETECTING | RECONSTRUCTING | UPSCALING | MUXING | PAUSED | CANCELLING | CANCELLED | DONE | FAILED
+- API v2 adds `STOPPING` for graceful, non-destructive Stop; it is not cancellation.
 - mosaic_mask: per-frame binary or confidence mask for pixelated or smeared regions.
 - skip_bypass: lossless passthrough for frames below the mosaic threshold.
 - hysteresis_window: temporal smoothing window that prevents one-frame boundary flicker.

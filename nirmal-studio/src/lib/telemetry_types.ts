@@ -15,6 +15,7 @@ export interface TelemetryFrame {
 }
 
 export interface ErrorEnvelope {
+  /** Worker-level error shape; the HTTP/WebSocket API error has its own contract. */
   code: string
   stage: string | null
   recoverable: boolean
@@ -23,14 +24,92 @@ export interface ErrorEnvelope {
   trace_id: string
 }
 
-/** Existing API v1 events use this wire envelope and remain unchanged. */
+export type CanonicalJobState =
+  | 'IDLE'
+  | 'QUEUED'
+  | 'PROBING'
+  | 'DETECTING'
+  | 'RECONSTRUCTING'
+  | 'UPSCALING'
+  | 'MUXING'
+  | 'PAUSED'
+  | 'STOPPING'
+  | 'CANCELLING'
+  | 'CANCELLED'
+  | 'DONE'
+  | 'FAILED'
+
+export type V1PersistedJobState =
+  | 'queued' | 'probing' | 'scanning' | 'restoring' | 'verifying' | 'assembling'
+  | 'paused' | 'cancelling' | 'completed' | 'failed' | 'cancelled'
+
+export type V2PersistedJobState =
+  | 'queued' | 'probing' | 'scanning' | 'restoring' | 'verifying' | 'upscaling'
+  | 'output_verifying' | 'assembling' | 'paused' | 'stopping' | 'stopped'
+  | 'cancelling' | 'completed' | 'failed' | 'cancelled'
+
+export type V2RunControlState = 'none' | 'stopping' | 'stopped'
+export type V2PartState = 'queued' | 'processing' | 'finalizing' | 'ready' | 'partial_ready' | 'failed'
+
+export interface CanonicalJobProjection {
+  job_state: CanonicalJobState
+  persisted_state: V1PersistedJobState | V2PersistedJobState
+  run_control_state: V2RunControlState
+}
+
+/** Existing API v1 wire envelope. A fresh job.snapshot may have seq 0; persisted events start at 1. */
+export type V1EventType =
+  | 'job.snapshot'
+  | 'job.state'
+  | 'stage.changed'
+  | 'probe.completed'
+  | 'scan.progress'
+  | 'span.updated'
+  | 'restore.progress'
+  | 'verification.result'
+  | 'assembly.progress'
+  | 'telemetry.sample'
+  | 'log'
+  | 'job.completed'
+  | 'job.failed'
+  | 'job.cancelled'
+
 export interface V1EventEnvelope<TData = Record<string, unknown>> {
   protocol_version: 1
   job_id: string
   seq: number
   at: string
-  type: string
+  type: V1EventType
   data: TData
+}
+
+export interface V1AuthFrame {
+  type: 'auth'
+  protocol_version: 1
+  token: string
+}
+
+export interface V1SubscribeFrame {
+  type: 'subscribe'
+  job_ids: string[]
+  after_seq: number
+}
+
+export interface V1AuthOkFrame {
+  type: 'auth.ok'
+  session_id: string
+}
+
+export interface V1ErrorFrame {
+  protocol_version: 1
+  type: 'error'
+  error: { code: string; message: string; retryable: boolean; details: Record<string, unknown> }
+}
+
+export interface V2ErrorFrame {
+  protocol_version: 2
+  type: 'error'
+  error: { code: string; message: string; retryable: boolean; details: Record<string, unknown> }
 }
 
 /** Existing persisted API v2 envelope; `seq` is an alias of `batch_seq`. */

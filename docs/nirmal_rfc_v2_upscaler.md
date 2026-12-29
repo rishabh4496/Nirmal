@@ -202,7 +202,9 @@ A mismatch invalidates the checkpoint. The engine must document whether resumed 
 
 ## 7. WebSocket v2 events
 
-Endpoint: `/api/v2/events`. The first client frame is `{"type":"auth","protocol_version":2,"token":"..."}`. Event envelope fields and cursor semantics match v1 with `protocol_version:2`.
+Endpoint: `/api/v2/events`. The first client frame is `{"type":"auth","protocol_version":2,"token":"..."}`. `auth.ok` is `{ "type":"auth.ok", "session_id":"..." }`. The first subscribe frame selects exactly one of `batch_ids` or `job_ids` (1–128 canonical UUIDv4 values) and includes a non-negative `after_seq` cursor.
+
+Each persisted event has `protocol_version:2`, required `batch_id`, nullable `job_id`, `seq`, `batch_seq`, nullable `job_seq`, `at`, `type`, and `data`. `seq` is a compatibility alias of `batch_seq` and must equal it. `batch_seq` is positive and batch-scoped; `job_seq` is positive when present and job-scoped. Batch-level events use `job_id:null` and `job_seq:null`. This envelope and its cursors differ from API v1. The exact event envelope is frozen in `contracts/ipc_schema.json` and `contracts/pipeline_types.py`.
 
 Add event types:
 

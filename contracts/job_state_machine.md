@@ -10,8 +10,12 @@
 
 ```text
 IDLE | QUEUED | PROBING | DETECTING | RECONSTRUCTING | UPSCALING | MUXING |
-PAUSED | CANCELLING | CANCELLED | DONE | FAILED
+PAUSED | STOPPING | CANCELLING | CANCELLED | DONE | FAILED
 ```
+
+`STOPPING` is an explicit API v2 projection extension for the non-destructive
+graceful Stop operation. It is not the `CANCELLING` state and does not imply
+discarding work.
 
 The API and SQLite wire/storage values are versioned and remain authoritative:
 
@@ -41,7 +45,8 @@ the canonical domain names. API version-specific values must remain observable.
 | `upscaling` | `UPSCALING` |
 | `output_verifying`, `assembling` | `MUXING` |
 | `paused` | `PAUSED` |
-| `stopping`, `cancelling` | `CANCELLING` |
+| `stopping` | `STOPPING` plus `run_control_state=stopping` |
+| `cancelling` | `CANCELLING` plus `run_control_state=none` |
 | `stopped` | `PAUSED` plus `run_control_state=stopped` |
 | `completed` | `DONE` |
 | `cancelled` | `CANCELLED` |
@@ -66,7 +71,9 @@ discarding fields.
   dispatching from that checkpoint.
 - Stop first prevents new parts, then drains owned work to a safe boundary,
   retains committed parts, and persists the `stopped` result. Cancel is a
-  separate operation with the `cancelling → cancelled` lifecycle.
+  separate v1 operation with the `cancelling → cancelled` lifecycle. The v2
+  `/cancel` route is a compatibility alias for graceful Stop and follows
+  `stopping → stopped`; it does not produce a cancellation transition.
 - Completion is published only after worker ownership ends, output evidence and
   cleanup decisions are durable, and required output verification passes.
 - Failure retains typed error details and must not publish unverified output or

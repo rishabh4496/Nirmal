@@ -17,6 +17,7 @@ CanonicalJobState = Literal[
     "UPSCALING",
     "MUXING",
     "PAUSED",
+    "STOPPING",
     "CANCELLING",
     "CANCELLED",
     "DONE",
@@ -31,9 +32,16 @@ V2PersistedJobState = Literal[
     "output_verifying", "assembling", "paused", "stopping", "stopped",
     "cancelling", "completed", "failed", "cancelled",
 ]
+V2RunControlState = Literal["none", "stopping", "stopped"]
+V2PartState = Literal["queued", "processing", "finalizing", "ready", "partial_ready", "failed"]
 V1Stage = Literal["scan", "restore", "verify", "assemble"]
 V2Stage = Literal["scan", "restore", "verify", "upscale", "assemble", "output_verify"]
 VramTier = Literal["TIER_12GB_RTX4070", "TIER_6GB_RTX3060"]
+V1EventType = Literal[
+    "job.snapshot", "job.state", "stage.changed", "probe.completed", "scan.progress",
+    "span.updated", "restore.progress", "verification.result", "assembly.progress",
+    "telemetry.sample", "log", "job.completed", "job.failed", "job.cancelled",
+]
 
 
 class TelemetryFrame(TypedDict):
@@ -52,12 +60,29 @@ class TelemetryFrame(TypedDict):
 
 
 class ErrorEnvelope(TypedDict):
+    """Worker-level typed error; HTTP/WebSocket API errors use a separate schema."""
+
     code: str
     stage: str | None
     recoverable: bool
     message: str
     remediation: str | None
     trace_id: str
+
+
+class CanonicalJobProjection(TypedDict):
+    job_state: CanonicalJobState
+    persisted_state: V1PersistedJobState | V2PersistedJobState
+    run_control_state: V2RunControlState
+
+
+class V1EventEnvelope(TypedDict):
+    protocol_version: Literal[1]
+    job_id: str
+    seq: int
+    at: str
+    type: V1EventType
+    data: dict[str, object]
 
 
 class V2PersistedEventEnvelope(TypedDict):
