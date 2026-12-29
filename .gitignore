@@ -26,6 +26,7 @@ logs/
 # Model weights and generated inference assets
 models/
 **/models/
+!nirmal-core/nirmal/models/
 weights/
 **/weights/
 *.safetensors
