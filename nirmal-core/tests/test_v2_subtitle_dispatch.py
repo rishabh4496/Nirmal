@@ -17,11 +17,15 @@ class _RecordingExecutor:
 
     def __init__(self) -> None:
         self.submitted: list[str] = []
+        self.stop_requests: list[str] = []
+        self.callbacks: dict[str, Any] = {}
 
-    async def submit(self, job_id: str, _snapshot: dict[str, Any], _on_finished) -> None:
+    async def submit(self, job_id: str, _snapshot: dict[str, Any], on_finished) -> None:
         self.submitted.append(job_id)
+        self.callbacks[job_id] = on_finished
 
-    async def request_stop(self, _job_id: str) -> None:
+    async def request_stop(self, job_id: str) -> None:
+        self.stop_requests.append(job_id)
         return None
 
 
@@ -225,11 +229,14 @@ def test_subtitle_only_readiness_does_not_authorize_video_or_combined_modes(tmp_
     assert executor.submitted == [sub_job]
 
     # Paused subtitle_only job and batch CAN resume when executor + subtitle engine are ready.
+    # Release executor ownership first, as a real V2Executor must before re-dispatch.
+    asyncio.run(executor.callbacks[sub_job](sub_job))
     store.control_v2_job(sub_job, "pause")
     resumed = asyncio.run(dispatcher.control_job(sub_job, "resume"))
     assert resumed["changed"] is True
     assert executor.submitted == [sub_job, sub_job]
 
+    asyncio.run(executor.callbacks[sub_job](sub_job))
     store.control_v2_batch(sub_batch, "pause")
     batch_resumed = asyncio.run(dispatcher.control_batch(sub_batch, "resume"))
     assert batch_resumed["changed"] is True
@@ -320,3 +327,146 @@ def test_non_subtitle_jobs_do_not_depend_on_subtitle_readiness(tmp_path) -> None
     asyncio.run(dispatcher.submit(job_id))
 
     assert executor.submitted == [job_id]
+
+
+def test_concurrent_duplicate_submit_dispatches_job_once(tmp_path) -> None:
+    store = _initialized_store(tmp_path / "concurrent-submit.sqlite3")
+    _batch_id, job_id = _create_job(store, "subtitle_only", {"checkpoint": "faster-whisper-small", "device": "cpu"})
+
+    class _BlockingExecutor:
+        def __init__(self) -> None:
+            self.submitted: list[str] = []
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def submit(self, submitted_id: str, _snapshot: dict[str, Any], _on_finished) -> None:
+            self.submitted.append(submitted_id)
+            self.entered.set()
+            await self.release.wait()
+
+        async def request_stop(self, _job_id: str) -> None:
+            return None
+
+    async def exercise() -> None:
+        executor = _BlockingExecutor()
+        dispatcher = V2JobDispatcher(
+            store,
+            executor=executor,
+            model_is_selectable=lambda: True,
+            subtitle_engine_is_ready=lambda _subtitle: True,
+        )
+        # Race 1: both submit() calls start before get_v2_job yields back.
+        first = asyncio.create_task(dispatcher.submit(job_id))
+        second = asyncio.create_task(dispatcher.submit(job_id))
+        await executor.entered.wait()
+        # Race 2: a third submit() arrives while the first executor.submit() is blocked.
+        await dispatcher.submit(job_id)
+        executor.release.set()
+        await asyncio.gather(first, second)
+        # Race 3: a sequential submit() while ownership is still active also no-ops.
+        await dispatcher.submit(job_id)
+        assert executor.submitted == [job_id]
+
+    asyncio.run(exercise())
+
+
+def test_submission_error_and_stale_callback_cannot_discard_new_owner(tmp_path) -> None:
+    store = _initialized_store(tmp_path / "ownership-race.sqlite3")
+    _batch_id, job_id = _create_job(store, "restore_only", None)
+
+    class _RacyExecutor:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.callbacks: list[Any] = []
+            self.stop_requests: list[str] = []
+            self.fail_first_ready = asyncio.Event()
+            self.first_released = asyncio.Event()
+
+        async def submit(self, submitted_id: str, _snapshot: dict[str, Any], on_finished) -> None:
+            self.calls += 1
+            self.callbacks.append(on_finished)
+            if self.calls == 1:
+                # Release submission 1 ownership early so a second submission can take over.
+                await on_finished(submitted_id)
+                self.first_released.set()
+                await self.fail_first_ready.wait()
+                raise RuntimeError("late failure from superseded submission")
+            # Submission 2 accepts ownership and transitions the job to active.
+            with store._tx() as (connection, _events):
+                connection.execute("UPDATE v2_jobs SET state='upscaling',stage='upscale' WHERE job_id=?", (submitted_id,))
+
+        async def request_stop(self, stopped_id: str) -> None:
+            self.stop_requests.append(stopped_id)
+
+    async def exercise() -> None:
+        executor = _RacyExecutor()
+        dispatcher = V2JobDispatcher(
+            store,
+            executor=executor,
+            model_is_selectable=lambda: True,
+        )
+        first = asyncio.create_task(dispatcher.submit(job_id))
+        await executor.first_released.wait()
+        # Simulate a second submission taking ownership while submission 1 is unwinding.
+        token_2 = object()
+        dispatcher._active_jobs[job_id] = token_2
+        executor.fail_first_ready.set()
+        with pytest.raises(Exception):
+            await first
+        # Submission 1's late exception must NOT discard token_2 or fail the job.
+        assert dispatcher._active_jobs.get(job_id) is token_2
+        assert store.get_v2_job(job_id)["state"] == "queued"
+
+        # Stale callback from submission 1 must NOT discard token_2 or complete stop.
+        await executor.callbacks[0](job_id)
+        assert dispatcher._active_jobs.get(job_id) is token_2
+
+        # Real stop request must still route to executor.request_stop while token_2 owns it.
+        with store._tx() as (connection, _events):
+            connection.execute("UPDATE v2_jobs SET state='upscaling',stage='upscale' WHERE job_id=?", (job_id,))
+        stopped = await dispatcher.control_job(job_id, "stop")
+        assert stopped["snapshot"]["state"] == "stopping"
+        assert executor.stop_requests == [job_id]
+
+    asyncio.run(exercise())
+
+
+def test_executor_raising_worker_unavailable_preserves_queued_state(tmp_path) -> None:
+    store = _initialized_store(tmp_path / "executor-unavailable.sqlite3")
+    _batch_id, job_id = _create_job(store, "subtitle_only", {"checkpoint": "faster-whisper-small", "device": "cpu"})
+
+    class _UnavailableExecutor:
+        async def submit(self, _job_id: str, _snapshot: dict[str, Any], _on_finished) -> None:
+            raise V2WorkerUnavailable("temporarily unavailable")
+
+        async def request_stop(self, _job_id: str) -> None:
+            return None
+
+    dispatcher = V2JobDispatcher(
+        store,
+        executor=_UnavailableExecutor(),
+        model_is_selectable=lambda: True,
+        subtitle_engine_is_ready=lambda _subtitle: True,
+    )
+    with pytest.raises(V2WorkerUnavailable):
+        asyncio.run(dispatcher.submit(job_id))
+    assert store.get_v2_job(job_id)["state"] == "queued"
+    assert job_id not in dispatcher._active_jobs
+
+
+@pytest.mark.parametrize("terminal_state", ["stopped", "completed", "failed", "cancelled"])
+def test_dispatcher_batch_resume_ignores_terminal_batches(tmp_path, terminal_state: str) -> None:
+    store = _initialized_store(tmp_path / f"terminal-{terminal_state}.sqlite3")
+    batch_id, job_id = _create_job(store, "restore_only", None)
+    with store._tx() as (connection, _events):
+        connection.execute(
+            "UPDATE v2_jobs SET state=?,resume_eligible=0 WHERE job_id=?",
+            (terminal_state, job_id),
+        )
+        connection.execute("UPDATE v2_batches SET state=? WHERE batch_id=?", (terminal_state, batch_id))
+
+    dispatcher = V2JobDispatcher(store)
+    result = asyncio.run(dispatcher.control_batch(batch_id, "resume"))
+    assert result["changed"] is False
+    assert result["snapshot"]["state"] == terminal_state
+    assert store.get_v2_job(job_id)["state"] == terminal_state

@@ -263,3 +263,88 @@ def test_all_skipped_batch_persists_as_no_work_and_resists_state_flip(tmp_path):
             result = store.control_v2_batch(batch_id, action)
             assert result["changed"] is False
             assert result["snapshot"]["state"] == "no_work"
+
+
+@pytest.mark.parametrize("terminal_state", ["stopped", "completed", "failed", "cancelled"])
+def test_batch_resume_does_not_resurrect_terminal_or_unchanged_batches(tmp_path, terminal_state: str):
+    with JobStore(tmp_path / f"terminal-{terminal_state}.sqlite3") as store:
+        batch_id, job_id = _create_batch(store, "restore_only", f"terminal-{terminal_state}")
+        with store._tx() as (connection, _events):
+            connection.execute(
+                "UPDATE v2_jobs SET state=?,resume_eligible=0 WHERE job_id=?",
+                (terminal_state, job_id),
+            )
+            connection.execute("UPDATE v2_batches SET state=? WHERE batch_id=?", (terminal_state, batch_id))
+        before_events = len(store.v2_events_after(batch_id, 0))
+
+        result = store.control_v2_batch(batch_id, "resume")
+        assert result["changed"] is False
+        assert result["snapshot"]["state"] == terminal_state
+        assert store.get_v2_job(job_id)["state"] == terminal_state
+        assert len(store.v2_events_after(batch_id, 0)) == before_events
+
+
+def test_batch_and_job_resume_reject_queued_or_paused_job_after_request_v2_stop(tmp_path):
+    with JobStore(tmp_path / "req-stop.sqlite3") as store:
+        batch_id, job_id = _create_batch(store, "restore_only", "req-stop-model")
+        stopped = store.request_v2_stop(job_id)
+        assert stopped["changed"] is True
+        assert stopped["snapshot"]["state"] == "stopped"
+        assert stopped["snapshot"]["resume_eligible"] is False
+        assert store.get_v2_batch(batch_id)["state"] == "stopped"
+
+        with pytest.raises(ConflictError):
+            store.control_v2_job(job_id, "resume")
+        batch_resume = store.control_v2_batch(batch_id, "resume")
+        assert batch_resume["changed"] is False
+        assert batch_resume["snapshot"]["state"] == "stopped"
+        assert store.get_v2_job(job_id)["state"] == "stopped"
+
+
+def test_single_job_resume_synchronizes_stage_manifest_and_parent_batch(tmp_path):
+    with JobStore(tmp_path / "single-resume.sqlite3") as store:
+        paused_batch, paused_job = _create_batch(store, "upscale_only", "single-resume-paused")
+        with store._tx() as (connection, _events):
+            connection.execute(
+                "UPDATE v2_jobs SET state='upscaling',stage='upscale' WHERE job_id=?", (paused_job,)
+            )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='running' WHERE job_id=? AND stage='upscale'", (paused_job,)
+            )
+        store.recover_interrupted_v2()
+        assert store.get_v2_batch(paused_batch)["state"] == "paused"
+
+        resumed_paused = store.control_v2_job(paused_job, "resume")
+        assert resumed_paused["changed"] is True
+        assert resumed_paused["snapshot"]["state"] == "queued"
+        assert resumed_paused["snapshot"]["stage"] is None
+        paused_stages = {s["stage"]: s["state"] for s in resumed_paused["snapshot"]["stages"]}
+        assert paused_stages["upscale"] == "queued"
+        paused_batch_snap = store.get_v2_batch(paused_batch)
+        assert paused_batch_snap["state"] == "queued"
+        assert paused_batch_snap["manifest"][0]["state"] == "queued"
+        assert paused_batch_snap["counts"]["queued"] == 1
+
+        stopped_batch, stopped_job = _create_batch(store, "upscale_only", "single-resume-stopped")
+        with store._tx() as (connection, _events):
+            connection.execute(
+                "UPDATE v2_jobs SET state='stopped',stage='upscale',paused_from_state='upscaling',resume_eligible=1 WHERE job_id=?",
+                (stopped_job,),
+            )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='running' WHERE job_id=? AND stage='upscale'", (stopped_job,)
+            )
+            store._write_v2_manifest_item(connection, stopped_job, "cancelled")
+            connection.execute("UPDATE v2_batches SET state='stopped' WHERE batch_id=?", (stopped_batch,))
+
+        resumed_stopped = store.control_v2_job(stopped_job, "resume")
+        assert resumed_stopped["changed"] is True
+        assert resumed_stopped["snapshot"]["state"] == "queued"
+        assert resumed_stopped["snapshot"]["stage"] is None
+        stopped_stages = {s["stage"]: s["state"] for s in resumed_stopped["snapshot"]["stages"]}
+        assert stopped_stages["upscale"] == "queued"
+        stopped_batch_snap = store.get_v2_batch(stopped_batch)
+        assert stopped_batch_snap["state"] == "queued"
+        assert stopped_batch_snap["manifest"][0]["state"] == "queued"
+        assert stopped_batch_snap["counts"]["queued"] == 1
+        assert stopped_batch_snap["counts"]["cancelled"] == 0

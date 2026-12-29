@@ -182,6 +182,47 @@ class SubtitleSettings(StrictV2Model):
     device: Literal["auto", "cuda", "cpu"] = "auto"
 
 
+def mode_validation_field(
+    mode: Any,
+    *,
+    restoration_settings: Any,
+    upscale: Any,
+    subtitle: Any,
+    profile_id: Any = None,
+) -> str | None:
+    """Return the offending wire field for a mode/settings shape mismatch."""
+    if not isinstance(mode, str):
+        return None
+    if profile_id is not None and (subtitle is not None or mode in SUBTITLE_MODES):
+        return "profile_id"
+    if mode not in SUBTITLE_MODES and subtitle is not None:
+        return "subtitle"
+    expected: dict[str, dict[str, bool]] = {
+        "restore_only": {"restoration_settings": True, "upscale": False},
+        "upscale_only": {"restoration_settings": False, "upscale": True},
+        "restore_then_upscale": {"restoration_settings": True, "upscale": True},
+        "subtitle_only": {"restoration_settings": False, "upscale": False, "subtitle": True},
+        "restore_only_and_subtitle": {"restoration_settings": True, "upscale": False, "subtitle": True},
+        "upscale_only_and_subtitle": {"restoration_settings": False, "upscale": True, "subtitle": True},
+        "restore_then_upscale_and_subtitle": {"restoration_settings": True, "upscale": True, "subtitle": True},
+    }
+    rules = expected.get(mode)
+    if rules is None:
+        return None
+    values = {
+        "restoration_settings": restoration_settings,
+        "upscale": upscale,
+        "subtitle": subtitle,
+    }
+    for name, required in rules.items():
+        if required and values[name] is None:
+            return name
+    for name, required in rules.items():
+        if not required and values[name] is not None:
+            return name
+    return None
+
+
 def _validate_mode_shape(
     mode: str,
     *,

@@ -54,6 +54,7 @@ from nirmal.core.models_v2 import (
     SegmentationSettings,
     SubtitleSettings,
     UpscaleSettings,
+    mode_validation_field,
     validate_upscale_against_model,
 )
 from nirmal.muxer.subtitles import resolve_subtitle_container
@@ -344,22 +345,36 @@ def _json_body(model: type[BaseModel]) -> Any:
 def _v2_json_body(model: type[BaseModel]) -> Any:
     """Parse strict v2 JSON and keep its documented 422 validation status."""
     async def parse(request: Request) -> Any:
+        raw_body = await request.body()
         try:
-            return model.model_validate_json(await request.body())
+            return model.model_validate_json(raw_body)
         except ValidationError as exc:
             errors = [dict(error) for error in exc.errors(include_url=False, include_context=False, include_input=False)]
             field = _error_field(errors)
             message = str(errors[0]["msg"]).removeprefix("Value error, ") if errors else "The request is invalid."
+            if field is None and (" requires " in message or "only valid for subtitle modes" in message):
+                try:
+                    parsed = json.loads(raw_body)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    field = mode_validation_field(
+                        parsed.get("mode"),
+                        restoration_settings=parsed.get("restoration_settings"),
+                        upscale=parsed.get("upscale"),
+                        subtitle=parsed.get("subtitle"),
+                        profile_id=parsed.get("profile_id"),
+                    )
             if field is None:
                 for name, path in (
                     ("profile_id", "profile_id"),
-                    ("restoration_settings", "restoration_settings"),
-                    ("upscale", "upscale"),
-                    ("subtitle", "subtitle"),
+                    ("segmentation", "segmentation"),
                     ("device_policy", "upscale.device_policy"),
                     ("device_ids", "upscale.device_ids"),
                     ("tile_size", "upscale.tile_size"),
-                    ("segmentation", "segmentation"),
+                    ("subtitle", "subtitle"),
+                    ("restoration_settings", "restoration_settings"),
+                    ("upscale", "upscale"),
                 ):
                     if name in message:
                         field = path
@@ -1149,9 +1164,14 @@ def create_app(
         return selected.model_dump(mode="json")
 
     async def accept_v2_batch(body: BatchCreateRequest, *, persist_no_work: bool = True) -> dict[str, Any]:
-        if body.mode == "restore_then_upscale":
-            raise _ApiFault(422, "unsupported_mode", "restore_then_upscale is not implemented in this slice.", details={"field": "mode"})
-        if body.mode in {"restore_only_and_subtitle", "restore_then_upscale_and_subtitle"} and body.restoration_settings is not None:
+        if body.mode in {"restore_then_upscale", "restore_then_upscale_and_subtitle"}:
+            raise _ApiFault(
+                422,
+                "unsupported_mode",
+                f"{body.mode} is not implemented in this slice.",
+                details={"field": "mode"},
+            )
+        if body.mode == "restore_only_and_subtitle" and body.restoration_settings is not None:
             # Subtitle modes that include restoration must not be accepted unless
             # the selected restoration worker reports ready now.
             restoration_reason = await asyncio.to_thread(_restoration_engine_reason, body.restoration_settings)
@@ -1221,8 +1241,9 @@ def create_app(
                     continue
                 except V2WorkerUnavailable:
                     # Readiness may change between the batch check and handoff.
-                    # Persist that failure so no accepted row is left queued.
-                    await asyncio.to_thread(store.fail_v2_submission, job_id)
+                    # Keep the job durably queued so startup or resume can
+                    # dispatch it once the required worker or engine is ready.
+                    continue
         result = await asyncio.to_thread(store.get_v2_batch, result["batch_id"])
         items = [{key: item.get(key) for key in ("input", "job_id", "state", "error", "reason")} for item in result["manifest"]]
         return {

@@ -72,7 +72,8 @@ class V2JobDispatcher:
         # Receives the frozen ``subtitle`` settings of one job. Subtitle jobs stay
         # queued, never executed, unless this returns True for their own selection.
         self._subtitle_engine_is_ready = subtitle_engine_is_ready
-        self._active_jobs: set[str] = set()
+        self._active_jobs: dict[str, object] = {}
+        self._submitting_jobs: set[str] = set()
         self._closed = False
 
     def _executor_ready(self) -> bool:
@@ -193,22 +194,54 @@ class V2JobDispatcher:
             raise V2WorkerUnavailable("The v2 dispatcher is shutting down.")
         if not self._executor_ready():
             raise V2WorkerUnavailable("No usable v2 processing worker is bound.")
-        snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
-        if snapshot["state"] != "queued":
+        if job_id in self._submitting_jobs or job_id in self._active_jobs:
             return
-        self.require_ready_for(snapshot)
-        self._active_jobs.add(job_id)
+        self._submitting_jobs.add(job_id)
         try:
-            assert self._executor is not None
-            await self._executor.submit(job_id, snapshot, self.worker_finished)
-        except Exception as exc:
-            self._active_jobs.discard(job_id)
-            await asyncio.to_thread(self._store.fail_v2_submission, job_id)
-            raise V2SubmissionFailed("The processing worker could not accept this job.") from exc
+            snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
+            if snapshot["state"] != "queued":
+                return
+            self.require_ready_for(snapshot)
+            if self._closed:
+                raise V2WorkerUnavailable("The v2 dispatcher is shutting down.")
+            if not self._executor_ready():
+                raise V2WorkerUnavailable("No usable v2 processing worker is bound.")
+            if job_id in self._active_jobs:
+                return
+            token = object()
+            self._active_jobs[job_id] = token
+
+            async def _on_finished(finished_job_id: str) -> dict[str, Any]:
+                return await self._worker_finished_with_token(finished_job_id, token)
+
+            try:
+                assert self._executor is not None
+                await self._executor.submit(job_id, snapshot, _on_finished)
+            except V2WorkerUnavailable:
+                if self._active_jobs.get(job_id) is token:
+                    self._active_jobs.pop(job_id, None)
+                raise
+            except Exception as exc:
+                if self._active_jobs.get(job_id) is token:
+                    self._active_jobs.pop(job_id, None)
+                    await asyncio.to_thread(self._store.fail_v2_submission, job_id)
+                raise V2SubmissionFailed("The processing worker could not accept this job.") from exc
+        finally:
+            self._submitting_jobs.discard(job_id)
+
+    async def _worker_finished_with_token(self, job_id: str, token: object) -> dict[str, Any]:
+        """Release only the matching submission's ownership token."""
+        if self._active_jobs.get(job_id) is not token:
+            return await asyncio.to_thread(self._store.get_v2_job, job_id)
+        self._active_jobs.pop(job_id, None)
+        snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
+        if snapshot["state"] == "stopping":
+            return await asyncio.to_thread(self._store.complete_v2_stop, job_id)
+        return snapshot
 
     async def worker_finished(self, job_id: str) -> dict[str, Any]:
         """Release executor ownership and finish a pending graceful Stop."""
-        self._active_jobs.discard(job_id)
+        self._active_jobs.pop(job_id, None)
         snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
         if snapshot["state"] == "stopping":
             return await asyncio.to_thread(self._store.complete_v2_stop, job_id)
@@ -244,10 +277,6 @@ class V2JobDispatcher:
             batch = await asyncio.to_thread(self._store.get_v2_batch, batch_id)
             if batch["state"] == "no_work":
                 return {"changed": False, "snapshot": batch}
-            if self._closed:
-                raise V2WorkerUnavailable("The v2 dispatcher is shutting down.")
-            if not self._executor_ready():
-                raise V2WorkerUnavailable("No usable v2 processing worker is bound.")
             resumable_snapshots: list[dict[str, Any]] = []
             for item in batch.get("manifest", []):
                 job_id = item.get("job_id")
@@ -257,6 +286,12 @@ class V2JobDispatcher:
                 state = snapshot["state"]
                 if state in {"queued", "paused"} or (state == "stopped" and snapshot.get("resume_eligible")):
                     resumable_snapshots.append(snapshot)
+            if not resumable_snapshots and batch["state"] in {"stopped", "completed", "failed", "cancelled"}:
+                return {"changed": False, "snapshot": batch}
+            if self._closed:
+                raise V2WorkerUnavailable("The v2 dispatcher is shutting down.")
+            if not self._executor_ready():
+                raise V2WorkerUnavailable("No usable v2 processing worker is bound.")
             if resumable_snapshots:
                 requires_video = any(
                     (snap.get("request") or {}).get("mode") in VIDEO_REQUIRED_MODES
@@ -292,15 +327,16 @@ class V2JobDispatcher:
                         await asyncio.to_thread(self._store.complete_v2_stop, job_id)
             result["snapshot"] = await asyncio.to_thread(self._store.get_v2_batch, batch_id)
         elif effective_action == "resume":
-            for job_id in await asyncio.to_thread(self._store.queued_v2_job_ids):
-                snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
-                if snapshot["batch_id"] == batch_id:
-                    try:
-                        await self.submit(job_id)
-                    except (V2SubmissionFailed, V2WorkerUnavailable):
-                        # Deferred (for example, subtitle engine not ready): the job stays queued.
-                        continue
-            result["snapshot"] = await asyncio.to_thread(self._store.get_v2_batch, batch_id)
+            if result["changed"] or result["snapshot"]["state"] == "queued":
+                for job_id in await asyncio.to_thread(self._store.queued_v2_job_ids):
+                    snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
+                    if snapshot["batch_id"] == batch_id:
+                        try:
+                            await self.submit(job_id)
+                        except (V2SubmissionFailed, V2WorkerUnavailable):
+                            # Deferred (for example, subtitle engine not ready): the job stays queued.
+                            continue
+                result["snapshot"] = await asyncio.to_thread(self._store.get_v2_batch, batch_id)
         return result
 
     async def close(self) -> None:

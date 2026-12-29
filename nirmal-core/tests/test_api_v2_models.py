@@ -217,9 +217,34 @@ def test_v2_http_validation_is_422_and_does_not_reach_engine(tmp_path):
         # Combined mode is structurally valid and reaches the explicit slice gate.
         assert response.status_code == 422
         assert response.json()["error"]["code"] == "unsupported_mode"
+        assert response.json()["error"]["details"] == {"field": "mode"}
+
+        subtitle = {"checkpoint": "faster-whisper-small", "device": "cpu"}
+        combined_sub_batch = {
+            **_restore_only_body(),
+            "mode": "restore_then_upscale_and_subtitle",
+            "upscale": _upscale_settings(),
+            "subtitle": subtitle,
+        }
+        response = client.post("/api/v2/batches", headers=headers, json=combined_sub_batch)
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "unsupported_mode"
+        assert response.json()["error"]["details"] == {"field": "mode"}
+
+        combined_sub_job = {
+            "source": {"kind": "file", "path": "C:\\media\\clip.mkv"},
+            "mode": "restore_then_upscale_and_subtitle",
+            "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+            "upscale": _upscale_settings(),
+            "subtitle": subtitle,
+            "output": _restore_only_body()["output"],
+        }
+        response = client.post("/api/v2/jobs", headers=headers, json=combined_sub_job)
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "unsupported_mode"
+        assert response.json()["error"]["details"] == {"field": "mode"}
 
         # Subtitle modes with profile_id fail with 422 and report field=profile_id.
-        subtitle = {"checkpoint": "faster-whisper-small", "device": "cpu"}
         for payload in (
             {**_restore_only_body(), "mode": "subtitle_only", "restoration_settings": None, "subtitle": subtitle, "profile_id": "p1"},
             {**_restore_only_body(), "mode": "restore_only_and_subtitle", "subtitle": subtitle, "profile_id": "p1"},
@@ -231,6 +256,39 @@ def test_v2_http_validation_is_422_and_does_not_reach_engine(tmp_path):
             assert res.status_code == 422, res.text
             assert res.json()["error"]["code"] == "validation_error"
             assert res.json()["error"]["details"]["field"] == "profile_id"
+
+        # Mode-shape mismatches attribute the actual offending field, not always restoration_settings.
+        for expected_field, payload in (
+            ("subtitle", {**_restore_only_body(), "mode": "subtitle_only", "restoration_settings": None, "upscale": None, "subtitle": None}),
+            ("upscale", {**_restore_only_body(), "mode": "subtitle_only", "restoration_settings": None, "upscale": _upscale_settings(), "subtitle": subtitle}),
+            ("restoration_settings", {**_restore_only_body(), "mode": "subtitle_only", "upscale": None, "subtitle": subtitle}),
+            ("subtitle", {**_restore_only_body(), "mode": "restore_only_and_subtitle", "upscale": None, "subtitle": None}),
+            ("upscale", {**_restore_only_body(), "mode": "restore_only_and_subtitle", "upscale": _upscale_settings(), "subtitle": subtitle}),
+            ("subtitle", {**_restore_only_body(), "mode": "upscale_only_and_subtitle", "restoration_settings": None, "upscale": _upscale_settings(), "subtitle": None}),
+            ("restoration_settings", {**_restore_only_body(), "mode": "upscale_only_and_subtitle", "upscale": _upscale_settings(), "subtitle": subtitle}),
+            ("subtitle", {**_restore_only_body(), "mode": "restore_then_upscale_and_subtitle", "upscale": _upscale_settings(), "subtitle": None}),
+            ("upscale", {**_restore_only_body(), "mode": "restore_then_upscale_and_subtitle", "upscale": None, "subtitle": subtitle}),
+            ("upscale", {**_restore_only_body(), "mode": "restore_only", "upscale": _upscale_settings()}),
+        ):
+            res = client.post("/api/v2/batches", headers=headers, json=payload)
+            assert res.status_code == 422, res.text
+            assert res.json()["error"]["code"] == "validation_error"
+            assert res.json()["error"]["details"]["field"] == expected_field, (expected_field, payload["mode"], res.json())
+
+        single_missing_subtitle = client.post(
+            "/api/v2/jobs",
+            headers=headers,
+            json={
+                "source": {"kind": "file", "path": "C:\\media\\clip.mkv"},
+                "mode": "subtitle_only",
+                "restoration_settings": None,
+                "upscale": None,
+                "subtitle": None,
+                "output": _restore_only_body()["output"],
+            },
+        )
+        assert single_missing_subtitle.status_code == 422
+        assert single_missing_subtitle.json()["error"]["details"]["field"] == "subtitle"
 
 
 def test_single_job_request_requires_file_and_the_same_mode_settings():

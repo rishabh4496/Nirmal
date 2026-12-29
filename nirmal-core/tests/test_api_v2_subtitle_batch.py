@@ -391,7 +391,6 @@ def test_subtitle_ready_alone_does_not_authorize_restore_only_or_health(tmp_path
         for blocked_body in (
             _restore_subtitle_body(source, tmp_path, output_name="rsub-blocked"),
             _upscale_subtitle_body(source, tmp_path, output_name="usub-blocked"),
-            _combined_body(source, tmp_path, output_name="comb-blocked"),
         ):
             blocked = client.post(
                 "/api/v2/batches",
@@ -400,6 +399,15 @@ def test_subtitle_ready_alone_does_not_authorize_restore_only_or_health(tmp_path
             )
             assert blocked.status_code == 503, blocked.text
             assert blocked.json()["error"]["code"] == "workers_not_ready"
+
+        unsupported = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_combined_body(source, tmp_path, output_name="comb-blocked"),
+        )
+        assert unsupported.status_code == 422, unsupported.text
+        assert unsupported.json()["error"]["code"] == "unsupported_mode"
+        assert unsupported.json()["error"]["details"] == {"field": "mode"}
 
         assert executor.submitted == []
         assert _count(store.db_path, "v2_batches") == 0
@@ -582,32 +590,86 @@ def test_restore_only_and_subtitle_fails_closed_when_restoration_unavailable(tmp
     assert _count(store.db_path, "v2_batches") == 0
 
 
-def test_combined_batch_persists_frozen_settings_with_fixture_engine(tmp_path: Path, monkeypatch) -> None:
+def test_combined_restore_then_upscale_and_subtitle_matches_unsupported_mode_gate(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "combined-source.mkv"
     _write_clip(source, tmp_path, audio=True)
     _fake_engine_available(monkeypatch)
-    # The shipped registry has no selectable inference model; this route fixture only
-    # checks request persistence and executor hand-off. Real mux is in test_muxer_subtitles.py.
     _route_fixtures_for_combined(monkeypatch)
     store = JobStore(tmp_path / "combined-subtitle-api.sqlite3")
     executor = _RecordingExecutor()
     app = _combined_app(store, executor, port=45129)
-    body = _combined_body(source, tmp_path)
     with TestClient(app, base_url="http://127.0.0.1:45129") as client:
-        response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=body)
+        response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_combined_body(source, tmp_path),
+        )
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == "unsupported_mode"
+        assert response.json()["error"]["details"] == {"field": "mode"}
+
+        job_body = {
+            "source": {"kind": "file", "path": str(source)},
+            "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+            "upscale": _upscale_settings(),
+            "subtitle": {"checkpoint": "faster-whisper-small", "device": "auto"},
+            "output": _output(tmp_path, "combined-job-out"),
+            "mode": "restore_then_upscale_and_subtitle",
+        }
+        job_response = client.post(
+            "/api/v2/jobs",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=job_body,
+        )
+        assert job_response.status_code == 422, job_response.text
+        assert job_response.json()["error"]["code"] == "unsupported_mode"
+        assert job_response.json()["error"]["details"] == {"field": "mode"}
+    assert executor.submitted == []
+    assert _count(store.db_path, "v2_batches") == 0
+    assert _count(store.db_path, "v2_jobs") == 0
+
+
+def test_post_create_handoff_worker_unavailable_preserves_queued_state(tmp_path: Path, monkeypatch) -> None:
+    first_source = tmp_path / "a-ready.mkv"
+    second_source = tmp_path / "b-deferred.mkv"
+    _write_clip(first_source, tmp_path, audio=True)
+    _write_clip(second_source, tmp_path, audio=True)
+    _fake_engine_available(monkeypatch)
+
+    class _FlakyExecutor:
+        def __init__(self) -> None:
+            self.submitted: list[str] = []
+
+        async def submit(self, job_id: str, snapshot: dict, _on_finished) -> None:
+            if Path(snapshot["request"]["source"]["path"]).name == "b-deferred.mkv":
+                raise api_app.V2WorkerUnavailable("engine went unavailable during handoff")
+            self.submitted.append(job_id)
+
+        async def request_stop(self, _job_id: str) -> None:
+            return None
+
+    store = JobStore(tmp_path / "handoff-deferred.sqlite3")
+    executor = _FlakyExecutor()
+    app = _app(store, port=45146, executor=executor)
+    body = _subtitle_body(first_source, tmp_path)
+    body["sources"] = [{"kind": "file", "path": str(first_source)}, {"kind": "file", "path": str(second_source)}]
+    body["output"] = _output(tmp_path, "handoff-out")
+    with TestClient(app, base_url="http://127.0.0.1:45146") as client:
+        response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=body,
+        )
         assert response.status_code == 202, response.text
         payload = response.json()
-        item = payload["items"][0]
-        job = store.get_v2_job(item["job_id"])
-        batch = store.get_v2_batch(payload["batch_id"])
-        assert batch["settings"]["mode"] == "restore_then_upscale_and_subtitle"
-        assert batch["settings"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "auto"}
-        assert job["request"]["restoration_settings"]["model_id"] == "kiyo-ltx-v1.2"
-        assert job["request"]["upscale"]["model_id"] == "route-test-model"
-        assert job["request"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "auto"}
-        assert job["request"]["subtitle_action"] == "generate"
-        assert Path(job["output_path"]).name == "combined-source.restored-upscaled-subtitled.mp4"
-        assert executor.submitted[0][1]["request"]["mode"] == "restore_then_upscale_and_subtitle"
+        assert payload["state"] == "queued"
+        assert payload["accepted_count"] == 2
+        assert [item["state"] for item in payload["items"]] == ["queued", "queued"]
+        assert all(item["error"] is None for item in payload["items"])
+        assert len(executor.submitted) == 1
+        deferred_job = store.get_v2_job(payload["items"][1]["job_id"])
+        assert deferred_job["state"] == "queued"
+        assert deferred_job["error"] is None
 
 
 def test_combined_mode_fails_closed_when_restoration_engine_is_unavailable(tmp_path: Path, monkeypatch) -> None:
@@ -620,13 +682,12 @@ def test_combined_mode_fails_closed_when_restoration_engine_is_unavailable(tmp_p
     monkeypatch.delenv("NIRMAL_WEIGHTS_ROOTS", raising=False)
     store = JobStore(tmp_path / "no-restore.sqlite3")
     executor = _RecordingExecutor()
-    # Upscale is deliberately not stubbed: the restoration gate must decide before it runs.
     app = _app(store, port=45137, executor=executor)
     with TestClient(app, base_url="http://127.0.0.1:45137") as client:
         response = client.post(
             "/api/v2/batches",
             headers={"Authorization": f"Bearer {TOKEN}"},
-            json=_combined_body(source, tmp_path, output_name="no-restore-out"),
+            json=_restore_subtitle_body(source, tmp_path, output_name="no-restore-out"),
         )
     assert response.status_code == 409, response.text
     error = response.json()["error"]
@@ -658,14 +719,14 @@ def test_combined_mode_preserves_existing_mov_text_track_and_skips_generation(tm
     executor = _RecordingExecutor()
     app = _combined_app(store, executor, port=45138)
     with TestClient(app, base_url="http://127.0.0.1:45138") as client:
-        response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=_combined_body(source, tmp_path))
+        response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=_restore_subtitle_body(source, tmp_path))
         assert response.status_code == 202, response.text
         item = response.json()["items"][0]
         assert item["state"] == "queued"
         job = store.get_v2_job(item["job_id"])
     assert job["request"]["subtitle_action"] == "preserve_existing"
     # auto selects MP4 because mov_text is the MP4-safe track; no new subtitle is generated.
-    assert Path(job["output_path"]).name == "combined-mov.restored-upscaled-subtitled.mp4"
+    assert Path(job["output_path"]).name == "combined-mov.restored-subtitled.mp4"
 
 
 def test_combined_mode_auto_keeps_srt_source_in_mkv(tmp_path: Path, monkeypatch) -> None:
@@ -677,13 +738,13 @@ def test_combined_mode_auto_keeps_srt_source_in_mkv(tmp_path: Path, monkeypatch)
     executor = _RecordingExecutor()
     app = _combined_app(store, executor, port=45139)
     with TestClient(app, base_url="http://127.0.0.1:45139") as client:
-        response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=_combined_body(source, tmp_path))
+        response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=_restore_subtitle_body(source, tmp_path))
         assert response.status_code == 202, response.text
         item = response.json()["items"][0]
         assert item["state"] == "queued"
         job = store.get_v2_job(item["job_id"])
     assert job["request"]["subtitle_action"] == "preserve_existing"
-    assert Path(job["output_path"]).name == "combined-srt.restored-upscaled-subtitled.mkv"
+    assert Path(job["output_path"]).name == "combined-srt.restored-subtitled.mkv"
 
 
 def test_combined_mode_rejects_existing_track_that_the_requested_container_cannot_hold(tmp_path: Path, monkeypatch) -> None:
@@ -698,7 +759,7 @@ def test_combined_mode_rejects_existing_track_that_the_requested_container_canno
         response = client.post(
             "/api/v2/batches",
             headers={"Authorization": f"Bearer {TOKEN}"},
-            json=_combined_body(source, tmp_path, output_name="incompatible-out", container="mp4"),
+            json=_upscale_subtitle_body(source, tmp_path, output_name="incompatible-out", container="mp4"),
         )
     assert response.status_code == 202, response.text
     payload = response.json()
@@ -723,11 +784,11 @@ def test_combined_job_route_turns_container_incompatibility_into_a_422(tmp_path:
     app = _combined_app(store, executor, port=45141)
     body = {
         "source": {"kind": "file", "path": str(source)},
-        "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+        "restoration_settings": None,
         "upscale": _upscale_settings(),
         "subtitle": {"checkpoint": "faster-whisper-small", "device": "auto"},
         "output": {**_output(tmp_path, "job-incompatible-out"), "container": "mp4"},
-        "mode": "restore_then_upscale_and_subtitle",
+        "mode": "upscale_only_and_subtitle",
     }
     with TestClient(app, base_url="http://127.0.0.1:45141") as client:
         response = client.post("/api/v2/jobs", headers={"Authorization": f"Bearer {TOKEN}"}, json=body)
