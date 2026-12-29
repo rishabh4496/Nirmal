@@ -7,6 +7,7 @@ import {
   isCanonicalUuidV4,
   parseBatchCreateResponse,
   parseBatchSnapshot,
+  parseCapabilitiesV2Response,
   parseWsV2Event,
   parseWsV2ServerFrame,
   serializeCreateBatchRequest,
@@ -1125,5 +1126,90 @@ describe('createUpscaleApiV2Client.subscribeEvents', () => {
     assert.deepEqual(errors[2]?.details, { 'key-[redacted]': 'val-[redacted]' })
 
     sub.close()
+  })
+})
+
+describe('parseCapabilitiesV2Response pipeline blockers', () => {
+  const basePayload = {
+    protocol_version: 2,
+    host: { platform: 'Windows-11', python: '3.12.0' },
+    gpu_probe: { available: false, reason: 'nvidia-smi missing' },
+    gpus: [],
+    media_tools: {
+      ffmpeg: { available: true, path: 'C:\\ffmpeg.exe', version: 'ffmpeg 7.1', reason: null },
+      ffprobe: { available: true, path: 'C:\\ffprobe.exe', version: 'ffprobe 7.1', reason: null },
+      ffmpeg_features: {
+        hwaccels: ['cuda'],
+        video_encoders: ['libx264'],
+        nvenc_encoders: [],
+        verified: true,
+      },
+    },
+  }
+
+  it('preserves reason_code, components, and blocking_components from core capabilities', () => {
+    const parsed = parseCapabilitiesV2Response({
+      ...basePayload,
+      pipeline: {
+        available: false,
+        reason_code: 'v2_executor_unbound',
+        reason: 'No V2Executor bound.',
+        components: {
+          executor: {
+            implemented: false,
+            v2_bound: false,
+            ready: false,
+            reason_code: 'v2_executor_unbound',
+            reason: 'create_app omits V2Executor.',
+          },
+          upscale: {
+            implemented: true,
+            v2_bound: false,
+            ready: false,
+            reason_code: 'no_verified_selectable_model',
+            reason: 'No verified model.',
+          },
+        },
+        blocking_components: ['executor', 'upscale'],
+      },
+    })
+    assert.equal(parsed.pipeline.available, false)
+    assert.equal(parsed.pipeline.reason_code, 'v2_executor_unbound')
+    assert.equal(parsed.pipeline.reason, 'No V2Executor bound.')
+    assert.deepEqual(parsed.pipeline.blocking_components, ['executor', 'upscale'])
+    assert.deepEqual(parsed.pipeline.components.executor, {
+      implemented: false,
+      v2_bound: false,
+      ready: false,
+      reason_code: 'v2_executor_unbound',
+      reason: 'create_app omits V2Executor.',
+    })
+    assert.equal(parsed.pipeline.components.upscale?.implemented, true)
+    assert.equal(parsed.pipeline.components.upscale?.v2_bound, false)
+    assert.equal(parsed.pipeline.components.upscale?.ready, false)
+  })
+
+  it('defaults omitted optional pipeline fields and rejects malformed component shapes', () => {
+    const minimal = parseCapabilitiesV2Response({
+      ...basePayload,
+      pipeline: { available: false, reason: 'legacy core' },
+    })
+    assert.equal(minimal.pipeline.reason_code, null)
+    assert.deepEqual(minimal.pipeline.components, {})
+    assert.deepEqual(minimal.pipeline.blocking_components, [])
+
+    assert.throws(() => parseCapabilitiesV2Response({
+      ...basePayload,
+      pipeline: {
+        available: false,
+        reason: 'bad',
+        components: { executor: { implemented: 'no', v2_bound: false, ready: false } },
+      },
+    }), /implemented, v2_bound, and ready booleans/)
+
+    assert.throws(() => parseCapabilitiesV2Response({
+      ...basePayload,
+      pipeline: { available: false, reason: 'bad', blocking_components: [123] },
+    }), /array of strings/)
   })
 })

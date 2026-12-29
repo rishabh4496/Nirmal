@@ -31,6 +31,7 @@ import {
   BATCH_NON_PAUSEABLE_STATES,
   BATCH_NON_STOPPABLE_STATES,
   computeItemProgress,
+  evaluateItemTelemetry,
   formatBytes,
   formatCount,
   formatDuration,
@@ -375,6 +376,7 @@ function PartArtifactRow({
 function ItemCard({
   item,
   busy,
+  nowMs,
   onPauseItem,
   onResumeItem,
   onStopItem,
@@ -382,6 +384,7 @@ function ItemCard({
 }: {
   item: BatchItemView;
   busy: boolean;
+  nowMs: number | null;
   onPauseItem?: (jobId: string) => void;
   onResumeItem?: (jobId: string) => void;
   onStopItem?: (jobId: string) => void;
@@ -395,18 +398,29 @@ function ItemCard({
     : 'nirmal-upscale-state nirmal-upscale-state-unknown';
   const progress = computeItemProgress(item);
   const rawProgress = item.progress;
-  const throughputText = formatThroughput(item.observed_throughput);
-  const etaText = item.observed_eta ? formatDuration(item.observed_eta.seconds) : '—';
-  const throughputDetail = item.observed_throughput
-    ? `${item.observed_throughput.sampleCount} samples · ${item.observed_throughput.spanSeconds.toFixed(1)}s span`
-    : ACTIVE_ITEM_STATES.has(item.state)
-      ? 'Needs ≥2 advancing samples'
-      : 'No active measurement';
-  const etaDetail = item.observed_eta
-    ? `${item.observed_eta.basis} · ${item.observed_eta.sampleCount} samples`
-    : ACTIVE_ITEM_STATES.has(item.state)
-      ? 'Needs ≥3 samples (≥5s) & total'
-      : 'Unavailable';
+  const freshTelemetry = nowMs === null
+    ? {
+        observed_throughput: item.observed_throughput ?? null,
+        observed_eta: item.observed_eta ?? null,
+        telemetry_stalled: item.telemetry_stalled ?? false,
+      }
+    : evaluateItemTelemetry(item, nowMs);
+  const throughputText = formatThroughput(freshTelemetry.observed_throughput);
+  const etaText = freshTelemetry.observed_eta ? formatDuration(freshTelemetry.observed_eta.seconds) : '—';
+  const throughputDetail = freshTelemetry.observed_throughput
+    ? `${freshTelemetry.observed_throughput.sampleCount} samples · ${freshTelemetry.observed_throughput.spanSeconds.toFixed(1)}s span`
+    : freshTelemetry.telemetry_stalled
+      ? 'Stalled — no recent advancing samples'
+      : ACTIVE_ITEM_STATES.has(item.state)
+        ? 'Needs ≥2 advancing samples'
+        : 'No active measurement';
+  const etaDetail = freshTelemetry.observed_eta
+    ? `${freshTelemetry.observed_eta.basis} · ${freshTelemetry.observed_eta.sampleCount} samples`
+    : freshTelemetry.telemetry_stalled
+      ? 'Stalled — estimate paused'
+      : ACTIVE_ITEM_STATES.has(item.state)
+        ? 'Needs ≥3 samples (≥5s) & total'
+        : 'Unavailable';
 
   const confirmedOutputRoot = item.output_root ?? null;
   const partialValidation = item.partial_output
@@ -769,6 +783,27 @@ export function BatchQueuePanel({
     : batch
       ? [batch]
       : [];
+  const hasLiveRateTelemetry = activeBatches.some((entry) =>
+    entry.items.some((item) =>
+      ACTIVE_ITEM_STATES.has(item.state)
+      && (item.observed_throughput !== null && item.observed_throughput !== undefined
+        || item.observed_eta !== null && item.observed_eta !== undefined),
+    ),
+  );
+  const [stallNowMs, setStallNowMs] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!hasLiveRateTelemetry) {
+      setStallNowMs(null);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setStallNowMs(Date.now());
+    }, 5_000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [hasLiveRateTelemetry]);
 
   const addManualPath = () => {
     const trimmed = manualPath.trim();
@@ -1017,6 +1052,7 @@ export function BatchQueuePanel({
                       key={`${currentBatch.batch_id}-${item.input}-${item.job_id ?? 'rejected'}`}
                       item={item}
                       busy={batchBusy || itemBusy}
+                      nowMs={stallNowMs}
                       onPauseItem={onPauseItem}
                       onResumeItem={onResumeItem}
                       onStopItem={onStopItem}

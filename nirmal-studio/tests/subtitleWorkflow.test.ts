@@ -9,6 +9,7 @@ import {
   SUBTITLE_CHECKPOINTS,
   SUBTITLE_MODES,
   SUBTITLE_WORKFLOW_POLICIES,
+  UNSUPPORTED_RESTORE_UPSCALE_MODES,
   buildApiV2Readiness,
   buildBatchQueueModeSummary,
   buildModeRequestDraft,
@@ -16,6 +17,7 @@ import {
   describeWorkflowTemplate,
   isNir014ContractSubtitleMode,
   isSubtitleMode,
+  isUnsupportedRestoreUpscaleMode,
   isValidSubtitleCheckpoint,
   modeNeedsRestoration,
   modeNeedsUpscale,
@@ -366,6 +368,65 @@ describe('NIR-015 fail-closed readiness gates', () => {
     assert.equal(ready.connectionLabel, 'API v2 ready')
   })
 
+  it('marks restore_then_upscale modes unavailable and reports capabilities pipeline blockers', () => {
+    assert.deepEqual(UNSUPPORTED_RESTORE_UPSCALE_MODES, [
+      'restore_then_upscale',
+      'restore_then_upscale_and_subtitle',
+    ])
+    assert.equal(isUnsupportedRestoreUpscaleMode('restore_then_upscale'), true)
+    assert.equal(isUnsupportedRestoreUpscaleMode('restore_then_upscale_and_subtitle'), true)
+    assert.equal(isUnsupportedRestoreUpscaleMode('upscale_only'), false)
+
+    for (const mode of UNSUPPORTED_RESTORE_UPSCALE_MODES) {
+      const readiness = buildApiV2Readiness(
+        VALID_WORKERS_READY,
+        LOADED_SELECTABLE_MODELS,
+        { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' },
+        mode,
+      )
+      assert.equal(readiness.ready, false)
+      const modeCheck = readiness.checks.find((c) => c.id === 'mode-availability')
+      assert.equal(modeCheck?.status, 'blocked')
+      assert.match(modeCheck?.detail ?? '', /unavailable/i)
+    }
+
+    const blockedByCapabilities = buildApiV2Readiness(
+      VALID_WORKERS_READY,
+      LOADED_SELECTABLE_MODELS,
+      { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' },
+      'upscale_only',
+      createDefaultSubtitleWorkflowSettings(),
+      {
+        state: 'loaded',
+        value: {
+          protocol_version: 2,
+          host: { platform: 'Windows-11', python: '3.12' },
+          gpu_probe: { available: false, reason: 'none' },
+          gpus: [],
+          media_tools: {
+            ffmpeg: { available: false, path: null, version: null, reason: 'missing' },
+            ffprobe: { available: false, path: null, version: null, reason: 'missing' },
+            ffmpeg_features: { hwaccels: [], video_encoders: [], nvenc_encoders: [], verified: false },
+          },
+          pipeline: {
+            available: false,
+            reason_code: 'v2_executor_unbound',
+            reason: 'No V2Executor bound.',
+            components: {
+              executor: { implemented: false, v2_bound: false, ready: false, reason_code: 'v2_executor_unbound', reason: 'Unbound.' },
+            },
+            blocking_components: ['executor'],
+          },
+        },
+      },
+    )
+    assert.equal(blockedByCapabilities.ready, false)
+    const pipeCheck = blockedByCapabilities.checks.find((c) => c.id === 'pipeline-readiness')
+    assert.equal(pipeCheck?.status, 'blocked')
+    assert.match(pipeCheck?.detail ?? '', /v2_executor_unbound/)
+    assert.match(pipeCheck?.detail ?? '', /Blocking components: executor/)
+  })
+
   it('blocks untyped legacy subtitle checkpoints with unknown_checkpoint', () => {
     for (const legacy of ['auto', 'large-v3', 'medium', 'tiny'] as const) {
       const readiness = buildApiV2Readiness(
@@ -551,6 +612,59 @@ describe('SubtitleWorkflowPanel checkpoint selector UI', () => {
         assert.doesNotMatch(combinedHtml, /not yet supported by the connected API v2 \/ NIR-014 backend contract/i)
         assert.doesNotMatch(combinedHtml, /not defined in the current API v2 backend contract/i)
       }
+
+      const presetMod = await server.ssrLoadModule('/src/components/upscale/PresetModePanel.tsx')
+      const planMod = await server.ssrLoadModule('/src/components/upscale/ExecutionPlanPanel.tsx')
+      const presetHtml = renderToStaticMarkup(createElement(presetMod.PresetModePanel, {
+        mode: 'restore_then_upscale',
+        settings: createDefaultUpscaleSettings(),
+        models: [SELECTABLE_MODEL],
+        onModeChange: () => {},
+        onSettingsChange: () => {},
+      }))
+      assert.match(presetHtml, /Restore \+ upscale \(unavailable\)/)
+      assert.match(presetHtml, /Restore \+ upscale \+ subtitles \(unavailable\)/)
+      assert.match(presetHtml, /restore_then_upscale[\s\S]*unavailable until a v2 executor/)
+
+      const planHtml = renderToStaticMarkup(createElement(planMod.ExecutionPlanPanel, {
+        mode: 'restore_then_upscale',
+        upscale: createDefaultUpscaleSettings(),
+        output: createDefaultOutputSettings(),
+        sourceCount: 1,
+        recursive: false,
+        capabilities: {
+          state: 'loaded',
+          value: {
+            protocol_version: 2,
+            host: { platform: 'Windows-11', python: '3.12' },
+            gpu_probe: { available: false, reason: 'none' },
+            gpus: [],
+            media_tools: {
+              ffmpeg: { available: false, path: null, version: null, reason: 'missing' },
+              ffprobe: { available: false, path: null, version: null, reason: 'missing' },
+              ffmpeg_features: { hwaccels: [], video_encoders: [], nvenc_encoders: [], verified: false },
+            },
+            pipeline: {
+              available: false,
+              reason_code: 'v2_executor_unbound',
+              reason: 'No V2Executor bound.',
+              components: {
+                executor: { implemented: false, v2_bound: false, ready: false, reason_code: 'v2_executor_unbound', reason: 'Unbound executor.' },
+                upscale: { implemented: true, v2_bound: false, ready: false, reason_code: 'no_verified_selectable_model', reason: 'Unverified model.' },
+              },
+              blocking_components: ['executor', 'upscale', 'mystery_blocker'],
+            },
+          },
+        },
+      }))
+      assert.match(planHtml, /v2_executor_unbound/)
+      assert.match(planHtml, /no_verified_selectable_model/)
+      assert.match(planHtml, /Blocking components: executor, upscale, mystery_blocker/)
+      assert.match(planHtml, /implemented: no · v2 bound: no · ready: no/)
+      assert.match(planHtml, /implemented: yes · v2 bound: no · ready: no/)
+      assert.match(planHtml, /mystery_blocker/)
+      assert.match(planHtml, /component details were not provided/i)
+      assert.match(planHtml, /restore_then_upscale[\s\S]*unavailable until a v2 executor/)
     } finally {
       await server.close()
     }

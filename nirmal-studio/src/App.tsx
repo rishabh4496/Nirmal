@@ -1,7 +1,13 @@
 import { MotionConfig, motion } from 'framer-motion'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
-import { ProcessingTelemetryPanel, type ProcessingTelemetry, type ProcessingStatus } from './components/ProcessingTelemetry'
+import {
+  ProcessingTelemetryPanel,
+  STAGE_1_COMPLETE_LABEL,
+  createStageCompleteTelemetry,
+  type ProcessingTelemetry,
+  type ProcessingStatus,
+} from './components/ProcessingTelemetry'
 import {
   applyApiV2EventToBatches,
   batchHasActiveWork,
@@ -19,6 +25,7 @@ import {
   buildModeRequestDraft,
   isSubtitleMode,
   restorationSettingsCheck,
+  type CapabilitiesProbe,
   type HealthProbe,
   type ModelsProbe,
 } from './components/upscale/subtitleWorkflow'
@@ -267,7 +274,7 @@ export default function App({
     ? { state: 'failed', message: 'API v2 is not connected, so host media capabilities were not requested.' }
     : currentProbe?.capabilities ?? { state: 'pending' }
   const restorationBlocker = restorationSettingsCheck(upscaleMode)
-  const apiV2Readiness = buildApiV2Readiness(healthProbe, modelsProbe, upscaleSettings, upscaleMode, subtitleWorkflow)
+  const apiV2Readiness = buildApiV2Readiness(healthProbe, modelsProbe, upscaleSettings, upscaleMode, subtitleWorkflow, capabilitiesProbe)
   const upscalePreflightChecks = apiV2Readiness.checks
 
   useEffect(() => {
@@ -417,11 +424,19 @@ export default function App({
       setTelemetry,
       (nextStatus, nextMessage) => {
         setJobStatus(nextStatus)
-        setTelemetry((current) => current
-          ? { ...current, status: nextStatus }
-          : nextStatus === 'stage-complete' && activeJobId !== null
-            ? stageCompleteTelemetry(activeJobId)
-            : current)
+        setTelemetry((current) => {
+          if (nextStatus === 'stage-complete') {
+            return current?.status === 'stage-complete'
+              ? {
+                  ...current,
+                  phase: STAGE_1_COMPLETE_LABEL,
+                  throughput: null,
+                  etaSeconds: null,
+                }
+              : createStageCompleteTelemetry(activeJobId, current)
+          }
+          return current ? { ...current, status: nextStatus } : current
+        })
         setMessage(nextMessage)
       },
     )
@@ -934,31 +949,6 @@ export default function App({
     </MotionConfig>
   )
 }
-
-function stageCompleteTelemetry(jobId: string): ProcessingTelemetry {
-  return {
-    jobId,
-    status: 'stage-complete',
-    stage: 'scan',
-    phase: 'Stage 1 complete',
-    progressScope: 'stage',
-    processed: null,
-    total: null,
-    progressPercent: null,
-    unit: 'frames',
-    throughput: null,
-    elapsedSeconds: null,
-    etaSeconds: null,
-    cleanFrames: null,
-    positiveFrames: null,
-    lastProcessedFrame: null,
-  }
-}
-
-type CapabilitiesProbe =
-  | { state: 'pending' }
-  | { state: 'loaded'; value: CapabilitiesV2Response }
-  | { state: 'failed'; message: string }
 
 interface ApiV2Probe {
   client: UpscaleApiV2Client

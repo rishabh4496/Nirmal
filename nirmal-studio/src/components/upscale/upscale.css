@@ -1427,6 +1427,74 @@
   overflow-wrap: anywhere;
 }
 
+.nirmal-execution-components {
+  display: grid;
+  gap: 6px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.nirmal-execution-component {
+  display: grid;
+  gap: 3px;
+  padding: 8px 10px;
+  border: 1px solid rgb(167 181 172 / 14%);
+  border-radius: 7px;
+  background: rgb(0 0 0 / 16%);
+}
+
+.nirmal-execution-component-blocked {
+  border-color: rgb(255 124 135 / 26%);
+}
+
+.nirmal-execution-component-ready {
+  border-color: rgb(123 215 168 / 28%);
+}
+
+.nirmal-execution-component-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.nirmal-execution-component-head strong {
+  color: #d8e1d9;
+  font-size: 10px;
+}
+
+.nirmal-execution-component-head code {
+  color: #f1d29f;
+  font-size: 9px;
+}
+
+.nirmal-execution-component-badge {
+  padding: 1px 6px;
+  border: 1px solid rgb(167 181 172 / 18%);
+  border-radius: 999px;
+  font-size: 8px;
+  font-weight: 650;
+  text-transform: uppercase;
+}
+
+.nirmal-execution-component-blocked .nirmal-execution-component-badge {
+  border-color: rgb(255 124 135 / 32%);
+  color: #f1aaaa;
+}
+
+.nirmal-execution-component-ready .nirmal-execution-component-badge {
+  border-color: rgb(123 215 168 / 32%);
+  color: #9be8bb;
+}
+
+.nirmal-execution-component small {
+  color: #96a49a;
+  font-size: 9px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 .nirmal-output-profiles {
   margin-bottom: 2px;
 }

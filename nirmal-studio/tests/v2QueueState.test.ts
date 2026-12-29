@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  STALL_TIMEOUT_SECONDS,
   applyApiV2EventToBatches,
   batchHasActiveWork,
   computeItemProgress,
   createBatchViewFromCreateResponse,
+  evaluateItemTelemetry,
   mergeBatchSnapshot,
   mergeJobSnapshotIntoBatch,
 } from '../src/components/upscale/v2QueueState.ts'
@@ -588,5 +590,259 @@ describe('v2QueueState', () => {
     })
     assert.equal(afterItem[BATCH_A]!.skipped_count, 1)
     assert.equal(afterItem[BATCH_A]!.items[0]?.reason, 'subtitle_stream_present')
+  })
+
+  it('clears progress, samples, throughput, and ETA across stage and model transitions', () => {
+    let state = {
+      [BATCH_A]: makeBatch({
+        items: [{
+          input: 'C:\\in\\clip.mkv',
+          job_id: JOB_1,
+          state: 'upscaling',
+          stage: 'upscale',
+          error: null,
+          output_root: 'C:\\out',
+          total_frames_planned: 200,
+        }],
+      }),
+    }
+
+    state = applyApiV2EventToBatches(state, {
+      protocol_version: 2,
+      batch_id: BATCH_A,
+      job_id: JOB_1,
+      seq: 1,
+      batch_seq: 1,
+      job_seq: 1,
+      at: '2026-12-29T08:00:00.000Z',
+      type: 'upscale.progress',
+      data: { job_id: JOB_1, model_id: 'm1', current_frame: 10, completed_windows: 1, total_windows: 10 },
+    })
+    state = applyApiV2EventToBatches(state, {
+      protocol_version: 2,
+      batch_id: BATCH_A,
+      job_id: JOB_1,
+      seq: 2,
+      batch_seq: 2,
+      job_seq: 2,
+      at: '2026-12-29T08:00:03.000Z',
+      type: 'upscale.progress',
+      data: { job_id: JOB_1, model_id: 'm1', current_frame: 40, completed_windows: 2, total_windows: 10 },
+    })
+    state = applyApiV2EventToBatches(state, {
+      protocol_version: 2,
+      batch_id: BATCH_A,
+      job_id: JOB_1,
+      seq: 3,
+      batch_seq: 3,
+      job_seq: 3,
+      at: '2026-12-29T08:00:06.000Z',
+      type: 'upscale.progress',
+      data: { job_id: JOB_1, model_id: 'm1', current_frame: 70, completed_windows: 3, total_windows: 10 },
+    })
+    assert.ok(state[BATCH_A]!.items[0]!.observed_throughput)
+    assert.ok(state[BATCH_A]!.items[0]!.observed_eta)
+
+    // Stage transition via job.state clears upscale samples, progress, throughput, and ETA.
+    state = applyApiV2EventToBatches(state, {
+      protocol_version: 2,
+      batch_id: BATCH_A,
+      job_id: JOB_1,
+      seq: 4,
+      batch_seq: 4,
+      job_seq: 4,
+      at: '2026-12-29T08:00:07.000Z',
+      type: 'job.state',
+      data: { job_id: JOB_1, state: 'assembling' },
+    })
+    const assembling = state[BATCH_A]!.items[0]!
+    assert.equal(assembling.stage, 'assemble')
+    assert.equal(assembling.progress, null)
+    assert.deepEqual(assembling.frame_samples, [])
+    assert.deepEqual(assembling.window_samples, [])
+    assert.equal(assembling.observed_throughput, null)
+    assert.equal(assembling.observed_eta, null)
+    assert.equal(computeItemProgress(assembling).ratio, null)
+
+    // Stage transition via HTTP snapshot with omitted `stage` infers `output_verify` over stale `existing.stage`.
+    const withUpscale = applyApiV2EventToBatches(
+      { [BATCH_A]: makeBatch({ items: [{ ...assembling, state: 'upscaling', stage: 'upscale', progress: { job_id: JOB_1, model_id: 'm1', current_frame: 50 }, frame_samples: [{ timestampMs: 1000, value: 10, unit: 'frames', stage: 'upscale', modelId: 'm1' }, { timestampMs: 3000, value: 50, unit: 'frames', stage: 'upscale', modelId: 'm1' }] }] }) },
+      {
+        protocol_version: 2,
+        batch_id: BATCH_A,
+        job_id: JOB_1,
+        seq: 5,
+        batch_seq: 5,
+        job_seq: 5,
+        at: '2026-12-29T08:00:08.000Z',
+        type: 'upscale.progress',
+        data: { job_id: JOB_1, model_id: 'm2', current_frame: 5 },
+      },
+    )
+    const afterModelSwitch = withUpscale[BATCH_A]!.items[0]!
+    assert.equal(afterModelSwitch.progress?.model_id, 'm2')
+    assert.equal(afterModelSwitch.frame_samples?.length, 1)
+    assert.equal(afterModelSwitch.observed_throughput, null)
+
+    const afterSnapshotStageChange = mergeJobSnapshotIntoBatch(withUpscale[BATCH_A]!, {
+      job_id: JOB_1,
+      batch_id: BATCH_A,
+      state: 'output_verifying',
+      event_cursor: 6,
+      updated_at: '2026-12-29T08:00:10.000Z',
+    })
+    assert.equal(afterSnapshotStageChange.items[0]!.stage, 'output_verify')
+    assert.equal(afterSnapshotStageChange.items[0]!.progress, null)
+    assert.deepEqual(afterSnapshotStageChange.items[0]!.frame_samples, [])
+    assert.deepEqual(afterSnapshotStageChange.items[0]!.window_samples, [])
+    assert.equal(afterSnapshotStageChange.items[0]!.observed_throughput, null)
+    assert.equal(afterSnapshotStageChange.items[0]!.observed_eta, null)
+  })
+
+  it('expires stale FPS and ETA on a stall and resets sample window on recovery', () => {
+    let state = {
+      [BATCH_A]: makeBatch({
+        items: [{
+          input: 'C:\\in\\clip.mkv',
+          job_id: JOB_1,
+          state: 'upscaling',
+          stage: 'upscale',
+          error: null,
+          output_root: 'C:\\out',
+          total_frames_planned: 200,
+        }],
+      }),
+    }
+    const baseMs = Date.parse('2026-12-29T08:00:00.000Z')
+    for (const [seq, offsetSec, frame] of [[1, 0, 10], [2, 3, 40], [3, 6, 70]] as const) {
+      state = applyApiV2EventToBatches(state, {
+        protocol_version: 2,
+        batch_id: BATCH_A,
+        job_id: JOB_1,
+        seq,
+        batch_seq: seq,
+        job_seq: seq,
+        at: new Date(baseMs + offsetSec * 1000).toISOString(),
+        type: 'upscale.progress',
+        data: { job_id: JOB_1, model_id: 'm1', current_frame: frame },
+      })
+    }
+    const activeItem = state[BATCH_A]!.items[0]!
+    assert.equal(activeItem.observed_throughput?.unit, 'frames/s')
+    assert.equal(activeItem.observed_eta?.basis, 'frames')
+    assert.equal(activeItem.telemetry_stalled, false)
+
+    // Silent stall check using explicit nowMs.
+    const expiredSilent = evaluateItemTelemetry(activeItem, baseMs + (6 + STALL_TIMEOUT_SECONDS) * 1000)
+    assert.equal(expiredSilent.observed_throughput, null)
+    assert.equal(expiredSilent.observed_eta, null)
+    assert.equal(expiredSilent.telemetry_stalled, true)
+
+    // Plateau event past stall timeout clears stale FPS/ETA inside reducer.
+    state = applyApiV2EventToBatches(state, {
+      protocol_version: 2,
+      batch_id: BATCH_A,
+      job_id: JOB_1,
+      seq: 4,
+      batch_seq: 4,
+      job_seq: 4,
+      at: new Date(baseMs + (6 + STALL_TIMEOUT_SECONDS + 5) * 1000).toISOString(),
+      type: 'upscale.progress',
+      data: { job_id: JOB_1, model_id: 'm1', current_frame: 70 },
+    })
+    assert.equal(state[BATCH_A]!.items[0]!.observed_throughput, null)
+    assert.equal(state[BATCH_A]!.items[0]!.observed_eta, null)
+    assert.equal(state[BATCH_A]!.items[0]!.telemetry_stalled, true)
+
+    // Recovery after stall resets window rather than averaging across the stall gap.
+    state = applyApiV2EventToBatches(state, {
+      protocol_version: 2,
+      batch_id: BATCH_A,
+      job_id: JOB_1,
+      seq: 5,
+      batch_seq: 5,
+      job_seq: 5,
+      at: new Date(baseMs + (6 + STALL_TIMEOUT_SECONDS + 10) * 1000).toISOString(),
+      type: 'upscale.progress',
+      data: { job_id: JOB_1, model_id: 'm1', current_frame: 80 },
+    })
+    assert.equal(state[BATCH_A]!.items[0]!.frame_samples?.length, 1)
+    assert.equal(state[BATCH_A]!.items[0]!.observed_throughput, null)
+    assert.equal(state[BATCH_A]!.items[0]!.telemetry_stalled, false)
+  })
+
+  it('keeps throughput, ETA, and progress units consistent (no mixed frames/s with windows ETA)', () => {
+    let state = {
+      [BATCH_A]: makeBatch({
+        items: [{
+          input: 'C:\\in\\clip.mkv',
+          job_id: JOB_1,
+          state: 'upscaling',
+          stage: 'upscale',
+          error: null,
+          output_root: 'C:\\out',
+          total_frames_planned: 200,
+        }],
+      }),
+    }
+    const baseMs = Date.parse('2026-12-29T08:00:00.000Z')
+    for (const [seq, offsetSec, frame, win] of [[1, 0, 10, 1], [2, 3, 40, 2], [3, 6, 70, 3]] as const) {
+      state = applyApiV2EventToBatches(state, {
+        protocol_version: 2,
+        batch_id: BATCH_A,
+        job_id: JOB_1,
+        seq,
+        batch_seq: seq,
+        job_seq: seq,
+        at: new Date(baseMs + offsetSec * 1000).toISOString(),
+        type: 'upscale.progress',
+        data: { job_id: JOB_1, model_id: 'm1', current_frame: frame, completed_windows: win, total_windows: 10 },
+      })
+    }
+    const item = state[BATCH_A]!.items[0]!
+    assert.equal(computeItemProgress(item).scope, 'windows')
+    assert.equal(item.observed_throughput?.unit, 'windows/s')
+    assert.equal(item.observed_eta?.basis, 'windows')
+
+    // When window rate cannot be computed yet (only 1 window) but frame rate can, never mix frames/s with windows ETA.
+    const singleWindow = applyApiV2EventToBatches(
+      {
+        [BATCH_A]: makeBatch({
+          items: [{
+            input: 'C:\\in\\clip.mkv',
+            job_id: JOB_1,
+            state: 'upscaling',
+            stage: 'upscale',
+            error: null,
+            output_root: 'C:\\out',
+            total_frames_planned: null,
+          }],
+        }),
+      },
+      {
+        protocol_version: 2,
+        batch_id: BATCH_A,
+        job_id: JOB_1,
+        seq: 1,
+        batch_seq: 1,
+        job_seq: 1,
+        at: new Date(baseMs).toISOString(),
+        type: 'upscale.progress',
+        data: { job_id: JOB_1, model_id: 'm1', current_frame: 10, completed_windows: 0, total_windows: 5 },
+      },
+    )
+    const afterFrameOnly = applyApiV2EventToBatches(singleWindow, {
+      protocol_version: 2,
+      batch_id: BATCH_A,
+      job_id: JOB_1,
+      seq: 2,
+      batch_seq: 2,
+      job_seq: 2,
+      at: new Date(baseMs + 3000).toISOString(),
+      type: 'upscale.progress',
+      data: { job_id: JOB_1, model_id: 'm1', current_frame: 40, completed_windows: 0, total_windows: 5 },
+    })
+    assert.equal(afterFrameOnly[BATCH_A]!.items[0]!.observed_throughput?.unit, 'frames/s')
+    assert.equal(afterFrameOnly[BATCH_A]!.items[0]!.observed_eta, null)
   })
 })

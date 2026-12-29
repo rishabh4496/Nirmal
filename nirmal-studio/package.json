@@ -8,7 +8,7 @@
     "build": "vite build",
     "build:windows": "npm run build && powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ..\\packaging\\stage_core_bundle.ps1 -OutputDir packaging\\out",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/upscaleApiV2.test.ts tests/v2QueueState.test.ts tests/outputPathValidation.test.ts tests/v2StreamContract.test.ts tests/subtitleWorkflow.test.ts",
+    "test": "node --test tests/upscaleApiV2.test.ts tests/v2QueueState.test.ts tests/outputPathValidation.test.ts tests/v2StreamContract.test.ts tests/subtitleWorkflow.test.ts tests/processingTelemetry.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },

@@ -333,6 +333,22 @@ export interface MediaToolCapabilityV2 {
   reason: string | null
 }
 
+export interface PipelineComponentCapabilityV2 {
+  implemented: boolean
+  v2_bound: boolean
+  ready: boolean
+  reason_code: string | null
+  reason: string | null
+}
+
+export interface PipelineCapabilityV2 {
+  available: boolean
+  reason_code: string | null
+  reason: string | null
+  components: Record<string, PipelineComponentCapabilityV2>
+  blocking_components: string[]
+}
+
 export interface CapabilitiesV2Response {
   protocol_version: 2
   host: { platform: string; python: string }
@@ -354,7 +370,7 @@ export interface CapabilitiesV2Response {
       verified: boolean
     }
   }
-  pipeline: { available: boolean; reason: string | null }
+  pipeline: PipelineCapabilityV2
 }
 
 export type StageKeyV2 = typeof STAGE_ORDER_V2[number]
@@ -1106,6 +1122,46 @@ export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Res
   if (payload.pipeline.reason !== null && typeof payload.pipeline.reason !== 'string') {
     throw new Error('capabilities.pipeline.reason must be a string or null.')
   }
+  if (payload.pipeline.reason_code !== undefined
+    && payload.pipeline.reason_code !== null
+    && typeof payload.pipeline.reason_code !== 'string') {
+    throw new Error('capabilities.pipeline.reason_code must be a string or null.')
+  }
+  const components: Record<string, PipelineComponentCapabilityV2> = {}
+  if (payload.pipeline.components !== undefined) {
+    if (!isRecord(payload.pipeline.components)) {
+      throw new Error('capabilities.pipeline.components must be an object.')
+    }
+    for (const [name, rawComponent] of Object.entries(payload.pipeline.components)) {
+      const field = `capabilities.pipeline.components.${name}`
+      if (!isRecord(rawComponent)) throw new Error(`${field} must be an object.`)
+      if (typeof rawComponent.implemented !== 'boolean'
+        || typeof rawComponent.v2_bound !== 'boolean'
+        || typeof rawComponent.ready !== 'boolean') {
+        throw new Error(`${field} must include implemented, v2_bound, and ready booleans.`)
+      }
+      if (rawComponent.reason_code !== undefined
+        && rawComponent.reason_code !== null
+        && typeof rawComponent.reason_code !== 'string') {
+        throw new Error(`${field}.reason_code must be a string or null.`)
+      }
+      if (rawComponent.reason !== undefined
+        && rawComponent.reason !== null
+        && typeof rawComponent.reason !== 'string') {
+        throw new Error(`${field}.reason must be a string or null.`)
+      }
+      components[name] = {
+        implemented: rawComponent.implemented,
+        v2_bound: rawComponent.v2_bound,
+        ready: rawComponent.ready,
+        reason_code: (rawComponent.reason_code ?? null) as string | null,
+        reason: (rawComponent.reason ?? null) as string | null,
+      }
+    }
+  }
+  const blockingComponents = payload.pipeline.blocking_components === undefined
+    ? []
+    : parseStrings(payload.pipeline.blocking_components, 'capabilities.pipeline.blocking_components')
   return {
     protocol_version: PROTOCOL_VERSION_V2,
     host: { platform: payload.host.platform, python: payload.host.python },
@@ -1121,7 +1177,13 @@ export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Res
         verified: features.verified,
       },
     },
-    pipeline: { available: payload.pipeline.available, reason: payload.pipeline.reason as string | null },
+    pipeline: {
+      available: payload.pipeline.available,
+      reason_code: (payload.pipeline.reason_code ?? null) as string | null,
+      reason: payload.pipeline.reason as string | null,
+      components,
+      blocking_components: blockingComponents,
+    },
   }
 }
 

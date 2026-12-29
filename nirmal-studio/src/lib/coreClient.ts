@@ -1,6 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import {
   STAGE_1_COMPLETE_LABEL,
+  createStageCompleteTelemetry,
   telemetryFromProgressEvent,
   type ProcessingProgressEvent,
   type ProcessingStatus,
@@ -126,10 +127,16 @@ export function subscribeToScanJob(
   let terminal = false
   let scanStageComplete = false
   let observedStatus: ProcessingStatus = 'running'
+  let lastTelemetry: ProcessingTelemetry | null = null
 
   const publishStatus = (nextStatus: ProcessingStatus, nextMessage: string) => {
     observedStatus = nextStatus
     onStatus(nextStatus, nextMessage)
+  }
+
+  const publishTelemetry = (nextTelemetry: ProcessingTelemetry) => {
+    lastTelemetry = nextTelemetry
+    onTelemetry(nextTelemetry)
   }
 
   const connect = () => {
@@ -203,7 +210,13 @@ export function subscribeToScanJob(
             type: 'scan.progress',
             data: scanProgress,
           })
-          onTelemetry({ ...snapshotTelemetry, status })
+          if (isStage1CompleteWaiting && scanProgress.phase !== 'complete') {
+            publishTelemetry(createStageCompleteTelemetry(jobId, snapshotTelemetry))
+          } else {
+            publishTelemetry({ ...snapshotTelemetry, status })
+          }
+        } else if (isStage1CompleteWaiting) {
+          publishTelemetry(createStageCompleteTelemetry(jobId, lastTelemetry))
         }
         return
       }
@@ -213,13 +226,13 @@ export function subscribeToScanJob(
         if (frame.data.phase === 'complete') {
           scanStageComplete = true
           publishStatus('stage-complete', STAGE_1_COMPLETE_MESSAGE)
-          onTelemetry({ ...nextTelemetry, status: 'stage-complete' })
+          publishTelemetry({ ...nextTelemetry, status: 'stage-complete' })
         } else {
           scanStageComplete = false
           if (observedStatus !== 'paused') {
             publishStatus('running', 'Scanning video and measuring progress.')
           }
-          onTelemetry({ ...nextTelemetry, status: observedStatus })
+          publishTelemetry({ ...nextTelemetry, status: observedStatus })
         }
         return
       }
@@ -227,6 +240,16 @@ export function subscribeToScanJob(
         if (frame.data.stage === 'scan' && frame.data.state === 'completed' && !terminal) {
           scanStageComplete = true
           publishStatus('stage-complete', STAGE_1_COMPLETE_MESSAGE)
+          if (lastTelemetry?.status !== 'stage-complete') {
+            publishTelemetry(createStageCompleteTelemetry(jobId, lastTelemetry))
+          } else {
+            publishTelemetry({
+              ...lastTelemetry,
+              phase: STAGE_1_COMPLETE_LABEL,
+              throughput: null,
+              etaSeconds: null,
+            })
+          }
         } else if (frame.data.stage !== 'scan' && frame.data.state === 'running') {
           scanStageComplete = false
         }

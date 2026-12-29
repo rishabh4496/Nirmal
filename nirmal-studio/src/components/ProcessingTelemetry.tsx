@@ -31,6 +31,7 @@ export interface ProcessingTelemetry {
   etaSeconds: number | null
   cleanFrames: number | null
   positiveFrames: number | null
+  replacedFrames?: number | null
   lastProcessedFrame: number | null
 }
 
@@ -66,31 +67,64 @@ export type ProcessingProgressEvent =
       skipped_frame_count?: number | null
     }>
   | ProgressEventEnvelope<'restore.progress', {
+      phase:
+        | 'window_completed'
+        | 'frame_composited'
+        | 'span_completed'
+        | 'span_skipped'
+        | 'span_failed'
+        | 'span_cancelled'
       span_id: string
-      window_start_frame: number
-      window_end_frame: number
-      model_id: string
-      completed_windows: number
-      total_windows: number
-      frames_per_second?: number | null
-      elapsed_seconds?: number | null
-      eta_seconds?: number | null
+      window_index: number
+      window_count: number
+      last_completed_frame: number | null
+      status?: string | null
     }>
   | ProgressEventEnvelope<'assembly.progress', {
-      current_span: string | null
-      output_frame: number
-      total_frames: number | null
-      passthrough_frames: number
-      restored_frames: number
-      frames_per_second?: number | null
-      clips_per_second?: number | null
-      mux_progress?: number | null
-      elapsed_seconds?: number | null
-      eta_seconds?: number | null
+      total_video_frames: number
+      replaced_frame_count: number
     }>
 
 function usableNumber(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+export function createStageCompleteTelemetry(
+  jobId: string,
+  previous?: ProcessingTelemetry | null,
+): ProcessingTelemetry {
+  const fromScan = previous?.stage === 'scan'
+  return {
+    jobId: previous?.jobId ?? jobId,
+    status: 'stage-complete',
+    stage: 'scan',
+    phase: STAGE_1_COMPLETE_LABEL,
+    progressScope: 'stage',
+    processed: null,
+    total: null,
+    progressPercent: null,
+    unit: 'frames',
+    throughput: null,
+    elapsedSeconds: fromScan ? usableNumber(previous?.elapsedSeconds) : null,
+    etaSeconds: null,
+    cleanFrames: fromScan ? usableNumber(previous?.cleanFrames) : null,
+    positiveFrames: fromScan ? usableNumber(previous?.positiveFrames) : null,
+    replacedFrames: null,
+    lastProcessedFrame: fromScan ? usableNumber(previous?.lastProcessedFrame) : null,
+  }
+}
+
+function formatRestorePhase(phase: string, status?: string | null): string {
+  const labels: Record<string, string> = {
+    window_completed: 'Window restored',
+    frame_composited: 'Frame composited',
+    span_completed: 'Span restored',
+    span_skipped: 'Span skipped',
+    span_failed: 'Span restore failed',
+    span_cancelled: 'Span restore cancelled',
+  }
+  const base = labels[phase] ?? 'Restoring span'
+  return status ? `${base} (${status.replaceAll('_', ' ')})` : base
 }
 
 /** Convert a typed backend event to the display contract without filling in missing metrics. */
@@ -101,6 +135,7 @@ export function telemetryFromProgressEvent(event: ProcessingProgressEvent): Proc
     const rawTotal = usableNumber(event.data.total_samples)
     const isEmptyPhase = !isComplete && (rawTotal === null || rawTotal === 0)
     const rawPercent = usableNumber(event.data.progress_percent)
+    const rawEta = usableNumber(event.data.phase_eta_seconds)
     const sampleRate = isEmptyPhase || isComplete
       ? null
       : usableNumber(event.data.samples_per_second)
@@ -128,55 +163,68 @@ export function telemetryFromProgressEvent(event: ProcessingProgressEvent): Proc
           ? null
           : { value: detectorRate, unit: 'detector fps' },
       elapsedSeconds: usableNumber(event.data.elapsed_seconds),
-      etaSeconds: isEmptyPhase ? null : usableNumber(event.data.phase_eta_seconds),
+      etaSeconds: isEmptyPhase || isComplete || rawEta === 0 ? null : rawEta,
       cleanFrames: usableNumber(event.data.skipped_frame_count),
       positiveFrames: usableNumber(event.data.positive_count),
+      replacedFrames: null,
       lastProcessedFrame: usableNumber(event.data.last_processed_frame) ?? usableNumber(event.data.decoded_frame),
     }
   }
 
   if (event.type === 'restore.progress') {
-    const rate = usableNumber(event.data.frames_per_second)
+    const windowCount = usableNumber(event.data.window_count)
+    const windowIndex = usableNumber(event.data.window_index)
+    const hasWindows = windowCount !== null && windowCount > 0 && windowIndex !== null
+    const completedWindows = hasWindows
+      ? event.data.phase === 'window_completed' || event.data.phase === 'span_completed'
+        ? Math.min(windowCount, windowIndex + 1)
+        : Math.min(windowCount, windowIndex)
+      : null
+    const status: ProcessingStatus =
+      event.data.phase === 'span_cancelled' || event.data.status === 'cancelled'
+        ? 'cancelled'
+        : event.data.phase === 'span_failed'
+            || event.data.status === 'failed'
+            || event.data.status === 'unavailable'
+            || event.data.status === 'missing_roi'
+          ? 'failed'
+          : 'running'
     return {
       jobId: event.job_id,
-      status: 'running',
+      status,
       stage: 'restore',
-      phase: `Restoring with ${event.data.model_id}`,
+      phase: formatRestorePhase(event.data.phase, event.data.status),
       progressScope: 'phase',
-      processed: usableNumber(event.data.completed_windows),
-      total: usableNumber(event.data.total_windows),
+      processed: completedWindows,
+      total: hasWindows ? windowCount : null,
       progressPercent: null,
       unit: 'windows',
-      throughput: rate === null ? null : { value: rate, unit: 'frames/s' },
-      elapsedSeconds: usableNumber(event.data.elapsed_seconds),
-      etaSeconds: usableNumber(event.data.eta_seconds),
+      throughput: null,
+      elapsedSeconds: null,
+      etaSeconds: null,
       cleanFrames: null,
       positiveFrames: null,
-      lastProcessedFrame: null,
+      replacedFrames: null,
+      lastProcessedFrame: usableNumber(event.data.last_completed_frame),
     }
   }
 
-  const clipRate = usableNumber(event.data.clips_per_second)
-  const frameRate = usableNumber(event.data.frames_per_second)
   return {
     jobId: event.job_id,
     status: 'running',
     stage: 'assemble',
     phase: 'Output assembly',
     progressScope: 'stage',
-    processed: usableNumber(event.data.output_frame),
-    total: usableNumber(event.data.total_frames),
+    processed: usableNumber(event.data.total_video_frames),
+    total: null,
     progressPercent: null,
     unit: 'frames',
-    throughput: clipRate !== null
-      ? { value: clipRate, unit: 'clips/s' }
-      : frameRate === null
-        ? null
-        : { value: frameRate, unit: 'frames/s' },
-    elapsedSeconds: usableNumber(event.data.elapsed_seconds),
-    etaSeconds: usableNumber(event.data.eta_seconds),
-    cleanFrames: usableNumber(event.data.passthrough_frames),
-    positiveFrames: usableNumber(event.data.restored_frames),
+    throughput: null,
+    elapsedSeconds: null,
+    etaSeconds: null,
+    cleanFrames: null,
+    positiveFrames: null,
+    replacedFrames: usableNumber(event.data.replaced_frame_count),
     lastProcessedFrame: null,
   }
 }
@@ -193,8 +241,9 @@ function formatCount(value: number | null): string {
   return value === null ? '—' : new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(value)
 }
 
-function formatDuration(value: number | null): string {
+function formatDuration(value: number | null, options: { subSecondLabel?: string } = {}): string {
   if (value === null) return '—'
+  if (value > 0 && value < 1 && options.subSecondLabel) return options.subSecondLabel
   const seconds = Math.floor(value)
   const hours = Math.floor(seconds / 3600)
   const minutes = Math.floor((seconds % 3600) / 60)
@@ -224,6 +273,9 @@ export function ProcessingTelemetryPanel({ telemetry }: ProcessingTelemetryPanel
   const prefersReducedMotion = useReducedMotion()
   const active = telemetry?.status === 'running'
   const isStageComplete = telemetry?.status === 'stage-complete'
+  const displayThroughput = isStageComplete ? null : telemetry?.throughput ?? null
+  const rawEta = isStageComplete ? null : telemetry?.etaSeconds ?? null
+  const displayEta = telemetry?.stage === 'scan' && rawEta === 0 ? null : rawEta
   const stage = telemetry ? stageInfo[telemetry.stage] : null
   const processed = telemetry ? usableNumber(telemetry.processed) : null
   const total = telemetry ? usableNumber(telemetry.total) : null
@@ -244,9 +296,11 @@ export function ProcessingTelemetryPanel({ telemetry }: ProcessingTelemetryPanel
   const progressLabel = progress === null
     ? !telemetry
       ? 'Waiting for first event'
-      : isSkippedPhase
-        ? 'Skipped (no work)'
-        : 'Progress unavailable'
+      : isStageComplete
+        ? 'Stage 1 complete'
+        : isSkippedPhase
+          ? 'Skipped (no work)'
+          : 'Progress unavailable'
     : progressScope === 'phase'
       ? `Phase ${percentText}`
       : progressScope === 'stage'
@@ -378,20 +432,22 @@ export function ProcessingTelemetryPanel({ telemetry }: ProcessingTelemetryPanel
         />
         <Metric
           label="Throughput"
-          value={formatRate(telemetry?.throughput ?? null)}
-          detail={telemetry?.throughput
+          value={formatRate(displayThroughput)}
+          detail={displayThroughput
             ? 'Measured rate'
             : isStageComplete || telemetry?.phase === 'Scan complete' || isSkippedPhase
               ? 'No active measurement'
-              : 'Waiting for data'}
+              : telemetry?.stage === 'restore' || telemetry?.stage === 'assemble'
+                ? 'Unavailable for this event'
+                : 'Waiting for data'}
         />
         <Metric
           label="Phase ETA"
-          value={formatDuration(telemetry?.etaSeconds ?? null)}
-          detail={telemetry?.etaSeconds === null || !telemetry
-            ? 'Current phase estimate unavailable'
-            : isStageComplete
-              ? 'Current stage finished'
+          value={formatDuration(displayEta, { subSecondLabel: '<1s' })}
+          detail={isStageComplete
+            ? 'Unavailable while later stages are gated'
+            : displayEta === null || !telemetry
+              ? 'Current phase estimate unavailable'
               : 'Current phase estimate'}
         />
         <Metric
@@ -408,11 +464,21 @@ export function ProcessingTelemetryPanel({ telemetry }: ProcessingTelemetryPanel
           value={formatCount(telemetry?.cleanFrames ?? null)}
           detail={telemetry?.cleanFrames === null || !telemetry ? 'Awaiting data' : 'Frames reported'}
         />
-        <Metric
-          label="Detector-positive frames"
-          value={formatCount(telemetry?.positiveFrames ?? null)}
-          detail={telemetry?.positiveFrames === null || !telemetry ? 'Awaiting data' : 'Frames with a positive model hit'}
-        />
+        {telemetry?.stage === 'assemble' ? (
+          <Metric
+            label="Replaced frames"
+            value={formatCount(telemetry.replacedFrames ?? null)}
+            detail={telemetry.replacedFrames === null || telemetry.replacedFrames === undefined
+              ? 'Awaiting data'
+              : 'Frames replaced during assembly'}
+          />
+        ) : (
+          <Metric
+            label="Detector-positive frames"
+            value={formatCount(telemetry?.positiveFrames ?? null)}
+            detail={telemetry?.positiveFrames === null || !telemetry ? 'Awaiting data' : 'Frames with a positive model hit'}
+          />
+        )}
       </div>
 
       {!telemetry ? (

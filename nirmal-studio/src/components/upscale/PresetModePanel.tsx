@@ -83,11 +83,11 @@ export function PresetModePanel({
           >
             <option value="upscale_only">Standalone upscaling</option>
             <option value="restore_only">Restore + demosaic only</option>
-            <option value="restore_then_upscale">Restore + upscale</option>
+            <option value="restore_then_upscale">Restore + upscale (unavailable)</option>
             <option value="subtitle_only">Subtitles only</option>
             <option value="restore_only_and_subtitle">Restore + demosaic + subtitles</option>
             <option value="upscale_only_and_subtitle">Upscale + subtitles</option>
-            <option value="restore_then_upscale_and_subtitle">Restore + upscale + subtitles</option>
+            <option value="restore_then_upscale_and_subtitle">Restore + upscale + subtitles (unavailable)</option>
           </select>
         </label>
         {showUpscaleControls && (
@@ -122,9 +122,9 @@ export function PresetModePanel({
           <p>Requested workflow combines upscaling with English subtitles (skipping/preserving existing subtitle streams). Submission stays blocked until a selectable model, workers, and connected API readiness/executor support for this mode are available.</p>
         </div>
       ) : mode === 'restore_then_upscale_and_subtitle' ? (
-        <div className="nirmal-upscale-notice" role="note">
-          <strong>Combined restore, upscale, and subtitle workflow</strong>
-          <p>Existing subtitle streams are preserved. Subtitle generation runs only when an input has no subtitle stream. Requires valid restoration settings, a selectable upscale model, and a ready subtitle engine.</p>
+        <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
+          <strong>Restore + upscale + subtitles (unavailable)</strong>
+          <p><code>restore_then_upscale_and_subtitle</code> is unavailable until a v2 executor implements combined restoration and upscaling. Existing subtitle streams are preserved when supported, and submission stays blocked.</p>
         </div>
       ) : mode === 'restore_only' ? (
         <div className="nirmal-upscale-notice" role="note">
@@ -142,10 +142,10 @@ export function PresetModePanel({
           </ul>
         </div>
       ) : (
-        <div className="nirmal-upscale-notice" role="note">
-          <strong>Restore + upscale stage order</strong>
+        <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
+          <strong>Restore + upscale (unavailable)</strong>
           <p>scan → restore → verify → upscale → output verify → assemble</p>
-          <p>Submission requires a valid v1 restoration profile or the strict restoration settings subset.</p>
+          <p><code>restore_then_upscale</code> is unavailable until a v2 executor implements combined restoration and upscaling. Submission stays blocked.</p>
         </div>
       )}
 
