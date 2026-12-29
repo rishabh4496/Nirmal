@@ -451,6 +451,47 @@ def test_cancel_before_start_returns_cancelled_without_output(tmp_path: Path) ->
     result = _gate_run(tmp_path, indices=[2, 3], verification=_passing(2, 2), cancel_event=cancel_event)
 
     assert result.status is FrameMuxStatus.CANCELLED
+    assert result.video_reencoded is False
+    assert result.total_video_frames == 0
+    assert not (tmp_path / "out.mkv").exists()
+
+
+def test_pre_cancel_skips_source_hashing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _av()
+    cancel_event = threading.Event()
+    cancel_event.set()
+
+    def unexpected_hash(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("a pre-cancelled assembly must not read/hash the source")
+
+    monkeypatch.setattr(gate, "_file_sha256", unexpected_hash)
+    result = _gate_run(
+        tmp_path,
+        indices=[2, 3],
+        verification=_passing(2, 2),
+        cancel_event=cancel_event,
+    )
+
+    assert result.status is FrameMuxStatus.CANCELLED
+    assert result.video_reencoded is False
+    assert result.total_video_frames == 0
+    assert not (tmp_path / "out.mkv").exists()
+
+
+def test_unavailable_source_is_reported_as_typed_gate_error(tmp_path: Path) -> None:
+    missing_digest = hashlib.sha256(b"missing").hexdigest()
+    with _store([2, 3]) as store:
+        with pytest.raises(VerifiedAssemblyRejectedError) as exc_info:
+            assemble_verified_output(
+                tmp_path / "missing.mkv",
+                tmp_path / "out.mkv",
+                store,
+                dataclasses.replace(_passing(2, 2), source_sha256=missing_digest),
+                source_sha256=missing_digest,
+                config=FrameMuxConfig(codec_options=FAST_CODEC),
+            )
+
+    assert exc_info.value.code == "verification_source_unavailable"
     assert not (tmp_path / "out.mkv").exists()
 
 
@@ -615,3 +656,27 @@ def test_real_mux_holds_source_against_writes_until_publish(tmp_path: Path) -> N
     assert source.read_bytes() == original_bytes
     assert output.exists()
     assert len(_decoded_means(output)) == 6
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows share flags provide the production source lock")
+def test_preexisting_writer_causes_source_lock_to_fail_closed(tmp_path: Path) -> None:
+    _av()
+    source = tmp_path / "source.mkv"
+    _write_source(source)
+    source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    output = tmp_path / "out.mkv"
+
+    with source.open("r+b"):
+        with _store([2, 3]) as store:
+            with pytest.raises(VerifiedAssemblyRejectedError) as exc_info:
+                assemble_verified_output(
+                    source,
+                    output,
+                    store,
+                    dataclasses.replace(_passing(2, 2), source_sha256=source_digest),
+                    source_sha256=source_digest,
+                    config=FrameMuxConfig(codec_options=FAST_CODEC),
+                )
+
+    assert exc_info.value.code == "verification_source_unavailable"
+    assert not output.exists()

@@ -7,6 +7,7 @@ Stage 2 inference or produce restored frame artifacts.
 from __future__ import annotations
 
 import hashlib
+import os
 from fractions import Fraction
 from pathlib import Path
 
@@ -59,7 +60,8 @@ def _passing_verification(source_sha256: str) -> VerificationResult:
     )
 
 
-def test_source_change_during_mux_blocks_stage4_publication(
+@pytest.mark.skipif(os.name != "nt", reason="Windows share flags provide the production source lock")
+def test_source_is_held_stable_while_mux_callback_runs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -70,53 +72,49 @@ def test_source_change_during_mux_blocks_stage4_publication(
     observed_configs: list[FrameMuxConfig] = []
     observed_outputs: list[str] = []
 
-    def change_source_while_muxing(**kwargs: object) -> FrameMuxResult:
+    def observe_source_while_muxing(**kwargs: object) -> FrameMuxResult:
         observed_configs.append(kwargs["config"])  # type: ignore[arg-type]
         observed_outputs.append(str(kwargs["output_path"]))
-        source.write_bytes(b"source changed after verification")
+        with pytest.raises(PermissionError):
+            source.write_bytes(b"source changed after verification")
         pre_publish_check = kwargs["pre_publish_check"]
         assert callable(pre_publish_check)
-        try:
-            pre_publish_check()
-        except VerifiedAssemblyRejectedError as exc:
-            return FrameMuxResult(
-                status=FrameMuxStatus.FAILED,
-                output_path=None,
-                source_path=str(source),
-                total_video_frames=2,
-                replaced_frame_count=2,
-                passthrough_frame_count=0,
-                video_reencoded=True,
-                clean_passthrough_packet_copied=False,
-                source_video_codec="h264",
-                output_video_codec="h264",
-                audio_streams_copied=1,
-                subtitle_streams_copied=0,
-                metadata_preserved=True,
-                timeline_verified=True,
-                error_code=exc.code,
-                error_message=exc.message,
-            )
-        raise AssertionError("source identity mismatch must stop publication")
+        pre_publish_check()
+        return FrameMuxResult(
+            status=FrameMuxStatus.COMPLETED,
+            output_path=str(kwargs["output_path"]),
+            source_path=str(kwargs["source_path"]),
+            total_video_frames=2,
+            replaced_frame_count=2,
+            passthrough_frame_count=0,
+            video_reencoded=True,
+            clean_passthrough_packet_copied=False,
+            source_video_codec="h264",
+            output_video_codec="h264",
+            audio_streams_copied=1,
+            subtitle_streams_copied=0,
+            metadata_preserved=True,
+            timeline_verified=True,
+        )
 
-    monkeypatch.setattr(gate, "mux_video_with_replacements", change_source_while_muxing)
+    monkeypatch.setattr(gate, "mux_video_with_replacements", observe_source_while_muxing)
     config = FrameMuxConfig(
         preserve_audio=True,
         preserve_subtitles=True,
         expected_clean_ranges=((2, 4),),
     )
 
-    with pytest.raises(VerifiedAssemblyRejectedError) as exc_info:
-        gate.assemble_verified_output(
-            source,
-            output,
-            _IndexedStore(),
-            _passing_verification(source_sha256),
-            source_sha256=source_sha256,
-            config=config,
-        )
+    result = gate.assemble_verified_output(
+        source,
+        output,
+        _IndexedStore(),
+        _passing_verification(source_sha256),
+        source_sha256=source_sha256,
+        config=config,
+    )
 
-    assert exc_info.value.code == "verification_source_mismatch"
+    assert result.status is FrameMuxStatus.COMPLETED
+    assert source.read_bytes() == b"verified source bytes"
     assert not output.exists()
     assert observed_outputs == [str(output)]
     assert observed_configs == [config]

@@ -60,6 +60,8 @@ def _reject(code: str, message: str) -> VerifiedAssemblyRejectedError:
 
 
 def _file_sha256(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> str:
+    if cancel_check is not None and cancel_check():
+        raise FrameMuxCancelledError("Muxing cancelled while checking source identity")
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -137,7 +139,7 @@ def _cancelled_result(source: Path, config: FrameMuxConfig) -> FrameMuxResult:
         total_video_frames=0,
         replaced_frame_count=0,
         passthrough_frame_count=0,
-        video_reencoded=True,
+        video_reencoded=False,
         clean_passthrough_packet_copied=False,
         source_video_codec=None,
         output_video_codec=config.video_codec,
@@ -286,12 +288,22 @@ def assemble_verified_output(
         source_sha256=source_sha256,
         expected_replacement_sha256=expected_replacement_sha256,
     )
-    source = Path(source_path).resolve(strict=True)
 
     def is_cancelled() -> bool:
         return (cancel_event is not None and cancel_event.is_set()) or (
             cancel_check is not None and bool(cancel_check())
         )
+
+    source_input = Path(source_path)
+    if is_cancelled():
+        return _cancelled_result(source_input, config)
+    try:
+        source = source_input.resolve(strict=True)
+    except OSError as exc:
+        raise _reject(
+            "verification_source_unavailable",
+            f"source file is unavailable for Stage 4 assembly ({type(exc).__name__})",
+        ) from exc
 
     try:
         with _hold_source_stable(source):
@@ -321,12 +333,17 @@ def assemble_verified_output(
         return _cancelled_result(source, config)
     except OSError as exc:
         raise _reject(
-            "verification_source_mismatch",
+            "verification_source_unavailable",
             f"source file could not be held stable for Stage 4 assembly ({type(exc).__name__})",
         ) from exc
     if isinstance(result, FrameMuxResult) and result.error_code == "verification_source_mismatch":
         raise _reject(
             "verification_source_mismatch",
             "source file changed during Stage 4 assembly",
+        )
+    if isinstance(result, FrameMuxResult) and result.error_code == "verification_source_unavailable":
+        raise _reject(
+            "verification_source_unavailable",
+            "source identity could not be read during Stage 4 assembly",
         )
     return result
