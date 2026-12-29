@@ -328,23 +328,116 @@ def test_single_job_resume_synchronizes_stage_manifest_and_parent_batch(tmp_path
         stopped_batch, stopped_job = _create_batch(store, "upscale_only", "single-resume-stopped")
         with store._tx() as (connection, _events):
             connection.execute(
-                "UPDATE v2_jobs SET state='stopped',stage='upscale',paused_from_state='upscaling',resume_eligible=1 WHERE job_id=?",
+                "UPDATE v2_jobs SET state='upscaling',stage='upscale',paused_from_state='scanning' WHERE job_id=?",
                 (stopped_job,),
             )
             connection.execute(
                 "UPDATE v2_stage_runs SET state='running' WHERE job_id=? AND stage='upscale'", (stopped_job,)
             )
-            store._write_v2_manifest_item(connection, stopped_job, "cancelled")
-            connection.execute("UPDATE v2_batches SET state='stopped' WHERE batch_id=?", (stopped_batch,))
+        store.save_upscale_checkpoint(
+            stopped_job,
+            attempt=1,
+            window_index=0,
+            window_start=0,
+            window_end=24,
+            pts=0,
+            time_base_num=1,
+            time_base_den=25,
+            identity={"job_id": stopped_job, "model_id": "single-resume-stopped"},
+            output_relpath="parts/win-0.bin",
+            output_sha256="a" * 64,
+        )
+
+        # Exercise the real request_v2_stop -> complete_v2_stop transition (no hand-built stopped row).
+        stopping = store.request_v2_stop(stopped_job)
+        assert stopping["changed"] is True
+        assert stopping["snapshot"]["state"] == "stopping"
+        stopped_snap = store.complete_v2_stop(stopped_job)
+        assert stopped_snap["state"] == "stopped"
+        assert stopped_snap["stage"] is None
+        assert stopped_snap["requested_action"] is None
+        assert stopped_snap["resume_eligible"] is True
+        assert store._require_connection().execute(
+            "SELECT paused_from_state FROM v2_jobs WHERE job_id=?", (stopped_job,)
+        ).fetchone()[0] is None
+        stopped_stage_runs = {s["stage"]: s for s in stopped_snap["stages"]}
+        assert stopped_stage_runs["upscale"]["state"] == "paused"
+        assert stopped_stage_runs["upscale"]["reason"] == "stopped_at_checkpoint"
+        assert stopped_stage_runs["upscale"]["finished_at"] is None
+        stopped_batch_before_resume = store.get_v2_batch(stopped_batch)
+        assert stopped_batch_before_resume["state"] == "stopped"
+        assert stopped_batch_before_resume["manifest"][0]["state"] == "cancelled"
+        assert stopped_batch_before_resume["counts"]["cancelled"] == 1
+        assert stopped_batch_before_resume["counts"]["active"] == 0
 
         resumed_stopped = store.control_v2_job(stopped_job, "resume")
         assert resumed_stopped["changed"] is True
         assert resumed_stopped["snapshot"]["state"] == "queued"
         assert resumed_stopped["snapshot"]["stage"] is None
-        stopped_stages = {s["stage"]: s["state"] for s in resumed_stopped["snapshot"]["stages"]}
-        assert stopped_stages["upscale"] == "queued"
+        resumed_upscale_run = {s["stage"]: s for s in resumed_stopped["snapshot"]["stages"]}["upscale"]
+        assert resumed_upscale_run["state"] == "queued"
+        assert resumed_upscale_run["reason"] is None
         stopped_batch_snap = store.get_v2_batch(stopped_batch)
         assert stopped_batch_snap["state"] == "queued"
         assert stopped_batch_snap["manifest"][0]["state"] == "queued"
         assert stopped_batch_snap["counts"]["queued"] == 1
         assert stopped_batch_snap["counts"]["cancelled"] == 0
+
+
+def test_complete_v2_stop_without_checkpoint_fails_active_stage_and_clears_stale_fields(tmp_path):
+    with JobStore(tmp_path / "stop-no-ckpt.sqlite3") as store:
+        batch_id, job_id = _create_batch(store, "upscale_only", "stop-no-ckpt")
+        with store._tx() as (connection, _events):
+            connection.execute(
+                "UPDATE v2_jobs SET state='upscaling',stage='upscale',paused_from_state='scanning' WHERE job_id=?",
+                (job_id,),
+            )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='running' WHERE job_id=? AND stage='upscale'", (job_id,)
+            )
+        store.request_v2_stop(job_id)
+        stopped = store.complete_v2_stop(job_id)
+        assert stopped["state"] == "stopped"
+        assert stopped["stage"] is None
+        assert stopped["resume_eligible"] is False
+        assert store._require_connection().execute(
+            "SELECT paused_from_state FROM v2_jobs WHERE job_id=?", (job_id,)
+        ).fetchone()[0] is None
+        upscale_run = {s["stage"]: s for s in stopped["stages"]}["upscale"]
+        assert upscale_run["state"] == "failed"
+        assert upscale_run["reason"] == "stopped_before_checkpoint"
+        assert upscale_run["finished_at"] is not None
+        assert store.get_v2_batch(batch_id)["state"] == "stopped"
+        with pytest.raises(ConflictError):
+            store.control_v2_job(job_id, "resume")
+
+
+def test_batch_stop_clears_stale_paused_from_state(tmp_path):
+    with JobStore(tmp_path / "batch-stop-clear-paused.sqlite3") as store:
+        batch_id, job_id = _create_batch(store, "upscale_only", "batch-stop-paused")
+        with store._tx() as (connection, _events):
+            connection.execute(
+                "UPDATE v2_jobs SET state='upscaling',stage='upscale' WHERE job_id=?",
+                (job_id,),
+            )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='running' WHERE job_id=? AND stage='upscale'", (job_id,)
+            )
+        store.recover_interrupted_v2()
+        assert store._require_connection().execute(
+            "SELECT paused_from_state FROM v2_jobs WHERE job_id=?", (job_id,)
+        ).fetchone()[0] == "upscaling"
+
+        stopped = store.control_v2_batch(batch_id, "stop")
+        assert stopped["changed"] is True
+        assert stopped["snapshot"]["state"] == "stopped"
+        job = store.get_v2_job(job_id)
+        assert job["state"] == "stopped"
+        assert job["stage"] is None
+        assert job["resume_eligible"] is False
+        assert store._require_connection().execute(
+            "SELECT paused_from_state FROM v2_jobs WHERE job_id=?", (job_id,)
+        ).fetchone()[0] is None
+        upscale_run = {s["stage"]: s for s in job["stages"]}["upscale"]
+        assert upscale_run["state"] == "failed"
+        assert upscale_run["reason"] == "stopped_before_checkpoint"

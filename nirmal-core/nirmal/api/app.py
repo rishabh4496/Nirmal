@@ -47,6 +47,7 @@ from nirmal.core import (
 )
 from nirmal.core.models_v2 import (
     SUBTITLE_MODES,
+    UNSUPPORTED_V2_MODES,
     BatchCreateRequest,
     DiscardRequest,
     JobCreateV2Request,
@@ -1164,7 +1165,7 @@ def create_app(
         return selected.model_dump(mode="json")
 
     async def accept_v2_batch(body: BatchCreateRequest, *, persist_no_work: bool = True) -> dict[str, Any]:
-        if body.mode in {"restore_then_upscale", "restore_then_upscale_and_subtitle"}:
+        if body.mode in UNSUPPORTED_V2_MODES:
             raise _ApiFault(
                 422,
                 "unsupported_mode",

@@ -55,6 +55,10 @@ COMBINED_SUBTITLE_MODES = frozenset({
 })
 VIDEO_ONLY_MODES = frozenset({"restore_only", "upscale_only", "restore_then_upscale"})
 VIDEO_REQUIRED_MODES = VIDEO_ONLY_MODES | COMBINED_SUBTITLE_MODES
+UNSUPPORTED_V2_MODES = frozenset({
+    "restore_then_upscale",
+    "restore_then_upscale_and_subtitle",
+})
 SUBTITLE_CHECKPOINT = "faster-whisper-small"
 
 

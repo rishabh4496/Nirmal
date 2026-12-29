@@ -11,6 +11,7 @@ probe cannot make processing look ready.
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
@@ -18,6 +19,7 @@ from nirmal.core import JobStore
 from nirmal.core.models_v2 import (
     COMBINED_SUBTITLE_MODES,
     SUBTITLE_MODES,
+    UNSUPPORTED_V2_MODES,
     VIDEO_ONLY_MODES,
     VIDEO_REQUIRED_MODES,
 )
@@ -144,6 +146,8 @@ class V2JobDispatcher:
             return False, "No usable v2 processing worker is bound."
         request = snapshot.get("request") or {}
         mode = request.get("mode")
+        if mode in UNSUPPORTED_V2_MODES:
+            return False, f"{mode} is not supported until a v2 executor implements it."
         if mode in VIDEO_ONLY_MODES:
             if not self._video_model_ready():
                 return False, "No usable v2 processing worker and verified selectable model are bound."
@@ -197,9 +201,14 @@ class V2JobDispatcher:
         if job_id in self._submitting_jobs or job_id in self._active_jobs:
             return
         self._submitting_jobs.add(job_id)
+        token = object()
+        cancel_event = threading.Event()
+        handed_off = False
         try:
-            snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
-            if snapshot["state"] != "queued":
+            snapshot = await asyncio.to_thread(
+                self._store.claim_v2_dispatch, job_id, token, cancel_event=cancel_event
+            )
+            if snapshot is None:
                 return
             self.require_ready_for(snapshot)
             if self._closed:
@@ -208,40 +217,65 @@ class V2JobDispatcher:
                 raise V2WorkerUnavailable("No usable v2 processing worker is bound.")
             if job_id in self._active_jobs:
                 return
-            token = object()
+            # Synchronous claim handoff: if stop/pause/cancel won the claim while
+            # awaiting claim_v2_dispatch, never enter executor.submit.
+            if not self._store.begin_v2_dispatch_handoff(job_id, token):
+                return
             self._active_jobs[job_id] = token
 
             async def _on_finished(finished_job_id: str) -> dict[str, Any]:
-                return await self._worker_finished_with_token(finished_job_id, token)
+                return await self.worker_finished(finished_job_id, token)
 
             try:
                 assert self._executor is not None
                 await self._executor.submit(job_id, snapshot, _on_finished)
-            except V2WorkerUnavailable:
+                handed_off = True
+            except asyncio.CancelledError:
                 if self._active_jobs.get(job_id) is token:
                     self._active_jobs.pop(job_id, None)
+                self._store.release_v2_dispatch_claim(job_id, token)
+                raise
+            except V2WorkerUnavailable:
+                stop_requested = self._store.release_v2_dispatch_claim(job_id, token)
+                if self._active_jobs.get(job_id) is token:
+                    self._active_jobs.pop(job_id, None)
+                if stop_requested:
+                    current = await asyncio.to_thread(self._store.get_v2_job, job_id)
+                    if current["state"] == "stopping":
+                        await asyncio.to_thread(self._store.complete_v2_stop, job_id)
                 raise
             except Exception as exc:
                 if self._active_jobs.get(job_id) is token:
                     self._active_jobs.pop(job_id, None)
-                    await asyncio.to_thread(self._store.fail_v2_submission, job_id)
+                    stop_requested = self._store.release_v2_dispatch_claim(job_id, token)
+                    if stop_requested:
+                        current = await asyncio.to_thread(self._store.get_v2_job, job_id)
+                        if current["state"] == "stopping":
+                            await asyncio.to_thread(self._store.complete_v2_stop, job_id)
+                    else:
+                        await asyncio.to_thread(self._store.fail_v2_submission, job_id)
                 raise V2SubmissionFailed("The processing worker could not accept this job.") from exc
+
+            if self._store.finish_v2_dispatch_handoff(job_id, token) and self._active_jobs.get(job_id) is token:
+                assert self._executor is not None
+                await self._executor.request_stop(job_id)
         finally:
+            if not handed_off:
+                cancel_event.set()
+                self._store.release_v2_dispatch_claim(job_id, token)
             self._submitting_jobs.discard(job_id)
 
     async def _worker_finished_with_token(self, job_id: str, token: object) -> dict[str, Any]:
         """Release only the matching submission's ownership token."""
-        if self._active_jobs.get(job_id) is not token:
+        return await self.worker_finished(job_id, token)
+
+    async def worker_finished(self, job_id: str, token: object | None = None) -> dict[str, Any]:
+        """Release executor ownership for the matching token and finish a pending Stop."""
+        current = self._active_jobs.get(job_id)
+        if current is None or token is None or current is not token:
             return await asyncio.to_thread(self._store.get_v2_job, job_id)
         self._active_jobs.pop(job_id, None)
-        snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
-        if snapshot["state"] == "stopping":
-            return await asyncio.to_thread(self._store.complete_v2_stop, job_id)
-        return snapshot
-
-    async def worker_finished(self, job_id: str) -> dict[str, Any]:
-        """Release executor ownership and finish a pending graceful Stop."""
-        self._active_jobs.pop(job_id, None)
+        self._store.release_v2_dispatch_claim(job_id, token)
         snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
         if snapshot["state"] == "stopping":
             return await asyncio.to_thread(self._store.complete_v2_stop, job_id)
@@ -255,6 +289,7 @@ class V2JobDispatcher:
             result = await asyncio.to_thread(self._store.request_v2_stop, job_id)
             if result["snapshot"]["state"] == "stopping":
                 if job_id in self._active_jobs:
+                    self._store.mark_v2_stop_notified(job_id)
                     assert self._executor is not None
                     await self._executor.request_stop(job_id)
                 else:
@@ -321,6 +356,7 @@ class V2JobDispatcher:
                 snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
                 if snapshot["state"] == "stopping":
                     if job_id in self._active_jobs:
+                        self._store.mark_v2_stop_notified(job_id)
                         assert self._executor is not None
                         await self._executor.request_stop(job_id)
                     else:

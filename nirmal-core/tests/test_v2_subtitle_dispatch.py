@@ -88,11 +88,13 @@ ALL_SUBTITLE_MODES = [
     "subtitle_only",
     "restore_only_and_subtitle",
     "upscale_only_and_subtitle",
-    "restore_then_upscale_and_subtitle",
 ]
 COMBINED_SUBTITLE_MODES = [
     "restore_only_and_subtitle",
     "upscale_only_and_subtitle",
+]
+UNSUPPORTED_MODES = [
+    "restore_then_upscale",
     "restore_then_upscale_and_subtitle",
 ]
 
@@ -470,3 +472,250 @@ def test_dispatcher_batch_resume_ignores_terminal_batches(tmp_path, terminal_sta
     assert result["changed"] is False
     assert result["snapshot"]["state"] == terminal_state
     assert store.get_v2_job(job_id)["state"] == terminal_state
+
+
+@pytest.mark.parametrize("mode", UNSUPPORTED_MODES)
+@pytest.mark.parametrize("subtitle_action", [None, "generate", "preserve_existing"])
+def test_unsupported_combined_modes_stay_undispatchable_even_when_all_ready(
+    tmp_path, mode: str, subtitle_action: str | None
+) -> None:
+    subtitle = {"checkpoint": "faster-whisper-small", "device": "cpu"} if mode.endswith("_subtitle") else None
+    store = _initialized_store(tmp_path / f"unsupported-{mode}-{subtitle_action}.sqlite3")
+    batch_id, job_id = _create_job(store, mode, subtitle, subtitle_action=subtitle_action)
+    executor = _RecordingExecutor()
+    dispatcher = V2JobDispatcher(
+        store,
+        executor=executor,
+        model_is_selectable=lambda: True,
+        subtitle_engine_is_ready=lambda _subtitle: True,
+    )
+
+    ready, reason = dispatcher.mode_ready_for(store.get_v2_job(job_id))
+    assert ready is False
+    assert mode in reason
+
+    report = asyncio.run(dispatcher.startup())
+    assert job_id in report["queued"]
+    assert executor.submitted == []
+
+    with pytest.raises(V2WorkerUnavailable, match=mode):
+        asyncio.run(dispatcher.submit(job_id))
+    assert executor.submitted == []
+    assert store.get_v2_job(job_id)["state"] == "queued"
+
+    store.control_v2_job(job_id, "pause")
+    with pytest.raises(V2WorkerUnavailable, match=mode):
+        asyncio.run(dispatcher.control_job(job_id, "resume"))
+    assert store.get_v2_job(job_id)["state"] == "paused"
+    with pytest.raises(V2WorkerUnavailable, match=mode):
+        asyncio.run(dispatcher.control_batch(batch_id, "resume"))
+    assert store.get_v2_job(job_id)["state"] == "paused"
+    assert executor.submitted == []
+
+
+@pytest.mark.parametrize("stop_via", ["job", "batch", "store"])
+def test_submit_stop_race_between_claim_and_handoff_never_reaches_executor(tmp_path, stop_via: str) -> None:
+    store = _initialized_store(tmp_path / f"submit-stop-race-{stop_via}.sqlite3")
+    batch_id, job_id = _create_job(store, "subtitle_only", {"checkpoint": "faster-whisper-small", "device": "cpu"})
+    executor = _RecordingExecutor()
+    dispatcher = V2JobDispatcher(
+        store,
+        executor=executor,
+        model_is_selectable=lambda: True,
+        subtitle_engine_is_ready=lambda _subtitle: True,
+    )
+
+    stop_done = False
+
+    def _stop_during_readiness(_subtitle: dict[str, Any]) -> bool:
+        nonlocal stop_done
+        if not stop_done:
+            stop_done = True
+            if stop_via == "job":
+                result = store.request_v2_stop(job_id)
+                assert result["snapshot"]["state"] == "stopped"
+            elif stop_via == "batch":
+                result = store.control_v2_batch(batch_id, "stop")
+                assert result["snapshot"]["state"] == "stopped"
+            else:
+                result = store.request_v2_stop(job_id)
+                assert result["snapshot"]["state"] == "stopped"
+        return True
+
+    dispatcher._subtitle_engine_is_ready = _stop_during_readiness
+
+    asyncio.run(dispatcher.submit(job_id))
+
+    assert executor.submitted == []
+    assert job_id not in dispatcher._active_jobs
+    assert job_id not in dispatcher._submitting_jobs
+    assert job_id not in store._v2_dispatch_claims
+    snapshot = store.get_v2_job(job_id)
+    assert snapshot["state"] == "stopped"
+    assert snapshot["resume_eligible"] is False
+
+
+def test_stop_during_active_executor_submit_transitions_to_stopping_and_notifies(tmp_path) -> None:
+    store = _initialized_store(tmp_path / "stop-during-submit.sqlite3")
+    _batch_id, job_id = _create_job(store, "restore_only", None)
+
+    class _SlowExecutor:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.stop_requests: list[str] = []
+            self.on_finished = None
+
+        async def submit(self, _job_id: str, _snapshot: dict[str, Any], on_finished) -> None:
+            self.on_finished = on_finished
+            self.entered.set()
+            await self.release.wait()
+
+        async def request_stop(self, stopped_id: str) -> None:
+            self.stop_requests.append(stopped_id)
+
+    async def exercise() -> None:
+        executor = _SlowExecutor()
+        dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+        submit_task = asyncio.create_task(dispatcher.submit(job_id))
+        await executor.entered.wait()
+
+        # Direct store stop during handoff must transition to 'stopping', never 'stopped'.
+        stop_result = await asyncio.to_thread(store.request_v2_stop, job_id)
+        assert stop_result["snapshot"]["state"] == "stopping"
+
+        # Once executor.submit returns, dispatcher must forward the stop notification once.
+        executor.release.set()
+        await submit_task
+        assert executor.stop_requests == [job_id]
+        assert store.get_v2_job(job_id)["state"] == "stopping"
+
+        assert executor.on_finished is not None
+        finished = await executor.on_finished(job_id)
+        assert finished["state"] == "stopped"
+        assert job_id not in dispatcher._active_jobs
+        assert job_id not in store._v2_dispatch_claims
+
+    asyncio.run(exercise())
+
+
+def test_cancelled_submit_releases_ownership_without_swallowing_cancellation(tmp_path) -> None:
+    store = _initialized_store(tmp_path / "cancel-submit.sqlite3")
+    _batch_id, job_id = _create_job(store, "subtitle_only", {"checkpoint": "faster-whisper-small", "device": "cpu"})
+
+    class _CancellableExecutor:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.submitted = 0
+            self.never = asyncio.Event()
+
+        async def submit(self, _job_id: str, _snapshot: dict[str, Any], _on_finished) -> None:
+            self.submitted += 1
+            if self.submitted == 1:
+                self.entered.set()
+                await self.never.wait()
+
+        async def request_stop(self, _job_id: str) -> None:
+            return None
+
+    async def exercise() -> None:
+        executor = _CancellableExecutor()
+        dispatcher = V2JobDispatcher(
+            store,
+            executor=executor,
+            model_is_selectable=lambda: True,
+            subtitle_engine_is_ready=lambda _subtitle: True,
+        )
+        task = asyncio.create_task(dispatcher.submit(job_id))
+        await executor.entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert job_id not in dispatcher._active_jobs
+        assert job_id not in dispatcher._submitting_jobs
+        assert job_id not in store._v2_dispatch_claims
+        assert store.get_v2_job(job_id)["state"] == "queued"
+
+        # A subsequent submit must not be blocked by any stuck token.
+        await dispatcher.submit(job_id)
+        assert executor.submitted == 2
+        assert job_id in dispatcher._active_jobs
+
+    asyncio.run(exercise())
+
+
+def test_cancelled_claim_does_not_leak_store_claim(tmp_path) -> None:
+    import threading
+
+    store = _initialized_store(tmp_path / "cancel-claim.sqlite3")
+    _batch_id, job_id = _create_job(store, "subtitle_only", {"checkpoint": "faster-whisper-small", "device": "cpu"})
+    executor = _RecordingExecutor()
+    dispatcher = V2JobDispatcher(
+        store,
+        executor=executor,
+        model_is_selectable=lambda: True,
+        subtitle_engine_is_ready=lambda _subtitle: True,
+    )
+
+    real_claim = store.claim_v2_dispatch
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _delayed_claim(target_id: str, token: object, *, cancel_event=None):
+        entered.set()
+        release.wait(timeout=5)
+        return real_claim(target_id, token, cancel_event=cancel_event)
+
+    async def exercise() -> None:
+        store.claim_v2_dispatch = _delayed_claim  # type: ignore[method-assign]
+        task = asyncio.create_task(dispatcher.submit(job_id))
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        await asyncio.sleep(0.05)
+
+        assert job_id not in dispatcher._active_jobs
+        assert job_id not in dispatcher._submitting_jobs
+        assert job_id not in store._v2_dispatch_claims
+        assert executor.submitted == []
+
+        store.claim_v2_dispatch = real_claim  # type: ignore[method-assign]
+        await dispatcher.submit(job_id)
+        assert executor.submitted == [job_id]
+
+    asyncio.run(exercise())
+
+
+def test_worker_finished_requires_matching_submission_token(tmp_path) -> None:
+    store = _initialized_store(tmp_path / "worker-finished-token.sqlite3")
+    _batch_id, job_id = _create_job(store, "restore_only", None)
+    executor = _RecordingExecutor()
+    dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+
+    async def exercise() -> None:
+        await dispatcher.submit(job_id)
+        active_token = dispatcher._active_jobs[job_id]
+        with store._tx() as (connection, _events):
+            connection.execute("UPDATE v2_jobs SET state='upscaling',stage='upscale' WHERE job_id=?", (job_id,))
+        stopping = await dispatcher.control_job(job_id, "stop")
+        assert stopping["snapshot"]["state"] == "stopping"
+
+        # Tokenless call and wrong-token call must NOT evict the active owner or complete stop.
+        after_none = await dispatcher.worker_finished(job_id)
+        assert after_none["state"] == "stopping"
+        assert dispatcher._active_jobs.get(job_id) is active_token
+
+        after_wrong = await dispatcher.worker_finished(job_id, object())
+        assert after_wrong["state"] == "stopping"
+        assert dispatcher._active_jobs.get(job_id) is active_token
+
+        # Matching token releases ownership and completes the pending stop.
+        after_match = await dispatcher.worker_finished(job_id, active_token)
+        assert after_match["state"] == "stopped"
+        assert job_id not in dispatcher._active_jobs
+        assert job_id not in store._v2_dispatch_claims
+
+    asyncio.run(exercise())

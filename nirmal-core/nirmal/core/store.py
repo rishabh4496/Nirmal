@@ -252,6 +252,8 @@ class JobStore:
         self._connection: sqlite3.Connection | None = None
         self._lock = threading.RLock()
         self._dispatch_lock = threading.Lock()
+        self._v2_claim_lock = threading.Lock()
+        self._v2_dispatch_claims: dict[str, dict[str, Any]] = {}
         self._listeners: list[Callable[[EventEnvelope], None]] = []
         self._event_queue: deque[EventEnvelope] = deque()
         self._closed = False
@@ -774,6 +776,82 @@ class JobStore:
             ).fetchall()
             return [str(row[0]) for row in rows]
 
+    def claim_v2_dispatch(
+        self,
+        job_id: str,
+        token: object,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically claim a queued v2 job for dispatch before handing it to an executor.
+
+        Lock order is always ``_lock`` then ``_v2_claim_lock``. Stop/pause/cancel
+        inspect the same claim record inside their store transactions, so a job
+        cannot transition to ``stopped`` and still enter ``executor.submit``.
+        """
+        self._v2_job_id(job_id)
+        with self._tx() as (connection, _emitted):
+            row = connection.execute("SELECT state FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            if str(row["state"]) != "queued":
+                return None
+            with self._v2_claim_lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                if job_id in self._v2_dispatch_claims:
+                    return None
+                self._v2_dispatch_claims[job_id] = {
+                    "token": token,
+                    "phase": "claimed",
+                    "stop_requested": False,
+                    "stop_notified": False,
+                }
+            return self.get_v2_job(job_id)
+
+    def begin_v2_dispatch_handoff(self, job_id: str, token: object) -> bool:
+        """Move a matching claim from ``claimed`` to ``handing_off`` without I/O.
+
+        Returns ``False`` if a concurrent stop, pause, cancel, or release already
+        invalidated the claim before ``executor.submit`` was entered.
+        """
+        with self._v2_claim_lock:
+            claim = self._v2_dispatch_claims.get(job_id)
+            if claim is not None and claim["token"] is token and claim["phase"] == "claimed":
+                claim["phase"] = "handing_off"
+                return True
+            return False
+
+    def finish_v2_dispatch_handoff(self, job_id: str, token: object) -> bool:
+        """Mark a handed-off claim active and report whether stop needs notification."""
+        with self._v2_claim_lock:
+            claim = self._v2_dispatch_claims.get(job_id)
+            if claim is None or claim["token"] is not token:
+                return False
+            if claim["phase"] == "handing_off":
+                claim["phase"] = "active"
+            if claim["stop_requested"] and not claim["stop_notified"]:
+                claim["stop_notified"] = True
+                return True
+            return False
+
+    def mark_v2_stop_notified(self, job_id: str) -> None:
+        """Record that ``executor.request_stop`` is being invoked for the active claim."""
+        with self._v2_claim_lock:
+            claim = self._v2_dispatch_claims.get(job_id)
+            if claim is not None:
+                claim["stop_notified"] = True
+
+    def release_v2_dispatch_claim(self, job_id: str, token: object) -> bool:
+        """Release only the matching claim token; returns whether stop was requested."""
+        with self._v2_claim_lock:
+            claim = self._v2_dispatch_claims.get(job_id)
+            if claim is not None and claim["token"] is token:
+                stop_requested = bool(claim["stop_requested"])
+                del self._v2_dispatch_claims[job_id]
+                return stop_requested
+            return False
+
     def recover_interrupted_v2(self) -> list[str]:
         """Move v2 work left by a stopped process to durable safe states.
 
@@ -935,12 +1013,24 @@ class JobStore:
                 if state == "paused":
                     pass
                 elif state == "queued":
-                    connection.execute(
-                        "UPDATE v2_jobs SET state='paused',paused_from_state='queued',updated_at=? WHERE job_id=?",
-                        (now, job_id),
-                    )
-                    self._write_v2_manifest_item(connection, job_id, "paused")
-                    changed = True
+                    handoff_active = False
+                    with self._v2_claim_lock:
+                        claim = self._v2_dispatch_claims.get(job_id)
+                        if claim is not None and claim["phase"] in {"handing_off", "active"}:
+                            handoff_active = True
+                        elif claim is not None:
+                            del self._v2_dispatch_claims[job_id]
+                    if handoff_active:
+                        if row["requested_action"] != "pause":
+                            connection.execute("UPDATE v2_jobs SET requested_action='pause',updated_at=? WHERE job_id=?", (now, job_id))
+                            changed = True
+                    else:
+                        connection.execute(
+                            "UPDATE v2_jobs SET state='paused',paused_from_state='queued',updated_at=? WHERE job_id=?",
+                            (now, job_id),
+                        )
+                        self._write_v2_manifest_item(connection, job_id, "paused")
+                        changed = True
                 elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"}:
                     if row["requested_action"] != "pause":
                         connection.execute("UPDATE v2_jobs SET requested_action='pause',updated_at=? WHERE job_id=?", (now, job_id))
@@ -952,7 +1042,7 @@ class JobStore:
                     # Recovered active work has no live owner after a restart.
                     # Resume it as queued so a dispatcher always reclaims it.
                     connection.execute("UPDATE v2_jobs SET state='queued',stage=NULL,requested_action=NULL,paused_from_state=NULL,updated_at=? WHERE job_id=?", (now, job_id))
-                    connection.execute("UPDATE v2_stage_runs SET state='queued' WHERE job_id=? AND state IN ('paused','running')", (job_id,))
+                    connection.execute("UPDATE v2_stage_runs SET state='queued',reason=NULL WHERE job_id=? AND state IN ('paused','running')", (job_id,))
                     self._write_v2_manifest_item(connection, job_id, "queued")
                     changed = True
                 elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"} and row["requested_action"] == "pause":
@@ -960,7 +1050,7 @@ class JobStore:
                     changed = True
                 elif state == "stopped" and bool(row["resume_eligible"]):
                     connection.execute("UPDATE v2_jobs SET state='queued',stage=NULL,requested_action=NULL,paused_from_state=NULL,updated_at=? WHERE job_id=?", (now, job_id))
-                    connection.execute("UPDATE v2_stage_runs SET state='queued' WHERE job_id=? AND state IN ('paused','running')", (job_id,))
+                    connection.execute("UPDATE v2_stage_runs SET state='queued',reason=NULL WHERE job_id=? AND state IN ('paused','running')", (job_id,))
                     self._write_v2_manifest_item(connection, job_id, "queued")
                     changed = True
                 elif state not in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"}:
@@ -970,11 +1060,28 @@ class JobStore:
             elif state in {"completed", "failed"}:
                 raise ConflictError(f"Cannot cancel a job in state {state}")
             elif state in {"queued", "paused"}:
-                connection.execute("UPDATE v2_jobs SET state='cancelled',stage=NULL,requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
-                self._write_v2_manifest_item(connection, job_id, "cancelled")
-                changed = True
+                handoff_active = False
+                if state == "queued":
+                    with self._v2_claim_lock:
+                        claim = self._v2_dispatch_claims.get(job_id)
+                        if claim is not None and claim["phase"] in {"handing_off", "active"}:
+                            claim["stop_requested"] = True
+                            handoff_active = True
+                        elif claim is not None:
+                            del self._v2_dispatch_claims[job_id]
+                if handoff_active:
+                    connection.execute("UPDATE v2_jobs SET state='cancelling',requested_action='cancel',updated_at=? WHERE job_id=?", (now, job_id))
+                    changed = True
+                else:
+                    connection.execute("UPDATE v2_jobs SET state='cancelled',stage=NULL,paused_from_state=NULL,requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+                    self._write_v2_manifest_item(connection, job_id, "cancelled")
+                    changed = True
             elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"}:
                 if row["requested_action"] != "cancel":
+                    with self._v2_claim_lock:
+                        claim = self._v2_dispatch_claims.get(job_id)
+                        if claim is not None:
+                            claim["stop_requested"] = True
                     connection.execute("UPDATE v2_jobs SET state='cancelling',requested_action='cancel',updated_at=? WHERE job_id=?", (now, job_id))
                     changed = True
             elif state == "cancelling":
@@ -1022,21 +1129,33 @@ class JobStore:
                     job_id, state = str(row["job_id"]), str(row["state"])
                     if action == "pause":
                         if state == "queued":
-                            connection.execute("UPDATE v2_jobs SET state='paused',paused_from_state='queued',updated_at=? WHERE job_id=?", (now, job_id))
-                            self._write_v2_manifest_item(connection, job_id, "paused")
-                            changed = True
+                            handoff_active = False
+                            with self._v2_claim_lock:
+                                claim = self._v2_dispatch_claims.get(job_id)
+                                if claim is not None and claim["phase"] in {"handing_off", "active"}:
+                                    handoff_active = True
+                                elif claim is not None:
+                                    del self._v2_dispatch_claims[job_id]
+                            if handoff_active:
+                                if row["requested_action"] != "pause":
+                                    connection.execute("UPDATE v2_jobs SET requested_action='pause',updated_at=? WHERE job_id=?", (now, job_id))
+                                    changed = True
+                            else:
+                                connection.execute("UPDATE v2_jobs SET state='paused',paused_from_state='queued',updated_at=? WHERE job_id=?", (now, job_id))
+                                self._write_v2_manifest_item(connection, job_id, "paused")
+                                changed = True
                         elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"} and row["requested_action"] != "pause":
                             connection.execute("UPDATE v2_jobs SET requested_action='pause',updated_at=? WHERE job_id=?", (now, job_id))
                             changed = True
                     elif action == "resume":
                         if state == "paused":
                             connection.execute("UPDATE v2_jobs SET state='queued',stage=NULL,paused_from_state=NULL,requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
-                            connection.execute("UPDATE v2_stage_runs SET state='queued' WHERE job_id=? AND state IN ('paused','running')", (job_id,))
+                            connection.execute("UPDATE v2_stage_runs SET state='queued',reason=NULL WHERE job_id=? AND state IN ('paused','running')", (job_id,))
                             self._write_v2_manifest_item(connection, job_id, "queued")
                             changed = True
                         elif state == "stopped" and bool(row["resume_eligible"]):
                             connection.execute("UPDATE v2_jobs SET state='queued',stage=NULL,paused_from_state=NULL,requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
-                            connection.execute("UPDATE v2_stage_runs SET state='queued' WHERE job_id=? AND state IN ('paused','running')", (job_id,))
+                            connection.execute("UPDATE v2_stage_runs SET state='queued',reason=NULL WHERE job_id=? AND state IN ('paused','running')", (job_id,))
                             self._write_v2_manifest_item(connection, job_id, "queued")
                             changed = True
                         elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"} and row["requested_action"] == "pause":
@@ -1044,13 +1163,32 @@ class JobStore:
                             changed = True
                     elif action == "stop":
                         if state in {"queued", "paused"}:
-                            connection.execute("UPDATE v2_jobs SET state='stopped',stage=NULL,requested_action=NULL,resume_eligible=0,updated_at=? WHERE job_id=?", (now, job_id))
-                            self._write_v2_manifest_item(connection, job_id, "cancelled")
-                            self._v2_emit(connection, batch_id, "job.stopped", {"job_id": job_id, "state": "stopped", "completed_percent": 0, "ready_part_ids": [], "partial_ready_part_ids": [], "partial_output_path": None, "resume_eligible": False, "assembly_error": None}, job_id=job_id)
-                            changed = True
+                            handoff_active = False
+                            if state == "queued":
+                                with self._v2_claim_lock:
+                                    claim = self._v2_dispatch_claims.get(job_id)
+                                    if claim is not None and claim["phase"] in {"handing_off", "active"}:
+                                        claim["stop_requested"] = True
+                                        handoff_active = True
+                                    elif claim is not None:
+                                        del self._v2_dispatch_claims[job_id]
+                            if handoff_active:
+                                connection.execute("UPDATE v2_jobs SET state='stopping',requested_action='stop',updated_at=? WHERE job_id=?", (now, job_id))
+                                self._v2_emit(connection, batch_id, "job.stopping", {"job_id": job_id, "state": "stopping", "draining": False, "last_committed_frame": None, "last_committed_pts": None}, job_id=job_id)
+                                changed = True
+                            else:
+                                connection.execute("UPDATE v2_jobs SET state='stopped',stage=NULL,paused_from_state=NULL,requested_action=NULL,resume_eligible=0,updated_at=? WHERE job_id=?", (now, job_id))
+                                connection.execute("UPDATE v2_stage_runs SET state='failed',reason='stopped_before_checkpoint',finished_at=? WHERE job_id=? AND state IN ('running','paused')", (now, job_id))
+                                self._write_v2_manifest_item(connection, job_id, "cancelled")
+                                self._v2_emit(connection, batch_id, "job.stopped", {"job_id": job_id, "state": "stopped", "completed_percent": 0, "ready_part_ids": [], "partial_ready_part_ids": [], "partial_output_path": None, "resume_eligible": False, "assembly_error": None}, job_id=job_id)
+                                changed = True
                         elif state in {"completed", "failed", "cancelled", "stopped", "stopping"}:
                             pass
                         else:
+                            with self._v2_claim_lock:
+                                claim = self._v2_dispatch_claims.get(job_id)
+                                if claim is not None:
+                                    claim["stop_requested"] = True
                             connection.execute("UPDATE v2_jobs SET state='stopping',requested_action='stop',updated_at=? WHERE job_id=?", (now, job_id))
                             self._v2_emit(connection, batch_id, "job.stopping", {"job_id": job_id, "state": "stopping", "draining": state != "paused", "last_committed_frame": None, "last_committed_pts": None}, job_id=job_id)
                             changed = True
@@ -1336,15 +1474,34 @@ class JobStore:
             if state in {"completed", "failed", "stopped", "cancelled"}:
                 pass
             elif state in {"queued", "paused"}:
-                connection.execute("UPDATE v2_jobs SET state='stopped',stage=NULL,paused_from_state=NULL,requested_action=NULL,resume_eligible=0,updated_at=? WHERE job_id=?", (now, job_id))
-                self._write_v2_manifest_item(connection, job_id, "cancelled")
-                changed = True
+                handoff_active = False
+                if state == "queued":
+                    with self._v2_claim_lock:
+                        claim = self._v2_dispatch_claims.get(job_id)
+                        if claim is not None and claim["phase"] in {"handing_off", "active"}:
+                            claim["stop_requested"] = True
+                            handoff_active = True
+                        elif claim is not None:
+                            del self._v2_dispatch_claims[job_id]
                 batch_id = str(row["batch_id"])
-                self._v2_emit(connection, batch_id, "job.stopped", {"job_id": job_id, "state": "stopped", "completed_percent": 0, "ready_part_ids": [], "partial_ready_part_ids": [], "partial_output_path": None, "resume_eligible": False, "assembly_error": None}, job_id=job_id)
+                if handoff_active:
+                    connection.execute("UPDATE v2_jobs SET state='stopping',requested_action='stop',updated_at=? WHERE job_id=?", (now, job_id))
+                    changed = True
+                    self._v2_emit(connection, batch_id, "job.stopping", {"job_id": job_id, "state": "stopping", "draining": False, "last_committed_frame": None, "last_committed_pts": None}, job_id=job_id)
+                else:
+                    connection.execute("UPDATE v2_jobs SET state='stopped',stage=NULL,paused_from_state=NULL,requested_action=NULL,resume_eligible=0,updated_at=? WHERE job_id=?", (now, job_id))
+                    connection.execute("UPDATE v2_stage_runs SET state='failed',reason='stopped_before_checkpoint',finished_at=? WHERE job_id=? AND state IN ('running','paused')", (now, job_id))
+                    self._write_v2_manifest_item(connection, job_id, "cancelled")
+                    changed = True
+                    self._v2_emit(connection, batch_id, "job.stopped", {"job_id": job_id, "state": "stopped", "completed_percent": 0, "ready_part_ids": [], "partial_ready_part_ids": [], "partial_output_path": None, "resume_eligible": False, "assembly_error": None}, job_id=job_id)
             elif state in {"stopping", "cancelling"}:
                 pass
             else:
                 if state != "stopping" or row["requested_action"] != "stop":
+                    with self._v2_claim_lock:
+                        claim = self._v2_dispatch_claims.get(job_id)
+                        if claim is not None:
+                            claim["stop_requested"] = True
                     connection.execute("UPDATE v2_jobs SET state='stopping',requested_action='stop',updated_at=? WHERE job_id=?", (now, job_id))
                     changed = True
                     self._v2_emit(connection, str(row["batch_id"]), "job.stopping", {"job_id": job_id, "state": "stopping", "draining": state != "paused", "last_committed_frame": None, "last_committed_pts": None}, job_id=job_id)
@@ -1402,7 +1559,21 @@ class JobStore:
             plan = json.loads(row["segment_plan_json"])
             total_frames = sum(int(item.get("frame_count", 0)) for item in plan)
             percent = round(100 * ready_frames / total_frames) if total_frames else 0
-            connection.execute("UPDATE v2_jobs SET state='stopped',requested_action=NULL,partial_output_path=?,resume_eligible=?,updated_at=? WHERE job_id=?", (partial_output_path, int(has_checkpoint), _now(), job_id))
+            now = _now()
+            if has_checkpoint:
+                connection.execute(
+                    "UPDATE v2_stage_runs SET state='paused',reason='stopped_at_checkpoint' WHERE job_id=? AND state='running'",
+                    (job_id,),
+                )
+            else:
+                connection.execute(
+                    "UPDATE v2_stage_runs SET state='failed',reason='stopped_before_checkpoint',finished_at=? WHERE job_id=? AND state IN ('running','paused')",
+                    (now, job_id),
+                )
+            connection.execute(
+                "UPDATE v2_jobs SET state='stopped',stage=NULL,paused_from_state=NULL,requested_action=NULL,partial_output_path=?,resume_eligible=?,updated_at=? WHERE job_id=?",
+                (partial_output_path, int(has_checkpoint), now, job_id),
+            )
             self._write_v2_manifest_item(connection, job_id, "cancelled")
             pending = connection.execute("SELECT 1 FROM v2_jobs WHERE batch_id=? AND job_id<>? AND state IN ('stopping','probing','scanning','restoring','verifying','upscaling','output_verifying','assembling') LIMIT 1", (row["batch_id"], job_id)).fetchone()
             connection.execute("UPDATE v2_batches SET state=? WHERE batch_id=?", ("stopping" if pending is not None else "stopped", row["batch_id"]))
