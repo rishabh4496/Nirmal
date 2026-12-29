@@ -493,6 +493,108 @@ def test_subdirectory_swapped_for_a_link_before_listing_is_rejected(tmp_path, mo
     assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("sub", "reparse_point")]
 
 
+def test_directory_swapped_for_a_link_before_listing_is_not_enumerated(tmp_path, monkeypatch):
+    """Root-escape probe for the check-then-list race.
+
+    The subdirectory is a real directory when it is checked, then becomes a junction (or symlink)
+    to a directory outside the root just before ``os.scandir`` runs. The outside file must not be
+    listed, hashed, or inventoried.
+    """
+    root = tmp_path / "models"
+    sub = root / "sub"
+    _write(sub / "inside.safetensors", b"abc")
+    outside = tmp_path / "outside"
+    _write(outside / "escaped.safetensors", b"abc")
+    real_scandir = os.scandir
+    sub_key = os.path.normcase(str(sub))
+    swapped: list[bool] = []
+
+    def swap_then_list(path="."):
+        if not swapped and os.path.normcase(os.fspath(path)) == sub_key:
+            swapped.append(True)
+            os.rename(sub, root / "sub-original")
+            _make_link(sub, outside)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", swap_then_list)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert swapped == [True]  # the swap really happened before the listing
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("sub", "reparse_point")]
+
+
+def test_directory_swapped_for_a_link_during_hashing_does_not_inventory_outside_file(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    sub = root / "sub"
+    _write(sub / "inside.safetensors", b"abc")
+    outside = tmp_path / "outside"
+    _write(outside / "inside.safetensors", b"abc")
+    real_hash = kukkiri_weights._sha256_stable
+    swapped: list[bool] = []
+
+    def swap_then_hash(path, before):
+        if not swapped:
+            swapped.append(True)
+            os.rename(sub, root / "sub-original")
+            _make_link(sub, outside)
+        return real_hash(path, before)
+
+    monkeypatch.setattr(kukkiri_weights, "_sha256_stable", swap_then_hash)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert swapped == [True]
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [
+        ("sub/inside.safetensors", "changed_during_scan"),
+    ]
+
+
+def test_embedded_nul_root_is_reported_rejected_not_raised(tmp_path):
+    report = discover_weights(
+        ["bad\x00root", tmp_path],
+        environ={"KUKKIRI_WEIGHTS_ROOT": "env\x00root"},
+        documented_root="doc\x00root",
+        pins=(),
+    )
+    assert [(root.source, root.state, root.reason) for root in report.roots] == [
+        ("explicit", "rejected", "invalid_path"),
+        ("explicit", "scanned", None),
+        ("environment:KUKKIRI_WEIGHTS_ROOT", "rejected", "invalid_path"),
+        ("documented", "rejected", "invalid_path"),
+    ]
+    assert report.candidates == ()
+
+
+def test_nested_roots_inventory_each_file_once(tmp_path):
+    root = tmp_path / "models"
+    _write(root / "top.safetensors")
+    _write(root / "sub" / "inner.safetensors")
+
+    report = discover_weights([root, root / "sub"], environ={}, documented_root=None, pins=())
+    assert sorted(candidate.relative_path for candidate in report.candidates) == [
+        "sub/inner.safetensors",
+        "top.safetensors",
+    ]
+    # The outer root lists the file first; the nested root sees the same file and does not inventory it again.
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [
+        ("inner.safetensors", "already_inventoried"),
+    ]
+
+
+def test_hardlinked_file_is_inventoried_once(tmp_path):
+    root = tmp_path / "models"
+    original = _write(root / "weights.safetensors", b"abc")
+    try:
+        os.link(original, root / "alias.safetensors")
+    except OSError as exc:
+        pytest.skip(f"hard links unavailable on this host: {exc}")
+
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert [candidate.relative_path for candidate in report.candidates] == ["alias.safetensors"]
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [
+        ("weights.safetensors", "already_inventoried"),
+    ]
+
+
 def test_link_classifier_covers_posix_symlinks_and_windows_reparse_points():
     # Synthetic stat results, so the symlink and reparse branches run without link privileges.
     symlink = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
@@ -662,6 +764,24 @@ def test_non_regular_file_named_like_a_weight_is_rejected(tmp_path, monkeypatch)
     ]
 
 
+def test_file_symlink_branch_is_rejected_without_link_privileges(tmp_path, monkeypatch):
+    # Synthetic lstat, so the file-level symlink branch runs on hosts that cannot create symlinks.
+    root = tmp_path / "models"
+    _write(root / "linked.safetensors", b"abc")
+    link_key = os.path.normcase(str(root / "linked.safetensors"))
+    real_lstat = os.lstat
+
+    def symlink_lstat(path, *args, **kwargs):
+        if os.path.normcase(os.fspath(path)) == link_key:
+            return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_ino=1, st_dev=1, st_size=0, st_mtime_ns=0, st_file_attributes=0)
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", symlink_lstat)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("linked.safetensors", "reparse_point")]
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX-only")
 def test_real_fifo_named_like_a_weight_is_rejected(tmp_path):
     root = tmp_path / "models"
@@ -676,9 +796,26 @@ def test_real_fifo_named_like_a_weight_is_rejected(tmp_path):
 
 # --- .gitignore negation rule for the models package ----------------------------------
 
+def _own_git_checkout(root: Path) -> bool:
+    """True only when ``root`` is itself a git checkout with a ``.gitignore``.
+
+    A ``git archive`` extract keeps ``.gitignore`` but has no ``.git``; ``git check-ignore`` there
+    exits 128 instead of answering, so the tests must skip rather than fail.
+    """
+    if shutil.which("git") is None or not (root / ".gitignore").is_file() or not (root / ".git").exists():
+        return False
+    result = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0 and Path(result.stdout.strip()).resolve() == root.resolve()
+
+
 _GIT_REQUIRED = pytest.mark.skipif(
-    shutil.which("git") is None or not (REPO_ROOT / ".gitignore").exists(),
-    reason="needs git and the repository .gitignore",
+    not _own_git_checkout(REPO_ROOT),
+    reason="needs git and a .git checkout of the repository (skipped in git-archive extracts)",
 )
 
 
@@ -712,6 +849,25 @@ def _git_ignored(relative: str) -> bool:
 )
 def test_gitignore_keeps_weight_artifacts_and_subfolders_ignored(relative):
     assert _git_ignored(relative) is True
+
+
+def test_gitignore_tests_skip_in_a_git_archive_extract(tmp_path):
+    (tmp_path / ".gitignore").write_text(".venv/\n", encoding="utf-8")  # what `git archive` carries
+    assert not (tmp_path / ".git").exists()
+    assert _own_git_checkout(tmp_path) is False
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_own_git_checkout_is_detected_only_at_its_top(tmp_path):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True, capture_output=True)
+    (checkout / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+    nested = checkout / "nested"
+    nested.mkdir()
+    (nested / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+    assert _own_git_checkout(checkout) is True
+    assert _own_git_checkout(nested) is False
 
 
 @_GIT_REQUIRED

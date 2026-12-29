@@ -4,8 +4,14 @@ Nothing in this module writes, copies, renames, or deletes a file. Roots come on
 explicit arguments, the ``KUKKIRI_WEIGHTS_ROOT`` and ``NIRMAL_WEIGHTS_ROOTS`` environment
 variables, or a ``documented_root`` the caller passes explicitly. No location is assumed by
 default. Symlinks and Windows reparse points (junctions included) are rejected for every raw
-component of a root and for every inventoried entry, so an inventoried path never resolves
-outside its root.
+component of a root and for every inventoried entry. Each directory is re-checked after it is
+listed and before and after each file is hashed, so a link swapped in before or during a listing
+or a hash is rejected and its entries are discarded.
+
+This narrows the path-safety guarantee. It covers redirections that are present when a check
+runs. It does NOT exclude a concurrent local actor who swaps a directory for a link and reverts it
+between two checks. Closing that window on Windows needs handle-based final-path verification,
+which this module does not implement. Each file is inventoried once even when roots overlap.
 
 Each recognized weight file is hashed locally with SHA-256 and compared against the SHA-256
 values pinned in ``registry.py``. A match is labelled ``hash_matched_registry_pin`` only when
@@ -210,25 +216,34 @@ def discover_weights(
         for part in env.get("NIRMAL_WEIGHTS_ROOTS", "").split(os.pathsep)
         if part
     )
-    if documented_root is not None and os.path.lexists(os.fspath(documented_root)):
-        requested.append(("documented", os.fspath(documented_root)))
+    if documented_root is not None:
+        documented = os.fspath(documented_root)
+        # os.path.lexists answers False for an embedded NUL, which would hide the root. Keep it so it is rejected.
+        if "\x00" in documented or os.path.lexists(documented):
+            requested.append(("documented", documented))
 
     statuses: list[RootStatus] = []
     candidates: list[WeightCandidate] = []
     rejected: list[RejectedEntry] = []
     seen: set[str] = set()
+    seen_files: set[tuple[int, int]] = set()
     for source, configured in requested:
         if not configured.strip():
             continue
-        key = os.path.normcase(os.path.abspath(configured))
+        try:
+            key = os.path.normcase(os.path.abspath(configured))
+            absolute, state, reason, identity = _check_root(configured)
+        except ValueError:
+            # The OS path APIs raise ValueError for an embedded NUL. Report the root; never raise.
+            statuses.append(RootStatus(source, configured, ROOT_REJECTED, "invalid_path", None))
+            continue
         if key in seen:
             continue
         seen.add(key)
 
-        absolute, state, reason, identity = _check_root(configured)
         statuses.append(RootStatus(source, configured, state, reason, absolute))
         if state == ROOT_SCANNED and identity is not None:
-            _scan_root(absolute, identity, max_depth, pin_set, candidates, rejected)
+            _scan_root(absolute, identity, max_depth, pin_set, candidates, rejected, seen_files)
 
     candidates.sort(key=lambda item: (item.root, item.relative_path))
     rejected.sort(key=lambda item: (item.root, item.relative_path))
@@ -303,6 +318,7 @@ def _scan_root(
     pins: tuple[PinnedArtifact, ...],
     candidates: list[WeightCandidate],
     rejected: list[RejectedEntry],
+    seen_files: set[tuple[int, int]],
 ) -> None:
     stack: list[tuple[str, tuple[str, ...], tuple[int, int]]] = [(root, (), root_identity)]
     while stack:
@@ -317,6 +333,12 @@ def _scan_root(
                 entries = sorted(iterator, key=lambda entry: entry.name)
         except OSError:
             rejected.append(RejectedEntry(root, dir_rel, "unreadable_directory"))
+            continue
+        # Re-check after listing: a link swapped in before or during the listing is caught here, and
+        # the entries it produced are discarded without being examined.
+        problem = _directory_problem(directory, identity)
+        if problem is not None:
+            rejected.append(RejectedEntry(root, dir_rel, problem))
             continue
 
         for entry in entries:
@@ -345,6 +367,17 @@ def _scan_root(
             if not stat.S_ISREG(st.st_mode):
                 rejected.append(RejectedEntry(root, rel, "not_a_regular_file"))
                 continue
+            # st_ino 0 means the filesystem gives no file identity, so it cannot prove two paths are one file.
+            file_key = (st.st_dev, st.st_ino)
+            if st.st_ino and file_key in seen_files:
+                rejected.append(RejectedEntry(root, rel, "already_inventoried"))
+                continue
+            # The parent must still be the directory that was listed, both before the file is opened and
+            # after it is read. A swap in either window would otherwise hash a file outside the root.
+            guard = _directory_problem(directory, identity)
+            if guard is not None:
+                rejected.append(RejectedEntry(root, rel, guard))
+                continue
             try:
                 digest = _sha256_stable(path, st)
             except _ChangedDuringScan:
@@ -353,6 +386,12 @@ def _scan_root(
             except OSError:
                 rejected.append(RejectedEntry(root, rel, "unreadable_file"))
                 continue
+            guard = _directory_problem(directory, identity)
+            if guard is not None:
+                rejected.append(RejectedEntry(root, rel, guard))
+                continue
+            if st.st_ino:
+                seen_files.add(file_key)
             verdict = classify_candidate(digest, st.st_size, pins)
             candidates.append(
                 WeightCandidate(
