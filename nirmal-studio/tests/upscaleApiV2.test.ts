@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  SUBTITLE_CHECKPOINT,
   WS_V2_MAX_SUBSCRIBE_IDS,
   createUpscaleApiV2Client,
   isCanonicalUuidV4,
@@ -97,7 +98,8 @@ const SAMPLE_RESTORATION = {
 }
 
 describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
-  it('serializes subtitle_only with null restoration/upscale and only checkpoint/device wire fields', () => {
+  it('serializes subtitle_only with null profile_id/restoration/upscale and only checkpoint/device wire fields', () => {
+    assert.equal(SUBTITLE_CHECKPOINT, 'faster-whisper-small')
     const request: CreateBatchRequest = {
       sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
       recursive: false,
@@ -106,16 +108,116 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       profile_id: null,
       restoration_settings: null,
       upscale: null,
-      subtitle: { checkpoint: 'large-v3', device: 'cuda' },
+      subtitle: { checkpoint: 'faster-whisper-small', device: 'cuda' },
       output: SAMPLE_OUTPUT,
     }
     assert.deepEqual(validateCreateBatchRequest(request), [])
-    assert.deepEqual(serializeCreateBatchRequest(request), request)
+    const serialized = serializeCreateBatchRequest(request)
+    assert.equal(serialized.profile_id, null)
+    assert.deepEqual(Object.keys(serialized.subtitle!).sort(), ['checkpoint', 'device'])
+    assert.deepEqual(serialized, request)
+  })
+
+  it('rejects unsupported legacy checkpoints (auto, large-v3, medium, tiny) without calling fetch', async () => {
+    let fetchCalls = 0
+    const client = createUpscaleApiV2Client({
+      baseUrl: BASE_URL,
+      token: TOKEN,
+      fetchImpl: async () => {
+        fetchCalls += 1
+        throw new Error('fetch must not be called for invalid checkpoints')
+      },
+    })
+
+    for (const legacy of ['auto', 'large-v3', 'medium', 'tiny'] as const) {
+      const badSubtitle = { checkpoint: legacy, device: 'auto' } as unknown as SubtitleSettings
+      const batchReq: CreateBatchRequest = {
+        sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
+        recursive: false,
+        on_error: 'continue',
+        mode: 'subtitle_only',
+        profile_id: null,
+        restoration_settings: null,
+        upscale: null,
+        subtitle: badSubtitle,
+        output: SAMPLE_OUTPUT,
+      }
+      const batchErrors = validateCreateBatchRequest(batchReq)
+      assert.ok(batchErrors.some((err) => err.details?.field === 'subtitle.checkpoint' && /unknown_checkpoint/.test(err.message)))
+
+      const batchRes = await client.createBatch(batchReq)
+      assert.equal(batchRes.ok, false)
+      if (!batchRes.ok) {
+        assert.equal(batchRes.error.code, 'validation_error')
+        assert.match(batchRes.error.message, /unknown_checkpoint/)
+      }
+
+      const jobReq = {
+        source: { kind: 'file' as const, path: 'C:\\media\\clip.mkv' },
+        mode: 'subtitle_only' as const,
+        restoration_settings: null,
+        upscale: null,
+        subtitle: badSubtitle,
+        output: SAMPLE_OUTPUT,
+      }
+      const jobErrors = validateCreateJobRequest(jobReq)
+      assert.ok(jobErrors.some((err) => err.details?.field === 'subtitle.checkpoint' && /unknown_checkpoint/.test(err.message)))
+
+      const jobRes = await client.createJob(jobReq)
+      assert.equal(jobRes.ok, false)
+    }
+    assert.equal(fetchCalls, 0)
+  })
+
+  it('requires profile_id to be null and serializes profile_id=null for all subtitle modes', () => {
+    const cases: Array<{
+      mode: CreateBatchRequest['mode']
+      restoration_settings: CreateBatchRequest['restoration_settings']
+      upscale: CreateBatchRequest['upscale']
+    }> = [
+      { mode: 'subtitle_only', restoration_settings: null, upscale: null },
+      { mode: 'restore_only_and_subtitle', restoration_settings: SAMPLE_RESTORATION, upscale: null },
+      { mode: 'upscale_only_and_subtitle', restoration_settings: null, upscale: SAMPLE_UPSCALE },
+      { mode: 'restore_then_upscale_and_subtitle', restoration_settings: SAMPLE_RESTORATION, upscale: SAMPLE_UPSCALE },
+    ]
+    for (const entry of cases) {
+      const withProfile: CreateBatchRequest = {
+        sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
+        recursive: false,
+        on_error: 'continue',
+        mode: entry.mode,
+        profile_id: 'restoration-profile-1',
+        restoration_settings: entry.restoration_settings,
+        upscale: entry.upscale,
+        subtitle: { checkpoint: 'faster-whisper-small', device: 'auto' },
+        output: SAMPLE_OUTPUT,
+      }
+      const errors = validateCreateBatchRequest(withProfile)
+      assert.ok(
+        errors.some((err) => err.details?.field === 'profile_id' && /profile_id to be null/.test(err.message)),
+        `expected profile_id rejection for ${entry.mode}`,
+      )
+
+      const withoutProfile: CreateBatchRequest = {
+        sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
+        recursive: false,
+        on_error: 'continue',
+        mode: entry.mode,
+        restoration_settings: entry.restoration_settings,
+        upscale: entry.upscale,
+        subtitle: { checkpoint: 'faster-whisper-small', device: 'cpu' },
+        output: SAMPLE_OUTPUT,
+      }
+      const serialized = serializeCreateBatchRequest(withoutProfile)
+      assert.equal(serialized.profile_id, null)
+      assert.deepEqual(serialized.subtitle, { checkpoint: 'faster-whisper-small', device: 'cpu' })
+      assert.deepEqual(Object.keys(serialized.subtitle!).sort(), ['checkpoint', 'device'])
+    }
   })
 
   it('rejects invented extra keys in subtitle wire payload and strips them during serialization', () => {
     const dirtySubtitle = {
-      checkpoint: 'auto',
+      checkpoint: 'faster-whisper-small',
       device: 'auto',
       source_language: 'auto',
       output_language: 'en',
@@ -138,7 +240,7 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       'subtitle.output_language',
       'subtitle.skip_if_subtitles_exist',
     ])
-    assert.deepEqual(serializeCreateBatchRequest(request).subtitle, { checkpoint: 'auto', device: 'auto' })
+    assert.deepEqual(serializeCreateBatchRequest(request).subtitle, { checkpoint: 'faster-whisper-small', device: 'auto' })
     assert.deepEqual(serializeCreateJobRequest({
       source: { kind: 'file', path: 'C:\\media\\clip.mkv' },
       mode: 'subtitle_only',
@@ -146,7 +248,7 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       upscale: null,
       subtitle: dirtySubtitle,
       output: SAMPLE_OUTPUT,
-    }).subtitle, { checkpoint: 'auto', device: 'auto' })
+    }).subtitle, { checkpoint: 'faster-whisper-small', device: 'auto' })
   })
 
   it('fails restore_only_and_subtitle and upscale_only_and_subtitle closed against current API v2 contract', () => {
@@ -157,7 +259,7 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       mode: 'restore_only_and_subtitle',
       restoration_settings: SAMPLE_RESTORATION,
       upscale: null,
-      subtitle: { checkpoint: 'auto', device: 'auto' },
+      subtitle: { checkpoint: 'faster-whisper-small', device: 'auto' },
       output: SAMPLE_OUTPUT,
     })
     assert.equal(restoreSubErrors.some((err) => err.details?.field === 'mode'), true)
@@ -167,7 +269,7 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       mode: 'upscale_only_and_subtitle',
       restoration_settings: null,
       upscale: SAMPLE_UPSCALE,
-      subtitle: { checkpoint: 'medium', device: 'cpu' },
+      subtitle: { checkpoint: 'faster-whisper-small', device: 'cpu' },
       output: SAMPLE_OUTPUT,
     })
     assert.equal(upscaleSubErrors.some((err) => err.details?.field === 'mode'), true)
@@ -181,7 +283,7 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       mode: 'restore_then_upscale_and_subtitle',
       restoration_settings: null,
       upscale: null,
-      subtitle: { checkpoint: 'auto', device: 'auto' },
+      subtitle: { checkpoint: 'faster-whisper-small', device: 'auto' },
       output: SAMPLE_OUTPUT,
     })
     assert.deepEqual(missingErrors.map((error) => error.details?.field), ['restoration_settings', 'upscale'])
@@ -194,7 +296,7 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       profile_id: null,
       restoration_settings: SAMPLE_RESTORATION,
       upscale: SAMPLE_UPSCALE,
-      subtitle: { checkpoint: 'auto', device: 'auto' },
+      subtitle: { checkpoint: 'faster-whisper-small', device: 'auto' },
       output: SAMPLE_OUTPUT,
     }), [])
   })
@@ -208,7 +310,7 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       profile_id: null,
       restoration_settings: null,
       upscale: SAMPLE_UPSCALE,
-      subtitle: { checkpoint: 'auto', device: 'auto' },
+      subtitle: { checkpoint: 'faster-whisper-small', device: 'auto' },
       output: SAMPLE_OUTPUT,
     })
     assert.equal(errors.some((error) => error.details?.field === 'subtitle'), true)

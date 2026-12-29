@@ -21,6 +21,7 @@ import type {
   UpscaleProgressSnapshot,
 } from './types';
 import {
+  NIR013_PINNED_CHECKPOINT,
   buildBatchQueueModeSummary,
   describeSubtitleContainerBehavior,
   isSubtitleMode,
@@ -756,7 +757,7 @@ export function BatchQueuePanel({
     source_language: 'auto',
     output_language: 'en',
     skip_if_subtitles_exist: true,
-    checkpoint: 'auto',
+    checkpoint: NIR013_PINNED_CHECKPOINT,
     device: 'auto',
   };
   const queueSummary = mode

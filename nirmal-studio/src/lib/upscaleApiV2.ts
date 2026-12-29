@@ -19,7 +19,8 @@ export type UpscaleMode =
   | 'restore_only_and_subtitle'
   | 'upscale_only_and_subtitle'
   | 'restore_then_upscale_and_subtitle'
-export type SubtitleCheckpoint = 'auto' | 'large-v3' | 'medium' | 'tiny'
+export const SUBTITLE_CHECKPOINT = 'faster-whisper-small' as const
+export type SubtitleCheckpoint = typeof SUBTITLE_CHECKPOINT
 export type SubtitleDevice = 'auto' | 'cuda' | 'cpu'
 export interface SubtitleSettings {
   checkpoint: SubtitleCheckpoint
@@ -745,7 +746,7 @@ const UNSUPPORTED_SUBTITLE_MODES: readonly UpscaleMode[] = [
   'restore_only_and_subtitle',
   'upscale_only_and_subtitle',
 ]
-const VALID_SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = ['auto', 'large-v3', 'medium', 'tiny']
+const VALID_SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = [SUBTITLE_CHECKPOINT]
 const VALID_SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu']
 const VALID_BATCH_ITEM_STATES: readonly BatchItemState[] = [
   'queued',
@@ -1880,7 +1881,7 @@ function validateSubtitleSettings(settings: SubtitleSettings | null, required: b
     }
   }
   if (!VALID_SUBTITLE_CHECKPOINTS.includes(settings.checkpoint)) {
-    errors.push(validationError('subtitle.checkpoint', 'checkpoint must be auto, large-v3, medium, or tiny.'))
+    errors.push(validationError('subtitle.checkpoint', `checkpoint must be ${SUBTITLE_CHECKPOINT} (other checkpoints are rejected by the backend as unknown_checkpoint).`))
   }
   if (!VALID_SUBTITLE_DEVICES.includes(settings.device)) {
     errors.push(validationError('subtitle.device', 'device must be auto, cuda, or cpu.'))
@@ -1916,6 +1917,9 @@ function validateModeSettings(
 
   if (UNSUPPORTED_SUBTITLE_MODES.includes(mode)) {
     errors.push(validationError('mode', `${mode} is not yet supported by the API v2 / NIR-014 backend contract.`))
+    if (allowProfileId && profileId !== null) {
+      errors.push(validationError('profile_id', `${mode} requires profile_id to be null.`))
+    }
     if (mode === 'restore_only_and_subtitle') {
       if (restorationSettings === null) {
         errors.push(validationError('restoration_settings', 'restore_only_and_subtitle requires restoration_settings.'))
@@ -1950,6 +1954,9 @@ function validateModeSettings(
   }
 
   if (mode === 'restore_then_upscale_and_subtitle') {
+    if (allowProfileId && profileId !== null) {
+      errors.push(validationError('profile_id', 'restore_then_upscale_and_subtitle requires profile_id to be null.'))
+    }
     if (restorationSettings === null) {
       errors.push(validationError('restoration_settings', 'restore_then_upscale_and_subtitle requires restoration_settings.'))
     } else {
@@ -1965,6 +1972,9 @@ function validateModeSettings(
   }
 
   if (!NIR014_SUBTITLE_MODES.includes(mode)) {
+    if (allowProfileId && profileId !== null && subtitle !== null) {
+      errors.push(validationError('profile_id', `${mode} requires profile_id to be null when subtitle settings are provided.`))
+    }
     errors.push(...validateSubtitleSettings(subtitle, false))
     if (subtitle !== null) {
       errors.push(validationError('subtitle', 'subtitle settings are only valid for subtitle modes.'))

@@ -75,7 +75,7 @@ describe('v2QueueState', () => {
         source_language: 'auto',
         output_language: 'en',
         skip_if_subtitles_exist: true,
-        checkpoint: 'auto',
+        checkpoint: 'faster-whisper-small',
         device: 'auto',
       },
     })
@@ -86,7 +86,7 @@ describe('v2QueueState', () => {
       source_language: 'auto',
       output_language: 'en',
       skip_if_subtitles_exist: true,
-      checkpoint: 'auto',
+      checkpoint: 'faster-whisper-small',
       device: 'auto',
     })
     assert.equal(view.items[0]?.job_id, null)

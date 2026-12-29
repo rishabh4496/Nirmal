@@ -40,7 +40,7 @@ export const NIR014_CONTRACT_SUBTITLE_MODES: readonly SubtitleMode[] = [
   'restore_then_upscale_and_subtitle',
 ] as const;
 
-/** Pinned checkpoint in `nirmal-core/nirmal/subtitles/engine.py` (NIR-013 on this branch). */
+/** Pinned checkpoint supported by backend NIR-013 (`engine.py`) and NIR-014 (`models_v2.py`). */
 export const NIR013_PINNED_CHECKPOINT = 'faster-whisper-small' as const;
 
 export const MODE_LABELS: Record<UpscaleMode, string> = {
@@ -116,7 +116,7 @@ export interface ModeRequestDraft {
   queueSettings: BatchQueueModeSummary;
 }
 
-const SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = ['auto', 'large-v3', 'medium', 'tiny'];
+export const SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = [NIR013_PINNED_CHECKPOINT] as const;
 const SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu'];
 
 export function isSubtitleMode(mode: UpscaleMode): mode is SubtitleMode {
@@ -350,6 +350,11 @@ export function subtitleReadinessChecks(
               detail: SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.skipDetail,
             };
 
+  const checkpointSupported = isValidSubtitleCheckpoint(subtitleWorkflow.checkpoint);
+  const checkpointDetail = checkpointSupported
+    ? `No API v2 subtitle readiness probe exists for this mode. Backend NIR-013/NIR-014 only accepts ${NIR013_PINNED_CHECKPOINT}, and local model weights and runtime readiness are not verified.`
+    : `Unsupported checkpoint ${String(subtitleWorkflow.checkpoint)} (backend rejects non-${NIR013_PINNED_CHECKPOINT} values as unknown_checkpoint).`;
+
   if (!contractSupported) {
     return [
       {
@@ -362,7 +367,7 @@ export function subtitleReadinessChecks(
         id: 'subtitle-engine-readiness',
         label: 'Subtitle engine readiness',
         status: 'blocked',
-        detail: `No API v2 subtitle readiness probe exists for this mode. NIR-013 only pins ${NIR013_PINNED_CHECKPOINT}, while the NIR-014 draft enum lists auto, large-v3, medium, and tiny.`,
+        detail: checkpointDetail,
       },
       skipCheck,
       {
@@ -372,6 +377,38 @@ export function subtitleReadinessChecks(
         detail: health.kind === 'valid'
           ? 'Audio/subtitle stream counts and container compatibility have not been probed for these inputs.'
           : 'Source stream and container checks require the unavailable backend.',
+      },
+    ];
+  }
+
+  if (!checkpointSupported) {
+    return [
+      {
+        id: 'subtitle-mode-support',
+        label: 'Subtitle workflow mode support',
+        status: health.kind === 'pending' ? 'pending' : 'blocked',
+        detail: health.kind === 'valid'
+          ? 'The connected API v2 health and capabilities contracts do not report subtitle mode support. Studio will not send a mutating create request as a probe, so submission stays disabled.'
+          : health.kind === 'pending'
+            ? 'Waiting for the API v2 health probe before checking subtitle workflow support.'
+            : 'API v2 health is unavailable, so subtitle mode support cannot be checked.',
+      },
+      {
+        id: 'subtitle-engine-readiness',
+        label: 'Subtitle engine readiness',
+        status: 'blocked',
+        detail: checkpointDetail,
+      },
+      skipCheck,
+      {
+        id: 'subtitle-source-media',
+        label: 'Input media and container support',
+        status: health.kind === 'valid' || health.kind === 'pending' ? 'pending' : 'blocked',
+        detail: health.kind === 'valid'
+          ? 'Audio/subtitle stream counts and container compatibility are only checked by the backend during request handling.'
+          : health.kind === 'pending'
+            ? 'Audio/subtitle streams and container compatibility have not been checked for these inputs.'
+            : 'Source stream and container checks require the unavailable backend.',
       },
     ];
   }
@@ -435,7 +472,7 @@ export function subtitleReadinessChecks(
       id: 'subtitle-engine-readiness',
       label: 'Subtitle engine readiness',
       status: 'blocked',
-      detail: `No non-mutating API v2 subtitle engine readiness probe is exposed. NIR-013 only pins ${NIR013_PINNED_CHECKPOINT}, while the NIR-014 draft checkpoint enum lists auto, large-v3, medium, and tiny.`,
+      detail: `No non-mutating API v2 subtitle engine readiness probe is exposed. Backend NIR-013/NIR-014 only accepts ${NIR013_PINNED_CHECKPOINT}, and local model weights and runtime readiness are not verified.`,
     },
     skipCheck,
     {
@@ -456,7 +493,7 @@ export function buildApiV2Readiness(
     source_language: 'auto',
     output_language: 'en',
     skip_if_subtitles_exist: true,
-    checkpoint: 'auto',
+    checkpoint: NIR013_PINNED_CHECKPOINT,
     device: 'auto',
   },
 ): ApiV2Readiness {

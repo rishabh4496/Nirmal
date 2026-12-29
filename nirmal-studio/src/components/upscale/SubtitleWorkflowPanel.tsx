@@ -7,10 +7,12 @@ import type {
 import {
   MODE_LABELS,
   NIR013_PINNED_CHECKPOINT,
+  SUBTITLE_CHECKPOINTS,
   SUBTITLE_WORKFLOW_POLICIES,
   describeSubtitleContainerBehavior,
   isNir014ContractSubtitleMode,
   isSubtitleMode,
+  isValidSubtitleCheckpoint,
   modeNeedsRestoration,
   modeNeedsUpscale,
 } from './subtitleWorkflow';
@@ -63,6 +65,7 @@ export function SubtitleWorkflowPanel({
       || (modeNeedsUpscale(mode) && check.id === 'model-selection'),
   );
   const contractSupported = isNir014ContractSubtitleMode(mode);
+  const checkpointSupported = isValidSubtitleCheckpoint(settings.checkpoint);
   const blockedCount = subtitleChecks.filter((check) => check.status === 'blocked').length;
   const pendingCount = subtitleChecks.filter((check) => check.status === 'pending').length;
   const readyCount = subtitleChecks.filter((check) => check.status === 'ready').length;
@@ -99,19 +102,31 @@ export function SubtitleWorkflowPanel({
 
       <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">
         <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-checkpoint">
-          <span>Whisper checkpoint (API v2 draft)</span>
+          <span>Whisper checkpoint</span>
           <select
             id="nirmal-subtitle-checkpoint"
             value={settings.checkpoint}
-            onChange={(event) => update('checkpoint', event.currentTarget.value as SubtitleWorkflowSettings['checkpoint'])}
+            aria-invalid={!checkpointSupported}
+            onChange={(event) => {
+              const next = event.currentTarget.value;
+              if (isValidSubtitleCheckpoint(next)) {
+                update('checkpoint', next);
+              }
+            }}
           >
-            <option value="auto">Automatic</option>
-            <option value="large-v3">Large v3</option>
-            <option value="medium">Medium</option>
-            <option value="tiny">Tiny</option>
+            {SUBTITLE_CHECKPOINTS.map((checkpoint) => (
+              <option key={checkpoint} value={checkpoint}>
+                {checkpoint} (pinned)
+              </option>
+            ))}
           </select>
+          {!checkpointSupported && (
+            <small className="nirmal-upscale-error-text" role="alert">
+              Unsupported checkpoint ({String(settings.checkpoint)}). Only <code>{NIR013_PINNED_CHECKPOINT}</code> is accepted; other values are rejected by the backend as <code>unknown_checkpoint</code>.
+            </small>
+          )}
           <small className="nirmal-upscale-hint">
-            NIR-013 on this branch only pins <code>{NIR013_PINNED_CHECKPOINT}</code>; API v2 draft lists auto/large-v3/medium/tiny.
+            Only <code>{NIR013_PINNED_CHECKPOINT}</code> is supported by backend NIR-013/NIR-014. Legacy values (<code>auto</code>, <code>large-v3</code>, <code>medium</code>, <code>tiny</code>) are removed because the backend rejects them as <code>unknown_checkpoint</code>.
           </small>
         </label>
         <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-device">

@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, it } from 'node:test'
+import { createServer } from 'vite'
 import {
   NIR013_PINNED_CHECKPOINT,
   NIR014_CONTRACT_SUBTITLE_MODES,
+  SUBTITLE_CHECKPOINTS,
   SUBTITLE_MODES,
   SUBTITLE_WORKFLOW_POLICIES,
   buildApiV2Readiness,
@@ -12,6 +16,7 @@ import {
   describeWorkflowTemplate,
   isNir014ContractSubtitleMode,
   isSubtitleMode,
+  isValidSubtitleCheckpoint,
   modeNeedsRestoration,
   modeNeedsUpscale,
   toSubtitleWireSettings,
@@ -22,6 +27,7 @@ import {
   createDefaultOutputSettings,
   createDefaultSubtitleWorkflowSettings,
   createDefaultUpscaleSettings,
+  type SubtitleWorkflowSettings,
   type UpscaleMode,
 } from '../src/components/upscale/types.ts'
 import type { ModelDescriptorV2 } from '../src/lib/upscaleApiV2.ts'
@@ -84,6 +90,11 @@ describe('NIR-015 subtitle workflow contract', () => {
       'restore_then_upscale_and_subtitle',
     ])
     assert.equal(NIR013_PINNED_CHECKPOINT, 'faster-whisper-small')
+    assert.deepEqual(SUBTITLE_CHECKPOINTS, ['faster-whisper-small'])
+    assert.equal(isValidSubtitleCheckpoint('faster-whisper-small'), true)
+    for (const legacy of ['auto', 'large-v3', 'medium', 'tiny', '', null, undefined]) {
+      assert.equal(isValidSubtitleCheckpoint(legacy), false)
+    }
 
     for (const mode of SUBTITLE_MODES) {
       assert.equal(isSubtitleMode(mode), true)
@@ -115,7 +126,7 @@ describe('NIR-015 subtitle workflow contract', () => {
 
     const wireSubtitle = toSubtitleWireSettings(subtitleWorkflow)
     assert.deepEqual(Object.keys(wireSubtitle).sort(), ['checkpoint', 'device'])
-    assert.deepEqual(wireSubtitle, { checkpoint: 'auto', device: 'auto' })
+    assert.deepEqual(wireSubtitle, { checkpoint: 'faster-whisper-small', device: 'auto' })
 
     const cases: Array<{
       mode: UpscaleMode
@@ -139,11 +150,13 @@ describe('NIR-015 subtitle workflow contract', () => {
         output,
       })
       assert.equal(draft.mode, testCase.mode)
+      assert.equal(draft.profile_id, null)
       assert.equal(draft.restoration_settings, null)
       assert.equal(draft.upscale !== null, testCase.expectUpscale)
       assert.equal(draft.subtitle !== null, testCase.expectSubtitle)
       if (testCase.expectSubtitle) {
-        assert.deepEqual(draft.subtitle, { checkpoint: 'auto', device: 'auto' })
+        assert.deepEqual(Object.keys(draft.subtitle!).sort(), ['checkpoint', 'device'])
+        assert.deepEqual(draft.subtitle, { checkpoint: 'faster-whisper-small', device: 'auto' })
         assert.equal(draft.queueSettings.sourceLanguage, 'auto')
         assert.equal(draft.queueSettings.outputLanguage, 'en')
         assert.equal(draft.queueSettings.skipIfSubtitlesExist, true)
@@ -161,7 +174,7 @@ describe('NIR-015 subtitle workflow contract', () => {
     const subtitleWorkflow = {
       ...createDefaultSubtitleWorkflowSettings(),
       skip_if_subtitles_exist: false,
-      checkpoint: 'medium' as const,
+      checkpoint: 'faster-whisper-small' as const,
       device: 'cuda' as const,
     }
     const autoSummary = buildBatchQueueModeSummary('upscale_only_and_subtitle', subtitleWorkflow, 'auto')
@@ -190,7 +203,7 @@ describe('NIR-015 subtitle workflow contract', () => {
     }
     const subtitle = {
       ...createDefaultSubtitleWorkflowSettings(),
-      checkpoint: 'medium' as const,
+      checkpoint: 'faster-whisper-small' as const,
       device: 'cuda' as const,
     }
     const output = {
@@ -201,7 +214,7 @@ describe('NIR-015 subtitle workflow contract', () => {
 
     const subtitleOnly = describeWorkflowTemplate({ mode: 'subtitle_only', upscale, subtitle, output })
     assert.doesNotMatch(subtitleOnly, /detail|4×|HEVC/)
-    assert.match(subtitleOnly, /subtitle only.*medium.*cuda.*MP4/)
+    assert.match(subtitleOnly, /subtitle only.*faster-whisper-small.*cuda.*MP4/)
 
     const restoreOnly = describeWorkflowTemplate({ mode: 'restore_only', upscale, subtitle, output })
     assert.doesNotMatch(restoreOnly, /detail|4×/)
@@ -209,7 +222,7 @@ describe('NIR-015 subtitle workflow contract', () => {
 
     const restoreSub = describeWorkflowTemplate({ mode: 'restore_only_and_subtitle', upscale, subtitle, output })
     assert.doesNotMatch(restoreSub, /detail|4×/)
-    assert.match(restoreSub, /restore only and subtitle.*subtitles auto→en.*medium.*cuda.*MP4 \/ HEVC/)
+    assert.match(restoreSub, /restore only and subtitle.*subtitles auto→en.*faster-whisper-small.*cuda.*MP4 \/ HEVC/)
 
     const upscaleSub = describeWorkflowTemplate({ mode: 'upscale_only_and_subtitle', upscale, subtitle, output })
     assert.match(upscaleSub, /upscale only and subtitle.*detail.*4×.*subtitles auto→en.*MP4 \/ HEVC/)
@@ -346,5 +359,75 @@ describe('NIR-015 fail-closed readiness gates', () => {
     )
     assert.equal(ready.ready, true)
     assert.equal(ready.connectionLabel, 'API v2 ready')
+  })
+
+  it('blocks untyped legacy subtitle checkpoints with unknown_checkpoint', () => {
+    for (const legacy of ['auto', 'large-v3', 'medium', 'tiny'] as const) {
+      const readiness = buildApiV2Readiness(
+        VALID_WORKERS_READY,
+        LOADED_SELECTABLE_MODELS,
+        { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' },
+        'subtitle_only',
+        { ...createDefaultSubtitleWorkflowSettings(), checkpoint: legacy } as unknown as SubtitleWorkflowSettings,
+      )
+      assert.equal(readiness.ready, false)
+      const engineCheck = readiness.checks.find((c) => c.id === 'subtitle-engine-readiness')
+      assert.equal(engineCheck?.status, 'blocked')
+      assert.match(engineCheck?.detail ?? '', /unknown_checkpoint/i)
+      assert.ok((engineCheck?.detail ?? '').includes(legacy))
+    }
+  })
+})
+
+describe('SubtitleWorkflowPanel checkpoint selector UI', () => {
+  it('renders only faster-whisper-small and flags unsupported legacy checkpoints', async () => {
+    const server = await createServer({
+      root: new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'),
+      logLevel: 'silent',
+      appType: 'custom',
+      server: { middlewareMode: true, hmr: false, ws: false },
+    })
+    try {
+      const mod = await server.ssrLoadModule('/src/components/upscale/SubtitleWorkflowPanel.tsx')
+      const SubtitleWorkflowPanel = mod.SubtitleWorkflowPanel
+      const defaultSettings = createDefaultSubtitleWorkflowSettings()
+      const readiness = buildApiV2Readiness(
+        VALID_WORKERS_READY,
+        LOADED_SELECTABLE_MODELS,
+        { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' },
+        'subtitle_only',
+        defaultSettings,
+      )
+
+      const html = renderToStaticMarkup(createElement(SubtitleWorkflowPanel, {
+        mode: 'subtitle_only',
+        settings: defaultSettings,
+        outputContainer: 'auto',
+        readinessChecks: readiness.checks,
+        onSettingsChange: () => {},
+        onOutputContainerChange: () => {},
+      }))
+      const selectMatch = html.match(/<select[^>]*id="nirmal-subtitle-checkpoint"[^>]*>([\s\S]*?)<\/select>/)
+      assert.ok(selectMatch, 'expected checkpoint select element')
+      const optionValues = [...selectMatch[1]!.matchAll(/<option[^>]*value="([^"]+)"/g)].map((m) => m[1])
+      assert.deepEqual(optionValues, ['faster-whisper-small'])
+      assert.doesNotMatch(selectMatch[1]!, /value="(?:auto|large-v3|medium|tiny)"/)
+      assert.match(selectMatch[0]!, /aria-invalid="false"/)
+      assert.match(html, /unknown_checkpoint/)
+
+      const legacySettings = { ...defaultSettings, checkpoint: 'large-v3' } as unknown as SubtitleWorkflowSettings
+      const legacyHtml = renderToStaticMarkup(createElement(SubtitleWorkflowPanel, {
+        mode: 'subtitle_only',
+        settings: legacySettings,
+        outputContainer: 'auto',
+        readinessChecks: readiness.checks,
+        onSettingsChange: () => {},
+        onOutputContainerChange: () => {},
+      }))
+      assert.match(legacyHtml, /id="nirmal-subtitle-checkpoint"[^>]*aria-invalid="true"/)
+      assert.match(legacyHtml, /role="alert"[^>]*>[\s\S]*Unsupported checkpoint \(large-v3\)[\s\S]*unknown_checkpoint/)
+    } finally {
+      await server.close()
+    }
   })
 })

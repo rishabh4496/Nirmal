@@ -11,7 +11,7 @@ export type SubtitleMode =
   | 'restore_only_and_subtitle'
   | 'upscale_only_and_subtitle'
   | 'restore_then_upscale_and_subtitle';
-export type SubtitleCheckpoint = 'auto' | 'large-v3' | 'medium' | 'tiny';
+export type SubtitleCheckpoint = 'faster-whisper-small';
 export type SubtitleDevice = 'auto' | 'cuda' | 'cpu';
 export type SubtitleSourceLanguage = 'auto';
 export type SubtitleOutputLanguage = 'en';
@@ -386,7 +386,7 @@ export function createDefaultUpscaleSettings(): UpscaleSettings {
 
 export function createDefaultSubtitleSettings(): SubtitleSettings {
   return {
-    checkpoint: 'auto',
+    checkpoint: 'faster-whisper-small',
     device: 'auto',
   };
 }
@@ -396,7 +396,7 @@ export function createDefaultSubtitleWorkflowSettings(): SubtitleWorkflowSetting
     source_language: 'auto',
     output_language: 'en',
     skip_if_subtitles_exist: true,
-    checkpoint: 'auto',
+    checkpoint: 'faster-whisper-small',
     device: 'auto',
   };
 }
