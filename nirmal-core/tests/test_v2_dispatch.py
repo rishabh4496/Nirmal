@@ -210,6 +210,13 @@ def test_api_keeps_v2_unavailable_and_routes_store_only_controls(tmp_path):
         stopped = client.post(f"/api/v2/jobs/{job_id}/stop", headers=headers)
         assert stopped.status_code == 202
         assert stopped.json()["state"] == "stopped"
+        cancelled = client.post(f"/api/v2/jobs/{job_id}/cancel", headers=headers)
+        assert cancelled.status_code == 200
+        assert cancelled.json()["state"] == "stopped"
+        stopped_batch = store.get_v2_batch(batch_id)
+        assert stopped_batch["manifest"][0]["state"] == "stopped"
+        assert stopped_batch["counts"]["stopped"] == 1
+        assert stopped_batch["counts"]["cancelled"] == 0
 
         batch_pause = client.post(f"/api/v2/batches/{batch_id}/pause", headers=headers)
         assert batch_pause.status_code == 202
@@ -358,6 +365,46 @@ def test_queued_and_paused_stop_complete_without_executor_ownership(tmp_path):
     store.close()
 
 
+def test_stop_on_paused_executor_is_delivered_and_preserves_checkpoint(tmp_path):
+    store = JobStore(tmp_path / "paused-owner-stop.sqlite3")
+    store.initialize()
+    _batch_id, [job_id] = _create_batch(store, tmp_path)
+    executor = _TestOnlyExecutor(store, finish_on_submit=False)
+    dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+
+    async def exercise() -> None:
+        await dispatcher.submit(job_id)
+        store.save_upscale_checkpoint(
+            job_id,
+            attempt=1,
+            window_index=0,
+            window_start=0,
+            window_end=9,
+            pts=0,
+            time_base_num=1,
+            time_base_den=25,
+            identity={"job_id": job_id, "model_id": "paused-owner-stop"},
+            output_relpath="parts/window-0000.bin",
+            output_sha256="c" * 64,
+        )
+        with store._tx() as (connection, _events):
+            connection.execute("UPDATE v2_jobs SET state='paused' WHERE job_id=?", (job_id,))
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='paused' WHERE job_id=? AND stage='upscale'", (job_id,)
+            )
+
+        stopping = await dispatcher.control_job(job_id, "stop")
+        assert stopping["snapshot"]["state"] == "stopping"
+        assert executor.stop_requests == [job_id]
+        stopped = await executor.finish(job_id)
+        assert stopped["state"] == "stopped"
+        assert stopped["resume_eligible"] is True
+        assert store.list_upscale_checkpoints(job_id)[0]["output_relpath"] == "parts/window-0000.bin"
+
+    asyncio.run(exercise())
+    store.close()
+
+
 def test_recovered_active_job_resumes_to_queued_and_is_dispatched(tmp_path):
     store = JobStore(tmp_path / "resume-recovered.sqlite3")
     store.initialize()
@@ -387,4 +434,61 @@ def test_recovered_active_job_resumes_to_queued_and_is_dispatched(tmp_path):
     assert executor.submitted == [(job_id, str(tmp_path / "input.mkv"))]
     assert store.get_v2_job(job_id)["state"] == "upscaling"
     assert [saved["part_id"] for saved in store.get_v2_job(job_id)["parts"]] == [part["part_id"]]
+    store.close()
+
+
+def test_recovered_in_flight_part_is_reusable_when_resumed_job_dispatches(tmp_path):
+    store = JobStore(tmp_path / "resume-inflight-part.sqlite3")
+    store.initialize()
+    _batch_id, [job_id] = _create_batch(store, tmp_path)
+    with store._tx() as (connection, _events):
+        connection.execute(
+            "UPDATE v2_jobs SET state='upscaling',stage='upscale' WHERE job_id=?", (job_id,)
+        )
+        connection.execute(
+            "UPDATE v2_stage_runs SET state='running' WHERE job_id=? AND stage='upscale'", (job_id,)
+        )
+    part = store.create_job_part(job_id, 0, 0, 9, 0, 9, 1, 25, 0, 9, "resume-part.mkv")
+    store.transition_job_part(part["part_id"], "processing")
+    assert store.recover_interrupted_v2() == [job_id]
+    interrupted = store.get_job_part(part["part_id"])
+    assert interrupted["state"] == "failed"
+    assert interrupted["failure_details"]["code"] == "interrupted_after_restart"
+
+    class _RecreatingExecutor(_TestOnlyExecutor):
+        def __init__(self, store):
+            super().__init__(store, finish_on_submit=False)
+            self.recreated_part = None
+
+        async def submit(self, submitted_job_id, snapshot, on_finished):
+            self.recreated_part = self.store.create_job_part(
+                submitted_job_id, 0, 0, 9, 0, 9, 1, 25, 0, 9, "resume-part.mkv"
+            )
+            await super().submit(submitted_job_id, snapshot, on_finished)
+
+    executor = _RecreatingExecutor(store)
+    dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+    asyncio.run(dispatcher.control_job(job_id, "resume"))
+
+    assert executor.recreated_part["part_id"] == part["part_id"]
+    assert executor.recreated_part["state"] == "queued"
+    assert store.get_v2_job(job_id)["state"] == "upscaling"
+    store.close()
+
+
+def test_repeated_resume_is_idempotent_for_queued_job_and_batch_without_worker(tmp_path):
+    store = JobStore(tmp_path / "repeat-resume-queued.sqlite3")
+    store.initialize()
+    batch_id, [job_id] = _create_batch(store, tmp_path)
+    dispatcher = V2JobDispatcher(store)
+
+    async def exercise() -> None:
+        job_result = await dispatcher.control_job(job_id, "resume")
+        batch_result = await dispatcher.control_batch(batch_id, "resume")
+        assert job_result["changed"] is False
+        assert job_result["snapshot"]["state"] == "queued"
+        assert batch_result["changed"] is False
+        assert batch_result["snapshot"]["state"] == "queued"
+
+    asyncio.run(exercise())
     store.close()

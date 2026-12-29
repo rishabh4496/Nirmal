@@ -161,7 +161,9 @@ def test_stop_is_batch_scoped_and_does_not_delete_committed_parts(tmp_path):
         assert store.get_v2_job(first_job)["state"] == "stopped"
         assert store.get_v2_job(second_job)["state"] == "queued"
         assert store.get_v2_batch(second_batch)["counts"]["queued"] == 1
-        assert store.get_v2_batch(first_batch)["counts"]["cancelled"] == 1
+        assert store.get_v2_batch(first_batch)["manifest"][0]["state"] == "stopped"
+        assert store.get_v2_batch(first_batch)["counts"]["stopped"] == 1
+        assert store.get_v2_batch(first_batch)["counts"]["cancelled"] == 0
         assert first["segment_plan"][0]["start_frame"] == 0
         assert first["segment_plan"][0]["end_frame"] == 74
 
@@ -317,6 +319,9 @@ def test_single_job_resume_synchronizes_stage_manifest_and_parent_batch(tmp_path
         resumed_paused = store.control_v2_job(paused_job, "resume")
         assert resumed_paused["changed"] is True
         assert resumed_paused["snapshot"]["state"] == "queued"
+        repeated_paused_resume = store.control_v2_job(paused_job, "resume")
+        assert repeated_paused_resume["changed"] is False
+        assert repeated_paused_resume["snapshot"]["state"] == "queued"
         assert resumed_paused["snapshot"]["stage"] is None
         paused_stages = {s["stage"]: s["state"] for s in resumed_paused["snapshot"]["stages"]}
         assert paused_stages["upscale"] == "queued"
@@ -366,13 +371,17 @@ def test_single_job_resume_synchronizes_stage_manifest_and_parent_batch(tmp_path
         assert stopped_stage_runs["upscale"]["finished_at"] is None
         stopped_batch_before_resume = store.get_v2_batch(stopped_batch)
         assert stopped_batch_before_resume["state"] == "stopped"
-        assert stopped_batch_before_resume["manifest"][0]["state"] == "cancelled"
-        assert stopped_batch_before_resume["counts"]["cancelled"] == 1
+        assert stopped_batch_before_resume["manifest"][0]["state"] == "stopped"
+        assert stopped_batch_before_resume["counts"]["stopped"] == 1
+        assert stopped_batch_before_resume["counts"]["cancelled"] == 0
         assert stopped_batch_before_resume["counts"]["active"] == 0
 
         resumed_stopped = store.control_v2_job(stopped_job, "resume")
         assert resumed_stopped["changed"] is True
         assert resumed_stopped["snapshot"]["state"] == "queued"
+        repeated_stopped_resume = store.control_v2_job(stopped_job, "resume")
+        assert repeated_stopped_resume["changed"] is False
+        assert repeated_stopped_resume["snapshot"]["state"] == "queued"
         assert resumed_stopped["snapshot"]["stage"] is None
         resumed_upscale_run = {s["stage"]: s for s in resumed_stopped["snapshot"]["stages"]}["upscale"]
         assert resumed_upscale_run["state"] == "queued"
@@ -381,6 +390,7 @@ def test_single_job_resume_synchronizes_stage_manifest_and_parent_batch(tmp_path
         assert stopped_batch_snap["state"] == "queued"
         assert stopped_batch_snap["manifest"][0]["state"] == "queued"
         assert stopped_batch_snap["counts"]["queued"] == 1
+        assert stopped_batch_snap["counts"]["stopped"] == 0
         assert stopped_batch_snap["counts"]["cancelled"] == 0
 
 
@@ -410,6 +420,63 @@ def test_complete_v2_stop_without_checkpoint_fails_active_stage_and_clears_stale
         assert store.get_v2_batch(batch_id)["state"] == "stopped"
         with pytest.raises(ConflictError):
             store.control_v2_job(job_id, "resume")
+
+
+def test_stop_on_paused_job_preserves_checkpoint_and_finishes_stop_protocol(tmp_path):
+    with JobStore(tmp_path / "paused-stop-checkpoint.sqlite3") as store:
+        batch_id, job_id = _create_batch(store, "upscale_only", "paused-stop-checkpoint")
+        with store._tx() as (connection, _events):
+            connection.execute(
+                "UPDATE v2_jobs SET state='paused',stage='upscale',paused_from_state='upscaling' WHERE job_id=?",
+                (job_id,),
+            )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='paused',reason='pause_checkpoint' WHERE job_id=? AND stage='upscale'",
+                (job_id,),
+            )
+        store.save_upscale_checkpoint(
+            job_id,
+            attempt=1,
+            window_index=0,
+            window_start=0,
+            window_end=24,
+            pts=0,
+            time_base_num=1,
+            time_base_den=25,
+            identity={"job_id": job_id, "model_id": "paused-stop-checkpoint"},
+            output_relpath="parts/window-0000.bin",
+            output_sha256="b" * 64,
+        )
+
+        stopping = store.request_v2_stop(job_id)
+        assert stopping["changed"] is True
+        assert stopping["snapshot"]["state"] == "stopping"
+        assert stopping["snapshot"]["requested_action"] == "stop"
+        assert store.list_upscale_checkpoints(job_id)
+
+        stopped = store.complete_v2_stop(job_id)
+        assert stopped["state"] == "stopped"
+        assert stopped["resume_eligible"] is True
+        assert store.list_upscale_checkpoints(job_id)[0]["output_relpath"] == "parts/window-0000.bin"
+        upscale = {stage["stage"]: stage for stage in stopped["stages"]}["upscale"]
+        assert upscale["state"] == "paused"
+        assert upscale["reason"] == "stopped_at_checkpoint"
+        batch = store.get_v2_batch(batch_id)
+        assert batch["manifest"][0]["state"] == "stopped"
+        assert batch["counts"]["stopped"] == 1
+        event_types = [event["type"] for event in store.v2_events_after(batch_id, 0)]
+        assert "job.stopping" in event_types
+        assert "job.stopped" in event_types
+
+
+@pytest.mark.parametrize("state", ["stopping", "stopped"])
+def test_create_job_part_rejects_stopping_or_stopped_v2_job(tmp_path, state):
+    with JobStore(tmp_path / f"part-after-{state}.sqlite3") as store:
+        _batch_id, job_id = _create_batch(store, "upscale_only", f"part-after-{state}")
+        with store._tx() as (connection, _events):
+            connection.execute("UPDATE v2_jobs SET state=? WHERE job_id=?", (state, job_id))
+        with pytest.raises(ConflictError, match=f"state {state}"):
+            store.create_job_part(job_id, 0, 0, 9, 0, 9, 1, 25, 0, 9, "parts/late.mkv")
 
 
 def test_batch_stop_clears_stale_paused_from_state(tmp_path):
