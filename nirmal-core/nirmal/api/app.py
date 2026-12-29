@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import stat
 import threading
 import uuid
@@ -65,6 +66,7 @@ from .jobs import GpuWorkGate, ScanJobDispatcher, _restore_worker
 from .lora import create_lora_router
 from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, artifact_license_is_verified, model_descriptor
 from .v2_dispatch import V2Executor, V2JobDispatcher, V2SubmissionFailed, V2WorkerUnavailable
+from .v2_executor import ProductionV2Executor
 
 logger = logging.getLogger(__name__)
 
@@ -739,6 +741,16 @@ def _subtitle_engine_reason(settings: SubtitleSettings | None) -> str | None:
     return "subtitle_engine_unavailable"
 
 
+def _subtitle_worker_reason(settings: SubtitleSettings | None) -> str | None:
+    """Require both the pinned inference engine and its real mux runtime."""
+    reason = _subtitle_engine_reason(settings)
+    if reason is not None:
+        return reason
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        return "subtitle_mux_runtime_unavailable"
+    return None
+
+
 def _probe_subtitle_input(path: Path) -> Any:
     """Build the small probe shape used by subtitle-only v2 preflight.
 
@@ -1057,11 +1069,15 @@ def create_app(
         journal_root=store.db_path.parent / "scan-journals",
         gpu_gate=gpu_work_gate,
     )
+    owned_v2_executor = v2_executor is None
+    production_v2_executor = v2_executor if v2_executor is not None else ProductionV2Executor(store)
     v2_dispatcher = V2JobDispatcher(
         store,
-        executor=v2_executor,
-        model_is_selectable=v2_model_is_selectable or (lambda: _available_engine_count() > 0),
-        subtitle_engine_is_ready=lambda subtitle: _subtitle_engine_reason(SubtitleSettings.model_validate(subtitle)) is None,
+        executor=production_v2_executor,
+        # The production executor currently binds subtitle-only jobs. No v2
+        # video model selector is wired, even when a v1 registry has a model.
+        model_is_selectable=v2_model_is_selectable or (lambda: False),
+        subtitle_engine_is_ready=lambda subtitle: _subtitle_worker_reason(SubtitleSettings.model_validate(subtitle)) is None,
     )
     def has_active_video_work() -> bool:
         return store.has_active_video_work()
@@ -1095,6 +1111,10 @@ def create_app(
         import_stop.set()
         import_executor.shutdown(wait=False, cancel_futures=True)
         await v2_dispatcher.close()
+        if owned_v2_executor:
+            close_v2_executor = getattr(production_v2_executor, "close", None)
+            if callable(close_v2_executor):
+                await close_v2_executor()
         await scan_dispatcher.close()
         await asyncio.to_thread(nemo_run_manager.close)
         await asyncio.to_thread(store.close)
@@ -1209,7 +1229,7 @@ def create_app(
             for item in manifest
         )
         if body.subtitle is not None and subtitle_generation_needed:
-            reason = await asyncio.to_thread(_subtitle_engine_reason, body.subtitle)
+            reason = await asyncio.to_thread(_subtitle_worker_reason, body.subtitle)
             if reason is not None:
                 raise _ApiFault(
                     409,
@@ -1276,9 +1296,9 @@ def create_app(
     @app.get("/api/v2/health")
     async def health_v2() -> dict[str, Any]:
         # ``state`` means the HTTP/WebSocket service is up. It does not imply that
-        # processing workers or models are ready. The v2 executor is not integrated,
-        # and ``available_engine_count`` counts only engines whose registry status is
-        # ``available`` (every shipped model is unverified today).
+        # video processing workers or models are ready. The production v2 executor
+        # currently binds subtitle-only jobs after the per-selection engine gate;
+        # no v2 video model selector is wired.
         return {
             "protocol_version": 2,
             "session_id": session_id,

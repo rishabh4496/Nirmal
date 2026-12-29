@@ -776,6 +776,242 @@ class JobStore:
             ).fetchall()
             return [str(row[0]) for row in rows]
 
+    def begin_v2_subtitle_execution(self, job_id: str) -> bool:
+        """Start or resume the real standalone subtitle assembly operation."""
+        with self._tx() as (connection, _emitted):
+            row = connection.execute(
+                "SELECT state,stage,requested_action,batch_id,request_json FROM v2_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            request = json.loads(row["request_json"])
+            if request.get("mode") != "subtitle_only" or request.get("subtitle_action") != "generate":
+                raise ConflictError("The production subtitle executor only accepts generated subtitle-only jobs")
+            state = str(row["state"])
+            if state == "assembling" and row["stage"] == "assemble":
+                return True
+            if state != "queued":
+                return False
+
+            stage = connection.execute(
+                "SELECT state FROM v2_stage_runs WHERE job_id=? AND stage='assemble' AND attempt=1",
+                (job_id,),
+            ).fetchone()
+            if stage is None or str(stage["state"]) not in {"queued", "paused", "running"}:
+                raise ConflictError("The standalone subtitle assembly stage is not resumable")
+            now = _now()
+            connection.execute(
+                "UPDATE v2_jobs SET state='assembling',stage='assemble',updated_at=? WHERE job_id=?",
+                (now, job_id),
+            )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='running',finished_at=NULL,reason=NULL,error_json=NULL "
+                "WHERE job_id=? AND stage='assemble' AND attempt=1",
+                (job_id,),
+            )
+            self._write_v2_manifest_item(connection, job_id, "active")
+            self._v2_emit(
+                connection,
+                str(row["batch_id"]),
+                "job.state",
+                {"job_id": job_id, "state": "assembling", "stage": "assemble"},
+                job_id=job_id,
+            )
+            return True
+
+    def pause_v2_subtitle_execution(self, job_id: str) -> bool:
+        """Persist a subtitle Pause at an inference or mux work boundary."""
+        with self._tx() as (connection, _emitted):
+            row = connection.execute(
+                "SELECT state,stage,requested_action,batch_id FROM v2_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            if row["state"] != "assembling" or row["stage"] != "assemble" or row["requested_action"] != "pause":
+                return False
+            now = _now()
+            connection.execute(
+                "UPDATE v2_jobs SET state='paused',paused_from_state='assembling',requested_action=NULL,updated_at=? "
+                "WHERE job_id=?",
+                (now, job_id),
+            )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='paused',reason='paused_at_work_boundary' "
+                "WHERE job_id=? AND stage='assemble' AND attempt=1 AND state='running'",
+                (job_id,),
+            )
+            self._write_v2_manifest_item(connection, job_id, "paused")
+            self._v2_emit(
+                connection,
+                str(row["batch_id"]),
+                "job.state",
+                {"job_id": job_id, "state": "paused", "stage": "assemble", "reason": "paused_at_work_boundary"},
+                job_id=job_id,
+            )
+            return True
+
+    def commit_v2_subtitle_output(
+        self,
+        job_id: str,
+        *,
+        verification: dict[str, Any],
+        publish: Callable[[], None],
+    ) -> str:
+        """Atomically accept an already verified subtitle mux candidate and publish it.
+
+        The final same-volume link/replace runs inside the store transaction. A
+        concurrent Stop therefore either wins before publication or sees the
+        completed job after publication; it cannot leave a stopped job with an
+        output that the executor never committed.
+        """
+        if not isinstance(verification, dict) or not callable(publish):
+            raise ValidationFailure("Subtitle output verification is malformed")
+        checkpoint = _json(verification)
+        with self._tx() as (connection, _emitted):
+            row = connection.execute(
+                "SELECT state,stage,requested_action,batch_id,request_json,output_path FROM v2_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            if row["state"] in {"stopping", "cancelling", "stopped", "cancelled"}:
+                return "stopped"
+            if row["state"] != "assembling" or row["stage"] != "assemble":
+                return str(row["state"])
+            if row["requested_action"] == "pause":
+                return "pause"
+            if row["requested_action"] in {"stop", "cancel"}:
+                return "stopped"
+            request = json.loads(row["request_json"])
+            if request.get("mode") != "subtitle_only" or request.get("subtitle_action") != "generate":
+                raise ConflictError("The production subtitle executor only accepts generated subtitle-only jobs")
+            try:
+                verified_path = Path(str(verification.get("output_path"))).resolve(strict=False)
+                durable_path = Path(str(row["output_path"])).resolve(strict=False)
+            except (OSError, RuntimeError, ValueError):
+                raise ValidationFailure("Subtitle output verification path is invalid") from None
+            if verified_path != durable_path or verification.get("generated_subtitle_codec") not in {"mov_text", "subrip"}:
+                raise ValidationFailure("Subtitle output verification does not match the durable job")
+            assembly = connection.execute(
+                "SELECT state FROM v2_stage_runs WHERE job_id=? AND stage='assemble' AND attempt=1",
+                (job_id,),
+            ).fetchone()
+            output_verify = connection.execute(
+                "SELECT state FROM v2_stage_runs WHERE job_id=? AND stage='output_verify' AND attempt=1",
+                (job_id,),
+            ).fetchone()
+            if assembly is None or assembly["state"] != "running" or output_verify is None:
+                raise ConflictError("Subtitle output stages are not ready to commit")
+
+            # This is intentionally the final filesystem action inside the short
+            # transaction. The expensive generation and ffmpeg work already ran.
+            publish()
+            now = _now()
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='completed',finished_at=?,checkpoint_json=?,reason=NULL,error_json=NULL "
+                "WHERE job_id=? AND stage='assemble' AND attempt=1",
+                (now, checkpoint, job_id),
+            )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='completed',finished_at=?,checkpoint_json=?,reason=NULL,error_json=NULL "
+                "WHERE job_id=? AND stage='output_verify' AND attempt=1",
+                (now, checkpoint, job_id),
+            )
+            connection.execute(
+                "UPDATE v2_jobs SET state='completed',stage=NULL,requested_action=NULL,paused_from_state=NULL,"
+                "resume_eligible=0,updated_at=? WHERE job_id=?",
+                (now, job_id),
+            )
+            self._write_v2_manifest_item(connection, job_id, "completed")
+            batch_id = str(row["batch_id"])
+            self._refresh_v2_batch_state(connection, batch_id)
+            self._v2_emit(
+                connection,
+                batch_id,
+                "output_verification.result",
+                {"job_id": job_id, "verdict": "pass", **verification},
+                job_id=job_id,
+            )
+            self._v2_emit(
+                connection,
+                batch_id,
+                "job.state",
+                {"job_id": job_id, "state": "completed", "stage": None},
+                job_id=job_id,
+            )
+            batch = connection.execute("SELECT state,manifest_json FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone()
+            self._v2_emit(
+                connection,
+                batch_id,
+                "batch.snapshot",
+                {"batch_id": batch_id, "state": batch["state"], "manifest": json.loads(batch["manifest_json"]), "counts": self._v2_counts(json.loads(batch["manifest_json"]))},
+            )
+            return "completed"
+
+    def fail_v2_subtitle_execution(self, job_id: str, reason_code: str) -> dict[str, Any]:
+        """Persist failure from a real subtitle engine or mux operation."""
+        if not isinstance(reason_code, str) or not re.fullmatch(r"[a-z0-9_.-]{1,80}", reason_code):
+            reason_code = "subtitle_execution_failed"
+        error = {"code": reason_code, "message": "The standalone subtitle operation failed."}
+        with self._tx() as (connection, _emitted):
+            row = connection.execute("SELECT state,batch_id FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            if row["state"] != "assembling":
+                return self.get_v2_job(job_id)
+            now = _now()
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='failed',finished_at=?,reason=?,error_json=? "
+                "WHERE job_id=? AND stage='assemble' AND attempt=1 AND state IN ('queued','running','paused')",
+                (now, reason_code, _json(error), job_id),
+            )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='skipped',finished_at=?,reason='assembly_failed' "
+                "WHERE job_id=? AND stage='output_verify' AND attempt=1 AND state='queued'",
+                (now, job_id),
+            )
+            connection.execute(
+                "UPDATE v2_jobs SET state='failed',stage=NULL,requested_action=NULL,error_json=?,updated_at=? WHERE job_id=?",
+                (_json(error), now, job_id),
+            )
+            self._write_v2_manifest_item(connection, job_id, "failed", error)
+            batch_id = str(row["batch_id"])
+            self._refresh_v2_batch_state(connection, batch_id)
+            self._v2_emit(
+                connection,
+                batch_id,
+                "job.state",
+                {"job_id": job_id, "state": "failed", "reason": reason_code, "error": error},
+                job_id=job_id,
+            )
+        return self.get_v2_job(job_id)
+
+    def _refresh_v2_batch_state(self, connection: sqlite3.Connection, batch_id: str) -> tuple[str, dict[str, int]]:
+        row = connection.execute("SELECT manifest_json FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone()
+        if row is None:
+            raise NotFoundError("Batch not found")
+        manifest = json.loads(row["manifest_json"])
+        counts = self._v2_counts(manifest)
+        state = "queued"
+        if counts["queued"] == 0 and counts["active"] == 0:
+            if counts["completed"]:
+                state = "completed"
+            elif counts["failed"]:
+                state = "failed"
+            elif counts["cancelled"]:
+                state = "cancelled"
+            elif counts["stopped"]:
+                state = "stopped"
+            else:
+                state = "no_work"
+        connection.execute(
+            "UPDATE v2_batches SET state=?,counts_json=? WHERE batch_id=?",
+            (state, _json(counts), batch_id),
+        )
+        return state, counts
+
     def claim_v2_dispatch(
         self,
         job_id: str,

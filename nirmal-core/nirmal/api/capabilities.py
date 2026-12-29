@@ -315,7 +315,7 @@ def probe_capabilities() -> dict[str, Any]:
 
 
 def _pipeline_readiness() -> dict[str, Any]:
-    """Describe why the production API cannot execute a v2 job end to end.
+    """Describe which production v2 job operations have complete bindings.
 
     This is an architectural readiness report, not a claim that locally
     configured optional workers or weights are absent. The status for each
@@ -323,13 +323,14 @@ def _pipeline_readiness() -> dict[str, Any]:
     """
     components: dict[str, dict[str, Any]] = {
         "executor": {
-            "implemented": False,
-            "v2_bound": False,
-            "ready": False,
-            "reason_code": "v2_executor_unbound",
+            "implemented": True,
+            "v2_bound": True,
+            "ready": True,
+            "reason_code": "subtitle_only_executor",
             "reason": (
-                "The production API server constructs create_app without a V2Executor; "
-                "V2Executor is only a lifecycle protocol."
+                "A production v2 executor binds generated subtitle-only jobs to the pinned "
+                "local subtitle engine and verified subtitle muxer. It does not implement "
+                "restoration, upscale, or combined video jobs."
             ),
         },
         "scanner": {
@@ -367,13 +368,13 @@ def _pipeline_readiness() -> dict[str, Any]:
         },
         "subtitles": {
             "implemented": True,
-            "v2_bound": False,
+            "v2_bound": True,
             "ready": False,
-            "reason_code": "subtitle_worker_unbound",
+            "reason_code": "subtitle_runtime_and_checkpoint_required",
             "reason": (
-                "Per-selection subtitle checkpoint and runtime preflight exists, but no v2 "
-                "executor accepts subtitle jobs. Checkpoint and optional runtime availability "
-                "remain host-specific."
+                "Standalone subtitle-only jobs use the real v2 executor, but each selected "
+                "job still requires the pinned local checkpoint, compatible faster-whisper "
+                "runtime, media dependencies, and requested device to pass preflight."
             ),
         },
         "verifier": {
@@ -389,12 +390,13 @@ def _pipeline_readiness() -> dict[str, Any]:
         },
         "muxer": {
             "implemented": True,
-            "v2_bound": False,
+            "v2_bound": True,
             "ready": False,
-            "reason_code": "v1_assembly_binding_only",
+            "reason_code": "subtitle_mux_runtime_required",
             "reason": (
-                "Verified frame assembly is used by the v1 pipeline, but no v2 executor "
-                "connects completed v2 stage artifacts to final assembly."
+                "The v2 subtitle-only path uses the existing stream-copy muxer, which needs "
+                "FFmpeg and ffprobe on the host. Verified frame assembly for restoration and "
+                "upscale outputs is still not connected to a v2 executor."
             ),
         },
         "scheduler": {
@@ -421,17 +423,19 @@ def _pipeline_readiness() -> dict[str, Any]:
     }
     return {
         "available": False,
-        "reason_code": "v2_executor_unbound",
+        "reason_code": "v2_video_workers_unavailable",
         "reason": (
-            "Stage 1 detector scans run through the v1 job API. The production API does not "
-            "bind a V2Executor, so Stage 2 restoration, Stage 3 verification, Stage 4 assembly, "
-            "and upscaler workers are not connected to v2 jobs. v2 processing submissions are "
-            "rejected until those worker bindings and verified prerequisites are ready. Combined "
-            "modes restore_then_upscale and restore_then_upscale_and_subtitle are unavailable "
-            "until a v2 executor implements them. See components for the stage-specific blockers."
+            "Generated subtitle-only jobs have a production v2 executor binding and run only "
+            "when their selected local engine passes preflight. Video processing remains "
+            "unavailable: Stage 1 detector scans run through the v1 job API, and v2 processing "
+            "submissions are rejected for video jobs because restoration and verification do "
+            "not have complete verified v2 bindings and the upscaler registry has no verified "
+            "selectable model. Combined modes restore_then_upscale and "
+            "restore_then_upscale_and_subtitle remain unavailable. See components for the "
+            "stage-specific blockers."
         ),
         "components": components,
-        "blocking_components": list(components),
+        "blocking_components": [name for name, component in components.items() if not component["ready"]],
     }
 
 
