@@ -170,23 +170,28 @@ fn start_session(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    configure_hidden_process(&mut command);
-
-    let mut child = command.spawn().map_err(|_| {
-        "The Nirmal core could not start. Check the configured Python 3.12 environment and dependencies.".to_owned()
-    })?;
-
     #[cfg(windows)]
-    let job = match WindowsJob::assign(&child) {
-        Ok(job) => job,
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Windows could not attach the core process to its cleanup job.".to_owned());
-        }
+    let (mut child, job) = spawn_in_windows_job(&mut command, WINDOWS_CREATE_NO_WINDOW).map_err(
+        |error| {
+            if error.kind() == io::ErrorKind::Other {
+                "Windows could not attach the core process to its cleanup job.".to_owned()
+            } else {
+                "The Nirmal core could not start. Check the configured Python 3.12 environment and dependencies.".to_owned()
+            }
+        },
+    )?;
+
+    #[cfg(not(windows))]
+    let mut child = {
+        configure_hidden_process(&mut command);
+        command.spawn().map_err(|_| {
+            "The Nirmal core could not start. Check the configured Python 3.12 environment and dependencies.".to_owned()
+        })?
     };
 
     let Some(stdout) = child.stdout.take() else {
+        #[cfg(windows)]
+        drop(job);
         let _ = child.kill();
         let _ = child.wait();
         return Err("The core process did not expose startup output.".to_owned());
@@ -217,17 +222,23 @@ fn start_session(
     let ready = match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
         Ok(Ok(ready)) => ready,
         Ok(Err(message)) => {
+            #[cfg(windows)]
+            drop(job);
             let _ = child.kill();
             let _ = child.wait();
             return Err(message);
         }
         Err(_) => {
+            #[cfg(windows)]
+            drop(job);
             let _ = child.kill();
             let _ = child.wait();
             return Err("The core runtime did not become ready within 30 seconds.".to_owned());
         }
     };
     if !health_check(ready.port, &token) {
+        #[cfg(windows)]
+        drop(job);
         let _ = child.kill();
         let _ = child.wait();
         return Err(
@@ -807,30 +818,32 @@ fn run_command_with_timeout(
     command: &mut Command,
     timeout: Duration,
 ) -> io::Result<TimedCommandOutput> {
-    configure_hidden_process(command);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-
     #[cfg(windows)]
-    let mut job = Some(match WindowsJob::assign(&child) {
-        Ok(job) => job,
-        Err(()) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::other(
-                "could not attach subprocess to cleanup job",
-            ));
-        }
-    });
+    let (mut child, mut job) = {
+        let (child, job) = spawn_in_windows_job(command, WINDOWS_CREATE_NO_WINDOW)?;
+        (child, Some(job))
+    };
+    #[cfg(not(windows))]
+    let mut child = {
+        configure_hidden_process(command);
+        command.spawn()?
+    };
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("subprocess stdout was not captured"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("subprocess stderr was not captured"))?;
+    let Some(stdout) = child.stdout.take() else {
+        #[cfg(windows)]
+        drop(job.take());
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("subprocess stdout was not captured"));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        #[cfg(windows)]
+        drop(job.take());
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("subprocess stderr was not captured"));
+    };
     let stdout_reader = thread::spawn(move || read_capped_output(stdout));
     let stderr_reader = thread::spawn(move || read_capped_output(stderr));
 
@@ -840,15 +853,19 @@ fn run_command_with_timeout(
             Ok(Some(status)) => break (status, false),
             Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(25)),
             Ok(None) => {
+                // Terminate the entire job before waiting so descendants cannot linger
+                // or keep captured stdout/stderr pipes open.
+                #[cfg(windows)]
+                drop(job.take());
                 let _ = child.kill();
                 let status = child.wait()?;
                 break (status, true);
             }
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 #[cfg(windows)]
                 drop(job.take());
+                let _ = child.kill();
+                let _ = child.wait();
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
                 return Err(error);
@@ -916,14 +933,99 @@ fn is_packaged_environment_denied(name: &OsStr) -> bool {
             .any(|prefix| name.starts_with(prefix))
 }
 
+#[cfg(not(windows))]
 fn configure_hidden_process(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(WINDOWS_CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
     let _ = command;
+}
+
+#[cfg(windows)]
+fn spawn_in_windows_job(
+    command: &mut Command,
+    creation_flags: u32,
+) -> io::Result<(Child, WindowsJob)> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    // Spawn suspended so no user-mode code (such as a venv python.exe launcher shim
+    // or script) can execute or spawn descendants before AssignProcessToJobObject runs.
+    command.creation_flags(creation_flags | CREATE_SUSPENDED);
+    let mut child = command.spawn()?;
+    let job = match WindowsJob::assign(&child) {
+        Ok(job) => job,
+        Err(()) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(
+                "could not attach subprocess to cleanup job",
+            ));
+        }
+    };
+    if let Err(error) = resume_suspended_process(child.id()) {
+        drop(job);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok((child, job))
+}
+
+#[cfg(windows)]
+fn resume_suspended_process(pid: u32) -> io::Result<()> {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    // SAFETY: TH32CS_SNAPTHREAD ignores the process id and snapshots system threads.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: structure is zeroed and dwSize is set before Windows reads it.
+    let mut entry: THREADENTRY32 = unsafe { zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    let mut resumed = 0usize;
+    let mut first_error = None;
+
+    // SAFETY: snapshot is valid and entry.dwSize is initialized.
+    let mut ok = unsafe { Thread32First(snapshot, &mut entry) };
+    while ok != 0 {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: opening the thread belonging to the suspended child we just spawned.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if thread.is_null() {
+                first_error.get_or_insert_with(io::Error::last_os_error);
+            } else {
+                // SAFETY: thread is a valid handle opened with THREAD_SUSPEND_RESUME.
+                let prev_suspend_count = unsafe { ResumeThread(thread) };
+                // SAFETY: thread handle is owned by this scope and closed once.
+                unsafe { CloseHandle(thread) };
+                if prev_suspend_count == u32::MAX {
+                    first_error.get_or_insert_with(io::Error::last_os_error);
+                } else {
+                    resumed += 1;
+                }
+            }
+        }
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        // SAFETY: snapshot is valid and entry.dwSize is reset before each call.
+        ok = unsafe { Thread32Next(snapshot, &mut entry) };
+    }
+    // SAFETY: snapshot handle is owned by this scope and closed once.
+    unsafe { CloseHandle(snapshot) };
+
+    if resumed == 0 {
+        return Err(first_error.unwrap_or_else(|| {
+            io::Error::other("could not find primary thread of suspended subprocess")
+        }));
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn parse_python_version(output: &str) -> Option<(u32, u32, u32)> {
@@ -1006,8 +1108,12 @@ impl WindowsJob {
 impl Drop for WindowsJob {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: this instance owns the job handle and closes it once.
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+            // SAFETY: this instance owns the job handle; explicitly terminate all
+            // assigned processes before closing the kill-on-close handle once.
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
             self.0 = std::ptr::null_mut();
         }
     }
@@ -1225,6 +1331,139 @@ mod tests {
         if std::env::var_os("NIRMAL_TIMEOUT_CHILD").is_some() {
             thread::sleep(Duration::from_secs(5));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn timed_subprocess_kills_grandchild_process_tree_on_timeout() {
+        let marker_dir = TestStage::new();
+        fs::create_dir_all(&marker_dir.0).expect("create marker dir");
+        let pid_file = marker_dir.0.join("grandchild.pid");
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut command = Command::new(exe);
+        command.args([
+            "--exact",
+            "core_runtime::tests::grandchild_spawner_child_process",
+            "--nocapture",
+        ]);
+        command.env("NIRMAL_SPAWN_GRANDCHILD_CHILD", "1");
+        command.env("NIRMAL_GRANDCHILD_PID_FILE", &pid_file);
+
+        let started = std::time::Instant::now();
+        let result = run_command_with_timeout(&mut command, Duration::from_millis(1500))
+            .expect("grandchild spawner launches");
+        let elapsed = started.elapsed();
+
+        let grandchild_pid = fs::read_to_string(&pid_file)
+            .expect("grandchild PID marker should be written before timeout")
+            .trim()
+            .parse::<u32>()
+            .expect("grandchild PID marker should be a valid u32");
+        let _guard = GrandchildCleanupGuard(grandchild_pid);
+
+        assert!(result.timed_out, "expected child tree to hit timeout");
+        assert!(!result.status.success());
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "pipe-holding grandchild stalled timeout return for {elapsed:?}"
+        );
+        assert!(
+            wait_for_process_exit(grandchild_pid, Duration::from_secs(2)),
+            "grandchild process {grandchild_pid} survived parent job termination"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn grandchild_spawner_child_process() {
+        if std::env::var_os("NIRMAL_SPAWN_GRANDCHILD_CHILD").is_none() {
+            return;
+        }
+        let pid_file = std::env::var_os("NIRMAL_GRANDCHILD_PID_FILE")
+            .expect("grandchild PID marker env var is set");
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut grandchild = Command::new(exe)
+            .args([
+                "--exact",
+                "core_runtime::tests::grandchild_keeper_process",
+                "--nocapture",
+            ])
+            .env("NIRMAL_GRANDCHILD_KEEPER", "1")
+            .env("NIRMAL_GRANDCHILD_PID_FILE", pid_file)
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("grandchild process spawns");
+        let _ = grandchild.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn grandchild_keeper_process() {
+        if std::env::var_os("NIRMAL_GRANDCHILD_KEEPER").is_none() {
+            return;
+        }
+        let pid_file = std::env::var_os("NIRMAL_GRANDCHILD_PID_FILE")
+            .expect("grandchild PID marker env var is set");
+        let pid_path = PathBuf::from(pid_file);
+        fs::write(&pid_path, std::process::id().to_string()).expect("write grandchild PID");
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(windows)]
+    struct GrandchildCleanupGuard(u32);
+
+    #[cfg(windows)]
+    impl Drop for GrandchildCleanupGuard {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+            };
+
+            // SAFETY: best-effort cleanup if an assertion fails before job termination.
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, self.0) };
+            if !handle.is_null() {
+                unsafe {
+                    TerminateProcess(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+
+        const STILL_ACTIVE: u32 = 259;
+        const WAIT_OBJECT_0: u32 = 0;
+
+        // SAFETY: querying existence and exit status of the grandchild PID we recorded.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            return true;
+        }
+        let mut exit_code = STILL_ACTIVE;
+        let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        let exited = if queried != 0 && exit_code != STILL_ACTIVE {
+            true
+        } else {
+            let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            unsafe { WaitForSingleObject(handle, wait_ms) == WAIT_OBJECT_0 }
+        };
+        unsafe { CloseHandle(handle) };
+        exited
     }
 
     struct TestStage(PathBuf);
