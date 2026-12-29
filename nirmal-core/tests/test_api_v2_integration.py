@@ -17,6 +17,7 @@ There is no fake worker and no mocked inference:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -39,6 +40,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect
 
 from nirmal.core import ConflictError, JobStore, ValidationFailure
+from scripts import smoke_api_v2
 
 ROOT = Path(__file__).resolve().parents[2]
 NIRMAL_CORE = Path(__file__).resolve().parents[1]
@@ -138,7 +140,11 @@ class V2Server:
             assert str(uuid.UUID(self.session_id)) == self.session_id
             return self
         except BaseException:
-            self.stop(graceful=False)
+            try:
+                self.stop(graceful=False)
+            except BaseException:
+                # Cleanup must not replace the startup failure that caused it.
+                pass
             raise
 
     @property
@@ -161,44 +167,170 @@ class V2Server:
 
     def stop(self, *, graceful: bool = True) -> None:
         process = self.process
-        if process is not None and process.poll() is None:
-            if graceful:
+        try:
+            if process is not None:
                 try:
-                    httpx.post(
-                        f"{self.base_url}/api/v1/shutdown",
-                        headers=self.auth_headers,
-                        timeout=3,
-                        trust_env=False,
-                    )
-                except httpx.HTTPError:
-                    pass
-                try:
-                    process.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    pass
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-        for reader in self._readers:
-            reader.join(timeout=2)
-        if process is not None:
-            for stream in (process.stdout, process.stderr):
-                if stream is not None:
+                    running = process.poll() is None
+                except Exception:
+                    running = True
+                if running and graceful:
                     try:
-                        stream.close()
-                    except OSError:
+                        httpx.post(
+                            f"{self.base_url}/api/v1/shutdown",
+                            headers=self.auth_headers,
+                            timeout=3,
+                            trust_env=False,
+                        )
+                    except Exception:
                         pass
-        self._readers = []
+                    try:
+                        process.wait(timeout=8)
+                    except Exception:
+                        pass
+                    try:
+                        running = process.poll() is None
+                    except Exception:
+                        running = True
+                if running:
+                    try:
+                        process.terminate()
+                    except Exception:
+                        try:
+                            process.kill()
+                        except Exception:
+                            pass
+                    try:
+                        process.wait(timeout=5)
+                    except Exception:
+                        try:
+                            process.kill()
+                        except Exception:
+                            pass
+                        try:
+                            process.wait(timeout=5)
+                        except Exception:
+                            pass
+        finally:
+            for reader in self._readers:
+                # join() raises RuntimeError for a Thread whose start() failed.
+                if reader.ident is None:
+                    continue
+                try:
+                    reader.join(timeout=2)
+                except Exception:
+                    pass
+            if process is not None:
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+            self._readers = []
 
     def __enter__(self) -> "V2Server":
         return self.start()
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.stop()
+
+
+class _CleanupStream(io.StringIO):
+    def __init__(self, value: str = "", *, fail_close: bool = False) -> None:
+        super().__init__(value)
+        self.fail_close = fail_close
+        self.close_attempted = False
+
+    def close(self) -> None:
+        self.close_attempted = True
+        if self.fail_close:
+            raise OSError("stream close failed")
+        super().close()
+
+
+class _StartupFailureProcess:
+    def __init__(self) -> None:
+        self.stdout = _CleanupStream("NIRMAL_READY {\n")
+        self.stderr = _CleanupStream()
+
+    def poll(self) -> int:
+        return 0
+
+
+class _TerminateFailureProcess:
+    def __init__(self) -> None:
+        self.stdout = _CleanupStream(fail_close=True)
+        self.stderr = _CleanupStream()
+        self.returncode: int | None = None
+        self.terminate_calls = 0
+        self.kill_calls = 0
+        self.wait_calls = 0
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminate_calls += 1
+        raise OSError("terminate failed")
+
+    def kill(self) -> None:
+        self.kill_calls += 1
+        self.returncode = 0
+
+    def wait(self, *, timeout: float) -> int:
+        self.wait_calls += 1
+        return self.returncode or 0
+
+
+@pytest.mark.parametrize("server_cls", [V2Server, smoke_api_v2.V2Server], ids=["integration", "smoke"])
+def test_server_startup_error_survives_cleanup_failure(
+    server_cls: type[V2Server], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    process = _StartupFailureProcess()
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: process)
+    server = server_cls(tmp_path, token=TOKEN)
+    cleanup_calls: list[bool] = []
+
+    def fail_cleanup(*, graceful: bool = True) -> None:
+        cleanup_calls.append(graceful)
+        raise OSError("cleanup failed")
+
+    monkeypatch.setattr(server, "stop", fail_cleanup)
+    try:
+        with pytest.raises(json.JSONDecodeError):
+            server.start()
+    finally:
+        for reader in server._readers:
+            if reader.ident is not None:
+                reader.join(timeout=1)
+        process.stdout.close()
+        process.stderr.close()
+
+    assert cleanup_calls == [False]
+
+
+@pytest.mark.parametrize("server_cls", [V2Server, smoke_api_v2.V2Server], ids=["integration", "smoke"])
+def test_server_stop_survives_terminate_and_stream_close_failures(
+    server_cls: type[V2Server], tmp_path: Path
+) -> None:
+    server = server_cls(tmp_path, token=TOKEN)
+    process = _TerminateFailureProcess()
+    unstarted_reader = threading.Thread(target=lambda: None)
+    started_reader = threading.Thread(target=lambda: None)
+    started_reader.start()
+    server.process = process
+    server._readers = [unstarted_reader, started_reader]
+
+    server.stop(graceful=False)
+
+    assert process.terminate_calls == 1
+    assert process.kill_calls == 1
+    assert process.wait_calls >= 1
+    assert process.stdout.close_attempted
+    assert process.stderr.close_attempted
+    assert unstarted_reader.ident is None
+    assert not started_reader.is_alive()
+    assert server._readers == []
 
 
 def _write_ffv1_clip(path: Path, frame_count: int) -> None:

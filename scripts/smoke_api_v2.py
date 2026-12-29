@@ -406,7 +406,11 @@ class V2Server:
             self.session_id = str(self.ready["session_id"])
             return self
         except BaseException:
-            self.stop(graceful=False)
+            try:
+                self.stop(graceful=False)
+            except BaseException:
+                # Cleanup must not replace the startup failure that caused it.
+                pass
             raise
 
     @property
@@ -445,23 +449,48 @@ class V2Server:
 
     def _finish(self) -> None:
         process = self.process
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
-        for reader in self._readers:
-            reader.join(timeout=2)
-        self._readers = []
-        if process is not None:
-            for stream in (process.stdout, process.stderr):
-                if stream is not None and not stream.closed:
+        try:
+            if process is not None:
+                try:
+                    running = process.poll() is None
+                except Exception:
+                    running = True
+                if running:
                     try:
-                        stream.close()
-                    except OSError:
-                        pass
+                        process.terminate()
+                    except Exception:
+                        try:
+                            process.kill()
+                        except Exception:
+                            pass
+                    try:
+                        process.wait(timeout=5)
+                    except Exception:
+                        try:
+                            process.kill()
+                        except Exception:
+                            pass
+                        try:
+                            process.wait(timeout=5)
+                        except Exception:
+                            pass
+        finally:
+            for reader in self._readers:
+                # join() raises RuntimeError for a Thread whose start() failed.
+                if reader.ident is None:
+                    continue
+                try:
+                    reader.join(timeout=2)
+                except Exception:
+                    pass
+            self._readers = []
+            if process is not None:
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
 
     def shutdown(self) -> tuple[int | None, int | None, float]:
         started = time.monotonic()
@@ -489,8 +518,12 @@ class V2Server:
 
     def stop(self, *, graceful: bool = True) -> None:
         process = self.process
-        if process is not None and process.poll() is None:
-            if graceful:
+        try:
+            running = process is not None and process.poll() is None
+        except Exception:
+            running = True
+        try:
+            if process is not None and running and graceful:
                 try:
                     httpx.post(
                         f"{self.base_url}/api/v1/shutdown",
@@ -498,13 +531,14 @@ class V2Server:
                         timeout=3,
                         trust_env=False,
                     )
-                except httpx.HTTPError:
+                except Exception:
                     pass
                 try:
                     process.wait(timeout=8)
-                except subprocess.TimeoutExpired:
+                except Exception:
                     pass
-        self._finish()
+        finally:
+            self._finish()
 
 
 @contextmanager
