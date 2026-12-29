@@ -1,0 +1,238 @@
+<#
+.SYNOPSIS
+Stages a clean, allowlisted Nirmal Core source payload (no CUDA, no weights, no secrets).
+
+.DESCRIPTION
+Copies only the Python core package source, dependency metadata, legal notices, and
+bootstrap/smoke scripts into a clean staging directory. Never runs PyInstaller, never
+bundles CUDA DLLs, never copies .venv, __pycache__, model weights, media, or secrets.
+
+Optionally creates a portable core ZIP archive and SHA-256 manifest, and validates
+the staged output with packaging/validate_windows_assets.ps1.
+
+.EXAMPLE
+powershell -ExecutionPolicy Bypass -File packaging\stage_core_bundle.ps1 -CreateZip
+#>
+[CmdletBinding()]
+param(
+    [string]$OutputDir = '',
+    [switch]$CreateZip
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path -Parent $PSScriptRoot
+$coreDir = Join-Path $root 'nirmal-core'
+$validatorPath = Join-Path $PSScriptRoot 'validate_windows_assets.ps1'
+
+function Assert-NotReparsePoint {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to use reparse point/symlink for ${Label}: $Path"
+    }
+}
+
+$secretNamePattern = '(?i)(?:^\.env(?:\..*)?$|^\.(?:npmrc|pypirc|netrc)$|(?:^|[._-])(?:secret|secrets|credential|credentials|password|access[-_]?token|auth[-_]?token|refresh[-_]?token|client[-_]?secret|private[-_]?key|id_rsa|id_ed25519|id_ecdsa)(?:[._-]|$)|api[-_]?key|token)'
+
+if (-not (Test-Path -LiteralPath $coreDir -PathType Container)) {
+    throw "Missing nirmal-core directory: $coreDir"
+}
+Assert-NotReparsePoint -Path $coreDir -Label 'nirmal-core directory'
+
+if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    $stageBase = Join-Path $PSScriptRoot 'out'
+} elseif ([System.IO.Path]::IsPathRooted($OutputDir)) {
+    $stageBase = [System.IO.Path]::GetFullPath($OutputDir)
+} else {
+    $stageBase = [System.IO.Path]::GetFullPath((Join-Path $root $OutputDir))
+}
+
+if (Test-Path -LiteralPath $stageBase) {
+    Assert-NotReparsePoint -Path $stageBase -Label 'staging output base'
+}
+
+$stageDir = Join-Path $stageBase 'nirmal-core-stage'
+$initFile = Join-Path $coreDir 'nirmal\__init__.py'
+if (-not (Test-Path -LiteralPath $initFile -PathType Leaf)) {
+    throw "Missing nirmal package version file: $initFile"
+}
+$initText = [System.IO.File]::ReadAllText($initFile)
+$versionMatch = [regex]::Match($initText, '__version__\s*=\s*"([^"]+)"')
+if (-not $versionMatch.Success) {
+    throw "Could not parse __version__ from $initFile"
+}
+$coreVersion = $versionMatch.Groups[1].Value
+
+# Reset only the dedicated nirmal-core-stage subfolder (never delete arbitrary caller roots).
+if (Test-Path -LiteralPath $stageDir) {
+    Assert-NotReparsePoint -Path $stageDir -Label 'stage directory'
+    Remove-Item -LiteralPath $stageDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+# Allowlisted top-level core files
+$coreTarget = Join-Path $stageDir 'nirmal-core'
+$scriptsTarget = Join-Path $stageDir 'scripts'
+New-Item -ItemType Directory -Path $coreTarget -Force | Out-Null
+New-Item -ItemType Directory -Path $scriptsTarget -Force | Out-Null
+
+foreach ($name in @('pyproject.toml', 'uv.lock', 'README.md')) {
+    $src = Join-Path $coreDir $name
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+        throw "Required core metadata file missing: $src"
+    }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $coreTarget $name) -Force
+}
+
+foreach ($name in @('LICENSE', 'NOTICE.md')) {
+    $src = Join-Path $root $name
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+        throw "Required legal file missing: $src"
+    }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $stageDir $name) -Force
+}
+
+# Note: scripts/smoke_core.py (Stage 1) is intentionally excluded from the portable payload
+# because it is deprecated in favor of scripts/smoke_core_bootstrap.py.
+foreach ($name in @('setup_core.ps1', 'smoke_core_bootstrap.py')) {
+    $src = Join-Path $root (Join-Path 'scripts' $name)
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+        throw "Required bootstrap script missing: $src"
+    }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $scriptsTarget $name) -Force
+}
+
+# Allowlisted recursive copy of nirmal-core/nirmal (code + json/sql data only; skip bytecode/caches).
+$packageSrc = Join-Path $coreDir 'nirmal'
+if (-not (Test-Path -LiteralPath $packageSrc -PathType Container)) {
+    throw "Missing nirmal package directory: $packageSrc"
+}
+Assert-NotReparsePoint -Path $packageSrc -Label 'nirmal package directory'
+$packageDst = Join-Path $coreTarget 'nirmal'
+$packagePrefix = [System.IO.Path]::GetFullPath($packageSrc).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+$allowedPackageExtensions = @('.py', '.json', '.sql', '.md', '.txt')
+
+$copiedCount = 0
+$items = @(Get-ChildItem -LiteralPath $packageSrc -Recurse -Force -ErrorAction Stop)
+foreach ($item in $items) {
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to stage reparse point/symlink: $($item.FullName)"
+    }
+    $rel = [System.IO.Path]::GetFullPath($item.FullName).Substring($packagePrefix.Length)
+    $segments = @($rel -split '[\\/]')
+    $skip = $false
+    foreach ($seg in $segments) {
+        if ($seg -match '^(?i)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.venv|venv|models|weights)$') {
+            $skip = $true
+            break
+        }
+        if ($seg -match $secretNamePattern) {
+            throw "Refusing to stage secret or credential-like path: $rel"
+        }
+    }
+    if ($skip) {
+        continue
+    }
+    if ($item.PSIsContainer) {
+        continue
+    }
+    $ext = [System.IO.Path]::GetExtension($item.Name).ToLowerInvariant()
+    if ($allowedPackageExtensions -notcontains $ext) {
+        if ($ext -in @('.pyc', '.pyo', '.pyd')) {
+            continue
+        }
+        throw "Unexpected file extension in nirmal-core/nirmal package: $rel"
+    }
+    $destFile = Join-Path $packageDst $rel
+    $destParent = [System.IO.Path]::GetDirectoryName($destFile)
+    if (-not (Test-Path -LiteralPath $destParent -PathType Container)) {
+        New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+    }
+    Copy-Item -LiteralPath $item.FullName -Destination $destFile -Force
+    $copiedCount++
+}
+
+# Write truthful staging manifest (explicitly records what is NOT bundled).
+$manifestObj = [ordered]@{
+    schema_version = 1
+    artifact_kind = 'nirmal-core-source-stage'
+    core_version = $coreVersion
+    license = 'GPL-3.0-only'
+    python_requirement = '>=3.12 (3.12 verified)'
+    staged_package_files = $copiedCount
+    cuda_bundled = $false
+    weights_bundled = $false
+    pyinstaller_used = $false
+    python_runtime_bundled = $false
+    installer_produced = $false
+    note = 'Clean Python core source payload only. Requires an isolated Python 3.12 environment via scripts/setup_core.ps1; does not contain model weights, CUDA runtimes, or secrets.'
+}
+$manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) -replace "`r`n", "`n"
+[System.IO.File]::WriteAllText((Join-Path $stageDir 'stage-manifest.json'), $manifestJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+# Validate the staged directory immediately.
+& $validatorPath -Mode 'core-stage' -StagingDirectory $stageDir -ManifestPath (Join-Path $stageBase 'nirmal-core-stage.sha256')
+if ($LASTEXITCODE -ne 0) {
+    throw "Core stage validation failed (exit code $LASTEXITCODE)"
+}
+
+Write-Output ("Staged clean core payload: {0} ({1} package files)" -f $stageDir, $copiedCount)
+
+if ($CreateZip) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipDir = Join-Path $stageBase 'portable'
+    New-Item -ItemType Directory -Path $zipDir -Force | Out-Null
+    Assert-NotReparsePoint -Path $zipDir -Label 'portable ZIP output directory'
+    $zipPath = Join-Path $zipDir ("nirmal-core-portable-{0}.zip" -f $coreVersion)
+    if (Test-Path -LiteralPath $zipPath) {
+        Remove-Item -LiteralPath $zipPath -Force
+    }
+
+    $stagePrefix = [System.IO.Path]::GetFullPath($stageDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $stageFiles = @(Get-ChildItem -LiteralPath $stageDir -Recurse -File -Force | ForEach-Object {
+        $rel = [System.IO.Path]::GetFullPath($_.FullName).Substring($stagePrefix.Length).Replace('\', '/')
+        [pscustomobject]@{ FullPath = $_.FullName; EntryName = $rel }
+    })
+    [object[]]$sortedFiles = $stageFiles
+    [string[]]$sortKeys = @($sortedFiles | ForEach-Object { $_.EntryName })
+    [System.Array]::Sort($sortKeys, $sortedFiles, [System.StringComparer]::Ordinal)
+    $fixedTimestamp = New-Object System.DateTimeOffset(2026, 1, 1, 0, 0, 0, [System.TimeSpan]::Zero)
+
+    $zipStream = $null
+    $zipArchive = $null
+    try {
+        $zipStream = [System.IO.File]::Open($zipPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+        $zipArchive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+        foreach ($fileItem in $sortedFiles) {
+            $zipEntry = $zipArchive.CreateEntry($fileItem.EntryName, [System.IO.Compression.CompressionLevel]::Optimal)
+            $zipEntry.LastWriteTime = $fixedTimestamp
+            $entryStream = $null
+            $inputStream = $null
+            try {
+                $entryStream = $zipEntry.Open()
+                $inputStream = [System.IO.File]::OpenRead($fileItem.FullPath)
+                $inputStream.CopyTo($entryStream)
+            }
+            finally {
+                if ($null -ne $inputStream) { $inputStream.Dispose() }
+                if ($null -ne $entryStream) { $entryStream.Dispose() }
+            }
+        }
+    }
+    finally {
+        if ($null -ne $zipArchive) { $zipArchive.Dispose() }
+        if ($null -ne $zipStream) { $zipStream.Dispose() }
+    }
+
+    & $validatorPath -Mode 'release' -StagingDirectory $zipDir -ExpectedExtensions @('.zip') -ManifestPath (Join-Path $stageBase 'portable-core.sha256')
+    if ($LASTEXITCODE -ne 0) {
+        throw "Portable core ZIP validation failed (exit code $LASTEXITCODE)"
+    }
+    Write-Output ("Created portable core payload ZIP: {0}" -f $zipPath)
+}

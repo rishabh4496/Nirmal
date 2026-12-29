@@ -1,0 +1,2 @@
+# Staged packaging outputs and verification manifests (never commit binaries/archives)
+out/

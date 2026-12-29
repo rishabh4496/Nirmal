@@ -1,25 +1,124 @@
-# Packaging instructions
+# Windows Runtime Bootstrap & Packaging
 
-## Developer setup
+Updated: 2026-12-29 (NIR-007 verification pass)
 
-From the repository root, the existing core-only setup helper creates `.venv` and installs the editable `nirmal-core` package:
+## Packaging policy
+
+- **No CUDA via PyInstaller.** The Python core runs in an isolated Python 3.12 environment; optional GPU/AI stacks (`detect`, `video`, `upscale`, `cuda-windows`) are not bundled into the desktop app or PyInstaller archives.
+- **No model weights in assets.** Weights are never downloaded by packaging scripts or copied into staged outputs, ZIP archives, or Tauri bundles.
+- **No secrets or credentials in assets.** `.env*`, tokens, private keys, signing certificates, `.sqlite3` databases, caches, and media files are rejected by [`validate_windows_assets.ps1`](validate_windows_assets.ps1).
+- **Truthful build claims only.** Do not claim a Windows installer (`.msi` or NSIS setup `.exe`) exists unless `tauri build` actually produces it and it passes asset validation.
+
+## Tauri configuration
+
+- [`nirmal-studio/src-tauri/tauri.conf.json`](../nirmal-studio/src-tauri/tauri.conf.json) carries GPL-3.0-only bundle metadata (`license`, `licenseFile`, `publisher`, `copyright`, `category`, `shortDescription`, `longDescription`).
+- [`nirmal-studio/src-tauri/tauri.windows.conf.json`](../nirmal-studio/src-tauri/tauri.windows.conf.json) configures Windows targets (`["nsis", "msi"]`), `webviewInstallMode: { type: "downloadBootstrapper", silent: true }` (requires internet access if WebView2 Runtime is absent on the target machine), `allowDowngrades: false`, `nsis.installMode: "currentUser"`, and `wix.language: "en-US"`.
+- `bundle.resources` is intentionally **not** populated yet because `nirmal-studio/src-tauri/src/core_runtime.rs` currently resolves only `NIRMAL_CORE_DIR`, `project_root/nirmal-core`, or `current_dir/nirmal-core`, not Tauri's `resource_dir()`.
+
+## Commands
+
+### 1. Audit Windows prerequisites
 
 ```powershell
+powershell -ExecutionPolicy Bypass -File packaging\check_windows_prereqs.ps1
+```
+
+Pass `-Json` for machine-readable output, `-RequireBuildTools` to fail if compiler/CLI tools are missing, or `-RequireBundlers` to fail if NSIS/WiX are not preinstalled.
+
+### 2. Bootstrap and smoke-test the isolated Python 3.12 core
+
+```powershell
+# Default: creates/updates .venv with Stage 1 core dependencies only (no AI/CUDA stack)
 powershell -ExecutionPolicy Bypass -File scripts\setup_core.ps1
+
+# Isolated non-editable check with bootstrap smoke test
+powershell -ExecutionPolicy Bypass -File scripts\setup_core.ps1 -VenvDir <path> -Installer uv -NoEditable -RunSmoke
+
+# Verify an existing environment without modifying it
+powershell -ExecutionPolicy Bypass -File scripts\setup_core.ps1 -VenvDir <path> -NoEditable -VerifyOnly
 ```
 
-[`nirmal-core/README.md`](../nirmal-core/README.md) also documents a `uv sync --project nirmal-core --locked --extra detect --extra video --extra cuda-windows` command. This setup path requires `uv` to be installed.
+`setup_core.ps1` recommends `-Installer uv` and prefers `uv sync --locked --no-default-groups` when `uv` and `nirmal-core/uv.lock` are present. **Only the `uv` path is lockfile-pinned** (`nirmal-core/uv.lock` resolves 15 third-party core dependencies; 16 packages total including `nirmal-core`). The `pip install` fallback is **not** lockfile-pinned and emits a warning when used. It requires 64-bit Python 3.12 and verifies `import nirmal, nirmal.api.app, nirmal.api.server` (matching `core_runtime.rs`).
 
-## Build the core distribution
+> Note: `-RunSmoke` executes [`scripts/smoke_core_bootstrap.py`](../scripts/smoke_core_bootstrap.py) (`--expect-core-only`). The older Stage 1 [`scripts/smoke_core.py`](../scripts/smoke_core.py) is **deprecated** and excluded from the portable core payload because it expects a 4-key `NIRMAL_READY` payload without `protocol_versions: [1, 2]` and assumes queued placeholder jobs stay `queued` instead of being dispatched to the scan worker.
 
-With `uv` installed, build the source distribution and wheel from the repository root:
+### 3. Stage the clean core payload and optional portable ZIP
 
 ```powershell
-uv build --project nirmal-core
+powershell -ExecutionPolicy Bypass -File packaging\stage_core_bundle.ps1 -CreateZip
 ```
 
-BM-1's report in [`docs/stage1_runtime.md`](../docs/stage1_runtime.md) records that this command succeeded. It was not rerun for this documentation change.
+Outputs under `packaging\out\` (gitignored):
+- `nirmal-core-stage\` — allowlisted `nirmal-core/nirmal` package source (`.py`, `.json`, `.sql`, `.md`, `.txt` only), `pyproject.toml`, `uv.lock`, `README.md`, `LICENSE`, `NOTICE.md`, `scripts\setup_core.ps1`, `scripts\smoke_core_bootstrap.py`, and `stage-manifest.json` (deprecated `scripts\smoke_core.py` is excluded).
+- `portable\nirmal-core-portable-0.1.0.zip` — deterministic portable core **source payload** archive (normalized `/` entry names, ordinal entry sort, fixed `2026-01-01T00:00:00` timestamp; requires 64-bit Python 3.12 to bootstrap; not a standalone Windows installer).
+- `nirmal-core-stage.sha256` and `portable-core.sha256` — ordinal-sorted LF SHA-256 manifests.
 
-## Windows delivery status
+### 4. Validate release assets or staged payloads
 
-No Windows installer, Tauri bundle, or signed package exists yet. These instructions cover developer setup and building the Python core distribution only.
+```powershell
+# Release installers / ZIPs (fails on weights, CUDA DLLs, PyInstaller specs, secrets, debris, symlinks, >=2 GiB)
+powershell -ExecutionPolicy Bypass -File packaging\validate_windows_assets.ps1 -Mode release -StagingDirectory <dir> -ExpectedExtensions .exe,.msi -ManifestPath <manifest>
+
+# Staged core source payload
+powershell -ExecutionPolicy Bypass -File packaging\validate_windows_assets.ps1 -Mode core-stage -StagingDirectory packaging\out\nirmal-core-stage -ManifestPath packaging\out\nirmal-core-stage.sha256
+```
+
+### 5. Run combined packaging verification
+
+```powershell
+# Binary-only Tauri build check (no bundler download)
+powershell -ExecutionPolicy Bypass -File packaging\build_windows_check.ps1 -BootstrapCore -CoreVenvDir <tmp-venv> -NoEditable -RunSmoke -CreateCoreZip -TauriMode binary-only
+
+# Full installer build (requires preinstalled NSIS/WiX, or pass -AllowBundlerDownload to allow Tauri CLI to fetch them)
+powershell -ExecutionPolicy Bypass -File packaging\build_windows_check.ps1 -TauriMode installers -Bundles nsis,msi -AllowBundlerDownload
+```
+
+## Observed verification results (2026-12-29)
+
+### Toolchain detected (`check_windows_prereqs.ps1`)
+
+| Prerequisite | Status | Observed |
+| --- | --- | --- |
+| PowerShell | Present | `5.1.26100.10248` |
+| Python 3.12 | Present | `3.12.10` (`py -3.12`) |
+| `uv` | Present | `uv 0.14.0` |
+| Node.js / npm | Present | `v26.15.1` / `11.21.3` |
+| `rustc` / `cargo` | Present | `1.101.0` / `1.101.0` (`stable-x86_64-pc-windows-msvc`) |
+| MSVC Build Tools | Present | Visual Studio Build Tools 2019, 2022, 2026 |
+| WebView2 Runtime | Present | `159.0.4402.78` |
+| Global `cargo-tauri` | **Missing** | Not installed in `~/.cargo/bin` |
+| Local `@tauri-apps/cli` | Present | `tauri-cli 2.13.1` (`nirmal-studio\node_modules\.bin\tauri.cmd`) |
+| NSIS (`makensis.exe`) | **Not preinstalled** | Absent from PATH, Program Files, and `%LOCALAPPDATA%\tauri` |
+| WiX (`candle.exe`/`wix.exe`) | **Not preinstalled** | Absent from PATH, Program Files, and `%LOCALAPPDATA%\tauri` |
+| `signtool.exe` (x64) | Present | Windows SDK `10.0.26100.0` |
+| Signing env vars | **Not configured** | Neither `WINDOWS_CERTIFICATE_THUMBPRINT` nor `TAURI_SIGNING_PRIVATE_KEY` set |
+| `ffmpeg` / `ffprobe` | Present | Found on PATH (`D:\ffmpeg\bin`) |
+
+### Artifacts actually produced and verified
+
+- **Tauri release executable (binary-only, unsigned, `--no-bundle`):**
+  - `nirmal-studio\src-tauri\target\release\nirmal-studio.exe` (`9,036,288` bytes, SHA-256 `179cce62c3b87813b4ef888a32c860c99bd25cd35d903f12bab6735bee8b0de9`)
+  - Built via `nirmal-studio\node_modules\.bin\tauri.cmd build --ci --no-sign --no-bundle` (no installer produced).
+- **Portable core source payload ZIP (no CUDA, no weights, no Python runtime):**
+  - `packaging\out\portable\nirmal-core-portable-0.1.0.zip` (`396,972` bytes, deterministic SHA-256 `55bc1796887c3811723d436d4d1756fea35a653e11ba0099cac0015413e77806`)
+  - Staged `70` files (`62` package files; deprecated `smoke_core.py` excluded) with `/` separators and fixed `2026-01-01T00:00:00` ZIP entry timestamps; verified identical SHA-256 across two consecutive runs and passed `validate_windows_assets.ps1` in both `core-stage` and `release` modes.
+- **Isolated bootstrap checks:**
+  - `setup_core.ps1 -Installer uv -NoEditable -RunSmoke` from repo into temp venv: `15 passed, 0 failed` (`torch` and `tensorrt` confirmed absent).
+  - Extracted `nirmal-core-portable-0.1.0.zip` bootstrap + `smoke_core_bootstrap.py --expect-core-only`: `15 passed, 0 failed`.
+- **Negative asset-validator checks:**
+  - Confirmed rejection of `.safetensors`, `cudart64_12.dll`, `c10_cuda.dll`, `cupti64_2024.dll`, `nvToolsExt64_1.dll`, `nccl.dll`, `nvcuda.dll`, `onnxruntime_providers_cuda.dll`, `nirmal.spec`, `.env`, `hf_token.txt`, `apikey.txt`, `mytoken.txt`, `.npmrc`, `.pypirc`, `.netrc`, `id_ecdsa`, `.mp4`, `__pycache__`, empty `.exe`, unexpected `.txt` in release mode, missing expected `.msi`, root directory reparse points, and malicious ZIP entries (Zip Slip `../evil.txt`, rooted `/etc/passwd`, drive-qualified `C:\Windows\evil.txt`, Unix symlink mode, empty file, nested `inner.zip`, `cudnn64_9.dll`, `c10_cuda.dll`, and `.dll`/`.so`/`.pyd` inside core portable ZIPs).
+
+### Windows installer status
+
+**No `.msi` installer, NSIS setup `.exe`, or signed release package has been produced yet.**
+
+## Release blockers
+
+1. **Bundler prerequisites not preinstalled:** Global `cargo-tauri` is absent (only local `@tauri-apps/cli` 2.13.1 is installed), and neither NSIS (`makensis.exe`) nor WiX Toolset (`candle.exe` / `wix.exe`) is preinstalled locally.
+2. **No code-signing certificate configured:** Builds run with `--no-sign`; signed release distribution requires a Windows code-signing certificate and configured signing environment.
+3. **Rust runtime does not resolve packaged core resources:** `nirmal-studio/src-tauri/src/core_runtime.rs` resolves `NIRMAL_CORE_DIR`, `CARGO_MANIFEST_DIR/../../nirmal-core`, or `current_dir/nirmal-core` — it does not yet locate a Tauri-bundled `resource_dir()` core payload or trigger first-run Python 3.12 environment bootstrap.
+4. **Python 3.12 runtime is not bundled:** The portable core ZIP requires 64-bit Python 3.12 to be installed on the target machine and internet access (or a wheelhouse) to install the 15 third-party core dependencies resolved in `uv.lock` (16 packages total including `nirmal-core`).
+5. **Single-drive Windows machines fail `resolve_temp_root()`:** In `nirmal-core/nirmal/core/paths.py`, `resolve_temp_root()` dynamically selects the non-system fixed local drive with the most free space and appends `NirmalTemp` — on single-drive (system-drive-only) Windows machines it raises `PrerequisiteUnavailableError` (out of scope for NIR-007 packaging edits).
+6. **WebView2 bootstrapper & clean-machine install untested:** `tauri.windows.conf.json` uses `downloadBootstrapper` (requires internet access if WebView2 Runtime is absent on the target machine), and no clean-machine install/uninstall test has run yet.
+7. **Deprecated Stage 1 `scripts/smoke_core.py`:** Expects the pre-Stage-2 `NIRMAL_READY` schema and assumes queued placeholder jobs remain `queued`; it is excluded from the portable core payload in favor of `scripts/smoke_core_bootstrap.py`.
+8. **Core processing/model readiness remains gated:** Per `BACKLOG.md`, `processing_workers_ready` is false and no verified selectable upscaler model artifact is registered.

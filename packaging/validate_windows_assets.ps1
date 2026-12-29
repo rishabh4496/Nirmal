@@ -1,0 +1,316 @@
+<#
+.SYNOPSIS
+Validates staged Nirmal Windows release assets or core payloads for safety and cleanliness.
+
+.DESCRIPTION
+Fails closed if any path contains:
+- symbolic links / reparse points
+- empty files or files >= 2 GiB
+- secrets, tokens, keys, certificates, or .env files
+- model weights (.safetensors, .pt, .pth, .onnx, .engine, .ckpt, .gguf, etc.)
+- video/media files (.mp4, .mkv, .mov, .avi, .webm, .ts, etc.)
+- CUDA/PyInstaller bundling artifacts (cudart*.dll, cublas*.dll, cudnn*.dll, nvinfer*.dll, torch_cuda*.dll, c10_cuda*.dll, cupti*.dll, nvToolsExt*.dll, nccl*.dll, nvcuda.dll, onnxruntime_providers_cuda.dll, *.spec)
+- cache/venv/build debris (__pycache__, .venv, .git, node_modules, *.pyc, *.log, *.sqlite3)
+- Zip Slip paths, Unix symlink entries, nested ZIP archives, cumulative ZIP size >= 2 GiB, and .dll/.pyd/.so inside core portable ZIPs
+
+In `release` mode, only `.exe`, `.msi`, and `.zip` files are permitted and every
+extension in `-ExpectedExtensions` must be present. ZIP contents are inspected recursively.
+In `core-stage` mode, clean Python core source/metadata/notice/script files are permitted.
+
+.EXAMPLE
+powershell -ExecutionPolicy Bypass -File packaging\validate_windows_assets.ps1 -Mode release -StagingDirectory nirmal-studio\src-tauri\target\release\bundle -ExpectedExtensions .exe,.msi -ManifestPath packaging\out\release.sha256
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('release', 'core-stage')]
+    [string]$Mode = 'release',
+
+    [Parameter(Mandatory = $true)]
+    [ValidateNotNullOrEmpty()]
+    [string]$StagingDirectory,
+
+    [string]$ManifestPath = '',
+
+    [string[]]$ExpectedExtensions = @('.exe', '.msi', '.zip')
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+function Get-AssetIssue {
+    param(
+        [Parameter(Mandatory = $true)][string]$RelativePath,
+        [Parameter(Mandatory = $true)][string]$FileName,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Extension
+    )
+
+    $segments = @($RelativePath -split '[\\/]')
+    $debrisPattern = '(?i)^(?:\.git|\.venv|venv|env|node_modules|target|dist|build|obj|temp|tmp|cache|\.cache|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.tox|coverage|models|weights)$'
+    $secretNamePattern = '(?i)(?:^\.env(?:\..*)?$|^\.(?:npmrc|pypirc|netrc)$|(?:^|[._-])(?:secret|secrets|credential|credentials|password|access[-_]?token|auth[-_]?token|refresh[-_]?token|client[-_]?secret|private[-_]?key|id_rsa|id_ed25519|id_ecdsa)(?:[._-]|$)|api[-_]?key|token)'
+    $cudaPyInstallerPattern = '(?i)(?:^(?:cudart|cublas|cublaslt|cudnn|cufft|curand|cusolver|cusparse|nvrtc|nvjitlink|nvinfer|torch_cuda|c10_cuda|cupti|nvToolsExt|nccl|nvcuda|onnxruntime_providers_cuda|libcuda).*\.dll$|.*\.spec$|^pyinstaller)'
+
+    foreach ($segment in $segments) {
+        if ($segment -match $debrisPattern) {
+            return "forbidden directory/debris path: $RelativePath"
+        }
+        if ($segment -match $secretNamePattern) {
+            return "secret or credential-like path: $RelativePath"
+        }
+    }
+
+    if ($FileName -match $cudaPyInstallerPattern) {
+        return "forbidden CUDA or PyInstaller bundling artifact: $RelativePath"
+    }
+
+    $modelExtensions = @('.safetensors', '.pt', '.pth', '.ckpt', '.onnx', '.gguf', '.ggml', '.tflite', '.pb', '.model', '.weights', '.engine', '.plan', '.h5', '.hdf5', '.ep')
+    $videoExtensions = @('.mp4', '.mkv', '.mov', '.avi', '.webm', '.wmv', '.mpeg', '.mpg', '.m4v', '.flv', '.ts', '.mts', '.m2ts', '.mxf', '.3gp', '.3g2')
+    $secretExtensions = @('.pem', '.key', '.p12', '.pfx', '.jks', '.keystore')
+    $debrisExtensions = @('.tmp', '.temp', '.bak', '.old', '.log', '.dmp', '.pyc', '.pyo', '.pyd', '.pdb', '.obj', '.ilk', '.exp', '.idb', '.pch', '.sqlite3', '.db')
+
+    if ($modelExtensions -contains $Extension) {
+        return "model weight artifact: $RelativePath"
+    }
+    if ($videoExtensions -contains $Extension) {
+        return "video/media file: $RelativePath"
+    }
+    if ($secretExtensions -contains $Extension) {
+        return "secret or signing credential file: $RelativePath"
+    }
+    if ($debrisExtensions -contains $Extension) {
+        return "temporary, bytecode, database, or build debris file: $RelativePath"
+    }
+
+    return $null
+}
+
+function Get-ZipEntryIssue {
+    param(
+        [Parameter(Mandatory = $true)][string]$ArchivePath,
+        [string]$ValidationMode = 'release'
+    )
+    $archive = $null
+    try {
+        $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+        $archiveName = [System.IO.Path]::GetFileName($ArchivePath)
+        $isCorePortable = ($archiveName -match '(?i)^nirmal-core-portable-.*\.zip$') -or (
+            $null -ne ($archive.Entries | Where-Object {
+                ($_.FullName -split '[\\/]')[-1] -eq 'stage-manifest.json'
+            } | Select-Object -First 1)
+        )
+        [int64]$totalUncompressedBytes = 0
+        foreach ($entry in $archive.Entries) {
+            $rawName = $entry.FullName
+            if ($rawName -match '^[/\\]' -or $rawName -match '^[A-Za-z]:' -or $rawName -match '^\\\\') {
+                return "ZIP contains rooted path (Zip Slip): $rawName"
+            }
+            $entryPath = $rawName.Replace('/', '\')
+            $segments = @($entryPath -split '[\\/]')
+            if ($segments -contains '..') {
+                return "ZIP contains parent-directory traversal (Zip Slip): $rawName"
+            }
+            $unixMode = (([int64]$entry.ExternalAttributes -band 0xFFFFFFFFL) -shr 16) -band 0xF000
+            if ($unixMode -eq 0xA000) {
+                return "ZIP contains symbolic link entry: $rawName"
+            }
+
+            $isDirEntry = $rawName.EndsWith('/') -or $rawName.EndsWith('\')
+            $trimmedPath = $entryPath.TrimEnd('\')
+            $leafName = if ($isDirEntry) {
+                if ([string]::IsNullOrEmpty($trimmedPath)) { '' } else { @($trimmedPath -split '\\')[-1] }
+            } else {
+                @($entryPath -split '\\')[-1]
+            }
+            if ([string]::IsNullOrEmpty($leafName)) {
+                if ($isDirEntry) {
+                    continue
+                }
+                return "ZIP contains entry with empty file name: $rawName"
+            }
+
+            $entryExt = if ($isDirEntry) { '' } else { [System.IO.Path]::GetExtension($leafName).ToLowerInvariant() }
+            $issue = Get-AssetIssue -RelativePath $trimmedPath -FileName $leafName -Extension $entryExt
+            if ($null -ne $issue) {
+                return "ZIP contains $issue"
+            }
+            if ($isDirEntry) {
+                continue
+            }
+
+            if ($entryExt -eq '.zip') {
+                return "ZIP contains nested ZIP archive: $rawName"
+            }
+            if ($isCorePortable -and @('.dll', '.pyd', '.so') -contains $entryExt) {
+                return "Core portable ZIP contains native binary library ($entryExt): $rawName"
+            }
+            if ($entry.Length -eq 0) {
+                if (-not ($ValidationMode -eq 'core-stage' -and $leafName -eq '__init__.py')) {
+                    return "ZIP contains empty file: $rawName"
+                }
+            }
+            if ($entry.Length -ge 2147483648) {
+                return "ZIP contains a file at or above 2 GiB: $entryPath"
+            }
+            $totalUncompressedBytes += [int64]$entry.Length
+            if ($totalUncompressedBytes -ge 2147483648) {
+                return "ZIP cumulative uncompressed size is at or above 2 GiB"
+            }
+        }
+    }
+    finally {
+        if ($null -ne $archive) {
+            $archive.Dispose()
+        }
+    }
+    return $null
+}
+
+try {
+    $stageItem = Get-Item -LiteralPath $StagingDirectory -Force -ErrorAction Stop
+    if (-not $stageItem.PSIsContainer) {
+        throw "Staging path is not a directory: $StagingDirectory"
+    }
+    if (($stageItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Staging directory must not be a symbolic link or reparse point: $StagingDirectory"
+    }
+    $stageRoot = [System.IO.Path]::GetFullPath($stageItem.FullName).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    $stagePrefix = $stageRoot + [System.IO.Path]::DirectorySeparatorChar
+
+    $manifestFullPath = $null
+    if (-not [string]::IsNullOrWhiteSpace($ManifestPath)) {
+        $manifestFullPath = [System.IO.Path]::GetFullPath($ManifestPath)
+        $manifestParent = [System.IO.Path]::GetDirectoryName($manifestFullPath)
+        if (-not (Test-Path -LiteralPath $manifestParent -PathType Container)) {
+            throw "Manifest parent directory does not exist: $manifestParent"
+        }
+        if (Test-Path -LiteralPath $manifestFullPath -PathType Container) {
+            throw "Manifest path is a directory: $manifestFullPath"
+        }
+        if ($Mode -eq 'release' -and @('.exe', '.msi', '.zip') -contains [System.IO.Path]::GetExtension($manifestFullPath).ToLowerInvariant()) {
+            throw 'Manifest path must not use a release asset extension (.exe, .msi, or .zip).'
+        }
+        if (Test-Path -LiteralPath $manifestFullPath) {
+            $manifestItem = Get-Item -LiteralPath $manifestFullPath -Force
+            if (($manifestItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Manifest output must not be a symbolic link or reparse point: $manifestFullPath"
+            }
+        }
+    }
+
+    $expected = @()
+    if ($Mode -eq 'release') {
+        foreach ($rawExt in $ExpectedExtensions) {
+            foreach ($extension in ($rawExt -split ',')) {
+                $normalized = $extension.ToLowerInvariant().Trim()
+                if ([string]::IsNullOrWhiteSpace($normalized)) {
+                    continue
+                }
+                if (-not $normalized.StartsWith('.')) {
+                    $normalized = ".$normalized"
+                }
+                if (@('.exe', '.msi', '.zip') -notcontains $normalized) {
+                    throw "Unsupported expected extension '$extension'. Choose from .exe, .msi, and .zip."
+                }
+                if ($expected -notcontains $normalized) {
+                    $expected += $normalized
+                }
+            }
+        }
+        if ($expected.Count -eq 0) {
+            throw 'At least one expected extension is required in release mode.'
+        }
+    }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $allowedCoreStageNames = @('LICENSE', 'NOTICE.md', 'README.md', 'pyproject.toml', 'uv.lock', 'setup_core.ps1', 'smoke_core_bootstrap.py', 'smoke_core.py', 'stage-manifest.json')
+    $allowedCoreStageExts = @('.py', '.json', '.sql', '.toml', '.lock', '.md', '.txt', '.ps1')
+
+    $entries = @(Get-ChildItem -LiteralPath $stageRoot -Force -Recurse -ErrorAction Stop)
+    $validatedFiles = @()
+    foreach ($entry in $entries) {
+        $entryFullPath = [System.IO.Path]::GetFullPath($entry.FullName)
+        if ($null -ne $manifestFullPath -and [string]::Equals($entryFullPath, $manifestFullPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        $rel = $entryFullPath.Substring($stagePrefix.Length)
+        $relDisplay = $rel.Replace('\', '/')
+
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Symbolic links and other reparse points are not allowed: $relDisplay"
+        }
+
+        $ext = [System.IO.Path]::GetExtension($entry.Name).ToLowerInvariant()
+        $issue = Get-AssetIssue -RelativePath $relDisplay -FileName $entry.Name -Extension $ext
+        if ($null -ne $issue) {
+            throw $issue
+        }
+        if ($entry.PSIsContainer) {
+            continue
+        }
+        if ($entry.Length -eq 0) {
+            # Empty __init__.py files are valid in Python packages.
+            if (-not ($Mode -eq 'core-stage' -and $entry.Name -eq '__init__.py')) {
+                throw "Empty file is not allowed: $relDisplay"
+            }
+        }
+        if ($entry.Length -ge 2147483648) {
+            throw "File is at or above GitHub's 2 GiB asset limit: $relDisplay"
+        }
+
+        if ($Mode -eq 'release') {
+            if (@('.exe', '.msi', '.zip') -notcontains $ext) {
+                throw "Unexpected file '$relDisplay' in release mode. Only .exe, .msi, and .zip are allowed."
+            }
+            if ($ext -eq '.zip') {
+                $zipIssue = Get-ZipEntryIssue -ArchivePath $entryFullPath -ValidationMode $Mode
+                if ($null -ne $zipIssue) {
+                    throw "${relDisplay}: $zipIssue"
+                }
+            }
+        } else {
+            if ($allowedCoreStageExts -notcontains $ext -and $allowedCoreStageNames -notcontains $entry.Name) {
+                throw "Unexpected file '$relDisplay' in core-stage mode."
+            }
+        }
+
+        $validatedFiles += [pscustomobject]@{
+            FullPath = $entryFullPath
+            RelativePath = $relDisplay
+            Extension = $ext
+        }
+    }
+
+    if ($Mode -eq 'release') {
+        foreach ($extension in $expected) {
+            if (-not ($validatedFiles | Where-Object { $_.Extension -eq $extension })) {
+                throw "Expected release artifact missing: no $extension file found under '$stageRoot'."
+            }
+        }
+    } else {
+        foreach ($required in @('LICENSE', 'NOTICE.md', 'stage-manifest.json', 'nirmal-core/pyproject.toml', 'nirmal-core/nirmal/api/server.py', 'scripts/setup_core.ps1', 'scripts/smoke_core_bootstrap.py')) {
+            if (-not ($validatedFiles | Where-Object { $_.RelativePath -eq $required })) {
+                throw "Required core-stage file missing: $required"
+            }
+        }
+    }
+
+    if ($null -ne $manifestFullPath) {
+        $sortedFiles = [object[]]$validatedFiles
+        $sortKeys = [string[]]@($sortedFiles | ForEach-Object { $_.RelativePath })
+        [System.Array]::Sort($sortKeys, $sortedFiles, [System.StringComparer]::Ordinal)
+        $manifestLines = @("# SHA-256 manifest for validated Nirmal Windows assets (mode=$Mode)")
+        foreach ($item in $sortedFiles) {
+            $hash = (Get-FileHash -LiteralPath $item.FullPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $manifestLines += "$hash  $($item.RelativePath)"
+        }
+        $manifestText = ($manifestLines -join "`n") + "`n"
+        [System.IO.File]::WriteAllText($manifestFullPath, $manifestText, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Output ("SHA-256 manifest: {0}" -f $manifestFullPath)
+    }
+
+    Write-Output ("Validated {0} file(s) in {1} mode under {2}" -f $validatedFiles.Count, $Mode, $stageRoot)
+    exit 0
+}
+catch {
+    [Console]::Error.WriteLine("Windows asset validation failed: {0}" -f $_.Exception.Message)
+    exit 1
+}

@@ -27,6 +27,13 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Nirmal Contributors",
+    "copyright": "Copyright (c) 2026 Nirmal Contributors",
+    "license": "GPL-3.0-only",
+    "licenseFile": "../../LICENSE",
+    "category": "Video",
+    "shortDescription": "Local-first video restoration and upscaling workstation",
+    "longDescription": "Nirmal Studio is a local-first desktop shell for the isolated Python 3.12 Nirmal Core service. Model weights, CUDA runtimes, and user credentials are never bundled.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
