@@ -4,17 +4,79 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import threading
 from pathlib import Path
 from typing import Any
 
-from nirmal.core import JobState, JobStore
+from nirmal.core import EventType, JobState, JobStore, Stage, StageRunState
+from nirmal.engines.ltx_worker import LtxWorkerClient, LtxWorkerConfig
+from nirmal.restore import RestoreConfig, restore_manifest
 from nirmal.scanner import RfdetrDetector, run_scan_stage
 from nirmal.scanner.stage import ScanStageCancelled, ScanStagePaused
+from nirmal.restore.types import ManifestRestoreResult, RestoreCheckpoint
 
 
 logger = logging.getLogger(__name__)
+
+
+class RestoreStagePaused(RuntimeError):
+    """Internal control signal raised when restore reaches a pause boundary."""
+
+
+class RestoreStageCancelled(RuntimeError):
+    """Internal control signal raised when restore reaches a cancel boundary."""
+
+
+def _restore_worker(settings: dict[str, Any]) -> LtxWorkerClient:
+    """Build the opt-in isolated LTX worker from local, explicit configuration."""
+    python_executable = os.environ.get("NIRMAL_LTX_WORKER_PYTHON")
+    model_id = settings.get("model_id")
+    # The release contract in ltx_env currently documents this exact model/version
+    # pairing. Other registered model IDs remain unavailable until their weights
+    # layout and adapter contract are verified.
+    weights_version = "ltx-v1.2" if model_id == "kiyo-ltx-v1.2" else None
+    weights_root = settings.get("weights_root")
+    raw_lora_paths = settings.get("lora_paths")
+    supported_adapters = not isinstance(raw_lora_paths, list) or len(raw_lora_paths) <= 1
+    enabled = bool(
+        python_executable
+        and weights_version
+        and supported_adapters
+        and isinstance(weights_root, str)
+        and weights_root
+    )
+    return LtxWorkerClient(
+        LtxWorkerConfig(
+            enabled=enabled,
+            python_executable=python_executable,
+            weights_root=weights_root if isinstance(weights_root, str) else None,
+            weights_version=weights_version or "ltx-v1.2",
+        )
+    )
+
+
+def _restore_config(settings: dict[str, Any]) -> RestoreConfig:
+    raw_lora_paths = settings.get("lora_paths")
+    adapter_path = raw_lora_paths[0] if isinstance(raw_lora_paths, list) and len(raw_lora_paths) == 1 else None
+    strength = settings.get("ltx_strength", 1.05)
+    window_frames = settings.get("ltx_window_frames", 96)
+    overlap_frames = settings.get("ltx_overlap_frames", 12)
+    return RestoreConfig(
+        strength=float(strength) if isinstance(strength, (int, float)) and not isinstance(strength, bool) else 1.05,
+        window_frames=window_frames if isinstance(window_frames, int) and not isinstance(window_frames, bool) else 96,
+        seam_overlap_frames=overlap_frames if isinstance(overlap_frames, int) and not isinstance(overlap_frames, bool) else 12,
+        adapter_path=adapter_path,
+    )
+
+
+def _span_status_counts(result: ManifestRestoreResult) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for span_result in result.span_results:
+        key = span_result.status.value
+        counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 class GpuWorkGate:
@@ -110,11 +172,7 @@ def _resolve_scan_device(settings: dict[str, Any]) -> str:
 
 
 class ScanJobDispatcher:
-    """Run one verified detector scan at a time without blocking the ASGI loop.
-
-    This dispatcher deliberately implements Stage 1 only. A completed scan stays
-    in the ``scanning`` job state until the restore pipeline is available.
-    """
+    """Run durable scan and restoration stages without blocking the ASGI loop."""
 
     def __init__(self, store: JobStore, *, journal_root: str | Path, gpu_gate: GpuWorkGate | None = None) -> None:
         self._store = store
@@ -173,6 +231,9 @@ class ScanJobDispatcher:
                 if snapshot.state is JobState.CANCELLING:
                     await asyncio.to_thread(self._store.finish_cancel, job_id)
                     return
+                if snapshot.state is JobState.RESTORING:
+                    await self._run_restore_stage(job_id)
+                    return
                 if snapshot.state is JobState.QUEUED:
                     snapshot = await asyncio.to_thread(self._store.transition_job, job_id, JobState.PROBING)
                 if snapshot.state not in {JobState.PROBING, JobState.SCANNING}:
@@ -224,6 +285,7 @@ class ScanJobDispatcher:
                     journal_path=journal_path,
                     **options,
                 )
+                await self._run_restore_stage(job_id)
             except (ScanStagePaused, ScanStageCancelled):
                 return
             except Exception as exc:
@@ -260,6 +322,295 @@ class ScanJobDispatcher:
                     logger.error("Could not persist scan worker failure for job %s", job_id)
             finally:
                 self._gpu_gate.release(reservation_owner)
+
+    async def _run_restore_stage(self, job_id: str) -> None:
+        """Run Stage 2, persist each safe checkpoint, and stop at Stage 3."""
+        snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+        if snapshot.state is JobState.SCANNING:
+            scan_checkpoint = await asyncio.to_thread(
+                self._store.latest_checkpoint, job_id, Stage.SCAN
+            )
+            if not isinstance(scan_checkpoint, dict) or scan_checkpoint.get("complete") is not True:
+                raise RuntimeError("completed Stage 1 scan checkpoint is required before restoration")
+            snapshot = await asyncio.to_thread(
+                self._store.transition_job,
+                job_id,
+                JobState.RESTORING,
+                reason="scan_completed",
+            )
+        if snapshot.state is not JobState.RESTORING:
+            return
+
+        settings = snapshot.request.get("settings")
+        if not isinstance(settings, dict):
+            await self._fail_restore(job_id, "restore_configuration_invalid")
+            return
+
+        attempt = 1
+        try:
+            stage = await asyncio.to_thread(self._store.start_stage, job_id, Stage.RESTORE, attempt)
+        except Exception as exc:
+            logger.warning("Restore stage could not start for job %s (%s)", job_id, type(exc).__name__)
+            await self._fail_restore(job_id, "restore_stage_start_failed", attempt=attempt)
+            return
+        if stage.state is StageRunState.COMPLETED:
+            await self._advance_after_restore(job_id)
+            return
+        if stage.state is StageRunState.FAILED:
+            await self._fail_restore(job_id, "restore_stage_previously_failed")
+            return
+        if stage.state is StageRunState.PAUSED:
+            # request_resume normally moves this back to RUNNING before dispatch.
+            return
+
+        try:
+            manifest = await asyncio.to_thread(self._store.get_spans, job_id)
+            source_path = snapshot.request.get("input")
+            if not isinstance(source_path, str) or not source_path:
+                raise ValueError("restore source is missing")
+            if settings.get("full_frame") is True:
+                raise ValueError("full-frame restoration is unavailable in this worker contract")
+            worker = _restore_worker(settings)
+            config = _restore_config(settings)
+        except Exception as exc:
+            logger.warning("Restore stage configuration is unavailable for job %s (%s)", job_id, type(exc).__name__)
+            await self._fail_restore(job_id, "restore_configuration_unavailable", attempt=attempt)
+            return
+        cancel_event = threading.Event()
+
+        def control_check() -> bool:
+            current = self._store.get_job(job_id)
+            if current.state in {JobState.CANCELLING, JobState.CANCELLED} or current.requested_action == "cancel":
+                cancel_event.set()
+                return True
+            if current.state is JobState.PAUSED or current.requested_action == "pause":
+                if current.state is not JobState.PAUSED:
+                    try:
+                        self._store.acknowledge_pause(job_id)
+                    except Exception:
+                        latest = self._store.get_job(job_id)
+                        if latest.state not in {JobState.PAUSED, JobState.CANCELLING, JobState.CANCELLED}:
+                            raise
+                cancel_event.set()
+                return True
+            if self._closing:
+                cancel_event.set()
+                try:
+                    self._store.request_cancel(job_id)
+                except Exception:
+                    pass
+                return True
+            return False
+
+        def checkpoint(checkpoint: RestoreCheckpoint) -> None:
+            progress: dict[str, Any] = {
+                "phase": checkpoint.phase,
+                "span_id": checkpoint.span_id,
+                "window_index": checkpoint.window_index,
+                "window_count": checkpoint.window_count,
+                "last_completed_frame": checkpoint.last_completed_frame,
+            }
+            if checkpoint.status is not None:
+                progress["status"] = checkpoint.status.value
+            durable = {
+                "checkpoint_version": 1,
+                "progress": progress,
+                "span_id": checkpoint.span_id,
+                "window_index": checkpoint.window_index,
+                "last_completed_frame": checkpoint.last_completed_frame,
+                "phase": checkpoint.phase,
+            }
+            if checkpoint.worker_request_id is not None:
+                durable["worker_request_id"] = checkpoint.worker_request_id
+            if checkpoint.worker_output_sha256 is not None:
+                durable["worker_output_sha256"] = checkpoint.worker_output_sha256
+            if checkpoint.crop_rect is not None:
+                durable["crop_rect"] = list(checkpoint.crop_rect.as_tuple())
+            self._store.checkpoint_stage(
+                job_id,
+                Stage.RESTORE,
+                attempt,
+                durable,
+                emit_event=False,
+            )
+            self._store.append_event(job_id, EventType.RESTORE_PROGRESS, progress)
+            if control_check():
+                current = self._store.get_job(job_id)
+                if current.state is JobState.PAUSED:
+                    raise RestoreStagePaused("restoration paused at a durable window boundary")
+                raise RestoreStageCancelled("restoration cancelled at a durable window boundary")
+
+        monitor = asyncio.create_task(
+            self._watch_restore_controls(job_id, cancel_event),
+            name=f"nirmal-restore-controls-{job_id}",
+        )
+        try:
+            result = await asyncio.to_thread(
+                restore_manifest,
+                manifest=manifest,
+                source_path=source_path,
+                worker=worker,
+                config=config,
+                frame_sink=None,
+                cancel_event=cancel_event,
+                cancel_check=control_check,
+                checkpoint_callback=checkpoint,
+            )
+        except RestoreStagePaused:
+            cancel_event.set()
+            return
+        except RestoreStageCancelled:
+            cancel_event.set()
+            await self._finish_restore_cancel(job_id, attempt, "restore_cancelled")
+            return
+        except Exception as exc:
+            logger.warning("Restore worker failed for job %s (%s)", job_id, type(exc).__name__)
+            await self._fail_restore(job_id, "restore_stage_failed", attempt=attempt)
+            return
+        finally:
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+
+        current = await asyncio.to_thread(self._store.get_job, job_id)
+        if current.state is JobState.PAUSED:
+            return
+        if current.state is JobState.CANCELLING or result.status == "cancelled":
+            await self._finish_restore_cancel(job_id, attempt, "restore_cancelled")
+            return
+        if current.state is not JobState.RESTORING:
+            return
+        if current.requested_action == "pause":
+            try:
+                await asyncio.to_thread(self._store.acknowledge_pause, job_id)
+            except Exception:
+                latest = await asyncio.to_thread(self._store.get_job, job_id)
+                if latest.state is JobState.PAUSED:
+                    return
+            else:
+                return
+        if current.requested_action == "cancel":
+            await self._finish_restore_cancel(job_id, attempt, "restore_cancelled")
+            return
+        checkpoint_payload = {
+            "checkpoint_version": 1,
+            "complete": result.status == "completed",
+            "status": result.status,
+            "span_count": len(result.span_results),
+            "total_inference_calls": result.total_inference_calls,
+            "span_status_counts": _span_status_counts(result),
+        }
+        if result.status != "completed":
+            error_code = result.error_code or "restore_unavailable"
+            message = (
+                "The isolated LTX worker or required local weights are unavailable."
+                if result.status == "unavailable"
+                else "The restoration stage did not produce a complete result."
+            )
+            await asyncio.to_thread(
+                self._store.finish_stage,
+                job_id,
+                Stage.RESTORE,
+                attempt,
+                StageRunState.FAILED,
+                checkpoint_payload,
+                {"code": error_code, "message": message, "retryable": result.status == "unavailable", "details": {}},
+            )
+            await asyncio.to_thread(
+                self._store.fail_job,
+                job_id,
+                {"code": error_code, "message": message, "retryable": result.status == "unavailable", "details": {}},
+            )
+            return
+
+        await asyncio.to_thread(
+            self._store.finish_stage,
+            job_id,
+            Stage.RESTORE,
+            attempt,
+            StageRunState.COMPLETED,
+            checkpoint_payload,
+        )
+        await self._advance_after_restore(job_id)
+
+    async def _watch_restore_controls(self, job_id: str, cancel_event: threading.Event) -> None:
+        """Propagate durable API controls to the active isolated restoration call."""
+        while not self._closing:
+            snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+            if snapshot.state in {JobState.CANCELLING, JobState.CANCELLED}:
+                cancel_event.set()
+                return
+            if snapshot.state is JobState.PAUSED:
+                cancel_event.set()
+                return
+            if snapshot.requested_action == "pause":
+                try:
+                    await asyncio.to_thread(self._store.acknowledge_pause, job_id)
+                finally:
+                    cancel_event.set()
+                return
+            if snapshot.requested_action == "cancel":
+                cancel_event.set()
+                return
+            await asyncio.sleep(0.05)
+        cancel_event.set()
+
+    async def _finish_restore_cancel(self, job_id: str, attempt: int, code: str) -> None:
+        snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+        if snapshot.state is JobState.PAUSED:
+            return
+        if snapshot.state is JobState.CANCELLING:
+            try:
+                await asyncio.to_thread(
+                    self._store.finish_stage,
+                    job_id,
+                    Stage.RESTORE,
+                    attempt,
+                    StageRunState.FAILED,
+                    error={"code": code, "message": "Restoration was cancelled by the user.", "retryable": False, "details": {}},
+                )
+            except Exception:
+                logger.debug("Could not finalize cancelled restore stage for job %s", job_id)
+            await asyncio.to_thread(self._store.finish_cancel, job_id)
+
+    async def _fail_restore(self, job_id: str, code: str, *, attempt: int = 1) -> None:
+        snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+        if snapshot.state is JobState.CANCELLING:
+            await asyncio.to_thread(self._store.finish_cancel, job_id)
+            return
+        if snapshot.state is JobState.PAUSED:
+            return
+        message = "The restoration stage could not start with the configured source and worker settings."
+        try:
+            stage = await asyncio.to_thread(self._store.start_stage, job_id, Stage.RESTORE, attempt)
+            if stage.state not in {StageRunState.COMPLETED, StageRunState.FAILED, StageRunState.PAUSED}:
+                await asyncio.to_thread(
+                    self._store.finish_stage,
+                    job_id,
+                    Stage.RESTORE,
+                    attempt,
+                    StageRunState.FAILED,
+                    error={"code": code, "message": message, "retryable": False, "details": {}},
+                )
+        except Exception:
+            logger.debug("Could not finalize failed restore stage for job %s", job_id)
+        if snapshot.state in {JobState.RESTORING, JobState.SCANNING}:
+            await asyncio.to_thread(
+                self._store.fail_job,
+                job_id,
+                {"code": code, "message": message, "retryable": False, "details": {}},
+            )
+
+    async def _advance_after_restore(self, job_id: str) -> None:
+        snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+        if snapshot.state is JobState.RESTORING:
+            # Stage 3 is intentionally a separate gate. Until a verifier is wired,
+            # this is the truthful next state and no output is published here.
+            await asyncio.to_thread(
+                self._store.transition_job,
+                job_id,
+                JobState.VERIFYING,
+                reason="restore_completed",
+            )
 
     async def _wait_for_gpu_reservation(self, job_id: str, owner: str) -> bool:
         """Wait without blocking a worker thread, honoring durable user controls."""
