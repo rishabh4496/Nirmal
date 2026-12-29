@@ -8,7 +8,9 @@ They do NOT constitute hardware verification passes on physical GPUs.
 from __future__ import annotations
 
 from collections import namedtuple
+import ctypes
 import math
+import os
 import subprocess
 import threading
 import time
@@ -20,6 +22,7 @@ from nirmal.scheduler import (
     DEFAULT_VRAM_CAP_RATIO,
     LOW_RAM_THRESHOLD_BYTES,
     LOW_VRAM_THRESHOLD_BYTES,
+    DispatchError,
     GpuDevice,
     GpuDispatcher,
     GpuTask,
@@ -37,6 +40,8 @@ from nirmal.scheduler import (
     probe_gpu_topology,
     select_temp_drive,
 )
+from nirmal.scheduler import storage as storage_mod
+from nirmal.scheduler import topology as topology_mod
 
 GiB = 1024**3
 MiB = 1024**2
@@ -509,3 +514,346 @@ def test_unit_assess_resource_pressure_flags_low_free_ram_and_vram() -> None:
     )
     assert verdict.under_pressure is True
     assert len(verdict.reasons) == 3
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for NIR-011 review findings
+# ---------------------------------------------------------------------------
+
+
+def test_unit_dispatcher_probe_exception_isolates_failure_and_keeps_worker_alive() -> None:
+    g0 = _gpu(0, "GPU-4070", cuda_ordinal=0)
+
+    def flaky_probe(device: GpuDevice, task: GpuTask) -> PressureAssessment:
+        if task.task_id == "t1":
+            raise RuntimeError("nvidia-smi transient crash")
+        return PressureAssessment(
+            under_pressure=False,
+            reasons=(),
+            host_memory=_healthy_ram(),
+            vram_free_bytes=device.vram_free_bytes,
+            vram_usable_bytes=None,
+        )
+
+    executed: list[str] = []
+    dispatcher = GpuDispatcher(
+        [g0],
+        lambda d, t, c: (executed.append(t.task_id) or "ok"),
+        pressure_probe=flaky_probe,
+    )
+    res = dispatcher.run_batch([GpuTask("t1"), GpuTask("t2")])
+    assert res.all_workers_stopped is True
+    assert res.results["t1"].status == "failed"
+    assert res.results["t1"].error == "Pressure probe RuntimeError: nvidia-smi transient crash"
+    assert res.results["t2"].status == "completed"
+    assert res.results["t2"].value == "ok"
+    assert executed == ["t2"]
+    assert res.device_stats[0].tasks_failed == 1
+    assert res.device_stats[0].tasks_completed == 1
+    assert res.device_stats[0].tasks_pressure_timeout == 0
+
+
+def test_unit_dispatcher_vram_free_provider_refreshes_live_vram() -> None:
+    g0 = _gpu(0, "GPU-4070", total_mib=12288, free_mib=10000, cuda_ordinal=0)
+    readings = iter([2 * GiB, 2 * GiB, 10 * GiB])  # first two too low for 3 GiB task, third recovers
+    call_count = 0
+
+    def live_vram(device: GpuDevice) -> int | None:
+        nonlocal call_count
+        call_count += 1
+        return next(readings, 10 * GiB)
+
+    dispatcher = GpuDispatcher(
+        [g0],
+        lambda d, t, c: "done",
+        host_memory_provider=lambda: _healthy_ram(),
+        vram_free_provider=live_vram,
+        backpressure_poll_seconds=0.02,
+        backpressure_timeout_seconds=1.0,
+    )
+    res = dispatcher.run_batch([GpuTask("live-check", required_vram_bytes=3 * GiB)])
+    assert call_count == 3
+    assert res.results["live-check"].status == "completed"
+    assert res.results["live-check"].backpressure_seconds > 0
+    assert res.device_stats[0].backpressure_waits == 1
+
+    # Returning None from vram_free_provider fails conservative for VRAM-requiring tasks.
+    d_none = GpuDispatcher(
+        [g0],
+        lambda d, t, c: "never",
+        host_memory_provider=lambda: _healthy_ram(),
+        vram_free_provider=lambda device: None,
+        backpressure_poll_seconds=0.01,
+        backpressure_timeout_seconds=0.03,
+    )
+    res_none = d_none.run_batch([GpuTask("missing-vram", required_vram_bytes=1 * GiB)])
+    assert res_none.results["missing-vram"].status == "pressure_timeout"
+    assert "GPU VRAM telemetry unavailable." in (res_none.results["missing-vram"].error or "")
+    assert res_none.device_stats[0].tasks_pressure_timeout == 1
+    assert res_none.device_stats[0].tasks_failed == 0
+
+
+def test_unit_dispatcher_assigned_load_transfers_on_steal_and_resets_to_zero() -> None:
+    g_big = _gpu(0, "GPU-4070", total_mib=12288, free_mib=12000, cuda_ordinal=0)
+    g_small = _gpu(1, "GPU-3060", total_mib=6144, free_mib=5900, cuda_ordinal=1)
+
+    dispatcher = GpuDispatcher(
+        [g_big, g_small],
+        lambda d, t, c: d.uuid,
+        host_memory_provider=lambda: _healthy_ram(),
+        enable_work_stealing=True,
+    )
+    slot_big = dispatcher._slots[0]
+    slot_small = dispatcher._slots[1]
+
+    # t1 pins big; t2 goes to small (load 0); t3 goes to big (1/w_big < 1/w_small).
+    assert dispatcher.submit(GpuTask("t1", pinned_device_uuid="GPU-4070")) == "GPU-4070"
+    assert dispatcher.submit(GpuTask("t2", required_vram_bytes=512 * MiB)) == "GPU-3060"
+    assert dispatcher.submit(GpuTask("t3", required_vram_bytes=512 * MiB)) == "GPU-4070"
+    assert slot_big.assigned_load == pytest.approx(2.0 / slot_big.weight)
+    assert slot_small.assigned_load == pytest.approx(1.0 / slot_small.weight)
+
+    # Complete t2 on slot_small manually, then verify slot_small steals t3 from slot_big.
+    with dispatcher._lock:
+        own_picked = dispatcher._pop_next_locked(slot_small)
+        assert own_picked is not None and own_picked[0].task.task_id == "t2"
+        slot_small.assigned_load = max(0.0, slot_small.assigned_load - (1.0 / slot_small.weight))
+        picked = dispatcher._pop_next_locked(slot_small)
+    assert picked is not None
+    item, owner = picked
+    assert item.task.task_id == "t3"
+    assert owner == "GPU-4070"
+    assert slot_big.assigned_load == pytest.approx(1.0 / slot_big.weight)
+    assert slot_small.assigned_load == pytest.approx(1.0 / slot_small.weight)
+
+    # Put t3 back and verify full execution drains assigned_load back to 0.0 on both slots.
+    with dispatcher._lock:
+        slot_small.queue.append(item)
+        dispatcher._queued_count += 1
+    dispatcher.start()
+    res = dispatcher.drain(timeout=5.0)
+    assert res.all_workers_stopped is True
+    assert slot_big.assigned_load == pytest.approx(0.0)
+    assert slot_small.assigned_load == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"backpressure_poll_seconds": 0.0},
+        {"backpressure_poll_seconds": -0.1},
+        {"backpressure_poll_seconds": float("nan")},
+        {"backpressure_poll_seconds": float("inf")},
+        {"backpressure_poll_seconds": True},
+        {"backpressure_timeout_seconds": -0.1},
+        {"backpressure_timeout_seconds": float("nan")},
+        {"backpressure_timeout_seconds": float("inf")},
+        {"backpressure_timeout_seconds": True},
+        {"max_ram_load_percent": -1.0},
+        {"max_ram_load_percent": 100.1},
+        {"max_ram_load_percent": float("nan")},
+        {"max_ram_load_percent": float("inf")},
+        {"max_ram_load_percent": True},
+    ],
+)
+def test_unit_dispatcher_rejects_invalid_float_parameters(kwargs: dict) -> None:
+    g0 = _gpu(0, "GPU-4070", cuda_ordinal=0)
+    with pytest.raises(ValueError):
+        GpuDispatcher([g0], lambda d, t, c: "ok", **kwargs)
+
+
+@pytest.mark.parametrize("bad_pct", [-0.1, 100.1, float("nan"), float("inf"), float("-inf"), True])
+def test_unit_resources_reject_invalid_max_ram_load_percent(bad_pct: float) -> None:
+    g0 = _gpu(0, "GPU-4070", cuda_ordinal=0)
+    with pytest.raises(ValueError):
+        evaluate_streaming_guard(g0, _healthy_ram(), max_ram_load_percent=bad_pct)
+    with pytest.raises(ValueError):
+        assess_resource_pressure(
+            host_memory=_healthy_ram(),
+            vram_total_bytes=12 * GiB,
+            vram_free_bytes=10 * GiB,
+            max_ram_load_percent=bad_pct,
+        )
+
+
+def test_unit_assess_resource_pressure_fails_conservative_on_missing_vram() -> None:
+    verdict_missing_free = assess_resource_pressure(
+        host_memory=_healthy_ram(),
+        vram_total_bytes=12 * GiB,
+        vram_free_bytes=None,
+        required_vram_bytes=1 * GiB,
+    )
+    assert verdict_missing_free.under_pressure is True
+    assert "GPU VRAM telemetry unavailable." in verdict_missing_free.reasons
+
+    verdict_missing_total = assess_resource_pressure(
+        host_memory=_healthy_ram(),
+        vram_total_bytes=None,
+        vram_free_bytes=8 * GiB,
+        required_vram_bytes=1 * GiB,
+    )
+    assert verdict_missing_total.under_pressure is True
+    assert "GPU VRAM telemetry unavailable." in verdict_missing_total.reasons
+
+    # Zero required VRAM does not fail on missing VRAM telemetry.
+    verdict_zero = assess_resource_pressure(
+        host_memory=_healthy_ram(),
+        vram_total_bytes=None,
+        vram_free_bytes=None,
+        required_vram_bytes=0,
+    )
+    assert verdict_zero.under_pressure is False
+    assert verdict_zero.reasons == ()
+
+
+def test_unit_dispatcher_run_batch_prevalidates_and_guards_unstarted_drain() -> None:
+    g0 = _gpu(0, "GPU-4070", total_mib=12288, free_mib=10000, cuda_ordinal=0)
+    dispatcher = GpuDispatcher([g0], lambda d, t, c: "ok", host_memory_provider=lambda: _healthy_ram())
+
+    with pytest.raises(InsufficientVramError):
+        dispatcher.run_batch([
+            GpuTask("valid-first", required_vram_bytes=1 * GiB),
+            GpuTask("too-big-second", required_vram_bytes=11 * GiB),
+        ])
+    # First task must NOT have been left queued or recorded.
+    assert dispatcher._queued_count == 0
+    assert dispatcher._seen_task_ids == set()
+
+    # Empty drain/shutdown before start succeeds cleanly.
+    empty_res = GpuDispatcher([g0], lambda d, t, c: "ok").drain(timeout=0.5)
+    assert empty_res.all_workers_stopped is True
+
+    # Non-empty drain or shutdown(cancel_queued=False) before start raises DispatchError.
+    dispatcher.submit(GpuTask("orphan-risk"))
+    with pytest.raises(DispatchError):
+        dispatcher.drain(timeout=0.5)
+    with pytest.raises(DispatchError):
+        dispatcher.shutdown(cancel_queued=False, timeout=0.5)
+    # Explicit cancel shutdown still cleans up safely.
+    cancelled_res = dispatcher.shutdown(cancel_queued=True, timeout=0.5)
+    assert cancelled_res.results["orphan-risk"].status == "cancelled"
+
+
+def test_unit_dispatcher_pressure_timeout_uses_dedicated_counter() -> None:
+    g0 = _gpu(0, "GPU-4070", cuda_ordinal=0)
+    dispatcher = GpuDispatcher(
+        [g0],
+        lambda d, t, c: "never",
+        pressure_probe=lambda d, t: PressureAssessment(
+            under_pressure=True,
+            reasons=("RAM exhausted",),
+            host_memory=None,
+            vram_free_bytes=d.vram_free_bytes,
+            vram_usable_bytes=None,
+        ),
+        backpressure_poll_seconds=0.01,
+        backpressure_timeout_seconds=0.03,
+    )
+    res = dispatcher.run_batch([GpuTask("bp-timeout")])
+    assert res.results["bp-timeout"].status == "pressure_timeout"
+    assert res.device_stats[0].tasks_pressure_timeout == 1
+    assert res.device_stats[0].tasks_failed == 0
+
+
+@pytest.mark.parametrize("bad_val", ["nan", "NaN", "inf", "-inf", "Infinity"])
+def test_unit_topology_rejects_non_finite_numeric_fields(bad_val: str) -> None:
+    csv_out = f"0, GPU-bad-float, Sim GPU, 8.9, {bad_val}, 8000, 1000, 621.47, {bad_val}\n"
+    topo = probe_gpu_topology(
+        which=lambda _: "nvidia-smi",
+        command_runner=lambda cmd, timeout: _completed(csv_out),
+    )
+    assert topo.device_count == 1
+    dev = topo.devices[0]
+    assert dev.vram_total_bytes is None
+    assert dev.temperature_c is None
+    assert dev.available_for_dispatch is False
+    assert topology_mod._optional_int(bad_val) is None
+    assert topology_mod._optional_float(bad_val) is None
+
+
+def test_unit_topology_reports_stdout_on_error_malformed_rows_and_utf8_encoding(monkeypatch) -> None:
+    err_topo = probe_gpu_topology(
+        which=lambda _: "nvidia-smi",
+        command_runner=lambda cmd, timeout: _completed("NVIDIA-SMI has failed", stderr="", returncode=9),
+    )
+    assert err_topo.probe_available is False
+    assert err_topo.probe_reason == "NVIDIA-SMI has failed"
+
+    mixed_csv = (
+        "corrupt-row-without-enough-fields\n"
+        "not-an-int, GPU-bad, BadIdx, 8.9, 12288, 10000, 2288, 621.47, 45\n"
+        "0, GPU-good-1, Sim RTX 4070, 8.9, 12288, 10000, 2288, 621.47, 45\n"
+    )
+    mixed_topo = probe_gpu_topology(
+        which=lambda _: "nvidia-smi",
+        command_runner=lambda cmd, timeout: _completed(mixed_csv),
+    )
+    assert mixed_topo.device_count == 1
+    assert mixed_topo.probe_reason is not None
+    assert "Dropped 2 malformed" in mixed_topo.probe_reason
+
+    captured: dict = {}
+
+    def fake_run(command, **kwargs):
+        captured.update(kwargs)
+        return _completed("")
+
+    monkeypatch.setattr(topology_mod.subprocess, "run", fake_run)
+    topology_mod._default_run(["nvidia-smi"], 1.0)
+    assert captured["encoding"] == "utf-8"
+    assert captured["errors"] == "replace"
+
+
+def test_unit_storage_relative_path_unc_normalization_tiebreak_and_zero_mask(monkeypatch, tmp_path) -> None:
+    assert storage_mod._normalize_windows_drive(r"\\server\share\dir") == r"\\SERVER\SHARE"
+    assert storage_mod._normalize_windows_drive("d:\\data") == "D:"
+    assert storage_mod._normalize_windows_drive("e") == "E:"
+
+    # Equal free bytes: earliest drive letter (D:) must beat later letter (Z:).
+    volumes = ("C:", [("Z:", "Z:\\", 3), ("D:", "D:\\", 3)])
+    sel = select_temp_drive(
+        min_free_bytes=1 * GiB,
+        volumes_provider=lambda: volumes,
+        disk_usage_fn=lambda p: _DiskUsage(total=100 * GiB, used=50 * GiB, free=50 * GiB),
+    )
+    assert sel.selected_drive == "D:"
+
+    if os.name == "nt":
+        # Relative path under SystemDrive must resolve and classify is_system_drive=True.
+        sys_drive = storage_mod._normalize_windows_drive(os.environ.get("SystemDrive", "C:"))
+        monkeypatch.chdir(f"{sys_drive}\\")
+        rel_report = check_path_free_space(
+            "relative_nirmal_check",
+            min_free_bytes=1024,
+            disk_usage_fn=lambda p: _DiskUsage(total=100 * GiB, used=50 * GiB, free=50 * GiB),
+        )
+        assert rel_report.drive == sys_drive
+        assert rel_report.is_system_drive is True
+
+        # UNC path check with stubbed disk_usage_fn.
+        unc_report = check_path_free_space(
+            r"\\server\share\nirmal_temp",
+            min_free_bytes=1024,
+            disk_usage_fn=lambda p: _DiskUsage(total=100 * GiB, used=50 * GiB, free=50 * GiB),
+        )
+        assert unc_report.drive == r"\\SERVER\SHARE"
+        assert unc_report.is_system_drive is False
+
+        # GetLogicalDrives returning 0 raises OSError (wrapped as InsufficientDiskSpaceError).
+        class FakeKernel32:
+            class _GetLogicalDrives:
+                argtypes = None
+                restype = None
+
+                def __call__(self):
+                    return 0
+
+            def __init__(self):
+                self.GetLogicalDrives = self._GetLogicalDrives()
+                self.GetDriveTypeW = self._GetLogicalDrives()
+
+        fake_k32 = FakeKernel32()
+        monkeypatch.setattr(storage_mod.ctypes, "WinDLL", lambda name, use_last_error=True: fake_k32)
+        with pytest.raises(OSError, match="GetLogicalDrives failed"):
+            storage_mod._list_windows_volumes()
+        assert fake_k32.GetLogicalDrives.restype is ctypes.c_uint32

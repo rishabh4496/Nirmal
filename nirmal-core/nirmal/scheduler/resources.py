@@ -39,6 +39,17 @@ def _validate_cap_ratio(cap_ratio: float) -> float:
     return float(cap_ratio)
 
 
+def _validate_max_ram_load_percent(value: float) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not (0.0 <= float(value) <= 100.0)
+    ):
+        raise ValueError("max_ram_load_percent must be a finite number in [0.0, 100.0]")
+    return float(value)
+
+
 @dataclass(frozen=True)
 class HostMemorySnapshot:
     """Observed host physical RAM snapshot."""
@@ -118,7 +129,11 @@ def probe_host_memory() -> HostMemorySnapshot:
         status = MemoryStatusEx()
         status.dwLength = ctypes.sizeof(status)
         try:
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            global_memory_status_ex = kernel32.GlobalMemoryStatusEx
+            global_memory_status_ex.argtypes = [ctypes.POINTER(MemoryStatusEx)]
+            global_memory_status_ex.restype = ctypes.c_int
+            if global_memory_status_ex(ctypes.byref(status)):
                 return HostMemorySnapshot(
                     total_bytes=int(status.ullTotalPhys),
                     available_bytes=int(status.ullAvailPhys),
@@ -127,11 +142,12 @@ def probe_host_memory() -> HostMemorySnapshot:
                     available_pagefile_bytes=int(status.ullAvailPageFile),
                     source="windows_GlobalMemoryStatusEx",
                 )
+            err = ctypes.get_last_error()
             return HostMemorySnapshot(
                 total_bytes=None,
                 available_bytes=None,
                 source="windows_GlobalMemoryStatusEx",
-                error="GlobalMemoryStatusEx returned false.",
+                error=f"GlobalMemoryStatusEx returned false (last_error={err}).",
             )
         except (AttributeError, OSError) as exc:
             return HostMemorySnapshot(
@@ -223,6 +239,7 @@ def evaluate_streaming_guard(
     min_ram = _validate_non_negative_int(min_free_ram_bytes, "min_free_ram_bytes")
     min_vram = _validate_non_negative_int(min_free_vram_bytes, "min_free_vram_bytes")
     ratio = _validate_cap_ratio(cap_ratio)
+    max_load = _validate_max_ram_load_percent(max_ram_load_percent)
 
     reasons: list[str] = []
     memory_unknown = False
@@ -281,12 +298,12 @@ def evaluate_streaming_guard(
         if (
             host_memory.load_percent is not None
             and math.isfinite(host_memory.load_percent)
-            and host_memory.load_percent >= max_ram_load_percent
+            and host_memory.load_percent >= max_load
         ):
             ram_pressure = True
             reasons.append(
                 f"Host RAM load ({host_memory.load_percent:.1f}%) "
-                f"is at or above ceiling ({max_ram_load_percent:.1f}%)."
+                f"is at or above ceiling ({max_load:.1f}%)."
             )
 
     streaming_required = low_vram or low_ram or vram_pressure or ram_pressure or memory_unknown
@@ -317,6 +334,7 @@ def assess_resource_pressure(
     required = _validate_non_negative_int(required_vram_bytes, "required_vram_bytes")
     min_ram = _validate_non_negative_int(min_free_ram_bytes, "min_free_ram_bytes")
     ratio = _validate_cap_ratio(cap_ratio)
+    max_load = _validate_max_ram_load_percent(max_ram_load_percent)
     reasons: list[str] = []
 
     if host_memory is None or host_memory.available_bytes is None:
@@ -330,11 +348,11 @@ def assess_resource_pressure(
         if (
             host_memory.load_percent is not None
             and math.isfinite(host_memory.load_percent)
-            and host_memory.load_percent >= max_ram_load_percent
+            and host_memory.load_percent >= max_load
         ):
             reasons.append(
                 f"Host RAM load ({host_memory.load_percent:.1f}%) "
-                f"exceeds ceiling ({max_ram_load_percent:.1f}%)."
+                f"exceeds ceiling ({max_load:.1f}%)."
             )
 
     usable_bytes: int | None = None
@@ -351,6 +369,8 @@ def assess_resource_pressure(
                 f"Required VRAM ({required} bytes) exceeds current driver-safe "
                 f"usable VRAM ({budget.usable_bytes} bytes at {ratio:.0%} cap)."
             )
+    elif required > 0:
+        reasons.append("GPU VRAM telemetry unavailable.")
 
     return PressureAssessment(
         under_pressure=bool(reasons),

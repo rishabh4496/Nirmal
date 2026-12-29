@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 import shutil
 import subprocess
 from typing import Any, Callable
@@ -41,6 +42,8 @@ def _optional_float(value: str) -> float | None:
         parsed = float(cleaned)
     except ValueError:
         return None
+    if not math.isfinite(parsed):
+        return None
     return parsed
 
 
@@ -52,9 +55,12 @@ def _optional_int(value: str) -> int | None:
         return int(cleaned)
     except ValueError:
         try:
-            return int(round(float(cleaned)))
+            parsed = float(cleaned)
         except ValueError:
             return None
+        if not math.isfinite(parsed):
+            return None
+        return int(round(parsed))
 
 
 def _mib_to_bytes(value: str) -> int | None:
@@ -70,6 +76,8 @@ def _default_run(command: list[str], timeout: float) -> subprocess.CompletedProc
             command,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
             shell=False,
@@ -258,26 +266,34 @@ def probe_gpu_topology(
 
     result = run([executable, _NVIDIA_SMI_QUERY, "--format=csv,noheader,nounits"], timeout)
     if result is None or result.returncode != 0:
-        stderr = result.stderr.strip().splitlines()[0] if (result and result.stderr.strip()) else ""
+        err_text = ""
+        if result is not None:
+            if result.stderr and result.stderr.strip():
+                err_text = result.stderr.strip().splitlines()[0]
+            elif result.stdout and result.stdout.strip():
+                err_text = result.stdout.strip().splitlines()[0]
         return GpuTopology(
             devices=(),
             probe_available=False,
             probe_source="nvidia-smi",
-            probe_reason=stderr or "nvidia-smi query failed or timed out.",
+            probe_reason=err_text or "nvidia-smi query failed or timed out.",
         )
 
     parsed: list[GpuDevice] = []
     seen_uuids: dict[str, int] = {}
+    malformed_rows = 0
     for raw_line in result.stdout.splitlines():
         line = raw_line.strip()
         if not line:
             continue
         fields = [field.strip() for field in line.split(",")]
         if len(fields) != 9:
+            malformed_rows += 1
             continue
         index = _optional_int(fields[0])
         uuid = _optional_text(fields[1])
         if index is None or index < 0 or uuid is None:
+            malformed_rows += 1
             continue
         name = _optional_text(fields[2]) or "Unknown NVIDIA GPU"
         compute_cap = _optional_text(fields[3])
@@ -331,9 +347,12 @@ def probe_gpu_topology(
             devices.append(device)
 
     device_tuple = tuple(devices)
-    probe_reason: str | None = None
+    reason_parts: list[str] = []
     if not device_tuple:
-        probe_reason = "nvidia-smi did not report any usable NVIDIA GPUs."
+        reason_parts.append("nvidia-smi did not report any usable NVIDIA GPUs.")
+    if malformed_rows > 0:
+        reason_parts.append(f"Dropped {malformed_rows} malformed nvidia-smi CSV row(s).")
+    probe_reason: str | None = " ".join(reason_parts) if reason_parts else None
 
     active_torch = torch_module
     if active_torch is None and probe_torch:
@@ -366,11 +385,12 @@ def probe_gpu_topology(
                 )
                 for d in device_tuple
             )
+        combined_reason = " ".join(part for part in (probe_reason, torch_err) if part) or None
         return GpuTopology(
             devices=device_tuple,
             probe_available=True,
             probe_source="nvidia-smi+torch",
-            probe_reason=probe_reason or torch_err,
+            probe_reason=combined_reason,
             torch_cuda_available=cuda_avail,
             torch_device_count=cuda_count,
             torch_cuda_version=cuda_ver,

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import math
 import threading
 import time
 from typing import Any, Callable
@@ -27,11 +28,34 @@ from .resources import (
     HostMemorySnapshot,
     PressureAssessment,
     VramBudget,
+    _validate_max_ram_load_percent,
     assess_resource_pressure,
     compute_vram_budget,
     probe_host_memory,
 )
 from .topology import GpuDevice, normalize_gpu_uuid
+
+
+def _validate_finite_float(
+    value: float,
+    name: str,
+    *,
+    min_value: float,
+    allow_equal: bool,
+) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+    ):
+        raise ValueError(f"{name} must be a finite number")
+    fval = float(value)
+    if allow_equal:
+        if fval < min_value:
+            raise ValueError(f"{name} must be >= {min_value}")
+    elif fval <= min_value:
+        raise ValueError(f"{name} must be > {min_value}")
+    return fval
 
 
 class DispatchError(RuntimeError):
@@ -105,6 +129,7 @@ class DeviceDispatchStats:
     backpressure_seconds: float
     peak_required_vram_bytes: int
     total_runtime_seconds: float
+    tasks_pressure_timeout: int = 0
 
 
 @dataclass(frozen=True)
@@ -135,6 +160,7 @@ class _DeviceSlot:
     tasks_stolen: int = 0
     tasks_failed: int = 0
     tasks_cancelled: int = 0
+    tasks_pressure_timeout: int = 0
     backpressure_waits: int = 0
     backpressure_seconds: float = 0.0
     peak_required_vram_bytes: int = 0
@@ -143,12 +169,17 @@ class _DeviceSlot:
 
 TaskHandler = Callable[[GpuDevice, GpuTask, threading.Event], Any]
 PressureProbe = Callable[[GpuDevice, GpuTask], PressureAssessment]
+VramFreeProvider = Callable[[GpuDevice], int | None]
 
 
 class GpuDispatcher:
     """Thread-safe dispatcher supporting 1-GPU and heterogeneous multi-GPU hosts.
 
     Fails closed when constructed with 0 dispatchable GPUs.
+
+    Note: Without ``pressure_probe`` or ``vram_free_provider``, the default
+    backpressure probe only refreshes host RAM via ``host_memory_provider`` and
+    reuses construction-time ``device.vram_free_bytes``.
     """
 
     def __init__(
@@ -164,13 +195,23 @@ class GpuDispatcher:
         enable_work_stealing: bool = True,
         pressure_probe: PressureProbe | None = None,
         host_memory_provider: Callable[[], HostMemorySnapshot] | None = None,
+        vram_free_provider: VramFreeProvider | None = None,
         backpressure_poll_seconds: float = 0.05,
         backpressure_timeout_seconds: float = 30.0,
     ) -> None:
-        if backpressure_poll_seconds <= 0:
-            raise ValueError("backpressure_poll_seconds must be > 0")
-        if backpressure_timeout_seconds < 0:
-            raise ValueError("backpressure_timeout_seconds must be >= 0")
+        poll_seconds = _validate_finite_float(
+            backpressure_poll_seconds,
+            "backpressure_poll_seconds",
+            min_value=0.0,
+            allow_equal=False,
+        )
+        timeout_seconds = _validate_finite_float(
+            backpressure_timeout_seconds,
+            "backpressure_timeout_seconds",
+            min_value=0.0,
+            allow_equal=True,
+        )
+        validated_max_ram_load_percent = _validate_max_ram_load_percent(max_ram_load_percent)
 
         eligible_devices: list[GpuDevice] = []
         seen_uuids: set[str] = set()
@@ -194,12 +235,13 @@ class GpuDispatcher:
         self._cap_ratio = cap_ratio
         self._reserve_bytes = reserve_bytes
         self._min_free_ram_bytes = min_free_ram_bytes
-        self._max_ram_load_percent = max_ram_load_percent
+        self._max_ram_load_percent = validated_max_ram_load_percent
         self._enable_work_stealing = bool(enable_work_stealing) and len(eligible_devices) > 1
         self._pressure_probe = pressure_probe
         self._host_memory_provider = host_memory_provider or probe_host_memory
-        self._backpressure_poll_seconds = backpressure_poll_seconds
-        self._backpressure_timeout_seconds = backpressure_timeout_seconds
+        self._vram_free_provider = vram_free_provider
+        self._backpressure_poll_seconds = poll_seconds
+        self._backpressure_timeout_seconds = timeout_seconds
 
         self._slots: list[_DeviceSlot] = []
         self._slot_by_uuid: dict[str, _DeviceSlot] = {}
@@ -292,15 +334,33 @@ class GpuDispatcher:
         shutdown_timeout: float = 10.0,
     ) -> DispatchResult:
         """Submit a batch of tasks, drain them, shut down cleanly, and return stats."""
-        # Validate all tasks before launching worker threads so invalid batches fail cleanly.
-        for task in tasks:
-            self.submit(task)
+        # Pre-validate all tasks before enqueueing or launching worker threads so
+        # invalid batches never leave partial work queued.
+        with self._lock:
+            if self._closing or self._stopping:
+                raise DispatchError("Cannot submit tasks after dispatcher closing or shutdown.")
+            batch_ids: set[str] = set()
+            for task in tasks:
+                if task.task_id in self._seen_task_ids or task.task_id in batch_ids:
+                    raise ValueError(f"Duplicate task_id: {task.task_id}")
+                self._select_slot_locked(task)
+                batch_ids.add(task.task_id)
+            for task in tasks:
+                target = self._select_slot_locked(task)
+                target.queue.append(_QueuedTask(task=task, owner_uuid=target.device.uuid))
+                target.assigned_load += 1.0 / target.weight
+                self._queued_count += 1
+                self._seen_task_ids.add(task.task_id)
+            if tasks:
+                self._cond.notify_all()
         self.start()
         return self.drain(timeout=shutdown_timeout)
 
     def drain(self, *, timeout: float = 10.0) -> DispatchResult:
         """Close submissions, wait for queued and in-flight work, and join workers."""
         with self._lock:
+            if not self._started and self._queued_count > 0:
+                raise DispatchError("Cannot drain queued tasks before dispatcher.start() is called.")
             self._closing = True
             self._cond.notify_all()
         return self._join_workers(timeout=timeout)
@@ -315,6 +375,7 @@ class GpuDispatcher:
             for slot in self._slots:
                 while slot.queue:
                     item = slot.queue.popleft()
+                    slot.assigned_load = max(0.0, slot.assigned_load - (1.0 / slot.weight))
                     self._queued_count -= 1
                     slot.tasks_cancelled += 1
                     cancelled += 1
@@ -334,6 +395,10 @@ class GpuDispatcher:
             self.cancel()
         else:
             with self._lock:
+                if not self._started and self._queued_count > 0:
+                    raise DispatchError(
+                        "Cannot shutdown(cancel_queued=False) with queued tasks before start()."
+                    )
                 self._closing = True
                 self._cond.notify_all()
         if not wait:
@@ -404,6 +469,8 @@ class GpuDispatcher:
                 candidate = peer.queue[idx]
                 if self._can_slot_run(slot, candidate):
                     del peer.queue[idx]
+                    peer.assigned_load = max(0.0, peer.assigned_load - (1.0 / peer.weight))
+                    slot.assigned_load += 1.0 / slot.weight
                     self._queued_count -= 1
                     return candidate, candidate.owner_uuid
         return None
@@ -412,10 +479,15 @@ class GpuDispatcher:
         if self._pressure_probe is not None:
             return self._pressure_probe(slot.device, task)
         host_mem = self._host_memory_provider()
+        vram_free_bytes = (
+            self._vram_free_provider(slot.device)
+            if self._vram_free_provider is not None
+            else slot.device.vram_free_bytes
+        )
         return assess_resource_pressure(
             host_memory=host_mem,
             vram_total_bytes=slot.device.vram_total_bytes,
-            vram_free_bytes=slot.device.vram_free_bytes,
+            vram_free_bytes=vram_free_bytes,
             required_vram_bytes=task.required_vram_bytes,
             cap_ratio=self._cap_ratio,
             reserve_bytes=self._reserve_bytes,
@@ -485,62 +557,76 @@ class GpuDispatcher:
                     )
                     status_kind = "cancelled"
                 else:
-                    proceed, bp_seconds, bp_reason = self._wait_out_backpressure(slot, item.task)
-                    if not proceed:
-                        if self._cancel_event.is_set():
-                            status_kind = "cancelled"
-                            result = TaskResult(
-                                task_id=item.task.task_id,
-                                status="cancelled",
-                                device_uuid=slot.device.uuid,
-                                cuda_ordinal=slot.device.cuda_ordinal,
-                                stolen_from_uuid=stolen_from,
-                                error=bp_reason,
-                                backpressure_seconds=bp_seconds,
-                            )
-                        else:
-                            status_kind = "pressure_timeout"
-                            result = TaskResult(
-                                task_id=item.task.task_id,
-                                status="pressure_timeout",
-                                device_uuid=slot.device.uuid,
-                                cuda_ordinal=slot.device.cuda_ordinal,
-                                stolen_from_uuid=stolen_from,
-                                error=f"Backpressure timeout: {bp_reason}",
-                                backpressure_seconds=bp_seconds,
-                            )
+                    try:
+                        proceed, bp_seconds, bp_reason = self._wait_out_backpressure(slot, item.task)
+                    except Exception as exc:
+                        status_kind = "failed"
+                        result = TaskResult(
+                            task_id=item.task.task_id,
+                            status="failed",
+                            device_uuid=slot.device.uuid,
+                            cuda_ordinal=slot.device.cuda_ordinal,
+                            stolen_from_uuid=stolen_from,
+                            error=f"Pressure probe {type(exc).__name__}: {exc}",
+                            backpressure_seconds=bp_seconds,
+                        )
                     else:
-                        exec_start = time.monotonic()
-                        try:
-                            value = self._handler(slot.device, item.task, self._cancel_event)
-                            runtime_seconds = time.monotonic() - exec_start
-                            status_kind = "completed"
-                            result = TaskResult(
-                                task_id=item.task.task_id,
-                                status="completed",
-                                device_uuid=slot.device.uuid,
-                                cuda_ordinal=slot.device.cuda_ordinal,
-                                stolen_from_uuid=stolen_from,
-                                value=value,
-                                runtime_seconds=runtime_seconds,
-                                backpressure_seconds=bp_seconds,
-                            )
-                        except Exception as exc:
-                            runtime_seconds = time.monotonic() - exec_start
-                            status_kind = "failed"
-                            result = TaskResult(
-                                task_id=item.task.task_id,
-                                status="failed",
-                                device_uuid=slot.device.uuid,
-                                cuda_ordinal=slot.device.cuda_ordinal,
-                                stolen_from_uuid=stolen_from,
-                                error=f"{type(exc).__name__}: {exc}",
-                                runtime_seconds=runtime_seconds,
-                                backpressure_seconds=bp_seconds,
-                            )
+                        if not proceed:
+                            if self._cancel_event.is_set():
+                                status_kind = "cancelled"
+                                result = TaskResult(
+                                    task_id=item.task.task_id,
+                                    status="cancelled",
+                                    device_uuid=slot.device.uuid,
+                                    cuda_ordinal=slot.device.cuda_ordinal,
+                                    stolen_from_uuid=stolen_from,
+                                    error=bp_reason,
+                                    backpressure_seconds=bp_seconds,
+                                )
+                            else:
+                                status_kind = "pressure_timeout"
+                                result = TaskResult(
+                                    task_id=item.task.task_id,
+                                    status="pressure_timeout",
+                                    device_uuid=slot.device.uuid,
+                                    cuda_ordinal=slot.device.cuda_ordinal,
+                                    stolen_from_uuid=stolen_from,
+                                    error=f"Backpressure timeout: {bp_reason}",
+                                    backpressure_seconds=bp_seconds,
+                                )
+                        else:
+                            exec_start = time.monotonic()
+                            try:
+                                value = self._handler(slot.device, item.task, self._cancel_event)
+                                runtime_seconds = time.monotonic() - exec_start
+                                status_kind = "completed"
+                                result = TaskResult(
+                                    task_id=item.task.task_id,
+                                    status="completed",
+                                    device_uuid=slot.device.uuid,
+                                    cuda_ordinal=slot.device.cuda_ordinal,
+                                    stolen_from_uuid=stolen_from,
+                                    value=value,
+                                    runtime_seconds=runtime_seconds,
+                                    backpressure_seconds=bp_seconds,
+                                )
+                            except Exception as exc:
+                                runtime_seconds = time.monotonic() - exec_start
+                                status_kind = "failed"
+                                result = TaskResult(
+                                    task_id=item.task.task_id,
+                                    status="failed",
+                                    device_uuid=slot.device.uuid,
+                                    cuda_ordinal=slot.device.cuda_ordinal,
+                                    stolen_from_uuid=stolen_from,
+                                    error=f"{type(exc).__name__}: {exc}",
+                                    runtime_seconds=runtime_seconds,
+                                    backpressure_seconds=bp_seconds,
+                                )
             finally:
                 with self._lock:
                     self._in_flight -= 1
+                    slot.assigned_load = max(0.0, slot.assigned_load - (1.0 / slot.weight))
                     slot.total_runtime_seconds += runtime_seconds
                     if bp_seconds > 0:
                         slot.backpressure_waits += 1
@@ -551,6 +637,8 @@ class GpuDispatcher:
                         slot.tasks_failed += 1
                     elif status_kind == "cancelled":
                         slot.tasks_cancelled += 1
+                    elif status_kind == "pressure_timeout":
+                        slot.tasks_pressure_timeout += 1
                     else:
                         slot.tasks_failed += 1
                     self._results[item.task.task_id] = result
@@ -575,6 +663,7 @@ class GpuDispatcher:
                 tasks_stolen=slot.tasks_stolen,
                 tasks_failed=slot.tasks_failed,
                 tasks_cancelled=slot.tasks_cancelled,
+                tasks_pressure_timeout=slot.tasks_pressure_timeout,
                 backpressure_waits=slot.backpressure_waits,
                 backpressure_seconds=slot.backpressure_seconds,
                 peak_required_vram_bytes=slot.peak_required_vram_bytes,

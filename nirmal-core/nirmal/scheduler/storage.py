@@ -66,9 +66,12 @@ class InsufficientDiskSpaceError(RuntimeError):
 
 
 def _normalize_windows_drive(raw: str) -> str:
-    drive = PureWindowsPath(raw).drive.upper()
-    if drive and len(drive) == 2 and drive[1] == ":":
-        return drive
+    drive = PureWindowsPath(raw).drive
+    if drive:
+        cleaned = drive.rstrip("\\/").upper()
+        if len(cleaned) == 2 and cleaned[1] == ":":
+            return cleaned
+        return cleaned
     stripped = raw.strip().rstrip("\\/").upper()
     if len(stripped) == 1 and stripped in string.ascii_uppercase:
         return f"{stripped}:"
@@ -76,9 +79,12 @@ def _normalize_windows_drive(raw: str) -> str:
 
 
 def _windows_root_for_path(path: Path) -> str:
-    drive = PureWindowsPath(str(path)).drive.upper()
+    drive = PureWindowsPath(str(path)).drive
     if drive:
-        return f"{drive}\\"
+        normalized = drive.rstrip("\\/")
+        if len(normalized) == 2 and normalized[1] == ":":
+            return normalized.upper() + "\\"
+        return normalized + "\\"
     return str(path.anchor or path)
 
 
@@ -100,11 +106,16 @@ def check_path_free_space(
 ) -> DriveSpaceReport:
     """Inspect free space for ``path`` and fail closed with exact free bytes if low."""
     required = _validate_min_free_bytes(min_free_bytes)
-    target = Path(path)
-    probe_target = _existing_probe_target(target) if not os.name == "nt" else Path(
-        _windows_root_for_path(target) if PureWindowsPath(str(target)).drive else _existing_probe_target(target)
-    )
-    drive_label = _normalize_windows_drive(str(target)) if os.name == "nt" else str(probe_target.anchor or "/")
+    target = Path(path).resolve(strict=False)
+    if os.name == "nt":
+        existing = _existing_probe_target(target)
+        # Preserve existing ancestor directory so mount points/junctions report
+        # the mounted volume's free space; fall back to the drive/UNC root otherwise.
+        probe_target = existing if existing.exists() else Path(_windows_root_for_path(target))
+        drive_label = _normalize_windows_drive(str(target))
+    else:
+        probe_target = _existing_probe_target(target)
+        drive_label = str(probe_target.anchor or "/")
     is_system = False
     if os.name == "nt":
         system_raw = os.environ.get("SystemDrive") or Path.home().drive or "C:"
@@ -169,7 +180,13 @@ def _list_windows_volumes() -> tuple[str, list[tuple[str, str, int]]]:
     system_raw = os.environ.get("SystemDrive") or Path.home().drive or "C:"
     system_drive = _normalize_windows_drive(system_raw)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    drive_mask = int(kernel32.GetLogicalDrives())
+    get_logical_drives = kernel32.GetLogicalDrives
+    get_logical_drives.argtypes = []
+    get_logical_drives.restype = ctypes.c_uint32
+    drive_mask = int(get_logical_drives())
+    if drive_mask == 0:
+        err = ctypes.get_last_error()
+        raise OSError(f"GetLogicalDrives failed (last_error={err}).")
     get_drive_type = kernel32.GetDriveTypeW
     get_drive_type.argtypes = [ctypes.c_wchar_p]
     get_drive_type.restype = ctypes.c_uint
@@ -309,8 +326,8 @@ def select_temp_drive(
             reports=tuple(reports),
         )
 
-    # Pick the eligible volume with the most free bytes; tie-break deterministically by drive letter.
-    chosen = max(eligible, key=lambda r: (r.free_bytes or 0, r.drive))
+    # Pick the eligible volume with the most free bytes; tie-break deterministically by earliest drive letter.
+    chosen = min(eligible, key=lambda r: (-(r.free_bytes or 0), r.drive))
     return TempDriveSelection(
         selected_path=chosen.path,
         selected_drive=chosen.drive,
