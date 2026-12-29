@@ -1,17 +1,13 @@
-import type { CapabilitiesV2Response } from '../../lib/upscaleApiV2'
 import type { OutputSettings, SubtitleWorkflowSettings, UpscaleMode, UpscaleSettings } from './types'
 import {
   describeSubtitleContainerBehavior,
   isSubtitleMode,
+  isUnsupportedRestoreUpscaleMode,
   modeNeedsRestoration,
   modeNeedsUpscale,
+  type CapabilitiesProbe,
 } from './subtitleWorkflow'
 import './upscale.css'
-
-type CapabilityProbe =
-  | { state: 'pending' }
-  | { state: 'loaded'; value: CapabilitiesV2Response }
-  | { state: 'failed'; message: string }
 
 type ExecutionPlanPanelProps = {
   mode: UpscaleMode
@@ -20,7 +16,7 @@ type ExecutionPlanPanelProps = {
   output: OutputSettings
   sourceCount: number
   recursive: boolean
-  capabilities: CapabilityProbe
+  capabilities: CapabilitiesProbe
 }
 
 const STAGES: readonly { id: 'scan' | 'restore' | 'verify' | 'upscale' | 'assemble' | 'output_verify'; label: string }[] = [
@@ -142,11 +138,73 @@ export function ExecutionPlanPanel({ mode, upscale, subtitle, output, sourceCoun
                   ? `FFmpeg lists ${encoderCandidates.join(', ')} for ${output.codec.toUpperCase()}. This is a tool capability observation, not a verified Nirmal encode path.`
                   : `No matching ${output.codec.toUpperCase()} encoder was listed by the FFmpeg probe.`}
               </p>
-              <p>
-                {capabilities.value.pipeline.available
-                  ? 'The core reports a processing pipeline available.'
-                  : `The core reports processing unavailable${capabilities.value.pipeline.reason ? `: ${capabilities.value.pipeline.reason}` : '.'}`}
-              </p>
+              {(() => {
+                const { pipeline } = capabilities.value
+                const blockingSet = new Set(pipeline.blocking_components)
+                const componentNames = [...new Set([...pipeline.blocking_components, ...Object.keys(pipeline.components)])]
+                return (
+                  <>
+                    {isUnsupportedRestoreUpscaleMode(mode) && (
+                      <p className="nirmal-upscale-error-detail">
+                        Mode <code>{mode}</code> is unavailable until a v2 executor implements combined restoration and upscaling.
+                      </p>
+                    )}
+                    <p>
+                      {pipeline.available
+                        ? 'The core reports a processing pipeline available.'
+                        : (
+                          <>
+                            The core reports processing unavailable
+                            {pipeline.reason_code ? <> (<code>{pipeline.reason_code}</code>)</> : null}
+                            {pipeline.reason ? `: ${pipeline.reason}` : '.'}
+                          </>
+                        )}
+                    </p>
+                    {pipeline.blocking_components.length > 0 && (
+                      <p className="nirmal-upscale-muted">
+                        Blocking components: {pipeline.blocking_components.join(', ')}
+                      </p>
+                    )}
+                    {componentNames.length > 0 && (
+                      <ul className="nirmal-execution-components" aria-label="Pipeline component readiness">
+                        {componentNames.map((name) => {
+                          const component = pipeline.components[name]
+                          const isBlocking = blockingSet.has(name) || !component || !component.ready
+                          if (!component) {
+                            return (
+                              <li key={name} className="nirmal-execution-component nirmal-execution-component-blocked">
+                                <span className="nirmal-execution-component-head">
+                                  <strong>{name}</strong>
+                                  <span className="nirmal-execution-component-badge">blocked</span>
+                                </span>
+                                <small>Reported as blocking; component details were not provided by capabilities.</small>
+                              </li>
+                            )
+                          }
+                          return (
+                            <li
+                              key={name}
+                              className={`nirmal-execution-component ${isBlocking ? 'nirmal-execution-component-blocked' : 'nirmal-execution-component-ready'}`}
+                            >
+                              <span className="nirmal-execution-component-head">
+                                <strong>{name}</strong>
+                                <span className="nirmal-execution-component-badge">{isBlocking ? 'blocked' : 'ready'}</span>
+                                {component.reason_code && <code>{component.reason_code}</code>}
+                              </span>
+                              <small>
+                                implemented: {component.implemented ? 'yes' : 'no'}
+                                {' · '}v2 bound: {component.v2_bound ? 'yes' : 'no'}
+                                {' · '}ready: {component.ready ? 'yes' : 'no'}
+                              </small>
+                              {component.reason && <small>{component.reason}</small>}
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    )}
+                  </>
+                )
+              })()}
             </>
           )}
         </div>

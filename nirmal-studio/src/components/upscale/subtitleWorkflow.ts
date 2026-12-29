@@ -13,7 +13,7 @@
  *   and executor support for them.
  */
 
-import type { ModelDescriptorV2 } from '../../lib/upscaleApiV2.ts';
+import type { CapabilitiesV2Response, ModelDescriptorV2 } from '../../lib/upscaleApiV2.ts';
 import type {
   BackendAvailability,
   OutputContainer,
@@ -91,6 +91,16 @@ export type ModelsProbe =
   | { kind: 'loaded'; models: ModelDescriptorV2[] }
   | { kind: 'failed'; message: string };
 
+export const UNSUPPORTED_RESTORE_UPSCALE_MODES: readonly UpscaleMode[] = [
+  'restore_then_upscale',
+  'restore_then_upscale_and_subtitle',
+] as const;
+
+export type CapabilitiesProbe =
+  | { state: 'pending' }
+  | { state: 'loaded'; value: CapabilitiesV2Response }
+  | { state: 'failed'; message: string };
+
 export interface ApiV2Readiness {
   ready: boolean;
   connectionLabel: string;
@@ -131,6 +141,10 @@ export function isSubtitleMode(mode: UpscaleMode): mode is SubtitleMode {
 
 export function isNir014ContractSubtitleMode(mode: UpscaleMode): boolean {
   return (NIR014_CONTRACT_SUBTITLE_MODES as readonly string[]).includes(mode);
+}
+
+export function isUnsupportedRestoreUpscaleMode(mode: UpscaleMode): boolean {
+  return (UNSUPPORTED_RESTORE_UPSCALE_MODES as readonly string[]).includes(mode);
 }
 
 export function modeNeedsRestoration(mode: UpscaleMode): boolean {
@@ -490,6 +504,59 @@ export function subtitleReadinessChecks(
   ];
 }
 
+function unsupportedModeCheck(mode: UpscaleMode): PreflightCheck | null {
+  if (!isUnsupportedRestoreUpscaleMode(mode)) return null;
+  return {
+    id: 'mode-availability',
+    label: 'Combined restore + upscale mode',
+    status: 'blocked',
+    detail: `${MODE_LABELS[mode]} (${mode}) is unavailable until a v2 executor implements combined restoration and upscaling.`,
+  };
+}
+
+function pipelineReadinessCheck(capabilities: CapabilitiesProbe | undefined): PreflightCheck | null {
+  if (!capabilities) return null;
+  if (capabilities.state === 'pending') {
+    return {
+      id: 'pipeline-readiness',
+      label: 'Pipeline readiness',
+      status: 'pending',
+      detail: 'Checking GET /api/v2/capabilities for pipeline component readiness.',
+    };
+  }
+  if (capabilities.state === 'failed') {
+    return {
+      id: 'pipeline-readiness',
+      label: 'Pipeline readiness',
+      status: 'blocked',
+      detail: `Capabilities probe unavailable: ${capabilities.message}`,
+    };
+  }
+  const { pipeline } = capabilities.value;
+  if (pipeline.available && pipeline.blocking_components.length === 0) {
+    return {
+      id: 'pipeline-readiness',
+      label: 'Pipeline readiness',
+      status: 'ready',
+      detail: 'Core reports the v2 processing pipeline available with no blocking components.',
+    };
+  }
+  const blocking = pipeline.blocking_components.length > 0
+    ? pipeline.blocking_components
+    : Object.entries(pipeline.components)
+        .filter(([, component]) => !component.ready)
+        .map(([name]) => name);
+  const codePart = pipeline.reason_code ? ` [${pipeline.reason_code}]` : '';
+  const blockingPart = blocking.length > 0 ? ` Blocking components: ${blocking.join(', ')}.` : '';
+  const reasonPart = pipeline.reason ? ` ${pipeline.reason}` : '';
+  return {
+    id: 'pipeline-readiness',
+    label: 'Pipeline readiness',
+    status: 'blocked',
+    detail: `Pipeline unavailable${codePart}.${blockingPart}${reasonPart}`.trim(),
+  };
+}
+
 export function buildApiV2Readiness(
   health: HealthProbe,
   models: ModelsProbe,
@@ -502,8 +569,11 @@ export function buildApiV2Readiness(
     checkpoint: NIR013_PINNED_CHECKPOINT,
     device: 'auto',
   },
+  capabilities?: CapabilitiesProbe,
 ): ApiV2Readiness {
   const route = routeCheck(health);
+  const modeAvailability = unsupportedModeCheck(mode);
+  const pipelineCheck = pipelineReadinessCheck(capabilities);
   const restoration = restorationSettingsCheck(mode);
   const needsUpscaleModel = modeNeedsUpscale(mode);
   const subtitleChecks = isSubtitleMode(mode)
@@ -512,6 +582,8 @@ export function buildApiV2Readiness(
   const checks = [
     route,
     workersCheck(health),
+    ...(pipelineCheck ? [pipelineCheck] : []),
+    ...(modeAvailability ? [modeAvailability] : []),
     ...(needsUpscaleModel ? [modelCheck(models, settings)] : []),
     ...(restoration ? [restoration] : []),
     ...subtitleChecks,

@@ -286,6 +286,7 @@ export type BatchItemView = {
   window_samples?: TelemetrySample[];
   observed_throughput?: ObservedThroughput | null;
   observed_eta?: ObservedEta | null;
+  telemetry_stalled?: boolean;
   note?: string | null;
   updated_at?: string | null;
 };

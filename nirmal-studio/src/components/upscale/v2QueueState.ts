@@ -60,6 +60,7 @@ export const MIN_THROUGHPUT_SPAN_SECONDS = 0.25;
 export const MIN_ETA_SAMPLES = 3;
 export const MIN_ETA_SPAN_SECONDS = 5;
 export const MAX_TELEMETRY_SAMPLES = 24;
+export const STALL_TIMEOUT_SECONDS = 30;
 
 export const TERMINAL_ITEM_STATES = new Set<BatchItemState>([
   'rejected',
@@ -224,11 +225,21 @@ function mergeParts(existing: JobPartView[] | undefined, incoming: JobPartView[]
 function appendSample(
   existing: TelemetrySample[] | undefined,
   next: TelemetrySample,
+  stallTimeoutSeconds: number = STALL_TIMEOUT_SECONDS,
 ): TelemetrySample[] {
   const base = existing ?? [];
   const last = base[base.length - 1];
-  // Reset window when stage/model changes or counter regresses (e.g. new run after resume/retry).
-  if (last && (last.stage !== next.stage || last.modelId !== next.modelId || last.unit !== next.unit || next.value < last.value)) {
+  // Reset window when stage/model changes, counter regresses, or advancing work resumes after a stall.
+  if (
+    last
+    && (
+      last.stage !== next.stage
+      || last.modelId !== next.modelId
+      || last.unit !== next.unit
+      || next.value < last.value
+      || (next.value > last.value && (next.timestampMs - last.timestampMs) / 1000 >= stallTimeoutSeconds)
+    )
+  ) {
     return [next];
   }
   if (last && next.timestampMs <= last.timestampMs) {
@@ -240,6 +251,32 @@ function appendSample(
   }
   const appended = [...base, next];
   return appended.length > MAX_TELEMETRY_SAMPLES ? appended.slice(appended.length - MAX_TELEMETRY_SAMPLES) : appended;
+}
+
+function isSampleStale(
+  samples: TelemetrySample[] | undefined,
+  asOfMs: number | null,
+  stallTimeoutSeconds: number = STALL_TIMEOUT_SECONDS,
+): boolean {
+  if (!samples || samples.length === 0 || asOfMs === null || !Number.isFinite(asOfMs)) {
+    return false;
+  }
+  const last = samples[samples.length - 1]!;
+  return (asOfMs - last.timestampMs) / 1000 >= stallTimeoutSeconds;
+}
+
+function sampleMatchesContext(
+  samples: TelemetrySample[] | undefined,
+  stage: StageKey | null | undefined,
+  modelId: string | null | undefined,
+): boolean {
+  if (!samples || samples.length === 0) return true;
+  const last = samples[samples.length - 1]!;
+  if (stage !== undefined && last.stage !== stage) return false;
+  if (modelId !== undefined && modelId !== null && last.modelId !== null && last.modelId !== modelId) {
+    return false;
+  }
+  return true;
 }
 
 function computeRate(
@@ -261,26 +298,96 @@ function computeRate(
   return { rate, sampleCount: samples.length, spanSeconds };
 }
 
-function recomputeDerivedTelemetry(item: BatchItemView): BatchItemView {
+/**
+ * Evaluate fresh throughput/ETA for an item as of `nowMs`, keeping units
+ * consistent across throughput and ETA and expiring stale samples on a stall.
+ */
+export function evaluateItemTelemetry(
+  item: BatchItemView,
+  nowMs?: number | null,
+  stallTimeoutSeconds: number = STALL_TIMEOUT_SECONDS,
+): {
+  observed_throughput: ObservedThroughput | null;
+  observed_eta: ObservedEta | null;
+  telemetry_stalled: boolean;
+} {
   if (!ACTIVE_ITEM_STATES.has(item.state)) {
     return {
-      ...item,
       observed_throughput: null,
       observed_eta: null,
+      telemetry_stalled: false,
     };
   }
 
-  const frameRate = computeRate(item.frame_samples, MIN_THROUGHPUT_SAMPLES, MIN_THROUGHPUT_SPAN_SECONDS);
-  const windowRate = computeRate(item.window_samples, MIN_THROUGHPUT_SAMPLES, MIN_THROUGHPUT_SPAN_SECONDS);
+  const asOfMs = typeof nowMs === 'number' && Number.isFinite(nowMs)
+    ? nowMs
+    : parseTimestampMs(item.updated_at);
+  const currentStage = item.stage ?? null;
+  const currentModelId = item.progress?.model_id ?? null;
+  const frameSamples = sampleMatchesContext(item.frame_samples, currentStage, currentModelId)
+    ? item.frame_samples
+    : [];
+  const windowSamples = sampleMatchesContext(item.window_samples, currentStage, currentModelId)
+    ? item.window_samples
+    : [];
+
+  const frameStale = isSampleStale(frameSamples, asOfMs, stallTimeoutSeconds);
+  const windowStale = isSampleStale(windowSamples, asOfMs, stallTimeoutSeconds);
+
+  const frameRate = frameStale
+    ? null
+    : computeRate(frameSamples, MIN_THROUGHPUT_SAMPLES, MIN_THROUGHPUT_SPAN_SECONDS);
+  const windowRate = windowStale
+    ? null
+    : computeRate(windowSamples, MIN_THROUGHPUT_SAMPLES, MIN_THROUGHPUT_SPAN_SECONDS);
+
+  const totalWindows = asSafePositiveInt(item.progress?.total_windows);
+  const completedWindows = asSafeNonNegativeInt(item.progress?.completed_windows);
+  const totalFrames = asSafePositiveInt(item.total_frames_planned);
+  const currentFrame = asSafeNonNegativeInt(item.progress?.current_frame);
+
+  const hasWindowTotal = totalWindows !== null && completedWindows !== null && completedWindows <= totalWindows;
+  const hasFrameTotal = totalFrames !== null && currentFrame !== null && currentFrame <= totalFrames;
 
   let observedThroughput: ObservedThroughput | null = null;
-  if (frameRate) {
+  let observedEta: ObservedEta | null = null;
+
+  // Pick one consistent basis across throughput and ETA (matching computeItemProgress,
+  // which prefers windows when a valid window total is reported).
+  if (hasWindowTotal && windowRate) {
+    observedThroughput = {
+      value: windowRate.rate,
+      unit: 'windows/s',
+      sampleCount: windowRate.sampleCount,
+      spanSeconds: windowRate.spanSeconds,
+    };
+    const etaRate = computeRate(windowSamples, MIN_ETA_SAMPLES, MIN_ETA_SPAN_SECONDS);
+    if (etaRate) {
+      observedEta = {
+        seconds: Math.max(0, totalWindows - completedWindows) / etaRate.rate,
+        sampleCount: etaRate.sampleCount,
+        spanSeconds: etaRate.spanSeconds,
+        basis: 'windows',
+      };
+    }
+  } else if (frameRate) {
     observedThroughput = {
       value: frameRate.rate,
       unit: 'frames/s',
       sampleCount: frameRate.sampleCount,
       spanSeconds: frameRate.spanSeconds,
     };
+    if (hasFrameTotal) {
+      const etaRate = computeRate(frameSamples, MIN_ETA_SAMPLES, MIN_ETA_SPAN_SECONDS);
+      if (etaRate) {
+        observedEta = {
+          seconds: Math.max(0, totalFrames - currentFrame) / etaRate.rate,
+          sampleCount: etaRate.sampleCount,
+          spanSeconds: etaRate.spanSeconds,
+          basis: 'frames',
+        };
+      }
+    }
   } else if (windowRate) {
     observedThroughput = {
       value: windowRate.rate,
@@ -290,42 +397,23 @@ function recomputeDerivedTelemetry(item: BatchItemView): BatchItemView {
     };
   }
 
-  let observedEta: ObservedEta | null = null;
-  const totalWindows = asSafePositiveInt(item.progress?.total_windows);
-  const completedWindows = asSafeNonNegativeInt(item.progress?.completed_windows);
-  const totalFrames = asSafePositiveInt(item.total_frames_planned);
-  const currentFrame = asSafeNonNegativeInt(item.progress?.current_frame);
-
-  // Prefer window-based ETA when backend explicitly reports completed & total windows.
-  if (totalWindows !== null && completedWindows !== null && completedWindows <= totalWindows) {
-    const etaRate = computeRate(item.window_samples, MIN_ETA_SAMPLES, MIN_ETA_SPAN_SECONDS);
-    if (etaRate) {
-      const remaining = Math.max(0, totalWindows - completedWindows);
-      observedEta = {
-        seconds: remaining / etaRate.rate,
-        sampleCount: etaRate.sampleCount,
-        spanSeconds: etaRate.spanSeconds,
-        basis: 'windows',
-      };
-    }
-  }
-  if (!observedEta && totalFrames !== null && currentFrame !== null && currentFrame <= totalFrames) {
-    const etaRate = computeRate(item.frame_samples, MIN_ETA_SAMPLES, MIN_ETA_SPAN_SECONDS);
-    if (etaRate) {
-      const remaining = Math.max(0, totalFrames - currentFrame);
-      observedEta = {
-        seconds: remaining / etaRate.rate,
-        sampleCount: etaRate.sampleCount,
-        spanSeconds: etaRate.spanSeconds,
-        basis: 'frames',
-      };
-    }
-  }
+  const hasTrackedSamples = (frameSamples?.length ?? 0) > 0 || (windowSamples?.length ?? 0) > 0;
+  const telemetryStalled = observedThroughput === null && hasTrackedSamples && (frameStale || windowStale);
 
   return {
-    ...item,
     observed_throughput: observedThroughput,
     observed_eta: observedEta,
+    telemetry_stalled: telemetryStalled,
+  };
+}
+
+function recomputeDerivedTelemetry(item: BatchItemView, nowMs?: number | null): BatchItemView {
+  const evaluated = evaluateItemTelemetry(item, nowMs);
+  return {
+    ...item,
+    observed_throughput: evaluated.observed_throughput,
+    observed_eta: evaluated.observed_eta,
+    telemetry_stalled: evaluated.telemetry_stalled,
   };
 }
 
@@ -502,10 +590,18 @@ function mergeBatchItems(
       : preserveStopTransition
         ? (prev.state === 'stopped' ? 'stopped' : 'stopping')
         : next.state;
+    const nextStage: StageKey | null = next.stage ?? ITEM_STATE_STAGE_MAP[nextState] ?? prev.stage ?? null;
+    const prevStage = prev.stage ?? null;
+    const stageChanged = nextStage !== null && prevStage !== null && nextStage !== prevStage;
+    const resetSamples = stageChanged || !ACTIVE_ITEM_STATES.has(nextState);
     return recomputeDerivedTelemetry({
       ...prev,
       ...next,
       state: nextState,
+      stage: nextStage,
+      progress: stageChanged ? null : prev.progress,
+      frame_samples: resetSamples ? [] : prev.frame_samples,
+      window_samples: resetSamples ? [] : prev.window_samples,
       error: next.error ?? prev.error,
       reason: next.reason ?? prev.reason,
       output_path: next.output_path ?? prev.output_path,
@@ -640,19 +736,30 @@ export function mergeJobSnapshotIntoBatch(
   const requestOutput = isRecord(snapshot.request) ? extractRootFromObject(snapshot.request.output) : { output_root: null, temp_root: null };
   const outputRoot = requestOutput.output_root ?? existing.output_root ?? batch.output_root ?? null;
   const tempRoot = requestOutput.temp_root ?? existing.temp_root ?? batch.temp_root ?? null;
+  const stage: StageKey | null = isStageKey(snapshot.stage)
+    ? snapshot.stage
+    : ITEM_STATE_STAGE_MAP[snapshot.state] ?? existing.stage ?? null;
+  const stageChanged = stage !== null && existing.stage !== null && existing.stage !== undefined && stage !== existing.stage;
   const parsedProgress = isRecord(snapshot.progress) ? parseUpscaleProgressData(snapshot.progress) : null;
+  const modelChanged = !stageChanged
+    && parsedProgress?.model_id !== null
+    && parsedProgress?.model_id !== undefined
+    && existing.progress?.model_id !== null
+    && existing.progress?.model_id !== undefined
+    && parsedProgress.model_id !== existing.progress.model_id;
+  const baseProgress = stageChanged || modelChanged ? null : existing.progress;
   const progress: UpscaleProgressSnapshot | null = parsedProgress
     ? {
         job_id: snapshot.job_id,
-        model_id: parsedProgress.model_id ?? existing.progress?.model_id ?? null,
-        current_frame: parsedProgress.current_frame ?? existing.progress?.current_frame ?? null,
-        current_window: parsedProgress.current_window ?? existing.progress?.current_window ?? null,
-        completed_windows: parsedProgress.completed_windows ?? existing.progress?.completed_windows ?? null,
-        total_windows: parsedProgress.total_windows ?? existing.progress?.total_windows ?? null,
-        effective_resolution: parsedProgress.effective_resolution ?? existing.progress?.effective_resolution ?? null,
-        effective_device: parsedProgress.effective_device ?? existing.progress?.effective_device ?? null,
+        model_id: parsedProgress.model_id ?? baseProgress?.model_id ?? null,
+        current_frame: parsedProgress.current_frame ?? baseProgress?.current_frame ?? null,
+        current_window: parsedProgress.current_window ?? baseProgress?.current_window ?? null,
+        completed_windows: parsedProgress.completed_windows ?? baseProgress?.completed_windows ?? null,
+        total_windows: parsedProgress.total_windows ?? baseProgress?.total_windows ?? null,
+        effective_resolution: parsedProgress.effective_resolution ?? baseProgress?.effective_resolution ?? null,
+        effective_device: parsedProgress.effective_device ?? baseProgress?.effective_device ?? null,
       }
-    : existing.progress ?? null;
+    : baseProgress ?? null;
 
   const incomingParts: JobPartView[] = Array.isArray(snapshot.parts)
     ? snapshot.parts.map(parseJobPart).filter((part): part is JobPartView => part !== null)
@@ -698,13 +805,10 @@ export function mergeJobSnapshotIntoBatch(
     }
   }
 
-  const stage: StageKey | null = isStageKey(snapshot.stage)
-    ? snapshot.stage
-    : existing.stage ?? ITEM_STATE_STAGE_MAP[snapshot.state] ?? null;
   const timestampMs = parseTimestampMs(snapshot.updated_at);
-  let frameSamples = existing.frame_samples;
-  let windowSamples = existing.window_samples;
-  const stateReset = existing.state !== snapshot.state && (snapshot.state === 'paused' || snapshot.state === 'stopped' || snapshot.state === 'queued');
+  let frameSamples = stageChanged || modelChanged ? [] : existing.frame_samples;
+  let windowSamples = stageChanged || modelChanged ? [] : existing.window_samples;
+  const stateReset = existing.state !== snapshot.state && !ACTIVE_ITEM_STATES.has(snapshot.state);
   if (stateReset) {
     frameSamples = [];
     windowSamples = [];
@@ -778,7 +882,7 @@ export function mergeJobSnapshotIntoBatch(
     frame_samples: frameSamples,
     window_samples: windowSamples,
     updated_at: snapshot.updated_at ?? existing.updated_at ?? null,
-  });
+  }, timestampMs);
 
   const nextItems = [...batch.items];
   nextItems[index] = updatedItem;
@@ -926,13 +1030,15 @@ export function applyApiV2EventToBatches(
       if (dataJobId && isBatchItemState(data.state) && hasJobInBatch(batch, dataJobId)) {
         const nextState = data.state;
         nextBatch = updateJobItem(batch, dataJobId, (item) => {
-          const resetSamples = nextState === 'paused' || nextState === 'stopped' || nextState === 'queued';
           const nextStage = ITEM_STATE_STAGE_MAP[nextState] ?? item.stage ?? null;
+          const stageChanged = nextStage !== null && item.stage !== null && item.stage !== undefined && nextStage !== item.stage;
+          const resetSamples = stageChanged || !ACTIVE_ITEM_STATES.has(nextState);
           const nextJobCursor = jobSeq !== null ? Math.max(item.event_cursor ?? 0, jobSeq) : item.event_cursor;
           return recomputeDerivedTelemetry({
             ...item,
             state: nextState,
             stage: nextStage,
+            progress: stageChanged ? null : item.progress,
             requested_action: nextState === 'paused' || nextState === 'queued' || nextState === 'completed' || nextState === 'stopped'
               ? null
               : item.requested_action,
@@ -941,7 +1047,7 @@ export function applyApiV2EventToBatches(
             frame_samples: resetSamples ? [] : item.frame_samples,
             window_samples: resetSamples ? [] : item.window_samples,
             updated_at: event.at,
-          });
+          }, eventTs);
         });
         applied = true;
       }
@@ -953,25 +1059,32 @@ export function applyApiV2EventToBatches(
       const jobId = dataJobId ?? parsed.job_id;
       if (jobId && hasJobInBatch(batch, jobId)) {
         nextBatch = updateJobItem(batch, jobId, (item) => {
+          const stageChanged = item.stage !== null && item.stage !== undefined && item.stage !== 'upscale';
+          const modelChanged = !stageChanged
+            && parsed.model_id !== null
+            && item.progress?.model_id !== null
+            && item.progress?.model_id !== undefined
+            && parsed.model_id !== item.progress.model_id;
+          const baseProgress = stageChanged || modelChanged ? null : item.progress;
           const nextProgress: UpscaleProgressSnapshot = {
             job_id: jobId,
-            model_id: parsed.model_id ?? item.progress?.model_id ?? null,
-            current_frame: parsed.current_frame ?? item.progress?.current_frame ?? null,
-            current_window: parsed.current_window ?? item.progress?.current_window ?? null,
-            completed_windows: parsed.completed_windows ?? item.progress?.completed_windows ?? null,
-            total_windows: parsed.total_windows ?? item.progress?.total_windows ?? null,
-            effective_resolution: parsed.effective_resolution ?? item.progress?.effective_resolution ?? null,
-            effective_device: parsed.effective_device ?? item.progress?.effective_device ?? null,
+            model_id: parsed.model_id ?? baseProgress?.model_id ?? null,
+            current_frame: parsed.current_frame ?? baseProgress?.current_frame ?? null,
+            current_window: parsed.current_window ?? baseProgress?.current_window ?? null,
+            completed_windows: parsed.completed_windows ?? baseProgress?.completed_windows ?? null,
+            total_windows: parsed.total_windows ?? baseProgress?.total_windows ?? null,
+            effective_resolution: parsed.effective_resolution ?? baseProgress?.effective_resolution ?? null,
+            effective_device: parsed.effective_device ?? baseProgress?.effective_device ?? null,
           };
-          let frameSamples = item.frame_samples;
-          let windowSamples = item.window_samples;
+          let frameSamples = stageChanged || modelChanged ? [] : item.frame_samples;
+          let windowSamples = stageChanged || modelChanged ? [] : item.window_samples;
           if (eventTs !== null) {
             if (parsed.current_frame !== null) {
               frameSamples = appendSample(frameSamples, {
                 timestampMs: eventTs,
                 value: parsed.current_frame,
                 unit: 'frames',
-                stage: item.stage ?? 'upscale',
+                stage: 'upscale',
                 modelId: nextProgress.model_id ?? null,
               });
             }
@@ -980,7 +1093,7 @@ export function applyApiV2EventToBatches(
                 timestampMs: eventTs,
                 value: parsed.completed_windows,
                 unit: 'windows',
-                stage: item.stage ?? 'upscale',
+                stage: 'upscale',
                 modelId: nextProgress.model_id ?? null,
               });
             }
@@ -988,13 +1101,13 @@ export function applyApiV2EventToBatches(
           const nextJobCursor = jobSeq !== null ? Math.max(item.event_cursor ?? 0, jobSeq) : item.event_cursor;
           return recomputeDerivedTelemetry({
             ...item,
-            stage: item.stage ?? 'upscale',
+            stage: 'upscale',
             progress: nextProgress,
             ...(nextJobCursor !== undefined ? { event_cursor: nextJobCursor } : {}),
             frame_samples: frameSamples,
             window_samples: windowSamples,
             updated_at: event.at,
-          });
+          }, eventTs);
         });
         applied = true;
       }
