@@ -22,6 +22,16 @@ import nirmal.upscale as upscale_api
 TOKEN = "preflight-test-token"
 
 
+class _RouteTestExecutor:
+    """Test-only readiness hook for exercising v2 HTTP preflight routes."""
+
+    async def submit(self, _job_id, _snapshot, _on_finished) -> None:
+        raise AssertionError("invalid directory requests must fail before executor submission")
+
+    async def request_stop(self, _job_id) -> None:
+        return None
+
+
 def _model_settings():
     models = upscale_api.list_models()
     if not models:
@@ -379,6 +389,63 @@ def test_v2_manifest_rejects_file_and_directory_sources_under_a_parent_junction(
         _manifest(directory_request)
     assert fault.value.status == 422
     assert fault.value.code == "validation_error"
+
+
+def _assert_invalid_directory_link_rejected_by_http_route(link: Path, output_root: Path, database: Path) -> None:
+    store = JobStore(database)
+    app = create_app(
+        store=store,
+        session_token=TOKEN,
+        bound_port=45126,
+        session_id="preflight-route-test",
+        on_shutdown=lambda: None,
+        v2_executor=_RouteTestExecutor(),
+        # Explicit test-only selector lets this request reach preflight. The
+        # request must still fail before any batch, job, or event is persisted.
+        v2_model_is_selectable=lambda: True,
+    )
+    request = _restore_only_request([{"kind": "directory", "path": str(link)}], output_root)
+    with TestClient(app, base_url="http://127.0.0.1:45126") as client:
+        response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=request,
+        )
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "validation_error"
+        connection = store._require_connection()
+        assert connection.execute("SELECT COUNT(*) FROM v2_batches").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM v2_events").fetchone()[0] == 0
+
+
+def test_v2_http_route_rejects_directory_symlink_without_persisting_rows(tmp_path):
+    target = tmp_path / "real-directory"
+    target.mkdir()
+    link = tmp_path / "linked-directory"
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks are unavailable on this host: {exc}")
+    _assert_invalid_directory_link_rejected_by_http_route(link, tmp_path / "out", tmp_path / "route-symlink.sqlite3")
+
+
+def test_v2_http_route_rejects_directory_junction_without_persisting_rows(tmp_path):
+    target = tmp_path / "real-directory"
+    target.mkdir()
+    link = tmp_path / "junction-directory"
+    try:
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        pytest.skip(str(exc))
+    except subprocess.CalledProcessError as exc:
+        pytest.skip(exc.stderr.strip() or exc.stdout.strip() or str(exc))
+    _assert_invalid_directory_link_rejected_by_http_route(link, tmp_path / "out", tmp_path / "route-junction.sqlite3")
 
 
 def test_directory_manifest_is_frozen_after_creation(tmp_path):

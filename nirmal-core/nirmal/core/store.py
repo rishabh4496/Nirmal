@@ -862,6 +862,47 @@ class JobStore:
                 break
         connection.execute("UPDATE v2_batches SET manifest_json=?,counts_json=? WHERE batch_id=?", (_json(manifest), _json(self._v2_counts(manifest)), batch_id))
 
+    def fail_v2_submission(self, job_id: str) -> dict[str, Any]:
+        """Atomically fail a queued job the executor rejected during handoff."""
+        error = {
+            "code": "worker_submission_failed",
+            "message": "The processing worker could not accept this job.",
+        }
+        with self._tx() as (connection, _emitted):
+            row = connection.execute("SELECT batch_id,state FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            if row["state"] == "queued":
+                batch_id = str(row["batch_id"])
+                connection.execute(
+                    "UPDATE v2_jobs SET state='failed',stage=NULL,requested_action=NULL,error_json=?,updated_at=? WHERE job_id=?",
+                    (_json(error), _now(), job_id),
+                )
+                connection.execute(
+                    "UPDATE v2_stage_runs SET state='failed',error_json=?,finished_at=? WHERE job_id=? AND state='queued'",
+                    (_json(error), _now(), job_id),
+                )
+                self._write_v2_manifest_item(connection, job_id, "failed", error)
+                self._v2_emit(
+                    connection,
+                    batch_id,
+                    "job.state",
+                    {"job_id": job_id, "state": "failed", "reason": "worker_submission_failed", "error": error},
+                    job_id=job_id,
+                )
+                batch = connection.execute("SELECT manifest_json FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone()
+                manifest = json.loads(batch["manifest_json"])
+                counts = self._v2_counts(manifest)
+                if counts["queued"] == 0 and counts["active"] == 0 and counts["completed"] == 0 and counts["failed"]:
+                    connection.execute("UPDATE v2_batches SET state='failed' WHERE batch_id=?", (batch_id,))
+                self._v2_emit(
+                    connection,
+                    batch_id,
+                    "batch.snapshot",
+                    {"batch_id": batch_id, "manifest": manifest, "counts": counts},
+                )
+        return self.get_v2_job(job_id)
+
     def control_v2_job(self, job_id: str, action: str) -> dict[str, Any]:
         if action not in {"pause", "resume", "cancel"}:
             raise ValidationFailure("Invalid job action", details={"field": "action"})
@@ -890,9 +931,11 @@ class JobStore:
                     raise ConflictError(f"Cannot pause a job in state {state}")
             elif action == "resume":
                 if state == "paused":
-                    target = row["paused_from_state"] or "queued"
-                    connection.execute("UPDATE v2_jobs SET state=?,stage=NULL,requested_action=NULL,paused_from_state=NULL,updated_at=? WHERE job_id=?", (target, now, job_id))
+                    # Recovered active work has no live owner after a restart.
+                    # Resume it as queued so a dispatcher always reclaims it.
+                    connection.execute("UPDATE v2_jobs SET state='queued',stage=NULL,requested_action=NULL,paused_from_state=NULL,updated_at=? WHERE job_id=?", (now, job_id))
                     connection.execute("UPDATE v2_stage_runs SET state='queued' WHERE job_id=? AND state='paused'", (job_id,))
+                    self._write_v2_manifest_item(connection, job_id, "queued")
                     changed = True
                 elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"} and row["requested_action"] == "pause":
                     connection.execute("UPDATE v2_jobs SET requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
@@ -959,7 +1002,7 @@ class JobStore:
                         connection.execute("UPDATE v2_jobs SET requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
                         changed = True
                 elif action == "stop":
-                    if state == "queued":
+                    if state in {"queued", "paused"}:
                         connection.execute("UPDATE v2_jobs SET state='stopped',stage=NULL,requested_action=NULL,resume_eligible=0,updated_at=? WHERE job_id=?", (now, job_id))
                         self._write_v2_manifest_item(connection, job_id, "cancelled")
                         self._v2_emit(connection, batch_id, "job.stopped", {"job_id": job_id, "state": "stopped", "completed_percent": 0, "ready_part_ids": [], "partial_ready_part_ids": [], "partial_output_path": None, "resume_eligible": False, "assembly_error": None}, job_id=job_id)
@@ -1249,7 +1292,7 @@ class JobStore:
             now = _now()
             if state in {"completed", "failed", "stopped", "cancelled"}:
                 pass
-            elif state == "queued":
+            elif state in {"queued", "paused"}:
                 connection.execute("UPDATE v2_jobs SET state='stopped',requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
                 self._write_v2_manifest_item(connection, job_id, "cancelled")
                 changed = True

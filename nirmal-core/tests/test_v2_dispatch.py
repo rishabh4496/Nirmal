@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
+import av
+import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from nirmal.api.app import create_app
@@ -11,6 +17,101 @@ from nirmal.core import JobStore
 
 TOKEN = "v2-dispatch-test-token"
 PORT = 46217
+
+
+class _TestOnlyExecutor:
+    """Test-only lifecycle stub; it never performs production inference."""
+
+    def __init__(self, store: JobStore, *, finish_on_submit: bool = True, fail_sources=()) -> None:
+        self.store = store
+        self.finish_on_submit = finish_on_submit
+        self.fail_sources = {str(path) for path in fail_sources}
+        self.submitted: list[tuple[str, str]] = []
+        self.stop_requests: list[str] = []
+        self._finish_callbacks = {}
+
+    def _record_state(self, job_id: str, state: str, stage: str | None = None) -> None:
+        with self.store._tx() as (connection, _events):
+            row = connection.execute("SELECT batch_id FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            assert row is not None
+            batch_id = str(row["batch_id"])
+            connection.execute("UPDATE v2_jobs SET state=?,stage=? WHERE job_id=?", (state, stage, job_id))
+            manifest_state = "completed" if state == "completed" else "active"
+            self.store._write_v2_manifest_item(connection, job_id, manifest_state)
+            self.store._v2_emit(
+                connection,
+                batch_id,
+                "job.state",
+                {"job_id": job_id, "state": state, "test_only_executor": True},
+                job_id=job_id,
+            )
+
+    async def submit(self, job_id: str, snapshot: dict[str, Any], on_finished) -> None:
+        source = str(snapshot["request"]["source"]["path"])
+        self.submitted.append((job_id, source))
+        if source in self.fail_sources:
+            raise RuntimeError("test-only rejected submission")
+        self._finish_callbacks[job_id] = on_finished
+        if not self.finish_on_submit:
+            self._record_state(job_id, "upscaling", "upscale")
+            return
+        self._record_state(job_id, "scanning", "scan")
+        self._record_state(job_id, "upscaling", "upscale")
+        self._record_state(job_id, "completed")
+        await on_finished(job_id)
+
+    async def finish(self, job_id: str) -> dict[str, Any]:
+        return await self._finish_callbacks.pop(job_id)(job_id)
+
+    async def request_stop(self, job_id: str) -> None:
+        self.stop_requests.append(job_id)
+
+
+def _write_sdr_clip(path: Path) -> None:
+    if "ffv1" not in av.codecs_available:
+        pytest.skip("PyAV FFV1 encoder is unavailable")
+    from av.video.reformatter import ColorPrimaries, Colorspace, ColorTrc
+
+    with av.open(path, mode="w", format="matroska") as output:
+        video = output.add_stream("ffv1", rate=25)
+        video.width = 32
+        video.height = 24
+        video.pix_fmt = "yuv420p"
+        video.codec_context.color_primaries = ColorPrimaries.BT709
+        video.codec_context.color_trc = ColorTrc.BT709
+        video.codec_context.colorspace = Colorspace.ITU709
+        for index in range(4):
+            rgb = np.full((24, 32, 3), index * 20, dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
+            frame.pts = index
+            frame.time_base = Fraction(1, 25)
+            frame.color_primaries = ColorPrimaries.BT709
+            frame.color_trc = ColorTrc.BT709
+            frame.colorspace = Colorspace.ITU709
+            for packet in video.encode(frame):
+                output.mux(packet)
+        for packet in video.encode(None):
+            output.mux(packet)
+
+
+def _restore_only_body(sources: list[Path], output_root: Path) -> dict[str, Any]:
+    return {
+        "sources": [{"kind": "file", "path": str(path)} for path in sources],
+        "recursive": False,
+        "on_error": "continue",
+        "mode": "restore_only",
+        "restoration_settings": {"model_id": "test-only-restoration-model"},
+        "upscale": None,
+        "output": {
+            "output_root": str(output_root),
+            "temp_root": None,
+            "container": "auto",
+            "codec": "h264",
+            "quality": "same_as_source",
+            "overwrite": "reject",
+            "color_policy": "sdr_bt709_only",
+        },
+    }
 
 
 def _create_batch(store: JobStore, tmp_path, count: int = 1) -> tuple[str, list[str]]:
@@ -147,4 +248,143 @@ def test_api_keeps_v2_unavailable_and_routes_store_only_controls(tmp_path):
         assert create.json()["error"]["code"] == "workers_not_ready"
         assert store.get_v2_job(job_id)["state"] == "stopped"
         assert len(store.queued_v2_job_ids()) == 0
+    store.close()
+
+
+def test_api_batch_and_job_submission_use_explicit_test_only_executor_and_record_failures(tmp_path):
+    store = JobStore(tmp_path / "executor-api.sqlite3")
+    store.initialize()
+    good_source = tmp_path / "good.mkv"
+    rejected_source = tmp_path / "worker-rejects.mkv"
+    direct_source = tmp_path / "direct.mkv"
+    for source in (good_source, rejected_source, direct_source):
+        _write_sdr_clip(source)
+    executor = _TestOnlyExecutor(store, fail_sources=[rejected_source])
+    app = create_app(
+        store=store,
+        session_token=TOKEN,
+        bound_port=PORT,
+        session_id="v2-test-only-executor",
+        on_shutdown=lambda: None,
+        v2_executor=executor,
+        # This selector is an explicit test seam. Production derives readiness
+        # from verified available models and has no executor by default.
+        v2_model_is_selectable=lambda: True,
+    )
+    with TestClient(app, base_url=f"http://127.0.0.1:{PORT}") as client:
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        batch = client.post(
+            "/api/v2/batches",
+            headers=headers,
+            json=_restore_only_body([good_source, rejected_source], tmp_path / "batch-out"),
+        )
+        assert batch.status_code == 202
+        batch_body = batch.json()
+        assert batch_body["accepted_count"] == 1
+        assert sorted(item["state"] for item in batch_body["items"]) == ["completed", "failed"]
+        failed_item = next(item for item in batch_body["items"] if item["state"] == "failed")
+        assert failed_item["error"]["code"] == "worker_submission_failed"
+
+        direct_request = _restore_only_body([direct_source], tmp_path / "direct-out")
+        direct_request["source"] = direct_request.pop("sources")[0]
+        direct_request.pop("recursive")
+        direct_request.pop("on_error")
+        direct = client.post("/api/v2/jobs", headers=headers, json=direct_request)
+        assert direct.status_code == 202
+        assert direct.json()["state"] == "completed"
+
+        assert {source for _job_id, source in executor.submitted} == {
+            str(good_source), str(rejected_source), str(direct_source)
+        }
+        batch_id = batch_body["batch_id"]
+        batch_snapshot = store.get_v2_batch(batch_id)
+        assert batch_snapshot["counts"]["queued"] == 0
+        assert batch_snapshot["counts"]["completed"] == 1
+        assert batch_snapshot["counts"]["failed"] == 1
+        events = store.v2_events_after(batch_id, 0)
+        assert any(event["type"] == "job.state" and event["data"]["state"] == "scanning" for event in events)
+        assert any(event["type"] == "job.state" and event["data"]["state"] == "upscaling" for event in events)
+        assert any(event["type"] == "job.state" and event["data"]["state"] == "completed" for event in events)
+        assert any(event["type"] == "job.state" and event["data"].get("reason") == "worker_submission_failed" for event in events)
+
+
+@pytest.mark.parametrize("stop_kind", ["job", "batch"])
+def test_active_stop_waits_for_executor_drain_and_notifies_owner(tmp_path, stop_kind):
+    store = JobStore(tmp_path / f"active-stop-{stop_kind}.sqlite3")
+    store.initialize()
+    batch_id, job_ids = _create_batch(store, tmp_path, count=2 if stop_kind == "batch" else 1)
+    executor = _TestOnlyExecutor(store, finish_on_submit=False)
+    dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+    active_id = job_ids[0]
+
+    async def exercise() -> None:
+        await dispatcher.submit(active_id)
+        assert store.get_v2_job(active_id)["state"] == "upscaling"
+        if stop_kind == "job":
+            result = await dispatcher.control_job(active_id, "stop")
+            assert result["snapshot"]["state"] == "stopping"
+        else:
+            result = await dispatcher.control_batch(batch_id, "stop")
+            assert result["snapshot"]["state"] == "stopping"
+            assert store.get_v2_job(job_ids[1])["state"] == "stopped"
+        assert executor.stop_requests == [active_id]
+        assert store.get_v2_job(active_id)["state"] == "stopping"
+        drained = await executor.finish(active_id)
+        assert drained["state"] == "stopped"
+
+    asyncio.run(exercise())
+    store.close()
+
+
+def test_queued_and_paused_stop_complete_without_executor_ownership(tmp_path):
+    store = JobStore(tmp_path / "inactive-stop.sqlite3")
+    store.initialize()
+    queued_batch, [queued_id] = _create_batch(store, tmp_path)
+    paused_batch, [paused_id] = _create_batch(store, tmp_path)
+    executor = _TestOnlyExecutor(store)
+    dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+
+    async def exercise() -> None:
+        queued = await dispatcher.control_job(queued_id, "stop")
+        assert queued["snapshot"]["state"] == "stopped"
+        await asyncio.to_thread(store.control_v2_job, paused_id, "pause")
+        paused = await dispatcher.control_job(paused_id, "stop")
+        assert paused["snapshot"]["state"] == "stopped"
+
+    asyncio.run(exercise())
+    assert store.get_v2_batch(queued_batch)["state"] == "stopped"
+    assert store.get_v2_batch(paused_batch)["state"] == "stopped"
+    assert executor.stop_requests == []
+    store.close()
+
+
+def test_recovered_active_job_resumes_to_queued_and_is_dispatched(tmp_path):
+    store = JobStore(tmp_path / "resume-recovered.sqlite3")
+    store.initialize()
+    _batch_id, [job_id] = _create_batch(store, tmp_path)
+    with store._tx() as (connection, _events):
+        connection.execute(
+            "UPDATE v2_jobs SET state='upscaling',stage='upscale' WHERE job_id=?", (job_id,)
+        )
+        connection.execute(
+            "UPDATE v2_stage_runs SET state='running' WHERE job_id=? AND stage='upscale'", (job_id,)
+        )
+    part = store.create_job_part(job_id, 0, 0, 9, 0, 9, 1, 25, 0, 9, "resume-part.mkv")
+    assert store.recover_interrupted_v2() == [job_id]
+    assert store.get_v2_job(job_id)["state"] == "paused"
+    assert store._require_connection().execute(
+        "SELECT paused_from_state FROM v2_jobs WHERE job_id=?", (job_id,)
+    ).fetchone()[0] == "upscaling"
+
+    executor = _TestOnlyExecutor(store, finish_on_submit=False)
+    dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+
+    async def exercise() -> None:
+        resumed = await dispatcher.control_job(job_id, "resume")
+        assert resumed["snapshot"]["state"] == "upscaling"
+
+    asyncio.run(exercise())
+    assert executor.submitted == [(job_id, str(tmp_path / "input.mkv"))]
+    assert store.get_v2_job(job_id)["state"] == "upscaling"
+    assert [saved["part_id"] for saved in store.get_v2_job(job_id)["parts"]] == [part["part_id"]]
     store.close()

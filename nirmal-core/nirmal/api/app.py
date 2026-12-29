@@ -56,7 +56,7 @@ from .capabilities import CapabilityCache
 from .jobs import GpuWorkGate, ScanJobDispatcher
 from .lora import create_lora_router
 from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, model_descriptor
-from .v2_dispatch import V2JobDispatcher, V2WorkerUnavailable
+from .v2_dispatch import V2Executor, V2JobDispatcher, V2SubmissionFailed, V2WorkerUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -834,6 +834,8 @@ def create_app(
     on_shutdown: Callable[[], None],
     max_body_bytes: int = DEFAULT_BODY_LIMIT,
     engine_status_provider: Callable[[str], Any] | None = None,
+    v2_executor: V2Executor | None = None,
+    v2_model_is_selectable: Callable[[], bool] | None = None,
 ) -> FastAPI:
     """Build an isolated API instance around injected runtime dependencies.
 
@@ -854,7 +856,11 @@ def create_app(
         journal_root=store.db_path.parent / "scan-journals",
         gpu_gate=gpu_work_gate,
     )
-    v2_dispatcher = V2JobDispatcher(store)
+    v2_dispatcher = V2JobDispatcher(
+        store,
+        executor=v2_executor,
+        model_is_selectable=v2_model_is_selectable or (lambda: _available_engine_count() > 0),
+    )
     def has_active_video_work() -> bool:
         return store.has_active_video_work()
 
@@ -984,6 +990,21 @@ def create_app(
         request_data = body.model_dump(mode="json")
         request_data["segmentation"] = _v2_segmentation(body)
         result = await asyncio.to_thread(store.create_v2_batch, str(uuid.uuid4()), request_data, manifest, excluded=excluded)
+        for item in result["manifest"]:
+            job_id = item.get("job_id")
+            if item.get("state") == "queued" and isinstance(job_id, str):
+                try:
+                    await v2_dispatcher.submit(job_id)
+                except V2SubmissionFailed:
+                    # The dispatcher has atomically marked the job failed and
+                    # updated its batch manifest and events. Other siblings can
+                    # still be accepted by the executor.
+                    continue
+                except V2WorkerUnavailable:
+                    # Readiness may change between the batch check and handoff.
+                    # Persist that failure so no accepted row is left queued.
+                    await asyncio.to_thread(store.fail_v2_submission, job_id)
+        result = await asyncio.to_thread(store.get_v2_batch, result["batch_id"])
         items = [{key: item.get(key) for key in ("input", "job_id", "state", "error")} for item in result["manifest"]]
         return {
             "batch_id": result["batch_id"],

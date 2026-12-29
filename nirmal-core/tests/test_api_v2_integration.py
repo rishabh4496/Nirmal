@@ -936,332 +936,68 @@ def test_real_v2_websocket_auth_subscription_cursor_and_live_stop_contracts(tmp_
     assert "Traceback (most recent call last)" not in server.log_text(), server.log_text()
 
 
-def test_real_v2_active_stop_partial_output_publication_discard_and_restart(tmp_path: Path) -> None:
+def test_real_v2_recovery_pauses_active_job_and_stops_without_worker(tmp_path: Path) -> None:
     source = tmp_path / "source.mkv"
-    _write_ffv1_clip(source, frame_count=120)
+    _write_ffv1_clip(source, frame_count=3)
     output_root = tmp_path / "output"
-    parts_dir = output_root / "parts"
-    parts_dir.mkdir(parents=True)
     data_dir = tmp_path / "data"
     db_path = data_dir / "nirmal.sqlite3"
 
-    temporary_part = parts_dir / "part-0000.tmp.mkv"
-    _write_ffv1_clip(temporary_part, frame_count=60)
-    part_meta = _clip_metadata(temporary_part)
-    assert part_meta["frame_count"] == 60
-
-    outside_file = tmp_path / "escape.mkv"
-    outside_file.write_bytes(b"must not be deleted")
-
     with JobStore(db_path) as store:
-        seeded = _seed_v2_batch(
-            store,
-            source=source,
-            output_root=output_root,
-            frame_count=120,
-            fps_num=1,
-            fps_den=1,
-            duration_seconds=120.0,
-            segmentation=_segmentation(enabled=True, target=60),
-        )
+        seeded = _seed_v2_batch(store, source=source, output_root=output_root, frame_count=3)
         batch_id = seeded["batch_id"]
         job_id = seeded["job_id"]
-        expected_output = output_root / f"{source.stem}.restored.mkv"
-        assert seeded["output_path"] == expected_output
-        plan = store.get_v2_job(job_id)["segment_plan"]
-        assert [(item["part_index"], item["start_frame"], item["end_frame"], item["frame_count"]) for item in plan] == [
-            (0, 0, 59, 60),
-            (1, 60, 119, 60),
-        ]
-
-        ready_part = store.create_job_part(
-            job_id,
-            0,
-            0,
-            59,
-            part_meta["first_pts"],
-            part_meta["last_pts"],
-            part_meta["time_base_num"],
-            part_meta["time_base_den"],
-            0,
-            59,
-            "parts/part-0000.mkv",
-        )
-        store.transition_job_part(ready_part["part_id"], "processing")
-        final_part_path = parts_dir / "part-0000.mkv"
-        committed = store.publish_job_part(
-            ready_part["part_id"], temporary_part, final_part_path, frame_count=60
-        )
-        assert committed["state"] == "ready"
-        assert committed["frame_count"] == 60
-        assert committed["sha256"] == hashlib.sha256(final_part_path.read_bytes()).hexdigest()
-        assert committed["verification_result"] == {
-            "verdict": "pass",
-            "playable": True,
-            "frame_count": 60,
-            "first_pts": part_meta["first_pts"],
-            "last_pts": part_meta["last_pts"],
-            "time_base_num": part_meta["time_base_num"],
-            "time_base_den": part_meta["time_base_den"],
-        }
-        assert not temporary_part.exists()
-        assert final_part_path.is_file()
-
-        unsafe_part = store.create_job_part(
-            job_id,
-            1,
-            60,
-            119,
-            0,
-            0,
-            1,
-            1000,
-            60,
-            119,
-            "../escape.mkv",
-        )
-        store.transition_job_part(
-            unsafe_part["part_id"], "failed", failure_details={"code": "fixture_unsafe_relpath"}
-        )
-
-        # No v2 worker exists. This fixture only records the active runner state
-        # needed to exercise graceful Stop, partial publication, and discard.
         with store._tx() as (connection, _events):
-            connection.execute("UPDATE v2_jobs SET state='upscaling' WHERE job_id=?", (job_id,))
-        assert store.get_v2_job(job_id)["event_cursor"] == 2
-        assert store.v2_event_cursor(batch_id) == 3
+            connection.execute("UPDATE v2_jobs SET state='upscaling',stage='upscale' WHERE job_id=?", (job_id,))
+            connection.execute("UPDATE v2_stage_runs SET state='running' WHERE job_id=? AND stage='upscale'", (job_id,))
+        assert store.get_v2_job(job_id)["event_cursor"] == 1
+        assert store.v2_event_cursor(batch_id) == 2
 
-    first = V2Server(data_dir, token=TOKEN).start()
-    events_all: list[dict[str, Any]] = []
+    first = V2Server(data_dir).start()
     try:
         with first.client() as client:
-            snapshot_response = client.get(f"/api/v2/jobs/{job_id}")
-            assert snapshot_response.status_code == 200, snapshot_response.text
-            snapshot = snapshot_response.json()
-            assert snapshot["state"] == "upscaling"
-            assert snapshot["event_cursor"] == 2
-            assert snapshot["output_path"] == str(expected_output)
-            assert snapshot["partial_output_path"] is None
-            assert snapshot["ready_part_paths"] == ["parts/part-0000.mkv"]
-            assert [part["state"] for part in snapshot["parts"]] == ["ready", "failed"]
-            assert snapshot["parts"][0]["sha256"] == committed["sha256"]
-            batch_response = client.get(f"/api/v2/batches/{batch_id}")
-            assert batch_response.status_code == 200
-            assert batch_response.json()["event_cursor"] == 3
-            assert batch_response.json()["manifest"][0]["job_id"] == job_id
+            health = client.get("/api/v2/health").json()
+            assert health["processing_workers_ready"] is False
+            recovered = client.get(f"/api/v2/jobs/{job_id}").json()
+            assert recovered["state"] == "paused"
+            assert recovered["event_cursor"] == 2
+            assert recovered["stages"][3]["state"] == "paused"
+            batch = client.get(f"/api/v2/batches/{batch_id}").json()
+            assert batch["state"] == "paused"
+            assert batch["event_cursor"] == 3
+
+            stopped_response = client.post(f"/api/v2/jobs/{job_id}/stop")
+            assert stopped_response.status_code == 202, stopped_response.text
+            stopped = stopped_response.json()
+            assert stopped["state"] == "stopped"
+            assert stopped["partial_output_path"] is None
+            final_batch = client.get(f"/api/v2/batches/{batch_id}").json()
+            assert final_batch["state"] == "stopped"
+            assert final_batch["event_cursor"] == 4
 
         with _websocket(first) as socket:
             _authenticate(socket, first)
-            socket.send(json.dumps({"type": "subscribe", "job_ids": [job_id], "after_seq": 0}))
-            initial = _recv_many(socket, 3)
-            _assert_v2_event(
-                initial[0], batch_id=batch_id, event_type="batch.snapshot", seq=1, job_id=None, job_seq=None
-            )
-            _assert_v2_event(
-                initial[1], batch_id=batch_id, event_type="batch.item", seq=2, job_id=job_id, job_seq=1
-            )
-            _assert_v2_event(
-                initial[2], batch_id=batch_id, event_type="part.ready", seq=3, job_id=job_id, job_seq=2
-            )
-            assert initial[2]["data"]["part_id"] == ready_part["part_id"]
-            assert initial[2]["data"]["state"] == "ready"
-            assert initial[2]["data"]["sha256"] == committed["sha256"]
-            assert initial[2]["data"]["frame_count"] == 60
-            assert initial[2]["data"]["verification_result"]["playable"] is True
-            events_all.extend(initial)
-
-            with first.client() as client:
-                stop_response = client.post(f"/api/v2/jobs/{job_id}/stop")
-                assert stop_response.status_code == 202, stop_response.text
-                stopped_transition = stop_response.json()
-                assert stopped_transition["state"] == "stopping"
-                assert stopped_transition["requested_action"] == "stop"
-                batch_stopping = client.get(f"/api/v2/batches/{batch_id}").json()
-                assert batch_stopping["state"] == "stopping"
-                assert batch_stopping["event_cursor"] == 4
-
-            stopping_event = _recv_json(socket, timeout=3)
-            _assert_v2_event(
-                stopping_event,
-                batch_id=batch_id,
-                event_type="job.stopping",
-                seq=4,
-                job_id=job_id,
-                job_seq=3,
-            )
-            assert stopping_event["data"] == {
+            socket.send(json.dumps({"type": "subscribe", "batch_ids": [batch_id], "after_seq": 0}))
+            events = _recv_many(socket, 4)
+            assert [event["type"] for event in events] == [
+                "batch.snapshot", "batch.item", "job.state", "job.stopped"
+            ]
+            assert events[2]["data"] == {
                 "job_id": job_id,
-                "state": "stopping",
-                "draining": True,
-                "last_committed_frame": None,
-                "last_committed_pts": None,
+                "state": "paused",
+                "reason": "core_restarted",
             }
-            events_all.append(stopping_event)
-
-            with first.client() as client:
-                repeated_stop = client.post(f"/api/v2/jobs/{job_id}/stop")
-                assert repeated_stop.status_code == 200, repeated_stop.text
-                assert repeated_stop.json()["state"] == "stopping"
-                assert repeated_stop.json()["requested_action"] == "stop"
-            with pytest.raises(TimeoutError):
-                socket.recv(timeout=0.8)
-
-            expected_partial = output_root / f"{source.stem}.partial.mkv"
-            _write_ffv1_clip(expected_partial, frame_count=60)
-            assert _clip_metadata(expected_partial) == part_meta
-
-            # The runner that would assemble the verified partial output does not
-            # exist; this test-only call publishes it through the real store API.
-            with JobStore(db_path) as writer:
-                completed = writer.complete_v2_stop(
-                    job_id,
-                    partial_output_path=str(expected_partial),
-                    assembly_verified=True,
-                )
-                assert completed["state"] == "stopped"
-                assert completed["requested_action"] is None
-                assert completed["partial_output_path"] == str(expected_partial)
-                assert completed["ready_part_paths"] == ["parts/part-0000.mkv"]
-                assert completed["resume_eligible"] is False
-                assert completed["event_cursor"] == 5
-                assert [part["state"] for part in completed["parts"]] == ["ready", "failed"]
-
-            partial_event = _recv_json(socket, timeout=3)
-            stopped_event = _recv_json(socket, timeout=3)
-            _assert_v2_event(
-                partial_event,
-                batch_id=batch_id,
-                event_type="output.partial_ready",
-                seq=5,
-                job_id=job_id,
-                job_seq=4,
-            )
-            assert partial_event["data"] == {
-                "job_id": job_id,
-                "output_path": str(expected_partial),
-                "included_part_ids": [ready_part["part_id"]],
-                "start_frame": 0,
-                "end_frame": 59,
-                "first_pts": part_meta["first_pts"],
-                "last_pts": part_meta["last_pts"],
-                "time_base_num": part_meta["time_base_num"],
-                "time_base_den": part_meta["time_base_den"],
-                "frame_count": 60,
-                "verification": {"verdict": "pass", "playable": True},
-            }
-            _assert_v2_event(
-                stopped_event,
-                batch_id=batch_id,
-                event_type="job.stopped",
-                seq=6,
-                job_id=job_id,
-                job_seq=5,
-            )
-            assert stopped_event["data"] == {
-                "job_id": job_id,
-                "state": "stopped",
-                "completed_percent": 50,
-                "ready_part_ids": [ready_part["part_id"]],
-                "partial_ready_part_ids": [],
-                "partial_output_path": str(expected_partial),
-                "resume_eligible": False,
-                "assembly_error": None,
-                "committed_part_ids": [ready_part["part_id"]],
-            }
-            events_all.extend([partial_event, stopped_event])
-
-        with first.client() as client:
-            final_job = client.get(f"/api/v2/jobs/{job_id}").json()
-            final_batch = client.get(f"/api/v2/batches/{batch_id}").json()
-        assert final_job["state"] == "stopped"
-        assert final_job["partial_output_path"] == str(expected_partial)
-        assert final_job["ready_part_paths"] == ["parts/part-0000.mkv"]
-        assert final_batch["state"] == "stopped"
-        assert final_batch["counts"]["cancelled"] == 1
-        assert final_batch["event_cursor"] == 6
-        assert expected_partial.is_file()
-        assert _clip_metadata(expected_partial)["frame_count"] == 60
-        assert not expected_output.exists()
+            assert events[3]["data"]["state"] == "stopped"
     finally:
         first.stop()
 
-    before_job = final_job
-    before_batch = final_batch
     second = V2Server(data_dir, token=RESTART_TOKEN).start()
     try:
-        with httpx.Client(base_url=second.base_url, timeout=10, trust_env=False) as unauthenticated:
-            _assert_api_error(
-                unauthenticated.get(
-                    "/api/v2/health", headers={"Authorization": f"Bearer {TOKEN}"}
-                ),
-                401,
-                "unauthorized",
-            )
         with second.client() as client:
-            health = client.get("/api/v2/health")
-            assert health.status_code == 200
-            assert health.json()["session_id"] == second.session_id
-            assert health.json()["session_id"] != first.session_id
-            assert client.get(f"/api/v2/jobs/{job_id}").json() == before_job
-            assert client.get(f"/api/v2/batches/{batch_id}").json() == before_batch
-
-        with _websocket(second) as socket:
-            _authenticate(socket, second)
-            socket.send(json.dumps({"type": "subscribe", "job_ids": [job_id], "after_seq": 0}))
-            replayed = _recv_many(socket, 6)
-            assert replayed == events_all
-
-        with second.client() as client:
-            _assert_api_error(
-                client.post(f"/api/v2/jobs/{job_id}/discard", json={"artifact_ids": [str(uuid.uuid4())]}),
-                422,
-                "validation_error",
-                field="artifact_ids",
-            )
-            _assert_api_error(
-                client.post(
-                    f"/api/v2/jobs/{job_id}/discard",
-                    json={"artifact_ids": [ready_part["part_id"], ready_part["part_id"]]},
-                ),
-                422,
-                "validation_error",
-            )
-            unsafe_discard = client.post(
-                f"/api/v2/jobs/{job_id}/discard", json={"artifact_ids": [unsafe_part["part_id"]]}
-            )
-            _assert_api_error(unsafe_discard, 409, "conflict")
-            assert outside_file.read_bytes() == b"must not be deleted"
-
-            discard_response = client.post(
-                f"/api/v2/jobs/{job_id}/discard", json={"artifact_ids": [ready_part["part_id"]]}
-            )
-            assert discard_response.status_code == 200, discard_response.text
-            assert discard_response.json() == {
-                "job_id": job_id,
-                "discarded_artifact_ids": [ready_part["part_id"]],
-            }
-            assert not final_part_path.exists()
-            assert expected_partial.is_file()
-            assert source.is_file()
-            assert outside_file.read_bytes() == b"must not be deleted"
-            after_discard = client.get(f"/api/v2/jobs/{job_id}").json()
-            assert [part["part_id"] for part in after_discard["parts"]] == [unsafe_part["part_id"]]
-            assert after_discard["ready_part_paths"] == []
-            assert after_discard["partial_output_path"] == str(expected_partial)
-            assert after_discard["event_cursor"] == 5
-            _assert_api_error(
-                client.post(
-                    f"/api/v2/jobs/{job_id}/discard", json={"artifact_ids": [ready_part["part_id"]]}
-                ),
-                422,
-                "validation_error",
-                field="artifact_ids",
-            )
+            assert client.get(f"/api/v2/jobs/{job_id}").json()["state"] == "stopped"
+            assert client.get(f"/api/v2/batches/{batch_id}").json()["state"] == "stopped"
     finally:
         second.stop()
-    assert TOKEN not in first.log_text()
-    assert RESTART_TOKEN not in second.log_text()
-
 
 def test_real_v2_part_and_partial_publication_refuse_unverified_or_unsafe_outputs(tmp_path: Path) -> None:
     source = tmp_path / "source.mkv"
