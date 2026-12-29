@@ -124,6 +124,153 @@ def test_backend_fault_on_submit_is_fail_not_blocked():
     assert gate.status == verify.FAIL
 
 
+@pytest.mark.parametrize(
+    ("status", "error_code"),
+    [
+        (400, "validation_error"),
+        (401, "unauthorized"),
+        (403, "forbidden"),
+        (404, "not_found"),
+        (409, "output_collision"),
+        (422, "subtitle_already_present"),
+        (500, "workers_not_ready"),
+        (503, "internal_error"),
+        (503, None),
+    ],
+)
+def test_non_503_workers_not_ready_refusal_is_fail_not_blocked(status, error_code):
+    body = {"error": {"code": error_code}} if error_code is not None else {"error": {}}
+    gate = _readiness(flag=False, verified=False, status=status, body=body)
+    assert gate.status == verify.FAIL
+    assert gate.failures
+    assert "expected 503 workers_not_ready" in gate.detail
+
+
+def test_restore_only_ready_scopes_v2_upscale_engine_status():
+    v1, v2 = _model_lists(verified=True)
+    health_no_v2 = {**_ready_v2(True), "available_engine_count": 0}
+    gate_no_v2 = verify.evaluate_processing_readiness(
+        v2_health=health_no_v2, v1_models=v1, v2_models=v2, submit_status=202, submit_body={"job_id": "x"},
+    )
+    assert gate_no_v2.status == verify.PASS
+    assert gate_no_v2.facts["submit_probe_mode"] == "restore_only"
+    assert gate_no_v2.facts["v2_available_engine_count"] == 0
+    assert gate_no_v2.facts["v2_upscale_ready"] is False
+    assert "restore_only" in gate_no_v2.detail
+    assert "v2 upscale engines not ready" in gate_no_v2.detail
+
+    v2_selectable = {"models": [{"model_id": "kiyo-ltx-v1.2", "verification_state": "available", "selectable": True}]}
+    health_v2 = {**_ready_v2(True), "available_engine_count": 1}
+    gate_v2 = verify.evaluate_processing_readiness(
+        v2_health=health_v2, v1_models=v1, v2_models=v2_selectable, submit_status=202, submit_body={"job_id": "x"},
+    )
+    assert gate_v2.status == verify.PASS
+    assert gate_v2.facts["v2_upscale_ready"] is True
+    assert "v2 upscale engines selectable: kiyo-ltx-v1.2" in gate_v2.detail
+
+
+def test_v2_selectable_contradicting_available_engine_count_is_fail():
+    v1, _ = _model_lists(verified=True)
+    v2_selectable = {"models": [{"model_id": "kiyo-ltx-v1.2", "verification_state": "available", "selectable": True}]}
+    health = {**_ready_v2(True), "available_engine_count": 0}
+    gate = verify.evaluate_processing_readiness(
+        v2_health=health, v1_models=v1, v2_models=v2_selectable, submit_status=202, submit_body={"job_id": "x"},
+    )
+    assert gate.status == verify.FAIL
+    assert any("contradiction" in f and "available_engine_count=0" in f for f in gate.failures)
+
+
+@pytest.mark.parametrize("bad_count", [True, False, -1, "1", None])
+def test_invalid_available_engine_count_is_fail(bad_count):
+    v1, v2 = _model_lists(verified=False)
+    health = {**_ready_v2(False), "available_engine_count": bad_count}
+    gate = verify.evaluate_processing_readiness(
+        v2_health=health, v1_models=v1, v2_models=v2, submit_status=503, submit_body={"error": {"code": "workers_not_ready"}},
+    )
+    assert gate.status == verify.FAIL
+    assert any("available_engine_count" in f for f in gate.failures)
+
+
+@pytest.mark.parametrize("bad_port", [None, True, False, 0, -1, 65536, "8000", 8000.0])
+def test_backend_client_rejects_invalid_ports(bad_port):
+    with pytest.raises(ValueError):
+        verify.BackendClient(bad_port, "secret-token")
+
+
+@pytest.mark.parametrize(
+    ("port", "ready_port"),
+    [
+        (None, None),
+        (True, True),
+        (0, 0),
+        (65536, 65536),
+        ("8000", "8000"),
+        (4000, 4001),
+    ],
+)
+def test_run_backend_checks_refuses_invalid_core_port_before_http(tmp_path, monkeypatch, port, ready_port):
+    killed = []
+
+    class FakeCore:
+        def __init__(self, core_python, data_dir, token, stderr_log):
+            self.ready = {"type": "nirmal.server.ready", "protocol_versions": [1, 2], "port": ready_port}
+            self.port = port
+            self.weights_env_present = []
+
+        def kill_tree(self):
+            killed.append(True)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("BackendClient must not be constructed for an invalid ready port")
+
+    monkeypatch.setattr(verify, "CoreProcess", FakeCore)
+    monkeypatch.setattr(verify, "BackendClient", fail_if_called)
+    backend, processing, extra = verify.run_backend_checks(Path(sys.executable), tmp_path, tmp_path / "fx.mp4")
+    assert killed == [True]
+    assert backend.status == verify.FAIL
+    assert "invalid core ready port" in backend.failures
+    assert processing.status == verify.NOT_RUN
+    assert extra["core_stderr_file"].endswith("core-stderr.log")
+
+
+def test_backend_http_rejects_boolean_ready_port():
+    gate = verify.evaluate_backend_http(
+        ready={"type": "nirmal.server.ready", "protocol_versions": [1, 2], "port": True,
+               "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c"},
+        v1_status=200, v1_health={"state": "ready", "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c", "protocol_version": 1},
+        v2_status=200, v2_health={"protocol_version": 2, "state": "ready", "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c", "http_ready": True},
+        unauth_status=401,
+        shutdown={"shutdown_http_status": 202, "exit_code": 0, "forced_kill": False,
+                  "children_before_shutdown": [], "children_alive_after_shutdown": [],
+                  "process_table_observable": True},
+    )
+    assert gate.status == verify.FAIL
+    assert "ready line is malformed" in gate.failures
+
+
+def test_core_process_startup_failure_persists_redacted_stderr(tmp_path, monkeypatch):
+    stderr_log = tmp_path / "logs" / "core-stderr.log"
+    secret = "tok-should-not-appear"
+    real_popen = subprocess.Popen
+
+    def crashing_popen(args, **kwargs):
+        code = (
+            "import os, sys; "
+            "sys.stderr.write('boom token=' + os.environ.get('NIRMAL_SESSION_TOKEN', '') + '\\n'); "
+            "sys.stderr.flush(); sys.exit(9)"
+        )
+        return real_popen([sys.executable, "-c", code], **{k: v for k, v in kwargs.items() if k != "cwd"})
+
+    monkeypatch.setattr(verify.subprocess, "Popen", crashing_popen)
+    with pytest.raises(verify.ToolError) as excinfo:
+        verify.CoreProcess(Path(sys.executable), tmp_path / "data", secret, stderr_log)
+    msg = str(excinfo.value)
+    assert "boom token=[REDACTED]" in msg
+    assert secret not in msg
+    assert stderr_log.is_file()
+    assert "boom token=" in stderr_log.read_text(encoding="utf-8")
+
+
 def test_missing_ready_flag_is_omitted_fact_fail():
     v1, v2 = _model_lists(verified=False)
     gate = verify.evaluate_processing_readiness(
@@ -139,6 +286,7 @@ def test_ready_with_evidence_still_not_pass_overall():
     assert processing.status == verify.PASS
     e2e = verify.production_e2e_gate(processing)
     assert e2e.status == verify.NOT_RUN
+    assert "restore_only" in e2e.detail
     overall, code = verify.decide([processing, e2e])
     assert (overall, code) == (verify.BLOCKED, verify.EXIT_BLOCKED)
 
@@ -282,6 +430,90 @@ def test_passthrough_missing_output_stream_fails():
     assert any("missing a video or audio stream" in f for f in verify.check_passthrough(reference, output))
 
 
+def test_passthrough_codec_and_start_time_mismatches_fail():
+    reference = _facts()
+    bad_video = _facts(video={"codec_name": "hevc", "start_time_seconds": 0.25})
+    v_failures = verify.check_passthrough(reference, bad_video)
+    assert any("passthrough codec_name hevc != source h264" in f for f in v_failures)
+    assert any("passthrough video start_time_seconds 0.25 != source 0.0" in f for f in v_failures)
+
+    bad_audio = _facts(audio={"codec_name": "opus", "start_time_seconds": 0.25})
+    a_failures = verify.check_passthrough(reference, bad_audio)
+    assert any("passthrough audio codec_name opus != source aac" in f for f in a_failures)
+    assert any("passthrough audio start_time_seconds 0.25 != source 0.0" in f for f in a_failures)
+
+
+def test_omitted_fps_and_scanner_video_facts_fail():
+    assert "omitted fact: core pyav.fps" in verify.check_media_facts(_facts(pyav={"fps": None}), require_audio=True)
+    assert "omitted fact: core scanner.video" in verify.check_media_facts(_facts(scanner={"video": None}), require_audio=True)
+    facts_no_scan_fps = _facts()
+    facts_no_scan_fps["nirmal"]["scanner"]["video"]["average_frame_rate"] = None
+    assert "omitted fact: core scanner.video.average_frame_rate" in verify.check_media_facts(
+        facts_no_scan_fps, require_audio=True,
+    )
+
+
+def test_fps_scan_mismatch_reported_even_when_pyav_fps_disagrees():
+    facts = _facts(pyav={"fps": "30/1"})
+    facts["nirmal"]["scanner"]["video"]["average_frame_rate"] = "25/1"
+    failures = verify.check_media_facts(facts, require_audio=True)
+    assert any("ffprobe 24 vs core 30" in f for f in failures)
+    assert any("ffprobe 24 vs scanner 25" in f for f in failures)
+
+
+def test_multi_audio_count_from_ffprobe_is_respected():
+    raw = {
+        "format": {"format_name": "mkv", "duration": "10.0"},
+        "streams": [
+            {"codec_type": "video", "codec_name": "h264", "width": 32, "height": 24, "pix_fmt": "yuv420p",
+             "nb_read_frames": "240", "avg_frame_rate": "24/1", "duration": "10.0", "start_time": "0.0",
+             "color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709", "color_range": "tv"},
+            {"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000", "channels": 1, "duration": "10.0", "start_time": "0.0"},
+            {"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000", "channels": 2, "duration": "10.0", "start_time": "0.0"},
+        ],
+    }
+    normalized = verify.normalize_ffprobe(raw, "ffprobe", Path("dual.mkv"))
+    assert normalized["audio_stream_count"] == 2
+
+    facts = _facts(pyav={"audio_stream_count": 2})
+    facts["ffprobe"]["audio_stream_count"] = 2
+    assert verify.check_media_facts(facts, require_audio=True) == []
+
+    mismatch = _facts(pyav={"audio_stream_count": 1})
+    mismatch["ffprobe"]["audio_stream_count"] = 2
+    assert any("core reports 1 audio streams; ffprobe reports 2" in f for f in verify.check_media_facts(mismatch, require_audio=True))
+
+    omitted = _facts(pyav={"audio_stream_count": 1})
+    omitted["ffprobe"]["audio_stream_count"] = None
+    assert "omitted fact: ffprobe audio_stream_count" in verify.check_media_facts(omitted, require_audio=True)
+
+
+def test_parse_args_resolves_dash_prefixed_media_path(tmp_path, monkeypatch):
+    dash_file = tmp_path / "-leading-dash.mp4"
+    dash_file.write_bytes(b"")
+    monkeypatch.chdir(tmp_path)
+    args = verify.parse_args(["--media=-leading-dash.mp4"])
+    assert args.media.is_absolute()
+    assert args.media == dash_file.resolve()
+
+
+def test_ffprobe_facts_resolves_relative_dash_prefixed_path(tmp_path, monkeypatch):
+    dash_file = tmp_path / "-leading-dash.mp4"
+    dash_file.write_bytes(b"")
+    monkeypatch.chdir(tmp_path)
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(cmd)
+        payload = json.dumps({"format": {"format_name": "mp4", "duration": "1.0"}, "streams": []})
+        return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
+
+    monkeypatch.setattr(verify, "_run", fake_run)
+    verify.ffprobe_facts("ffprobe", Path("-leading-dash.mp4"))
+    assert seen
+    assert seen[0][-1] == str(dash_file.resolve())
+
+
 # ---------------------------------------------------------------- verdict and report completeness
 
 def test_decide_precedence_fail_over_blocked_over_pass():
@@ -299,6 +531,9 @@ def test_report_omitting_a_required_field_is_fail():
               "limitations": [], "overall": "PASS", "exit_code": 0}
     failures = verify.report_completeness_failures(report)
     assert "omitted report field: claims" in failures
+    assert "omitted report field: gates" in failures
+    assert "omitted report field: tools" in failures
+    assert "omitted report field: limitations" in failures
 
 
 def test_pass_gate_without_facts_is_completeness_failure():
@@ -377,7 +612,9 @@ def test_runner_on_current_repo_is_never_pass(tmp_path):
     assert report["claims"]["real_inference_executed"] is False
     gates = {g["name"]: g for g in report["gates"]}
     assert gates["production_e2e"]["status"] == verify.NOT_RUN
-    assert gates["processing_readiness"]["status"] != verify.PASS
+    assert gates["processing_readiness"]["status"] == verify.BLOCKED
+    assert gates["processing_readiness"]["facts"]["submit_probe_status"] == 503
+    assert gates["processing_readiness"]["facts"]["submit_probe_error_code"] == "workers_not_ready"
     assert gates["backend_http"]["status"] == verify.PASS
     assert gates["media_fixture_plumbing"]["status"] == verify.PASS
     assert gates["backend_http"]["facts"]["shutdown"]["exit_code"] == 0

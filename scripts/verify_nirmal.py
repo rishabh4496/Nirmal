@@ -6,16 +6,19 @@ Everything it reports comes from real local processes. Nothing is mocked:
   runner-owned data directory and a random session token, then checks the v1/v2
   health contract, authentication, and a clean shutdown with no leftover children.
 * It cross-checks readiness. ``processing_workers_ready: true`` is a FAIL unless a
-  verified local model artifact exists and a v2 submit probe is accepted. A
-  ``false`` report is a BLOCKED result, never a PASS. A v2 submit probe that is
-  accepted while health says processing is unavailable is a FAIL.
+  verified local restoration model artifact exists and a v2 ``restore_only`` submit
+  probe is accepted (v2 upscale engine readiness is reported separately from
+  ``available_engine_count`` and ``selectable`` models). A ``false`` report is
+  BLOCKED only when the submit probe is refused with HTTP 503 ``workers_not_ready``;
+  any other refusal or accepted probe is a FAIL.
 * It probes media with FFmpeg/ffprobe and with the core's own probes
   (``nirmal.upscale.probe.probe_video`` and ``nirmal.scanner.probe.probe_media``).
   It checks frame counts, A/V durations and start offsets, color tags, and audio
   facts. Every required fact must be present; an omitted fact is a FAIL.
 * It remuxes the fixture with FFmpeg and checks the output against its source.
 * ``production_e2e`` is always reported as NOT_RUN in this slice. The runner never
-  submits a real restoration job, so it can never report the production pipeline as PASS.
+  submits a real end-to-end restoration job to completion, so it can never report
+  the production pipeline as PASS.
 
 The media fixture is SYNTHETIC and labeled as such. It mirrors the 240-frame, 24 fps,
 32x24, BT.709 yuv420p clip written by ``_write_ten_second_clip`` in
@@ -234,6 +237,10 @@ def _run(args: Sequence[str], *, timeout: float, cwd: Path | None = None, input_
         raise ToolError(f"{Path(str(args[0])).name} could not start ({type(exc).__name__})") from exc
 
 
+def _valid_port(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
+
+
 def _int(value: Any) -> int | None:
     try:
         return int(value)
@@ -311,17 +318,20 @@ def generate_fixture(ffmpeg: str, destination: Path) -> None:
 
 def remux_passthrough(ffmpeg: str, source: Path, destination: Path) -> None:
     """Stream-copy every stream into MKV. This tests container output, not restoration."""
-    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source), "-map", "0", "-c", "copy", str(destination)]
+    src = source.resolve()
+    dst = destination.resolve()
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-map", "0", "-c", "copy", str(dst)]
     done = _run(args, timeout=TOOL_TIMEOUT_SECONDS)
-    if done.returncode != 0 or not destination.is_file():
+    if done.returncode != 0 or not dst.is_file():
         raise ToolError(f"ffmpeg passthrough remux failed (exit {done.returncode}): {_tail(done.stderr)}")
 
 
 def _packet_timeline(ffprobe: str, path: Path, selector: str) -> tuple[float, float] | None:
     """Return (start, duration) from packet timestamps for streams that carry no stream duration."""
+    resolved = path.resolve()
     done = _run(
         [ffprobe, "-v", "error", "-select_streams", selector, "-show_entries", "packet=pts_time,duration_time",
-         "-of", "csv=p=0", str(path)],
+         "-of", "csv=p=0", str(resolved)],
         timeout=TOOL_TIMEOUT_SECONDS,
     )
     if done.returncode != 0:
@@ -349,6 +359,7 @@ def normalize_ffprobe(raw: Mapping[str, Any], ffprobe: str, path: Path) -> dict[
     result: dict[str, Any] = {
         "format_name": fmt.get("format_name"),
         "format_duration_seconds": _float(fmt.get("duration")),
+        "audio_stream_count": sum(1 for s in streams if s.get("codec_type") == "audio"),
         "video": None,
         "audio": None,
     }
@@ -399,8 +410,9 @@ def normalize_ffprobe(raw: Mapping[str, Any], ffprobe: str, path: Path) -> dict[
 
 
 def ffprobe_facts(ffprobe: str, path: Path) -> dict[str, Any]:
+    resolved = path.resolve()
     done = _run(
-        [ffprobe, "-v", "error", "-count_frames", "-show_format", "-show_streams", "-of", "json", str(path)],
+        [ffprobe, "-v", "error", "-count_frames", "-show_format", "-show_streams", "-of", "json", str(resolved)],
         timeout=TOOL_TIMEOUT_SECONDS,
     )
     if done.returncode != 0:
@@ -409,12 +421,13 @@ def ffprobe_facts(ffprobe: str, path: Path) -> dict[str, Any]:
         raw = json.loads(done.stdout)
     except json.JSONDecodeError as exc:
         raise ToolError("ffprobe produced invalid JSON") from exc
-    return normalize_ffprobe(raw, ffprobe, path)
+    return normalize_ffprobe(raw, ffprobe, resolved)
 
 
 def nirmal_facts(core_python: Path, ffprobe: str, path: Path) -> dict[str, Any]:
+    resolved = path.resolve()
     done = _run(
-        [str(core_python), "-", str(path), ffprobe],
+        [str(core_python), "-", str(resolved), ffprobe],
         timeout=TOOL_TIMEOUT_SECONDS, cwd=CORE_ROOT, input_text=_NIRMAL_PROBE_SCRIPT,
     )
     if done.returncode != 0:
@@ -426,12 +439,13 @@ def nirmal_facts(core_python: Path, ffprobe: str, path: Path) -> dict[str, Any]:
 
 
 def probe_media_facts(core_python: Path, ffprobe: str, path: Path) -> dict[str, Any]:
+    resolved = path.resolve()
     return {
-        "path": str(path),
-        "bytes": path.stat().st_size,
-        "sha256": _file_sha256(path),
-        "ffprobe": ffprobe_facts(ffprobe, path),
-        "nirmal": nirmal_facts(core_python, ffprobe, path),
+        "path": str(resolved),
+        "bytes": resolved.stat().st_size,
+        "sha256": _file_sha256(resolved),
+        "ffprobe": ffprobe_facts(ffprobe, resolved),
+        "nirmal": nirmal_facts(core_python, ffprobe, resolved),
     }
 
 
@@ -489,13 +503,20 @@ def check_media_facts(
 
     fps_ff = _fraction(fv.get("avg_frame_rate"))
     fps_pyav = _fraction(pyav.get("fps"))
-    fps_scan = _fraction(sv.get("average_frame_rate")) if sv else None
+    fps_scan = _fraction(sv.get("average_frame_rate")) if sv is not None else None
     if fps_ff is None:
         failures.append("omitted fact: ffprobe video.avg_frame_rate is not a valid rate")
-    elif fps_pyav is not None and fps_ff != fps_pyav:
-        failures.append(f"frame-rate mismatch: ffprobe {fps_ff} vs core {fps_pyav}")
-    elif fps_scan is not None and fps_ff != fps_scan:
-        failures.append(f"frame-rate mismatch: ffprobe {fps_ff} vs scanner {fps_scan}")
+    if fps_pyav is None:
+        failures.append("omitted fact: core pyav.fps")
+    if sv is None:
+        failures.append("omitted fact: core scanner.video")
+    elif fps_scan is None:
+        failures.append("omitted fact: core scanner.video.average_frame_rate")
+    if fps_ff is not None:
+        if fps_pyav is not None and fps_ff != fps_pyav:
+            failures.append(f"frame-rate mismatch: ffprobe {fps_ff} vs core {fps_pyav}")
+        if fps_scan is not None and fps_ff != fps_scan:
+            failures.append(f"frame-rate mismatch: ffprobe {fps_ff} vs scanner {fps_scan}")
     if expected is not None and fps_ff is not None and fps_ff != Fraction(expected["fps"]):
         failures.append(f"frame rate {fps_ff} differs from expected {expected['fps']}")
 
@@ -516,7 +537,15 @@ def check_media_facts(
                 failures.append(f"audio sample-rate mismatch: ffprobe {fa.get('sample_rate')} vs core {sa.get('sample_rate')}")
             if sa.get("channels") != fa.get("channels"):
                 failures.append(f"audio channel-count mismatch: ffprobe {fa.get('channels')} vs core {sa.get('channels')}")
-        if pyav.get("audio_stream_count") != 1:
+        if "audio_stream_count" in ff:
+            ff_audio_count = ff.get("audio_stream_count")
+            if ff_audio_count is None:
+                failures.append("omitted fact: ffprobe audio_stream_count")
+            elif pyav.get("audio_stream_count") != ff_audio_count:
+                failures.append(
+                    f"core reports {pyav.get('audio_stream_count')} audio streams; ffprobe reports {ff_audio_count}"
+                )
+        elif pyav.get("audio_stream_count") != 1:
             failures.append(f"core reports {pyav.get('audio_stream_count')} audio streams; ffprobe reports 1")
         av = _close(fv.get("duration_seconds"), fa.get("duration_seconds"), AV_TOLERANCE_SECONDS)
         if av is False:
@@ -583,14 +612,22 @@ def check_passthrough(reference: Mapping[str, Any], output: Mapping[str, Any]) -
         failures.append(f"passthrough video duration {ov.get('duration_seconds')} != source {rv.get('duration_seconds')}")
     if _close(oa.get("duration_seconds"), ra.get("duration_seconds"), DURATION_TOLERANCE_SECONDS) is False:
         failures.append(f"passthrough audio duration {oa.get('duration_seconds')} != source {ra.get('duration_seconds')}")
-    for key in ("width", "height", "pix_fmt", "avg_frame_rate") + COLOR_TAGS:
+    for key in ("codec_name", "width", "height", "pix_fmt", "avg_frame_rate") + COLOR_TAGS:
         if ov.get(key) != rv.get(key):
             failures.append(f"passthrough {key} {ov.get(key)} != source {rv.get(key)}")
+    if _close(ov.get("start_time_seconds"), rv.get("start_time_seconds"), DURATION_TOLERANCE_SECONDS) is False:
+        failures.append(
+            f"passthrough video start_time_seconds {ov.get('start_time_seconds')} != source {rv.get('start_time_seconds')}"
+        )
     if _range(ov.get("color_range")) != _range(rv.get("color_range")):
         failures.append(f"passthrough color range {ov.get('color_range')} != source {rv.get('color_range')}")
-    for key in ("sample_rate", "channels"):
+    for key in ("codec_name", "sample_rate", "channels"):
         if oa.get(key) != ra.get(key):
             failures.append(f"passthrough audio {key} {oa.get(key)} != source {ra.get(key)}")
+    if _close(oa.get("start_time_seconds"), ra.get("start_time_seconds"), DURATION_TOLERANCE_SECONDS) is False:
+        failures.append(
+            f"passthrough audio start_time_seconds {oa.get('start_time_seconds')} != source {ra.get('start_time_seconds')}"
+        )
     return failures
 
 
@@ -652,6 +689,8 @@ class BackendClient:
     """Loopback-only HTTP client for the core. It sends the session token only to 127.0.0.1."""
 
     def __init__(self, port: int, token: str) -> None:
+        if not _valid_port(port):
+            raise ValueError(f"core port must be an integer between 1 and 65535, got {port!r}")
         self._port = port
         self._token = token
 
@@ -688,6 +727,7 @@ class CoreProcess:
         env = dict(os.environ)
         env["NIRMAL_SESSION_TOKEN"] = token
         self.weights_env_present = sorted(name for name in WEIGHT_ENV_NAMES if name in os.environ)
+        self._token = token
         self._stderr_log = stderr_log
         self._stdout: list[str] = []
         self._stderr: list[str] = []
@@ -708,18 +748,36 @@ class CoreProcess:
         for thread in self._threads:
             thread.start()
         if not self._ready.wait(READY_TIMEOUT_SECONDS) or not self._stdout:
-            self.kill_tree()
-            raise ToolError("core server emitted no ready line")
+            raise self._startup_error("core server emitted no ready line")
         first = self._stdout[0].rstrip("\r\n")
         if not first.startswith(READY_PREFIX):
-            self.kill_tree()
-            raise ToolError("core server ready line is malformed")
+            raise self._startup_error("core server ready line is malformed")
         try:
-            self.ready: dict[str, Any] = json.loads(first[len(READY_PREFIX):])
+            ready = json.loads(first[len(READY_PREFIX):])
         except json.JSONDecodeError as exc:
-            self.kill_tree()
-            raise ToolError("core server ready line is not JSON") from exc
-        self.port = self.ready.get("port") if isinstance(self.ready, dict) else None
+            raise self._startup_error("core server ready line is not JSON") from exc
+        if not isinstance(ready, dict):
+            raise self._startup_error("core server ready line is not a JSON object")
+        raw_port = ready.get("port")
+        if not _valid_port(raw_port):
+            raise self._startup_error("core server ready line port is invalid")
+        self.ready: dict[str, Any] = ready
+        self.port: int = raw_port
+
+    def _persist_stderr(self) -> None:
+        self._stderr_log.parent.mkdir(parents=True, exist_ok=True)
+        self._stderr_log.write_text("".join(self._stderr), encoding="utf-8", errors="replace")
+
+    def _startup_error(self, message: str) -> ToolError:
+        self.kill_tree()
+        for thread in self._threads:
+            thread.join(5)
+        try:
+            self._persist_stderr()
+        except OSError:
+            pass
+        tail = self.stderr_tail()
+        return ToolError(f"{message}: {tail}" if tail else message)
 
     def _drain(self, stream: Any, sink: list[str], is_stdout: bool) -> None:
         try:
@@ -759,8 +817,7 @@ class CoreProcess:
             code = self.proc.returncode
         for thread in self._threads:
             thread.join(5)
-        self._stderr_log.parent.mkdir(parents=True, exist_ok=True)
-        self._stderr_log.write_text("".join(self._stderr), encoding="utf-8", errors="replace")
+        self._persist_stderr()
         table_after = process_table()
         alive_after = set()
         if table_after is not None and children_before:
@@ -776,7 +833,10 @@ class CoreProcess:
         }
 
     def stderr_tail(self) -> str:
-        return _tail("".join(self._stderr))
+        tail = _tail("".join(self._stderr))
+        if getattr(self, "_token", None) and self._token in tail:
+            tail = tail.replace(self._token, "[REDACTED]")
+        return tail
 
 
 def submit_probe_payload(fixture: Path, output_root: Path) -> dict[str, Any]:
@@ -821,8 +881,7 @@ def evaluate_backend_http(
     facts: dict[str, Any] = {"ready_line": dict(ready) if isinstance(ready, dict) else None}
     session = ready.get("session_id") if isinstance(ready, dict) else None
     if not (isinstance(ready, dict) and ready.get("type") == "nirmal.server.ready"
-            and ready.get("protocol_versions") == [1, 2] and isinstance(ready.get("port"), int)
-            and 1 <= ready["port"] <= 65535):
+            and ready.get("protocol_versions") == [1, 2] and _valid_port(ready.get("port"))):
         failures.append("ready line is malformed")
     try:
         uuid.UUID(str(session))
@@ -879,6 +938,13 @@ def evaluate_processing_readiness(
     if isinstance(submit_body, dict) and isinstance(submit_body.get("error"), dict):
         error_code = submit_body["error"].get("code")
     claimed = v2_health.get("processing_workers_ready") if isinstance(v2_health, dict) else None
+    v2_engine_count_present = isinstance(v2_health, dict) and "available_engine_count" in v2_health
+    v2_available_engines = v2_health.get("available_engine_count") if isinstance(v2_health, dict) else None
+    v2_engine_count_valid = (
+        isinstance(v2_available_engines, int)
+        and not isinstance(v2_available_engines, bool)
+        and v2_available_engines >= 0
+    )
     models_v1 = _list_field(v1_models, "models")
     models_v2 = _list_field(v2_models, "models")
     verified_local = [
@@ -886,9 +952,13 @@ def evaluate_processing_readiness(
         if isinstance(m, dict) and m.get("verification_state") == "verified" and m.get("local_available") is True
     ]
     selectable_v2 = [m.get("model_id") for m in (models_v2 or []) if isinstance(m, dict) and m.get("selectable") is True]
+    v2_upscale_ready = bool(claimed) and bool(selectable_v2) and v2_engine_count_valid and v2_available_engines > 0
     facts: dict[str, Any] = {
         "claimed_processing_workers_ready": claimed,
+        "submit_probe_mode": "restore_only",
         "verified_local_model_ids": verified_local,
+        "v2_available_engine_count": v2_available_engines,
+        "v2_upscale_ready": v2_upscale_ready,
         "v2_selectable_model_ids": selectable_v2,
         "v2_verification_states": {m.get("model_id"): m.get("verification_state") for m in (models_v2 or []) if isinstance(m, dict)},
         "submit_probe_status": submit_status,
@@ -896,6 +966,8 @@ def evaluate_processing_readiness(
     }
     if not isinstance(claimed, bool):
         failures.append("omitted fact: v2 health processing_workers_ready is not a boolean")
+    if v2_engine_count_present and not v2_engine_count_valid:
+        failures.append("omitted fact: v2 health available_engine_count is not a non-negative integer")
     if models_v1 is None:
         failures.append("omitted fact: v1 model list unavailable")
     if models_v2 is None:
@@ -908,16 +980,29 @@ def evaluate_processing_readiness(
     accepted = submit_status == 202
     if claimed:
         if not verified_local:
-            failures.append("false ready: health reports processing_workers_ready=true with no verified local model artifact")
+            failures.append("false ready: health reports processing_workers_ready=true with no verified local restoration model artifact")
         if not accepted:
-            failures.append(f"false ready: health reports ready but the v2 submit probe returned {submit_status} {error_code}")
+            failures.append(f"false ready: health reports ready but the v2 restore_only submit probe returned {submit_status} {error_code}")
+        if selectable_v2 and v2_engine_count_valid and v2_available_engines < len(selectable_v2):
+            failures.append(
+                f"contradiction: v2 models report {len(selectable_v2)} selectable engine(s) "
+                f"while v2 health reports available_engine_count={v2_available_engines}"
+            )
         if failures:
             return Gate("processing_readiness", FAIL, "; ".join(failures), facts, failures)
-        return Gate(
-            "processing_readiness", PASS,
-            "health, verified local artifacts, and the submit probe agree that processing is ready (E2E still required)",
-            facts, [],
-        )
+        if v2_upscale_ready:
+            detail = (
+                "health, verified local restoration artifacts, and the restore_only submit probe agree that "
+                f"restore_only processing is ready; v2 upscale engines selectable: "
+                f"{', '.join(map(str, selectable_v2))} (E2E still required)"
+            )
+        else:
+            detail = (
+                "health, verified local restoration artifacts, and the restore_only submit probe agree that "
+                f"restore_only processing is ready (v2 upscale engines not ready: selectable={len(selectable_v2)}, "
+                f"available_engine_count={v2_available_engines}; E2E still required)"
+            )
+        return Gate("processing_readiness", PASS, detail, facts, [])
 
     if accepted:
         return Gate(
@@ -925,11 +1010,11 @@ def evaluate_processing_readiness(
             "contradiction: health reports processing unavailable but the v2 submit probe was accepted (202)",
             facts, ["contradiction: accepted submit while processing unavailable"],
         )
-    if submit_status is not None and submit_status >= 500 and error_code != "workers_not_ready":
+    if submit_status != 503 or error_code != "workers_not_ready":
         return Gate(
             "processing_readiness", FAIL,
-            f"backend fault on the v2 submit probe: {submit_status} {error_code}",
-            facts, [f"backend fault: {submit_status} {error_code}"],
+            f"unexpected v2 submit probe refusal while processing unavailable: {submit_status} {error_code} (expected 503 workers_not_ready)",
+            facts, [f"unexpected submit probe refusal: {submit_status} {error_code} (expected 503 workers_not_ready)"],
         )
     note = "" if not verified_local else f"; verified local artifacts exist ({', '.join(map(str, verified_local))}) but no executor is bound"
     return Gate(
@@ -941,7 +1026,7 @@ def evaluate_processing_readiness(
 
 def production_e2e_gate(processing: Gate) -> Gate:
     if processing.status == PASS:
-        detail = ("NOT_RUN: readiness evidence is present, but this runner does not yet submit a real job and "
+        detail = ("NOT_RUN: restore_only readiness evidence is present, but this runner does not yet submit a real job and "
                   "verify its output, so no end-to-end result exists")
     else:
         detail = "NOT_RUN: processing workers are unavailable, so no real inference or restoration job ran"
@@ -961,7 +1046,20 @@ def run_backend_checks(core_python: Path, out_dir: Path, fixture: Path) -> tuple
         return (
             Gate("backend_http", FAIL, str(exc), {}, [str(exc)]),
             Gate("processing_readiness", NOT_RUN, "not evaluated: the core did not start", {}, []),
-            {},
+            {"core_stderr_file": str(stderr_log)},
+        )
+    if not isinstance(core.ready, dict) or not _valid_port(core.port) or core.ready.get("port") != core.port:
+        core.kill_tree()
+        return (
+            Gate(
+                "backend_http",
+                FAIL,
+                "core server ready line port is invalid; refusing to send authenticated requests",
+                {"ready_line": dict(core.ready) if isinstance(core.ready, dict) else None},
+                ["invalid core ready port"],
+            ),
+            Gate("processing_readiness", NOT_RUN, "not evaluated: core ready line port is invalid", {}, []),
+            {"core_stderr_file": str(stderr_log)},
         )
     client = BackendClient(core.port, token)
     probes: dict[str, Any] = {}
@@ -1003,8 +1101,12 @@ def decide(gates: Sequence[Gate]) -> tuple[str, int]:
 
 
 def report_completeness_failures(report: Mapping[str, Any]) -> list[str]:
-    """An omitted report field, or a PASS gate that carries no facts, is an omitted output fact."""
-    failures = [f"omitted report field: {key}" for key in REPORT_REQUIRED if report.get(key) in (None, "")]
+    """An omitted report field, empty required container, or PASS gate with no facts is incomplete."""
+    failures = [
+        f"omitted report field: {key}"
+        for key in REPORT_REQUIRED
+        if report.get(key) in (None, "", [], {})
+    ]
     for gate in report.get("gates", []):
         if gate.get("status") == PASS and not gate.get("facts"):
             failures.append(f"omitted facts for PASS gate {gate.get('name')}")
@@ -1050,7 +1152,7 @@ LIMITATIONS = [
     "Production processing workers are not connected in this build, so no real restoration, upscaling, or inference runs and production_e2e is NOT_RUN.",
     "The media fixture is synthetic and tests plumbing only. It is not restoration, quality, or performance evidence.",
     "Child-process cleanup is checked at idle shutdown only. No active job or worker exists to exercise cancellation or drain.",
-    "The v2 submit probe uses a restore_only request that must be refused before any job is created. An accepted probe would create a job in the runner's data directory and is reported as a FAIL.",
+    "The v2 submit probe uses a restore_only request that must be refused with 503 workers_not_ready while processing workers are unavailable. When workers are connected, an accepted restore_only probe creates a queued job in the runner's isolated core-data directory that is not cancelled by this runner; v2 upscale engine readiness is reported separately.",
     "No GPU, VRAM, throughput, or RAM measurement is taken. Only Windows host behavior is verified, and only by the run recorded in the report.",
 ]
 
@@ -1132,9 +1234,10 @@ def run_verification(args: argparse.Namespace) -> dict[str, Any]:
     except ToolError as exc:
         gates.append(Gate("media_passthrough_output", FAIL, str(exc), {}, [str(exc)]))
 
-    if args.media is not None:
+    media_path = args.media.resolve() if args.media is not None else None
+    if media_path is not None:
         try:
-            user_facts = probe_media_facts(core_python, ffprobe, args.media)
+            user_facts = probe_media_facts(core_python, ffprobe, media_path)
             failures = check_media_facts(user_facts, require_audio=False, expect_cfr=False)
             gates.append(media_gate("user_media_probe", user_facts, failures,
                                     "user media probed read-only: facts agree across probes (no processing performed)"))
@@ -1153,7 +1256,7 @@ def run_verification(args: argparse.Namespace) -> dict[str, Any]:
     }
     extra = {
         "backend_logs": backend_extra,
-        "user_media": str(args.media) if args.media else None,
+        "user_media": str(media_path) if media_path else None,
         "output_dir": str(out_dir),
     }
     return build_report(
@@ -1184,8 +1287,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     if args.output_dir is None:
         stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
         args.output_dir = Path(tempfile.gettempdir()) / f"nirmal-verify-{stamp}-{uuid.uuid4().hex[:8]}"
-    if args.media is not None and not args.media.is_file():
-        parser.error("--media must be an existing local file")
+    if args.media is not None:
+        args.media = args.media.resolve()
+        if not args.media.is_file():
+            parser.error("--media must be an existing local file")
     return args
 
 
