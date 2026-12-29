@@ -53,6 +53,48 @@ describe('v2QueueState', () => {
     assert.equal(view.event_cursor, 0)
   })
 
+  it('keeps existing-subtitle skips and no_work batches terminal and preserves subtitle queue metadata', () => {
+    const view = createBatchViewFromCreateResponse({
+      batch_id: BATCH_A,
+      state: 'no_work',
+      accepted_count: 0,
+      rejected_count: 0,
+      skipped_count: 1,
+      items: [{
+        input: 'C:\\in\\already-subtitled.mkv',
+        job_id: null,
+        state: 'skipped',
+        error: null,
+        reason: 'subtitle_stream_present',
+      }],
+    }, {
+      outputRoot: 'C:\\out',
+      outputContainer: 'mkv',
+      mode: 'subtitle_only',
+      subtitleWorkflow: {
+        source_language: 'auto',
+        output_language: 'en',
+        skip_if_subtitles_exist: true,
+        checkpoint: 'auto',
+        device: 'auto',
+      },
+    })
+
+    assert.equal(view.skipped_count, 1)
+    assert.equal(view.output_container, 'mkv')
+    assert.deepEqual(view.subtitle_workflow, {
+      source_language: 'auto',
+      output_language: 'en',
+      skip_if_subtitles_exist: true,
+      checkpoint: 'auto',
+      device: 'auto',
+    })
+    assert.equal(view.items[0]?.job_id, null)
+    assert.equal(view.items[0]?.reason, 'subtitle_stream_present')
+    assert.equal(computeItemProgress(view.items[0]!).ratio, null)
+    assert.equal(batchHasActiveWork(view), false)
+  })
+
   it('rejects seq <= 0, mismatched seq/batch_seq, stale cursors, and isolates sibling batches', () => {
     const initial = {
       [BATCH_A]: makeBatch({ event_cursor: 2 }),

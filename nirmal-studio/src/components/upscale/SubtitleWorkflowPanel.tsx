@@ -1,0 +1,185 @@
+import type {
+  OutputContainer,
+  PreflightCheck,
+  SubtitleWorkflowSettings,
+  UpscaleMode,
+} from './types';
+import {
+  MODE_LABELS,
+  NIR013_PINNED_CHECKPOINT,
+  SUBTITLE_WORKFLOW_POLICIES,
+  describeSubtitleContainerBehavior,
+  isNir014ContractSubtitleMode,
+  isSubtitleMode,
+  modeNeedsRestoration,
+  modeNeedsUpscale,
+} from './subtitleWorkflow';
+import './upscale.css';
+
+export type SubtitleWorkflowPanelProps = {
+  mode: UpscaleMode;
+  settings: SubtitleWorkflowSettings;
+  outputContainer: OutputContainer;
+  readinessChecks: PreflightCheck[];
+  onSettingsChange: (settings: SubtitleWorkflowSettings) => void;
+  onOutputContainerChange: (container: OutputContainer) => void;
+};
+
+function modeDescription(mode: UpscaleMode): string {
+  switch (mode) {
+    case 'subtitle_only':
+      return 'Generate English SRT subtitles from source audio without running restoration or upscaling. Inputs that already contain subtitle streams are skipped without creating a job or output.';
+    case 'restore_and_subtitle':
+      return 'Restore/demosaic video and generate English subtitles when no subtitle stream exists. This combined mode is not yet defined in the API v2 / NIR-014 backend contract and stays blocked.';
+    case 'upscale_and_subtitle':
+      return 'Upscale video and generate English subtitles when no subtitle stream exists. This combined mode is not yet defined in the API v2 / NIR-014 backend contract and stays blocked.';
+    case 'restore_then_upscale_and_subtitle':
+      return 'Restore/demosaic, upscale, and preserve or generate English subtitles. Requires valid restoration settings, a selectable upscale model, and a ready local subtitle engine.';
+    default:
+      return '';
+  }
+}
+
+export function SubtitleWorkflowPanel({
+  mode,
+  settings,
+  outputContainer,
+  readinessChecks,
+  onSettingsChange,
+  onOutputContainerChange,
+}: SubtitleWorkflowPanelProps) {
+  if (!isSubtitleMode(mode)) return null;
+
+  const update = <K extends keyof SubtitleWorkflowSettings>(
+    key: K,
+    value: SubtitleWorkflowSettings[K],
+  ) => {
+    onSettingsChange({ ...settings, [key]: value });
+  };
+
+  const subtitleChecks = readinessChecks.filter(
+    (check) => check.id.startsWith('subtitle-')
+      || (modeNeedsRestoration(mode) && check.id === 'restoration-settings')
+      || (modeNeedsUpscale(mode) && check.id === 'model-selection'),
+  );
+  const contractSupported = isNir014ContractSubtitleMode(mode);
+
+  return (
+    <section className="nirmal-upscale-panel" aria-labelledby="nirmal-subtitle-workflow-title">
+      <header className="nirmal-upscale-panel-head">
+        <div>
+          <p className="nirmal-upscale-eyebrow">SUBTITLE WORKFLOW · NIR-015</p>
+          <h2 id="nirmal-subtitle-workflow-title">{MODE_LABELS[mode]}</h2>
+        </div>
+        <span className="nirmal-upscale-protocol">
+          {contractSupported ? 'Draft contract · gated' : 'Backend mode pending'}
+        </span>
+      </header>
+
+      <p className="nirmal-upscale-muted nirmal-subtitle-description">
+        {modeDescription(mode)}
+      </p>
+
+      <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">
+        <div className="nirmal-subtitle-policy-card">
+          <span className="nirmal-subtitle-policy-label">{SUBTITLE_WORKFLOW_POLICIES.sourceLanguage.label}</span>
+          <strong>{SUBTITLE_WORKFLOW_POLICIES.sourceLanguage.status}</strong>
+          <small>{SUBTITLE_WORKFLOW_POLICIES.sourceLanguage.detail}</small>
+        </div>
+        <div className="nirmal-subtitle-policy-card">
+          <span className="nirmal-subtitle-policy-label">{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.label}</span>
+          <strong>{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.status}</strong>
+          <small>{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.detail}</small>
+        </div>
+      </div>
+
+      <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">
+        <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-checkpoint">
+          <span>Whisper checkpoint (API v2 draft)</span>
+          <select
+            id="nirmal-subtitle-checkpoint"
+            value={settings.checkpoint}
+            onChange={(event) => update('checkpoint', event.currentTarget.value as SubtitleWorkflowSettings['checkpoint'])}
+          >
+            <option value="auto">Automatic</option>
+            <option value="large-v3">Large v3</option>
+            <option value="medium">Medium</option>
+            <option value="tiny">Tiny</option>
+          </select>
+          <small className="nirmal-upscale-hint">
+            NIR-013 on this branch only pins <code>{NIR013_PINNED_CHECKPOINT}</code>; API v2 draft lists auto/large-v3/medium/tiny.
+          </small>
+        </label>
+        <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-device">
+          <span>Subtitle device</span>
+          <select
+            id="nirmal-subtitle-device"
+            value={settings.device}
+            onChange={(event) => update('device', event.currentTarget.value as SubtitleWorkflowSettings['device'])}
+          >
+            <option value="auto">Automatic</option>
+            <option value="cuda">CUDA</option>
+            <option value="cpu">CPU</option>
+          </select>
+          <small className="nirmal-upscale-hint">
+            Explicit CUDA fails closed if CTranslate2 cannot see a CUDA device.
+          </small>
+        </label>
+      </div>
+
+      <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">
+        <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-container">
+          <span>Output container behavior</span>
+          <select
+            id="nirmal-subtitle-container"
+            value={outputContainer}
+            onChange={(event) => onOutputContainerChange(event.currentTarget.value as OutputContainer)}
+          >
+            <option value="auto">Automatic (MKV if needed, else MP4)</option>
+            <option value="mkv">MKV (copy streams + SRT)</option>
+            <option value="mp4">MP4 (SRT → mov_text)</option>
+          </select>
+          <small className="nirmal-upscale-hint">{describeSubtitleContainerBehavior(outputContainer)}</small>
+        </label>
+
+        <div className="nirmal-subtitle-policy-card">
+          <label className="nirmal-upscale-checkbox" htmlFor="nirmal-subtitle-skip-existing">
+            <input
+              id="nirmal-subtitle-skip-existing"
+              type="checkbox"
+              checked={settings.skip_if_subtitles_exist}
+              onChange={(event) => update('skip_if_subtitles_exist', event.currentTarget.checked)}
+            />
+            <span>{SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.label}</span>
+          </label>
+          <strong>
+            {settings.skip_if_subtitles_exist
+              ? SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.skipStatus
+              : SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.noSkipStatus}
+          </strong>
+          <small>
+            {settings.skip_if_subtitles_exist
+              ? SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.skipDetail
+              : SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.noSkipDetail}
+          </small>
+        </div>
+      </div>
+
+      <section
+        className="nirmal-upscale-preflight nirmal-subtitle-readiness"
+        aria-labelledby="nirmal-subtitle-readiness-title"
+        aria-live="polite"
+      >
+        <h3 id="nirmal-subtitle-readiness-title">Subtitle capability and readiness gates</h3>
+        <ul className="nirmal-upscale-check-list">
+          {subtitleChecks.map((check) => (
+            <li key={check.id} className={`nirmal-upscale-check nirmal-upscale-check-${check.status}`}>
+              <span className="nirmal-upscale-check-status">{check.status}</span>
+              <span><strong>{check.label}</strong><small>{check.detail}</small></span>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </section>
+  );
+}

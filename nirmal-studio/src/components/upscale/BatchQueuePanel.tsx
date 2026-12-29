@@ -13,10 +13,18 @@ import type {
   BatchSummaryView,
   DraftSourceItem,
   JobPartView,
+  OutputContainer,
   PreflightCheck,
   StreamStatusView,
+  SubtitleWorkflowSettings,
+  UpscaleMode,
   UpscaleProgressSnapshot,
 } from './types';
+import {
+  buildBatchQueueModeSummary,
+  describeSubtitleContainerBehavior,
+  isSubtitleMode,
+} from './subtitleWorkflow';
 import {
   ACTIVE_ITEM_STATES,
   BATCH_NON_PAUSEABLE_STATES,
@@ -33,6 +41,9 @@ import { ITEM_STATE_DISPLAY, V2ProgressBar } from './V2ProgressBar';
 import './upscale.css';
 
 export type BatchQueuePanelProps = {
+  mode?: UpscaleMode;
+  subtitleWorkflow?: SubtitleWorkflowSettings | null;
+  outputContainer?: OutputContainer;
   draftSources: DraftSourceItem[];
   recursive: boolean;
   backendAvailability: BackendAvailability;
@@ -467,15 +478,21 @@ function ItemCard({
         </div>
       </header>
 
-      <V2ProgressBar
-        itemLabel={label}
-        itemState={item.state}
-        currentStage={item.stage}
-        stages={item.stages}
-        measurement={progress}
-      />
+      {item.state === 'skipped' ? (
+        <p className="nirmal-upscale-muted nirmal-v2-inline-notice" role="status">
+          Skipped without creating a job or output{item.reason ? `: ${item.reason}` : '.'}
+        </p>
+      ) : (
+        <V2ProgressBar
+          itemLabel={label}
+          itemState={item.state}
+          currentStage={item.stage}
+          stages={item.stages}
+          measurement={progress}
+        />
+      )}
 
-      <dl className="nirmal-v2-telemetry-grid">
+      {item.state !== 'skipped' && <dl className="nirmal-v2-telemetry-grid">
         <div className="nirmal-v2-metric">
           <dt>Observed throughput</dt>
           <dd>{throughputText}</dd>
@@ -503,7 +520,7 @@ function ItemCard({
           <dd>{rawProgress?.effective_resolution ?? '—'}</dd>
           <small>{rawProgress?.effective_device ?? item.profile?.selected_device ?? 'Device not reported'}</small>
         </div>
-      </dl>
+      </dl>}
 
       {item.error && (
         <p className="nirmal-upscale-error-detail nirmal-v2-inline-notice" role="alert">
@@ -693,6 +710,9 @@ function ItemCard({
 }
 
 export function BatchQueuePanel({
+  mode,
+  subtitleWorkflow,
+  outputContainer = 'auto',
   draftSources,
   recursive,
   backendAvailability,
@@ -730,6 +750,18 @@ export function BatchQueuePanel({
   const singleBlocker = backendBlocker ?? checksBlocker ?? (hasOneExplicitFile ? null : 'Single-job submission requires exactly one explicit file.');
   const canSubmitBatch = submitBlocker === null;
   const canSubmitSingle = singleBlocker === null;
+  const subtitleOnly = mode === 'subtitle_only';
+  const combinedSubtitle = mode !== undefined && isSubtitleMode(mode) && mode !== 'subtitle_only';
+  const effectiveSubtitleWorkflow: SubtitleWorkflowSettings = subtitleWorkflow ?? {
+    source_language: 'auto',
+    output_language: 'en',
+    skip_if_subtitles_exist: true,
+    checkpoint: 'auto',
+    device: 'auto',
+  };
+  const queueSummary = mode
+    ? buildBatchQueueModeSummary(mode, effectiveSubtitleWorkflow, outputContainer)
+    : null;
 
   const activeBatches: BatchSummaryView[] = batches && batches.length > 0
     ? batches
@@ -749,7 +781,7 @@ export function BatchQueuePanel({
       <header className="nirmal-upscale-panel-head">
         <div>
           <p className="nirmal-upscale-eyebrow">BATCH INTAKE</p>
-          <h2 id="nirmal-upscale-queue-title">Queue</h2>
+          <h2 id="nirmal-upscale-queue-title">{subtitleOnly ? 'Subtitle queue' : combinedSubtitle ? 'Combined workflow queue' : 'Queue'}</h2>
         </div>
         <div className="nirmal-v2-header-pills">
           {streamStatus && (
@@ -807,6 +839,45 @@ export function BatchQueuePanel({
           Recursively expand folders
         </label>
         <p className="nirmal-upscale-hint">Recursion is off by default. Folder contents are snapshotted once when the batch is accepted; expansion does not follow Windows reparse points or junctions. New files do not join an existing batch.</p>
+        {queueSummary && (
+          <dl className="nirmal-v2-telemetry-grid nirmal-queue-settings-summary" aria-label="Batch queue settings">
+            <div className="nirmal-v2-metric">
+              <dt>Mode</dt>
+              <dd>{queueSummary.modeLabel}</dd>
+              <small><code>{queueSummary.mode}</code></small>
+            </div>
+            {queueSummary.includesSubtitles && (
+              <>
+                <div className="nirmal-v2-metric">
+                  <dt>Source language</dt>
+                  <dd>Auto-detect</dd>
+                  <small>Requested ({queueSummary.sourceLanguage}); not yet probed</small>
+                </div>
+                <div className="nirmal-v2-metric">
+                  <dt>Subtitle output</dt>
+                  <dd>English (en)</dd>
+                  <small>Transcribe/translate to English SRT</small>
+                </div>
+                <div className="nirmal-v2-metric">
+                  <dt>Existing subtitles</dt>
+                  <dd>{queueSummary.skipIfSubtitlesExist ? 'Skip if present' : 'Do not skip'}</dd>
+                  <small>{queueSummary.skipIfSubtitlesExist ? 'Backend skips/preserves embedded tracks' : 'Unsupported override; blocked'}</small>
+                </div>
+              </>
+            )}
+            <div className="nirmal-v2-metric">
+              <dt>Output container</dt>
+              <dd>{queueSummary.outputContainer.toUpperCase()}</dd>
+              <small>{queueSummary.containerBehavior}</small>
+            </div>
+          </dl>
+        )}
+        {subtitleOnly && (
+          <p className="nirmal-upscale-hint">Subtitle-only batch items that already have subtitle streams are reported as skipped, with no job or output.</p>
+        )}
+        {combinedSubtitle && (
+          <p className="nirmal-upscale-hint">Combined subtitle modes preserve existing subtitle streams. Source-specific subtitle actions are shown only when reported by the backend.</p>
+        )}
 
         {draftSources.length === 0 ? (
           <p className="nirmal-upscale-empty">No draft sources. Media probe: pending backend.</p>
@@ -832,7 +903,7 @@ export function BatchQueuePanel({
         <div className="nirmal-upscale-submit-row">
           <div className="nirmal-upscale-submit-actions">
             <button className="nirmal-upscale-button nirmal-upscale-button-primary" type="button" onClick={onSubmitBatch} disabled={!canSubmitBatch} title={submitBlocker ?? undefined}>Submit batch</button>
-            <button className="nirmal-upscale-button" type="button" onClick={onSubmitSingle} disabled={!canSubmitSingle} title={singleBlocker ?? undefined}>Submit single</button>
+            <button className="nirmal-upscale-button" type="button" onClick={onSubmitSingle} disabled={!canSubmitSingle} title={singleBlocker ?? undefined}>{subtitleOnly ? 'Submit subtitle job' : combinedSubtitle ? 'Submit combined job' : 'Submit single'}</button>
           </div>
           {submitBlocker && <p className="nirmal-upscale-blocker" role="status">Batch submission blocked: {submitBlocker}</p>}
           {!backendBlocker && checksBlocker && <p className="nirmal-upscale-muted">Preflight checks shown here are backend results; pending checks are not treated as passed.</p>}
@@ -868,6 +939,12 @@ export function BatchQueuePanel({
                 <h3 id={`nirmal-upscale-batch-${currentBatch.batch_id}`}>Batch <code>{currentBatch.batch_id}</code></h3>
                 <p className="nirmal-upscale-summary-line">
                   State: <strong>{currentBatch.state}</strong> · {currentBatch.accepted_count} accepted · {currentBatch.rejected_count} rejected
+                  {currentBatch.skipped_count !== undefined && currentBatch.skipped_count > 0
+                    ? ` · ${currentBatch.skipped_count} skipped`
+                    : ''}
+                  {currentBatch.output_container
+                    ? ` · Container: ${currentBatch.output_container.toUpperCase()}`
+                    : ''}
                   {currentBatch.settings_revision !== undefined && currentBatch.settings_revision !== null
                     ? ` · Settings rev ${currentBatch.settings_revision}`
                     : ''}
@@ -875,6 +952,11 @@ export function BatchQueuePanel({
                     ? ` · Cursor ${currentBatch.event_cursor}`
                     : ''}
                 </p>
+                {currentBatch.subtitle_workflow && (
+                  <p className="nirmal-upscale-muted">
+                    Subtitle queue settings: source {currentBatch.subtitle_workflow.source_language} → output {currentBatch.subtitle_workflow.output_language} · {currentBatch.subtitle_workflow.skip_if_subtitles_exist ? 'skip if subtitles exist' : 'no-skip requested (unsupported)'} · {describeSubtitleContainerBehavior(currentBatch.output_container ?? 'auto')}
+                  </p>
+                )}
               </div>
               <div className="nirmal-upscale-toolbar" role="group" aria-label={`Controls for batch ${currentBatch.batch_id}`}>
                 {onRefreshBatch && (

@@ -9,14 +9,25 @@ import {
   mergeBatchSnapshot,
   mergeJobSnapshotIntoBatch,
 } from './components/upscale/v2QueueState'
-import { createDefaultOutputSettings, createDefaultUpscaleSettings } from './components/upscale/types'
+import {
+  createDefaultOutputSettings,
+  createDefaultSubtitleWorkflowSettings,
+  createDefaultUpscaleSettings,
+} from './components/upscale/types'
+import {
+  buildApiV2Readiness,
+  buildModeRequestDraft,
+  isSubtitleMode,
+  restorationSettingsCheck,
+  type HealthProbe,
+  type ModelsProbe,
+} from './components/upscale/subtitleWorkflow'
 import type {
-  BackendAvailability,
   BatchSummaryView,
   DraftSourceItem,
   OutputSettings,
-  PreflightCheck,
   StreamStatusView,
+  SubtitleWorkflowSettings,
   UpscaleMode,
   UpscaleSettings,
 } from './components/upscale/types'
@@ -53,6 +64,7 @@ const BatchQueuePanel = lazy(() => import('./components/upscale/BatchQueuePanel'
 const ExecutionPlanPanel = lazy(() => import('./components/upscale/ExecutionPlanPanel').then((module) => ({ default: module.ExecutionPlanPanel })))
 const OutputPreflightPanel = lazy(() => import('./components/upscale/OutputPreflightPanel').then((module) => ({ default: module.OutputPreflightPanel })))
 const PresetModePanel = lazy(() => import('./components/upscale/PresetModePanel').then((module) => ({ default: module.PresetModePanel })))
+const SubtitleWorkflowPanel = lazy(() => import('./components/upscale/SubtitleWorkflowPanel').then((module) => ({ default: module.SubtitleWorkflowPanel })))
 const WorkflowTemplatePanel = lazy(() => import('./components/upscale/WorkflowTemplatePanel').then((module) => ({ default: module.WorkflowTemplatePanel })))
 
 const initialStatus: ShellStatus = {
@@ -125,6 +137,7 @@ export default function App({
   const subscription = useRef<ScanSubscription | null>(null)
   const [upscaleMode, setUpscaleMode] = useState<UpscaleMode>('upscale_only')
   const [upscaleSettings, setUpscaleSettings] = useState<UpscaleSettings>(createDefaultUpscaleSettings)
+  const [subtitleWorkflow, setSubtitleWorkflow] = useState<SubtitleWorkflowSettings>(createDefaultSubtitleWorkflowSettings)
   const [outputSettings, setOutputSettings] = useState<OutputSettings>(createDefaultOutputSettings)
   const [draftSources, setDraftSources] = useState<DraftSourceItem[]>([])
   const [recursiveSources, setRecursiveSources] = useState(false)
@@ -254,7 +267,7 @@ export default function App({
     ? { state: 'failed', message: 'API v2 is not connected, so host media capabilities were not requested.' }
     : currentProbe?.capabilities ?? { state: 'pending' }
   const restorationBlocker = restorationSettingsCheck(upscaleMode)
-  const apiV2Readiness = buildApiV2Readiness(healthProbe, modelsProbe, upscaleSettings, upscaleMode)
+  const apiV2Readiness = buildApiV2Readiness(healthProbe, modelsProbe, upscaleSettings, upscaleMode, subtitleWorkflow)
   const upscalePreflightChecks = apiV2Readiness.checks
 
   useEffect(() => {
@@ -528,16 +541,23 @@ export default function App({
     upscaleSubmittingRef.current = true
     setUpscaleSubmitError(null)
     setUpscaleActionError(null)
+    const draftPayload = buildModeRequestDraft({
+      mode: upscaleMode,
+      upscale: upscaleSettings,
+      subtitleWorkflow,
+      output: outputSettings,
+    })
     try {
       if (kind === 'batch') {
         const result = await apiV2Client.createBatch({
           sources: draftSources.map((source) => ({ kind: source.kind, path: source.path })),
           recursive: recursiveSources,
           on_error: 'continue',
-          mode: upscaleMode,
-          restoration_settings: null,
-          upscale: upscaleSettings,
-          output: outputSettings,
+          mode: draftPayload.mode,
+          restoration_settings: draftPayload.restoration_settings,
+          upscale: draftPayload.upscale,
+          subtitle: draftPayload.subtitle,
+          output: draftPayload.output,
         })
         if (!result.ok) {
           const safeError = redactApiError(result.error, sessionTokenRef.current)
@@ -549,11 +569,14 @@ export default function App({
         const createdView = createBatchViewFromCreateResponse(result.data, {
           outputRoot: outputSettings.output_root,
           tempRoot: outputSettings.temp_root,
+          outputContainer: outputSettings.container,
+          subtitleWorkflow: isSubtitleMode(upscaleMode) ? subtitleWorkflow : null,
           mode: upscaleMode,
         })
         setBatchesById((current) => ({ ...current, [batch_id]: createdView }))
         setBatchOrder((current) => (current.includes(batch_id) ? current : [batch_id, ...current]))
-        setUpscaleIntakeMessage(`Batch ${batch_id} ${state}: ${accepted_count} accepted, ${rejected_count} rejected.`)
+        const skipped = result.data.skipped_count ?? createdView.skipped_count ?? 0
+        setUpscaleIntakeMessage(`Batch ${batch_id} ${state}: ${accepted_count} accepted, ${rejected_count} rejected${skipped > 0 ? `, ${skipped} skipped` : ''}.`)
         void refreshBatchAndJobs(apiV2Client, batch_id)
         return
       }
@@ -564,15 +587,19 @@ export default function App({
       }
       const result = await apiV2Client.createJob({
         source: { kind: 'file', path: singleFile.path },
-        mode: upscaleMode,
-        restoration_settings: null,
-        upscale: upscaleSettings,
-        output: outputSettings,
+        mode: draftPayload.mode,
+        restoration_settings: draftPayload.restoration_settings,
+        upscale: draftPayload.upscale,
+        subtitle: draftPayload.subtitle,
+        output: draftPayload.output,
       })
       if (!result.ok) {
         const safeError = redactApiError(result.error, sessionTokenRef.current)
         setUpscaleSubmitError(safeError)
-        setUpscaleIntakeMessage(`Single job was not accepted: ${safeError.message}`)
+        const rejectionDetail = safeError.code === 'subtitle_already_present'
+          ? 'The source already has subtitle streams. No subtitle job was created.'
+          : safeError.message
+        setUpscaleIntakeMessage(`Single job was not accepted: ${rejectionDetail}`)
         return
       }
       const { batch_id, job_id, state } = result.data
@@ -587,6 +614,8 @@ export default function App({
         event_cursor: 0,
         output_root: outputSettings.output_root,
         temp_root: outputSettings.temp_root,
+        output_container: outputSettings.container,
+        subtitle_workflow: isSubtitleMode(upscaleMode) ? { ...subtitleWorkflow } : null,
         mode: upscaleMode,
         items: [{
           input: singleFile.path,
@@ -795,17 +824,29 @@ export default function App({
           <WorkflowTemplatePanel
             mode={upscaleMode}
             upscale={upscaleSettings}
+            subtitle={subtitleWorkflow}
             output={outputSettings}
             onApply={(template) => {
               setUpscaleMode(template.mode)
               setUpscaleSettings(template.upscale)
+              setSubtitleWorkflow(template.subtitle)
               setOutputSettings(template.output)
             }}
+          />
+
+          <SubtitleWorkflowPanel
+            mode={upscaleMode}
+            settings={subtitleWorkflow}
+            outputContainer={outputSettings.container}
+            readinessChecks={upscalePreflightChecks}
+            onSettingsChange={setSubtitleWorkflow}
+            onOutputContainerChange={(container) => setOutputSettings((current) => ({ ...current, container }))}
           />
 
           <ExecutionPlanPanel
             mode={upscaleMode}
             upscale={upscaleSettings}
+            subtitle={subtitleWorkflow}
             output={outputSettings}
             sourceCount={draftSources.length}
             recursive={recursiveSources}
@@ -826,6 +867,9 @@ export default function App({
           {upscaleIntakeMessage && <p className="scan-status-message" role="status">{upscaleIntakeMessage}</p>}
 
           <BatchQueuePanel
+            mode={upscaleMode}
+            subtitleWorkflow={subtitleWorkflow}
+            outputContainer={outputSettings.container}
             draftSources={draftSources}
             recursive={recursiveSources}
             backendAvailability={apiV2Readiness.backendAvailability}
@@ -911,18 +955,6 @@ function stageCompleteTelemetry(jobId: string): ProcessingTelemetry {
   }
 }
 
-type HealthProbe =
-  | { kind: 'pending' }
-  | { kind: 'valid'; coreVersion: string; processingWorkersReady: boolean }
-  | { kind: 'route-missing' }
-  | { kind: 'invalid'; message: string }
-  | { kind: 'unavailable'; message: string }
-
-type ModelsProbe =
-  | { kind: 'pending' }
-  | { kind: 'loaded'; models: ModelDescriptorV2[] }
-  | { kind: 'failed'; message: string }
-
 type CapabilitiesProbe =
   | { state: 'pending' }
   | { state: 'loaded'; value: CapabilitiesV2Response }
@@ -933,14 +965,6 @@ interface ApiV2Probe {
   health: HealthProbe
   models: ModelsProbe
   capabilities: CapabilitiesProbe
-}
-
-interface ApiV2Readiness {
-  ready: boolean
-  connectionLabel: string
-  summary: string
-  checks: PreflightCheck[]
-  backendAvailability: BackendAvailability
 }
 
 async function probeApiV2(client: UpscaleApiV2Client): Promise<Omit<ApiV2Probe, 'client'>> {
@@ -986,107 +1010,4 @@ function toModelsProbe(result: ApiResult<ModelDescriptorV2[]>): ModelsProbe {
   return result.ok
     ? { kind: 'loaded', models: result.data }
     : { kind: 'failed', message: result.error.message }
-}
-
-function buildApiV2Readiness(
-  health: HealthProbe,
-  models: ModelsProbe,
-  settings: UpscaleSettings,
-  mode: UpscaleMode,
-): ApiV2Readiness {
-  const route = routeCheck(health)
-  const restoration = restorationSettingsCheck(mode)
-  const checks = [route, workersCheck(health), modelCheck(models, settings), ...(restoration ? [restoration] : [])]
-  const ready = checks.every((check) => check.status === 'ready')
-  const firstIssue = checks.find((check) => check.status === 'blocked') ?? checks.find((check) => check.status === 'pending')
-  const connectionLabel = ready
-    ? 'API v2 ready'
-    : health.kind === 'valid'
-      ? 'API v2 blocked'
-      : health.kind === 'pending'
-        ? 'Checking API v2'
-        : 'API v2 unavailable'
-  return {
-    ready,
-    connectionLabel,
-    summary: ready
-      ? 'API v2 preflight passed: health is valid, processing workers are ready, and the selected model is selectable.'
-      : `Submission blocked. ${firstIssue ? `${firstIssue.label}: ${firstIssue.detail}` : 'Preflight has not reported.'}`,
-    checks,
-    backendAvailability: {
-      connected: health.kind === 'valid',
-      protocolVersion: health.kind === 'valid' ? 2 : null,
-      statusMessage: route.detail,
-    },
-  }
-}
-
-function restorationSettingsCheck(mode: UpscaleMode): PreflightCheck | null {
-  if (mode === 'upscale_only') return null
-  return {
-    id: 'restoration-settings',
-    label: 'Restoration settings',
-    status: 'blocked',
-    detail: `${mode === 'restore_only' ? 'Restore-only' : 'Restore + upscale'} requires a valid API v2 restoration_settings payload, which this UI does not collect yet. Submission is blocked until restoration settings are available; switch to Standalone upscaling (upscale_only) to submit without restoration.`,
-  }
-}
-
-function routeCheck(health: HealthProbe): PreflightCheck {
-  const base = { id: 'api-v2-route', label: 'API v2 route' }
-  switch (health.kind) {
-    case 'pending':
-      return { ...base, status: 'pending', detail: 'Checking GET /api/v2/health.' }
-    case 'valid':
-      return { ...base, status: 'ready', detail: `GET /api/v2/health is valid (protocol 2, core ${health.coreVersion ?? 'version not reported'}).` }
-    case 'route-missing':
-      return { ...base, status: 'blocked', detail: 'GET /api/v2/health returned 404. The connected core does not expose API v2 routes.' }
-    case 'invalid':
-      return { ...base, status: 'blocked', detail: `GET /api/v2/health responded with an unexpected body. ${health.message}` }
-    case 'unavailable':
-      return { ...base, status: 'blocked', detail: `API v2 is unavailable: ${health.message}` }
-  }
-}
-
-function workersCheck(health: HealthProbe): PreflightCheck {
-  const base = { id: 'processing-workers', label: 'Processing workers' }
-  if (health.kind === 'pending') {
-    return { ...base, status: 'pending', detail: 'Waiting for GET /api/v2/health to report processing_workers_ready.' }
-  }
-  if (health.kind !== 'valid') {
-    return { ...base, status: 'blocked', detail: 'Not verified: API v2 health is unavailable.' }
-  }
-  if (health.processingWorkersReady) {
-    return { ...base, status: 'ready', detail: 'processing_workers_ready is true.' }
-  }
-  return {
-    ...base,
-    status: 'blocked',
-    detail: 'processing_workers_ready is false. This core build has no connected video processing worker, so batches and jobs cannot be queued.',
-  }
-}
-
-function modelCheck(models: ModelsProbe, settings: UpscaleSettings): PreflightCheck {
-  const base = { id: 'model-selection', label: 'Selected model' }
-  if (models.kind === 'pending') {
-    return { ...base, status: 'pending', detail: 'Checking GET /api/v2/models.' }
-  }
-  if (models.kind === 'failed') {
-    return { ...base, status: 'blocked', detail: `Model registry unavailable: ${models.message}` }
-  }
-  // The client rejects model_id "auto" at submission, so a concrete selectable model must be chosen.
-  if (settings.model_id === 'auto') {
-    return { ...base, status: 'blocked', detail: 'Choose a specific model. "auto" is not accepted for submission.' }
-  }
-  const model = models.models.find((candidate) => candidate.model_id === settings.model_id)
-  if (!model) {
-    return { ...base, status: 'blocked', detail: `${settings.model_id} is not in the core model registry.` }
-  }
-  const name = model.display_name || model.model_id
-  if (model.family !== settings.family) {
-    return { ...base, status: 'blocked', detail: `${name} is a ${model.family} model, but the selected family is ${settings.family}.` }
-  }
-  if (!model.selectable) {
-    return { ...base, status: 'blocked', detail: `${name} is not selectable (verification: ${model.verification_state}).` }
-  }
-  return { ...base, status: 'ready', detail: `${name} is selectable.` }
 }

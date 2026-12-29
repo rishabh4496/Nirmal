@@ -5,6 +5,8 @@ export type { OutputPreflightPanelProps } from './OutputPreflightPanel';
 export { ExecutionPlanPanel } from './ExecutionPlanPanel';
 export { WorkflowTemplatePanel } from './WorkflowTemplatePanel';
 export type { WorkflowTemplate } from './WorkflowTemplatePanel';
+export { SubtitleWorkflowPanel } from './SubtitleWorkflowPanel';
+export type { SubtitleWorkflowPanelProps } from './SubtitleWorkflowPanel';
 export { BatchQueuePanel } from './BatchQueuePanel';
 export type { BatchQueuePanelProps } from './BatchQueuePanel';
 export { V2ProgressBar, ITEM_STATE_DISPLAY, STAGE_DISPLAY } from './V2ProgressBar';
@@ -13,8 +15,35 @@ export {
   PRESET_FAMILY_MAP,
   STAGE_ORDER,
   createDefaultOutputSettings,
+  createDefaultSubtitleSettings,
+  createDefaultSubtitleWorkflowSettings,
   createDefaultUpscaleSettings,
 } from './types';
+export {
+  MODE_LABELS,
+  NIR013_PINNED_CHECKPOINT,
+  NIR014_CONTRACT_SUBTITLE_MODES,
+  SUBTITLE_MODES,
+  SUBTITLE_WORKFLOW_POLICIES,
+  buildApiV2Readiness,
+  buildBatchQueueModeSummary,
+  buildModeRequestDraft,
+  describeSubtitleContainerBehavior,
+  isNir014ContractSubtitleMode,
+  isSubtitleMode,
+  modeNeedsRestoration,
+  modeNeedsUpscale,
+  restorationSettingsCheck,
+  subtitleReadinessChecks,
+  toSubtitleWireSettings,
+} from './subtitleWorkflow';
+export type {
+  ApiV2Readiness,
+  BatchQueueModeSummary,
+  HealthProbe,
+  ModeRequestDraft,
+  ModelsProbe,
+} from './subtitleWorkflow';
 export type {
   ApiV2Error,
   BackendAvailability,
@@ -50,6 +79,13 @@ export type {
   StageRunState,
   StoppedJobSummary,
   StreamStatusView,
+  SubtitleCheckpoint,
+  SubtitleDevice,
+  SubtitleMode,
+  SubtitleOutputLanguage,
+  SubtitleSettings,
+  SubtitleSourceLanguage,
+  SubtitleWorkflowSettings,
   TargetPolicy,
   TelemetrySample,
   TemporalStability,

@@ -4,10 +4,17 @@ import {
   WS_V2_MAX_SUBSCRIBE_IDS,
   createUpscaleApiV2Client,
   isCanonicalUuidV4,
+  parseBatchCreateResponse,
   parseWsV2Event,
   parseWsV2ServerFrame,
+  serializeCreateBatchRequest,
+  serializeCreateJobRequest,
+  validateCreateBatchRequest,
+  validateCreateJobRequest,
   validateWsV2SubscribeTarget,
   type ApiV2Error,
+  type CreateBatchRequest,
+  type SubtitleSettings,
   type WsV2CloseEventLike,
   type WsV2Event,
   type WsV2InvalidEventInfo,
@@ -25,6 +32,209 @@ const JOB_2 = '44444444-4444-4444-8444-444444444444'
 const JOB_3 = '55555555-5555-4555-8555-555555555555'
 const PART_1 = '66666666-6666-4666-8666-666666666666'
 const AT = '2026-12-29T08:00:00.000Z'
+
+const SAMPLE_OUTPUT = {
+  output_root: 'C:\\output',
+  temp_root: null,
+  container: 'auto' as const,
+  codec: 'h264' as const,
+  quality: 'same_as_source' as const,
+  overwrite: 'reject' as const,
+  color_policy: 'sdr_bt709_only' as const,
+}
+
+const SAMPLE_UPSCALE = {
+  family: 'temporal' as const,
+  model_id: 'realesrgan-x2',
+  quality_preset: 'balanced' as const,
+  scale: { kind: 'factor' as const, value: 2.0 as const },
+  target_policy: 'preserve_aspect' as const,
+  temporal_stability: 'native' as const,
+  detail_synthesis: 'balanced' as const,
+  device_policy: 'auto' as const,
+  device_ids: [],
+  tile_size: null,
+  tile_overlap: null,
+  segmentation: {
+    enabled: 'auto' as const,
+    target_part_duration_seconds: 300,
+    hard_cut_snap_tolerance_seconds: 30,
+    keep_parts: true,
+  },
+}
+
+const SAMPLE_RESTORATION = {
+  detector_id: 'rfdetr-seg-medium' as const,
+  model_id: 'kiyo-ltx-v1.2',
+  sensitivity: 'normal' as const,
+  prior_demosaic_sensitivity: 'normal' as const,
+  minimum_area_percent: 2.0,
+  gap_bridge_frames: 18,
+  context_padding_frames: 12,
+  respect_hard_cuts: true,
+  protect_faces: true,
+  restore_even_if_uncensored: false,
+  rescue_mode: 'auto_guided' as const,
+  ltx_strength: null,
+  ltx_window_frames: null,
+  ltx_overlap_frames: null,
+  tail_reflect_pad_frames: null,
+  full_frame: false,
+  lora_paths: [],
+  quantization: 'auto' as const,
+  tea_cache: { mode: 'auto' as const, threshold: null },
+  verification: {
+    residual_block_threshold: 0.25,
+    minimum_sharpness_gain: 0.1,
+    max_retries: 2,
+  },
+  device_policy: 'auto' as const,
+  device_ids: [],
+  gpu_memory_cap_percent: 90,
+  ram_cap_bytes: null,
+  gpu_time_cap_seconds: null,
+}
+
+describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
+  it('serializes subtitle_only with null restoration/upscale and only checkpoint/device wire fields', () => {
+    const request: CreateBatchRequest = {
+      sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
+      recursive: false,
+      on_error: 'continue',
+      mode: 'subtitle_only',
+      profile_id: null,
+      restoration_settings: null,
+      upscale: null,
+      subtitle: { checkpoint: 'large-v3', device: 'cuda' },
+      output: SAMPLE_OUTPUT,
+    }
+    assert.deepEqual(validateCreateBatchRequest(request), [])
+    assert.deepEqual(serializeCreateBatchRequest(request), request)
+  })
+
+  it('rejects invented extra keys in subtitle wire payload and strips them during serialization', () => {
+    const dirtySubtitle = {
+      checkpoint: 'auto',
+      device: 'auto',
+      source_language: 'auto',
+      output_language: 'en',
+      skip_if_subtitles_exist: true,
+    } as unknown as SubtitleSettings
+    const request: CreateBatchRequest = {
+      sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
+      recursive: false,
+      on_error: 'continue',
+      mode: 'subtitle_only',
+      profile_id: null,
+      restoration_settings: null,
+      upscale: null,
+      subtitle: dirtySubtitle,
+      output: SAMPLE_OUTPUT,
+    }
+    const fields = validateCreateBatchRequest(request).map((err) => err.details?.field)
+    assert.deepEqual(fields, [
+      'subtitle.source_language',
+      'subtitle.output_language',
+      'subtitle.skip_if_subtitles_exist',
+    ])
+    assert.deepEqual(serializeCreateBatchRequest(request).subtitle, { checkpoint: 'auto', device: 'auto' })
+    assert.deepEqual(serializeCreateJobRequest({
+      source: { kind: 'file', path: 'C:\\media\\clip.mkv' },
+      mode: 'subtitle_only',
+      restoration_settings: null,
+      upscale: null,
+      subtitle: dirtySubtitle,
+      output: SAMPLE_OUTPUT,
+    }).subtitle, { checkpoint: 'auto', device: 'auto' })
+  })
+
+  it('fails restore_and_subtitle and upscale_and_subtitle closed against current API v2 contract', () => {
+    const restoreSubErrors = validateCreateBatchRequest({
+      sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
+      recursive: false,
+      on_error: 'continue',
+      mode: 'restore_and_subtitle',
+      restoration_settings: SAMPLE_RESTORATION,
+      upscale: null,
+      subtitle: { checkpoint: 'auto', device: 'auto' },
+      output: SAMPLE_OUTPUT,
+    })
+    assert.equal(restoreSubErrors.some((err) => err.details?.field === 'mode'), true)
+
+    const upscaleSubErrors = validateCreateJobRequest({
+      source: { kind: 'file', path: 'C:\\media\\clip.mkv' },
+      mode: 'upscale_and_subtitle',
+      restoration_settings: null,
+      upscale: SAMPLE_UPSCALE,
+      subtitle: { checkpoint: 'medium', device: 'cpu' },
+      output: SAMPLE_OUTPUT,
+    })
+    assert.equal(upscaleSubErrors.some((err) => err.details?.field === 'mode'), true)
+  })
+
+  it('validates restore_then_upscale_and_subtitle and rejects missing restoration/upscale', () => {
+    const missingErrors = validateCreateBatchRequest({
+      sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
+      recursive: false,
+      on_error: 'continue',
+      mode: 'restore_then_upscale_and_subtitle',
+      restoration_settings: null,
+      upscale: null,
+      subtitle: { checkpoint: 'auto', device: 'auto' },
+      output: SAMPLE_OUTPUT,
+    })
+    assert.deepEqual(missingErrors.map((error) => error.details?.field), ['restoration_settings', 'upscale'])
+
+    assert.deepEqual(validateCreateBatchRequest({
+      sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
+      recursive: false,
+      on_error: 'continue',
+      mode: 'restore_then_upscale_and_subtitle',
+      profile_id: null,
+      restoration_settings: SAMPLE_RESTORATION,
+      upscale: SAMPLE_UPSCALE,
+      subtitle: { checkpoint: 'auto', device: 'auto' },
+      output: SAMPLE_OUTPUT,
+    }), [])
+  })
+
+  it('rejects non-null subtitle on non-subtitle modes', () => {
+    const errors = validateCreateBatchRequest({
+      sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
+      recursive: false,
+      on_error: 'continue',
+      mode: 'upscale_only',
+      profile_id: null,
+      restoration_settings: null,
+      upscale: SAMPLE_UPSCALE,
+      subtitle: { checkpoint: 'auto', device: 'auto' },
+      output: SAMPLE_OUTPUT,
+    })
+    assert.equal(errors.some((error) => error.details?.field === 'subtitle'), true)
+  })
+
+  it('parses NIR-014 skipped items and skipped_count without creating a job', () => {
+    const response = parseBatchCreateResponse({
+      batch_id: BATCH_A,
+      state: 'no_work',
+      accepted_count: 0,
+      rejected_count: 0,
+      skipped_count: 1,
+      items: [{
+        input: 'C:\\media\\already-subtitled.mkv',
+        job_id: null,
+        state: 'skipped',
+        error: null,
+        reason: 'subtitle_stream_present',
+      }],
+    })
+    assert.equal(response.state, 'no_work')
+    assert.equal(response.skipped_count, 1)
+    assert.equal(response.items[0]?.job_id, null)
+    assert.equal(response.items[0]?.state, 'skipped')
+    assert.equal(response.items[0]?.reason, 'subtitle_stream_present')
+  })
+})
 
 class FakeWebSocket implements WsV2SocketLike {
   static instances: FakeWebSocket[] = []

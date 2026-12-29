@@ -1,4 +1,31 @@
-export type UpscaleMode = 'restore_only' | 'upscale_only' | 'restore_then_upscale';
+export type UpscaleMode =
+  | 'restore_only'
+  | 'upscale_only'
+  | 'restore_then_upscale'
+  | 'subtitle_only'
+  | 'restore_and_subtitle'
+  | 'upscale_and_subtitle'
+  | 'restore_then_upscale_and_subtitle';
+export type SubtitleMode =
+  | 'subtitle_only'
+  | 'restore_and_subtitle'
+  | 'upscale_and_subtitle'
+  | 'restore_then_upscale_and_subtitle';
+export type SubtitleCheckpoint = 'auto' | 'large-v3' | 'medium' | 'tiny';
+export type SubtitleDevice = 'auto' | 'cuda' | 'cpu';
+export type SubtitleSourceLanguage = 'auto';
+export type SubtitleOutputLanguage = 'en';
+export type SubtitleSettings = {
+  checkpoint: SubtitleCheckpoint;
+  device: SubtitleDevice;
+};
+export type SubtitleWorkflowSettings = {
+  source_language: SubtitleSourceLanguage;
+  output_language: SubtitleOutputLanguage;
+  skip_if_subtitles_exist: boolean;
+  checkpoint: SubtitleCheckpoint;
+  device: SubtitleDevice;
+};
 export type UpscaleFamily = 'fast' | 'temporal' | 'generative';
 export type QualityPreset = 'fast' | 'balanced' | 'detail';
 export type UpscaleScale =
@@ -72,7 +99,8 @@ export type BatchItemState =
   | 'cancelling'
   | 'completed'
   | 'failed'
-  | 'cancelled';
+  | 'cancelled'
+  | 'skipped';
 
 export type StageKey = 'scan' | 'restore' | 'verify' | 'upscale' | 'assemble' | 'output_verify';
 
@@ -235,6 +263,7 @@ export type BatchItemView = {
   job_id: string | null;
   state: BatchItemState;
   error: ApiV2Error | null;
+  reason?: string | null;
   stage?: StageKey | null;
   stages?: JobStageView[];
   output_path?: string | null;
@@ -266,11 +295,14 @@ export type BatchSummaryView = {
   state: string;
   accepted_count: number;
   rejected_count: number;
+  skipped_count?: number;
   settings_revision?: number | null;
   /** Strictly a per-batch `batch_seq` cursor (never a per-job `job_seq`). */
   event_cursor?: number;
   output_root?: string | null;
   temp_root?: string | null;
+  output_container?: OutputContainer | null;
+  subtitle_workflow?: SubtitleWorkflowSettings | null;
   mode?: UpscaleMode | null;
   created_at?: string | null;
   items: BatchItemView[];
@@ -349,6 +381,23 @@ export function createDefaultUpscaleSettings(): UpscaleSettings {
       hard_cut_snap_tolerance_seconds: 30,
       keep_parts: true,
     },
+  };
+}
+
+export function createDefaultSubtitleSettings(): SubtitleSettings {
+  return {
+    checkpoint: 'auto',
+    device: 'auto',
+  };
+}
+
+export function createDefaultSubtitleWorkflowSettings(): SubtitleWorkflowSettings {
+  return {
+    source_language: 'auto',
+    output_language: 'en',
+    skip_if_subtitles_exist: true,
+    checkpoint: 'auto',
+    device: 'auto',
   };
 }
 

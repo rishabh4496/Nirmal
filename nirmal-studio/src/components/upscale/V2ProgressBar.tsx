@@ -34,6 +34,7 @@ export const ITEM_STATE_DISPLAY: Record<BatchItemState, { label: string; icon: s
   completed: { label: 'Completed', icon: '✅' },
   failed: { label: 'Failed', icon: '❌' },
   cancelled: { label: 'Cancelled', icon: '🚫' },
+  skipped: { label: 'Skipped', icon: '⏭️' },
 };
 
 export type V2ProgressBarProps = {
