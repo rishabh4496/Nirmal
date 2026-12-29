@@ -98,6 +98,14 @@ def _parse_verification_result(value: Any, *, source_sha256: str) -> Verificatio
                 or not math.isfinite(float(number))
             ):
                 raise Stage4BenchmarkPrerequisiteError(f"Stage 3 metric {name!r} has an invalid {label}")
+        if metric_value is None and status is not CheckStatus.UNAVAILABLE:
+            raise Stage4BenchmarkPrerequisiteError(
+                f"Stage 3 metric {name!r} must have a value unless its status is unavailable"
+            )
+        if metric_value is not None and status is CheckStatus.UNAVAILABLE:
+            raise Stage4BenchmarkPrerequisiteError(
+                f"Stage 3 metric {name!r} must have a null value when its status is unavailable"
+            )
         reason = raw_metric.get("reason")
         if reason is not None and not isinstance(reason, str):
             raise Stage4BenchmarkPrerequisiteError(f"Stage 3 metric {name!r} has an invalid reason")
@@ -121,6 +129,8 @@ def _parse_verification_result(value: Any, *, source_sha256: str) -> Verificatio
         or not isinstance(retry_reason, str)
     ):
         raise Stage4BenchmarkPrerequisiteError("Stage 3 checkpoint contains an invalid retry result")
+    if retries_used > max_retries:
+        raise Stage4BenchmarkPrerequisiteError("Stage 3 retry result retries_used must not exceed max_retries")
 
     try:
         status = VerificationStatus(value.get("status"))
@@ -171,9 +181,12 @@ def _load_stage3_checkpoint(path: Path, *, source_sha256: str) -> tuple[tuple[Ve
         raise Stage4BenchmarkPrerequisiteError("Stage 3 checkpoint must contain one or more PASS results")
     results: list[VerificationResult] = []
     for item in raw_results:
-        if not isinstance(item, dict) or not isinstance(item.get("span_id"), str) or not item["span_id"].strip():
+        if not isinstance(item, dict):
             raise Stage4BenchmarkPrerequisiteError("Stage 3 checkpoint contains a malformed span result")
-        results.append(_parse_verification_result(item, source_sha256=source_sha256))
+        result = _parse_verification_result(item, source_sha256=source_sha256)
+        if result.status is not VerificationStatus.PASS:
+            raise Stage4BenchmarkPrerequisiteError("Stage 3 checkpoint contains a non-PASS span result")
+        results.append(result)
 
     raw_digests = payload.get("replacement_sha256_by_frame")
     if not isinstance(raw_digests, dict) or not raw_digests:
@@ -191,6 +204,24 @@ def _load_stage3_checkpoint(path: Path, *, source_sha256: str) -> tuple[tuple[Ve
         ):
             raise Stage4BenchmarkPrerequisiteError("Stage 3 replacement digest map is malformed")
         digests[int(raw_index)] = digest
+
+    span_ranges = sorted((result.start_frame, result.end_frame) for result in results)
+    expected_frame_count = sum(end - start + 1 for start, end in span_ranges)
+    if expected_frame_count != len(digests):
+        raise Stage4BenchmarkPrerequisiteError(
+            "Stage 3 replacement digest map does not exactly match verified span coverage"
+        )
+    previous_end = -1
+    digest_indices = iter(sorted(digests))
+    for start_frame, end_frame in span_ranges:
+        if start_frame <= previous_end:
+            raise Stage4BenchmarkPrerequisiteError("Stage 3 checkpoint contains overlapping span frame ranges")
+        for frame_index in range(start_frame, end_frame + 1):
+            if next(digest_indices, None) != frame_index:
+                raise Stage4BenchmarkPrerequisiteError(
+                    "Stage 3 replacement digest map does not exactly match verified span coverage"
+                )
+        previous_end = end_frame
 
     verified_frames = sum(result.frame_count for result in results)
     summary_counts = (
@@ -305,6 +336,7 @@ def run_stage4_assembly(
         evidence = {
             "source_sha256": source_sha256,
             "stage3_report_sha256": report_sha256,
+            "stage3_span_ranges": [[result.start_frame, result.end_frame] for result in results],
             "replacement_frame_count": len(paths),
             "stage3_thresholds_calibrated": thresholds_calibrated,
         }

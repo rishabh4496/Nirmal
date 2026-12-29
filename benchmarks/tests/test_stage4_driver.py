@@ -48,7 +48,6 @@ def _write_fixture_checkpoint(source: Path, frame_dir: Path, *, frame: bytes = F
         "thresholds_calibrated": False,
         "results": [
             {
-                "span_id": "fixture-span-0",
                 "status": "pass",
                 "frame_count": 1,
                 "start_frame": 0,
@@ -111,6 +110,8 @@ def test_fixture_checkpoint_and_stage2_spill_call_verified_assembly_and_preserve
     source.write_bytes(b"synthetic source fixture")
     frame_dir = tmp_path / "fixture-stage2-spills"
     report = _write_fixture_checkpoint(source, frame_dir)
+    checkpoint = json.loads(report.read_text(encoding="utf-8"))
+    assert "span_id" not in checkpoint["results"][0]
     output = tmp_path / "fixture-output.mkv"
     monkeypatch.setattr(driver, "probe_video_stream", lambda _source: SimpleNamespace(width=2, height=2))
     calls: list[dict[str, object]] = []
@@ -141,6 +142,9 @@ def test_fixture_checkpoint_and_stage2_spill_call_verified_assembly_and_preserve
     assert payload["replaced_frame_count"] == 1
     assert payload["timing"]["stage4_assembly_seconds"] >= 0
     assert payload["settings"]["stage3_thresholds_calibrated"] is False
+    assert payload["settings"]["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert payload["settings"]["stage3_report_sha256"] == hashlib.sha256(report.read_bytes()).hexdigest()
+    assert payload["settings"]["stage3_span_ranges"] == [[0, 0]]
     parsed = benchmark_schema.parse_stage_result("stage4_assemble", payload)
     assert parsed["result"]["mux_status"] == "completed"
     assert (frame_dir / "frame_00000000.rgb").read_bytes() == FIXTURE_FRAME
@@ -184,4 +188,66 @@ def test_fixture_replacement_digest_mismatch_is_gated_before_mux(tmp_path: Path,
             replacement_dir=frame_dir,
             stage3_report=report,
             output_path=tmp_path / "fixture-output.mkv",
+        )
+
+
+def test_stage3_digest_indices_must_match_the_explicit_span_ranges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "fixture-source.bin"
+    source.write_bytes(b"synthetic source fixture")
+    frame_dir = tmp_path / "fixture-stage2-spills"
+    report = _write_fixture_checkpoint(source, frame_dir)
+    checkpoint = json.loads(report.read_text(encoding="utf-8"))
+    checkpoint["replacement_sha256_by_frame"] = {"1": "a" * 64}
+    report.write_text(json.dumps(checkpoint), encoding="utf-8")
+    monkeypatch.setattr(verified, "mux_video_with_replacements", lambda **_kwargs: pytest.fail("mux must not run"))
+
+    with pytest.raises(driver.Stage4BenchmarkPrerequisiteError, match="exactly match verified span coverage"):
+        driver.run_stage4_assembly(
+            source_path=source,
+            replacement_dir=frame_dir,
+            stage3_report=report,
+            output_path=tmp_path / "fixture-output.mkv",
+        )
+
+
+@pytest.mark.parametrize("remove_value", [False, True], ids=["null-value", "missing-value"])
+def test_pass_metric_requires_a_numeric_value(
+    tmp_path: Path,
+    remove_value: bool,
+) -> None:
+    source = tmp_path / "fixture-source.bin"
+    source.write_bytes(b"synthetic source fixture")
+    frame_dir = tmp_path / "fixture-stage2-spills"
+    report = _write_fixture_checkpoint(source, frame_dir)
+    checkpoint = json.loads(report.read_text(encoding="utf-8"))
+    metric = checkpoint["results"][0]["metrics"]["sharpness_gain"]
+    if remove_value:
+        del metric["value"]
+    else:
+        metric["value"] = None
+    report.write_text(json.dumps(checkpoint), encoding="utf-8")
+
+    with pytest.raises(driver.Stage4BenchmarkPrerequisiteError, match="must have a value"):
+        driver._load_stage3_checkpoint(
+            report,
+            source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        )
+
+
+def test_stage3_retry_count_cannot_exceed_max_retries(tmp_path: Path) -> None:
+    source = tmp_path / "fixture-source.bin"
+    source.write_bytes(b"synthetic source fixture")
+    frame_dir = tmp_path / "fixture-stage2-spills"
+    report = _write_fixture_checkpoint(source, frame_dir)
+    checkpoint = json.loads(report.read_text(encoding="utf-8"))
+    checkpoint["results"][0]["retry"]["retries_used"] = 3
+    report.write_text(json.dumps(checkpoint), encoding="utf-8")
+
+    with pytest.raises(driver.Stage4BenchmarkPrerequisiteError, match="must not exceed max_retries"):
+        driver._load_stage3_checkpoint(
+            report,
+            source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
         )
