@@ -407,10 +407,12 @@ class ScanJobDispatcher:
         self._parked: dict[str, asyncio.Task[None]] = {}
         self._gpu_gate = gpu_gate or GpuWorkGate()
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._shutdown_cancel_tasks: set[asyncio.Task[None]] = set()
+        self._shutdown_cancel_by_job: dict[str, asyncio.Task[None]] = {}
         self._replacement_stores: dict[str, ReplacementFrameStore] = {}
         # Admission stops under the lock before close() takes its task snapshot, so no
-        # worker can be created outside that snapshot. _closing is the worker-facing signal
-        # and is raised only after shutdown cancellations are durable.
+        # worker can be created outside that snapshot. Timed-out shutdown requests stay
+        # tracked so workers don't settle before their store calls return.
         self._admission_closed = False
         self._closing = False
 
@@ -589,7 +591,9 @@ class ScanJobDispatcher:
             acquired = await self._wait_for_gpu_reservation(job_id, reservation_owner)
             if not acquired:
                 # Shutdown or a cancel can end the wait while the job is CANCELLING with no
-                # worker left to finish it; settle it here so it never stays pending.
+                # worker left to finish it. A shutdown store call can outlive close()'s
+                # deadline, so wait for that call before deciding whether cancellation landed.
+                await self._wait_for_shutdown_cancel(job_id)
                 await self._settle_cancelling(job_id)
                 return
             try:
@@ -1672,40 +1676,75 @@ class ScanJobDispatcher:
         except Exception:
             logger.debug("Shutdown cancellation request did not apply for job %s", job_id)
 
+    async def _wait_for_shutdown_cancel(self, job_id: str) -> None:
+        request = self._shutdown_cancel_by_job.get(job_id)
+        if request is not None:
+            await asyncio.shield(request)
+
+    def _forget_shutdown_cancel(self, job_id: str, request: asyncio.Task[None]) -> None:
+        self._shutdown_cancel_tasks.discard(request)
+        if self._shutdown_cancel_by_job.get(job_id) is request:
+            self._shutdown_cancel_by_job.pop(job_id, None)
+
+    def _cancel_parked_after_shutdown_cancel(self, job_id: str, request: asyncio.Task[None]) -> None:
+        """Cancel a parked worker only after its shutdown store call has fully returned."""
+        if request.cancelled():
+            return
+        try:
+            request.result()
+        except Exception:
+            # The request task still finished, so any store call it started has returned.
+            pass
+        parked = self._parked.get(job_id)
+        if parked is not None and not parked.done():
+            parked.cancel()
+
     async def close(self, *, timeout_seconds: float = 3.0) -> None:
         """Request cancellation and let workers reach a scanner control boundary.
 
         Admission stops under the lock before the task snapshot is taken, so every worker
-        that can exist is in ``active``. Shutdown cancellations are durable before
-        ``_closing`` is visible to workers, so a worker that stops waiting always finds a
-        CANCELLING job it can settle. One deadline bounds the whole shutdown: a stalled
-        store call or worker is logged and left behind rather than waited for forever.
+        that can exist is in ``active``. One deadline bounds the wait for shutdown store
+        calls and workers. A store call already running in a thread stays tracked after the
+        deadline; workers that stop waiting join that call before settling their state.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(timeout_seconds, 0.0)
         async with self._lock:
             self._admission_closed = True
             active = tuple((job_id, task) for job_id, task in self._tasks.items() if not task.done())
-        try:
-            await asyncio.wait_for(
-                self._request_shutdown_cancels(tuple(job_id for job_id, _ in active)),
+        cancel_requests = {
+            job_id: asyncio.create_task(self._request_shutdown_cancel(job_id))
+            for job_id, _ in active
+        }
+        self._shutdown_cancel_tasks.update(cancel_requests.values())
+        self._shutdown_cancel_by_job.update(cancel_requests)
+        for job_id, request in cancel_requests.items():
+            request.add_done_callback(
+                lambda completed, job_id=job_id: self._forget_shutdown_cancel(job_id, completed)
+            )
+        if cancel_requests:
+            _, pending_requests = await asyncio.wait(
+                tuple(cancel_requests.values()),
                 timeout=max(deadline - loop.time(), 0.0),
             )
-        except asyncio.TimeoutError:
+        else:
+            pending_requests = set()
+        if pending_requests:
             logger.warning("Shutdown cancellation requests did not finish before timeout")
         self._closing = True
-        # A worker parked on the slot never reaches the GPU wait's shutdown check, so wake it.
-        # It settles its own cancellation inside _gpu_slot_turn; the wait below bounds that too.
-        for parked in tuple(self._parked.values()):
-            parked.cancel()
+        # A timed-out to_thread call keeps running. Keep its parked worker alive until the
+        # call returns, then let that worker settle any durable CANCELLING state itself.
+        for job_id, request in cancel_requests.items():
+            if request.done():
+                self._cancel_parked_after_shutdown_cancel(job_id, request)
+            else:
+                request.add_done_callback(
+                    lambda completed, job_id=job_id: self._cancel_parked_after_shutdown_cancel(job_id, completed)
+                )
         tasks = [task for _, task in active if not task.done()]
         if not tasks:
             return
         _, pending = await asyncio.wait(tasks, timeout=max(deadline - loop.time(), 0.0))
         if pending:
             logger.warning("Scan workers did not reach shutdown checkpoint before timeout")
-
-    async def _request_shutdown_cancels(self, job_ids: tuple[str, ...]) -> None:
-        for job_id in job_ids:
-            await self._request_shutdown_cancel(job_id)
 
