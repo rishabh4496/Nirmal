@@ -47,6 +47,7 @@ video = [
 ]
 test = [
     "httpx==0.28.1",
+    "jsonschema==4.26.0",
     "pytest==9.2.0",
 ]
 # Upscaler engine boundary (nirmal.upscale). Spandrel loads per-model PyTorch image

@@ -165,7 +165,9 @@ fn inspect_path(path: &str) -> SourcePathInspection {
                         exists: true,
                         kind: "invalid".to_owned(),
                         is_reparse_point: true,
-                        note: Some("Reparse points and symbolic links are not followed.".to_owned()),
+                        note: Some(
+                            "Reparse points and symbolic links are not followed.".to_owned(),
+                        ),
                     };
                 }
                 final_metadata = Some(metadata);
@@ -354,10 +356,8 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "nirmal-upscale-picker-{}-{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("nirmal-upscale-picker-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&path).expect("temporary test directory should be created");
         path
     }
