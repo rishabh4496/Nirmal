@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -100,42 +101,45 @@ class V2Server:
             text=True,
             encoding="utf-8",
         )
-        assert self.process.stdout is not None and self.process.stderr is not None
+        try:
+            assert self.process.stdout is not None and self.process.stderr is not None
 
-        def read_stdout() -> None:
-            assert self.process is not None and self.process.stdout is not None
-            for line in self.process.stdout:
-                self.stdout.append(line)
+            def read_stdout() -> None:
+                assert self.process is not None and self.process.stdout is not None
+                for line in self.process.stdout:
+                    self.stdout.append(line)
+                    self._stdout_ready.set()
                 self._stdout_ready.set()
-            self._stdout_ready.set()
 
-        def read_stderr() -> None:
-            assert self.process is not None and self.process.stderr is not None
-            for line in self.process.stderr:
-                self.stderr.append(line)
+            def read_stderr() -> None:
+                assert self.process is not None and self.process.stderr is not None
+                for line in self.process.stderr:
+                    self.stderr.append(line)
 
-        self._readers = [
-            threading.Thread(target=read_stdout, daemon=True),
-            threading.Thread(target=read_stderr, daemon=True),
-        ]
-        for reader in self._readers:
-            reader.start()
-        if not self._stdout_ready.wait(20) or not self.stdout:
+            self._readers = [
+                threading.Thread(target=read_stdout, daemon=True),
+                threading.Thread(target=read_stderr, daemon=True),
+            ]
+            for reader in self._readers:
+                reader.start()
+            if not self._stdout_ready.wait(20) or not self.stdout:
+                raise AssertionError(
+                    "server did not write NIRMAL_READY within 20 seconds:\n" + "".join(self.stderr)
+                )
+            line = self.stdout[0].rstrip("\r\n")
+            assert line.startswith("NIRMAL_READY "), line
+            self.ready = json.loads(line.removeprefix("NIRMAL_READY "))
+            assert self.ready["type"] == "nirmal.server.ready"
+            assert self.ready["protocol_version"] == 2
+            assert self.ready["protocol_versions"] == [1, 2]
+            self.port = int(self.ready["port"])
+            self.session_id = str(self.ready["session_id"])
+            assert 0 < self.port < 65536
+            assert str(uuid.UUID(self.session_id)) == self.session_id
+            return self
+        except BaseException:
             self.stop(graceful=False)
-            raise AssertionError(
-                "server did not write NIRMAL_READY within 20 seconds:\n" + "".join(self.stderr)
-            )
-        line = self.stdout[0].rstrip("\r\n")
-        assert line.startswith("NIRMAL_READY "), line
-        self.ready = json.loads(line.removeprefix("NIRMAL_READY "))
-        assert self.ready["type"] == "nirmal.server.ready"
-        assert self.ready["protocol_version"] == 2
-        assert self.ready["protocol_versions"] == [1, 2]
-        self.port = int(self.ready["port"])
-        self.session_id = str(self.ready["session_id"])
-        assert 0 < self.port < 65536
-        assert str(uuid.UUID(self.session_id)) == self.session_id
-        return self
+            raise
 
     @property
     def base_url(self) -> str:
@@ -656,6 +660,11 @@ def test_real_v2_websocket_auth_subscription_cursor_and_live_stop_contracts(tmp_
                 socket.send(json.dumps(malformed_subscription))
                 assert _expect_ws_closed(socket) == 1008
 
+        with _websocket(server) as socket:
+            _authenticate(socket, server)
+            socket.send("{nope")
+            assert _expect_ws_closed(socket) == 1008
+
         # Unknown job subscriptions report a protocol error and keep the socket open.
         with _websocket(server) as socket:
             _authenticate(socket, server)
@@ -790,8 +799,9 @@ def test_real_v2_websocket_auth_subscription_cursor_and_live_stop_contracts(tmp_
     # handshake we deliberately sent with ?token= in the URL. No accepted request
     # or auth frame ever logs the bearer/session token.
     token_lines = [line for line in server.log_text().splitlines() if TOKEN in line]
-    assert token_lines, server.log_text()
-    assert all("WebSocket /api/v2/events?token=" in line for line in token_lines), token_lines
+    rejected_handshake = re.compile(rf"WebSocket /api/v2/events\?token={re.escape(TOKEN)}.*403")
+    assert all(rejected_handshake.search(line) for line in token_lines), token_lines
+    assert "Traceback (most recent call last)" not in server.log_text(), server.log_text()
 
 
 def test_real_v2_active_stop_partial_output_publication_discard_and_restart(tmp_path: Path) -> None:

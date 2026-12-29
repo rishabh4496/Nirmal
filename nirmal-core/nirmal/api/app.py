@@ -1382,6 +1382,9 @@ def create_app(
                     for batch_id in tuple(cursors):
                         await drain(batch_id)
                     continue
+                except (KeyError, TypeError, ValueError):
+                    await websocket.close(code=1008)
+                    break
                 except (RuntimeError, WebSocketDisconnect):
                     break
                 if not isinstance(incoming, dict) or incoming.get("type") != "subscribe":

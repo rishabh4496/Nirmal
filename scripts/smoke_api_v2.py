@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -366,43 +367,47 @@ class V2Server:
             text=True,
             encoding="utf-8",
         )
-        assert self.process.stdout is not None and self.process.stderr is not None
+        try:
+            assert self.process.stdout is not None and self.process.stderr is not None
 
-        def read_stream(stream: Any, sink: list[str], *, ready: bool) -> None:
-            for line in stream:
-                sink.append(line)
+            def read_stream(stream: Any, sink: list[str], *, ready: bool) -> None:
+                for line in stream:
+                    sink.append(line)
+                    if ready:
+                        self._ready_event.set()
                 if ready:
                     self._ready_event.set()
-            if ready:
-                self._ready_event.set()
 
-        self._readers = [
-            threading.Thread(
-                target=read_stream,
-                args=(self.process.stdout, self.stdout),
-                kwargs={"ready": True},
-                daemon=True,
-            ),
-            threading.Thread(
-                target=read_stream,
-                args=(self.process.stderr, self.stderr),
-                kwargs={"ready": False},
-                daemon=True,
-            ),
-        ]
-        for reader in self._readers:
-            reader.start()
-        if not self._ready_event.wait(20) or not self.stdout:
-            self.stop()
-            raise RuntimeError("server did not write NIRMAL_READY within 20 seconds:\n" + "".join(self.stderr))
-        self.ready_line = self.stdout[0].rstrip("\r\n")
-        if not self.ready_line.startswith(READY_PREFIX):
-            self.stop()
-            raise RuntimeError(f"unexpected first server line: {self.ready_line!r}")
-        self.ready = json.loads(self.ready_line.removeprefix(READY_PREFIX))
-        self.port = int(self.ready["port"])
-        self.session_id = str(self.ready["session_id"])
-        return self
+            self._readers = [
+                threading.Thread(
+                    target=read_stream,
+                    args=(self.process.stdout, self.stdout),
+                    kwargs={"ready": True},
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=read_stream,
+                    args=(self.process.stderr, self.stderr),
+                    kwargs={"ready": False},
+                    daemon=True,
+                ),
+            ]
+            for reader in self._readers:
+                reader.start()
+            if not self._ready_event.wait(20) or not self.stdout:
+                raise RuntimeError(
+                    "server did not write NIRMAL_READY within 20 seconds:\n" + "".join(self.stderr)
+                )
+            self.ready_line = self.stdout[0].rstrip("\r\n")
+            if not self.ready_line.startswith(READY_PREFIX):
+                raise RuntimeError(f"unexpected first server line: {self.ready_line!r}")
+            self.ready = json.loads(self.ready_line.removeprefix(READY_PREFIX))
+            self.port = int(self.ready["port"])
+            self.session_id = str(self.ready["session_id"])
+            return self
+        except BaseException:
+            self.stop(graceful=False)
+            raise
 
     @property
     def base_url(self) -> str:
@@ -482,22 +487,23 @@ class V2Server:
         self._finish()
         return status, code, time.monotonic() - started
 
-    def stop(self) -> None:
+    def stop(self, *, graceful: bool = True) -> None:
         process = self.process
         if process is not None and process.poll() is None:
-            try:
-                httpx.post(
-                    f"{self.base_url}/api/v1/shutdown",
-                    headers=self.auth_headers,
-                    timeout=3,
-                    trust_env=False,
-                )
-            except httpx.HTTPError:
-                pass
-            try:
-                process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                pass
+            if graceful:
+                try:
+                    httpx.post(
+                        f"{self.base_url}/api/v1/shutdown",
+                        headers=self.auth_headers,
+                        timeout=3,
+                        trust_env=False,
+                    )
+                except httpx.HTTPError:
+                    pass
+                try:
+                    process.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    pass
         self._finish()
 
 
@@ -878,6 +884,16 @@ def run_smoke() -> None:
                     socket.send(json.dumps(frame))
                     close_code, unexpected = wait_close(socket)
                 check(f"WebSocket subscription {label} closes with 1008", close_code == 1008, (close_code, unexpected))
+
+            with websocket(first) as socket:
+                authenticate(socket, first)
+                socket.send("{nope")
+                close_code, unexpected = wait_close(socket)
+            check(
+                "WebSocket post-auth malformed JSON closes with 1008",
+                close_code == 1008,
+                (close_code, unexpected),
+            )
 
             unknown_job = str(uuid.uuid4())
             with websocket(first) as socket:
@@ -1714,9 +1730,10 @@ def run_smoke() -> None:
             ):
                 token_lines = [line for line in server.log_text().splitlines() if token in line]
                 if allow_rejected_query:
-                    ok = bool(token_lines) and all(
-                        "WebSocket /api/v2/events?token=" in line for line in token_lines
+                    rejected_handshake = re.compile(
+                        rf"WebSocket /api/v2/events\?token={re.escape(token)}.*403"
                     )
+                    ok = all(rejected_handshake.search(line) for line in token_lines)
                 else:
                     ok = not token_lines
                 check(f"{label} session token is absent from accepted-request/auth logs", ok, token_lines)
