@@ -55,7 +55,7 @@ from nirmal.core.models_v2 import (
 from .capabilities import CapabilityCache
 from .jobs import GpuWorkGate, ScanJobDispatcher
 from .lora import create_lora_router
-from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, model_descriptor
+from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, artifact_license_is_verified, model_descriptor
 from .v2_dispatch import V2Executor, V2JobDispatcher, V2SubmissionFailed, V2WorkerUnavailable
 
 logger = logging.getLogger(__name__)
@@ -486,7 +486,7 @@ def _make_record(model: ModelSpec, artifact: ArtifactSpec, path: Path, observed:
         expected_bytes=artifact.expected_bytes,
         observed_bytes=observed,
         sha256=digest,
-        license_id=model.license_id,
+        license_id=artifact.license.license_id if artifact_license_is_verified(artifact.license) else None,
         verification_state=cast(Literal["verified", "unverified", "mismatch", "missing"], state),
         verified_at=_at_now() if state == "verified" else None,
     )
@@ -517,9 +517,12 @@ def _scan_root_for_import(root: Path, stop_event: threading.Event) -> list[Model
                 if stop_event.is_set():
                     return records
                 records.append(_make_record(model, artifact, path, observed, None, "unverified"))
-            elif artifact.sha256 is not None and not secrets.compare_digest(digest, artifact.sha256):
+            elif artifact.expected_bytes is None or artifact.sha256 is None:
+                # A local hash without both registry identity fields is not a verified artifact.
+                records.append(_make_record(model, artifact, path, observed, digest, "unverified"))
+            elif not secrets.compare_digest(digest, artifact.sha256):
                 records.append(_make_record(model, artifact, path, observed, digest, "mismatch"))
-            elif model.license_status == "verified":
+            elif artifact_license_is_verified(artifact.license):
                 records.append(_make_record(model, artifact, path, observed, digest, "verified"))
             else:
                 records.append(_make_record(model, artifact, path, observed, digest, "unverified"))

@@ -42,6 +42,7 @@ def _pin(sha256: str = SHA_ABC, **overrides) -> PinnedArtifact:
         license_id="test-license",
         license_label="Test License",
         license_status="verified",
+        license_evidence="test evidence",
         artifact_name="weights.safetensors",
         relative_path="weights.safetensors",
         expected_bytes=3,
@@ -221,7 +222,7 @@ def test_max_depth_must_be_positive(tmp_path):
 
 def test_only_recognized_weight_files_are_inventoried(tmp_path):
     root = tmp_path / "models"
-    for name in ("a.safetensors", "b.PTH", "c.pt", "d.ckpt", "e.onnx", "f.engine"):
+    for name in ("a.safetensors", "b.PTH", "c.pt", "d.ckpt", "e.onnx", "f.engine", "g.ep"):
         _write(root / name)
     for name in ("detector.json", "notes.txt", "pickle.pkl", "README.md"):
         _write(root / name)
@@ -234,6 +235,7 @@ def test_only_recognized_weight_files_are_inventoried(tmp_path):
         "d.ckpt",
         "e.onnx",
         "f.engine",
+        "g.ep",
     ]
 
 
@@ -275,6 +277,7 @@ def test_complete_registry_pin_is_hash_matched_not_upstream_verified(tmp_path):
         "license_id": "test-license",
         "license_label": "Test License",
         "license_status": "verified",
+        "license_evidence": "test evidence",
         "source": "pinned_registry",
     }
     assert candidate.pinned[0]["model_id"] == "test-model"
@@ -283,14 +286,21 @@ def test_complete_registry_pin_is_hash_matched_not_upstream_verified(tmp_path):
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     [
-        ({"license_status": "unknown", "license_id": None, "license_label": None}, "pinned_license_unverified"),
+        ({"license_status": "unverified", "license_id": None, "license_label": "Not established"}, "pinned_license_unverified"),
+        ({"license_evidence": ""}, "pinned_license_unverified"),
+        ({"license_evidence": "  "}, "pinned_license_unverified"),
+        ({"license_id": " unknown "}, "pinned_license_unverified"),
+        ({"license_label": "  "}, "pinned_license_unverified"),
+        ({"license_label": None}, "pinned_license_unverified"),
         ({"version": None}, "pinned_version_missing"),
+        ({"version": "  "}, "pinned_version_missing"),
+        ({"expected_bytes": None}, "pinned_size_missing"),
         ({"expected_bytes": 999}, "pinned_size_mismatch"),
     ],
 )
-def test_pinned_hash_without_complete_evidence_stays_unverified(overrides, reason):
+def test_byte_pin_match_is_separate_from_incomplete_license_or_identity_evidence(overrides, reason):
     verdict = classify_candidate(SHA_ABC, 3, [_pin(**overrides)])
-    assert verdict.state == "unverified"
+    assert verdict.state == HASH_MATCHED
     assert reason in verdict.reasons
     assert verdict.license is None
 
@@ -300,7 +310,7 @@ def test_pinned_hash_without_complete_evidence_stays_unverified(overrides, reaso
     [
         ({"expected_bytes": 999}, "pinned_size_mismatch"),
         ({"version": None}, "pinned_version_missing"),
-        ({"license_status": "unknown", "license_id": None, "license_label": None}, "ambiguous_pinned_license"),
+        ({"license_status": "unverified", "license_id": None, "license_label": "Not established"}, "ambiguous_pinned_license"),
     ],
 )
 def test_every_matched_pin_entry_is_checked_not_only_the_first(second_overrides, expected_reason):
@@ -309,41 +319,75 @@ def test_every_matched_pin_entry_is_checked_not_only_the_first(second_overrides,
 
     second = _pin(model_id="model-a", artifact_name="copy.safetensors", relative_path="copy.safetensors", **second_overrides)
     verdict = classify_candidate(SHA_ABC, 3, [first, second])
-    assert verdict.state == "unverified"
+    assert verdict.state == HASH_MATCHED
     assert expected_reason in verdict.reasons
     assert verdict.license is None
     assert len(verdict.pinned) == 2
 
 
-def test_same_hash_pinned_under_conflicting_licenses_is_unverified():
+def test_same_hash_pinned_under_conflicting_licenses_is_byte_matched_but_license_unverified():
     pins = [
         _pin(model_id="model-a", license_id="gpl-3.0-only", license_label="GPL-3.0"),
-        _pin(model_id="model-b", license_id="ltx-community", license_label="LTX Community"),
+        _pin(model_id="model-b", license_id="fixture-license-b", license_label="Fixture License B"),
     ]
     verdict = classify_candidate(SHA_ABC, 3, pins)
-    assert verdict.state == "unverified"
-    assert verdict.reasons == ("ambiguous_pinned_license",)
+    assert verdict.state == HASH_MATCHED
+    assert "ambiguous_pinned_license" in verdict.reasons
     assert verdict.license is None
     assert {entry["model_id"] for entry in verdict.pinned} == {"model-a", "model-b"}
 
 
-def test_real_registry_pins_classify_known_hashes():
+def test_real_registry_pins_keep_byte_identity_separate_from_kiyo_ltx_license_proof():
     pins = pins_from_registry()
-    transformer = "43e7d04bb8778f608971062a01217f75e638fe2b9f49505fbcd8e9f0986bfb09"
-    verdict = classify_candidate(transformer, 13364075432, pins)
-    assert verdict.state == HASH_MATCHED
-    # Pass-through check: the emitted license identity is the registry's own, not re-worded here.
-    registry_ids = {pin.license_id for pin in pins if pin.sha256 == transformer}
-    assert verdict.license["license_id"] in registry_ids
-    assert verdict.license["license_id"]
+    ltx_identity_pins = {
+        "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327": 141176868,
+        "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429": 2326,
+        "c7480977eb35246682fe6256959f7afe79f6db1f17ae8f6c2c16488a5fc6f766": 39085084,
+        "43e7d04bb8778f608971062a01217f75e638fe2b9f49505fbcd8e9f0986bfb09": 13364075432,
+        "685b06ee3d9b2039647698fc4ea33175112462fc374e2777312c907897dfce8d": 1452269922,
+        "46f8652e075d12b501f6a21bda80e373dd956aa0f1ce897ca0c82ff7b21af511": 8388704,
+        "78a98c2f09f7069ada663d5105ec0a8a6b6896d002cf65026b3e723efa3c23b4": 1308756368,
+        "a9371a3a7899cc22e6be127cb1fb7b61e7cc79e2eeb5523a3eb13afbd2c107e0": 65103632,
+        "7b312f555dbe758cd97dfb7ee2ca3dc13b3c4017aa3138509ab944eb5c3e2ee4": 141176868,
+        "8243d669afe2c1930f6f78347c1071aefe81cdf7c4196c229ffbfd3d991029a8": 2552,
+        "72aa2d0c42accca5a5fa16b1e2e4a237b1dccd654c139aec10af92628681b51a": 65103632,
+    }
+    for digest, size in ltx_identity_pins.items():
+        ltx_matches = [pin for pin in pins if pin.model_id == "kiyo-ltx-v1.2" and pin.sha256 == digest]
+        assert len(ltx_matches) == 1
+        assert ltx_matches[0].expected_bytes == size
+        assert ltx_matches[0].license_id is None
+        assert ltx_matches[0].license_status == "unverified"
+        verdict = classify_candidate(digest, size, pins)
+        assert verdict.state == HASH_MATCHED
+        assert verdict.license is None
+        assert "pinned_license_unverified" in verdict.reasons
 
-    # Same detector bytes are pinned under both an LTX Community model and GPL-3.0 models.
-    detector = "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327"
-    verdict = classify_candidate(detector, 141176868, pins)
-    assert verdict.state == "unverified"
-    assert verdict.reasons == ("ambiguous_pinned_license",)
+    shared_digest = "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327"
+    shared_matches = [pin for pin in pins if pin.sha256 == shared_digest]
+    assert {pin.license_id for pin in shared_matches if pin.license_status == "verified"} == {"gpl-3.0-only"}
+    assert any(pin.model_id == "kiyo-ltx-v1.2" and pin.license_status == "unverified" for pin in shared_matches)
+    shared_verdict = classify_candidate(shared_digest, 141176868, pins)
+    assert shared_verdict.state == HASH_MATCHED
+    assert "ambiguous_pinned_license" in shared_verdict.reasons
+    assert shared_verdict.license is None
 
     assert classify_candidate("0" * 64, 1, pins).reasons == ("no_pinned_hash",)
+
+
+def test_generated_engine_and_ep_caches_are_unverified_without_build_records(tmp_path):
+    root = tmp_path / "models"
+    _write(root / "detectors" / "detector-v2" / "local.engine", b"locally generated engine cache")
+    _write(root / "detectors" / "detector-v2" / "local.ep", b"locally generated ep cache")
+
+    report = discover_weights([root], environ={}, documented_root=None)
+    by_suffix = {Path(candidate.relative_path).suffix: candidate for candidate in report.candidates}
+    assert set(by_suffix) == {".engine", ".ep"}
+    for candidate in by_suffix.values():
+        assert candidate.verification_state == "unverified"
+        assert candidate.reasons == ("no_pinned_hash",)
+        assert candidate.license is None
+        assert candidate.pinned == ()
 
 
 def test_recursion_depth_bounds_inventory(tmp_path):

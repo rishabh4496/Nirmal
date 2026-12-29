@@ -33,12 +33,12 @@ The following are declared in optional extras in `nirmal-core/pyproject.toml` fo
 
 Model-weight files are not included in this repository. The following license records are based on the checked-out Kukkiri v0.19.8 source and its declared release artifact table. They are separate from local file integrity: inference is available only after every required artifact's size and SHA-256 are checked.
 
-- `kiyo-ltx-v1.2` is `ltx-community-non-commercial` (`LTX-2.x Community — Non-Commercial`), documented by `reference/kukkiri/docs/weights.md` and `docs/kiyo-ltx.md`, with the model license and Hugging Face notice linked there.
+- Kukkiri documents Kiyo LTX at the model level as LTX-2.x Community licensed, but the checked-in source does not bind those terms to each pinned artifact hash. Nirmal therefore reports `kiyo-ltx-v1.2` artifact licenses as unverified and exposes no license ID until artifact-specific evidence is checked in.
 - `faster-whisper-small` is the MIT-licensed `Systran/faster-whisper-small` checkpoint at revision `536b0662742c02347bc0e980a01041f333bce120`; its manifest and file hashes are recorded in `nirmal-core/nirmal/subtitles/README.md`.
-- `kiyo-v4` and Kukkiri's fine-tuned `rfdetr-seg-medium` artifact are `gpl-3.0-only` (`GPL-3.0`) under `reference/kukkiri/docs/weights.md`; the NVIDIA exception in `reference/kukkiri/LICENSE-EXCEPTION.md` explicitly covers Kukkiri-owned model weights. The upstream RF-DETR library is Apache-2.0, as separately recorded in Kukkiri's `NOTICE.md`; that library license does not replace the terms for Kukkiri's fine-tuned artifact.
+- `kiyo-v4` and Kukkiri's fine-tuned `rfdetr-seg-medium` artifacts are recorded as `gpl-3.0-only` (`GPL-3.0-only`) under `reference/kukkiri/docs/weights.md`; the NVIDIA exception in `reference/kukkiri/LICENSE-EXCEPTION.md` explicitly covers Kukkiri-owned model weights. The upstream RF-DETR library is Apache-2.0, as separately recorded in Kukkiri's `NOTICE.md`; that library license does not replace the terms for Kukkiri's fine-tuned artifact.
 - `open-jasna-ltx`, `seedvr2-3b`, `flashvsr-plus`, and `ltx-2.5-ic-loras` have no registry license id and status `unknown`.
 
-These license statuses identify the documented terms for the upstream artifacts. They do not certify that local files match the artifacts; that check requires the declared sizes and SHA-256 values to pass during read-only import.
+A `verified` license status requires complete, artifact-specific license evidence in Nirmal's registry. A matching SHA-256 only establishes byte identity and does not establish license terms. Local file integrity is checked separately against both the declared size and SHA-256 during read-only import.
 
 ## Vendored source and reference checkout
 

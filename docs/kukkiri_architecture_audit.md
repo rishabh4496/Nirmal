@@ -75,9 +75,11 @@ with the NVIDIA exception, while Kiyo LTX weights use the LTX-2.x Community
 License. `LICENSE-EXCEPTION.md` explicitly includes Kukkiri-owned model weights.
 `NOTICE.md` separately identifies the upstream RF-DETR library as Apache-2.0;
 Kukkiri's fine-tuned detector artifact follows the Kiyo weight terms. The local
-release tables in `kukkiri/weights.py` provide the artifact sizes and SHA-256
-values used by Nirmal's read-only import checks. This identifies license terms;
-it does not substitute for checking an imported file's size and hash.
+release tables in `kukkiri/weights.py` provide artifact sizes and SHA-256 values
+used by Nirmal's read-only import checks. These are upstream model-level license
+statements and artifact identity records; they do not bind the LTX terms to each
+pinned hash. The Nirmal registry therefore keeps Kiyo LTX artifact licenses
+unverified until artifact-specific license evidence is checked in.
 
 Sources: `reference/kukkiri/docs/weights.md`,
 `reference/kukkiri/docs/kiyo-ltx.md`,

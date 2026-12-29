@@ -1,8 +1,9 @@
-"""End-to-end smoke check of the real Nirmal core over real HTTP and WebSocket.
+"""API and persistence smoke check for the real Nirmal core over HTTP and WebSocket.
 
-Starts ``python -m nirmal.api.server`` as Tauri would, drives it from outside, and
-restarts it on the same database to prove persistence. It performs no inference:
-the input is a placeholder file and the job is expected to stay queued.
+Starts ``python -m nirmal.api.server`` as Tauri would, drives its read-only and
+validation APIs from outside, and restarts it on the same database to prove persistence.
+It does not submit a media job to a processing worker: the installed v2 processing
+executor is unavailable, and the placeholder file is used only in store fixtures.
 
 Usage: .venv\\Scripts\\python scripts\\smoke_core.py   (exit code 0 = all passed)
 """
@@ -26,7 +27,7 @@ from pathlib import Path
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
-from nirmal.core import JobStore
+from nirmal.core import JobCreateRequest, JobStore
 
 READY = "NIRMAL_READY "
 failures: list[str] = []
@@ -79,7 +80,8 @@ class Core:
         self._ready.set()
 
     def request(self, method: str, path: str, body: object = None, *, raw: bytes | None = None,
-                headers: dict[str, str] | None = None, auth: bool = True) -> tuple[int, object]:
+                headers: dict[str, str] | None = None, auth: bool = True,
+                api_version: int = 1) -> tuple[int, object]:
         send = {"Content-Type": "application/json"}
         if auth:
             send["Authorization"] = f"Bearer {self.token}"
@@ -87,7 +89,7 @@ class Core:
         data = raw if raw is not None else None if body is None else json.dumps(body).encode()
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
         try:
-            conn.request(method, "/api/v1" + path, body=data, headers=send)
+            conn.request(method, f"/api/v{api_version}" + path, body=data, headers=send)
             response = conn.getresponse()
             content = response.read()
             return response.status, json.loads(content) if content else None
@@ -134,11 +136,21 @@ def is_error(result: tuple[int, object], status: int, code: str | None = None) -
             and (code is None or error["code"] == code))
 
 
-def advance_to_scanning(database: Path, job_id: str) -> str:
-    """Record what a scan worker would commit, using the real store while the server is down.
 
-    No worker exists yet, so this fixture is the only way to reach an active state. The
-    span and media numbers are made up; nothing here was detected in a video.
+
+def persist_store_fixture(database: Path, body: dict) -> str:
+    """Create a schema-valid durable fixture without handing it to a worker."""
+    request = JobCreateRequest.model_validate_json(json.dumps(body))
+    with JobStore(database) as store:
+        store.initialize()
+        return store.create_job(request).job_id
+
+
+def advance_to_scanning(database: Path, job_id: str) -> str:
+    """Seed synthetic persistence data after the server exits, solely to test recovery.
+
+    This test fixture does not call or impersonate a processing worker. Its media and span
+    values are synthetic and make no claim that a scan or inference ran.
     """
     span_id = str(uuid.uuid4())
     with JobStore(database) as store:
@@ -178,8 +190,9 @@ def main() -> int:
         try:
             check("ready line is well formed",
                   core.ready_line.startswith(READY)
-                  and set(core.ready) == {"type", "protocol_version", "port", "session_id"}
+                  and set(core.ready) == {"type", "protocol_version", "protocol_versions", "port", "session_id"}
                   and core.ready["type"] == "nirmal.server.ready" and core.ready["protocol_version"] == 1
+                  and core.ready["protocol_versions"] == [1, 2]
                   and 1 <= core.port <= 65535 and uuid.UUID(core.ready["session_id"]).version == 4,
                   core.ready_line)
 
@@ -191,6 +204,11 @@ def main() -> int:
             check("missing bearer is 401", is_error(core.request("GET", "/health", auth=False), 401))
             check("wrong bearer is 401", is_error(core.request(
                 "GET", "/health", headers={"Authorization": "Bearer " + "x" * 43}), 401))
+            status, processing_health = core.request("GET", "/health", api_version=2)
+            check("v2 processing worker is reported unavailable", status == 200
+                  and processing_health.get("http_ready") is True
+                  and processing_health.get("processing_workers_ready") is False,
+                  processing_health)
             check("unknown path without bearer is 401", is_error(core.request("GET", "/nope", auth=False), 401))
             check("unknown path is 404", is_error(core.request("GET", "/nope"), 404))
             rebind = core.request("GET", "/health", headers={"Host": "evil.example"})
@@ -211,10 +229,10 @@ def main() -> int:
                   <= {m["model_id"] for m in listed}, (status, models))
             license_tags = {m["model_id"]: (m.get("license_id"), m.get("license_label"), m.get("license_status"))
                             for m in listed}
-            check("audited Kukkiri license tags are exposed", license_tags.get("kiyo-ltx-v1.2") == (
-                "ltx-community-non-commercial", "LTX-2.x Community — Non-Commercial", "verified")
-                and license_tags.get("kiyo-v4") == ("gpl-3.0-only", "GPL-3.0", "verified")
-                and license_tags.get("rfdetr-seg-medium") == ("gpl-3.0-only", "GPL-3.0", "verified"),
+            check("Kukkiri license tags reflect artifact-level evidence", license_tags.get("kiyo-ltx-v1.2") == (
+                None, "Unverified (artifact-specific license evidence missing)", "unverified")
+                and license_tags.get("kiyo-v4") == ("gpl-3.0-only", "GPL-3.0-only", "verified")
+                and license_tags.get("rfdetr-seg-medium") == ("gpl-3.0-only", "GPL-3.0-only", "verified"),
                 license_tags)
             check("no model claims verification without weights",
                   not any(m.get("verification_state") == "verified" for m in listed), listed)
@@ -265,7 +283,8 @@ def main() -> int:
             check("no default weights location is assumed", is_error(no_roots, 400)
                   and no_roots[1]["error"]["details"].get("field") == "settings.weights_root", no_roots)
 
-            # Real job, controls and spans. This body carries every field of RFC section 3.3.
+            # Persist representative request snapshots directly. This smoke deliberately
+            # does not submit them to the live Stage 1 scanner or claim a worker ran.
             full = {
                 "detector_id": "rfdetr-seg-medium", "model_id": "kiyo-ltx-v1.2", "sensitivity": "normal",
                 "prior_demosaic_sensitivity": "normal", "minimum_area_percent": 2.0, "gap_bridge_frames": 18,
@@ -281,16 +300,23 @@ def main() -> int:
                 "weights_root": str(weights_root), "output_root": str(output_root), "temp_root": None,
                 "post_job_action": "none",
             }
-            status, rfc_job = core.request("POST", "/jobs", job(settings=full, output=str(output_root / "rfc.mkv")))
-            check("the full RFC example is accepted", status == 202, (status, rfc_job))
-            if status == 202:
-                stored_settings = core.request("GET", f"/jobs/{rfc_job['job_id']}")[1]["request"]["settings"]
-                check("the RFC example round-trips", {k: v for k, v in stored_settings.items() if k != "temp_root"}
-                      == {k: v for k, v in full.items() if k != "temp_root"} and stored_settings["temp_root"], stored_settings)
-            status, created = core.request("POST", "/jobs", job())
-            check("job is queued", status == 202 and set(created) == {"job_id", "state", "created_at", "event_cursor"}
+            rfc_job_id = persist_store_fixture(
+                data_dir / "nirmal.sqlite3",
+                job(settings=full, output=str(output_root / "rfc.mkv")),
+            )
+            status, rfc_snapshot = core.request("GET", f"/jobs/{rfc_job_id}")
+            check("full RFC settings persist through the authenticated API", status == 200
+                  and {k: v for k, v in rfc_snapshot["request"]["settings"].items() if k != "temp_root"}
+                  == {k: v for k, v in full.items() if k != "temp_root"}
+                  and rfc_snapshot["request"]["settings"]["temp_root"], rfc_snapshot)
+            status, rfc_cancel = core.request("POST", f"/jobs/{rfc_job_id}/cancel")
+            check("full RFC fixture is cancelled without dispatch", status == 202
+                  and rfc_cancel.get("state") == "cancelled", (status, rfc_cancel))
+
+            job_id = persist_store_fixture(data_dir / "nirmal.sqlite3", job())
+            status, created = core.request("GET", f"/jobs/{job_id}")
+            check("queued persistence fixture is readable through API", status == 200
                   and created["state"] == "queued" and created["event_cursor"] == 0, (status, created))
-            job_id = created["job_id"]
             status, snapshot = core.request("GET", f"/jobs/{job_id}")
             effective = snapshot["request"]["settings"]
             check("effective defaults are snapshotted", status == 200 and effective["ltx_window_frames"] == 96
@@ -339,7 +365,9 @@ def main() -> int:
                 check("reconnect replays the same durable events",
                       replay == [e for e in live if e["type"] != "job.snapshot"], (live, replay))
 
-            survivor = core.request("POST", "/jobs", job(output=str(output_root / "second.mkv")))[1]["job_id"]
+            survivor = persist_store_fixture(
+                data_dir / "nirmal.sqlite3", job(output=str(output_root / "second.mkv"))
+            )
             with core.websocket() as ws:  # an open socket must not block shutdown
                 ws.recv(timeout=10)
                 status, code, seconds = core.shutdown()
@@ -349,13 +377,14 @@ def main() -> int:
         finally:
             if core.proc.poll() is None:
                 core.proc.kill()
+                core.proc.wait(timeout=5)
 
         span_id = advance_to_scanning(data_dir / "nirmal.sqlite3", survivor)
         second = Core(data_dir, secrets.token_urlsafe(32))
         try:
             check("jobs survive a restart",
                   second.request("GET", f"/jobs/{job_id}")[1]["state"] == "cancelled"
-                  and second.request("GET", f"/jobs/{rfc_job['job_id']}")[1]["state"] == "queued")
+                  and second.request("GET", f"/jobs/{rfc_job_id}")[1]["state"] == "cancelled")
             recovered = second.request("GET", f"/jobs/{survivor}")[1]
             check("an interrupted job is paused with its checkpoint", recovered["state"] == "paused"
                   and recovered["stage"] == "scan"
@@ -377,11 +406,9 @@ def main() -> int:
                   and stale[1]["error"]["details"].get("current_revision") == revision + 1, stale)
             check("ROI outside the frame is 400", is_error(patch(revision + 1, [0, 0, 1921, 1080]), 400))
 
-            for action, expected in (("resume", (202, "scanning")), ("resume", (200, "scanning")),
-                                     ("pause", (202, "scanning")), ("pause", (200, "scanning")),
-                                     ("cancel", (202, "cancelling")), ("cancel", (200, "cancelling"))):
-                status, body = second.request("POST", f"/jobs/{survivor}/{action}")
-                check(f"{action} gives {expected[0]} {expected[1]}", (status, body.get("state")) == expected, (status, body))
+            # Do not resume, pause, or stop this synthetic scan fixture through the v1
+            # controls: those routes can dispatch or signal a real worker. Worker
+            # unavailability is reported through the v2 health check above.
             check("restart issues a new session", second.ready["session_id"] != core.ready["session_id"])
             check("previous token no longer works", is_error(second.request(
                 "GET", "/health", headers={"Authorization": f"Bearer {token}"}), 401))
@@ -389,6 +416,7 @@ def main() -> int:
         finally:
             if second.proc.poll() is None:
                 second.proc.kill()
+                second.proc.wait(timeout=5)
 
         stored = b"".join(p.read_bytes() for p in data_dir.rglob("*") if p.is_file())
         logs = "".join(core.stdout + core.stderr + second.stdout + second.stderr)

@@ -45,15 +45,15 @@ Installed and observed versions:
 - Read-only scan of `F:\kukkiri\models`: all 11 expected Kiyo LTX v1.2 artifacts
   were found with no size or SHA-256 mismatches. The 3 default restore-detector
   artifacts are shared at `detectors/detector-v2`; their hashes match Kukkiri's
-  `RESTORE_DETECTORS["v2"]` table. License terms are documented in the checked-out
-  Kukkiri v0.19.8 `docs/weights.md` and `docs/kiyo-ltx.md`; matching license ids
-  are recorded in the registry. Local artifact identity is checked independently
-  at import before inference is enabled.
-- `python scripts/smoke_core.py`: **66 passed, 0 failed** after the registry
-  license-evidence update. It started the actual
-  server process, exercised authenticated HTTP and WebSocket behavior, checked
-  SQLite recovery, confirmed credentials do not appear in logs or data files, and
-  checked the Kukkiri default restore-detector path in the registry.
+  `RESTORE_DETECTORS["v2"]` table. Kukkiri's `docs/weights.md` and `docs/kiyo-ltx.md`
+  describe a model-level LTX-2.x Community License, but do not bind it to each pinned
+  artifact hash. Nirmal therefore keeps those artifact license records unverified
+  while preserving byte pins. Local artifact identity and license evidence are separate.
+- `python scripts/smoke_core.py`: **61 passed, 0 failed** after the registry update.
+  The real HTTP/WebSocket server and SQLite persistence were exercised; no media job
+  was submitted to the Stage 1 scanner. The v2 health API truthfully reported
+  `processing_workers_ready: false`; the smoke also checked Kiyo LTX's unverified
+  artifact license state and the exact `GPL-3.0-only` labels for Kiyo v4 and RF-DETR.
 - `python -m pytest tests -q`: **18 passed, 0 failed**. One existing
   `StarletteDeprecationWarning` recommends `httpx2` for `TestClient`.
 - The smoke test uses a placeholder input and no inference. It does not verify model
@@ -96,11 +96,11 @@ Installed and observed versions:
 - BM-2 and BM-3 runtime work is not included in this gate; Stage 2 starts with the
   scanner and muxer implementation, followed by the model engine and verification
   stages.
-- Keep the Kukkiri model import read-only. The registry records the Kiyo LTX
-  weight license as LTX-2.x Community — Non-Commercial, based on the Kukkiri
-  documentation. That license finding does not verify an inference engine or make
-  the model runnable in Nirmal; its LTX packages remain excluded pending provenance
-  checks below.
+- Keep the Kukkiri model import read-only. Kukkiri documentation describes the Kiyo LTX model as
+  using the LTX-2.x Community License, but Nirmal lacks checked-in artifact-specific license proof
+  for the pinned hashes. The registry therefore exposes these artifact license records as unverified.
+  This does not verify an inference engine or make the model runnable in Nirmal; its LTX packages
+  remain excluded pending provenance checks below.
 - Add automatic discovery of configured Kukkiri roots at startup. The current
   service accepts explicit roots and an import request; no default F: path is
   hard-coded or auto-discovered.

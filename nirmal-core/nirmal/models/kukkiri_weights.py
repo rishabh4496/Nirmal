@@ -18,12 +18,12 @@ filesystem identity are inventoried once even when roots overlap. A filesystem r
 ``st_ino == 0`` cannot provide cross-root file deduplication.
 
 Each recognized weight file is hashed locally with SHA-256 and compared against the SHA-256
-values pinned in ``registry.py``. A match is labelled ``hash_matched_registry_pin`` only when
-every matched pin carries complete registry evidence under one license identity. That label
-means the file's bytes are identical to a registry pin. It does NOT verify upstream commit
-provenance or upstream license text: the registry pins no upstream commit SHA and no upstream
-license-file hash. Everything else is ``unverified``. Filenames and folder names never supply
-a license.
+values pinned in ``registry.py``. A match is labelled ``hash_matched_registry_pin`` when its bytes
+match a registry pin, regardless of whether that pin has license evidence. The license field is
+reported separately and is ``None`` unless every matching pin has the same complete, verified
+license record. A byte-pin match does NOT verify upstream commit provenance or upstream license
+text: the registry pins no upstream commit SHA and no upstream license-file hash. Files without a
+matching hash are ``unverified``. Filenames and folder names never supply a license.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from nirmal.api.registry import REGISTRY
 DOCUMENTED_KUKKIRI_MODELS_ROOT = Path("F:/kukkiri/models")
 # Opt-in only: pass ``documented_root=DOCUMENTED_KUKKIRI_ROOT`` to scan this location.
 DOCUMENTED_KUKKIRI_ROOT = DOCUMENTED_KUKKIRI_MODELS_ROOT
-RECOGNIZED_SUFFIXES: frozenset[str] = frozenset({".safetensors", ".pth", ".pt", ".ckpt", ".onnx", ".engine"})
+RECOGNIZED_SUFFIXES: frozenset[str] = frozenset({".safetensors", ".pth", ".pt", ".ckpt", ".onnx", ".engine", ".ep"})
 DEFAULT_MAX_DEPTH = 8
 
 STATE_HASH_MATCHED_REGISTRY_PIN = "hash_matched_registry_pin"
@@ -65,6 +65,7 @@ class PinnedArtifact:
     license_id: str | None
     license_label: str | None
     license_status: str
+    license_evidence: str
     artifact_name: str
     relative_path: str
     expected_bytes: int | None
@@ -131,9 +132,10 @@ def pins_from_registry() -> tuple[PinnedArtifact, ...]:
         PinnedArtifact(
             model_id=model.model_id,
             version=model.version,
-            license_id=model.license_id,
-            license_label=model.license_label,
-            license_status=model.license_status,
+            license_id=artifact.license.license_id,
+            license_label=artifact.license.license_label,
+            license_status=artifact.license.status,
+            license_evidence=artifact.license.evidence,
             artifact_name=artifact.name,
             relative_path=artifact.relative_path,
             expected_bytes=artifact.expected_bytes,
@@ -146,12 +148,20 @@ def pins_from_registry() -> tuple[PinnedArtifact, ...]:
 
 
 def classify_candidate(sha256: str, size_bytes: int, pins: Iterable[PinnedArtifact]) -> Classification:
-    """Label a locally computed hash against registry pins. Never infers from names or folders.
+    """Match byte identity independently from the evidence for a license claim.
 
-    ``hash_matched_registry_pin`` reflects a byte-identity match against ``registry.py`` only.
-    It is not upstream commit verification and not upstream license verification.
+    ``hash_matched_registry_pin`` only says that the locally computed digest appears in the
+    registry. ``license`` is populated only when every matching registry pin has one complete,
+    verified license record. A hash match never verifies upstream revision provenance or license
+    text.
     """
-    matches = [pin for pin in pins if pin.sha256 == sha256]
+    matches = [
+        pin for pin in pins
+        if isinstance(pin.sha256, str)
+        and len(pin.sha256) == 64
+        and all(char in "0123456789abcdef" for char in pin.sha256)
+        and pin.sha256 == sha256
+    ]
     if not matches:
         return Classification(STATE_UNVERIFIED, ("no_pinned_hash",), None, ())
 
@@ -162,33 +172,49 @@ def classify_candidate(sha256: str, size_bytes: int, pins: Iterable[PinnedArtifa
             "artifact_name": pin.artifact_name,
             "pinned_relative_path": pin.relative_path,
             "license_id": pin.license_id,
+            "license_label": pin.license_label,
             "license_status": pin.license_status,
+            "license_evidence": pin.license_evidence,
         }
         for pin in matches
     )
-    if len({(pin.license_id, pin.license_label, pin.license_status) for pin in matches}) > 1:
-        return Classification(STATE_UNVERIFIED, ("ambiguous_pinned_license",), None, pinned)
-
-    # Every matched entry must satisfy the evidence checks, not only the first one.
     reasons: list[str] = []
-    if any(pin.expected_bytes is not None and pin.expected_bytes != size_bytes for pin in matches):
+    if any(type(pin.expected_bytes) is not int or pin.expected_bytes <= 0 for pin in matches):
+        reasons.append("pinned_size_missing")
+    if any(type(pin.expected_bytes) is int and pin.expected_bytes != size_bytes for pin in matches):
         reasons.append("pinned_size_mismatch")
-    if any(pin.license_status != "verified" or not pin.license_id for pin in matches):
-        reasons.append("pinned_license_unverified")
-    if any(not pin.version for pin in matches):
+    if any(
+        not isinstance(pin.version, str) or pin.version.strip().casefold() in {"", "unknown", "none", "null", "n/a"}
+        for pin in matches
+    ):
         reasons.append("pinned_version_missing")
-    if reasons:
-        return Classification(STATE_UNVERIFIED, tuple(reasons), None, pinned)
+    if len({(pin.license_id, pin.license_label, pin.license_status) for pin in matches}) > 1:
+        reasons.append("ambiguous_pinned_license")
+    placeholders = {"", "unknown", "unverified", "none", "null", "n/a", "not established"}
+    if any(
+        pin.license_status != "verified"
+        or not isinstance(pin.license_id, str)
+        or pin.license_id.strip().casefold() in placeholders
+        or not isinstance(pin.license_label, str)
+        or pin.license_label.strip().casefold() in placeholders
+        or not isinstance(pin.license_evidence, str)
+        or pin.license_evidence.strip().casefold() in placeholders
+        for pin in matches
+    ):
+        reasons.append("pinned_license_unverified")
 
-    # All matches share one license identity (checked above), so the first one is representative.
-    pin = matches[0]
-    license_record = {
-        "license_id": pin.license_id,
-        "license_label": pin.license_label,
-        "license_status": pin.license_status,
-        "source": "pinned_registry",
-    }
-    return Classification(STATE_HASH_MATCHED_REGISTRY_PIN, (), license_record, pinned)
+    license_record: dict[str, Any] | None = None
+    if not reasons:
+        # All matches share one verified license identity (checked above).
+        pin = matches[0]
+        license_record = {
+            "license_id": pin.license_id,
+            "license_label": pin.license_label,
+            "license_status": pin.license_status,
+            "license_evidence": "; ".join(dict.fromkeys(match.license_evidence for match in matches if match.license_evidence)),
+            "source": "pinned_registry",
+        }
+    return Classification(STATE_HASH_MATCHED_REGISTRY_PIN, tuple(reasons), license_record, pinned)
 
 
 def discover_weights(
