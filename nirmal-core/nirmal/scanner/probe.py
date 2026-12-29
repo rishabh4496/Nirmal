@@ -132,11 +132,13 @@ def _timeline_flags(stamps: tuple[FrameStamp, ...], frame_rate: Fraction | None)
 
     variable = False
     if expected is not None:
-        # Any decoded cadence change matters to exact frame-time reconstruction;
-        # packet reordering is not considered here because these are decoded frames.
-        tolerance = Fraction(0, 1)
+        # Quantizing a CFR cadence onto integer time_base ticks adds strictly less
+        # than one tick of per-delta rounding error (and zero when expected/time_base
+        # is exact). Rejecting >= one tick keeps exact integer cadences strict while
+        # avoiding false VFR on quantized deltas such as 33/34ms at 30fps in MKV.
+        tolerance = abs(time_base)
         for delta in deltas:
-            if abs(delta - expected) > tolerance:
+            if abs(delta - expected) >= tolerance:
                 variable = True
                 break
     elif len(set(deltas)) > 1:
