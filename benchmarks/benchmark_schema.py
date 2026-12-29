@@ -690,6 +690,20 @@ def _validate_result(
         _fail(f"{path}.kind", f"measured stage {stage!r} has no schema v1 result contract")
 
 
+def _get_canonical_case(case_id: str) -> Any | None:
+    # Imported lazily because benchmark_cases uses this module to build plans.
+    try:
+        from benchmark_cases import get_case
+    except ModuleNotFoundError as exc:
+        if exc.name != "benchmark_cases":
+            raise
+        from .benchmark_cases import get_case
+    try:
+        return get_case(case_id)
+    except KeyError:
+        return None
+
+
 def validate_record(record: Any) -> dict[str, Any]:
     """Validate one benchmark record against schema v1 and return it unchanged."""
 
@@ -713,9 +727,21 @@ def validate_record(record: Any) -> dict[str, Any]:
     _validate_string_list(obj["notes"], "record.notes")
     _validate_string_list(obj["prerequisites"], "record.prerequisites")
 
+    canonical_case = _get_canonical_case(obj["case_id"])
+    if canonical_case is not None:
+        if obj["stage"] != canonical_case.stage:
+            _fail("record.stage", "must match the canonical case stage")
+        if obj["application"] != canonical_case.application:
+            _fail("record.application", "must match the canonical case application")
+
     if obj["status"] == "not_run":
         if obj["execution_state"] not in ("ready", "gated", "skipped"):
             _fail("record.execution_state", "not_run records must be ready, gated, or skipped")
+        if canonical_case is not None and obj["execution_state"] != canonical_case.execution_state:
+            _fail(
+                "record.execution_state",
+                f"must match canonical case execution_state {canonical_case.execution_state!r}",
+            )
         if not obj["prerequisites"]:
             _fail("record.prerequisites", "not_run records require explicit prerequisites")
         if obj["command"] != []:
@@ -753,19 +779,6 @@ def validate_record(record: Any) -> dict[str, Any]:
     if roles.count("result") != 1:
         _fail("record.artifacts", "measured records require exactly one result artifact")
 
-    # Imported lazily because benchmark_cases uses this module to build plans.
-    # Keeping the canonical guard here also rejects forged JSON records that
-    # bypass the CLI's earlier, friendlier measurement check.
-    try:
-        from benchmark_cases import get_case
-    except ModuleNotFoundError as exc:
-        if exc.name != "benchmark_cases":
-            raise
-        from .benchmark_cases import get_case
-    try:
-        canonical_case = get_case(obj["case_id"])
-    except KeyError:
-        canonical_case = None
     if canonical_case is not None:
         if canonical_case.execution_state != "ready":
             _fail(

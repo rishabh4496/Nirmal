@@ -511,12 +511,29 @@ def render_comparison(nirmal: dict[str, object], kukkiri: dict[str, object]) -> 
 
     validate_record(nirmal)
     validate_record(kukkiri)
+    if nirmal["status"] != "measured" or kukkiri["status"] != "measured":
+        raise BenchmarkValidationError("comparison requires two measured records")
     if nirmal["application"] != "nirmal" or kukkiri["application"] != "kukkiri":
         raise BenchmarkValidationError("comparison requires one measured Nirmal and one measured Kukkiri record")
     if nirmal["stage"] != kukkiri["stage"]:
         raise BenchmarkValidationError("comparison records must measure the same stage")
     if nirmal["stage"] == "end_to_end":
         raise BenchmarkValidationError("schema v1 has no measured end_to_end contract")
+
+    def json_values_equal(left: object, right: object) -> bool:
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, dict):
+            return left.keys() == right.keys() and all(
+                json_values_equal(left[key], right[key]) for key in left
+            )
+        if isinstance(left, list):
+            return len(left) == len(right) and all(
+                json_values_equal(left_item, right_item)
+                for left_item, right_item in zip(left, right)
+            )
+        return left == right
+
     def input_fingerprints(record: dict[str, object]) -> list[tuple[int, str]]:
         return sorted(
             (artifact["size_bytes"], artifact["sha256"])
@@ -525,11 +542,24 @@ def render_comparison(nirmal: dict[str, object], kukkiri: dict[str, object]) -> 
         )
     if not input_fingerprints(nirmal) or input_fingerprints(nirmal) != input_fingerprints(kukkiri):
         raise BenchmarkValidationError("comparison records must use identical input artifact size and SHA-256")
-    if nirmal["settings"] != kukkiri["settings"]:
+    if not json_values_equal(nirmal["settings"], kukkiri["settings"]):
         raise BenchmarkValidationError("comparison records must use identical settings")
-    hardware_keys = ("platform", "os", "cpu_model", "cpu_count", "gpus")
-    if any(nirmal["hardware"].get(key) != kukkiri["hardware"].get(key) for key in hardware_keys):
+    hardware_keys = (
+        "platform",
+        "os",
+        "cpu_model",
+        "cpu_count",
+        "ram_total",
+        "gpus",
+        "gpu_probe",
+    )
+    if any(
+        not json_values_equal(nirmal["hardware"].get(key), kukkiri["hardware"].get(key))
+        for key in hardware_keys
+    ):
         raise BenchmarkValidationError("comparison records must use identical hardware")
+    if nirmal["frames"]["source_frames"] != kukkiri["frames"]["source_frames"]:
+        raise BenchmarkValidationError("comparison records must report identical frames.source_frames")
 
     nr = nirmal["timing"]["wall_seconds"]
     kr = kukkiri["timing"]["wall_seconds"]
@@ -552,7 +582,10 @@ def render_comparison(nirmal: dict[str, object], kukkiri: dict[str, object]) -> 
         f"| Quality status | {nirmal['quality']['status']} | {kukkiri['quality']['status']} |",
         "",
         f"Nirmal run: `{nirmal['run_id']}`; Kukkiri run: `{kukkiri['run_id']}`.",
-        "Both records are measured and use identical input hashes, settings, and hardware.",
+        (
+            "Both records passed harness validation and use matching input hashes, settings, "
+            "hardware, and source frame counts."
+        ),
         "",
     ])
 

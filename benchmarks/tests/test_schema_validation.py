@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import benchmark_schema as schema
+import run_benchmark
 from benchmark_cases import CANONICAL_CASES, build_plan
 from benchmark_measure import build_disk_footprint
 from benchmark_schema import (
@@ -481,6 +482,81 @@ def test_measured_stage4_requires_completed(
         validate_record(bad)
 
 
+def test_render_comparison_requires_strict_settings_and_complete_hardware_match(
+    stage1_payload: dict,
+    sample_hardware: dict,
+    sample_runtime: dict,
+    sample_artifacts: list[dict],
+    sample_memory: dict,
+) -> None:
+    nirmal = _build_record(
+        "stage1_scan",
+        stage1_payload,
+        hardware=sample_hardware,
+        runtime=sample_runtime,
+        artifacts=sample_artifacts,
+        memory=sample_memory,
+    )
+    nirmal["application"] = "nirmal"
+    nirmal["run_id"] = "run-nirmal"
+    nirmal["case_id"] = "test-fixture.nirmal.stage1"
+    kukkiri = copy.deepcopy(nirmal)
+    kukkiri["application"] = "kukkiri"
+    kukkiri["run_id"] = "run-kukkiri"
+    kukkiri["case_id"] = "test-fixture.kukkiri.stage1"
+    nirmal["settings"] = {"nested": {"flag": True, "scale": 2}, "items": [False, 1]}
+    kukkiri["settings"] = {"items": [False, 1], "nested": {"scale": 2, "flag": True}}
+
+    comparison = run_benchmark.render_comparison(nirmal, kukkiri)
+    assert (
+        "Both records passed harness validation and use matching input hashes, "
+        "settings, hardware, and source frame counts."
+    ) in comparison
+    not_run = build_not_run_record(
+        case_id="test-fixture.not-run",
+        title="Not run fixture",
+        stage="stage1_scan",
+        application="nirmal",
+        execution_state="ready",
+        prerequisites=["Synthetic comparison validation"],
+        generated_at="2026-12-29T00:00:00Z",
+    )
+    with pytest.raises(BenchmarkValidationError, match="two measured records"):
+        run_benchmark.render_comparison(not_run, kukkiri)
+
+    for mismatched_settings in (
+        {"nested": {"flag": 1, "scale": 2}, "items": [False, 1]},
+        {"nested": {"flag": True, "scale": 2.0}, "items": [False, 1]},
+        {"nested": {"flag": True, "scale": 2}, "items": [False, 1.0]},
+    ):
+        mismatched = copy.deepcopy(kukkiri)
+        mismatched["settings"] = mismatched_settings
+        with pytest.raises(BenchmarkValidationError, match="identical settings"):
+            run_benchmark.render_comparison(nirmal, mismatched)
+
+    for hardware_field, hardware_value in (
+        (
+            "ram_total",
+            {"value": 34359738368, "method": "test RAM probe", "reason": None},
+        ),
+        (
+            "gpu_probe",
+            {"available": True, "method": "other GPU probe", "reason": None},
+        ),
+    ):
+        mismatched_hardware = copy.deepcopy(kukkiri)
+        mismatched_hardware["hardware"][hardware_field] = hardware_value
+        with pytest.raises(BenchmarkValidationError, match="identical hardware"):
+            run_benchmark.render_comparison(nirmal, mismatched_hardware)
+
+    mismatched_frames = copy.deepcopy(kukkiri)
+    mismatched_frames["frames"]["source_frames"] = 23
+    mismatched_frames["frames"]["processed_frames"] = 23
+    mismatched_frames["throughput"]["frames_per_second"] = 11.5
+    with pytest.raises(BenchmarkValidationError, match="frames.source_frames"):
+        run_benchmark.render_comparison(nirmal, mismatched_frames)
+
+
 def test_validation_rejects_placeholders_and_wrong_execution_state(
     stage1_payload: dict,
     sample_hardware: dict,
@@ -623,9 +699,154 @@ def test_schema_json_matches_python_schema() -> None:
     assert defs["stage4Result"]["properties"]["kind"]["const"] == "stage4_assemble"
     assert defs["upscaleResult"]["properties"]["kind"]["const"] == "upscale"
     assert defs["record"]["allOf"][1]["then"]["allOf"]
+    schema_canonical_cases: dict[str, dict[str, str]] = {}
+    for rule in defs["record"]["allOf"]:
+        case_id = rule.get("if", {}).get("properties", {}).get("case_id")
+        fields = rule.get("then", {}).get("properties", {})
+        if case_id is None or not {"stage", "application", "execution_state"} <= set(fields):
+            continue
+        case_ids = case_id["enum"] if "enum" in case_id else [case_id["const"]]
+        for canonical_id in case_ids:
+            schema_canonical_cases[canonical_id] = {
+                name: fields[name]["const"] for name in ("stage", "application", "execution_state")
+            }
+    expected_canonical_cases = {
+        case.case_id: {
+            "stage": case.stage,
+            "application": case.application,
+            "execution_state": case.execution_state,
+        }
+        for case in CANONICAL_CASES
+    }
+    assert schema_canonical_cases == expected_canonical_cases
     assert set(defs["plan"]["required"]) == {
         "schema_version",
         "document_type",
         "generated_at",
         "records",
     }
+
+
+def test_canonical_not_run_record_matches_python_and_json_schema() -> None:
+    jsonschema = pytest.importorskip("jsonschema")
+    schema_path = Path(__file__).resolve().parents[1] / "schema" / "benchmark.schema.json"
+    document = json.loads(schema_path.read_text(encoding="utf-8"))
+    validator = jsonschema.Draft202012Validator(document)
+    case = next(item for item in CANONICAL_CASES if item.case_id == "nirmal.stage1.scan.ts-zero-frames")
+    record = build_not_run_record(
+        case_id=case.case_id,
+        title=case.title,
+        stage=case.stage,
+        application=case.application,
+        execution_state=case.execution_state,
+        prerequisites=list(case.prerequisites),
+        notes=list(case.notes),
+        generated_at="2026-12-29T00:00:00Z",
+    )
+    validate_record(record)
+    validator.validate(record)
+
+    for field, value in (
+        ("stage", "stage2_restore"),
+        ("application", "kukkiri"),
+        ("execution_state", "ready"),
+    ):
+        invalid = copy.deepcopy(record)
+        invalid[field] = value
+        with pytest.raises(BenchmarkValidationError):
+            validate_record(invalid)
+        assert not validator.is_valid(invalid), field
+
+
+@pytest.mark.parametrize(
+    ("value", "should_accept"),
+    [
+        ("cuda", True),
+        ("", True),
+        ("  \u0085", True),
+        ("\ufeffTBD\ufeff", True),
+        ("TBD", False),
+        ("\u0085TBD\u0085", False),
+        ("\u001cplaceholder\u00a0", False),
+        ("fa\u212ae", False),
+        ("un\u212anown", False),
+        ("n/a", False),
+        ("NA", False),
+    ],
+)
+def test_settings_json_schema_matches_python_placeholder_validation(
+    value: str,
+    should_accept: bool,
+    stage1_payload: dict,
+    sample_hardware: dict,
+    sample_runtime: dict,
+    sample_artifacts: list[dict],
+    sample_memory: dict,
+) -> None:
+    jsonschema = pytest.importorskip("jsonschema")
+    schema_path = Path(__file__).resolve().parents[1] / "schema" / "benchmark.schema.json"
+    document = json.loads(schema_path.read_text(encoding="utf-8"))
+    validator = jsonschema.Draft202012Validator(document)
+    record = _build_record(
+        "stage1_scan",
+        stage1_payload,
+        hardware=sample_hardware,
+        runtime=sample_runtime,
+        artifacts=sample_artifacts,
+        memory=sample_memory,
+    )
+    record["settings"] = {"nested": {"label": value}, "items": [value]}
+
+    if should_accept:
+        validate_record(record)
+        assert validator.is_valid(record), value
+    else:
+        with pytest.raises(BenchmarkValidationError):
+            validate_record(record)
+        assert not validator.is_valid(record), value
+
+
+@pytest.mark.parametrize(
+    ("value", "should_accept"),
+    [
+        ("runtime", True),
+        ("", False),
+        ("   ", False),
+        ("\u0085", False),
+        ("\ufeff", True),
+        ("TBD", False),
+        ("\u0085TBD\u0085", False),
+        ("fa\u212ae", False),
+        ("un\u212anown", False),
+    ],
+)
+def test_nonempty_string_json_schema_matches_python_validation(
+    value: str,
+    should_accept: bool,
+    stage1_payload: dict,
+    sample_hardware: dict,
+    sample_runtime: dict,
+    sample_artifacts: list[dict],
+    sample_memory: dict,
+) -> None:
+    jsonschema = pytest.importorskip("jsonschema")
+    schema_path = Path(__file__).resolve().parents[1] / "schema" / "benchmark.schema.json"
+    document = json.loads(schema_path.read_text(encoding="utf-8"))
+    validator = jsonschema.Draft202012Validator(document)
+    record = _build_record(
+        "stage1_scan",
+        stage1_payload,
+        hardware=sample_hardware,
+        runtime=sample_runtime,
+        artifacts=sample_artifacts,
+        memory=sample_memory,
+    )
+    record["run_id"] = value
+
+    if should_accept:
+        validate_record(record)
+        assert validator.is_valid(record), repr(value)
+    else:
+        with pytest.raises(BenchmarkValidationError):
+            validate_record(record)
+        assert not validator.is_valid(record), repr(value)
