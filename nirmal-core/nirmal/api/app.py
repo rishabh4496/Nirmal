@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import Depends, FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -42,6 +42,8 @@ from nirmal.core import (
 )
 
 from .capabilities import CapabilityCache
+from .jobs import ScanJobDispatcher
+from .lora import create_lora_router
 from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, model_descriptor
 
 
@@ -99,11 +101,19 @@ def _error_response(send: Callable[..., Any], status: int, code: str, message: s
 class _SecurityMiddleware:
     """ASGI boundary: authentication and peer checks precede routing and body parsing."""
 
-    def __init__(self, app: Any, *, session_token: str, bound_port: int, allowed_origin: str | None, max_body_bytes: int) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        session_token: str,
+        bound_port: int,
+        allowed_origins: tuple[str, ...] | None,
+        max_body_bytes: int,
+    ) -> None:
         self.app = app
         self._token = session_token.encode("utf-8")
         self._host = f"127.0.0.1:{bound_port}".encode("ascii")
-        self._origin = allowed_origin.encode("utf-8") if allowed_origin is not None else None
+        self._origins = tuple(origin.encode("utf-8") for origin in allowed_origins) if allowed_origins is not None else None
         self._max_body_bytes = max_body_bytes
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -116,7 +126,9 @@ class _SecurityMiddleware:
         origins = _header_values(scope, b"origin")
         host_ok = len(host_headers) == 1 and secrets.compare_digest(host_headers[0].lower(), self._host)
         origin_ok = not origins or (
-            len(origins) == 1 and self._origin is not None and secrets.compare_digest(origins[0], self._origin)
+            len(origins) == 1
+            and self._origins is not None
+            and any(secrets.compare_digest(origins[0], allowed) for allowed in self._origins)
         )
 
         if kind == "websocket":
@@ -131,37 +143,75 @@ class _SecurityMiddleware:
             await self.app(scope, receive, send)
             return
 
-        async def send_utf8(message: dict[str, Any]) -> None:
+        allowed_origin_header = origins[0] if origin_ok and len(origins) == 1 else None
+
+        async def send_cors(message: dict[str, Any]) -> None:
             if message["type"] == "http.response.start":
-                message = {**message, "headers": [
+                headers = [
                     (key, b"application/json; charset=utf-8") if key.lower() == b"content-type" and value == b"application/json"
                     else (key, value)
                     for key, value in message.get("headers", [])
-                ]}
+                ]
+                if allowed_origin_header is not None:
+                    if not any(key.lower() == b"access-control-allow-origin" for key, _ in headers):
+                        headers.append((b"access-control-allow-origin", allowed_origin_header))
+                    vary = next((value for key, value in headers if key.lower() == b"vary"), b"")
+                    vary_tokens = {token.strip().lower() for token in vary.split(b",")}
+                    if b"origin" not in vary_tokens:
+                        headers.append((b"vary", vary + (b", " if vary else b"") + b"Origin"))
+                message = {**message, "headers": headers}
             await send(message)
+
+        if not host_ok:
+            await _error_response(send_cors, 400, "host_rejected", "The Host header is not the bound loopback endpoint.")
+            return
+        if not origin_ok:
+            await _error_response(send_cors, 403, "origin_rejected", "The Origin header is not allowed.")
+            return
+
+        if scope.get("method", "").upper() == "OPTIONS":
+            requested_method = next(
+                (value.upper() for key, value in scope.get("headers", []) if key.lower() == b"access-control-request-method"),
+                b"",
+            )
+            requested_headers = next(
+                (value.lower() for key, value in scope.get("headers", []) if key.lower() == b"access-control-request-headers"),
+                b"",
+            )
+            allowed_methods = {b"GET", b"POST", b"PUT", b"PATCH", b"DELETE"}
+            allowed_headers = {b"authorization", b"content-type", b"accept"}
+            requested_header_names = {item.strip() for item in requested_headers.split(b",") if item.strip()}
+            if requested_method not in allowed_methods or not requested_header_names <= allowed_headers:
+                await _error_response(send_cors, 400, "cors_preflight_rejected", "The requested cross-origin operation is not allowed.")
+                return
+            await send_cors({
+                "type": "http.response.start",
+                "status": 204,
+                "headers": [
+                    (b"access-control-allow-methods", b"GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+                    (b"access-control-allow-headers", b"Authorization, Content-Type, Accept"),
+                    (b"access-control-max-age", b"600"),
+                ],
+            })
+            await send_cors({"type": "http.response.body", "body": b""})
+            return
 
         authorization = _header_values(scope, b"authorization")
         presented: bytes | None = None
         if len(authorization) == 1 and authorization[0].startswith(b"Bearer "):
             presented = authorization[0][7:]
         if presented is None or not secrets.compare_digest(presented, self._token):
-            await _error_response(send, 401, "unauthorized", "A valid bearer token is required.")
-            return
-        if not host_ok:
-            await _error_response(send, 400, "host_rejected", "The Host header is not the bound loopback endpoint.")
-            return
-        if not origin_ok:
-            await _error_response(send, 403, "origin_rejected", "The Origin header is not allowed.")
+            await _error_response(send_cors, 401, "unauthorized", "A valid bearer token is required.")
             return
 
         for key, value in scope.get("headers", []):
             if key.lower() == b"content-length":
                 try:
                     if int(value) > self._max_body_bytes:
-                        await _error_response(send, 413, "request_too_large", "The request body is too large.")
+                        await _error_response(send_cors, 413, "request_too_large", "The request body is too large.")
                         return
                 except ValueError:
-                    await _error_response(send, 400, "validation_error", "The Content-Length header is malformed.")
+                    await _error_response(send_cors, 400, "validation_error", "The Content-Length header is malformed.")
                     return
 
         chunks: list[bytes] = []
@@ -175,7 +225,7 @@ class _SecurityMiddleware:
             chunk = message.get("body", b"")
             byte_count += len(chunk)
             if byte_count > self._max_body_bytes:
-                await _error_response(send, 413, "request_too_large", "The request body is too large.")
+                await _error_response(send_cors, 413, "request_too_large", "The request body is too large.")
                 return
             chunks.append(chunk)
             if not message.get("more_body", False):
@@ -191,7 +241,7 @@ class _SecurityMiddleware:
                 return {"type": "http.request", "body": body, "more_body": False}
             return {"type": "http.disconnect"}
 
-        await self.app(scope, replay_receive, send_utf8)
+        await self.app(scope, replay_receive, send_cors)
 
 
 def _json_body(model: type[BaseModel]) -> Any:
@@ -275,6 +325,31 @@ def _canonical_uuid4(value: Any) -> bool:
 
 def _at_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _parse_allowed_origins(value: str | None) -> tuple[str, ...] | None:
+    """Parse a comma-separated list of exact browser origins (no wildcard forms)."""
+    if value is None:
+        return None
+    entries = tuple(part.strip() for part in value.split(","))
+    if not entries or any(not entry for entry in entries):
+        raise ValueError("NIRMAL_ALLOWED_ORIGIN must contain comma-separated exact origins")
+    if len(set(entries)) != len(entries):
+        raise ValueError("NIRMAL_ALLOWED_ORIGIN contains a duplicate origin")
+    for entry in entries:
+        parsed = urlsplit(entry)
+        if (
+            parsed.scheme not in {"http", "https", "tauri"}
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or "*" in entry
+        ):
+            raise ValueError("NIRMAL_ALLOWED_ORIGIN entries must be exact origins without paths or wildcards")
+    return entries
 
 
 def _artifact_record_dump(record: Any) -> dict[str, Any]:
@@ -407,7 +482,7 @@ def create_app(
     max_body_bytes: int = DEFAULT_BODY_LIMIT,
 ) -> FastAPI:
     """Build an isolated API instance around injected runtime dependencies."""
-    allowed_origin = os.environ.get("NIRMAL_ALLOWED_ORIGIN")
+    allowed_origins = _parse_allowed_origins(os.environ.get("NIRMAL_ALLOWED_ORIGIN"))
     capability_cache = CapabilityCache()
     credentials: dict[str, str | None] = {"huggingface": None}
     import_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nirmal-model-import")
@@ -415,6 +490,20 @@ def create_app(
     import_lock = asyncio.Lock()
     import_busy = False
     import_tasks: set[asyncio.Task[None]] = set()
+    scan_dispatcher = ScanJobDispatcher(store, journal_root=store.db_path.parent / "scan-journals")
+    def has_active_video_work() -> bool:
+        active_states = {"queued", "probing", "restoring", "verifying", "assembling"}
+        for snapshot in store.list_jobs(limit=100):
+            state = getattr(snapshot.state, "value", snapshot.state)
+            if state in active_states:
+                return True
+            if state == "scanning":
+                progress = snapshot.progress
+                if not isinstance(progress, dict) or progress.get("phase") != "complete":
+                    return True
+        return False
+
+    lora_router, nemo_run_manager = create_lora_router(has_active_video_work=has_active_video_work)
     closing = False
 
     async def startup() -> None:
@@ -439,6 +528,8 @@ def create_app(
         closing = True
         import_stop.set()
         import_executor.shutdown(wait=False, cancel_futures=True)
+        await scan_dispatcher.close()
+        await asyncio.to_thread(nemo_run_manager.close)
         await asyncio.to_thread(store.close)
 
     @asynccontextmanager
@@ -454,9 +545,10 @@ def create_app(
         _SecurityMiddleware,
         session_token=session_token,
         bound_port=bound_port,
-        allowed_origin=allowed_origin,
+        allowed_origins=allowed_origins,
         max_body_bytes=max_body_bytes,
     )
+    app.include_router(lora_router)
 
     @app.exception_handler(RequestValidationError)
     async def request_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -606,16 +698,39 @@ def create_app(
 
     @app.post("/api/v1/jobs", status_code=202)
     async def create_job(body: JobCreateRequest = _json_body(JobCreateRequest)) -> JSONResponse:
-        if body.settings.model_id not in RESTORATION_MODEL_IDS:
-            raise _ApiFault(400, "validation_error", "model_id is not a registered restoration model.", details={"field": "settings.model_id"})
-        if body.settings.device_policy == "explicit":
+        # A profile can supply model_id/device_policy/device_ids. Resolve the
+        # capability snapshot before entering the store, then validate the final
+        # merged settings inside JobStore's profile-merge transaction. This keeps
+        # validation and the stored request tied to one profile revision.
+        observed_device_ids: set[str] | None = None
+        if body.profile_id is not None or body.settings.device_policy == "explicit":
             observed = await capability_cache.get(credentials["huggingface"] is not None)
-            if not set(body.settings.device_ids) <= {gpu["capability_id"] for gpu in observed["gpus"]}:
+            observed_device_ids = {gpu["capability_id"] for gpu in observed["gpus"]}
+
+        def validate_effective_settings(settings: Any) -> None:
+            if settings.model_id not in RESTORATION_MODEL_IDS:
                 raise _ApiFault(
-                    409, "prerequisite_unavailable", "A requested device is not in this host's capabilities.",
-                    details={"field": "settings.device_ids"},
+                    400,
+                    "validation_error",
+                    "model_id is not a registered restoration model.",
+                    details={"field": "settings.model_id"},
                 )
-        snapshot = await asyncio.to_thread(store.create_job, body)
+            if settings.device_policy == "explicit":
+                allowed_ids = observed_device_ids or set()
+                if not set(settings.device_ids) <= allowed_ids:
+                    raise _ApiFault(
+                        409,
+                        "prerequisite_unavailable",
+                        "A requested device is not in this host's capabilities.",
+                        details={"field": "settings.device_ids"},
+                    )
+
+        snapshot = await asyncio.to_thread(
+            store.create_job,
+            body,
+            effective_settings_validator=validate_effective_settings,
+        )
+        await scan_dispatcher.submit(snapshot.job_id)
         return JSONResponse(status_code=202, content={
             "job_id": snapshot.job_id,
             "state": getattr(snapshot.state, "value", snapshot.state),
@@ -638,7 +753,11 @@ def create_app(
 
     @app.post("/api/v1/jobs/{job_id}/resume")
     async def resume_job(job_id: str) -> JSONResponse:
-        return await control("request_resume", job_id)
+        result = await asyncio.to_thread(store.request_resume, job_id)
+        if result.changed and getattr(result.snapshot.state, "value", result.snapshot.state) in {"probing", "scanning"}:
+            await scan_dispatcher.submit(job_id)
+        snapshot = _pydantic_dump(result.snapshot)
+        return JSONResponse(status_code=202 if result.changed else 200, content=snapshot)
 
     @app.post("/api/v1/jobs/{job_id}/cancel")
     async def cancel_job(job_id: str) -> JSONResponse:
@@ -690,9 +809,13 @@ def create_app(
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[EventEnvelope | None] = asyncio.Queue(maxsize=WS_QUEUE_SIZE)
         overflow = asyncio.Event()
+        cursors: dict[str, int] = {}
+        subscribed: set[str] = set()
 
         def listener(event: EventEnvelope) -> None:
             def push() -> None:
+                if event.job_id not in subscribed:
+                    return
                 try:
                     queue.put_nowait(event)
                 except asyncio.QueueFull:
@@ -703,8 +826,6 @@ def create_app(
                 return
 
         unsubscribe = await asyncio.to_thread(store.add_listener, listener)
-        cursors: dict[str, int] = {}
-        subscribed: set[str] = set()
 
         async def emit_snapshot(job_id: str, snapshot: Any, cursor: int) -> None:
             payload = {
@@ -718,6 +839,7 @@ def create_app(
             await websocket.send_json(payload)
 
         async def replay(job_id: str, after_seq: int, highwater: int) -> int:
+            """Replay contiguous retained events after ``after_seq`` through highwater."""
             cursor = after_seq
             while cursor < highwater:
                 rows = await asyncio.to_thread(store.events_after, job_id, cursor, 500)
@@ -729,6 +851,8 @@ def create_app(
                     if seq <= cursor:
                         continue
                     if seq > highwater:
+                        break
+                    if seq != cursor + 1:
                         return cursor
                     await websocket.send_json(_pydantic_dump(event))
                     cursor = seq
@@ -757,6 +881,12 @@ def create_app(
                     seq = int(event.seq)
                     if seq <= cursor:
                         continue
+                    if seq != cursor + 1:
+                        latest = await asyncio.to_thread(store.get_job, job_id)
+                        cursor = int(latest.event_cursor)
+                        await emit_snapshot(job_id, latest, cursor)
+                        cursors[job_id] = cursor
+                        return
                     await websocket.send_json(_pydantic_dump(event))
                     cursor = seq
                     advanced = True
@@ -779,42 +909,63 @@ def create_app(
                 or after_seq < 0
             ):
                 raise _ApiFault(1008, "invalid_subscription", "The subscription is malformed.")
+
+            # Prepare and validate every requested job before adding any
+            # subscriptions or writing replay/snapshot frames to the socket.
+            prepared: list[tuple[str, int]] = []
             for job_id in dict.fromkeys(job_ids):
                 snapshot = await asyncio.to_thread(store.get_job, job_id)
                 highwater = int(snapshot.event_cursor)
                 if after_seq > highwater:
                     raise _ApiFault(1008, "invalid_subscription", "after_seq cannot be newer than the current job cursor.")
+                if cursors.get(job_id, after_seq) > highwater:
+                    raise _ApiFault(1008, "invalid_subscription", "The subscription cursor is newer than the current job cursor.")
+                prepared.append((job_id, highwater))
+
+            # Register all IDs together after validation. The second snapshot
+            # read below closes the window between validation and registration:
+            # events committed in that window are either queued or included in
+            # the fresh cursor we replay against.
+            subscribed.update(job_id for job_id, _ in prepared)
+            for job_id, _validated_highwater in prepared:
+                snapshot = await asyncio.to_thread(store.get_job, job_id)
+                highwater = int(snapshot.event_cursor)
                 start_cursor = max(after_seq, cursors.get(job_id, after_seq))
                 oldest, _ = await asyncio.to_thread(store.event_bounds, job_id)
                 if oldest and start_cursor < oldest - 1:
                     await emit_snapshot(job_id, snapshot, highwater)
                     cursors[job_id] = highwater
-                else:
+                elif start_cursor < highwater:
                     replay_cursor = await replay(job_id, start_cursor, highwater)
                     if replay_cursor < highwater:
-                        oldest_after_replay, _ = await asyncio.to_thread(store.event_bounds, job_id)
-                        if oldest_after_replay and replay_cursor < oldest_after_replay - 1:
-                            snapshot = await asyncio.to_thread(store.get_job, job_id)
-                            highwater = int(snapshot.event_cursor)
-                            await emit_snapshot(job_id, snapshot, highwater)
-                            cursors[job_id] = highwater
-                            subscribed.add(job_id)
-                            continue
-                    await emit_snapshot(job_id, snapshot, highwater)
-                    cursors[job_id] = max(replay_cursor, highwater)
-                subscribed.add(job_id)
+                        # Retention may have advanced during replay. Replace the
+                        # incomplete tail with a state snapshot at the fresh cursor.
+                        latest = await asyncio.to_thread(store.get_job, job_id)
+                        latest_cursor = int(latest.event_cursor)
+                        await emit_snapshot(job_id, latest, latest_cursor)
+                        cursors[job_id] = latest_cursor
+                    else:
+                        cursors[job_id] = highwater
+                elif highwater == 0:
+                    # A newly-created job has no event sequence yet, so seq 0 is
+                    # a unique initial state frame and does not collide with replay.
+                    await emit_snapshot(job_id, snapshot, 0)
+                    cursors[job_id] = 0
+                else:
+                    cursors[job_id] = highwater
 
+        receive_task: asyncio.Task[Any] | None = asyncio.create_task(websocket.receive_json())
+        queue_task: asyncio.Task[Any] | None = None
+        overflow_task: asyncio.Task[Any] | None = None
         try:
             while True:
-                receive_task = asyncio.create_task(websocket.receive_json())
                 queue_task = asyncio.create_task(queue.get())
                 overflow_task = asyncio.create_task(overflow.wait())
-                done, pending = await asyncio.wait(
-                    {receive_task, queue_task, overflow_task},
+                watched = {receive_task, queue_task, overflow_task}
+                done, _ = await asyncio.wait(
+                    watched,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                for task in pending:
-                    task.cancel()
                 if receive_task in done:
                     try:
                         incoming = receive_task.result()
@@ -823,6 +974,7 @@ def create_app(
                         break
                     except (RuntimeError, WebSocketDisconnect):
                         break
+                    receive_task = asyncio.create_task(websocket.receive_json())
                     if not isinstance(incoming, dict) or incoming.get("type") != "subscribe":
                         await websocket.close(code=1008)
                         break
@@ -841,15 +993,44 @@ def create_app(
                             bool(getattr(exc, "retryable", False)),
                             _safe_core_details(getattr(exc, "details", None)),
                         ))
-                if queue_task in done:
+                if queue_task is not None and queue_task.done():
                     event = queue_task.result()
+                    queue_task = None
                     if event is not None and event.job_id in subscribed:
                         await drain(event.job_id)
-                if overflow_task in done:
+                if overflow_task is not None and overflow_task.done():
                     overflow.clear()
+                    overflow_task = None
+                    while True:
+                        try:
+                            queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
                     for job_id in tuple(subscribed):
                         await drain(job_id)
+                # A pending queue.get() may complete while the overflow replay
+                # awaits SQLite/socket I/O. Consume that result before replacing
+                # the waiter, so its notification cannot be lost.
+                if queue_task is not None and queue_task.done():
+                    event = queue_task.result()
+                    queue_task = None
+                    if event is not None and event.job_id in subscribed:
+                        await drain(event.job_id)
+                transient = [task for task in (queue_task, overflow_task) if task is not None]
+                for task in transient:
+                    if not task.done():
+                        task.cancel()
+                if transient:
+                    await asyncio.gather(*transient, return_exceptions=True)
+                queue_task = None
+                overflow_task = None
         finally:
+            pending_tasks = [task for task in (receive_task, queue_task, overflow_task) if task is not None]
+            for task in pending_tasks:
+                if not task.done():
+                    task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
             unsubscribe()
 
     return app

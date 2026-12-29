@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from nirmal.api.lora import (
+    NemoRunManager,
+    VideoAdapterVerifyRequest,
+    describe_lora_modules,
+    verify_video_adapter_manifest,
+)
+from nirmal.core.errors import ConflictError, ValidationFailure
+from nirmal.nemo_lora import NeMoBackend, NeMoRunRequest, NeMoWorkflow, probe_nemo_prerequisites
+
+
+def _empty_manifest() -> dict[str, object]:
+    return {
+        "manifest_version": 1,
+        "workflow": "video_restoration",
+        "base_model": {
+            "model_id": "kiyo-ltx-v1.2",
+            "revision": "rev-2026-12-01",
+            "model_family": "ltx-2.5",
+        },
+        "adapters": [],
+    }
+
+
+def _nemo_request() -> NeMoRunRequest:
+    return NeMoRunRequest(
+        workflow=NeMoWorkflow.SFT,
+        backend=NeMoBackend.AUTOMODEL,
+        model_id="Qwen/Qwen3-8B",
+    )
+
+
+def test_lora_module_status_separates_video_nemo_and_qlora_truthfully() -> None:
+    report = probe_nemo_prerequisites(which=lambda _: None, host_os="Windows")
+
+    status = describe_lora_modules(report)
+
+    assert status["video"]["verifier_available"] is True
+    assert status["video"]["inference_available"] is False
+    assert status["video"]["training_available"] is False
+    assert status["nemo_rl"]["adapter_family"] == "nemo_rl_llm_vlm_lora"
+    assert status["nemo_rl"]["container_plan_available"] is True
+    assert status["nemo_rl"]["execution_available"] is False
+    assert status["nemo_framework_qlora"]["available"] is False
+    assert status["nemo_framework_qlora"]["distinct_from_nemo_rl"] is True
+
+
+def test_video_adapter_manifest_verifies_only_under_selected_local_root(tmp_path: Path) -> None:
+    root = tmp_path / "weights"
+    root.mkdir()
+    manifest = root / "stack.json"
+    manifest.write_text(json.dumps(_empty_manifest()), encoding="utf-8")
+
+    result = verify_video_adapter_manifest(str(manifest), str(root))
+
+    assert result["inference_available"] is False
+    assert result["descriptor"]["workflow"] == "video_restoration"
+    assert result["descriptor"]["weights_loaded"] is False
+    assert result["descriptor"]["ordered_lora_paths"] == []
+
+
+def test_video_adapter_manifest_outside_selected_root_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "weights"
+    root.mkdir()
+    outside_manifest = tmp_path / "stack.json"
+    outside_manifest.write_text(json.dumps(_empty_manifest()), encoding="utf-8")
+
+    with pytest.raises(ValidationFailure, match="inside allowed_root"):
+        verify_video_adapter_manifest(str(outside_manifest), str(root))
+
+
+def test_neMo_submit_rejects_while_a_video_worker_is_active() -> None:
+    manager = NemoRunManager(has_active_video_work=lambda: True)
+    try:
+        with pytest.raises(ConflictError, match="active video job"):
+            manager.submit(_nemo_request())
+    finally:
+        manager.close()
+
+
+def test_video_verify_request_is_strict_json_contract() -> None:
+    parsed = VideoAdapterVerifyRequest.model_validate_json(
+        '{"manifest_path":"D:\\\\weights\\\\stack.json","allowed_root":"D:\\\\weights"}'
+    )
+    assert parsed.manifest_path.endswith("stack.json")
+    with pytest.raises(ValidationError):
+        VideoAdapterVerifyRequest.model_validate_json(
+            '{"manifest_path":"D:\\\\weights\\\\stack.json","allowed_root":"D:\\\\weights","extra":true}'
+        )

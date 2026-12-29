@@ -498,6 +498,7 @@ class ResolvedMedia(StrictModel):
     fps_den: Annotated[int, Field(strict=True, gt=0)] | None = None
     time_base_num: Annotated[int, Field(strict=True, gt=0)] | None = None
     time_base_den: Annotated[int, Field(strict=True, gt=0)] | None = None
+    total_frames: Annotated[int, Field(strict=True, gt=0)] | None = None
     start_frame: Annotated[int, Field(strict=True, ge=0)] | None = None
     end_frame: Annotated[int, Field(strict=True, ge=0)] | None = None
 

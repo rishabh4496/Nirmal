@@ -5,9 +5,19 @@ import subprocess
 from pathlib import Path
 
 import av
+import numpy as np
 import pytest
 
-from nirmal.scanner import Box, Detection, group_positive_spans, probe_media
+from nirmal.scanner import (
+    Box,
+    Detection,
+    DetectorArtifact,
+    RfdetrDetector,
+    assess_prior_demosaic,
+    group_positive_spans,
+    probe_media,
+    scan_video,
+)
 
 
 def _ffmpeg(*args: str) -> None:
@@ -112,3 +122,96 @@ def test_real_media_uses_pyav_fallback_and_preserves_decoded_frame_timestamps(
         assert "mpegts_container" in probe.fallback_reasons
     else:
         assert probe.variable_frame_rate
+
+
+def _blurred_target_scene() -> tuple[np.ndarray, np.ndarray, Box]:
+    random = np.random.default_rng(44)
+    sharp = random.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
+    blurred = sharp.copy()
+    patch = blurred[80:176, 80:176].astype(np.float32)
+    for _ in range(8):
+        padded = np.pad(patch, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        patch = (
+            padded[1:-1, 1:-1]
+            + padded[:-2, 1:-1]
+            + padded[2:, 1:-1]
+            + padded[1:-1, :-2]
+            + padded[1:-1, 2:]
+        ) / 5.0
+    blurred[80:176, 80:176] = np.clip(patch, 0, 255).astype(np.uint8)
+    return sharp, blurred, Box(80, 80, 176, 176)
+
+
+def test_frequency_collapse_only_flags_a_target_with_sharp_surroundings() -> None:
+    sharp, blurred, box = _blurred_target_scene()
+
+    assert assess_prior_demosaic(blurred, box) is not None
+    assert assess_prior_demosaic(sharp, box) is None
+    assert assess_prior_demosaic(np.full_like(blurred, 128), box) is None
+
+
+def test_rf_detr_target_localizer_uses_frequency_gate_for_prior_demosaic() -> None:
+    _, blurred, box = _blurred_target_scene()
+
+    class Model:
+        def predict(self, image, *, threshold, include_source_image):
+            return type("Prediction", (), {
+                "xyxy": [[box.x0, box.y0, box.x1, box.y1]],
+                "confidence": [0.98],
+                "class_id": [1],
+            })()
+
+    artifact = DetectorArtifact(
+        weights_path="weights.safetensors",
+        metadata_path="detector.json",
+        weights_sha256="0" * 64,
+        metadata_sha256="1" * 64,
+        class_names=("mosaic", "genital", "face_mosaic"),
+        resolution=384,
+        trained_with_rfdetr="1.9.4",
+        license_id="gpl-3.0-only",
+    )
+    detector = RfdetrDetector(artifact, Model())
+
+    detections = detector.detect(7, blurred)
+
+    assert len(detections) == 1
+    assert detections[0].kind == "prior_demosaic_rescue"
+    assert detections[0].frame_index == 7
+
+
+def test_default_scan_checks_every_frame_and_reports_durable_progress(tmp_path: Path) -> None:
+    path = tmp_path / "sampled-event.mkv"
+    _video(path)
+
+    class Detector:
+        artifact = None
+
+        def __init__(self) -> None:
+            self.seen: list[int] = []
+
+        def detect(self, frame_index, image, *, threshold, prior_demosaic_sensitivity):
+            self.seen.append(frame_index)
+            if frame_index == 2:
+                return (Detection(frame_index, "mosaic_ltx", 0.95, Box(16, 12, 52, 48)),)
+            return ()
+
+    detector = Detector()
+    progress: list[dict[str, object]] = []
+    result = scan_video(
+        path,
+        job_id="1c6460b0-4da1-49c6-8f4b-64ec84286b60",
+        detector=detector,  # type: ignore[arg-type]
+        journal_path=tmp_path / "scan.sqlite3",
+        progress_callback=progress.append,
+        checkpoint_interval_frames=8,
+    )
+
+    assert detector.seen == list(range(result.probe.frame_count))
+    assert any(span.kind == "mosaic_ltx" and span.start_frame == 2 for span in result.manifest.spans)
+    assert any(item.get("phase") == "coarse" for item in progress)
+    assert progress[-1]["phase"] == "complete"
+    assert progress[-1]["progress_percent"] == 100.0
+    assert progress[-1]["elapsed_seconds"] >= 0.0
+    assert progress[-1]["phase_eta_seconds"] == 0.0
+    assert "samples_per_second" in progress[-1]

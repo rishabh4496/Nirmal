@@ -32,12 +32,18 @@ dependencies = [
 [project.optional-dependencies]
 detect = [
     "rfdetr==1.14.1",
+    "safetensors==0.8.0",
     "torch==2.14.0",
     "torchvision==0.29.0",
 ]
 video = [
     "av==19.1.0",
+    "numpy==2.5.5",
     "PyNvVideoCodec==3.0.0; sys_platform == 'win32' or sys_platform == 'linux'",
+]
+test = [
+    "httpx2==2.18.2",
+    "pytest==9.2.0",
 ]
 cuda-windows = [
     "tensorrt-cu13==11.5.0.63; sys_platform == 'win32'",

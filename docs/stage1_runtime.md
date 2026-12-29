@@ -94,8 +94,11 @@ Installed and observed versions:
 - BM-2 and BM-3 runtime work is not included in this gate; Stage 2 starts with the
   scanner and muxer implementation, followed by the model engine and verification
   stages.
-- Keep the Kukkiri model import read-only. Its Kiyo LTX artifacts are present, but
-  the unverified weights license prevents an inference-ready verification claim.
+- Keep the Kukkiri model import read-only. The registry records the Kiyo LTX
+  weight license as LTX-2.x Community — Non-Commercial, based on the Kukkiri
+  documentation. That license finding does not verify an inference engine or make
+  the model runnable in Nirmal; its LTX packages remain excluded pending provenance
+  checks below.
 - Add automatic discovery of configured Kukkiri roots at startup. The current
   service accepts explicit roots and an import request; no default F: path is
   hard-coded or auto-discovered.

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .manifest import sha256_file
+from .frequency import Sensitivity, assess_prior_demosaic
 from .types import Box, Detection, SpanKind
 
 
@@ -132,9 +133,24 @@ class RfdetrDetector:
     ) -> None:
         self.artifact = artifact
         self._model = model
-        self.class_to_kind = dict(class_to_kind or {"mosaic": "mosaic_ltx"})
-        if any(kind == "clean_passthrough" for kind in self.class_to_kind.values()):
-            raise ValueError("clean_passthrough is not a detector class")
+        requested_mapping = (
+            {"mosaic": "mosaic_ltx", "face_mosaic": "mosaic_ltx"}
+            if class_to_kind is None
+            else class_to_kind
+        )
+        normalized_mapping: dict[str, SpanKind] = {}
+        for class_name, kind in requested_mapping.items():
+            if not isinstance(class_name, str) or not class_name.strip():
+                raise ValueError("detector class mapping keys must be non-empty strings")
+            normalized_name = class_name.casefold()
+            if normalized_name == "genital":
+                raise ValueError("the genital target-localizer class must use the frequency evidence gate")
+            if kind not in ("mosaic_ltx", "prior_demosaic_rescue"):
+                raise ValueError("detector class mappings must use a supported positive span kind")
+            if normalized_name in normalized_mapping:
+                raise ValueError("detector class mapping contains duplicate case-insensitive class names")
+            normalized_mapping[normalized_name] = kind
+        self.class_to_kind = normalized_mapping
 
     @classmethod
     def load_verified(
@@ -202,6 +218,12 @@ class RfdetrDetector:
         class_ids = getattr(result, "class_id", None)
         if boxes is None or scores is None or class_ids is None:
             raise RuntimeError("RF-DETR returned an unsupported prediction object")
+        try:
+            lengths = (len(boxes), len(scores), len(class_ids))
+        except TypeError as exc:
+            raise RuntimeError("RF-DETR returned prediction fields without a usable length") from exc
+        if len(set(lengths)) != 1:
+            raise RuntimeError("RF-DETR returned mismatched box, confidence, and class-ID counts")
         output: list[RawPrediction] = []
         for box_values, score_value, class_value in zip(boxes, scores, class_ids):
             class_id = int(class_value)
@@ -216,12 +238,39 @@ class RfdetrDetector:
             output.append(RawPrediction(frame_index, self.artifact.class_names[class_id], score, Box(x0, y0, x1, y1)))
         return tuple(output)
 
-    def detect(self, frame_index: int, image_rgb, *, threshold: float = 0.35) -> tuple[Detection, ...]:
-        """Return only explicitly mapped trained classes; unknown labels are not guessed."""
+    def detect(
+        self,
+        frame_index: int,
+        image_rgb,
+        *,
+        threshold: float = 0.35,
+        prior_demosaic_sensitivity: Sensitivity = "normal",
+    ) -> tuple[Detection, ...]:
+        """Map trained mosaic labels and test localized ``genital`` ROIs for blur.
+
+        The target-localizer label is not itself treated as evidence of prior
+        demosaicing. A rescue detection requires the separate scene-relative
+        Laplacian/FFT collapse test in :func:`assess_prior_demosaic`.
+        """
 
         output: list[Detection] = []
         for prediction in self.predict_raw(frame_index, image_rgb, threshold=threshold):
-            kind = self.class_to_kind.get(prediction.class_name)
+            normalized_class_name = prediction.class_name.casefold()
+            if normalized_class_name == "genital":
+                evidence = assess_prior_demosaic(
+                    image_rgb,
+                    prediction.box,
+                    sensitivity=prior_demosaic_sensitivity,
+                )
+                if evidence is not None and evidence.confidence > 0.0:
+                    output.append(Detection(
+                        frame_index,
+                        "prior_demosaic_rescue",
+                        min(prediction.score, evidence.confidence),
+                        prediction.box,
+                    ))
+                continue
+            kind = self.class_to_kind.get(normalized_class_name)
             if kind is not None:
                 output.append(Detection(frame_index, kind, prediction.score, prediction.box))
         return tuple(output)

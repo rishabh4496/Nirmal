@@ -149,6 +149,24 @@ def _check_secret_keys(value: Any, path: str = "data") -> None:
             _check_secret_keys(item, f"{path}.{index}")
 
 
+_INTERNAL_PROGRESS_KEYS = frozenset({"journal_path", "source_sha256", "detector_identity"})
+
+
+def _extract_snapshot_progress(stage_value: str, checkpoint: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(checkpoint, dict):
+        return None
+    raw_progress = checkpoint.get("progress")
+    if not isinstance(raw_progress, dict):
+        return None
+    safe_progress = {
+        key: value
+        for key, value in raw_progress.items()
+        if key not in _INTERNAL_PROGRESS_KEYS
+    }
+    _check_secret_keys(safe_progress, "progress")
+    return {"stage": stage_value, **safe_progress}
+
+
 def _deep_merge(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
     result = dict(base)
     for key, value in overrides.items():
@@ -340,7 +358,18 @@ class JobStore:
             },
         )
 
-    def create_job(self, request: JobCreateRequest) -> JobSnapshot:
+    def create_job(
+        self,
+        request: JobCreateRequest,
+        *,
+        effective_settings_validator: Callable[[JobSettings], None] | None = None,
+    ) -> JobSnapshot:
+        """Create a job after profile merge and optional effective-settings validation.
+
+        The callback runs inside the same SQLite transaction that reads and merges
+        the profile, before any job row or event is written. API callers can use it
+        for registry and host-capability checks without a profile-update race.
+        """
         if not isinstance(request, JobCreateRequest):
             request = _parse(JobCreateRequest, request)
         with self._tx() as (connection, emitted):
@@ -352,6 +381,8 @@ class JobStore:
                 if profile is None:
                     raise ValidationFailure("Unknown settings profile", details={"field": "profile_id"})
                 base = json.loads(profile["settings_json"])
+                if not isinstance(base, dict):
+                    raise ValidationFailure("Stored settings profile must be an object", details={"field": "settings"})
                 explicit = request.settings.model_dump(mode="json", exclude_unset=True)
                 settings_dict = _deep_merge(base, explicit)
                 selected_model = settings_dict.get("model_id", "kiyo-ltx-v1.2")
@@ -380,6 +411,8 @@ class JobStore:
                     )
                 except ValidationError as exc:
                     raise ValidationFailure("Effective profile settings are invalid", details={"field": "settings"}) from exc
+            if effective_settings_validator is not None:
+                effective_settings_validator(effective.settings)
             validate_job_paths(effective)
             if effective.settings.temp_root is None:
                 effective.settings.temp_root = resolve_temp_root()
@@ -421,14 +454,24 @@ class JobStore:
             return False
         if state not in _NEXT[old]:
             raise ConflictError(f"Invalid job state transition: {old} -> {state}", details={"from": old, "to": state})
+        transition_origin = old
+        if old == JobState.PAUSED.value and state in _ACTIVE_STATES:
+            transition_origin = row["paused_from_state"] or _STAGE_STATE.get(row["stage"])
+            if transition_origin is None:
+                raise ConflictError("Paused job has no resumable stage")
+            if state != transition_origin:
+                raise ConflictError(
+                    f"Paused job can only resume to its saved stage ({transition_origin})",
+                    details={"from": old, "to": state, "resume_state": transition_origin},
+                )
         prerequisites: list[tuple[str, set[str]]] = []
         if state == JobState.RESTORING.value:
             prerequisites.append((Stage.SCAN.value, {StageRunState.COMPLETED.value}))
         elif state == JobState.VERIFYING.value:
             prerequisites.append((Stage.RESTORE.value, {StageRunState.COMPLETED.value}))
-        elif state == JobState.ASSEMBLING.value and old == JobState.VERIFYING.value:
+        elif state == JobState.ASSEMBLING.value and transition_origin == JobState.VERIFYING.value:
             prerequisites.append((Stage.VERIFY.value, {StageRunState.COMPLETED.value}))
-        elif state == JobState.ASSEMBLING.value and old == JobState.SCANNING.value:
+        elif state == JobState.ASSEMBLING.value and transition_origin == JobState.SCANNING.value:
             prerequisites.extend(
                 [
                     (Stage.RESTORE.value, {StageRunState.SKIPPED.value}),
@@ -450,11 +493,40 @@ class JobStore:
                 skipped_checkpoint = json.loads(stage_row["checkpoint_json"] or "{}")
                 if not skipped_checkpoint.get("reason"):
                     raise ConflictError(f"Skipped stage {required_stage} must include a reason")
-        if state == JobState.ASSEMBLING.value and old != JobState.PAUSED.value:
+        assembly_route = transition_origin if transition_origin in {JobState.SCANNING.value, JobState.VERIFYING.value} else None
+        if state == JobState.ASSEMBLING.value and old == JobState.PAUSED.value:
+            # A resumed assembling job has already crossed the assembly gate once, but
+            # re-check its durable evidence before allowing a direct transition to it.
+            verify_row = connection.execute(
+                "SELECT state,checkpoint_json FROM stage_runs WHERE job_id=? AND stage=? ORDER BY attempt DESC LIMIT 1",
+                (job_id, Stage.VERIFY.value),
+            ).fetchone()
+            verify_completed = (
+                verify_row is not None
+                and verify_row["state"] == StageRunState.COMPLETED.value
+                and verify_row["checkpoint_json"] is not None
+            )
+            restore_row = connection.execute(
+                "SELECT state,checkpoint_json FROM stage_runs WHERE job_id=? AND stage=? ORDER BY attempt DESC LIMIT 1",
+                (job_id, Stage.RESTORE.value),
+            ).fetchone()
+            clean_route = all(
+                stage_row is not None
+                and stage_row["state"] == StageRunState.SKIPPED.value
+                and bool(json.loads(stage_row["checkpoint_json"] or "{}").get("reason"))
+                for stage_row in (restore_row, verify_row)
+            )
+            if verify_completed:
+                assembly_route = JobState.VERIFYING.value
+            elif clean_route:
+                assembly_route = JobState.SCANNING.value
+            else:
+                raise ConflictError("Assembly prerequisites are not durably satisfied for the paused job")
+        if state == JobState.ASSEMBLING.value:
             # From scanning only clean spans may be assembled; from verifying every restored
             # span must already carry a verification outcome.
             unfinished = (
-                "state NOT IN ('disabled')" if old == JobState.SCANNING.value
+                "state NOT IN ('disabled')" if assembly_route == JobState.SCANNING.value
                 else "state IN ('detected','restoring','verifying','retry_pending')"
             )
             blocking = connection.execute(
@@ -495,6 +567,30 @@ class JobStore:
             self._transition_in_tx(connection, emitted, job_id, new_state, reason=reason)
             return self._snapshot(connection, job_id)
 
+    def _set_live_stage_state(
+        self,
+        connection: sqlite3.Connection,
+        emitted: list[EventEnvelope],
+        job_id: str,
+        stage: str,
+        old_state: str,
+        new_state: str,
+    ) -> bool:
+        cursor = connection.execute(
+            "UPDATE stage_runs SET state=?,finished_at=NULL WHERE job_id=? AND stage=? AND state=?",
+            (new_state, job_id, stage, old_state),
+        )
+        if cursor.rowcount:
+            self._emit(
+                connection,
+                emitted,
+                job_id,
+                EventType.STAGE_CHANGED,
+                {"stage_number": _STAGE_NUMBER[stage], "stage": stage, "state": new_state},
+            )
+            return True
+        return False
+
     def request_pause(self, job_id: str) -> ControlResult:
         with self._tx() as (connection, emitted):
             row = self._job_row(connection, job_id)
@@ -526,9 +622,8 @@ class JobStore:
                 connection.execute("UPDATE jobs SET paused_from_state=NULL,requested_action=NULL WHERE job_id=?", (job_id,))
                 stage = _STATE_STAGE.get(target)
                 if stage:
-                    connection.execute(
-                        "UPDATE stage_runs SET state='running',finished_at=NULL WHERE job_id=? AND stage=? AND state='paused'",
-                        (job_id, stage),
+                    self._set_live_stage_state(
+                        connection, emitted, job_id, stage, StageRunState.PAUSED.value, StageRunState.RUNNING.value
                     )
             elif state in _ACTIVE_STATES:
                 if row["requested_action"] == "pause":
@@ -566,9 +661,13 @@ class JobStore:
                 raise ConflictError("No pending pause request for this active job")
             self._transition_in_tx(connection, emitted, job_id, JobState.PAUSED, reason="pause_boundary")
             if row["stage"]:
-                connection.execute(
-                    "UPDATE stage_runs SET state='paused',finished_at=NULL WHERE job_id=? AND stage=? AND state='running'",
-                    (job_id, row["stage"]),
+                self._set_live_stage_state(
+                    connection,
+                    emitted,
+                    job_id,
+                    row["stage"],
+                    StageRunState.RUNNING.value,
+                    StageRunState.PAUSED.value,
                 )
             connection.execute("UPDATE jobs SET requested_action=NULL WHERE job_id=?", (job_id,))
             return self._snapshot(connection, job_id)
@@ -682,11 +781,21 @@ class JobStore:
             },
         )
 
-    def checkpoint_stage(self, job_id: str, stage: Stage | str, attempt: int, checkpoint: dict[str, Any]) -> StageRunRecord:
+    def checkpoint_stage(
+        self,
+        job_id: str,
+        stage: Stage | str,
+        attempt: int,
+        checkpoint: dict[str, Any],
+        *,
+        emit_event: bool = True,
+    ) -> StageRunRecord:
         stage_value = _enum_value(Stage, stage, "stage")
         _validate_attempt(attempt)
         if not isinstance(checkpoint, dict):
             raise ValidationFailure("checkpoint must be an object", details={"field": "checkpoint"})
+        if type(emit_event) is not bool:
+            raise ValidationFailure("emit_event must be a boolean", details={"field": "emit_event"})
         checkpoint_json = _json(checkpoint)
         with self._tx() as (connection, emitted):
             self._job_row(connection, job_id)
@@ -701,7 +810,14 @@ class JobStore:
                 "UPDATE stage_runs SET checkpoint_json=? WHERE job_id=? AND stage=? AND attempt=?",
                 (checkpoint_json, job_id, stage_value, attempt),
             )
-            self._emit(connection, emitted, job_id, EventType.STAGE_CHANGED, {"stage_number": _STAGE_NUMBER[stage_value], "stage": stage_value, "state": row["state"], "checkpoint_updated": True})
+            snapshot_progress = _extract_snapshot_progress(stage_value, checkpoint)
+            if snapshot_progress is not None:
+                connection.execute(
+                    "UPDATE jobs SET progress_json=?,updated_at=? WHERE job_id=?",
+                    (_json(snapshot_progress), _now(), job_id),
+                )
+            if emit_event:
+                self._emit(connection, emitted, job_id, EventType.STAGE_CHANGED, {"stage_number": _STAGE_NUMBER[stage_value], "stage": stage_value, "state": row["state"], "checkpoint_updated": True})
             updated = connection.execute("SELECT * FROM stage_runs WHERE job_id=? AND stage=? AND attempt=?", (job_id, stage_value, attempt)).fetchone()
             return self._stage_record(updated)
 
@@ -749,6 +865,12 @@ class JobStore:
                 "UPDATE stage_runs SET state=?,finished_at=?,checkpoint_json=?,error_json=? WHERE job_id=? AND stage=? AND attempt=?",
                 (state_value, finished_at, durable_checkpoint, _json(error_payload) if error_payload is not None else None, job_id, stage_value, attempt),
             )
+            snapshot_progress = _extract_snapshot_progress(stage_value, checkpoint)
+            if snapshot_progress is not None:
+                connection.execute(
+                    "UPDATE jobs SET progress_json=?,updated_at=? WHERE job_id=?",
+                    (_json(snapshot_progress), _now(), job_id),
+                )
             payload: dict[str, Any] = {"stage_number": _STAGE_NUMBER[stage_value], "stage": stage_value, "state": state_value}
             if state_value == StageRunState.SKIPPED.value and checkpoint is not None:
                 payload["reason"] = checkpoint.get("reason")
@@ -1169,11 +1291,18 @@ class JobStore:
             raise ValidationFailure("profile_id must be a lowercase UUIDv4", details={"field": "profile_id"})
         if profile_kind not in {"system", "user"}:
             raise ValidationFailure("invalid profile_kind", details={"field": "profile_kind"})
+        if not isinstance(settings, dict):
+            raise ValidationFailure("settings must be an object", details={"field": "settings"})
+        try:
+            validated_settings = _parse(JobSettings, settings)
+        except ValidationError as exc:
+            raise ValidationFailure("Settings profile is invalid", details={"field": "settings"}) from exc
+        settings_data = validated_settings.model_dump(mode="json", exclude_unset=True)
         at = _now()
         with self._tx() as (connection, emitted):
             connection.execute(
                 "INSERT INTO settings_profiles(profile_id,name,profile_kind,revision,settings_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(profile_id) DO UPDATE SET name=excluded.name,profile_kind=excluded.profile_kind,revision=excluded.revision,settings_json=excluded.settings_json,updated_at=excluded.updated_at",
-                (profile_id, name, profile_kind, revision, _json(settings), at, at),
+                (profile_id, name, profile_kind, revision, _json(settings_data), at, at),
             )
 
     def recover_interrupted(self) -> list[str]:
@@ -1187,6 +1316,13 @@ class JobStore:
                 else:
                     self._transition_in_tx(connection, emitted, job_id, JobState.PAUSED, reason="core_restarted")
                     if stage:
-                        connection.execute("UPDATE stage_runs SET state='paused',finished_at=NULL WHERE job_id=? AND stage=? AND state='running'", (job_id, stage))
+                        self._set_live_stage_state(
+                            connection,
+                            emitted,
+                            job_id,
+                            stage,
+                            StageRunState.RUNNING.value,
+                            StageRunState.PAUSED.value,
+                        )
                 affected.append(job_id)
             return affected
