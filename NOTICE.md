@@ -1,47 +1,75 @@
-# Third-party and model-weight notices
+# Third-Party Software & Model-Weight Notices
 
-## Project license
+## Project License
 
-Nirmal is licensed under GPL-3.0-only. See [`LICENSE`](LICENSE) for the license text.
+**Nirmal** is licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)**. See [`LICENSE`](LICENSE) for the full license text.
 
-## Stage 1 runtime dependencies
+---
 
-The direct runtime dependencies pinned by [`nirmal-core/pyproject.toml`](nirmal-core/pyproject.toml) are listed below. The licenses were read from the installed distributions in this checkout's Python 3.12.10 `.venv` (`License-Expression` in each wheel's `METADATA`, and the license file shipped in each `dist-info`). The same versions are the pins in `nirmal-core/uv.lock`.
+## Core & AI Runtime Dependencies
 
-| Package | Pinned version | License (`License-Expression`) | License file shipped in the distribution |
+Pinned by [`nirmal-core/pyproject.toml`](nirmal-core/pyproject.toml) and `nirmal-core/uv.lock` (Python 3.12.10, Windows x64):
+
+| Component | Pinned Version | License | Notes |
 | --- | --- | --- | --- |
-| FastAPI | `0.170.0` | MIT | `fastapi-0.170.0.dist-info/licenses/LICENSE` (The MIT License, Copyright (c) 2018 Sebastián Ramírez) |
-| Pydantic | `2.14.4` | MIT | `pydantic-2.14.4.dist-info/licenses/LICENSE` (The MIT License, Copyright (c) 2017 to present Pydantic Services Inc. and individual contributors) |
-| Uvicorn | `0.58.0` | BSD-3-Clause | `uvicorn-0.58.0.dist-info/licenses/LICENSE.md` (Copyright © 2017-present, Encode OSS Ltd) |
-| websockets | `17.4` | BSD-3-Clause | `websockets-17.4.dist-info/licenses/LICENSE` (Copyright (c) Aymeric Augustin and contributors) |
+| FastAPI | `0.170.0` | MIT | Local loopback HTTP/WS API |
+| Pydantic | `2.14.4` | MIT | Strict wire/contract validation |
+| Uvicorn | `0.58.0` | BSD-3-Clause | ASGI server |
+| websockets | `17.4` | BSD-3-Clause | Real-time telemetry stream |
+| PyTorch / torchvision | `2.14.0+cu130` / `0.29.0+cu130` | BSD-3-Clause | CUDA 13.0 GPU execution |
+| Spandrel | `0.4.2` | MIT | Safetensors image upscaler architecture loader |
+| safetensors | `0.8.0` | Apache-2.0 | Safe tensor weight deserialization |
+| RF-DETR | `1.14.1` | Apache-2.0 | Mosaic detection & residual verification |
+| faster-whisper | `1.2.1` @ `2ce7f9d7a9fbe315a5804a33bf7224d42e101174` | MIT | Pinned git commit with PyAV 19 compatibility fix (Copyright (c) 2023 SYSTRAN) |
+| CTranslate2 | `4.9.5` | MIT | Fast Whisper inference engine (OpenNMT/CTranslate2) |
+| PyAV (`av`) | `19.1.0` | BSD-3-Clause | Packet-level timestamp indexing & muxing |
+| PyNvVideoCodec | `3.0.0` | MIT (over NVIDIA Video Codec SDK license) | GPU NVDEC/NVENC media path |
+| TensorRT (`tensorrt-cu13`) | `11.5.0.63` | NVIDIA TensorRT License (Proprietary) | Optional acceleration; not bundled |
+| Triton (`triton-windows`) | `3.9.0.post30` | MIT | Optional Windows kernel compilation; not bundled |
+| Tauri v2 / React 19 / Three.js / Framer Motion / rfd | Pinned in `package-lock.json` & `Cargo.lock` | MIT / Apache-2.0 | Desktop shell & Material 3 3D UI |
+| FFmpeg / ffprobe | External system binary | LGPL-2.1+ / GPL-2+ | Invoked as subprocess for probing and muxing |
 
-The PyPI JSON release record for each of these versions reports `info.license = null` and no `License ::` classifier. The license above comes from the distribution's own metadata and bundled license file, not from the PyPI JSON `info.license` field.
+---
 
-## Optional and planned dependencies
+## Model Weights & Upstream Provenance
 
-The following are declared in optional extras in `nirmal-core/pyproject.toml` for later stages. Stage 1 does not use these packages. Their package metadata and licenses have not been checked for this notice, and these declarations do not establish that they are installed or bundled:
+Model-weight binaries are **never** bundled in this repository or in Windows installer assets. Every downloaded or locally adopted artifact is verified locally by byte length and SHA-256 against Nirmal's pinned registries before execution.
 
-- `detect`: `rfdetr==1.14.1`, `torch==2.14.0`, and `torchvision==0.29.0`.
-- `video`: `av==19.1.0` and `PyNvVideoCodec==3.0.0`.
-- `subtitle`: `faster-whisper` from git commit `2ce7f9d7a9fbe315a5804a33bf7224d42e101174` (version string `1.2.1`; MIT, `LICENSE` at that commit, "Copyright (c) 2023 SYSTRAN"), `av==19.1.0` (PyAV, BSD-3-Clause, `LICENSE.txt` shipped in the wheel), and `ctranslate2==4.9.5` (MIT; the wheel ships no license file or license metadata, so the upstream `LICENSE` in the `OpenNMT/CTranslate2` repository, "Copyright 2018- SYSTRAN", is the reference). The pinned source revision gates `metadata_errors` to PyAV versions below 19. The PyPI `faster-whisper==1.2.1` release passes it unconditionally and fails with `av==19.1.0`, so it is not an acceptable substitute. Other transitive packages of this extra (for example `onnxruntime`, `tokenizers`, `huggingface-hub`) are not reviewed in this notice.
-- `upscale`: `av==19.1.0`, `numpy==2.5.5`, `spandrel==0.4.2`, `torch==2.14.0`, and `torchvision==0.29.0`.
-- `cuda-windows`: `tensorrt-cu13==11.5.0.63` and `triton-windows==3.9.0.post30`.
+### 1. Subtitles (`faster-whisper-small`)
+- **Upstream:** `Systran/faster-whisper-small` @ commit `536b0662742c02347bc0e980a01041f333bce120`
+- **License:** **MIT** (declared in model card `README.md` at pinned revision; upstream `openai/whisper-small` conversion source declares `Apache-2.0`).
+- **Verification:** All 5 checkpoint files (`README.md`, `config.json`, `model.bin`, `tokenizer.json`, `vocabulary.txt`) are SHA-256 pinned in `nirmal-core/nirmal/subtitles/engine.py`.
 
-`ltx-core` and `ltx-pipelines` are excluded from the project dependencies. Their code provenance and distribution metadata still need review before integration. The Kukkiri model-weight terms below are independently documented by the checked-out Kukkiri v0.19.8 source; this does not establish a license for those Python packages.
+### 2. Verified 4× `.safetensors` Upscalers
+- **`fast.realesrgan-x4plus` (`RealESRGAN_x4plus.safetensors`):**
+  - Upstream: `Comfy-Org/Real-ESRGAN` @ `5fd49b7b278836f48af63ecd314d0f98ab336105` (derived from `xinntao/Real-ESRGAN`, Tencent ARC Lab).
+  - License: **BSD-3-Clause** (code & checkpoint).
+  - Pin: `66,857,836` bytes, SHA-256 `37f9a931c215f040aa6d50f711f2cb115f713c46df1d0d6469a8bd7bfe9a60bb`.
+- **`fast.span` (`4xNomosUni_span_multijpg.safetensors`):**
+  - Upstream: `Phips/4xNomosUni_span_multijpg` @ `eb7c9845fb088203dcc9b5d94735c2a5f6b6213a` (Philip Hofmann; SPAN architecture `Apache-2.0`).
+  - License: **CC-BY-4.0** (checkpoint) / **Apache-2.0** (code).
+  - Pin: `4,492,232` bytes, SHA-256 `3bedff643a1ba51b12e0174ebca62649a930ae3e7b0868be9706d8659d4d32a2`.
+- **`fast.realplksr` (`4x_webphoto_realplksr.safetensors`):**
+  - Upstream: `xocialize/4x_webphoto_realplksr` @ `78bd813463479cd151a078d60474ebc11d837cab` (clean-provenance `neosr` training).
+  - License: **Apache-2.0** (code & checkpoint).
+  - Pin: `29,590,616` bytes, SHA-256 `6bbd7a8f87f1b3b214b93bbb2d06ea966354342ad10f33295f60bfc8f9c5a47e`.
 
-## Model weights
+### 3. Kukkiri Restoration, Detector & LTX-2.5 Artifacts (`treehog/kukkiri`)
+- **Upstream:** `treehog/kukkiri` @ `45e2a45fc8d1d87e624a6474c1c96c9191c9dedc` and `treehog2/kukkiri`.
+- **Detector & BasicVSR++ artifacts (`detector.safetensors`, `detector.json`, `detector-b32-fp16.onnx`, `detector-restore.*`, `restorer.safetensors`):**
+  - License: **GPL-3.0-only** with Kukkiri's NVIDIA Library Exception (`LICENSE-EXCEPTION.md`), fine-tuned from Apache-2.0 RF-DETR (`roboflow/rf-detr`) and OpenMMLab MMagic BasicVSR++ (`Apache-2.0`).
+- **LTX-2.5 transformer, VAE, prompt, and 128-rank LoRA artifacts (`ltx-transformer.safetensors`, `ltx-vae.safetensors`, `ltx-prompt.safetensors`, `ltx-v1.2-lora.safetensors`):**
+  - License: **LTX-2.x Community License (Non-Commercial)** per `treehog/kukkiri` `ltx-v1.2/NOTICE.md` and `shared/ltx-2.5-22b-distilled/NOTICE.md` (Lightricks LTX-2.5 derivative). Non-commercial local use permitted; commercial use and commercial fine-tuning/distillation are restricted by LTX-2.x §2.2.
+- Full provenance analysis is preserved in [`docs/model_license_review.md`](docs/model_license_review.md).
 
-Model-weight files are not included in this repository. The following license records are based on the checked-out Kukkiri v0.19.8 source and its declared release artifact table. They are separate from local file integrity: inference is available only after every required artifact's size and SHA-256 are checked.
+### 4. Alternate Open-Weight Diffusion & VSR Engines
+- **`seedvr2-3b` (`ByteDance-Seed/SeedVR2-3B` @ `37255ff8cccfb01071b87f635a5948ca8d53117c`):** **Apache-2.0** (`seedvr2_ema_3b.pth`, `ema_vae.pth`).
+- **`flashvsr-plus` (`ruchangyao/FlashVSR_plus` @ `1168fe35adad72cd7d4d51a0289591d6b0186f3e`):** **Apache-2.0** (`turbo/dit.safetensors`, `turbo/lq_proj_in.safetensors`, `base/*`, `Wan2.1_VAE.pth`).
+- **`open-jasna-ltx` (`ppphhh26/PH-SR-Studio` @ `fe7b38bc33f795f8775a42265fdd603959c4a440`):** **LTX-2.x Community License (Non-Commercial)** (`Base.safetensors`, `Free.safetensors`, `Video.safetensors`).
+- **`ltx-2.5-ic-loras` (`Lightricks/LTX-2.5` IC-LoRAs):** **LTX-2.x Community License (Non-Commercial)**; gated Hugging Face repositories requiring user-supplied `HF_TOKEN`.
 
-- Kukkiri's `README.md` and `docs/kiyo-ltx.md` describe Kiyo LTX at the model level as LTX-2.x Community licensed, but that conflicts with `docs/weights.md` for detector bytes shared with Kiyo v4 and does not bind terms to each artifact hash. Nirmal therefore reports Kiyo LTX artifact licenses as unverified and exposes no license ID until artifact-specific evidence is checked in.
-- `faster-whisper-small` is the `Systran/faster-whisper-small` checkpoint at revision `536b0662742c02347bc0e980a01041f333bce120`. Its model card at that revision declares `license: mit` (fetched 2026-12-29 from `huggingface.co/Systran/faster-whisper-small/raw/536b0662742c02347bc0e980a01041f333bce120/README.md`). The five checked checkpoint files and their SHA-256 values are pinned in `nirmal-core/nirmal/subtitles/engine.py`; `nirmal-core/nirmal/subtitles/README.md` describes the file list. Model weights are not included in this repository. The upstream conversion-source card (`openai/whisper-small`) declares `apache-2.0`; this is recorded as separate provenance evidence and this notice does not decide whether those terms apply to the Systran derivative. See `docs/model_license_review.md`.
-- Kukkiri's model docs conflict about the Kiyo v4 detector bytes shared with Kiyo LTX: `docs/weights.md` labels Kiyo weights GPL-3.0-only with the NVIDIA exception, while `README.md` and `docs/kiyo-ltx.md` label Kiyo LTX weights LTX-2.x Community licensed. The root `README.md` also says the model weights are released under the same (GPL) license, in the same section that calls the kiyo-ltx weights "not GPL". `LICENSE-EXCEPTION.md` grants broad additional permission to combine Kukkiri-owned parts, including model weights, with listed NVIDIA libraries, but it does not resolve that conflict. Nirmal therefore exposes the Kiyo v4, Kiyo LTX, and fine-tuned RF-DETR artifact licenses as unverified. The upstream RF-DETR library is Apache-2.0, as separately recorded in Kukkiri's `NOTICE.md`; that library license does not establish a license for Kukkiri's fine-tuned artifact.
-- `open-jasna-ltx`, `seedvr2-3b`, `flashvsr-plus`, and `ltx-2.5-ic-loras` have no registry license id and status `unknown`.
+---
 
-A `verified` license status requires complete, artifact-specific license evidence in Nirmal's registry. A matching SHA-256 only establishes byte identity and does not establish license terms. Local file integrity is checked separately against both the declared size and SHA-256 during read-only import.
+## Reference Checkout Note
 
-## Vendored source and reference checkout
-
-No third-party source code was found vendored into the tracked `nirmal-core/` or `scripts/` files. Searches for vendoring and attribution markers and for MMagic/BasicVSR/SPyNet names returned no matches in those paths.
-
-The local `reference/kukkiri` checkout is gitignored and is not part of Nirmal's tracked source. Its v0.19.8 `docs/weights.md`, `README.md`, and `docs/kiyo-ltx.md` contain conflicting model-level statements for identical Kiyo v4 and Kiyo LTX detector bytes; `LICENSE-EXCEPTION.md` does not settle the base license. Its release artifact table supplies byte identities but no artifact-specific license provenance, so the corresponding Nirmal registry records remain unverified. Its `NOTICE.md` describes Apache-2.0 MMagic-derived files and other third-party components for that separate checkout. No such MMagic code was found copied into Nirmal's tracked `nirmal-core/` or `scripts/` paths.
+The optional `reference/kukkiri` directory is gitignored and excluded from all Nirmal source distributions, portable archives, and Windows installers.

@@ -1,1 +1,2 @@
 2026-12-28T18:59:25Z failed_agent=BM-3 model=opencode/deepseek-v4.1-flash-free error="Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models." takeover=codex/gpt-6-luna reasoning_effort=xhigh confirmed=true
+2026-12-30T04:56:30+05:30 | FAILOVER | agent=Worker2-UnifiedV2Executor | failed_model=antigravity_crishabh/claude-opus-5-5 | error="5-hour third-party usage limit reached" | checkpoint_sha=00287f9 | takeover_model=codex_2/gpt-6-luna(xhigh) | confirmed=true
