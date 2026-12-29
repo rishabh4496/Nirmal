@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 from nirmal.upscale import (
     QUALITY_PRESETS,
+    StreamGeometry,
+    create_spandrel_adapter,
     engine_status,
     get_model,
     list_models,
@@ -43,6 +45,10 @@ def test_all_candidate_models_remain_unverified() -> None:
     assert real_esrgan.source_repository is not None
     assert real_esrgan.code_license == "BSD-3-Clause"
     assert real_esrgan.checkpoint_license == "BSD-3-Clause"
+    status = engine_status(real_esrgan.model_id)
+    assert "pinned_revision" in status.reason
+    assert "expected_bytes" in status.reason
+    assert "sha256" in status.reason
 
 
 def test_registry_lookup_and_unknown_status() -> None:
@@ -63,11 +69,16 @@ def test_engine_status_checks_missing_and_wrong_hash(tmp_path: Path, monkeypatch
         sha256="0" * 64,
         code_license="MIT",
         checkpoint_license="MIT",
+        source_repository="test-only invalid artifact",
+        pinned_revision="test-only invalid revision",
+        expected_bytes=len(b"real temporary bytes for hash comparison"),
     )
     monkeypatch.setitem(registry._MODEL_BY_ID, spec.model_id, spec)
 
     assert engine_status(spec.model_id, tmp_path).state == "missing"
     artifact = tmp_path / "candidate.safetensors"
+    artifact.write_bytes(b"wrong size")
+    assert engine_status(spec.model_id, tmp_path).state == "size_failed"
     artifact.write_bytes(b"real temporary bytes for hash comparison")
     assert engine_status(spec.model_id, tmp_path).state == "hash_failed"
 
@@ -82,3 +93,27 @@ def test_loader_refuses_pickle_model_files_without_loading_them(tmp_path: Path) 
         load_model(spec, checkpoint)
 
     assert error.value.reason_code == "unsafe_format"
+
+
+def test_spandrel_adapter_refuses_candidate_without_verified_artifact(tmp_path: Path) -> None:
+    geometry = StreamGeometry(
+        width=16,
+        height=16,
+        pix_fmt="rgb24",
+        color_primaries="bt709",
+        color_transfer="bt709",
+        color_space="bt709",
+        color_range="jpeg",
+        fps_num=24,
+        fps_den=1,
+        frame_count=1,
+        time_base_num=1,
+        time_base_den=24,
+    )
+
+    with pytest.raises(ModelLoadError) as error:
+        create_spandrel_adapter("fast.realesrgan-x4plus", tmp_path, geometry)
+
+    assert error.value.reason_code == "unverified"
+    assert "pinned_revision" in str(error.value)
+    assert "sha256" in str(error.value)

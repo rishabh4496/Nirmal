@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 
@@ -7,10 +8,12 @@ import av
 import numpy as np
 import pytest
 from av.video.reformatter import ColorPrimaries, ColorRange, Colorspace, ColorTrc
+
+import nirmal.upscale as upscale
+from nirmal.upscale.contract import AdapterCapabilities, FrameIdentity, FrameOutput, WindowSpec
 from nirmal.upscale import (
     MediaPlumbingError,
     PartSpec,
-    PlumbingPassthroughAdapter,
     StreamGeometry,
     encode_part,
     engine_status,
@@ -18,9 +21,65 @@ from nirmal.upscale import (
     list_models,
     merge_parts,
     probe_video,
+    publish_verified_spandrel_part,
     verify_output,
     verify_part,
 )
+from nirmal.upscale.loader import ModelLoadError
+
+
+class _IdentityTestAdapter:
+    """Test-only adapter for exercising PyAV window and publication plumbing."""
+
+    def __init__(self, geometry: StreamGeometry) -> None:
+        self._geometry = geometry
+        self._input_frame_count = 0
+        self._core_frame_count = 0
+
+    @property
+    def context_frames_seen(self) -> int:
+        return self._input_frame_count - self._core_frame_count
+
+    def capabilities(self) -> AdapterCapabilities:
+        return AdapterCapabilities(
+            adapter_version="test-identity/0.1",
+            scale_factors=(1.0,),
+            temporal_context=0,
+            tile_support=False,
+            precision="uint8",
+            device="cpu",
+            generative=False,
+            peak_memory_bytes_measured=None,
+        )
+
+    def process_window(
+        self,
+        frames: Sequence[np.ndarray],
+        window: WindowSpec,
+        identities: Sequence[FrameIdentity],
+    ) -> list[FrameOutput]:
+        if len(frames) != len(identities):
+            raise ValueError("frames and identities must have the same length.")
+        self._input_frame_count += len(frames)
+        core = [
+            (identity, pixels)
+            for identity, pixels in zip(identities, frames)
+            if window.start <= identity.index < window.end
+        ]
+        if [identity.index for identity, _ in core] != list(range(window.start, window.end)):
+            raise ValueError("Window input identities must contain every core frame in order.")
+        outputs = []
+        for identity, pixels in core:
+            array = np.asarray(pixels)
+            if array.dtype != np.uint8 or array.shape != (
+                self._geometry.height,
+                self._geometry.width,
+                3,
+            ):
+                raise ValueError("Test identity adapter expects uint8 HWC RGB source frames.")
+            outputs.append(FrameOutput(identity, array, self._geometry))
+        self._core_frame_count += len(outputs)
+        return outputs
 
 
 def _write_ten_second_clip(path: Path) -> tuple[list[int], Fraction]:
@@ -107,7 +166,7 @@ def test_real_decode_encode_merge_round_trip_and_partial_output(tmp_path: Path) 
         time_base_num=time_base.numerator,
         time_base_den=time_base.denominator,
     )
-    adapter = PlumbingPassthroughAdapter(geometry)
+    adapter = _IdentityTestAdapter(geometry)
     specs = _make_parts(source_pts, time_base)
     temporary_parts: list[Path] = []
     final_parts: list[Path] = []
@@ -131,9 +190,10 @@ def test_real_decode_encode_merge_round_trip_and_partial_output(tmp_path: Path) 
         assert verify_part(final, spec).verified
 
     assert adapter.context_frames_seen > 0
-    assert adapter.capabilities().adapter_version == "plumbing-identity/0.1"
-    assert all(model.model_id != "plumbing-identity/0.1" for model in list_models())
-    assert engine_status("plumbing-identity/0.1").reason_code == "unknown_model"
+    assert adapter.capabilities().adapter_version == "test-identity/0.1"
+    assert all(model.model_id != "test-identity/0.1" for model in list_models())
+    assert engine_status("test-identity/0.1").reason_code == "unknown_model"
+    assert not hasattr(upscale, "PlumbingPassthroughAdapter")
 
     full_output = tmp_path / "full.mp4"
     merged = merge_parts(final_parts, full_output)
@@ -161,6 +221,28 @@ def test_real_decode_encode_merge_round_trip_and_partial_output(tmp_path: Path) 
     )
     assert partial_verdict.verified
     assert partial_verdict.frame_count == 160
+
+
+def test_verified_spandrel_publish_refuses_unverified_candidate(tmp_path: Path) -> None:
+    source = tmp_path / "source.mp4"
+    source_pts, time_base = _write_ten_second_clip(source)
+    spec = _make_parts(source_pts, time_base)[0]
+    temporary = tmp_path / "part.tmp.mp4"
+    published = tmp_path / "part.mp4"
+
+    with pytest.raises(ModelLoadError) as error:
+        publish_verified_spandrel_part(
+            source,
+            spec,
+            temporary,
+            published,
+            model_id="fast.realesrgan-x4plus",
+            weights_root=tmp_path,
+        )
+
+    assert error.value.reason_code == "unverified"
+    assert not temporary.exists()
+    assert not published.exists()
 
 
 def test_corrupted_part_and_output_are_rejected(tmp_path: Path) -> None:
@@ -203,7 +285,7 @@ def test_merge_refuses_noncontiguous_parts_and_finalize_collision(tmp_path: Path
     )
     specs = _make_parts(pts, time_base)
     ready_paths: list[Path] = []
-    adapter = PlumbingPassthroughAdapter(geometry)
+    adapter = _IdentityTestAdapter(geometry)
     for index in (0, 2):
         temporary = tmp_path / f"gap-{index}.tmp.mp4"
         ready = tmp_path / f"gap-{index}.mp4"

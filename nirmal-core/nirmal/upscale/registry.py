@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -154,6 +155,15 @@ class EngineStatus:
         return self.state == "available"
 
 
+@dataclass(frozen=True)
+class EngineLoadResult:
+    """Verified model descriptor returned by the same gates as engine status."""
+
+    status: EngineStatus
+    spec: ModelSpec | None = None
+    descriptor: object | None = None
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as artifact:
@@ -162,62 +172,125 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def engine_status(model_id: str, weights_root: Path | None = None) -> EngineStatus:
-    """Check model identity, provenance, artifact bytes, and Spandrel loadability."""
+def load_verified_model(model_id: str, weights_root: Path | None = None) -> EngineLoadResult:
+    """Load one model only after complete provenance, size, and hash checks."""
     spec = get_model(model_id)
     if spec is None:
-        return EngineStatus(model_id, "unknown_model", "unknown_model", "Model id is not registered.")
+        return EngineLoadResult(
+            EngineStatus(model_id, "unknown_model", "unknown_model", "Model id is not registered.")
+        )
 
+    required_fields = (
+        "source_repository",
+        "pinned_revision",
+        "artifact_filename",
+        "expected_bytes",
+        "sha256",
+        "code_license",
+        "checkpoint_license",
+    )
+    missing_fields = [
+        field
+        for field in required_fields
+        if getattr(spec, field) is None
+        or (isinstance(getattr(spec, field), str) and not getattr(spec, field).strip())
+    ]
+    if missing_fields:
+        reason = "Verified artifact metadata is incomplete; missing: " + ", ".join(missing_fields) + "."
+        return EngineLoadResult(EngineStatus(model_id, "unverified", "unverified", reason), spec)
+
+    assert spec.artifact_filename is not None
+    assert spec.expected_bytes is not None
+    assert spec.sha256 is not None
+    filename = Path(spec.artifact_filename)
     if (
-        spec.sha256 is None
-        or spec.artifact_filename is None
-        or spec.code_license is None
-        or spec.checkpoint_license is None
+        filename.name != spec.artifact_filename
+        or filename.is_absolute()
+        or type(spec.expected_bytes) is not int
+        or spec.expected_bytes <= 0
+        or re.fullmatch(r"[0-9a-fA-F]{64}", spec.sha256) is None
     ):
-        return EngineStatus(
-            model_id,
-            "unverified",
-            "unverified",
-            "Artifact identity and code/checkpoint license provenance are incomplete.",
+        return EngineLoadResult(
+            EngineStatus(
+                model_id,
+                "unverified",
+                "unverified",
+                "Artifact metadata must include a plain filename, positive byte count, and 64-digit SHA-256.",
+            ),
+            spec,
         )
 
     artifact_path = weights_root / spec.artifact_filename if weights_root is not None else None
     if artifact_path is None or not artifact_path.is_file():
-        return EngineStatus(
-            model_id,
-            "missing",
-            "missing",
-            "The pinned model artifact is not present in the configured weights root.",
+        return EngineLoadResult(
+            EngineStatus(
+                model_id,
+                "missing",
+                "missing",
+                "The pinned model artifact is not present in the configured weights root.",
+            ),
+            spec,
         )
 
     try:
+        if artifact_path.stat().st_size != spec.expected_bytes:
+            return EngineLoadResult(
+                EngineStatus(
+                    model_id,
+                    "size_failed",
+                    "size_failed",
+                    "The model artifact byte count does not match the registry pin.",
+                ),
+                spec,
+            )
         if _sha256(artifact_path).lower() != spec.sha256.lower():
-            return EngineStatus(
-                model_id,
-                "hash_failed",
-                "hash_failed",
-                "The model artifact SHA-256 does not match the registry pin.",
+            return EngineLoadResult(
+                EngineStatus(
+                    model_id,
+                    "hash_failed",
+                    "hash_failed",
+                    "The model artifact SHA-256 does not match the registry pin.",
+                ),
+                spec,
             )
     except OSError as exc:
-        return EngineStatus(model_id, "missing", "missing", f"The model artifact cannot be read: {exc}")
+        return EngineLoadResult(
+            EngineStatus(model_id, "missing", "missing", f"The model artifact cannot be read: {exc}"),
+            spec,
+        )
 
     try:
         from nirmal.upscale.loader import load_model
 
-        load_model(spec, artifact_path)
+        descriptor = load_model(spec, artifact_path)
     except ImportError as exc:
-        return EngineStatus(
-            model_id,
-            "dependency_missing",
-            "dependency_missing",
-            f"The Spandrel/PyTorch loader dependency is unavailable: {exc}",
+        return EngineLoadResult(
+            EngineStatus(
+                model_id,
+                "dependency_missing",
+                "dependency_missing",
+                f"The Spandrel/PyTorch loader dependency is unavailable: {exc}",
+            ),
+            spec,
         )
     except Exception as exc:  # noqa: BLE001 - third-party loader failures map to invalid_weights.
-        return EngineStatus(
-            model_id,
-            "invalid_weights",
-            "invalid_weights",
-            f"Spandrel could not load the pinned model artifact: {exc}",
+        return EngineLoadResult(
+            EngineStatus(
+                model_id,
+                "invalid_weights",
+                "invalid_weights",
+                f"Spandrel could not load the pinned model artifact: {exc}",
+            ),
+            spec,
         )
 
-    return EngineStatus(model_id, "available", "available", "Artifact and image-model descriptor verified.")
+    return EngineLoadResult(
+        EngineStatus(model_id, "available", "available", "Artifact and image-model descriptor verified."),
+        spec,
+        descriptor,
+    )
+
+
+def engine_status(model_id: str, weights_root: Path | None = None) -> EngineStatus:
+    """Check model identity, provenance, artifact bytes, and Spandrel loadability."""
+    return load_verified_model(model_id, weights_root).status

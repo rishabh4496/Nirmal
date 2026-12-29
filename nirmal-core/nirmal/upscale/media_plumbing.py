@@ -1,4 +1,4 @@
-"""Real PyAV runner plumbing, with an explicitly non-upscaling identity adapter."""
+"""PyAV frame-window encoding and verified output publication."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from av.video.codeccontext import VideoCodecContext
 from av.video.reformatter import Colorspace
 
 from nirmal.upscale.contract import (
-    AdapterCapabilities,
     EngineAdapter,
     FrameIdentity,
     FrameOutput,
@@ -28,6 +27,7 @@ from nirmal.upscale.contract import (
 from nirmal.upscale.decode import iter_windows
 from nirmal.upscale.probe import classify_color, probe_video
 from nirmal.upscale.segmentation import PartSpec, verify_part
+from nirmal.upscale.spandrel_adapter import create_spandrel_adapter
 
 _PLUMBING_WINDOW_SIZE = 32
 
@@ -92,70 +92,6 @@ class _VideoStats:
     color_range: int
 
 
-class PlumbingPassthroughAdapter:
-    """Plumbing-only identity adapter, not an upscaler or product model.
-
-    This adapter exists only to exercise real decode, window, encode, and merge
-    plumbing. It returns the input RGB arrays unchanged for the core frames and
-    is intentionally absent from the model registry and product selectors.
-    """
-
-    def __init__(self, geometry: StreamGeometry) -> None:
-        self._geometry = geometry
-        self._input_frame_count = 0
-        self._core_frame_count = 0
-
-    @property
-    def context_frames_seen(self) -> int:
-        """Number of context-only frames passed through process_window calls."""
-        return self._input_frame_count - self._core_frame_count
-
-    def capabilities(self) -> AdapterCapabilities:
-        """Describe this test-only identity pass as scale 1.0 and CPU uint8."""
-        return AdapterCapabilities(
-            adapter_version="plumbing-identity/0.1",
-            scale_factors=(1.0,),
-            temporal_context=0,
-            tile_support=False,
-            precision="uint8",
-            device="cpu",
-            generative=False,
-            peak_memory_bytes_measured=None,
-        )
-
-    def process_window(
-        self,
-        frames: Sequence[np.ndarray],
-        window: WindowSpec,
-        identities: Sequence[FrameIdentity],
-    ) -> list[FrameOutput]:
-        """Return unchanged pixels for core IDs and omit all context-only IDs."""
-        if len(frames) != len(identities):
-            raise ValueError("frames and identities must have the same length.")
-        self._input_frame_count += len(frames)
-        core = [
-            (identity, pixels)
-            for identity, pixels in zip(identities, frames)
-            if window.start <= identity.index < window.end
-        ]
-        expected_indices = list(range(window.start, window.end))
-        if [identity.index for identity, _ in core] != expected_indices:
-            raise ValueError("Window input identities must contain every core frame in order.")
-
-        outputs: list[FrameOutput] = []
-        for identity, pixels in core:
-            array = np.asarray(pixels)
-            if array.dtype != np.uint8 or array.shape != (
-                self._geometry.height,
-                self._geometry.width,
-                3,
-            ):
-                raise ValueError("Identity plumbing expects uint8 HWC RGB frames matching source geometry.")
-            outputs.append(FrameOutput(identity, array, self._geometry))
-        self._core_frame_count += len(outputs)
-        return outputs
-
-
 def _output_format(path: Path) -> tuple[str, str]:
     suffix = path.suffix.lower()
     formats = {".mp4": "mp4", ".mkv": "matroska"}
@@ -170,6 +106,34 @@ def _select_encoder() -> tuple[str, str]:
     if "mpeg4" in av.codecs_available:
         return "mpeg4", "yuv420p"
     raise MediaPlumbingError("encoder_missing", "Neither libx264 nor mpeg4 is available in PyAV.")
+
+
+def _source_rgb_geometry(path: str | Path) -> StreamGeometry:
+    """Read the source dimensions and exact timing used by the frame adapter."""
+    source = Path(path)
+    probe = probe_video(str(source))
+    try:
+        with av.open(source, mode="r") as container:
+            stream = container.streams.video[0]
+            time_base = stream.time_base
+    except (av.error.FFmpegError, OSError, ValueError, IndexError) as exc:
+        raise MediaPlumbingError("source_probe_failed", f"Could not inspect source stream: {exc}") from exc
+    if time_base is None:
+        raise MediaPlumbingError("missing_time_base", "Source video stream has no time base.")
+    return StreamGeometry(
+        width=probe.width,
+        height=probe.height,
+        pix_fmt="rgb24",
+        color_primaries=probe.color_primaries,
+        color_transfer=probe.color_transfer,
+        color_space=probe.color_space,
+        color_range=probe.color_range,
+        fps_num=probe.fps_num,
+        fps_den=probe.fps_den,
+        frame_count=probe.frame_count,
+        time_base_num=int(time_base.numerator),
+        time_base_den=int(time_base.denominator),
+    )
 
 
 def _inspect_video(path: str | Path) -> _VideoStats:
@@ -430,6 +394,32 @@ def finalize_part(
     if final.exists() and not overwrite:
         raise FileExistsError(f"Final part already exists: {final}")
     os.replace(temporary, final)
+
+
+def publish_verified_spandrel_part(
+    source_path: str | Path,
+    spec: PartSpec,
+    out_tmp_path: str | Path,
+    final_path: str | Path,
+    *,
+    model_id: str,
+    weights_root: str | Path | None,
+) -> PartEncodeResult:
+    """Load a verified Spandrel model, encode and verify a part, then publish it.
+
+    Model provenance, artifact byte count, SHA-256, and Spandrel loadability are
+    checked before any inference. ``encode_part`` owns PyAV decode/windowing and
+    full part verification; publication is the final atomic rename.
+    """
+    input_geometry = _source_rgb_geometry(source_path)
+    adapter = create_spandrel_adapter(model_id, weights_root, input_geometry)
+    result = encode_part(source_path, spec, out_tmp_path, adapter=adapter)
+    try:
+        finalize_part(out_tmp_path, final_path)
+    except Exception:
+        Path(out_tmp_path).unlink(missing_ok=True)
+        raise
+    return result
 
 
 def merge_parts(part_paths_in_order: Sequence[str | Path], out_path: str | Path) -> MergeResult:

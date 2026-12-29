@@ -16,10 +16,10 @@ from nirmal.upscale.media_plumbing import (
     MergeResult,
     OutputVerdict,
     PartEncodeResult,
-    PlumbingPassthroughAdapter,
     encode_part,
     finalize_part,
     merge_parts,
+    publish_verified_spandrel_part,
     verify_output,
 )
 from nirmal.upscale.probe import (
@@ -54,7 +54,7 @@ from nirmal.upscale.segmentation import (
     verify_part,
     verify_partial,
 )
-from nirmal.upscale.spandrel_adapter import SpandrelFrameAdapter
+from nirmal.upscale.spandrel_adapter import create_spandrel_adapter
 
 __all__ = [
     "HARD_CUT_MEAN_ABS_DIFF_THRESHOLD",
@@ -77,16 +77,15 @@ __all__ = [
     "PartSpec",
     "PartVerdict",
     "PartialVerdict",
-    "PlumbingPassthroughAdapter",
     "PrefixVerdict",
     "ProbeError",
     "SegmentationPolicy",
-    "SpandrelFrameAdapter",
     "StreamGeometry",
     "VideoProbe",
     "WindowSpec",
     "check_window_output",
     "classify_color",
+    "create_spandrel_adapter",
     "detect_hard_cuts",
     "encode_part",
     "engine_status",
@@ -98,6 +97,7 @@ __all__ = [
     "merge_parts",
     "next_safe_boundary",
     "plan_parts",
+    "publish_verified_spandrel_part",
     "probe_video",
     "snap_to_cut",
     "verify_output",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from nirmal.upscale.registry import ModelSpec
+from nirmal.upscale.registry import FAST, ModelSpec
 
 
 class ModelLoadError(ValueError):
@@ -16,7 +16,7 @@ class ModelLoadError(ValueError):
 
 
 def load_model(spec: ModelSpec, artifact_path: Path) -> object:
-    """Load a verified safetensors image model on CUDA when available, else CPU.
+    """Load a fast single-frame RGB safetensors model on CUDA when available.
 
     PyTorch and Spandrel imports stay inside this function so importing
     ``nirmal.upscale`` does not initialize either dependency.
@@ -25,6 +25,11 @@ def load_model(spec: ModelSpec, artifact_path: Path) -> object:
         raise ModelLoadError(
             "unsafe_format",
             "Only .safetensors artifacts are accepted by this loader.",
+        )
+    if spec.family != FAST or spec.temporal_context != 0:
+        raise ModelLoadError(
+            "unsupported_adapter",
+            "The Spandrel image loader supports fast-family single-frame models only.",
         )
 
     import torch
@@ -36,6 +41,11 @@ def load_model(spec: ModelSpec, artifact_path: Path) -> object:
         raise ModelLoadError(
             "unsupported_descriptor",
             "Spandrel returned a non-image model descriptor.",
+        )
+    if descriptor.input_channels != 3 or descriptor.output_channels != 3:
+        raise ModelLoadError(
+            "unsupported_channels",
+            "The Spandrel video adapter requires three-channel RGB input and output.",
         )
     if not spec.scale_factors or float(descriptor.scale) not in spec.scale_factors:
         raise ModelLoadError(

@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 
 import numpy as np
 
 from nirmal.upscale.contract import (
     AdapterCapabilities,
+    EngineAdapter,
     FrameIdentity,
     FrameOutput,
     StreamGeometry,
     WindowSpec,
 )
 from nirmal.upscale.loader import ModelLoadError
-from nirmal.upscale.registry import FAST, ModelSpec
+from nirmal.upscale.registry import FAST, ModelSpec, load_verified_model
 
 
-class SpandrelFrameAdapter:
+class _SpandrelFrameAdapter:
     """Run a loaded single-image Spandrel descriptor on core RGB frames.
 
     The adapter never invents timestamps: it returns the coordinator's exact
@@ -123,7 +125,8 @@ class SpandrelFrameAdapter:
                 dtype=self._dtype,
             )
             image = image.div(255.0)
-            result = self._descriptor(image)
+            with self._torch.inference_mode():
+                result = self._descriptor(image)
             result_array = (
                 result[0]
                 .detach()
@@ -147,3 +150,15 @@ class SpandrelFrameAdapter:
                 )
             outputs.append(FrameOutput(identity, result_array, output_geometry))
         return outputs
+
+
+def create_spandrel_adapter(
+    model_id: str,
+    weights_root: str | Path | None,
+    input_geometry: StreamGeometry,
+) -> EngineAdapter:
+    """Create an inference adapter only from a fully verified registry load."""
+    loaded = load_verified_model(model_id, Path(weights_root) if weights_root is not None else None)
+    if not loaded.status.available or loaded.spec is None or loaded.descriptor is None:
+        raise ModelLoadError(loaded.status.reason_code, loaded.status.reason)
+    return _SpandrelFrameAdapter(loaded.spec, loaded.descriptor, input_geometry)
