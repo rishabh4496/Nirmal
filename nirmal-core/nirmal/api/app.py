@@ -1296,7 +1296,13 @@ def create_app(
             # submit, otherwise submit can see the old task and silently no-op.
             await scan_dispatcher.wait_idle(job_id)
         result = await asyncio.to_thread(store.request_resume, job_id)
-        if result.changed and getattr(result.snapshot.state, "value", result.snapshot.state) in {"probing", "scanning", "restoring"}:
+        if result.changed and getattr(result.snapshot.state, "value", result.snapshot.state) in {
+            "probing",
+            "scanning",
+            "restoring",
+            "verifying",
+            "assembling",
+        }:
             await scan_dispatcher.submit(job_id)
         snapshot = _pydantic_dump(result.snapshot)
         return JSONResponse(status_code=202 if result.changed else 200, content=snapshot)

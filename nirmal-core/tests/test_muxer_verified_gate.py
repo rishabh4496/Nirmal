@@ -11,6 +11,7 @@ muxing re-encodes video and only stream-copies compatible side streams.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import shutil
 import subprocess
 import threading
@@ -41,6 +42,7 @@ FRAME_H, FRAME_W = 32, 48
 SOURCE_GRAY = (100, 100, 100)
 REPLACEMENT_RED = (200, 40, 40)
 FAST_CODEC = (("preset", "ultrafast"), ("crf", "0"))
+TEST_SOURCE_SHA = hashlib.sha256(b"stage3 test source").hexdigest()
 
 
 class _ConstantDetector:
@@ -80,6 +82,7 @@ def _verify(start: int, count: int, *, fraction: float | None) -> VerificationRe
         detector=None if fraction is None else _ConstantDetector(fraction),
         rois=[SpanROI(frame=start + i, x0=4, y0=4, x1=28, y1=28) for i in range(count)],
         start_frame=start,
+        source_sha256=TEST_SOURCE_SHA,
         settings=VerificationSettings(minimum_sharpness_gain=0.0),
     )
 
@@ -168,19 +171,34 @@ def _assert_color(actual: tuple[float, float, float], expected: tuple[int, int, 
 
 
 def test_real_stage3_pass_is_accepted_for_contiguous_matching_frames() -> None:
-    require_verified_assembly(_IndexedStore([2, 3]), _passing(start=2, count=2))
-    require_verified_assembly(_IndexedStore([5, 6, 7]), _passing(start=5, count=3))
+    require_verified_assembly(_IndexedStore([2, 3]), _passing(start=2, count=2), source_sha256=TEST_SOURCE_SHA)
+    require_verified_assembly(_IndexedStore([5, 6, 7]), _passing(start=5, count=3), source_sha256=TEST_SOURCE_SHA)
+
+
+def test_multiple_verified_spans_cover_disjoint_restored_frames() -> None:
+    require_verified_assembly(
+        _IndexedStore([0, 1, 4, 5]),
+        (_passing(start=0, count=2), _passing(start=4, count=2)),
+        source_sha256=TEST_SOURCE_SHA,
+    )
+
+
+def test_verification_for_another_source_is_rejected() -> None:
+    foreign = dataclasses.replace(_passing(0, 2), source_sha256=hashlib.sha256(b"different source").hexdigest())
+    with pytest.raises(VerifiedAssemblyRejectedError) as exc:
+        require_verified_assembly(_IndexedStore([0, 1]), foreign, source_sha256=TEST_SOURCE_SHA)
+    assert exc.value.code == "verification_source_mismatch"
 
 
 def test_missing_verification_is_rejected() -> None:
     with pytest.raises(VerifiedAssemblyRejectedError) as exc:
-        require_verified_assembly(_IndexedStore([0, 1]), None)
+        require_verified_assembly(_IndexedStore([0, 1]), None, source_sha256=TEST_SOURCE_SHA)
     assert exc.value.code == "verification_missing"
 
 
 def test_non_verification_object_is_rejected() -> None:
     with pytest.raises(VerifiedAssemblyRejectedError) as exc:
-        require_verified_assembly(_IndexedStore([0, 1]), {"status": "pass"})  # type: ignore[arg-type]
+        require_verified_assembly(_IndexedStore([0, 1]), {"status": "pass"}, source_sha256=TEST_SOURCE_SHA)  # type: ignore[arg-type]
     assert exc.value.code == "verification_missing"
 
 
@@ -198,7 +216,7 @@ def test_only_pass_authorizes_assembly(
     result = _verify(0, 2, fraction=fraction)
     assert result.status is expected_status  # real verifier output, not a hand-built stub
     with pytest.raises(VerifiedAssemblyRejectedError) as exc:
-        require_verified_assembly(_IndexedStore([0, 1]), result)
+        require_verified_assembly(_IndexedStore([0, 1]), result, source_sha256=TEST_SOURCE_SHA)
     assert exc.value.code == expected_code
 
 
@@ -208,7 +226,7 @@ def test_pass_status_with_a_non_pass_metric_is_rejected() -> None:
     metrics["seam_edge_excess"] = MetricCheck(CheckStatus.BORDERLINE, 0.06, 0.05, "forced")
     forged = dataclasses.replace(base, metrics=metrics)
     with pytest.raises(VerifiedAssemblyRejectedError) as exc:
-        require_verified_assembly(_IndexedStore([0, 1]), forged)
+        require_verified_assembly(_IndexedStore([0, 1]), forged, source_sha256=TEST_SOURCE_SHA)
     assert exc.value.code == "verification_not_passed"
 
 
@@ -217,14 +235,14 @@ def test_pass_status_without_every_required_metric_is_rejected() -> None:
     metrics = {k: v for k, v in base.metrics.items() if k != "sharpness_gain"}
     forged = dataclasses.replace(base, metrics=metrics)
     with pytest.raises(VerifiedAssemblyRejectedError) as exc:
-        require_verified_assembly(_IndexedStore([0, 1]), forged)
+        require_verified_assembly(_IndexedStore([0, 1]), forged, source_sha256=TEST_SOURCE_SHA)
     assert exc.value.code == "verification_not_passed"
 
 
 def test_string_status_is_not_treated_as_pass() -> None:
     forged = dataclasses.replace(_passing(), status="pass")  # type: ignore[arg-type]
     with pytest.raises(VerifiedAssemblyRejectedError) as exc:
-        require_verified_assembly(_IndexedStore([0, 1]), forged)
+        require_verified_assembly(_IndexedStore([0, 1]), forged, source_sha256=TEST_SOURCE_SHA)
     assert exc.value.code == "verification_not_passed"
 
 
@@ -241,13 +259,13 @@ def test_replacements_must_match_the_verified_run(
 ) -> None:
     start, count = verified
     with pytest.raises(VerifiedAssemblyRejectedError) as exc:
-        require_verified_assembly(_IndexedStore(indices), _passing(start, count))
+        require_verified_assembly(_IndexedStore(indices), _passing(start, count), source_sha256=TEST_SOURCE_SHA)
     assert exc.value.code == "verification_coverage_mismatch", why
 
 
 def test_empty_replacement_store_is_rejected_as_coverage_mismatch() -> None:
     with pytest.raises(VerifiedAssemblyRejectedError) as exc:
-        require_verified_assembly(_IndexedStore([]), _passing(0, 2))
+        require_verified_assembly(_IndexedStore([]), _passing(0, 2), source_sha256=TEST_SOURCE_SHA)
     assert exc.value.code == "verification_coverage_mismatch"
 
 
@@ -263,13 +281,31 @@ def test_gate_refuses_before_any_io(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             output,
             _IndexedStore([0, 1]),
             _verify(0, 2, fraction=0.9),
+            source_sha256=TEST_SOURCE_SHA,
             config=FrameMuxConfig(),
         )
     assert not output.exists()
     assert not (tmp_path / "nested").exists()
 
 
-def test_gate_delegates_config_cancellation_and_result_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gate_rejects_a_source_hash_that_does_not_match_the_file(tmp_path: Path) -> None:
+    source = tmp_path / "src.mkv"
+    source.write_bytes(b"source bytes")
+    with _store([0, 1]) as replacements:
+        with pytest.raises(VerifiedAssemblyRejectedError) as exc:
+            assemble_verified_output(
+                source,
+                tmp_path / "out.mkv",
+                replacements,
+                _passing(0, 2),
+                source_sha256=TEST_SOURCE_SHA,
+                config=FrameMuxConfig(),
+            )
+    assert exc.value.code == "verification_source_mismatch"
+    assert not (tmp_path / "out.mkv").exists()
+
+
+def test_gate_delegates_config_cancellation_and_result_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict[str, Any]] = []
     sentinel = object()
 
@@ -284,12 +320,16 @@ def test_gate_delegates_config_cancellation_and_result_unchanged(monkeypatch: py
     def _progress(total: int, replaced: int) -> None:
         return None
 
+    source = tmp_path / "src.mkv"
+    source.write_bytes(b"Stage 3 source bytes")
+    source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
     result = assemble_verified_output(
-        "src.mkv",
+        source,
         "out.mkv",
         _IndexedStore([0, 1]),
-        _passing(0, 2),
+        dataclasses.replace(_passing(0, 2), source_sha256=source_digest),
         config=config,
+        source_sha256=source_digest,
         cancel_event=cancel_event,
         progress_callback=_progress,
     )
@@ -301,13 +341,13 @@ def test_gate_delegates_config_cancellation_and_result_unchanged(monkeypatch: py
     assert call["cancel_event"] is cancel_event
     assert call["progress_callback"] is _progress
     assert call["cancel_check"] is None
-    assert call["source_path"] == "src.mkv"
+    assert call["source_path"] == source
     assert call["output_path"] == "out.mkv"
 
 
 def test_non_store_replacements_are_a_type_error() -> None:
     with pytest.raises(TypeError, match="ReplacementFrameStore"):
-        require_verified_assembly([0, 1], _passing(0, 2))  # type: ignore[arg-type]
+        require_verified_assembly([0, 1], _passing(0, 2), source_sha256=TEST_SOURCE_SHA)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -332,8 +372,9 @@ def _gate_run(
             source,
             output if output is not None else tmp_path / "out.mkv",
             store,
-            verification,
+            dataclasses.replace(verification, source_sha256=hashlib.sha256(source.read_bytes()).hexdigest()),
             config=config,
+            source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
             **kwargs,
         )
 

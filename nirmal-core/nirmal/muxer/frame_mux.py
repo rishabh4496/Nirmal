@@ -203,6 +203,11 @@ class ReplacementFrameStore:
         return self._expected_hw
 
     @property
+    def spill_dir(self) -> Path | None:
+        """Directory holding disk-backed frames, when disk spilling is enabled."""
+        return self._spill_dir
+
+    @property
     def memory_frame_count(self) -> int:
         return len(self._memory)
 

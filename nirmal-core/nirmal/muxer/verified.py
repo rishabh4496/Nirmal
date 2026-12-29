@@ -1,24 +1,16 @@
 """Stage 4 assembly gate: frame-replacement muxing only after Stage 3 PASS.
 
-``assemble_verified_output`` is the public entry point. It writes video only when the
-caller supplies a real Stage 3 ``VerificationResult`` with status ``PASS`` and every
-metric ``PASS``, and the replacement frames match that verification's frame count and
-form one contiguous run. Anything else (missing, failed, borderline, unavailable, or a
-mismatched frame set) raises ``VerifiedAssemblyRejectedError`` before any file is
-opened, created, or published. Accepted calls return the real ``FrameMuxResult`` from
-``mux_video_with_replacements``, with ``config`` and cancellation passed through
-unchanged.
+``assemble_verified_output`` is the public entry point. It accepts one or more real
+Stage 3 ``VerificationResult`` values only when every result and metric passed, each
+result names the same source SHA-256, and the exact union of verified absolute frame
+ranges matches the replacement store. Rejected calls fail before opening the source or
+creating an output. Accepted calls verify the source hash again and delegate to the
+real frame muxer.
 
 Limits of this gate:
-- ``VerificationResult`` records no start frame, source identity, or source hash. The
-  gate can check the frame count and that the replacements are one contiguous run, but
-  it cannot prove which absolute frames were verified or that the verification was
-  computed on ``source_path``. The caller must bind those.
-- Only one contiguous replacement run is accepted. A multi-span file with clean gaps
-  between restored spans is rejected until a multi-verification interface exists.
 - Stage 3 thresholds are uncalibrated (``thresholds_calibrated`` is False on every
   result today). This gate does not require calibration; PASS means PASS under the
-  current provisional thresholds.
+  current provisional thresholds and is not a production quality guarantee.
 - Muxing is frame-level: video is decoded and re-encoded, so ``video_reencoded`` is
   True and ``clean_passthrough_packet_copied`` is False. Audio and subtitle streams are
   stream-copied only when the target container supports them.
@@ -27,7 +19,9 @@ Limits of this gate:
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+import hashlib
+import re
 from pathlib import Path
 
 from nirmal.verifier import CheckStatus, VerificationResult, VerificationStatus
@@ -59,63 +53,80 @@ def _reject(code: str, message: str) -> VerifiedAssemblyRejectedError:
     return VerifiedAssemblyRejectedError(message, code=code)
 
 
-def _require_passed(verification: object) -> int:
-    """Return the verified frame count, or raise unless the verification is a full PASS."""
+def _require_passed(verification: object) -> tuple[VerificationResult, ...]:
+    """Return verified spans, or raise unless every result is a full PASS."""
     if verification is None:
         raise _reject("verification_missing", "no Stage 3 verification was supplied")
-    if not isinstance(verification, VerificationResult):
+    if isinstance(verification, VerificationResult):
+        results = (verification,)
+    elif isinstance(verification, Sequence) and not isinstance(verification, (str, bytes)):
+        results = tuple(verification)
+    else:
+        results = ()
+    if not results or any(not isinstance(item, VerificationResult) for item in results):
         raise _reject(
             "verification_missing",
-            f"Stage 3 verification must be a VerificationResult, got {type(verification).__name__}",
+            "Stage 3 verification must contain one or more VerificationResult values",
         )
-    status = verification.status
-    if status is VerificationStatus.UNAVAILABLE:
-        raise _reject("verification_unavailable", "Stage 3 verification is unavailable; assembly is refused")
-    if status is not VerificationStatus.PASS:
-        value = getattr(status, "value", status)
-        raise _reject(
-            "verification_not_passed",
-            f"Stage 3 verification status is {value!r}; only 'pass' may be assembled",
-        )
-    frame_count = verification.frame_count
-    if isinstance(frame_count, bool) or not isinstance(frame_count, int) or frame_count <= 0:
-        raise _reject("verification_missing", "Stage 3 verification must cover at least one frame")
-    metrics = verification.metrics or {}
-    for name in REQUIRED_VERIFICATION_METRICS:
-        if metrics.get(name) is None:
-            raise _reject("verification_not_passed", f"Stage 3 verification is missing required metric {name!r}")
-    for name, check in metrics.items():
-        check_status = getattr(check, "status", None)
-        if check_status is not CheckStatus.PASS:
+    for result in results:
+        status = result.status
+        if status is VerificationStatus.UNAVAILABLE:
+            raise _reject("verification_unavailable", "Stage 3 verification is unavailable; assembly is refused")
+        if status is not VerificationStatus.PASS:
             raise _reject(
                 "verification_not_passed",
-                f"Stage 3 metric {name!r} is {getattr(check_status, 'value', check_status)!r}; all metrics must pass",
+                f"Stage 3 verification status is {getattr(status, 'value', status)!r}; only 'pass' may be assembled",
             )
-    return frame_count
+        if isinstance(result.frame_count, bool) or not isinstance(result.frame_count, int) or result.frame_count <= 0:
+            raise _reject("verification_missing", "Stage 3 verification must cover at least one frame")
+        if isinstance(result.start_frame, bool) or not isinstance(result.start_frame, int) or result.start_frame < 0:
+            raise _reject("verification_missing", "Stage 3 verification has an invalid absolute start frame")
+        if not isinstance(result.source_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", result.source_sha256):
+            raise _reject("verification_source_mismatch", "Stage 3 result has no valid source SHA-256")
+        metrics = result.metrics or {}
+        for name in REQUIRED_VERIFICATION_METRICS:
+            if metrics.get(name) is None:
+                raise _reject("verification_not_passed", f"Stage 3 verification is missing required metric {name!r}")
+        for name, check in metrics.items():
+            check_status = getattr(check, "status", None)
+            if check_status is not CheckStatus.PASS:
+                raise _reject(
+                    "verification_not_passed",
+                    f"Stage 3 metric {name!r} is {getattr(check_status, 'value', check_status)!r}; all metrics must pass",
+                )
+    return results
 
 
-def require_verified_assembly(replacements: ReplacementFrameStore, verification: VerificationResult | None) -> None:
+def require_verified_assembly(
+    replacements: ReplacementFrameStore,
+    verification: VerificationResult | Sequence[VerificationResult] | None,
+    *,
+    source_sha256: str,
+) -> None:
     """Raise ``VerifiedAssemblyRejectedError`` unless ``verification`` authorizes ``replacements``.
 
-    Performs no I/O. Accepts only a full PASS whose frame count equals the number of
-    replacement frames, and only when those frames form one contiguous index run.
+    Performs no I/O. Accepts only full PASS results whose absolute frame ranges exactly
+    cover the replacement indices, with no gaps, extras, or overlaps.
     """
     if not isinstance(replacements, ReplacementFrameStore):
         raise TypeError("replacements must be a ReplacementFrameStore")
-    frame_count = _require_passed(verification)
+    if not isinstance(source_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", source_sha256):
+        raise _reject("verification_source_mismatch", "expected source SHA-256 must be lowercase hexadecimal")
+    results = _require_passed(verification)
+    for result in results:
+        if result.source_sha256 != source_sha256:
+            raise _reject("verification_source_mismatch", "Stage 3 result does not match the assembly source SHA-256")
 
     indices = replacements.frame_indices  # sorted and unique
     if not indices:
         raise _reject("verification_coverage_mismatch", "no replacement frames were supplied")
-    if len(indices) != frame_count:
+    verified_indices: list[int] = []
+    for result in results:
+        verified_indices.extend(range(result.start_frame, result.end_frame + 1))
+    if len(verified_indices) != len(set(verified_indices)) or sorted(verified_indices) != list(indices):
         raise _reject(
             "verification_coverage_mismatch",
-            f"Stage 3 verified {frame_count} frame(s) but {len(indices)} replacement frame(s) were supplied",
-        )
-    if indices[-1] - indices[0] + 1 != len(indices):
-        raise _reject(
-            "verification_coverage_mismatch",
-            "replacement frames are not one contiguous run, so one Stage 3 verification cannot cover them",
+            "verified absolute frame ranges do not exactly match replacement frame indices",
         )
 
 
@@ -123,8 +134,9 @@ def assemble_verified_output(
     source_path: str | Path,
     output_path: str | Path,
     replacements: ReplacementFrameStore,
-    verification: VerificationResult,
+    verification: VerificationResult | Sequence[VerificationResult],
     *,
+    source_sha256: str,
     config: FrameMuxConfig,
     cancel_event: threading.Event | None = None,
     cancel_check: Callable[[], bool] | None = None,
@@ -136,7 +148,14 @@ def assemble_verified_output(
     to ``mux_video_with_replacements``, so ``config`` (overwrite, expected clean ranges,
     audio/subtitle/metadata options) and cancellation behave exactly as documented there.
     """
-    require_verified_assembly(replacements, verification)
+    require_verified_assembly(replacements, verification, source_sha256=source_sha256)
+    source = Path(source_path).resolve(strict=True)
+    digest = hashlib.sha256()
+    with source.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != source_sha256:
+        raise _reject("verification_source_mismatch", "source file changed after Stage 3 verification")
     return mux_video_with_replacements(
         source_path=source_path,
         output_path=output_path,

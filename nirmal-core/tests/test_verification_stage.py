@@ -3,6 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from nirmal.api.jobs import ScanJobDispatcher, _verification_result_from_json
 from nirmal.core.models import SpanROI, VerificationSettings
 from nirmal.verifier import CheckStatus, VerificationStatus, verify_frame_pairs
 
@@ -85,3 +86,58 @@ def test_temporal_and_seam_checks_are_reported_for_paired_roi_frames() -> None:
     assert result.metrics["temporal_excess"].value == 0.0
     assert result.metrics["seam_edge_excess"].status is CheckStatus.PASS
     assert result.metrics["seam_edge_excess"].value == 0.0
+
+
+def test_durable_verification_round_trip_preserves_source_and_absolute_range() -> None:
+    class NoResidual:
+        def residual_fraction(self, frame_rgb, *, frame_index, rois):
+            return 0.0
+
+    frame = np.full((32, 32, 3), 96, dtype=np.uint8)
+    result = verify_frame_pairs(
+        [frame, frame.copy()],
+        [frame.copy(), frame.copy()],
+        detector=NoResidual(),  # type: ignore[arg-type]
+        rois=[_roi(12), _roi(13)],
+        start_frame=12,
+        source_sha256="a" * 64,
+        settings=VerificationSettings(minimum_sharpness_gain=0.0),
+    )
+    serialized = ScanJobDispatcher._verification_json(result)
+
+    restored = _verification_result_from_json(serialized)
+
+    assert restored == result
+    assert restored.start_frame == 12
+    assert restored.end_frame == 13
+    assert restored.source_sha256 == "a" * 64
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("frame_count", True),
+        ("start_frame", True),
+        ("source_sha256", None),
+        ("thresholds_calibrated", "false"),
+    ],
+)
+def test_durable_verification_rejects_coerced_or_missing_identity_fields(field, value) -> None:
+    class NoResidual:
+        def residual_fraction(self, frame_rgb, *, frame_index, rois):
+            return 0.0
+
+    frame = np.full((32, 32, 3), 96, dtype=np.uint8)
+    result = verify_frame_pairs(
+        [frame, frame.copy()],
+        [frame.copy(), frame.copy()],
+        detector=NoResidual(),  # type: ignore[arg-type]
+        rois=[_roi(0), _roi(1)],
+        source_sha256="b" * 64,
+        settings=VerificationSettings(minimum_sharpness_gain=0.0),
+    )
+    serialized = ScanJobDispatcher._verification_json(result)
+    serialized[field] = value
+
+    with pytest.raises(ValueError, match="durable Stage 3"):
+        _verification_result_from_json(serialized)

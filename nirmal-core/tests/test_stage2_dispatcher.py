@@ -124,9 +124,12 @@ def test_dispatcher_starts_restore_immediately_after_scan_completion(
         asyncio.run(dispatcher._run(job.job_id))
 
         snapshot = store.get_job(job.job_id)
-        assert snapshot.state is JobState.VERIFYING
+        assert snapshot.state is JobState.COMPLETED
         assert next(stage for stage in snapshot.stage_runs if stage.stage is Stage.SCAN).state is StageRunState.COMPLETED
         assert next(stage for stage in snapshot.stage_runs if stage.stage is Stage.RESTORE).state is StageRunState.COMPLETED
+        assert next(stage for stage in snapshot.stage_runs if stage.stage is Stage.VERIFY).state is StageRunState.COMPLETED
+        assert next(stage for stage in snapshot.stage_runs if stage.stage is Stage.ASSEMBLE).state is StageRunState.COMPLETED
+        assert Path(snapshot.output_path).read_bytes() == source.read_bytes()
     finally:
         store.close()
 

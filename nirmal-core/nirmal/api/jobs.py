@@ -3,19 +3,52 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import math
 import os
 import re
+import shutil
 import threading
 from pathlib import Path
 from typing import Any
 
-from nirmal.core import EventType, JobState, JobStore, Stage, StageRunState
+from nirmal.core import (
+    EventType,
+    JobState,
+    JobStore,
+    SpanKind,
+    SpanROI,
+    SpanState,
+    Stage,
+    StageRunState,
+    VerificationSettings,
+    VerificationVerdict,
+)
 from nirmal.engines.ltx_worker import LtxWorkerClient, LtxWorkerConfig
-from nirmal.restore import RestoreConfig, restore_manifest
+from nirmal.muxer.frame_mux import FrameMuxConfig, FrameMuxResult, FrameMuxStatus, ReplacementFrameStore, mux_video_with_replacements
+from nirmal.restore import (
+    RestoreConfig,
+    compute_window_crop_rect,
+    effective_roi_for_frame,
+    iter_frame_range,
+    probe_video_stream,
+    resolve_span_rois,
+    restore_manifest,
+)
 from nirmal.scanner import RfdetrDetector, run_scan_stage
+from nirmal.scanner.manifest import sha256_file
 from nirmal.scanner.stage import ScanStageCancelled, ScanStagePaused
 from nirmal.restore.types import ManifestRestoreResult, RestoreCheckpoint
+from nirmal.verifier import (
+    CheckStatus,
+    MetricCheck,
+    RetryRecommendation,
+    VerificationResult,
+    VerificationStatus,
+    verify_frame_pairs,
+)
+from nirmal.verifier.rfdetr import RfdetrResidualBlockDetector
 
 
 logger = logging.getLogger(__name__)
@@ -27,6 +60,14 @@ class RestoreStagePaused(RuntimeError):
 
 class RestoreStageCancelled(RuntimeError):
     """Internal control signal raised when restore reaches a cancel boundary."""
+
+
+class PipelineStagePaused(RuntimeError):
+    """Internal control signal raised after a durable pipeline-stage pause."""
+
+
+class PipelineStageCancelled(RuntimeError):
+    """Internal control signal raised when a pipeline stage is cancelled."""
 
 
 def _restore_worker(settings: dict[str, Any]) -> LtxWorkerClient:
@@ -77,6 +118,80 @@ def _span_status_counts(result: ManifestRestoreResult) -> dict[str, int]:
         key = span_result.status.value
         counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+def _verification_result_from_json(value: Any) -> VerificationResult:
+    if not isinstance(value, dict) or not isinstance(value.get("metrics"), dict):
+        raise ValueError("durable Stage 3 result is malformed")
+    raw_retry = value.get("retry")
+    if (
+        not isinstance(raw_retry, dict)
+        or not isinstance(raw_retry.get("recommended"), bool)
+        or isinstance(raw_retry.get("retries_used"), bool)
+        or not isinstance(raw_retry.get("retries_used"), int)
+        or raw_retry["retries_used"] < 0
+        or isinstance(raw_retry.get("max_retries"), bool)
+        or not isinstance(raw_retry.get("max_retries"), int)
+        or raw_retry["max_retries"] < 0
+        or not isinstance(raw_retry.get("reason"), str)
+    ):
+        raise ValueError("durable Stage 3 retry result is malformed")
+    frame_count = value.get("frame_count")
+    start_frame = value.get("start_frame")
+    end_frame = value.get("end_frame")
+    source_sha256 = value.get("source_sha256")
+    thresholds_calibrated = value.get("thresholds_calibrated")
+    if isinstance(frame_count, bool) or not isinstance(frame_count, int) or frame_count <= 0:
+        raise ValueError("durable Stage 3 frame count is malformed")
+    if isinstance(start_frame, bool) or not isinstance(start_frame, int) or start_frame < 0:
+        raise ValueError("durable Stage 3 start frame is malformed")
+    if (
+        isinstance(end_frame, bool)
+        or not isinstance(end_frame, int)
+        or end_frame != start_frame + frame_count - 1
+    ):
+        raise ValueError("durable Stage 3 frame range is inconsistent")
+    if not isinstance(source_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", source_sha256):
+        raise ValueError("durable Stage 3 source identity is malformed")
+    if not isinstance(thresholds_calibrated, bool):
+        raise ValueError("durable Stage 3 calibration flag is malformed")
+    metrics: dict[str, MetricCheck] = {}
+    for name, raw in value["metrics"].items():
+        if (
+            not isinstance(name, str)
+            or not isinstance(raw, dict)
+            or not isinstance(raw.get("status"), str)
+            or raw.get("reason") is not None and not isinstance(raw.get("reason"), str)
+        ):
+            raise ValueError("durable Stage 3 metric is malformed")
+        for field in ("value", "threshold"):
+            metric_value = raw.get(field)
+            if metric_value is not None and (
+                isinstance(metric_value, bool)
+                or not isinstance(metric_value, (int, float))
+                or not math.isfinite(float(metric_value))
+            ):
+                raise ValueError("durable Stage 3 metric value is malformed")
+        metrics[name] = MetricCheck(
+            status=CheckStatus(raw["status"]),
+            value=raw.get("value"),
+            threshold=raw.get("threshold"),
+            reason=raw.get("reason"),
+        )
+    return VerificationResult(
+        status=VerificationStatus(value["status"]),
+        metrics=metrics,
+        frame_count=frame_count,
+        retry=RetryRecommendation(
+            recommended=raw_retry["recommended"],
+            retries_used=raw_retry["retries_used"],
+            max_retries=raw_retry["max_retries"],
+            reason=raw_retry["reason"],
+        ),
+        thresholds_calibrated=thresholds_calibrated,
+        start_frame=start_frame,
+        source_sha256=source_sha256,
+    )
 
 
 class GpuWorkGate:
@@ -181,6 +296,7 @@ class ScanJobDispatcher:
         self._gpu_slot = asyncio.Semaphore(1)
         self._gpu_gate = gpu_gate or GpuWorkGate()
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._replacement_stores: dict[str, ReplacementFrameStore] = {}
         self._closing = False
 
     async def submit(self, job_id: str) -> None:
@@ -206,6 +322,84 @@ class ScanJobDispatcher:
             task = self._tasks.get(job_id)
         if task is not None and not task.done():
             await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+
+    def _replacement_store_for_job(self, snapshot) -> ReplacementFrameStore:
+        """Open bounded replacement-frame storage, recovering verified spill files.
+
+        The frame index is rebuilt from deterministic spill names on process restart.
+        Every file is checked for regular-file status and exact source-frame byte size
+        before it can enter the in-memory index.
+        """
+        cached = self._replacement_stores.get(snapshot.job_id)
+        request = snapshot.request
+        settings = request.get("settings") if isinstance(request, dict) else None
+        if not isinstance(settings, dict):
+            raise ValueError("job settings are missing")
+        source_path = request.get("input")
+        if not isinstance(source_path, str) or not source_path:
+            raise ValueError("restore source is missing")
+        info = probe_video_stream(source_path)
+        expected_hw = (info.height, info.width)
+        if cached is not None:
+            if cached.expected_hw != expected_hw:
+                raise ValueError("restored-frame dimensions changed after Stage 2")
+            return cached
+
+        configured_temp = settings.get("temp_root")
+        base = Path(configured_temp) if isinstance(configured_temp, str) and configured_temp else self._journal_root
+        work_dir = (base / "nirmal-restored-frames" / snapshot.job_id).resolve(strict=False)
+        source = Path(source_path).resolve(strict=True)
+        output = Path(snapshot.output_path).resolve(strict=False)
+        if (
+            work_dir == source
+            or work_dir == output
+            or work_dir in source.parents
+            or work_dir in output.parents
+        ):
+            raise ValueError("restored-frame storage overlaps the input or output path")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        store = ReplacementFrameStore(
+            expected_hw=expected_hw,
+            max_memory_frames=0,
+            max_memory_bytes=0,
+            spill_dir=work_dir,
+            allow_overwrite=True,
+        )
+        try:
+            import numpy as np
+
+            expected_bytes = info.width * info.height * 3
+            for path in sorted(work_dir.iterdir()):
+                match = re.fullmatch(r"frame_([0-9]{8})\.rgb", path.name)
+                if match is None:
+                    if path.name.startswith("frame_"):
+                        raise ValueError("restored-frame storage contains a malformed frame entry")
+                    continue
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError("restored-frame storage contains a non-regular entry")
+                raw = path.read_bytes()
+                if len(raw) != expected_bytes:
+                    raise ValueError("restored-frame storage contains a frame with the wrong byte size")
+                frame_index = int(match.group(1))
+                frame = np.frombuffer(raw, dtype=np.uint8).reshape(expected_hw[0], expected_hw[1], 3).copy()
+                store.put(frame_index, frame)
+        except Exception:
+            store.close()
+            raise
+        self._replacement_stores[snapshot.job_id] = store
+        return store
+
+    def _release_replacement_store(self, job_id: str) -> None:
+        store = self._replacement_stores.pop(job_id, None)
+        if store is None:
+            return
+        spill_dir = store.spill_dir
+        store.close()
+        if spill_dir is not None:
+            try:
+                spill_dir.rmdir()
+            except OSError:
+                pass
 
     def _forget(self, job_id: str, task: asyncio.Task[None]) -> None:
         if self._tasks.get(job_id) is task:
@@ -233,6 +427,12 @@ class ScanJobDispatcher:
                     return
                 if snapshot.state is JobState.RESTORING:
                     await self._run_restore_stage(job_id)
+                    snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+                if snapshot.state is JobState.VERIFYING:
+                    await self._run_verify_stage(job_id)
+                    snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+                if snapshot.state is JobState.ASSEMBLING:
+                    await self._run_assemble_stage(job_id)
                     return
                 if snapshot.state is JobState.QUEUED:
                     snapshot = await asyncio.to_thread(self._store.transition_job, job_id, JobState.PROBING)
@@ -286,6 +486,12 @@ class ScanJobDispatcher:
                     **options,
                 )
                 await self._run_restore_stage(job_id)
+                snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+                if snapshot.state is JobState.VERIFYING:
+                    await self._run_verify_stage(job_id)
+                    snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+                if snapshot.state is JobState.ASSEMBLING:
+                    await self._run_assemble_stage(job_id)
             except (ScanStagePaused, ScanStageCancelled):
                 return
             except Exception as exc:
@@ -307,7 +513,13 @@ class ScanJobDispatcher:
                                 "details": {},
                             },
                         )
-                    elif latest.state in {JobState.PROBING, JobState.SCANNING}:
+                    elif latest.state in {
+                        JobState.PROBING,
+                        JobState.SCANNING,
+                        JobState.RESTORING,
+                        JobState.VERIFYING,
+                        JobState.ASSEMBLING,
+                    }:
                         await asyncio.to_thread(
                             self._store.fail_job,
                             job_id,
@@ -372,6 +584,25 @@ class ScanJobDispatcher:
                 raise ValueError("full-frame restoration is unavailable in this worker contract")
             worker = _restore_worker(settings)
             config = _restore_config(settings)
+            needs_replacements = any(
+                span.kind is not SpanKind.CLEAN_PASSTHROUGH and span.state is not SpanState.DISABLED
+                for span in manifest.spans
+            )
+            replacements = (
+                await asyncio.to_thread(self._replacement_store_for_job, snapshot)
+                if needs_replacements
+                else None
+            )
+            for span in manifest.spans:
+                if span.kind is SpanKind.CLEAN_PASSTHROUGH or span.state is SpanState.DISABLED:
+                    continue
+                if span.state in {SpanState.DETECTED, SpanState.RETRY_PENDING, SpanState.FAILED}:
+                    await asyncio.to_thread(
+                        self._store.transition_span,
+                        job_id,
+                        span.span_id,
+                        SpanState.RESTORING,
+                    )
         except Exception as exc:
             logger.warning("Restore stage configuration is unavailable for job %s (%s)", job_id, type(exc).__name__)
             await self._fail_restore(job_id, "restore_configuration_unavailable", attempt=attempt)
@@ -451,7 +682,7 @@ class ScanJobDispatcher:
                 source_path=source_path,
                 worker=worker,
                 config=config,
-                frame_sink=None,
+                frame_sink=replacements.frame_sink if replacements is not None else None,
                 cancel_event=cancel_event,
                 cancel_check=control_check,
                 checkpoint_callback=checkpoint,
@@ -530,6 +761,33 @@ class ScanJobDispatcher:
             StageRunState.COMPLETED,
             checkpoint_payload,
         )
+        restored_by_id = {span_result.span_id: span_result for span_result in result.span_results}
+        for span in manifest.spans:
+            span_result = restored_by_id.get(span.span_id)
+            if span_result is None or span_result.status.value != "restored":
+                continue
+            await asyncio.to_thread(
+                self._store.transition_span,
+                job_id,
+                span.span_id,
+                SpanState.RESTORING,
+                metrics={
+                    **span.metrics,
+                    "stage2": {
+                        "status": span_result.status.value,
+                        "frames_processed": span_result.frames_processed,
+                        "windows_completed": span_result.windows_completed,
+                        "inference_calls": span_result.inference_calls,
+                        "worker_request_ids": list(span_result.worker_request_ids),
+                        "output_sha256s": list(span_result.output_sha256s),
+                    },
+                },
+                output_ref=(
+                    str(replacements.spill_dir)
+                    if replacements is not None and replacements.spill_dir is not None
+                    else None
+                ),
+            )
         await self._advance_after_restore(job_id)
 
     async def _watch_restore_controls(self, job_id: str, cancel_event: threading.Event) -> None:
@@ -600,11 +858,485 @@ class ScanJobDispatcher:
                 {"code": code, "message": message, "retryable": False, "details": {}},
             )
 
+    @staticmethod
+    def _verification_rois(span, width: int, height: int) -> tuple[SpanROI, ...]:
+        resolved = resolve_span_rois(span, width, height)
+        if resolved is None:
+            raise ValueError("restored span has no usable ROI evidence")
+        values: list[SpanROI] = []
+        for frame_index in range(span.start_frame, span.end_frame + 1):
+            boxes, polygons = effective_roi_for_frame(resolved, frame_index, width, height)
+            rect = compute_window_crop_rect([(boxes, polygons)], width, height, margin_px=0, align_multiple=1)
+            values.append(SpanROI(frame=frame_index, x0=rect.x0, y0=rect.y0, x1=rect.x1, y1=rect.y1))
+        return tuple(values)
+
+    @staticmethod
+    def _verification_json(result: VerificationResult) -> dict[str, Any]:
+        return {
+            "status": result.status.value,
+            "frame_count": result.frame_count,
+            "start_frame": result.start_frame,
+            "end_frame": result.end_frame,
+            "source_sha256": result.source_sha256,
+            "thresholds_calibrated": result.thresholds_calibrated,
+            "metrics": {
+                name: {
+                    "status": metric.status.value,
+                    "value": metric.value,
+                    "threshold": metric.threshold,
+                    "reason": metric.reason,
+                }
+                for name, metric in result.metrics.items()
+            },
+            "retry": {
+                "recommended": result.retry.recommended,
+                "retries_used": result.retry.retries_used,
+                "max_retries": result.retry.max_retries,
+                "reason": result.retry.reason,
+            },
+        }
+
+    async def _run_verify_stage(self, job_id: str) -> None:
+        snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+        if snapshot.state is not JobState.VERIFYING:
+            return
+        attempt = 1
+        try:
+            stage = await asyncio.to_thread(self._store.start_stage, job_id, Stage.VERIFY, attempt)
+        except Exception as exc:
+            logger.warning("Verification stage could not start for job %s (%s)", job_id, type(exc).__name__)
+            await self._fail_pipeline_stage(job_id, Stage.VERIFY, "verification_stage_start_failed", attempt)
+            return
+        if stage.state is StageRunState.COMPLETED:
+            await self._advance_after_verify(job_id)
+            return
+        if stage.state is StageRunState.FAILED:
+            await self._fail_pipeline_stage(job_id, Stage.VERIFY, "verification_stage_previously_failed", attempt)
+            return
+        if stage.state is StageRunState.PAUSED:
+            return
+
+        request = snapshot.request
+        settings = request.get("settings") if isinstance(request, dict) else None
+        source_path = request.get("input") if isinstance(request, dict) else None
+        manifest = await asyncio.to_thread(self._store.get_spans, job_id)
+        active_spans = [
+            span for span in manifest.spans
+            if span.kind is not SpanKind.CLEAN_PASSTHROUGH and span.state is not SpanState.DISABLED
+        ]
+        if not isinstance(settings, dict) or not isinstance(source_path, str) or not source_path:
+            await self._fail_pipeline_stage(job_id, Stage.VERIFY, "verification_configuration_invalid", attempt)
+            return
+        if manifest.source is None and active_spans:
+            await self._fail_pipeline_stage(job_id, Stage.VERIFY, "verification_source_identity_missing", attempt)
+            return
+
+        cancel_event = threading.Event()
+        monitor = asyncio.create_task(
+            self._watch_restore_controls(job_id, cancel_event),
+            name=f"nirmal-verify-controls-{job_id}",
+        )
+        verified: list[VerificationResult] = []
+        try:
+            source_digest = await asyncio.to_thread(sha256_file, source_path)
+            if manifest.source is not None and source_digest != manifest.source.sha256:
+                raise ValueError("source media changed after Stage 1 scan")
+            replacements = None
+            info = None
+            if active_spans:
+                info = await asyncio.to_thread(probe_video_stream, source_path)
+                replacements = await asyncio.to_thread(self._replacement_store_for_job, snapshot)
+                detector = await asyncio.to_thread(
+                    RfdetrResidualBlockDetector.load_verified,
+                    settings.get("weights_root"),
+                    device=_resolve_scan_device(settings),
+                    temp_dir=settings.get("temp_root") if isinstance(settings.get("temp_root"), str) else None,
+                    threshold=0.25 if settings.get("sensitivity") == "high" else 0.35,
+                    prior_demosaic_sensitivity=settings.get("prior_demosaic_sensitivity", "normal"),
+                )
+                raw_verification_settings = settings.get("verification", {})
+                verification_settings = VerificationSettings.model_validate(raw_verification_settings)
+                saved: list[dict[str, Any]] = []
+                for span in active_spans:
+                    if cancel_event.is_set():
+                        self._raise_pipeline_control(job_id, cancel_event)
+                    current_manifest = await asyncio.to_thread(self._store.get_spans, job_id)
+                    current_span = next((item for item in current_manifest.spans if item.span_id == span.span_id), span)
+                    if current_span.state not in {SpanState.VERIFIED, SpanState.VERIFYING}:
+                        if current_span.state is SpanState.RESTORING:
+                            await asyncio.to_thread(
+                                self._store.transition_span,
+                                job_id,
+                                current_span.span_id,
+                                SpanState.VERIFYING,
+                            )
+                        else:
+                            raise ValueError(f"span {span.span_id} has no completed Stage 2 restoration state")
+                    indices = range(span.start_frame, span.end_frame + 1)
+                    missing = [index for index in indices if index not in replacements]
+                    if missing:
+                        raise ValueError(f"restored-frame artifacts are missing for span {span.span_id}")
+                    rois = self._verification_rois(span, info.width, info.height)
+
+                    def source_frames():
+                        for _, frame in iter_frame_range(
+                            source_path,
+                            span.start_frame,
+                            span.end_frame,
+                            expected_width=info.width,
+                            expected_height=info.height,
+                            cancel_check=lambda: False,
+                        ):
+                            if cancel_event.is_set():
+                                self._raise_pipeline_control(job_id, cancel_event)
+                            yield frame
+
+                    def restored_frames():
+                        for index in range(span.start_frame, span.end_frame + 1):
+                            if cancel_event.is_set():
+                                self._raise_pipeline_control(job_id, cancel_event)
+                            yield replacements.get(index)
+
+                    result = await asyncio.to_thread(
+                        verify_frame_pairs,
+                        source_frames(),
+                        restored_frames(),
+                        detector=detector,
+                        rois=rois,
+                        start_frame=span.start_frame,
+                        source_sha256=source_digest,
+                        retries_used=span.retry_count,
+                        settings=verification_settings,
+                    )
+                    verified.append(result)
+                    serialized = self._verification_json(result)
+                    saved.append({"span_id": span.span_id, **serialized})
+                    metrics = {**span.metrics, "verification": serialized}
+                    if current_span.state is SpanState.VERIFIED:
+                        verdict = result.status is VerificationStatus.PASS
+                    elif result.status is VerificationStatus.UNAVAILABLE:
+                        await asyncio.to_thread(
+                            self._store.transition_span,
+                            job_id,
+                            span.span_id,
+                            SpanState.FLAGGED,
+                            metrics=metrics,
+                        )
+                        verdict = False
+                    else:
+                        store_verdict = {
+                            VerificationStatus.PASS: VerificationVerdict.PASS,
+                            VerificationStatus.BORDERLINE: VerificationVerdict.BORDERLINE,
+                            VerificationStatus.FAIL: VerificationVerdict.FAIL,
+                        }[result.status]
+                        await asyncio.to_thread(
+                            self._store.record_verification,
+                            job_id,
+                            span.span_id,
+                            store_verdict,
+                            metrics,
+                            max_retries=0,
+                        )
+                        verdict = result.status is VerificationStatus.PASS
+                    progress = {
+                        "span_id": span.span_id,
+                        "start_frame": span.start_frame,
+                        "end_frame": span.end_frame,
+                        "status": result.status.value,
+                        "thresholds_calibrated": result.thresholds_calibrated,
+                        "completed_spans": len(saved),
+                        "total_spans": len(active_spans),
+                    }
+                    await asyncio.to_thread(
+                        self._store.checkpoint_stage,
+                        job_id,
+                        Stage.VERIFY,
+                        attempt,
+                        {"checkpoint_version": 1, "completed_spans": len(saved), "total_spans": len(active_spans), "results": saved},
+                        emit_event=False,
+                    )
+                    await asyncio.to_thread(self._store.append_event, job_id, EventType.VERIFICATION_RESULT, progress)
+                    if not verdict:
+                        raise ValueError(f"Stage 3 did not pass for span {span.span_id}")
+
+            expected_indices = sorted(
+                index
+                for result in verified
+                for index in range(result.start_frame, result.end_frame + 1)
+            )
+            replacement_indices = list(replacements.frame_indices) if replacements is not None else []
+            if expected_indices != replacement_indices:
+                if active_spans or replacement_indices:
+                    raise ValueError("verified frame coverage does not match restored-frame artifacts")
+            payload = {
+                "checkpoint_version": 1,
+                "complete": True,
+                "span_count": len(active_spans),
+                "verified_span_count": len(verified),
+                "verified_frame_count": sum(result.frame_count for result in verified),
+                "source_sha256": source_digest,
+                "thresholds_calibrated": all(result.thresholds_calibrated for result in verified),
+                "results": [self._verification_json(result) for result in verified],
+            }
+            await asyncio.to_thread(self._store.finish_stage, job_id, Stage.VERIFY, attempt, StageRunState.COMPLETED, payload)
+        except (PipelineStagePaused,):
+            return
+        except PipelineStageCancelled:
+            await self._finish_pipeline_cancel(job_id, Stage.VERIFY, attempt, "verification_cancelled")
+            return
+        except Exception as exc:
+            logger.warning("Verification stage failed for job %s (%s)", job_id, type(exc).__name__)
+            await self._fail_pipeline_stage(job_id, Stage.VERIFY, "verification_failed", attempt)
+            return
+        finally:
+            cancel_event.set()
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+        await self._advance_after_verify(job_id)
+
+    def _raise_pipeline_control(self, job_id: str, cancel_event: threading.Event) -> None:
+        if not cancel_event.is_set():
+            return
+        snapshot = self._store.get_job(job_id)
+        if snapshot.state is JobState.PAUSED or snapshot.requested_action == "pause":
+            raise PipelineStagePaused("pipeline stage paused at a safe boundary")
+        raise PipelineStageCancelled("pipeline stage cancelled at a safe boundary")
+
+    async def _advance_after_verify(self, job_id: str) -> None:
+        snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+        if snapshot.state is JobState.VERIFYING:
+            await asyncio.to_thread(
+                self._store.transition_job,
+                job_id,
+                JobState.ASSEMBLING,
+                reason="verification_completed",
+            )
+
+    async def _run_assemble_stage(self, job_id: str) -> None:
+        snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+        if snapshot.state is not JobState.ASSEMBLING:
+            return
+        attempt = 1
+        try:
+            stage = await asyncio.to_thread(self._store.start_stage, job_id, Stage.ASSEMBLE, attempt)
+        except Exception as exc:
+            logger.warning("Assembly stage could not start for job %s (%s)", job_id, type(exc).__name__)
+            await self._fail_pipeline_stage(job_id, Stage.ASSEMBLE, "assembly_stage_start_failed", attempt)
+            return
+        if stage.state is StageRunState.COMPLETED:
+            await asyncio.to_thread(self._store.transition_job, job_id, JobState.COMPLETED, reason="assembly_completed")
+            self._release_replacement_store(job_id)
+            return
+        if stage.state is StageRunState.FAILED:
+            await self._fail_pipeline_stage(job_id, Stage.ASSEMBLE, "assembly_stage_previously_failed", attempt)
+            return
+        if stage.state is StageRunState.PAUSED:
+            return
+
+        request = snapshot.request
+        source_path = request.get("input") if isinstance(request, dict) else None
+        settings = request.get("settings") if isinstance(request, dict) else None
+        verify_checkpoint = await asyncio.to_thread(self._store.latest_checkpoint, job_id, Stage.VERIFY)
+        if not isinstance(source_path, str) or not isinstance(settings, dict) or not isinstance(verify_checkpoint, dict) or verify_checkpoint.get("complete") is not True:
+            await self._fail_pipeline_stage(job_id, Stage.ASSEMBLE, "verified_restore_required", attempt)
+            return
+
+        cancel_event = threading.Event()
+        monitor = asyncio.create_task(
+            self._watch_restore_controls(job_id, cancel_event),
+            name=f"nirmal-assemble-controls-{job_id}",
+        )
+        try:
+            manifest = await asyncio.to_thread(self._store.get_spans, job_id)
+            needs_replacements = any(
+                span.kind is not SpanKind.CLEAN_PASSTHROUGH
+                and span.state is SpanState.VERIFIED
+                for span in manifest.spans
+            )
+            replacements = (
+                await asyncio.to_thread(self._replacement_store_for_job, snapshot)
+                if needs_replacements
+                else None
+            )
+            output_path = snapshot.output_path
+            if replacements is not None and replacements.frame_indices:
+                from nirmal.muxer.verified import assemble_verified_output
+
+                results = tuple(_verification_result_from_json(item) for item in verify_checkpoint.get("results", []))
+                codec_names = {"h264": "libx264", "hevc": "libx265", "av1": "libsvtav1"}
+                codec_options = {
+                    "h264": (("preset", "medium"), ("crf", "16")),
+                    "hevc": (("preset", "medium"), ("crf", "18")),
+                    "av1": (("preset", "8"), ("crf", "24")),
+                }
+                codec_id = str(settings.get("output_codec", "h264"))
+                if codec_id not in codec_names:
+                    raise ValueError("requested output codec is unsupported")
+                clean_ranges = tuple(
+                    (span.start_frame, span.end_frame)
+                    for span in (await asyncio.to_thread(self._store.get_spans, job_id)).spans
+                    if span.kind is SpanKind.CLEAN_PASSTHROUGH or span.state is SpanState.DISABLED
+                )
+                config = FrameMuxConfig(
+                    video_codec=codec_names[codec_id],
+                    codec_options=codec_options[codec_id],
+                    overwrite=False,
+                    preserve_audio=True,
+                    preserve_subtitles=True,
+                    preserve_metadata=True,
+                    expected_clean_ranges=clean_ranges,
+                )
+                result = await asyncio.to_thread(
+                    assemble_verified_output,
+                    source_path,
+                    output_path,
+                    replacements,
+                    results,
+                    source_sha256=verify_checkpoint.get("source_sha256"),
+                    config=config,
+                    cancel_event=cancel_event,
+                    progress_callback=lambda total, replaced: self._store.append_event(
+                        job_id,
+                        EventType.ASSEMBLY_PROGRESS,
+                        {"total_video_frames": total, "replaced_frame_count": replaced},
+                    ),
+                )
+                if not result.ok:
+                    if result.status is FrameMuxStatus.CANCELLED:
+                        self._raise_pipeline_control(job_id, cancel_event)
+                    raise RuntimeError(result.error_code or "frame_mux_failed")
+                assembly_payload = {
+                    "checkpoint_version": 1,
+                    "complete": True,
+                    "strategy": "frame_replacement_reencode",
+                    "output_path": result.output_path,
+                    "total_video_frames": result.total_video_frames,
+                    "replaced_frame_count": result.replaced_frame_count,
+                    "passthrough_frame_count": result.passthrough_frame_count,
+                    "video_reencoded": result.video_reencoded,
+                    "clean_passthrough_packet_copied": result.clean_passthrough_packet_copied,
+                    "timeline_verified": result.timeline_verified,
+                    "audio_streams_copied": result.audio_streams_copied,
+                    "subtitle_streams_copied": result.subtitle_streams_copied,
+                }
+            else:
+                assembly_payload = await asyncio.to_thread(
+                    self._copy_clean_source,
+                    source_path,
+                    output_path,
+                    verify_checkpoint.get("source_sha256"),
+                )
+            current = await asyncio.to_thread(self._store.get_job, job_id)
+            if current.state is JobState.PAUSED:
+                return
+            if current.state is JobState.CANCELLING:
+                await self._finish_pipeline_cancel(job_id, Stage.ASSEMBLE, attempt, "assembly_cancelled")
+                return
+            await asyncio.to_thread(self._store.finish_stage, job_id, Stage.ASSEMBLE, attempt, StageRunState.COMPLETED, assembly_payload)
+            await asyncio.to_thread(self._store.transition_job, job_id, JobState.COMPLETED, reason="assembly_completed")
+            self._release_replacement_store(job_id)
+        except PipelineStagePaused:
+            return
+        except PipelineStageCancelled:
+            await self._finish_pipeline_cancel(job_id, Stage.ASSEMBLE, attempt, "assembly_cancelled")
+        except Exception as exc:
+            logger.warning("Assembly stage failed for job %s (%s)", job_id, type(exc).__name__)
+            await self._fail_pipeline_stage(job_id, Stage.ASSEMBLE, "assembly_failed", attempt)
+        finally:
+            cancel_event.set()
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+
+    @staticmethod
+    def _copy_clean_source(source_path: str, output_path: str, expected_sha256: Any) -> dict[str, Any]:
+        if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+            raise ValueError("Stage 3 source identity is missing or malformed")
+        source = Path(source_path).resolve(strict=True)
+        output = Path(output_path).resolve(strict=False)
+        if source == output:
+            raise ValueError("source and output paths must differ")
+        if output.exists():
+            raise FileExistsError("output file already exists")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        partial = output.with_name(f".{output.name}.{os.urandom(8).hex()}.partial")
+        digest = hashlib.sha256()
+        try:
+            with source.open("rb") as reader, partial.open("xb") as writer:
+                while chunk := reader.read(1024 * 1024):
+                    writer.write(chunk)
+                    digest.update(chunk)
+                writer.flush()
+                os.fsync(writer.fileno())
+            if partial.stat().st_size != source.stat().st_size:
+                raise IOError("clean passthrough copy size changed")
+            if digest.hexdigest() != expected_sha256:
+                raise IOError("source media changed after Stage 3 verification")
+            os.link(partial, output)
+            return {
+                "checkpoint_version": 1,
+                "complete": True,
+                "strategy": "bit_exact_clean_passthrough_copy",
+                "output_path": str(output),
+                "output_sha256": digest.hexdigest(),
+                "video_reencoded": False,
+                "clean_passthrough_packet_copied": True,
+                "timeline_verified": True,
+                "replaced_frame_count": 0,
+            }
+        finally:
+            partial.unlink(missing_ok=True)
+
+    async def _finish_pipeline_cancel(self, job_id: str, stage: Stage, attempt: int, code: str) -> None:
+        snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+        if snapshot.state is JobState.CANCELLING:
+            try:
+                await asyncio.to_thread(
+                    self._store.finish_stage,
+                    job_id,
+                    stage,
+                    attempt,
+                    StageRunState.FAILED,
+                    error={"code": code, "message": "The pipeline stage was cancelled by the user.", "retryable": False, "details": {}},
+                )
+            except Exception:
+                logger.debug("Could not finalize cancelled %s stage for job %s", stage.value, job_id)
+            await asyncio.to_thread(self._store.finish_cancel, job_id)
+
+    async def _fail_pipeline_stage(self, job_id: str, stage: Stage, code: str, attempt: int) -> None:
+        snapshot = await asyncio.to_thread(self._store.get_job, job_id)
+        if snapshot.state is JobState.CANCELLING:
+            await asyncio.to_thread(self._store.finish_cancel, job_id)
+            return
+        if snapshot.state is JobState.PAUSED:
+            return
+        message = {
+            Stage.VERIFY: "One or more restored spans did not pass the Stage 3 verification gate.",
+            Stage.ASSEMBLE: "The verified output could not be assembled and validated.",
+        }[stage]
+        try:
+            stage_record = await asyncio.to_thread(self._store.start_stage, job_id, stage, attempt)
+            if stage_record.state not in {StageRunState.COMPLETED, StageRunState.FAILED, StageRunState.PAUSED}:
+                await asyncio.to_thread(
+                    self._store.finish_stage,
+                    job_id,
+                    stage,
+                    attempt,
+                    StageRunState.FAILED,
+                    error={"code": code, "message": message, "retryable": False, "details": {}},
+                )
+        except Exception:
+            logger.debug("Could not finalize failed %s stage for job %s", stage.value, job_id)
+        if snapshot.state in {JobState.RESTORING, JobState.VERIFYING, JobState.ASSEMBLING}:
+            await asyncio.to_thread(
+                self._store.fail_job,
+                job_id,
+                {"code": code, "message": message, "retryable": False, "details": {}},
+            )
+
     async def _advance_after_restore(self, job_id: str) -> None:
         snapshot = await asyncio.to_thread(self._store.get_job, job_id)
         if snapshot.state is JobState.RESTORING:
-            # Stage 3 is intentionally a separate gate. Until a verifier is wired,
-            # this is the truthful next state and no output is published here.
+            # Stage 3 remains an independent durable quality gate before assembly.
             await asyncio.to_thread(
                 self._store.transition_job,
                 job_id,

@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from math import isfinite
+import re
 from typing import Any, Iterable, Protocol, Sequence
 
 from nirmal.core.models import SpanROI, VerificationSettings
@@ -66,6 +67,12 @@ class VerificationResult:
     frame_count: int
     retry: RetryRecommendation
     thresholds_calibrated: bool = False
+    start_frame: int = 0
+    source_sha256: str | None = None
+
+    @property
+    def end_frame(self) -> int:
+        return self.start_frame + self.frame_count - 1
 
 
 class ResidualBlockDetector(Protocol):
@@ -95,6 +102,7 @@ def verify_frame_pairs(
     detector: ResidualBlockDetector | None = None,
     rois: Sequence[SpanROI] = (),
     start_frame: int = 0,
+    source_sha256: str | None = None,
     retries_used: int = 0,
     settings: VerificationSettings | None = None,
 ) -> VerificationResult:
@@ -116,6 +124,10 @@ def verify_frame_pairs(
         raise ValueError("start_frame must be a non-negative integer")
     if isinstance(retries_used, bool) or not isinstance(retries_used, int) or retries_used < 0:
         raise ValueError("retries_used must be a non-negative integer")
+    if source_sha256 is not None:
+        if not isinstance(source_sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", source_sha256):
+            raise ValueError("source_sha256 must be a 64-character hexadecimal digest")
+        source_sha256 = source_sha256.lower()
     settings = settings or VerificationSettings()
     if not isinstance(settings, VerificationSettings):
         raise TypeError("settings must be VerificationSettings")
@@ -290,6 +302,8 @@ def verify_frame_pairs(
         frame_count=frame_count,
         retry=retry,
         thresholds_calibrated=False,
+        start_frame=start_frame,
+        source_sha256=source_sha256,
     )
 
 
