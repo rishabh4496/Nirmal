@@ -486,7 +486,14 @@ def _make_record(model: ModelSpec, artifact: ArtifactSpec, path: Path, observed:
         expected_bytes=artifact.expected_bytes,
         observed_bytes=observed,
         sha256=digest,
-        license_id=artifact.license.license_id if artifact_license_is_verified(artifact.license) else None,
+        # A local record can claim the registry license only after this exact
+        # file matched its pinned size/hash. The expected-artifact descriptor
+        # remains the place to expose license terms before local verification.
+        license_id=(
+            artifact.license.license_id
+            if state == "verified" and artifact_license_is_verified(artifact.license)
+            else None
+        ),
         verification_state=cast(Literal["verified", "unverified", "mismatch", "missing"], state),
         verified_at=_at_now() if state == "verified" else None,
     )

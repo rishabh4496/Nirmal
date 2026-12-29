@@ -161,6 +161,57 @@ def test_weight_import_requires_complete_byte_and_license_evidence(tmp_path, mon
         assert record.license_id is None
 
 
+@pytest.mark.parametrize(
+    ("source_bytes", "scan_sizes", "expected_state"),
+    [
+        (None, False, "missing"),
+        (b"wrong-size", False, "mismatch"),
+        (b"xyz", False, "mismatch"),
+        (b"abc", True, "unverified"),
+    ],
+)
+def test_unverified_local_artifact_records_do_not_claim_registry_license(
+    tmp_path, monkeypatch, source_bytes, scan_sizes, expected_state
+):
+    path = tmp_path / "artifact.bin"
+    if source_bytes is not None:
+        path.write_bytes(source_bytes)
+    artifact = ArtifactSpec(
+        "artifact.bin",
+        "artifact.bin",
+        expected_bytes=3,
+        sha256=hashlib.sha256(b"abc").hexdigest(),
+        license=ArtifactLicense("gpl-3.0-only", "GPL-3.0-only", "verified", "checked fixture evidence"),
+    )
+    model = ModelSpec("fixture", "Fixture", "v1", None, (artifact,), "test fixture")
+    monkeypatch.setattr(app_module, "REGISTRY", (model,))
+
+    records = app_module._scan_root_sizes(tmp_path) if scan_sizes else app_module._scan_root_for_import(tmp_path, threading.Event())
+
+    (record,) = records
+    assert record.verification_state == expected_state
+    assert record.license_id is None
+
+
+def test_exactly_verified_local_artifact_may_claim_registry_license(tmp_path, monkeypatch):
+    path = tmp_path / "artifact.bin"
+    path.write_bytes(b"abc")
+    artifact = ArtifactSpec(
+        "artifact.bin",
+        "artifact.bin",
+        expected_bytes=3,
+        sha256=hashlib.sha256(b"abc").hexdigest(),
+        license=ArtifactLicense("gpl-3.0-only", "GPL-3.0-only", "verified", "checked fixture evidence"),
+    )
+    model = ModelSpec("fixture", "Fixture", "v1", None, (artifact,), "test fixture")
+    monkeypatch.setattr(app_module, "REGISTRY", (model,))
+
+    (record,) = app_module._scan_root_for_import(tmp_path, threading.Event())
+
+    assert record.verification_state == "verified"
+    assert record.license_id == "gpl-3.0-only"
+
+
 def test_model_descriptor_does_not_promote_placeholder_license_fields():
     placeholder = ArtifactLicense(" unknown ", "Fixture License", "verified", "fixture evidence")
     model = ModelSpec(
