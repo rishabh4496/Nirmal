@@ -10,6 +10,16 @@ import {
   type ApiV2SubscriptionState,
 } from '../src/components/upscale/v2StreamContract.ts'
 import type { ApiV2Error } from '../src/components/upscale/types.ts'
+import {
+  applyApiV2EventToBatches,
+  createBatchViewFromCreateResponse,
+} from '../src/components/upscale/v2QueueState.ts'
+import {
+  createUpscaleApiV2Client,
+  type WsV2CloseEventLike,
+  type WsV2MessageEventLike,
+  type WsV2SocketLike,
+} from '../src/lib/upscaleApiV2.ts'
 
 const AT = '2026-12-29T08:00:00.000Z'
 const BATCH_A = '11111111-1111-4111-8111-111111111111'
@@ -215,5 +225,172 @@ describe('v2StreamContract', () => {
     assert.deepEqual(sub.getCursors?.(), { [BATCH_A]: 1 })
     sub.close()
     assert.equal(receivedStatuses.at(-1), 'closed')
+  })
+
+  it('accepts createUpscaleApiV2Client directly as ApiV2EventsSubscriber without adapters', () => {
+    const token = 'studio-integration-secret-token-42'
+    const sockets: Array<{
+      url: string
+      sent: string[]
+      listeners: Map<string, Set<(...args: unknown[]) => void>>
+      emit(type: string, arg?: unknown): void
+    }> = []
+
+    class TestSocket implements WsV2SocketLike {
+      readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>()
+      readonly sent: string[] = []
+      readonly url: string
+
+      constructor(url: string) {
+        this.url = url
+        sockets.push(this)
+      }
+
+      addEventListener(type: 'open', listener: () => void): void
+      addEventListener(type: 'message', listener: (event: WsV2MessageEventLike) => void): void
+      addEventListener(type: 'error', listener: () => void): void
+      addEventListener(type: 'close', listener: (event: WsV2CloseEventLike) => void): void
+      addEventListener(type: string, listener: (...args: unknown[]) => void): void {
+        const set = this.listeners.get(type) ?? new Set()
+        set.add(listener)
+        this.listeners.set(type, set)
+      }
+
+      removeEventListener(type: 'open', listener: () => void): void
+      removeEventListener(type: 'message', listener: (event: WsV2MessageEventLike) => void): void
+      removeEventListener(type: 'error', listener: () => void): void
+      removeEventListener(type: 'close', listener: (event: WsV2CloseEventLike) => void): void
+      removeEventListener(type: string, listener: (...args: unknown[]) => void): void {
+        this.listeners.get(type)?.delete(listener)
+      }
+
+      send(data: string): void {
+        this.sent.push(data)
+      }
+
+      close(): void {}
+
+      emit(type: string, arg?: unknown): void {
+        for (const fn of Array.from(this.listeners.get(type) ?? [])) {
+          fn(arg)
+        }
+      }
+    }
+
+    // Disconnected client must never open a WebSocket or report connected.
+    const disconnected: ApiV2EventsSubscriber = createUpscaleApiV2Client({
+      baseUrl: null,
+      token: null,
+      webSocketImpl: TestSocket,
+    })
+    const disconnectedStatuses: ApiV2SubscriptionState[] = []
+    const disconnectedErrors: ApiV2Error[] = []
+    const disconnectedSub = disconnected.subscribeEvents({
+      batchIds: [BATCH_A],
+      onEvent: () => {
+        throw new Error('Disconnected client must not emit events')
+      },
+      onStatus: (status) => {
+        disconnectedStatuses.push(status)
+      },
+      onError: (error) => {
+        disconnectedErrors.push(error)
+      },
+    })
+    assert.equal(sockets.length, 0)
+    assert.deepEqual(disconnectedStatuses, ['failed'])
+    assert.equal(disconnectedErrors.length, 1)
+    assert.equal(disconnectedErrors[0]?.code, 'engine_not_available')
+    disconnectedSub.close()
+
+    // Connected client passes directly into ApiV2EventsSubscriber, sends auth frame only,
+    // never puts the bearer token in URLs/messages/errors, and drives v2QueueState updates.
+    const subscriber: ApiV2EventsSubscriber = createUpscaleApiV2Client({
+      baseUrl: 'http://127.0.0.1:49152',
+      token,
+      webSocketImpl: TestSocket,
+    })
+    let batches = {
+      [BATCH_A]: createBatchViewFromCreateResponse({
+        batch_id: BATCH_A,
+        state: 'queued',
+        accepted_count: 1,
+        rejected_count: 0,
+        items: [{ input: 'C:\\in\\clip.mkv', job_id: JOB_1, state: 'queued', error: null }],
+      }, { outputRoot: 'C:\\out', mode: 'upscale_only' }),
+    }
+    const statusMessages: string[] = []
+    const statuses: ApiV2SubscriptionState[] = []
+    const errors: ApiV2Error[] = []
+    const sub = subscriber.subscribeEvents({
+      batchIds: [BATCH_A],
+      afterSeqByBatch: { [BATCH_A]: 0 },
+      onEvent: (event) => {
+        batches = applyApiV2EventToBatches(batches, event)
+      },
+      onStatus: (status, message) => {
+        statuses.push(status)
+        statusMessages.push(message)
+      },
+      onError: (error) => {
+        errors.push(error)
+      },
+    })
+    assert.equal(sockets.length, 1)
+    const socket = sockets[0]!
+    assert.equal(socket.url, 'ws://127.0.0.1:49152/api/v2/events')
+    assert.equal(socket.url.includes(token), false)
+
+    socket.emit('open')
+    assert.deepEqual(JSON.parse(socket.sent[0]!), {
+      type: 'auth',
+      protocol_version: 2,
+      token,
+    })
+    socket.emit('message', { data: JSON.stringify({ type: 'auth.ok', session_id: 'sess-1' }) })
+    assert.deepEqual(JSON.parse(socket.sent[1]!), {
+      type: 'subscribe',
+      batch_ids: [BATCH_A],
+      after_seq: 0,
+    })
+    socket.emit('message', {
+      data: JSON.stringify({
+        protocol_version: 2,
+        batch_id: BATCH_A,
+        job_id: JOB_1,
+        seq: 1,
+        batch_seq: 1,
+        job_seq: 1,
+        at: AT,
+        type: 'upscale.progress',
+        data: {
+          job_id: JOB_1,
+          model_id: 'model-a',
+          current_frame: 12,
+          completed_windows: 2,
+          total_windows: 4,
+          effective_resolution: '1920x1080',
+          effective_device: 'cuda:0',
+        },
+      }),
+    })
+    socket.emit('message', {
+      data: JSON.stringify({
+        protocol_version: 2,
+        type: 'error',
+        error: { code: 'request_failed', message: `Rejected ${token}` },
+      }),
+    })
+
+    assert.deepEqual(statuses, ['connecting', 'authenticating', 'connected'])
+    assert.equal(batches[BATCH_A]?.event_cursor, 1)
+    assert.equal(batches[BATCH_A]?.items[0]?.progress?.current_frame, 12)
+    assert.equal(batches[BATCH_A]?.items[0]?.progress?.completed_windows, 2)
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0]?.message.includes(token), false)
+    assert.equal(errors[0]?.message, 'Rejected [redacted]')
+    assert.equal(statusMessages.some((msg) => msg.includes(token)), false)
+    sub.close()
+    assert.equal(statuses.at(-1), 'closed')
   })
 })

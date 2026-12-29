@@ -747,7 +747,11 @@ export function BatchQueuePanel({
                       ? 'Stream error'
                       : streamStatus.state === 'unconfigured'
                         ? 'Stream client pending'
-                        : 'Stream idle'}
+                        : streamStatus.state === 'closed'
+                          ? 'Stream closed'
+                          : !backendAvailability.connected && streamStatus.state === 'idle'
+                            ? 'Stream disconnected'
+                            : 'Stream idle'}
             </span>
           )}
           <span className={`nirmal-upscale-connection ${backendAvailability.connected ? 'nirmal-upscale-connection-online' : ''}`}>

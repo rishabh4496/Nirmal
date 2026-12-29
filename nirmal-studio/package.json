@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
+    "test": "node --test tests/upscaleApiV2.test.ts tests/v2QueueState.test.ts tests/outputPathValidation.test.ts tests/v2StreamContract.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },

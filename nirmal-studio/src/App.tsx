@@ -134,10 +134,8 @@ export default function App({
   const [batchOrder, setBatchOrder] = useState<string[]>([])
   const [pendingControlIds, setPendingControlIds] = useState<ReadonlySet<string>>(() => new Set())
   const [streamStatus, setStreamStatus] = useState<StreamStatusView>({
-    state: apiV2EventsSubscriber ? 'idle' : 'unconfigured',
-    message: apiV2EventsSubscriber
-      ? 'Event stream client connected; waiting for an accepted batch.'
-      : 'API v2 event stream client pending integration (NIR-003).',
+    state: 'idle',
+    message: 'Core API v2 is not connected; live event stream is inactive.',
   })
 
   const apiV2Client = useMemo<UpscaleApiV2Client | null>(() => (
@@ -148,6 +146,7 @@ export default function App({
       })
       : null
   ), [connection.connected, connection.port, connection.sessionToken])
+  const activeEventsSubscriber = apiV2EventsSubscriber ?? apiV2Client
 
   const apiV2ClientRef = useRef<UpscaleApiV2Client | null>(null)
   apiV2ClientRef.current = apiV2Client
@@ -286,16 +285,27 @@ export default function App({
 
   // WebSocket subscription effect: independent of `hasActiveBatches` so active/idle transitions never reconnect.
   useEffect(() => {
-    if (!apiV2Client || batchIdsKey.length === 0) {
+    if (!apiV2Client) {
       setStreamStatus({
-        state: apiV2EventsSubscriber ? 'idle' : 'unconfigured',
-        message: apiV2EventsSubscriber
-          ? 'Event stream client connected; waiting for an accepted batch.'
-          : 'API v2 event stream client pending integration (NIR-003).',
+        state: 'idle',
+        message: 'Core API v2 is not connected; live event stream is inactive.',
       })
       return
     }
-    if (!apiV2EventsSubscriber) return
+    if (!activeEventsSubscriber) {
+      setStreamStatus({
+        state: 'unconfigured',
+        message: 'API v2 event stream client is unavailable.',
+      })
+      return
+    }
+    if (batchIdsKey.length === 0) {
+      setStreamStatus({
+        state: 'idle',
+        message: 'API v2 event stream ready; waiting for an accepted batch.',
+      })
+      return
+    }
 
     const activeBatchIds = batchIdsKey.split(',').filter(Boolean)
     const afterSeqByBatch: Record<string, number> = {}
@@ -306,7 +316,7 @@ export default function App({
       state: 'connecting',
       message: `Subscribing to live events for ${activeBatchIds.length} batch${activeBatchIds.length === 1 ? '' : 'es'}…`,
     })
-    const handle = apiV2EventsSubscriber.subscribeEvents({
+    const handle = activeEventsSubscriber.subscribeEvents({
       batchIds: activeBatchIds,
       afterSeqByBatch,
       onEvent: (event) => {
@@ -332,25 +342,28 @@ export default function App({
       },
       onInvalidEvent: (info) => {
         const reason = sessionTokenRef.current ? redactTokenText(info.reason, sessionTokenRef.current) : info.reason
+        const eventType = info.eventType && sessionTokenRef.current
+          ? redactTokenText(info.eventType, sessionTokenRef.current)
+          : info.eventType
         setStreamStatus((current) => ({
           state: current.state,
-          message: `Ignored invalid event${info.eventType ? ` (${info.eventType})` : ''}: ${reason}`,
+          message: `Ignored invalid event${eventType ? ` (${eventType})` : ''}: ${reason}`,
         }))
       },
     })
     return () => {
       handle.close()
     }
-  }, [apiV2Client, apiV2EventsSubscriber, batchIdsKey])
+  }, [activeEventsSubscriber, apiV2Client, batchIdsKey])
 
   // HTTP snapshot polling fallback effect: only runs when no live WS subscriber is configured.
   useEffect(() => {
-    if (apiV2EventsSubscriber || !apiV2Client || batchIdsKey.length === 0) return
+    if (activeEventsSubscriber || !apiV2Client || batchIdsKey.length === 0) return
 
     if (!hasActiveBatches) {
       setStreamStatus({
         state: 'idle',
-        message: 'Event stream client pending integration (NIR-003). No active jobs require snapshot refresh.',
+        message: 'API v2 event stream unavailable. No active jobs require snapshot refresh.',
       })
       return
     }
@@ -358,7 +371,7 @@ export default function App({
     const activeBatchIds = batchIdsKey.split(',').filter(Boolean)
     setStreamStatus({
       state: 'polling',
-      message: 'Event stream client pending integration (NIR-003); refreshing HTTP snapshots every 3s while work is active.',
+      message: 'API v2 event stream unavailable; refreshing HTTP snapshots every 3s while work is active.',
     })
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return
@@ -372,7 +385,7 @@ export default function App({
     return () => {
       window.clearInterval(timer)
     }
-  }, [apiV2Client, apiV2EventsSubscriber, batchIdsKey, hasActiveBatches, refreshBatchAndJobs])
+  }, [activeEventsSubscriber, apiV2Client, batchIdsKey, hasActiveBatches, refreshBatchAndJobs])
 
   useEffect(() => {
     if (!activeJobId || !connection.connected) return
@@ -520,8 +533,9 @@ export default function App({
           output: outputSettings,
         })
         if (!result.ok) {
-          setUpscaleSubmitError(result.error)
-          setUpscaleIntakeMessage(`Batch was not accepted: ${result.error.message}`)
+          const safeError = redactApiError(result.error, sessionTokenRef.current)
+          setUpscaleSubmitError(safeError)
+          setUpscaleIntakeMessage(`Batch was not accepted: ${safeError.message}`)
           return
         }
         const { batch_id, state, accepted_count, rejected_count } = result.data
@@ -549,8 +563,9 @@ export default function App({
         output: outputSettings,
       })
       if (!result.ok) {
-        setUpscaleSubmitError(result.error)
-        setUpscaleIntakeMessage(`Single job was not accepted: ${result.error.message}`)
+        const safeError = redactApiError(result.error, sessionTokenRef.current)
+        setUpscaleSubmitError(safeError)
+        setUpscaleIntakeMessage(`Single job was not accepted: ${safeError.message}`)
         return
       }
       const { batch_id, job_id, state } = result.data
@@ -595,7 +610,7 @@ export default function App({
           ? await apiV2Client.resumeBatch(batchId)
           : await apiV2Client.stopBatch(batchId)
       if (!result.ok) {
-        setUpscaleActionError(result.error)
+        setUpscaleActionError(redactApiError(result.error, sessionTokenRef.current))
         return
       }
       if (apiV2ClientRef.current !== apiV2Client) return
