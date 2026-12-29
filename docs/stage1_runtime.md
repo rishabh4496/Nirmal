@@ -53,7 +53,8 @@ Installed and observed versions:
   The real HTTP/WebSocket server and SQLite persistence were exercised; no media job
   was submitted to the Stage 1 scanner. The v2 health API truthfully reported
   `processing_workers_ready: false`; the smoke also checked Kiyo LTX's unverified
-  artifact license state and the exact `GPL-3.0-only` labels for Kiyo v4 and RF-DETR.
+  artifact license state. Its earlier `GPL-3.0-only` labels for Kiyo v4 and RF-DETR
+  were superseded by the NIR-019 per-artifact review below.
 - `python -m pytest tests -q`: **18 passed, 0 failed**. One existing
   `StarletteDeprecationWarning` recommends `httpx2` for `TestClient`.
 - The smoke test uses a placeholder input and no inference. It does not verify model
@@ -98,9 +99,14 @@ Installed and observed versions:
   stages.
 - Keep the Kukkiri model import read-only. Kukkiri documentation describes the Kiyo LTX model as
   using the LTX-2.x Community License, but Nirmal lacks checked-in artifact-specific license proof
-  for the pinned hashes. The registry therefore exposes these artifact license records as unverified.
-  This does not verify an inference engine or make the model runnable in Nirmal; its LTX packages
-  remain excluded pending provenance checks below.
+  for the pinned hashes. NIR-019 also found that Kiyo v4 and Kiyo LTX share exact artifact hashes,
+  including `detector.safetensors`, while the local docs make only model-level license statements.
+  The registry keeps exact size/SHA-256 pins but exposes Kiyo v4, Kiyo LTX, and RF-DETR artifact
+  licenses as unverified. The missing evidence is an artifact-scoped source/revision and license
+  grant or notice tied to each hash. TensorRT `.engine` and `.ep` caches have no registry content
+  pin or build record tying output bytes to input artifact hashes and TensorRT identity, so they
+  remain unverified too. This does not verify an inference engine or make a model runnable in Nirmal;
+  LTX packages remain excluded pending provenance checks below.
 - Add automatic discovery of configured Kukkiri roots at startup. The current
   service accepts explicit roots and an import request; no default F: path is
   hard-coded or auto-discovered.
