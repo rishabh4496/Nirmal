@@ -163,7 +163,7 @@ def test_v1_database_migrates_additively_without_changing_v1_rows(tmp_path, monk
     before = _v1_checksum(database)
 
     with JobStore(database) as store:
-        assert store._require_connection().execute("PRAGMA user_version").fetchone()[0] == 2
+        assert store._require_connection().execute("PRAGMA user_version").fetchone()[0] == schema.SCHEMA_VERSION
         assert store.get_job(JOB_ID).job_id == JOB_ID
         assert [stage.stage.value for stage in store.get_job(JOB_ID).stage_runs] == ["scan"]
         assert store._require_connection().execute("SELECT stage FROM stage_runs WHERE job_id=?", (JOB_ID,)).fetchone()[0] == "scan"
@@ -204,3 +204,41 @@ def test_v1_to_v2_migration_failure_rolls_back_all_ddl_and_version(tmp_path, mon
     assert connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration_probe'").fetchone() is None
     connection.close()
     assert _v1_checksum(database) == before
+
+
+def test_v2_database_migrates_to_v3_allowing_no_work_without_losing_rows(tmp_path):
+    database = tmp_path / "v2-existing.sqlite3"
+    _seed_v1(database)
+    connection = sqlite3.connect(database, isolation_level=None)
+    connection.execute("PRAGMA foreign_keys=ON")
+    schema.migrate_v1_to_v2(connection)
+    batch_id = "00000000-0000-4000-8000-000000000010"
+    job_id = "00000000-0000-4000-8000-000000000011"
+    connection.execute(
+        "INSERT INTO v2_batches(batch_id,created_at,settings_revision,settings_json,output_json,sources_json,expansion_json,manifest_json,counts_json,state) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (batch_id, CREATED, 1, "{}", "{}", "[]", "{}", "[]", "{}", "queued"),
+    )
+    connection.execute(
+        "INSERT INTO v2_jobs(job_id,batch_id,item_ordinal,created_at,updated_at,state,stage,request_json,input_path,output_path,segment_plan_json) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (job_id, batch_id, 0, CREATED, CREATED, "queued", None, "{}", "C:\\in.mkv", "C:\\out.mkv", "[]"),
+    )
+    connection.execute(
+        "INSERT INTO v2_events(batch_id,job_id,batch_seq,job_seq,at,type,payload_json) VALUES(?,?,?,?,?,?,?)",
+        (batch_id, job_id, 1, 1, CREATED, "batch.snapshot", "{}"),
+    )
+    assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 2
+    connection.close()
+
+    with JobStore(database) as store:
+        assert store._require_connection().execute("PRAGMA user_version").fetchone()[0] == 3
+        assert store.get_v2_batch(batch_id)["state"] == "queued"
+        assert store.get_v2_job(job_id)["job_id"] == job_id
+        assert len(store.v2_events_after(batch_id, 0)) == 1
+        no_work = store.create_v2_batch(
+            "00000000-0000-4000-8000-000000000012",
+            {"mode": "subtitle_only", "sources": [], "output": {}},
+            [{"input": "C:\\skipped.mkv", "size_bytes": 1, "mtime_ns": 1, "state": "skipped", "job_id": None, "error": None, "reason": "subtitle_stream_present"}],
+        )
+        assert no_work["state"] == "no_work"

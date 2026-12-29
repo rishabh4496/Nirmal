@@ -39,7 +39,11 @@ Install the optional dependencies with `uv sync --project nirmal-core --extra
 subtitle`. The pinned source revision includes the upstream PyAV 19 fix: it
 passes `metadata_errors` to `av.open()` only on older PyAV versions. A focused
 regression test invokes faster-whisper's real audio decoder on a generated WAV
-without loading model weights. CPU uses CTranslate2's default compute type. An explicit `device="cuda"`
+without loading model weights, and a pytest case checks that the installed
+faster-whisper comes from the pinned git commit with `av` 19.1.0. Readiness
+also reports `runtime_source_mismatch` for any other faster-whisper install,
+including the PyPI 1.2.1 release, because that release cannot decode with PyAV
+19. CPU uses CTranslate2's default compute type. An explicit `device="cuda"`
 fails closed when CTranslate2 cannot see a CUDA device; the adapter does not
 silently move an explicitly requested GPU job to CPU. `device="auto"` leaves
 device selection to the pinned runtime.

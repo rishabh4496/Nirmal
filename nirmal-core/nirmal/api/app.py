@@ -17,7 +17,9 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 from urllib.parse import parse_qsl
 
@@ -44,16 +46,22 @@ from nirmal.core import (
     ValidationFailure,
 )
 from nirmal.core.models_v2 import (
+    SUBTITLE_MODES,
+    UNSUPPORTED_V2_MODES,
     BatchCreateRequest,
     DiscardRequest,
     JobCreateV2Request,
+    RestorationSettings,
     SegmentationSettings,
+    SubtitleSettings,
     UpscaleSettings,
+    mode_validation_field,
     validate_upscale_against_model,
 )
+from nirmal.muxer.subtitles import resolve_subtitle_container
 
 from .capabilities import CapabilityCache
-from .jobs import GpuWorkGate, ScanJobDispatcher
+from .jobs import GpuWorkGate, ScanJobDispatcher, _restore_worker
 from .lora import create_lora_router
 from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, artifact_license_is_verified, model_descriptor
 from .v2_dispatch import V2Executor, V2JobDispatcher, V2SubmissionFailed, V2WorkerUnavailable
@@ -338,20 +346,36 @@ def _json_body(model: type[BaseModel]) -> Any:
 def _v2_json_body(model: type[BaseModel]) -> Any:
     """Parse strict v2 JSON and keep its documented 422 validation status."""
     async def parse(request: Request) -> Any:
+        raw_body = await request.body()
         try:
-            return model.model_validate_json(await request.body())
+            return model.model_validate_json(raw_body)
         except ValidationError as exc:
             errors = [dict(error) for error in exc.errors(include_url=False, include_context=False, include_input=False)]
             field = _error_field(errors)
             message = str(errors[0]["msg"]).removeprefix("Value error, ") if errors else "The request is invalid."
+            if field is None and (" requires " in message or "only valid for subtitle modes" in message):
+                try:
+                    parsed = json.loads(raw_body)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    field = mode_validation_field(
+                        parsed.get("mode"),
+                        restoration_settings=parsed.get("restoration_settings"),
+                        upscale=parsed.get("upscale"),
+                        subtitle=parsed.get("subtitle"),
+                        profile_id=parsed.get("profile_id"),
+                    )
             if field is None:
                 for name, path in (
-                    ("restoration_settings", "restoration_settings"),
-                    ("upscale", "upscale"),
+                    ("profile_id", "profile_id"),
+                    ("segmentation", "segmentation"),
                     ("device_policy", "upscale.device_policy"),
                     ("device_ids", "upscale.device_ids"),
                     ("tile_size", "upscale.tile_size"),
-                    ("segmentation", "segmentation"),
+                    ("subtitle", "subtitle"),
+                    ("restoration_settings", "restoration_settings"),
+                    ("upscale", "upscale"),
                 ):
                     if name in message:
                         field = path
@@ -653,6 +677,104 @@ def _validate_upscale_engine(settings: UpscaleSettings, provider: Callable[[str]
     return package
 
 
+def _restoration_engine_reason(settings: RestorationSettings) -> str | None:
+    """``None`` when the isolated LTX restoration worker is configured and its weights are present.
+
+    Read-only: it checks the worker interpreter, weights, and cache paths through the
+    same availability contract restore jobs use, and never runs inference. Any failure
+    fails closed with a safe reason code.
+    """
+    try:
+        adapter = settings.lora_paths[0] if len(settings.lora_paths) == 1 else None
+        reasons: list[str] = []
+        for root in _weight_root_candidates() or [None]:
+            worker = _restore_worker({"model_id": settings.model_id, "weights_root": root, "lora_paths": settings.lora_paths})
+            status = worker.check_availability(adapter_path=adapter)
+            if status.available:
+                return None
+            code = status.code if isinstance(status.code, str) and re.fullmatch(r"[a-z0-9_.-]{1,80}", status.code) else None
+            reasons.append(code or "restoration_engine_unavailable")
+        return reasons[0] if reasons else "restoration_engine_unavailable"
+    except Exception:  # noqa: BLE001 - readiness must not leak engine detail
+        return "restoration_engine_unavailable"
+
+
+def _subtitle_engine_status(settings: SubtitleSettings | None) -> Any | None:
+    """Read the optional NIR-013 engine's offline checkpoint status.
+
+    Returns ``None`` when the engine package is absent. This API never provides a
+    substitute engine and never runs ASR from a readiness check; it only calls
+    ``engine_status``.
+    """
+    try:
+        engine = importlib.import_module("nirmal.subtitles.engine")
+    except ImportError:
+        return None
+    model_root = os.environ.get("NIRMAL_SUBTITLE_MODEL_ROOT")
+    kwargs: dict[str, Any] = {
+        "checkpoint": settings.checkpoint if settings is not None else engine.CHECKPOINT,
+        "device": settings.device if settings is not None else "auto",
+    }
+    if model_root:
+        kwargs["model_root"] = Path(model_root)
+    return engine.engine_status(**kwargs)
+
+
+def _subtitle_engine_reason(settings: SubtitleSettings | None) -> str | None:
+    """``None`` when the selected subtitle engine is available, else a safe reason code.
+
+    Every failure (absent package, raised status, unexpected shape) fails closed.
+    """
+    try:
+        status = _subtitle_engine_status(settings)
+    except Exception:  # noqa: BLE001 - readiness must not leak engine detail
+        return "subtitle_engine_unavailable"
+    if status is None:
+        return "engine_not_installed"
+    if bool(getattr(status, "available", False)):
+        return None
+    reason = getattr(status, "reason_code", None)
+    if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_.-]{1,80}", reason):
+        return reason
+    return "subtitle_engine_unavailable"
+
+
+def _probe_subtitle_input(path: Path) -> Any:
+    """Build the small probe shape used by subtitle-only v2 preflight.
+
+    Subtitle-only intake does not depend on the optional upscale package or its
+    color classifier. It uses the core ffprobe/PyAV media probe to freeze stream
+    counts and the input timeline.
+    """
+    from nirmal.scanner.probe import MediaProbeError, probe_media
+
+    try:
+        media = probe_media(path)
+    except (MediaProbeError, OSError, ValueError) as exc:
+        raise ValueError("Input could not be probed.") from exc
+    video = media.video_stream
+    rate = media.frame_rate or Fraction(0, 1)
+    return SimpleNamespace(
+        path=str(path),
+        container=media.format_name or "unknown",
+        video_codec=video.codec_name or "unknown",
+        width=video.width,
+        height=video.height,
+        fps_num=int(rate.numerator),
+        fps_den=int(rate.denominator),
+        duration_seconds=float(media.duration) if media.duration is not None else None,
+        frame_count=media.frame_count,
+        pix_fmt=video.pixel_format,
+        bit_depth=None,
+        color_primaries=None,
+        color_transfer=None,
+        color_space=None,
+        color_range=None,
+        audio_stream_count=sum(stream.codec_type == "audio" for stream in media.streams),
+        subtitle_stream_count=sum(stream.codec_type == "subtitle" for stream in media.streams),
+    )
+
+
 def _probe_json(probe: Any) -> dict[str, Any]:
     fields = (
         "path", "container", "video_codec", "width", "height", "fps_num", "fps_den", "duration_seconds",
@@ -660,6 +782,22 @@ def _probe_json(probe: Any) -> dict[str, Any]:
         "audio_stream_count", "subtitle_stream_count",
     )
     return {name: getattr(probe, name, None) for name in fields}
+
+
+def _existing_subtitle_codecs(path: Path) -> list[str | None]:
+    """Codec names of the source's existing subtitle streams, from the core media probe."""
+    from nirmal.scanner.probe import MediaProbeError, probe_media
+
+    try:
+        media = probe_media(path)
+    except (MediaProbeError, OSError, ValueError) as exc:
+        raise ValueError("Input could not be probed.") from exc
+    return [stream.codec_name for stream in media.streams if stream.codec_type == "subtitle"]
+
+
+def _safe_codec_names(codecs: list[str | None]) -> list[str]:
+    """Codec names safe to echo to a client; anything unexpected is reported as ``unknown``."""
+    return sorted({codec if isinstance(codec, str) and re.fullmatch(r"[a-z0-9_]{1,40}", codec) else "unknown" for codec in codecs})
 
 
 def _is_reparse_or_symlink(path: Path, metadata: os.stat_result | None = None) -> bool:
@@ -788,26 +926,78 @@ def _build_v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dic
             rejected(path, "Input extension is not supported.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
             continue
         try:
-            probe = package.probe_video(str(path))
+            probe = _probe_subtitle_input(path) if body.mode == "subtitle_only" else package.probe_video(str(path))
         except (ValueError, OSError):
             rejected(path, "Input could not be probed.", metadata=metadata)
             continue
-        try:
-            verdict = package.classify_color(probe)
-        except (ValueError, OSError):
-            rejected(path, "Input could not be probed.", metadata=metadata)
-            continue
-        if not bool(getattr(verdict, "accepted", False)):
-            reason_code = getattr(verdict, "reason_code", "unknown")
-            rejected(path, "Input color profile is not supported.", details={"reason_code": str(reason_code)}, metadata=metadata)
-            manifest[-1]["error"]["code"] = "unsupported_color_profile"
-            continue
+        if body.mode != "subtitle_only":
+            try:
+                verdict = package.classify_color(probe)
+            except (ValueError, OSError):
+                rejected(path, "Input could not be probed.", metadata=metadata)
+                continue
+            if not bool(getattr(verdict, "accepted", False)):
+                reason_code = getattr(verdict, "reason_code", "unknown")
+                rejected(path, "Input color profile is not supported.", details={"reason_code": str(reason_code)}, metadata=metadata)
+                manifest[-1]["error"]["code"] = "unsupported_color_profile"
+                continue
         subtitle_count = int(getattr(probe, "subtitle_stream_count", 0) or 0)
-        container = body.output.container
-        if container == "auto":
-            container = "mkv" if subtitle_count > 0 else "mp4"
+        audio_count = int(getattr(probe, "audio_stream_count", 0) or 0)
+        subtitle_action: str | None = None
+        if body.mode in SUBTITLE_MODES:
+            if body.mode == "subtitle_only" and subtitle_count > 0:
+                # subtitle_only generates nothing; a source that already has subtitles is an explicit no-op.
+                manifest.append({
+                    "input": str(path.resolve(strict=False)),
+                    "size_bytes": metadata.st_size,
+                    "mtime_ns": metadata.st_mtime_ns,
+                    "state": "skipped",
+                    "job_id": None,
+                    "error": None,
+                    "reason": "subtitle_stream_present",
+                })
+                continue
+            if subtitle_count == 0 and audio_count == 0:
+                # Generation needs audio.
+                rejected(path, "Subtitle generation requires an audio stream.", details={"reason_code": "audio_stream_missing"}, metadata=metadata)
+                manifest[-1]["error"]["code"] = "subtitle_audio_missing"
+                continue
+            existing_codecs: list[str | None] = []
+            if subtitle_count > 0:
+                # Combined modes keep the source's subtitle tracks and skip generation.
+                subtitle_action = "preserve_existing"
+                try:
+                    existing_codecs = _existing_subtitle_codecs(path)
+                except (ValueError, OSError):
+                    rejected(path, "Input could not be probed.", metadata=metadata)
+                    continue
+            else:
+                subtitle_action = "generate"
+            container = resolve_subtitle_container(body.output.container, existing_codecs)
+            if container is None:
+                # No allowed container can stream-copy the existing tracks: reject before dispatch.
+                rejected(
+                    path,
+                    "Existing subtitle tracks cannot be kept in the requested container.",
+                    details={"reason_code": "subtitle_container_incompatible", "codecs": _safe_codec_names(existing_codecs), "container": body.output.container},
+                    metadata=metadata,
+                )
+                manifest[-1]["error"]["code"] = "subtitle_container_incompatible"
+                continue
+        else:
+            container = body.output.container
+            if container == "auto":
+                container = "mkv" if subtitle_count > 0 else "mp4"
         extension = ".mkv" if container == "mkv" else ".mp4"
-        output_label = "restored" if body.mode == "restore_only" else "upscaled"
+        output_label = {
+            "restore_only": "restored",
+            "upscale_only": "upscaled",
+            "restore_then_upscale": "restored-upscaled",
+            "subtitle_only": "subtitled",
+            "restore_only_and_subtitle": "restored-subtitled",
+            "upscale_only_and_subtitle": "upscaled-subtitled",
+            "restore_then_upscale_and_subtitle": "restored-upscaled-subtitled",
+        }[body.mode]
         output_path = output_root / f"{path.stem}.{output_label}{extension}"
         output_key = _normalized_path_key(output_path)
         if output_key in seen_outputs:
@@ -830,6 +1020,7 @@ def _build_v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dic
             "output_path": str(output_path),
             "probe": _probe_json(probe),
             "overwrite_existing": exists,
+            "subtitle_action": subtitle_action,
         })
     manifest.sort(key=lambda item: (_normalized_path_key(Path(item["input"])), 1 if item["state"] == "rejected" else 0))
     return manifest, excluded
@@ -870,6 +1061,7 @@ def create_app(
         store,
         executor=v2_executor,
         model_is_selectable=v2_model_is_selectable or (lambda: _available_engine_count() > 0),
+        subtitle_engine_is_ready=lambda subtitle: _subtitle_engine_reason(SubtitleSettings.model_validate(subtitle)) is None,
     )
     def has_active_video_work() -> bool:
         return store.has_active_video_work()
@@ -982,21 +1174,76 @@ def create_app(
         selected = body.segmentation or (body.upscale.segmentation if body.upscale is not None else SegmentationSettings())
         return selected.model_dump(mode="json")
 
-    async def accept_v2_batch(body: BatchCreateRequest) -> dict[str, Any]:
-        if body.mode == "restore_then_upscale":
-            raise _ApiFault(422, "unsupported_mode", "restore_then_upscale is not implemented in this slice.", details={"field": "mode"})
+    async def accept_v2_batch(body: BatchCreateRequest, *, persist_no_work: bool = True) -> dict[str, Any]:
+        if body.mode in UNSUPPORTED_V2_MODES:
+            raise _ApiFault(
+                422,
+                "unsupported_mode",
+                f"{body.mode} is not implemented in this slice.",
+                details={"field": "mode"},
+            )
+        if body.mode == "restore_only_and_subtitle" and body.restoration_settings is not None:
+            # Subtitle modes that include restoration must not be accepted unless
+            # the selected restoration worker reports ready now.
+            restoration_reason = await asyncio.to_thread(_restoration_engine_reason, body.restoration_settings)
+            if restoration_reason is not None:
+                raise _ApiFault(
+                    409,
+                    "engine_not_available",
+                    "The selected engine is not available.",
+                    details={"model_id": body.restoration_settings.model_id, "reason_code": restoration_reason},
+                )
         if body.upscale is not None:
             package = _validate_upscale_engine(body.upscale, engine_status_provider)
+        elif body.mode == "subtitle_only":
+            package = None
         else:
             package = _load_upscale_api()
-        if not v2_dispatcher.processing_workers_ready:
+        manifest, excluded = await asyncio.to_thread(_build_v2_manifest, body, package)
+        # Probe and classify first: existing subtitle tracks are preserved in
+        # combined modes, and subtitle-only inputs that already have tracks are
+        # no-ops. Neither path needs an ASR engine. Check readiness only if this
+        # manifest contains queued work that will actually generate subtitles.
+        subtitle_generation_needed = any(
+            item.get("state") == "queued" and item.get("subtitle_action") == "generate"
+            for item in manifest
+        )
+        if body.subtitle is not None and subtitle_generation_needed:
+            reason = await asyncio.to_thread(_subtitle_engine_reason, body.subtitle)
+            if reason is not None:
+                raise _ApiFault(
+                    409,
+                    "subtitle_engine_not_available",
+                    "The selected local subtitle engine is not available.",
+                    details={"reason_code": reason},
+                )
+        if body.mode == "subtitle_only" and subtitle_generation_needed:
+            subtitle_data = body.subtitle.model_dump(mode="json") if body.subtitle is not None else None
+            if not v2_dispatcher.subtitle_workers_ready_for(subtitle_data):
+                raise _ApiFault(
+                    503,
+                    "workers_not_ready",
+                    "This build has no connected subtitle processing worker, so the batch cannot be queued.",
+                    retryable=True,
+                )
+        elif body.mode != "subtitle_only" and not v2_dispatcher.processing_workers_ready:
             raise _ApiFault(
                 503,
                 "workers_not_ready",
                 "This build has no connected video processing worker, so the batch cannot be queued.",
                 retryable=True,
             )
-        manifest, excluded = await asyncio.to_thread(_build_v2_manifest, body, package)
+        if not persist_no_work and not any(item.get("state") == "queued" for item in manifest):
+            # Single-job callers get an error without persisting an orphan v2_batches row.
+            item = manifest[0]
+            return {
+                "batch_id": None,
+                "state": "no_work",
+                "accepted_count": 0,
+                "rejected_count": sum(1 for entry in manifest if entry.get("state") == "rejected"),
+                "skipped_count": sum(1 for entry in manifest if entry.get("state") == "skipped"),
+                "items": [{key: item.get(key) for key in ("input", "job_id", "state", "error", "reason")}],
+            }
         request_data = body.model_dump(mode="json")
         request_data["segmentation"] = _v2_segmentation(body)
         result = await asyncio.to_thread(store.create_v2_batch, str(uuid.uuid4()), request_data, manifest, excluded=excluded)
@@ -1012,15 +1259,17 @@ def create_app(
                     continue
                 except V2WorkerUnavailable:
                     # Readiness may change between the batch check and handoff.
-                    # Persist that failure so no accepted row is left queued.
-                    await asyncio.to_thread(store.fail_v2_submission, job_id)
+                    # Keep the job durably queued so startup or resume can
+                    # dispatch it once the required worker or engine is ready.
+                    continue
         result = await asyncio.to_thread(store.get_v2_batch, result["batch_id"])
-        items = [{key: item.get(key) for key in ("input", "job_id", "state", "error")} for item in result["manifest"]]
+        items = [{key: item.get(key) for key in ("input", "job_id", "state", "error", "reason")} for item in result["manifest"]]
         return {
             "batch_id": result["batch_id"],
             "state": result["state"],
             "accepted_count": result["counts"]["queued"] + result["counts"]["active"] + result["counts"]["completed"],
             "rejected_count": result["counts"]["rejected"],
+            "skipped_count": result["counts"]["skipped"],
             "items": items,
         }
 
@@ -1129,11 +1378,20 @@ def create_app(
             "profile_id": None,
             "restoration_settings": body.restoration_settings.model_dump(mode="json", exclude_unset=True) if body.restoration_settings else None,
             "upscale": body.upscale.model_dump(mode="json") if body.upscale else None,
+            "subtitle": body.subtitle.model_dump(mode="json") if body.subtitle else None,
             "segmentation": body.segmentation.model_dump(mode="json") if body.segmentation else None,
             "output": body.output.model_dump(mode="json"),
         }))
-        result = await accept_v2_batch(batch_body)
+        result = await accept_v2_batch(batch_body, persist_no_work=False)
         item = result["items"][0]
+        if item["state"] == "skipped":
+            # Explicit no-op: no job row and no output exist for this request.
+            raise _ApiFault(
+                422,
+                "subtitle_already_present",
+                "The source already has subtitle streams, so subtitle generation is skipped and no job was created.",
+                details={"reason_code": item.get("reason") or "subtitle_stream_present"},
+            )
         if item["job_id"] is None:
             error = item["error"] or {}
             code = error.get("code", "validation_error")

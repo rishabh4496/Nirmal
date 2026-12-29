@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import os
 import sys
 import threading
+import tomllib
 import wave
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -183,6 +185,11 @@ def test_engine_status_reuses_and_invalidates_checkpoint_hashes(
         }[name]
 
     monkeypatch.setattr(engine.importlib.metadata, "version", package_version)
+    monkeypatch.setattr(
+        engine,
+        "_faster_whisper_source_revision",
+        lambda: engine.FASTER_WHISPER_SOURCE_REVISION,
+    )
     hash_calls: list[Path] = []
     sha256 = engine._sha256
 
@@ -458,3 +465,96 @@ def test_faster_whisper_audio_decoder_accepts_pinned_pyav(tmp_path: Path) -> Non
 
     assert decoded.shape == (16_000,)
     assert np.isfinite(decoded).all()
+
+
+def test_subtitle_extra_pins_pyav_19_and_the_pyav_compatible_faster_whisper_source() -> None:
+    """The PyPI 1.2.1 release passes metadata_errors and is rejected by PyAV 19."""
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    subtitle = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"][
+        "optional-dependencies"
+    ]["subtitle"]
+
+    assert "av==19.1.0" in subtitle
+    assert (
+        "faster-whisper @ git+https://github.com/SYSTRAN/faster-whisper.git"
+        f"@{engine.FASTER_WHISPER_SOURCE_REVISION}"
+    ) in subtitle
+    assert not any(requirement.startswith("faster-whisper") and "@" not in requirement for requirement in subtitle)
+
+
+class _FakeDistribution:
+    def __init__(self, direct_url: str | None) -> None:
+        self._direct_url = direct_url
+
+    def read_text(self, filename: str) -> str | None:
+        return self._direct_url if filename == "direct_url.json" else None
+
+
+@pytest.mark.parametrize(
+    ("direct_url", "expected"),
+    [
+        (
+            '{"url": "https://github.com/SYSTRAN/faster-whisper.git", "vcs_info": '
+            f'{{"vcs": "git", "commit_id": "{engine.FASTER_WHISPER_SOURCE_REVISION}"}}}}',
+            engine.FASTER_WHISPER_SOURCE_REVISION,
+        ),
+        (None, None),
+        ('{"url": "https://files.pythonhosted.org/x.whl"}', None),
+        ("not json", None),
+    ],
+)
+def test_faster_whisper_source_revision_is_read_from_direct_url(
+    direct_url: str | None,
+    expected: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        importlib.metadata,
+        "distribution",
+        lambda name: _FakeDistribution(direct_url),
+    )
+
+    assert engine._faster_whisper_source_revision() == expected
+
+
+@pytest.mark.parametrize("source_revision", [None, "0" * 40])
+def test_engine_status_rejects_faster_whisper_that_is_not_the_pinned_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_revision: str | None,
+) -> None:
+    checkpoint_dir = tmp_path / engine.CHECKPOINT
+    checkpoint_dir.mkdir()
+    (checkpoint_dir / "nirmal-revision.txt").write_text(engine.UPSTREAM_REVISION, encoding="utf-8")
+    contents = {
+        filename: f"pinned test data for {filename}".encode("ascii")
+        for filename, _ in engine._PINNED_FILE_SHA256
+    }
+    for filename, content in contents.items():
+        (checkpoint_dir / filename).write_bytes(content)
+    monkeypatch.setattr(
+        engine,
+        "_PINNED_FILE_SHA256",
+        tuple((filename, hashlib.sha256(content).hexdigest()) for filename, content in contents.items()),
+    )
+    # Both the PyPI release and any other git commit report version 1.2.1.
+    monkeypatch.setattr(engine.importlib.metadata, "version", lambda name: engine.FASTER_WHISPER_VERSION)
+    monkeypatch.setattr(engine, "_faster_whisper_source_revision", lambda: source_revision)
+
+    status = engine_status(model_root=tmp_path, device="cpu")
+
+    assert not status.available
+    assert status.state == "unavailable"
+    assert status.reason_code == "runtime_source_mismatch"
+    assert "PyAV 19" in status.reason
+
+
+def test_installed_subtitle_runtime_uses_the_pyav_19_compatible_source() -> None:
+    """Runs only in an environment with the subtitle extra; never loads model weights."""
+    try:
+        importlib.metadata.distribution("faster-whisper")
+    except importlib.metadata.PackageNotFoundError:
+        pytest.skip("subtitle extra is not installed")
+
+    assert engine._faster_whisper_source_revision() == engine.FASTER_WHISPER_SOURCE_REVISION
+    assert importlib.metadata.version("av") == "19.1.0"

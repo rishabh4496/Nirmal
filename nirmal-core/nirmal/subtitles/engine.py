@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import importlib.metadata
+import json
 import math
 import os
 import stat
@@ -19,6 +20,10 @@ from typing import Iterable, Literal
 
 CHECKPOINT = "faster-whisper-small"
 FASTER_WHISPER_VERSION = "1.2.1"
+# The version string alone is ambiguous: the PyPI 1.2.1 release passes
+# metadata_errors to av.open(), which PyAV 19 rejects. This git commit is the
+# same 1.2.1 package with the PyAV 19 gate, so readiness requires it.
+FASTER_WHISPER_SOURCE_REVISION = "2ce7f9d7a9fbe315a5804a33bf7224d42e101174"
 UPSTREAM_REPOSITORY = "Systran/faster-whisper-small"
 UPSTREAM_REVISION = "536b0662742c02347bc0e980a01041f333bce120"
 MODEL_LICENSE = "MIT"
@@ -305,6 +310,22 @@ def _validate_local_checkpoint(model_path: Path) -> tuple[str, str] | None:
     return None
 
 
+def _faster_whisper_source_revision() -> str | None:
+    """Return the installed faster-whisper git commit, or None when it is not a git install."""
+    try:
+        raw = importlib.metadata.distribution("faster-whisper").read_text("direct_url.json")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    if raw is None:
+        return None
+    try:
+        vcs_info = json.loads(raw).get("vcs_info")
+    except (ValueError, AttributeError):
+        return None
+    commit = vcs_info.get("commit_id") if isinstance(vcs_info, dict) else None
+    return commit if isinstance(commit, str) else None
+
+
 def engine_status(
     model_root: str | os.PathLike[str] = local_model_root,
     checkpoint: str = checkpoint,
@@ -365,6 +386,18 @@ def engine_status(
         return _unavailable(
             "runtime_version_mismatch",
             f"Expected faster-whisper {FASTER_WHISPER_VERSION}; found {faster_version}.",
+            checkpoint_name=checkpoint,
+            requested_device=requested_device,
+            model_path=model_path,
+            faster_version=faster_version,
+        )
+    source_revision = _faster_whisper_source_revision()
+    if source_revision != FASTER_WHISPER_SOURCE_REVISION:
+        return _unavailable(
+            "runtime_source_mismatch",
+            "faster-whisper must come from the pinned source revision "
+            f"{FASTER_WHISPER_SOURCE_REVISION}; found {source_revision or 'a non-git install'}. "
+            "The PyPI 1.2.1 release is incompatible with PyAV 19.",
             checkpoint_name=checkpoint,
             requested_device=requested_device,
             model_path=model_path,

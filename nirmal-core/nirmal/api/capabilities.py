@@ -312,7 +312,13 @@ def probe_capabilities() -> dict[str, Any]:
         },
         "pipeline": {
             "available": False,
-            "reason": "Stage 1 detector scans run through the v1 job API. Stage 2 restoration, Stage 3 verification, Stage 4 assembly, and upscaler workers are not connected; v2 processing submissions are rejected until those workers are ready.",
+            "reason": (
+                "Stage 1 detector scans run through the v1 job API. Stage 2 restoration, "
+                "Stage 3 verification, Stage 4 assembly, and upscaler workers are not connected; "
+                "v2 processing submissions are rejected until those workers are ready. "
+                "Combined modes restore_then_upscale and restore_then_upscale_and_subtitle "
+                "are unavailable until a v2 executor implements them."
+            ),
         },
     }
 

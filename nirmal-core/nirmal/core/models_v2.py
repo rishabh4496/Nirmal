@@ -33,6 +33,33 @@ class StrictV2Model(BaseModel):
 
 
 _MODEL_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+_V2_MODE = Literal[
+    "restore_only",
+    "upscale_only",
+    "restore_then_upscale",
+    "subtitle_only",
+    "restore_only_and_subtitle",
+    "upscale_only_and_subtitle",
+    "restore_then_upscale_and_subtitle",
+]
+SUBTITLE_MODES = frozenset({
+    "subtitle_only",
+    "restore_only_and_subtitle",
+    "upscale_only_and_subtitle",
+    "restore_then_upscale_and_subtitle",
+})
+COMBINED_SUBTITLE_MODES = frozenset({
+    "restore_only_and_subtitle",
+    "upscale_only_and_subtitle",
+    "restore_then_upscale_and_subtitle",
+})
+VIDEO_ONLY_MODES = frozenset({"restore_only", "upscale_only", "restore_then_upscale"})
+VIDEO_REQUIRED_MODES = VIDEO_ONLY_MODES | COMBINED_SUBTITLE_MODES
+UNSUPPORTED_V2_MODES = frozenset({
+    "restore_then_upscale",
+    "restore_then_upscale_and_subtitle",
+})
+SUBTITLE_CHECKPOINT = "faster-whisper-small"
 
 
 def _absolute_local_path(value: str, field: str) -> str:
@@ -146,6 +173,99 @@ class RestorationSettings(StrictV2Model):
         return self
 
 
+class SubtitleSettings(StrictV2Model):
+    """Offline subtitle-engine selection, frozen with the batch or job request.
+
+    The local model root is server configuration (``NIRMAL_SUBTITLE_MODEL_ROOT``),
+    never a client path.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    checkpoint: Literal["faster-whisper-small"] = SUBTITLE_CHECKPOINT
+    device: Literal["auto", "cuda", "cpu"] = "auto"
+
+
+def mode_validation_field(
+    mode: Any,
+    *,
+    restoration_settings: Any,
+    upscale: Any,
+    subtitle: Any,
+    profile_id: Any = None,
+) -> str | None:
+    """Return the offending wire field for a mode/settings shape mismatch."""
+    if not isinstance(mode, str):
+        return None
+    if profile_id is not None and (subtitle is not None or mode in SUBTITLE_MODES):
+        return "profile_id"
+    if mode not in SUBTITLE_MODES and subtitle is not None:
+        return "subtitle"
+    expected: dict[str, dict[str, bool]] = {
+        "restore_only": {"restoration_settings": True, "upscale": False},
+        "upscale_only": {"restoration_settings": False, "upscale": True},
+        "restore_then_upscale": {"restoration_settings": True, "upscale": True},
+        "subtitle_only": {"restoration_settings": False, "upscale": False, "subtitle": True},
+        "restore_only_and_subtitle": {"restoration_settings": True, "upscale": False, "subtitle": True},
+        "upscale_only_and_subtitle": {"restoration_settings": False, "upscale": True, "subtitle": True},
+        "restore_then_upscale_and_subtitle": {"restoration_settings": True, "upscale": True, "subtitle": True},
+    }
+    rules = expected.get(mode)
+    if rules is None:
+        return None
+    values = {
+        "restoration_settings": restoration_settings,
+        "upscale": upscale,
+        "subtitle": subtitle,
+    }
+    for name, required in rules.items():
+        if required and values[name] is None:
+            return name
+    for name, required in rules.items():
+        if not required and values[name] is not None:
+            return name
+    return None
+
+
+def _validate_mode_shape(
+    mode: str,
+    *,
+    restoration_settings: Any,
+    upscale: Any,
+    subtitle: Any,
+    profile_id: str | None = None,
+) -> None:
+    """Shared mode/settings matrix for batch and single-job v2 requests."""
+    if subtitle is not None and profile_id is not None:
+        raise ValueError(f"{mode} requires profile_id=null when subtitle settings are provided")
+    if mode in SUBTITLE_MODES and profile_id is not None:
+        raise ValueError(f"{mode} requires profile_id=null")
+    if mode == "restore_only" and (restoration_settings is None or upscale is not None):
+        raise ValueError("restore_only requires restoration_settings and upscale=null")
+    if mode == "upscale_only" and (restoration_settings is not None or upscale is None):
+        raise ValueError("upscale_only requires restoration_settings=null and upscale settings")
+    if mode == "restore_then_upscale" and (restoration_settings is None or upscale is None):
+        raise ValueError("restore_then_upscale requires restoration_settings and upscale settings")
+    if mode == "subtitle_only" and (
+        restoration_settings is not None or upscale is not None or subtitle is None
+    ):
+        raise ValueError("subtitle_only requires subtitle settings and null restoration_settings/upscale")
+    if mode == "restore_only_and_subtitle" and (
+        restoration_settings is None or upscale is not None or subtitle is None
+    ):
+        raise ValueError("restore_only_and_subtitle requires restoration_settings, upscale=null, and subtitle settings")
+    if mode == "upscale_only_and_subtitle" and (
+        restoration_settings is not None or upscale is None or subtitle is None
+    ):
+        raise ValueError("upscale_only_and_subtitle requires restoration_settings=null, upscale, and subtitle settings")
+    if mode == "restore_then_upscale_and_subtitle" and (
+        restoration_settings is None or upscale is None or subtitle is None
+    ):
+        raise ValueError("restore_then_upscale_and_subtitle requires restoration_settings, upscale, and subtitle settings")
+    if mode not in SUBTITLE_MODES and subtitle is not None:
+        raise ValueError("subtitle settings are only valid for subtitle modes")
+
+
 def validate_upscale_against_model(settings: UpscaleSettings, model: Any) -> None:
     """Raise a client-facing ValueError when settings exceed a model descriptor."""
     if settings.family != model.family:
@@ -196,21 +316,23 @@ class BatchCreateRequest(StrictV2Model):
     sources: Annotated[list[BatchSource], Field(min_length=1)]
     recursive: bool = False
     on_error: Literal["continue"] = "continue"
-    mode: Literal["restore_only", "upscale_only", "restore_then_upscale"]
+    mode: _V2_MODE
     profile_id: str | None = None
     restoration_settings: RestorationSettings | None
     upscale: UpscaleSettings | None
+    subtitle: SubtitleSettings | None = None
     segmentation: SegmentationSettings | None = None
     output: OutputSettings
 
     @model_validator(mode="after")
     def valid_mode_fields(self) -> BatchCreateRequest:
-        if self.mode == "restore_only" and (self.restoration_settings is None or self.upscale is not None):
-            raise ValueError("restore_only requires restoration_settings and upscale=null")
-        if self.mode == "upscale_only" and (self.restoration_settings is not None or self.upscale is None):
-            raise ValueError("upscale_only requires restoration_settings=null and upscale settings")
-        if self.mode == "restore_then_upscale" and (self.restoration_settings is None or self.upscale is None):
-            raise ValueError("restore_then_upscale requires restoration_settings and upscale settings")
+        _validate_mode_shape(
+            self.mode,
+            restoration_settings=self.restoration_settings,
+            upscale=self.upscale,
+            subtitle=self.subtitle,
+            profile_id=self.profile_id,
+        )
         if self.segmentation is not None and self.upscale is not None and self.segmentation != self.upscale.segmentation:
             raise ValueError("top-level and upscale segmentation settings must match")
         return self
@@ -220,20 +342,21 @@ class JobCreateV2Request(StrictV2Model):
     source: BatchSource
     restoration_settings: RestorationSettings | None
     upscale: UpscaleSettings | None
+    subtitle: SubtitleSettings | None = None
     segmentation: SegmentationSettings | None = None
     output: OutputSettings
-    mode: Literal["restore_only", "upscale_only", "restore_then_upscale"]
+    mode: _V2_MODE
 
     @model_validator(mode="after")
     def file_only(self) -> JobCreateV2Request:
         if self.source.kind != "file":
             raise ValueError("source.kind must be file for POST /api/v2/jobs")
-        if self.mode == "restore_only" and (self.restoration_settings is None or self.upscale is not None):
-            raise ValueError("restore_only requires restoration_settings and upscale=null")
-        if self.mode == "upscale_only" and (self.restoration_settings is not None or self.upscale is None):
-            raise ValueError("upscale_only requires restoration_settings=null and upscale settings")
-        if self.mode == "restore_then_upscale" and (self.restoration_settings is None or self.upscale is None):
-            raise ValueError("restore_then_upscale requires restoration_settings and upscale settings")
+        _validate_mode_shape(
+            self.mode,
+            restoration_settings=self.restoration_settings,
+            upscale=self.upscale,
+            subtitle=self.subtitle,
+        )
         if self.segmentation is not None and self.upscale is not None and self.segmentation != self.upscale.segmentation:
             raise ValueError("top-level and upscale segmentation settings must match")
         return self
