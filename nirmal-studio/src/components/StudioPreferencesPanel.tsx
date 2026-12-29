@@ -403,9 +403,21 @@ export function StudioPreferencesPanel({ defaultOpen = false }: StudioPreference
         return next
       })
     }
+    const onExternalThemeToggle = (event: Event) => {
+      const detail = (event as CustomEvent<{ theme?: StudioTheme }>).detail
+      if (!isStudioTheme(detail?.theme)) return
+      setPreferences((current) => {
+        if (current.theme === detail.theme) return current
+        const next = sanitizeStudioPreferences({ ...current, theme: detail.theme })
+        saveStudioPreferences(next)
+        return next
+      })
+    }
     window.addEventListener('nirmal:set-lite-mode', onExternalLiteToggle)
+    window.addEventListener('nirmal:set-theme', onExternalThemeToggle)
     return () => {
       window.removeEventListener('nirmal:set-lite-mode', onExternalLiteToggle)
+      window.removeEventListener('nirmal:set-theme', onExternalThemeToggle)
     }
   }, [])
 
@@ -503,7 +515,7 @@ export function StudioPreferencesPanel({ defaultOpen = false }: StudioPreference
         onClick={() => setOpen((current) => !current)}
       >
         <span className="nirmal-prefs-trigger-dot" aria-hidden="true" />
-        <span>Display &amp; a11y</span>
+        <span>Display</span>
       </button>
 
       {open && (

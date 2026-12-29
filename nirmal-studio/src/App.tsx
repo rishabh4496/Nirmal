@@ -1,4 +1,4 @@
-import { MotionConfig, motion } from 'framer-motion'
+import { AnimatePresence, MotionConfig, motion } from 'framer-motion'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
 import {
@@ -65,15 +65,19 @@ import {
   type PickerResult,
 } from './lib/upscalePicker'
 import { FxSurface3D, StudioVisualFxContext, type StudioVisualFxState } from './components/FxSurface3D'
+import { MaterialRippleButton } from './components/MaterialRippleButton'
 import { StudioTimelinePreview } from './components/StudioTimelinePreview'
 import { ModelHubPanel } from './components/ModelHubPanel'
 import { AdvancedSettingsStudio } from './components/AdvancedSettingsStudio'
 import {
+  applyStudioPreferencesToRoot,
   loadStudioPreferences,
   readOsPrefersReducedMotion,
   resolveEffectiveMotion,
+  saveStudioPreferences,
   type EffectiveMotion,
   type StudioPreferences,
+  type StudioTheme,
 } from './components/StudioPreferencesPanel'
 
 const StudioEmblem = lazy(() => import('./components/StudioEmblem'))
@@ -106,11 +110,70 @@ export const STUDIO_TABS: readonly StudioTabDescriptor[] = [
 export function resolveNextTabId(current: StudioTabId, key: string): StudioTabId | null {
   const index = STUDIO_TABS.findIndex((tab) => tab.id === current)
   if (index < 0) return null
-  if (key === 'ArrowRight') return STUDIO_TABS[(index + 1) % STUDIO_TABS.length]!.id
-  if (key === 'ArrowLeft') return STUDIO_TABS[(index - 1 + STUDIO_TABS.length) % STUDIO_TABS.length]!.id
+  if (key === 'ArrowRight' || key === 'ArrowDown') return STUDIO_TABS[(index + 1) % STUDIO_TABS.length]!.id
+  if (key === 'ArrowLeft' || key === 'ArrowUp') return STUDIO_TABS[(index - 1 + STUDIO_TABS.length) % STUDIO_TABS.length]!.id
   if (key === 'Home') return STUDIO_TABS[0]!.id
   if (key === 'End') return STUDIO_TABS[STUDIO_TABS.length - 1]!.id
   return null
+}
+
+function StudioTabIcon({ id }: { id: StudioTabId }) {
+  switch (id) {
+    case 'overview':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M12 3 3.5 7.5 12 12l8.5-4.5L12 3Z" />
+          <path d="M3.5 12.2 12 16.7l8.5-4.5" />
+          <path d="M3.5 16.8 12 21.3l8.5-4.5" />
+        </svg>
+      )
+    case 'scan':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M4 8V6a2 2 0 0 1 2-2h2" />
+          <path d="M16 4h2a2 2 0 0 1 2 2v2" />
+          <path d="M20 16v2a2 2 0 0 1-2 2h-2" />
+          <path d="M8 20H6a2 2 0 0 1-2-2v-2" />
+          <line x1="6" y1="12" x2="18" y2="12" />
+          <circle cx="12" cy="12" r="2.6" />
+        </svg>
+      )
+    case 'workflow':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <line x1="4" y1="6" x2="20" y2="6" />
+          <circle cx="9" cy="6" r="2.2" fill="currentColor" fillOpacity="0.2" />
+          <line x1="4" y1="12" x2="20" y2="12" />
+          <circle cx="15" cy="12" r="2.2" fill="currentColor" fillOpacity="0.2" />
+          <line x1="4" y1="18" x2="20" y2="18" />
+          <circle cx="10" cy="18" r="2.2" fill="currentColor" fillOpacity="0.2" />
+        </svg>
+      )
+    case 'queue':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="3.5" y="4.5" width="13" height="4.2" rx="1.6" />
+          <rect x="3.5" y="10.2" width="10" height="4.2" rx="1.6" />
+          <rect x="3.5" y="15.9" width="10" height="4.2" rx="1.6" />
+          <path d="m16.5 11.2 4.5 2.8-4.5 2.8v-5.6Z" fill="currentColor" fillOpacity="0.24" />
+        </svg>
+      )
+    case 'adapters':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="7" y="7" width="10" height="10" rx="2.5" />
+          <path d="M10 3.5V7M14 3.5V7M10 17v3.5M14 17v3.5M3.5 10H7M3.5 14H7M17 10h3.5M17 14h3.5" />
+          <circle cx="12" cy="12" r="1.7" fill="currentColor" />
+        </svg>
+      )
+    case 'system':
+      return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M12 3.2 19.5 6v5.4c0 4.6-3.1 8.3-7.5 9.6-4.4-1.3-7.5-5-7.5-9.6V6L12 3.2Z" />
+          <path d="M8.5 12.2h2.2l1.2-2.6 1.5 4.8 1.2-2.2h1.9" />
+        </svg>
+      )
+  }
 }
 
 const initialStatus: ShellStatus = {
@@ -206,6 +269,7 @@ export default function App({
     message: 'Core API v2 is not connected; live event stream is inactive.',
   })
   const [hoverFxEnabled, setHoverFxEnabled] = useState(true)
+  const [theme, setTheme] = useState<StudioTheme>(() => loadStudioPreferences().theme)
   const [liteMode, setLiteMode] = useState<boolean>(() => loadStudioPreferences().liteMode)
   const [effectiveMotion, setEffectiveMotion] = useState<EffectiveMotion>(() =>
     resolveEffectiveMotion(loadStudioPreferences().animation, readOsPrefersReducedMotion()),
@@ -218,6 +282,7 @@ export default function App({
       const detail = (event as CustomEvent<{ preferences?: StudioPreferences; effectiveMotion?: EffectiveMotion }>).detail
       if (detail?.preferences) {
         setLiteMode(Boolean(detail.preferences.liteMode))
+        setTheme(detail.preferences.theme)
       }
       if (detail?.effectiveMotion) {
         setEffectiveMotion(detail.effectiveMotion)
@@ -227,6 +292,22 @@ export default function App({
     return () => {
       window.removeEventListener('nirmal:preferences-change', onPrefsChange)
     }
+  }, [])
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next: StudioTheme = prev === 'paper' ? 'mineral' : 'paper'
+      const currentPrefs = loadStudioPreferences()
+      const updatedPrefs: StudioPreferences = { ...currentPrefs, theme: next }
+      saveStudioPreferences(updatedPrefs)
+      if (typeof document !== 'undefined') {
+        applyStudioPreferencesToRoot(updatedPrefs, document.documentElement, readOsPrefersReducedMotion())
+      }
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('nirmal:set-theme', { detail: { theme: next } }))
+      }
+      return next
+    })
   }, [])
 
   const toggleLiteMode = useCallback(() => {
@@ -802,6 +883,8 @@ export default function App({
   const processingActive = jobStatus === 'running' || hasActiveBatches
   const gpuSaverActive = processingActive || simulateProcessingSaver
   const suspendWebgl = liteMode || gpuSaverActive || effectiveMotion !== 'full'
+  const animateTabs = !liteMode && !gpuSaverActive && effectiveMotion === 'full'
+  const isLightTheme = theme === 'paper'
   const coreBaseUrl = connection.connected && connection.port !== null ? `http://127.0.0.1:${connection.port}` : null
 
   useEffect(() => {
@@ -815,20 +898,26 @@ export default function App({
       liteMode,
       gpuSaverActive,
       effectiveMotion,
+      theme,
       toggleHoverFx,
       toggleLiteMode,
+      toggleTheme,
     }),
-    [effectiveMotion, gpuSaverActive, hoverFxEnabled, liteMode, toggleHoverFx, toggleLiteMode],
+    [effectiveMotion, gpuSaverActive, hoverFxEnabled, liteMode, theme, toggleHoverFx, toggleLiteMode, toggleTheme],
   )
+
+  const tabSpring = animateTabs
+    ? { type: 'spring' as const, stiffness: 320, damping: 28, mass: 0.72 }
+    : { duration: 0 }
 
   return (
     <StudioVisualFxContext.Provider value={visualFxState}>
       <MotionConfig reducedMotion={suspendWebgl ? 'always' : 'user'}>
         <motion.main
-          className="studio-frame"
-          initial={suspendWebgl ? false : { opacity: 0, y: 16 }}
+          className="studio-frame m3-studio-frame"
+          initial={suspendWebgl ? false : { opacity: 0, y: 14 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={suspendWebgl ? { duration: 0 } : { type: 'spring', stiffness: 90, damping: 22, mass: 0.85 }}
+          transition={suspendWebgl ? { duration: 0 } : { type: 'spring', stiffness: 100, damping: 22, mass: 0.85 }}
         >
           {!suspendWebgl ? (
             <div className="nle-aurora-backdrop" aria-hidden="true">
@@ -838,467 +927,641 @@ export default function App({
             </div>
           ) : null}
 
-          <header className="topbar nle-command-bar">
-            <div className="nle-brand-cluster">
+          <div className="m3-workspace-shell">
+            {/* Material Design 3 Navigation Rail (desktop left rail -> responsive bottom bar) */}
+            <aside className="m3-nav-rail" aria-label="Workspace navigation rail">
               <a
-                className="brand"
+                className="m3-rail-fab"
                 href="#overview"
                 aria-label="Nirmal Studio home"
+                title="Jump to Overview"
                 onClick={(event) => {
                   event.preventDefault()
                   setActiveTab('overview')
                 }}
               >
-                <span className="brand-mark" aria-hidden="true">N</span>
-                <span className="nle-brand-title">{status.appName}</span>
+                <span className="m3-rail-fab-glyph" aria-hidden="true">N</span>
               </a>
-              <span className="nle-brand-badge">2027 Pro NLE · Local GPU</span>
-            </div>
 
-            <div className="nle-command-controls">
-              <button
-                type="button"
-                className={`nle-fx-toggle${hoverFxEnabled && !suspendWebgl ? ' nle-fx-toggle-on' : ''}`}
-                aria-pressed={hoverFxEnabled}
-                onClick={toggleHoverFx}
-                disabled={liteMode || gpuSaverActive}
-                title="Toggle 3D perspective tilt, cursor spotlight, and neon border hover effects"
-              >
-                <span>✦ 3D Hover FX: {hoverFxEnabled && !suspendWebgl ? 'ON' : 'OFF'}</span>
-              </button>
+              <nav className="studio-tabs-nav m3-rail-nav" aria-label="Studio workspace navigation">
+                <div className="studio-tablist m3-rail-tablist" role="tablist" aria-label="Studio workspace sections">
+                  {STUDIO_TABS.map((tab) => {
+                    const isSelected = activeTab === tab.id
+                    const showLiveDot = tab.id === 'scan' && jobStatus === 'running'
+                    const showQueueBadge = tab.id === 'queue' && queueBadgeCount > 0
+                    return (
+                      <button
+                        key={tab.id}
+                        ref={(element) => {
+                          tabRefs.current[tab.id] = element
+                        }}
+                        type="button"
+                        role="tab"
+                        id={`studio-tab-${tab.id}`}
+                        className={`studio-tab m3-rail-tab${isSelected ? ' studio-tab-active m3-rail-tab-active' : ''}`}
+                        aria-selected={isSelected}
+                        aria-controls={`studio-panel-${tab.id}`}
+                        tabIndex={isSelected ? 0 : -1}
+                        title={tab.description}
+                        onClick={() => setActiveTab(tab.id)}
+                        onKeyDown={(event) => handleTabKeyDown(tab.id, event)}
+                      >
+                        <span className="m3-rail-pill-slot">
+                          {isSelected ? (
+                            animateTabs ? (
+                              <motion.span
+                                layoutId="m3-active-pill"
+                                className="m3-active-pill"
+                                aria-hidden="true"
+                                transition={{ type: 'spring', stiffness: 420, damping: 32, mass: 0.7 }}
+                              />
+                            ) : (
+                              <span className="m3-active-pill m3-active-pill-static" aria-hidden="true" />
+                            )
+                          ) : null}
+                          <span className="m3-rail-icon" aria-hidden="true">
+                            <StudioTabIcon id={tab.id} />
+                          </span>
+                          {showLiveDot && <span className="studio-tab-dot" aria-label="Scan running" />}
+                          {showQueueBadge && (
+                            <span
+                              className="studio-tab-badge"
+                              aria-label={batches.length > 0 ? `${batches.length} batches` : `${draftSources.length} draft sources`}
+                            >
+                              {queueBadgeCount}
+                            </span>
+                          )}
+                        </span>
+                        <span className="m3-rail-label">{tab.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </nav>
 
-              <button
-                type="button"
-                className={`nle-fx-toggle${liteMode ? ' nle-fx-toggle-lite-on' : ''}`}
-                aria-pressed={liteMode}
-                onClick={toggleLiteMode}
-                title="Lite Mode disables all 3D WebGL, blur, and motion for zero GPU overhead"
-              >
-                <span>⚡ Lite Mode: {liteMode ? 'ON (Basic)' : 'OFF'}</span>
-              </button>
-
-              <button
-                type="button"
-                className={`nle-gpu-saver-pill${gpuSaverActive ? ' nle-gpu-saver-pill-active' : ''}`}
-                onClick={() => setSimulateProcessingSaver((prev) => !prev)}
-                title="Automatically suspends 3D & FX whenever CUDA processing starts (click to preview GPU Saver state)"
-              >
-                {gpuSaverActive
-                  ? '● GPU Saver Active · 3D Paused for CUDA'
-                  : '○ Auto GPU Saver: Armed'}
-              </button>
-
-              <div className="topbar-meta">
-                <span className="stage-tag">{status.stage}</span>
-                <span className="version-label">v{status.appVersion}</span>
+              <div className="m3-rail-footer">
+                <span
+                  className={`m3-rail-status-dot${connection.connected ? ' m3-rail-status-dot-live' : ''}`}
+                  title={connection.connected ? 'Local core connected' : 'Local core disconnected'}
+                  aria-hidden="true"
+                />
+                <span className="m3-rail-status-text">{connection.connected ? 'LIVE' : 'IDLE'}</span>
               </div>
-            </div>
-          </header>
+            </aside>
 
-          <FxSurface3D accent="cyan" intensity="subtle" as="section" className="hero studio-hero-compact" id="overview" aria-labelledby="hero-title">
-            <div className="hero-copy">
-              <p className="eyebrow">Local GPU Video Restoration · LTX-2.5 · Spandrel · Whisper</p>
-              <h1 id="hero-title">Precision restoration. Frame by frame.</h1>
-              <p className="hero-description">
-                2027-grade offline Windows 11 workstation for continuous-span LTX-2.5 de-pixelation, photorealistic prior-demosaic rescue, 4× Spandrel upscaling, and local subtitle generation. Visual FX auto-suspend to zero GPU overhead during processing.
-              </p>
-              <div className="hero-signals" aria-label="Workstation status">
-                <span className={connection.connected ? 'hero-signal hero-signal-live' : 'hero-signal'}>
-                  <i aria-hidden="true" />{connection.connected ? 'Local core connected' : 'Waiting for local core'}
-                </span>
-                <span className="hero-signal"><i aria-hidden="true" />Measured scan telemetry</span>
-                <span className="hero-signal">
-                  <i aria-hidden="true" />{apiV2Readiness.connectionLabel}
-                </span>
-              </div>
-            </div>
-            <div className="emblem-panel studio-emblem-compact" aria-label="Decorative wireframe emblem">
-              <Suspense fallback={<div className="emblem-fallback" aria-hidden="true" />}>
-                <StudioEmblem paused={gpuSaverActive} suspendWebgl={suspendWebgl} />
-              </Suspense>
-              <span className="emblem-caption">{suspendWebgl ? 'LITE / GPU SAVER' : 'NIRMAL / 3D ENGINE'}</span>
-            </div>
-          </FxSurface3D>
+            {/* Fluid Main Canvas */}
+            <div className="m3-main-canvas">
+              <header className="topbar nle-command-bar m3-top-app-bar">
+                <div className="nle-brand-cluster">
+                  <a
+                    className="brand"
+                    href="#overview"
+                    aria-label="Nirmal Studio overview"
+                    onClick={(event) => {
+                      event.preventDefault()
+                      setActiveTab('overview')
+                    }}
+                  >
+                    <span className="brand-mark" aria-hidden="true">N</span>
+                    <span className="nle-brand-title">{status.appName}</span>
+                  </a>
+                  <span className="nle-brand-badge">M3 Expressive · 2027 Pro NLE</span>
+                </div>
 
-        <nav className="studio-tabs-nav" aria-label="Studio workspace navigation">
-          <div className="studio-tablist" role="tablist" aria-label="Studio workspace sections">
-            {STUDIO_TABS.map((tab) => {
-              const isSelected = activeTab === tab.id
-              const showLiveDot = tab.id === 'scan' && jobStatus === 'running'
-              const showQueueBadge = tab.id === 'queue' && queueBadgeCount > 0
-              return (
-                <button
-                  key={tab.id}
-                  ref={(element) => {
-                    tabRefs.current[tab.id] = element
-                  }}
-                  type="button"
-                  role="tab"
-                  id={`studio-tab-${tab.id}`}
-                  className={`studio-tab${isSelected ? ' studio-tab-active' : ''}`}
-                  aria-selected={isSelected}
-                  aria-controls={`studio-panel-${tab.id}`}
-                  tabIndex={isSelected ? 0 : -1}
-                  title={tab.description}
-                  onClick={() => setActiveTab(tab.id)}
-                  onKeyDown={(event) => handleTabKeyDown(tab.id, event)}
-                >
-                  <span>{tab.label}</span>
-                  {showLiveDot && <span className="studio-tab-dot" aria-label="Scan running" />}
-                  {showQueueBadge && (
-                    <span
-                      className="studio-tab-badge"
-                      aria-label={batches.length > 0 ? `${batches.length} batches` : `${draftSources.length} draft sources`}
+                <div className="nle-command-controls">
+                  <MaterialRippleButton
+                    variant="pill"
+                    accent={isLightTheme ? 'amber' : 'violet'}
+                    active={isLightTheme}
+                    className={`nle-fx-toggle m3-theme-switch${isLightTheme ? ' m3-theme-switch-light' : ' m3-theme-switch-dark'}`}
+                    aria-pressed={isLightTheme}
+                    aria-label={isLightTheme ? 'Light mode active — switch to dark mode' : 'Dark mode active — switch to light mode'}
+                    onClick={toggleTheme}
+                    title={isLightTheme ? 'Light Mode (Material You Daylight) — click for Dark Mode' : 'Dark Mode (Material 3 Obsidian) — click for Light Mode'}
+                  >
+                    <span className="m3-chip-glyph" aria-hidden="true">{isLightTheme ? '☀' : '🌙'}</span>
+                    <span>{isLightTheme ? 'Light' : 'Dark'}</span>
+                  </MaterialRippleButton>
+
+                  <MaterialRippleButton
+                    variant="pill"
+                    accent="cyan"
+                    active={hoverFxEnabled && !suspendWebgl}
+                    className={`nle-fx-toggle${hoverFxEnabled && !suspendWebgl ? ' nle-fx-toggle-on' : ''}`}
+                    aria-pressed={hoverFxEnabled}
+                    onClick={toggleHoverFx}
+                    disabled={liteMode || gpuSaverActive}
+                    title="Toggle 3D perspective tilt, cursor spotlight, inner parallax, and neon border hover effects"
+                  >
+                    <span>✦ 3D Hover FX: {hoverFxEnabled && !suspendWebgl ? 'ON' : 'OFF'}</span>
+                  </MaterialRippleButton>
+
+                  <MaterialRippleButton
+                    variant="pill"
+                    accent="amber"
+                    active={liteMode}
+                    className={`nle-fx-toggle${liteMode ? ' nle-fx-toggle-lite-on' : ''}`}
+                    aria-pressed={liteMode}
+                    onClick={toggleLiteMode}
+                    title="Lite Mode disables all 3D WebGL, blur, and motion for zero GPU overhead"
+                  >
+                    <span>⚡ Lite Mode: {liteMode ? 'ON' : 'OFF'}</span>
+                  </MaterialRippleButton>
+
+                  <MaterialRippleButton
+                    variant="pill"
+                    accent={gpuSaverActive ? 'amber' : 'emerald'}
+                    active={gpuSaverActive}
+                    className={`nle-gpu-saver-pill${gpuSaverActive ? ' nle-gpu-saver-pill-active' : ''}`}
+                    aria-pressed={gpuSaverActive}
+                    onClick={() => setSimulateProcessingSaver((prev) => !prev)}
+                    title="Automatically suspends 3D & FX whenever CUDA processing starts (click when idle to preview GPU Saver)"
+                  >
+                    {gpuSaverActive
+                      ? '● GPU Saver: Active (Zero-GPU)'
+                      : '○ Auto GPU Saver: Armed'}
+                  </MaterialRippleButton>
+
+                  <div className="topbar-meta">
+                    <span className="stage-tag">{status.stage}</span>
+                    <span className="version-label">v{status.appVersion}</span>
+                  </div>
+                </div>
+              </header>
+
+              <FxSurface3D accent="cyan" intensity="subtle" as="section" className="hero studio-hero-compact" id="overview" aria-labelledby="hero-title">
+                <div className="hero-copy">
+                  <p className="eyebrow">Local GPU Video Restoration · LTX-2.5 · Spandrel · Whisper</p>
+                  <h1 id="hero-title">Precision restoration. Frame by frame.</h1>
+                  <p className="hero-description">
+                    2027-grade offline Windows 11 workstation for continuous-span LTX-2.5 de-pixelation, photorealistic prior-demosaic rescue, 4× Spandrel upscaling, and local subtitle generation. Visual FX auto-suspend to zero GPU overhead during processing.
+                  </p>
+                  <div className="hero-signals" aria-label="Workstation status">
+                    <span className={connection.connected ? 'hero-signal hero-signal-live' : 'hero-signal'}>
+                      <i aria-hidden="true" />{connection.connected ? 'Local core connected' : 'Waiting for local core'}
+                    </span>
+                    <span className="hero-signal"><i aria-hidden="true" />Measured scan telemetry</span>
+                    <span className="hero-signal">
+                      <i aria-hidden="true" />{apiV2Readiness.connectionLabel}
+                    </span>
+                  </div>
+                </div>
+                <div className="emblem-panel studio-emblem-compact" aria-label="Decorative wireframe emblem">
+                  <Suspense fallback={<div className="emblem-fallback" aria-hidden="true" />}>
+                    <StudioEmblem paused={gpuSaverActive} suspendWebgl={suspendWebgl} />
+                  </Suspense>
+                  <span className="emblem-caption">{suspendWebgl ? 'LITE / GPU SAVER' : 'NIRMAL / 3D ENGINE'}</span>
+                </div>
+              </FxSurface3D>
+
+              <div
+                id="studio-panel-overview"
+                role="tabpanel"
+                aria-labelledby="studio-tab-overview"
+                tabIndex={0}
+                className="studio-tabpanel"
+                hidden={activeTab !== 'overview'}
+              >
+                <AnimatePresence mode="wait" initial={false}>
+                  {activeTab === 'overview' && (
+                    <motion.div
+                      key="panel-overview"
+                      className="studio-panel-stack"
+                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      transition={tabSpring}
                     >
-                      {queueBadgeCount}
-                    </span>
+                      <Suspense fallback={<section className="pipeline-viz-panel panel-loading" role="status">Loading 3D pipeline visualizer…</section>}>
+                        <PipelineVisualizer3D
+                          mode={upscaleMode}
+                          telemetry={telemetry}
+                          jobStatus={jobStatus}
+                          batches={batches}
+                          coreConnected={connection.connected}
+                          processingWorkersReady={status.processingWorkersReady}
+                          capabilities={capabilitiesProbe}
+                          suspendWebgl={suspendWebgl}
+                        />
+                      </Suspense>
+
+                      <StudioTimelinePreview
+                        sourcePath={inputPath}
+                        onJumpToScan={() => setActiveTab('scan')}
+                      />
+
+                      <ProcessingTelemetryPanel telemetry={telemetry} />
+
+                      <div className="studio-quick-actions" aria-label="Quick workspace jumps">
+                        <FxSurface3D
+                          accent="cyan"
+                          intensity="medium"
+                          onClick={() => setActiveTab('scan')}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              setActiveTab('scan')
+                            }
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          className="studio-quick-action"
+                        >
+                          <strong>Stage 1 scan</strong>
+                          <span>{connection.connected ? 'Core connected · open launcher' : 'Core unavailable · inspect form'}</span>
+                        </FxSurface3D>
+                        <FxSurface3D
+                          accent="violet"
+                          intensity="medium"
+                          onClick={() => setActiveTab('workflow')}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              setActiveTab('workflow')
+                            }
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          className="studio-quick-action"
+                        >
+                          <strong>Workflow &amp; Advanced Studio</strong>
+                          <span>{upscaleMode.replaceAll('_', ' ')} · Presets, Rescue &amp; Caps</span>
+                        </FxSurface3D>
+                        <FxSurface3D
+                          accent="emerald"
+                          intensity="medium"
+                          onClick={() => setActiveTab('adapters')}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              setActiveTab('adapters')
+                            }
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          className="studio-quick-action"
+                        >
+                          <strong>Model Hub &amp; LoRA Stack</strong>
+                          <span>11 AI Models · Kukkiri Import · SHA-256 Verified</span>
+                        </FxSurface3D>
+                        <FxSurface3D
+                          accent="amber"
+                          intensity="medium"
+                          onClick={() => setActiveTab('queue')}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              setActiveTab('queue')
+                            }
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          className="studio-quick-action"
+                        >
+                          <strong>Batch queue</strong>
+                          <span>{batches.length} batches · {draftSources.length} draft sources</span>
+                        </FxSurface3D>
+                      </div>
+                    </motion.div>
                   )}
-                </button>
-              )
-            })}
-          </div>
-        </nav>
-
-        <div
-          id="studio-panel-overview"
-          role="tabpanel"
-          aria-labelledby="studio-tab-overview"
-          tabIndex={0}
-          className="studio-tabpanel"
-          hidden={activeTab !== 'overview'}
-        >
-          {activeTab === 'overview' && (
-            <div className="studio-panel-stack">
-              <Suspense fallback={<section className="pipeline-viz-panel panel-loading" role="status">Loading 3D pipeline visualizer…</section>}>
-                <PipelineVisualizer3D
-                  mode={upscaleMode}
-                  telemetry={telemetry}
-                  jobStatus={jobStatus}
-                  batches={batches}
-                  coreConnected={connection.connected}
-                  processingWorkersReady={status.processingWorkersReady}
-                  capabilities={capabilitiesProbe}
-                  suspendWebgl={suspendWebgl}
-                />
-              </Suspense>
-
-              <StudioTimelinePreview
-                sourcePath={inputPath}
-                onJumpToScan={() => setActiveTab('scan')}
-              />
-
-              <ProcessingTelemetryPanel telemetry={telemetry} />
-
-              <div className="studio-quick-actions" aria-label="Quick workspace jumps">
-                <FxSurface3D accent="cyan" intensity="medium" onClick={() => setActiveTab('scan')} role="button" tabIndex={0} className="studio-quick-action">
-                  <strong>Stage 1 scan</strong>
-                  <span>{connection.connected ? 'Core connected · open launcher' : 'Core unavailable · inspect form'}</span>
-                </FxSurface3D>
-                <FxSurface3D accent="violet" intensity="medium" onClick={() => setActiveTab('workflow')} role="button" tabIndex={0} className="studio-quick-action">
-                  <strong>Workflow &amp; Advanced Studio</strong>
-                  <span>{upscaleMode.replaceAll('_', ' ')} · Presets, Rescue &amp; Caps</span>
-                </FxSurface3D>
-                <FxSurface3D accent="emerald" intensity="medium" onClick={() => setActiveTab('adapters')} role="button" tabIndex={0} className="studio-quick-action">
-                  <strong>Model Hub &amp; LoRA Stack</strong>
-                  <span>11 AI Models · Kukkiri Import · SHA-256 Verified</span>
-                </FxSurface3D>
-                <FxSurface3D accent="amber" intensity="medium" onClick={() => setActiveTab('queue')} role="button" tabIndex={0} className="studio-quick-action">
-                  <strong>Batch queue</strong>
-                  <span>{batches.length} batches · {draftSources.length} draft sources</span>
-                </FxSurface3D>
+                </AnimatePresence>
               </div>
-            </div>
-          )}
-        </div>
 
-        <div
-          id="studio-panel-scan"
-          role="tabpanel"
-          aria-labelledby="studio-tab-scan"
-          tabIndex={0}
-          className="studio-tabpanel"
-          hidden={activeTab !== 'scan'}
-        >
-          {activeTab === 'scan' && (
-            <div className="studio-panel-stack">
-              <section className="scan-launch panel" aria-labelledby="scan-launch-title">
-                <div className="panel-heading">
-                  <div>
-                    <p className="eyebrow">Stage 1 · real model inference</p>
-                    <h2 id="scan-launch-title">Start a video scan</h2>
-                  </div>
-                  <StatusValue ready={connection.connected}>
-                    {connection.connected ? 'Core connected' : 'Core unavailable'}
-                  </StatusValue>
-                </div>
-                <form className="scan-form" onSubmit={(event) => void startScan(event)}>
-                  <label className="scan-field">
-                    <span>Source video path</span>
-                    <input
-                      autoComplete="off"
-                      value={inputPath}
-                      onChange={(event) => setInputPath(event.currentTarget.value)}
-                      placeholder="F:\\Videos\\source.mkv"
-                      required
-                    />
-                  </label>
-                  <label className="scan-field">
-                    <span>Output file path (later stage)</span>
-                    <input
-                      autoComplete="off"
-                      value={outputPath}
-                      onChange={(event) => setOutputPath(event.currentTarget.value)}
-                      placeholder="F:\\Videos\\source-restored.mkv"
-                      required
-                    />
-                    <small>Stage 1 scans and saves its manifest. It does not create this video yet.</small>
-                  </label>
-                  <label className="scan-field scan-field-wide">
-                    <span>Verified detector weights folder</span>
-                    <input
-                      autoComplete="off"
-                      value={weightsRoot}
-                      onChange={(event) => setWeightsRoot(event.currentTarget.value)}
-                      placeholder="F:\\path\\to\\kukkiri\\models"
-                      required
-                    />
-                  </label>
-                  <div className="scan-form-actions">
-                    <button className="scan-start-button" type="submit" disabled={!connection.connected || submitting}>
-                      {submitting ? 'Starting scan…' : 'Start real scan'}
-                    </button>
-                    <span className={`scan-job-state scan-job-state-${jobStatus}`}>
-                      {jobStatus === 'stage-complete' ? 'Stage 1 complete' : jobStatus}
-                    </span>
-                    <span className="scan-job-id">{activeJobId ? `Job ${activeJobId}` : 'Whole-video selection'}</span>
-                  </div>
-                </form>
-                <p className="scan-status-message" role="status">{message}</p>
-              </section>
+              <div
+                id="studio-panel-scan"
+                role="tabpanel"
+                aria-labelledby="studio-tab-scan"
+                tabIndex={0}
+                className="studio-tabpanel"
+                hidden={activeTab !== 'scan'}
+              >
+                <AnimatePresence mode="wait" initial={false}>
+                  {activeTab === 'scan' && (
+                    <motion.div
+                      key="panel-scan"
+                      className="studio-panel-stack"
+                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      transition={tabSpring}
+                    >
+                      <section className="scan-launch panel" aria-labelledby="scan-launch-title">
+                        <div className="panel-heading">
+                          <div>
+                            <p className="eyebrow">Stage 1 · real model inference</p>
+                            <h2 id="scan-launch-title">Start a video scan</h2>
+                          </div>
+                          <StatusValue ready={connection.connected}>
+                            {connection.connected ? 'Core connected' : 'Core unavailable'}
+                          </StatusValue>
+                        </div>
+                        <form className="scan-form" onSubmit={(event) => void startScan(event)}>
+                          <label className="scan-field">
+                            <span>Source video path</span>
+                            <input
+                              autoComplete="off"
+                              value={inputPath}
+                              onChange={(event) => setInputPath(event.currentTarget.value)}
+                              placeholder="F:\\Videos\\source.mkv"
+                              required
+                            />
+                          </label>
+                          <label className="scan-field">
+                            <span>Output file path (later stage)</span>
+                            <input
+                              autoComplete="off"
+                              value={outputPath}
+                              onChange={(event) => setOutputPath(event.currentTarget.value)}
+                              placeholder="F:\\Videos\\source-restored.mkv"
+                              required
+                            />
+                            <small>Stage 1 scans and saves its manifest. It does not create this video yet.</small>
+                          </label>
+                          <label className="scan-field scan-field-wide">
+                            <span>Verified detector weights folder</span>
+                            <input
+                              autoComplete="off"
+                              value={weightsRoot}
+                              onChange={(event) => setWeightsRoot(event.currentTarget.value)}
+                              placeholder="F:\\path\\to\\kukkiri\\models"
+                              required
+                            />
+                          </label>
+                          <div className="scan-form-actions">
+                            <button className="scan-start-button" type="submit" disabled={!connection.connected || submitting}>
+                              {submitting ? 'Starting scan…' : 'Start real scan'}
+                            </button>
+                            <span className={`scan-job-state scan-job-state-${jobStatus}`}>
+                              {jobStatus === 'stage-complete' ? 'Stage 1 complete' : jobStatus}
+                            </span>
+                            <span className="scan-job-id">{activeJobId ? `Job ${activeJobId}` : 'Whole-video selection'}</span>
+                          </div>
+                        </form>
+                        <p className="scan-status-message" role="status">{message}</p>
+                      </section>
 
-              <ProcessingTelemetryPanel telemetry={telemetry} />
-            </div>
-          )}
-        </div>
+                      <ProcessingTelemetryPanel telemetry={telemetry} />
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
 
-        <div
-          id="studio-panel-workflow"
-          role="tabpanel"
-          aria-labelledby="studio-tab-workflow"
-          tabIndex={0}
-          className="studio-tabpanel"
-          hidden={activeTab !== 'workflow'}
-        >
-          {activeTab === 'workflow' && (
-            <div className="studio-panel-stack">
-              <section className="nirmal-upscale-panel" aria-labelledby="upscale-unavailable-title">
-                <header className="nirmal-upscale-panel-head">
-                  <div>
-                    <p className="nirmal-upscale-eyebrow">LATER PIPELINE STAGE</p>
-                    <h2 id="upscale-unavailable-title">Upscale workflow</h2>
-                  </div>
-                  <span className="nirmal-upscale-connection">{apiV2Readiness.connectionLabel}</span>
-                </header>
-                <p className="nirmal-upscale-muted" role="status">
-                  {apiV2Readiness.summary} Settings and source intake are local drafts. Media probing is still unavailable.
+              <div
+                id="studio-panel-workflow"
+                role="tabpanel"
+                aria-labelledby="studio-tab-workflow"
+                tabIndex={0}
+                className="studio-tabpanel"
+                hidden={activeTab !== 'workflow'}
+              >
+                <AnimatePresence mode="wait" initial={false}>
+                  {activeTab === 'workflow' && (
+                    <motion.div
+                      key="panel-workflow"
+                      className="studio-panel-stack"
+                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      transition={tabSpring}
+                    >
+                      <section className="nirmal-upscale-panel" aria-labelledby="upscale-unavailable-title">
+                        <header className="nirmal-upscale-panel-head">
+                          <div>
+                            <p className="nirmal-upscale-eyebrow">LATER PIPELINE STAGE</p>
+                            <h2 id="upscale-unavailable-title">Upscale workflow</h2>
+                          </div>
+                          <span className="nirmal-upscale-connection">{apiV2Readiness.connectionLabel}</span>
+                        </header>
+                        <p className="nirmal-upscale-muted" role="status">
+                          {apiV2Readiness.summary} Settings and source intake are local drafts. Media probing is still unavailable.
+                        </p>
+                        {restorationBlocker && (
+                          <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="status">
+                            <span><strong>{restorationBlocker.label}:</strong> {restorationBlocker.detail}</span>
+                          </div>
+                        )}
+                      </section>
+
+                      <Suspense fallback={<section className="nirmal-upscale-panel panel-loading" role="status">Loading workflow panels…</section>}>
+                        <div className="workspace-grid">
+                          <div className="workspace-grid-col">
+                            <PresetModePanel
+                              mode={upscaleMode}
+                              settings={upscaleSettings}
+                              models={modelsProbe.kind === 'loaded' ? modelsProbe.models : null}
+                              onModeChange={setUpscaleMode}
+                              onSettingsChange={setUpscaleSettings}
+                            />
+
+                            <SubtitleWorkflowPanel
+                              mode={upscaleMode}
+                              settings={subtitleWorkflow}
+                              outputContainer={outputSettings.container}
+                              readinessChecks={upscalePreflightChecks}
+                              onSettingsChange={setSubtitleWorkflow}
+                              onOutputContainerChange={(container) => setOutputSettings((current) => ({ ...current, container }))}
+                            />
+                          </div>
+
+                          <div className="workspace-grid-col">
+                            <WorkflowTemplatePanel
+                              mode={upscaleMode}
+                              upscale={upscaleSettings}
+                              subtitle={subtitleWorkflow}
+                              output={outputSettings}
+                              onApply={(template) => {
+                                setUpscaleMode(template.mode)
+                                setUpscaleSettings(template.upscale)
+                                setSubtitleWorkflow(template.subtitle)
+                                setOutputSettings(template.output)
+                              }}
+                            />
+
+                            <ExecutionPlanPanel
+                              mode={upscaleMode}
+                              upscale={upscaleSettings}
+                              subtitle={subtitleWorkflow}
+                              output={outputSettings}
+                              sourceCount={draftSources.length}
+                              recursive={recursiveSources}
+                              capabilities={capabilitiesProbe}
+                            />
+
+                            <OutputPreflightPanel
+                              settings={outputSettings}
+                              preflightChecks={upscalePreflightChecks}
+                              availableVideoEncoders={capabilitiesProbe.state === 'loaded'
+                                ? capabilitiesProbe.value.media_tools.ffmpeg_features.video_encoders
+                                : null}
+                              onSettingsChange={setOutputSettings}
+                              onBrowseOutputRoot={() => void browseOutputDirectory('output_root')}
+                              onBrowseTempRoot={() => void browseOutputDirectory('temp_root')}
+                            />
+                          </div>
+                        </div>
+
+                        {upscaleIntakeMessage && <p className="scan-status-message" role="status">{upscaleIntakeMessage}</p>}
+                      </Suspense>
+
+                      <AdvancedSettingsStudio />
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+
+              <div
+                id="studio-panel-queue"
+                role="tabpanel"
+                aria-labelledby="studio-tab-queue"
+                tabIndex={0}
+                className="studio-tabpanel"
+                hidden={activeTab !== 'queue'}
+              >
+                <AnimatePresence mode="wait" initial={false}>
+                  {activeTab === 'queue' && (
+                    <motion.div
+                      key="panel-queue"
+                      className="studio-panel-stack"
+                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      transition={tabSpring}
+                    >
+                      <div className="studio-queue-summary-strip" role="status">
+                        <span><strong>Mode:</strong> {upscaleMode.replaceAll('_', ' ')}</span>
+                        <span><strong>Readiness:</strong> {apiV2Readiness.connectionLabel}</span>
+                        <span><strong>Drafts:</strong> {draftSources.length}</span>
+                        <span><strong>Batches:</strong> {batches.length}</span>
+                      </div>
+
+                      {upscaleIntakeMessage && <p className="scan-status-message" role="status">{upscaleIntakeMessage}</p>}
+
+                      <Suspense fallback={<section className="nirmal-upscale-panel panel-loading" role="status">Loading batch queue…</section>}>
+                        <BatchQueuePanel
+                          mode={upscaleMode}
+                          subtitleWorkflow={subtitleWorkflow}
+                          outputContainer={outputSettings.container}
+                          draftSources={draftSources}
+                          recursive={recursiveSources}
+                          backendAvailability={apiV2Readiness.backendAvailability}
+                          preflightChecks={upscalePreflightChecks}
+                          submitError={upscaleSubmitError}
+                          actionError={upscaleActionError}
+                          batches={batches}
+                          streamStatus={streamStatus}
+                          pendingControlIds={pendingControlIds}
+                          onAddFiles={() => void addUpscaleFiles()}
+                          onAddFolder={() => void addUpscaleFolder()}
+                          onAddManualPath={addDraftSource}
+                          onRemoveSource={(id) => setDraftSources((current) => current.filter((source) => source.id !== id))}
+                          onRecursiveChange={setRecursiveSources}
+                          onSubmitBatch={() => void submitUpscale('batch')}
+                          onSubmitSingle={() => void submitUpscale('single')}
+                          onRefreshBatch={apiV2Client ? (batchId) => void refreshBatchAndJobs(apiV2Client, batchId) : undefined}
+                          onPauseBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'pause') : undefined}
+                          onResumeBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'resume') : undefined}
+                          onStopBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'stop') : undefined}
+                          onPauseItem={apiV2Client ? (jobId) => void controlJob(jobId, 'pause') : undefined}
+                          onResumeItem={apiV2Client ? (jobId) => void controlJob(jobId, 'resume') : undefined}
+                          onStopItem={apiV2Client ? (jobId) => void controlJob(jobId, 'stop') : undefined}
+                          onOpenOutputFile={onOpenOutputFile}
+                        />
+                      </Suspense>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+
+              <div
+                id="studio-panel-adapters"
+                role="tabpanel"
+                aria-labelledby="studio-tab-adapters"
+                tabIndex={0}
+                className="studio-tabpanel"
+                hidden={activeTab !== 'adapters'}
+              >
+                <AnimatePresence mode="wait" initial={false}>
+                  {activeTab === 'adapters' && (
+                    <motion.div
+                      key="panel-adapters"
+                      className="studio-panel-stack"
+                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      transition={tabSpring}
+                    >
+                      <ModelHubPanel
+                        coreBaseUrl={coreBaseUrl}
+                        sessionToken={connection.sessionToken}
+                        coreConnected={connection.connected}
+                      />
+                      <Suspense fallback={<section className="lora-panel panel-loading" role="status">Loading adapter workspace…</section>}>
+                        <LoraModulesPanel connection={connection} />
+                      </Suspense>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+
+              <div
+                id="studio-panel-system"
+                role="tabpanel"
+                aria-labelledby="studio-tab-system"
+                tabIndex={0}
+                className="studio-tabpanel"
+                hidden={activeTab !== 'system'}
+              >
+                <AnimatePresence mode="wait" initial={false}>
+                  {activeTab === 'system' && (
+                    <motion.div
+                      key="panel-system"
+                      className="studio-panel-stack"
+                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      transition={tabSpring}
+                    >
+                      <section className="status-panel" aria-labelledby="status-title">
+                        <div className="panel-heading">
+                          <div>
+                            <p className="eyebrow">Current system state</p>
+                            <h2 id="status-title">Runtime connection</h2>
+                          </div>
+                          <span className="protocol-label">Protocol {status.protocolVersion}</span>
+                        </div>
+
+                        <dl className="status-list">
+                          <div className="status-row">
+                            <dt>Core runtime</dt>
+                            <dd><StatusValue ready={status.coreRuntimePresent}>{status.coreRuntimePresent ? 'Present' : 'Not detected'}</StatusValue></dd>
+                          </div>
+                          <div className="status-row">
+                            <dt>Core process</dt>
+                            <dd><StatusValue ready={status.coreProcessConnected}>{status.coreProcessConnected ? 'Connected' : 'Not connected'}</StatusValue></dd>
+                          </div>
+                          <div className="status-row">
+                            <dt>Full processing workers</dt>
+                            <dd><StatusValue ready={status.processingWorkersReady}>{status.processingWorkersReady ? 'Ready' : 'Later pipeline stages unavailable'}</StatusValue></dd>
+                          </div>
+                        </dl>
+
+                        <p className="status-message">{status.statusMessage}</p>
+                      </section>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+
+              <footer className="stage-note">
+                <span className="note-marker" aria-hidden="true">01</span>
+                <p>
+                  This workspace reports live Stage 1 scan events and verified API v2 snapshots only. Visual 3D FX automatically pause whenever CUDA processing starts or Lite Mode is enabled.
                 </p>
-                {restorationBlocker && (
-                  <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="status">
-                    <span><strong>{restorationBlocker.label}:</strong> {restorationBlocker.detail}</span>
-                  </div>
-                )}
-              </section>
-
-              <Suspense fallback={<section className="nirmal-upscale-panel panel-loading" role="status">Loading workflow panels…</section>}>
-                <div className="workspace-grid">
-                  <div className="workspace-grid-col">
-                    <PresetModePanel
-                      mode={upscaleMode}
-                      settings={upscaleSettings}
-                      models={modelsProbe.kind === 'loaded' ? modelsProbe.models : null}
-                      onModeChange={setUpscaleMode}
-                      onSettingsChange={setUpscaleSettings}
-                    />
-
-                    <SubtitleWorkflowPanel
-                      mode={upscaleMode}
-                      settings={subtitleWorkflow}
-                      outputContainer={outputSettings.container}
-                      readinessChecks={upscalePreflightChecks}
-                      onSettingsChange={setSubtitleWorkflow}
-                      onOutputContainerChange={(container) => setOutputSettings((current) => ({ ...current, container }))}
-                    />
-                  </div>
-
-                  <div className="workspace-grid-col">
-                    <WorkflowTemplatePanel
-                      mode={upscaleMode}
-                      upscale={upscaleSettings}
-                      subtitle={subtitleWorkflow}
-                      output={outputSettings}
-                      onApply={(template) => {
-                        setUpscaleMode(template.mode)
-                        setUpscaleSettings(template.upscale)
-                        setSubtitleWorkflow(template.subtitle)
-                        setOutputSettings(template.output)
-                      }}
-                    />
-
-                    <ExecutionPlanPanel
-                      mode={upscaleMode}
-                      upscale={upscaleSettings}
-                      subtitle={subtitleWorkflow}
-                      output={outputSettings}
-                      sourceCount={draftSources.length}
-                      recursive={recursiveSources}
-                      capabilities={capabilitiesProbe}
-                    />
-
-                    <OutputPreflightPanel
-                      settings={outputSettings}
-                      preflightChecks={upscalePreflightChecks}
-                      availableVideoEncoders={capabilitiesProbe.state === 'loaded'
-                        ? capabilitiesProbe.value.media_tools.ffmpeg_features.video_encoders
-                        : null}
-                      onSettingsChange={setOutputSettings}
-                      onBrowseOutputRoot={() => void browseOutputDirectory('output_root')}
-                      onBrowseTempRoot={() => void browseOutputDirectory('temp_root')}
-                    />
-                  </div>
-                </div>
-
-                {upscaleIntakeMessage && <p className="scan-status-message" role="status">{upscaleIntakeMessage}</p>}
-              </Suspense>
-
-              <AdvancedSettingsStudio />
+              </footer>
             </div>
-          )}
-        </div>
-
-        <div
-          id="studio-panel-queue"
-          role="tabpanel"
-          aria-labelledby="studio-tab-queue"
-          tabIndex={0}
-          className="studio-tabpanel"
-          hidden={activeTab !== 'queue'}
-        >
-          {activeTab === 'queue' && (
-            <div className="studio-panel-stack">
-              <div className="studio-queue-summary-strip" role="status">
-                <span><strong>Mode:</strong> {upscaleMode.replaceAll('_', ' ')}</span>
-                <span><strong>Readiness:</strong> {apiV2Readiness.connectionLabel}</span>
-                <span><strong>Drafts:</strong> {draftSources.length}</span>
-                <span><strong>Batches:</strong> {batches.length}</span>
-              </div>
-
-              {upscaleIntakeMessage && <p className="scan-status-message" role="status">{upscaleIntakeMessage}</p>}
-
-              <Suspense fallback={<section className="nirmal-upscale-panel panel-loading" role="status">Loading batch queue…</section>}>
-                <BatchQueuePanel
-                  mode={upscaleMode}
-                  subtitleWorkflow={subtitleWorkflow}
-                  outputContainer={outputSettings.container}
-                  draftSources={draftSources}
-                  recursive={recursiveSources}
-                  backendAvailability={apiV2Readiness.backendAvailability}
-                  preflightChecks={upscalePreflightChecks}
-                  submitError={upscaleSubmitError}
-                  actionError={upscaleActionError}
-                  batches={batches}
-                  streamStatus={streamStatus}
-                  pendingControlIds={pendingControlIds}
-                  onAddFiles={() => void addUpscaleFiles()}
-                  onAddFolder={() => void addUpscaleFolder()}
-                  onAddManualPath={addDraftSource}
-                  onRemoveSource={(id) => setDraftSources((current) => current.filter((source) => source.id !== id))}
-                  onRecursiveChange={setRecursiveSources}
-                  onSubmitBatch={() => void submitUpscale('batch')}
-                  onSubmitSingle={() => void submitUpscale('single')}
-                  onRefreshBatch={apiV2Client ? (batchId) => void refreshBatchAndJobs(apiV2Client, batchId) : undefined}
-                  onPauseBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'pause') : undefined}
-                  onResumeBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'resume') : undefined}
-                  onStopBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'stop') : undefined}
-                  onPauseItem={apiV2Client ? (jobId) => void controlJob(jobId, 'pause') : undefined}
-                  onResumeItem={apiV2Client ? (jobId) => void controlJob(jobId, 'resume') : undefined}
-                  onStopItem={apiV2Client ? (jobId) => void controlJob(jobId, 'stop') : undefined}
-                  onOpenOutputFile={onOpenOutputFile}
-                />
-              </Suspense>
-            </div>
-          )}
-        </div>
-
-        <div
-          id="studio-panel-adapters"
-          role="tabpanel"
-          aria-labelledby="studio-tab-adapters"
-          tabIndex={0}
-          className="studio-tabpanel"
-          hidden={activeTab !== 'adapters'}
-        >
-          {activeTab === 'adapters' && (
-            <div className="studio-panel-stack">
-              <ModelHubPanel
-                coreBaseUrl={coreBaseUrl}
-                sessionToken={connection.sessionToken}
-                coreConnected={connection.connected}
-              />
-              <Suspense fallback={<section className="lora-panel panel-loading" role="status">Loading adapter workspace…</section>}>
-                <LoraModulesPanel connection={connection} />
-              </Suspense>
-            </div>
-          )}
-        </div>
-
-        <div
-          id="studio-panel-system"
-          role="tabpanel"
-          aria-labelledby="studio-tab-system"
-          tabIndex={0}
-          className="studio-tabpanel"
-          hidden={activeTab !== 'system'}
-        >
-          {activeTab === 'system' && (
-            <div className="studio-panel-stack">
-              <section className="status-panel" aria-labelledby="status-title">
-                <div className="panel-heading">
-                  <div>
-                    <p className="eyebrow">Current system state</p>
-                    <h2 id="status-title">Runtime connection</h2>
-                  </div>
-                  <span className="protocol-label">Protocol {status.protocolVersion}</span>
-                </div>
-
-                <dl className="status-list">
-                  <div className="status-row">
-                    <dt>Core runtime</dt>
-                    <dd><StatusValue ready={status.coreRuntimePresent}>{status.coreRuntimePresent ? 'Present' : 'Not detected'}</StatusValue></dd>
-                  </div>
-                  <div className="status-row">
-                    <dt>Core process</dt>
-                    <dd><StatusValue ready={status.coreProcessConnected}>{status.coreProcessConnected ? 'Connected' : 'Not connected'}</StatusValue></dd>
-                  </div>
-                  <div className="status-row">
-                    <dt>Full processing workers</dt>
-                    <dd><StatusValue ready={status.processingWorkersReady}>{status.processingWorkersReady ? 'Ready' : 'Later pipeline stages unavailable'}</StatusValue></dd>
-                  </div>
-                </dl>
-
-                <p className="status-message">{status.statusMessage}</p>
-              </section>
-            </div>
-          )}
-        </div>
-
-        <footer className="stage-note">
-          <span className="note-marker" aria-hidden="true">01</span>
-          <p>
-            This workspace reports live Stage 1 scan events and verified API v2 snapshots only. Visual 3D FX automatically pause whenever CUDA processing starts or Lite Mode is enabled.
-          </p>
-        </footer>
-      </motion.main>
-    </MotionConfig>
+          </div>
+        </motion.main>
+      </MotionConfig>
     </StudioVisualFxContext.Provider>
   )
 }
