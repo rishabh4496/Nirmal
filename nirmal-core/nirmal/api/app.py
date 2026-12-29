@@ -352,8 +352,10 @@ def _v2_json_body(model: type[BaseModel]) -> Any:
             message = str(errors[0]["msg"]).removeprefix("Value error, ") if errors else "The request is invalid."
             if field is None:
                 for name, path in (
+                    ("profile_id", "profile_id"),
                     ("restoration_settings", "restoration_settings"),
                     ("upscale", "upscale"),
+                    ("subtitle", "subtitle"),
                     ("device_policy", "upscale.device_policy"),
                     ("device_ids", "upscale.device_ids"),
                     ("tile_size", "upscale.tile_size"),
@@ -683,11 +685,13 @@ def _subtitle_engine_status(settings: SubtitleSettings | None) -> Any | None:
     except ImportError:
         return None
     model_root = os.environ.get("NIRMAL_SUBTITLE_MODEL_ROOT")
-    return engine.engine_status(
-        Path(model_root) if model_root else None,
-        checkpoint=settings.checkpoint if settings is not None else "auto",
-        device=settings.device if settings is not None else "auto",
-    )
+    kwargs: dict[str, Any] = {
+        "checkpoint": settings.checkpoint if settings is not None else engine.CHECKPOINT,
+        "device": settings.device if settings is not None else "auto",
+    }
+    if model_root:
+        kwargs["model_root"] = Path(model_root)
+    return engine.engine_status(**kwargs)
 
 
 def _subtitle_engine_reason(settings: SubtitleSettings | None) -> str | None:
@@ -964,6 +968,8 @@ def _build_v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dic
             "upscale_only": "upscaled",
             "restore_then_upscale": "restored-upscaled",
             "subtitle_only": "subtitled",
+            "restore_only_and_subtitle": "restored-subtitled",
+            "upscale_only_and_subtitle": "upscaled-subtitled",
             "restore_then_upscale_and_subtitle": "restored-upscaled-subtitled",
         }[body.mode]
         output_path = output_root / f"{path.stem}.{output_label}{extension}"
@@ -1028,7 +1034,7 @@ def create_app(
     v2_dispatcher = V2JobDispatcher(
         store,
         executor=v2_executor,
-        model_is_selectable=v2_model_is_selectable or (lambda: _available_engine_count() > 0 or _subtitle_engine_reason(None) is None),
+        model_is_selectable=v2_model_is_selectable or (lambda: _available_engine_count() > 0),
         subtitle_engine_is_ready=lambda subtitle: _subtitle_engine_reason(SubtitleSettings.model_validate(subtitle)) is None,
     )
     def has_active_video_work() -> bool:
@@ -1142,11 +1148,12 @@ def create_app(
         selected = body.segmentation or (body.upscale.segmentation if body.upscale is not None else SegmentationSettings())
         return selected.model_dump(mode="json")
 
-    async def accept_v2_batch(body: BatchCreateRequest) -> dict[str, Any]:
+    async def accept_v2_batch(body: BatchCreateRequest, *, persist_no_work: bool = True) -> dict[str, Any]:
         if body.mode == "restore_then_upscale":
             raise _ApiFault(422, "unsupported_mode", "restore_then_upscale is not implemented in this slice.", details={"field": "mode"})
-        if body.mode == "restore_then_upscale_and_subtitle" and body.restoration_settings is not None:
-            # A combined job must not be accepted unless its restoration engine can run now.
+        if body.mode in {"restore_only_and_subtitle", "restore_then_upscale_and_subtitle"} and body.restoration_settings is not None:
+            # Subtitle modes that include restoration must not be accepted unless
+            # the selected restoration worker reports ready now.
             restoration_reason = await asyncio.to_thread(_restoration_engine_reason, body.restoration_settings)
             if restoration_reason is not None:
                 raise _ApiFault(
@@ -1171,7 +1178,16 @@ def create_app(
                     "The selected local subtitle engine is not available.",
                     details={"reason_code": reason},
                 )
-        if not v2_dispatcher.processing_workers_ready:
+        if body.mode == "subtitle_only":
+            subtitle_data = body.subtitle.model_dump(mode="json") if body.subtitle is not None else None
+            if not v2_dispatcher.subtitle_workers_ready_for(subtitle_data):
+                raise _ApiFault(
+                    503,
+                    "workers_not_ready",
+                    "This build has no connected subtitle processing worker, so the batch cannot be queued.",
+                    retryable=True,
+                )
+        elif not v2_dispatcher.processing_workers_ready:
             raise _ApiFault(
                 503,
                 "workers_not_ready",
@@ -1179,6 +1195,17 @@ def create_app(
                 retryable=True,
             )
         manifest, excluded = await asyncio.to_thread(_build_v2_manifest, body, package)
+        if not persist_no_work and not any(item.get("state") == "queued" for item in manifest):
+            # Single-job callers get an error without persisting an orphan v2_batches row.
+            item = manifest[0]
+            return {
+                "batch_id": None,
+                "state": "no_work",
+                "accepted_count": 0,
+                "rejected_count": sum(1 for entry in manifest if entry.get("state") == "rejected"),
+                "skipped_count": sum(1 for entry in manifest if entry.get("state") == "skipped"),
+                "items": [{key: item.get(key) for key in ("input", "job_id", "state", "error", "reason")}],
+            }
         request_data = body.model_dump(mode="json")
         request_data["segmentation"] = _v2_segmentation(body)
         result = await asyncio.to_thread(store.create_v2_batch, str(uuid.uuid4()), request_data, manifest, excluded=excluded)
@@ -1316,7 +1343,7 @@ def create_app(
             "segmentation": body.segmentation.model_dump(mode="json") if body.segmentation else None,
             "output": body.output.model_dump(mode="json"),
         }))
-        result = await accept_v2_batch(batch_body)
+        result = await accept_v2_batch(batch_body, persist_no_work=False)
         item = result["items"][0]
         if item["state"] == "skipped":
             # Explicit no-op: no job row and no output exist for this request.

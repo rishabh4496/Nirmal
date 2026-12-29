@@ -75,10 +75,23 @@ def test_v2_mode_models_are_strict_for_all_three_modes():
 
 
 def test_v2_subtitle_modes_require_the_documented_settings_shape():
-    subtitle = {"checkpoint": "tiny", "device": "cpu"}
+    subtitle = {"checkpoint": "faster-whisper-small", "device": "cpu"}
     subtitle_only = _restore_only_body()
     subtitle_only.update(mode="subtitle_only", restoration_settings=None, upscale=None, subtitle=subtitle)
     assert _parse_batch(subtitle_only).subtitle.model_dump(mode="json") == subtitle
+
+    restore_sub = _restore_only_body()
+    restore_sub.update(mode="restore_only_and_subtitle", upscale=None, subtitle=subtitle)
+    assert _parse_batch(restore_sub).mode == "restore_only_and_subtitle"
+
+    upscale_sub = _restore_only_body()
+    upscale_sub.update(
+        mode="upscale_only_and_subtitle",
+        restoration_settings=None,
+        upscale=_upscale_settings(),
+        subtitle=subtitle,
+    )
+    assert _parse_batch(upscale_sub).mode == "upscale_only_and_subtitle"
 
     combined = _restore_only_body()
     combined.update(
@@ -87,6 +100,13 @@ def test_v2_subtitle_modes_require_the_documented_settings_shape():
         subtitle=subtitle,
     )
     assert _parse_batch(combined).mode == "restore_then_upscale_and_subtitle"
+
+    # Default subtitle settings align strictly with the NIR-013 pinned checkpoint.
+    default_subtitle_only = {**subtitle_only, "subtitle": {}}
+    assert _parse_batch(default_subtitle_only).subtitle.model_dump(mode="json") == {
+        "checkpoint": "faster-whisper-small",
+        "device": "auto",
+    }
 
     single_job = {
         "source": {"kind": "file", "path": "C:\\media\\clip.mkv"},
@@ -98,16 +118,58 @@ def test_v2_subtitle_modes_require_the_documented_settings_shape():
     }
     assert JobCreateV2Request.model_validate_json(json.dumps(single_job)).subtitle.device == "cpu"
 
+    assert JobCreateV2Request.model_validate_json(json.dumps({
+        **single_job,
+        "mode": "restore_only_and_subtitle",
+        "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+    })).mode == "restore_only_and_subtitle"
+    assert JobCreateV2Request.model_validate_json(json.dumps({
+        **single_job,
+        "mode": "upscale_only_and_subtitle",
+        "upscale": _upscale_settings(),
+    })).mode == "upscale_only_and_subtitle"
+
     with pytest.raises(ValidationError, match="subtitle_only requires"):
         _parse_batch({**subtitle_only, "subtitle": None})
-    with pytest.raises(ValidationError, match="subtitle_only requires"):
+    with pytest.raises(ValidationError, match="subtitle_only requires profile_id=null"):
         _parse_batch({**subtitle_only, "profile_id": "unused-profile"})
+    with pytest.raises(ValidationError, match="restore_only_and_subtitle requires profile_id=null"):
+        _parse_batch({**restore_sub, "profile_id": "unused-profile"})
+    with pytest.raises(ValidationError, match="upscale_only_and_subtitle requires profile_id=null"):
+        _parse_batch({**upscale_sub, "profile_id": "unused-profile"})
+    with pytest.raises(ValidationError, match="restore_then_upscale_and_subtitle requires profile_id=null"):
+        _parse_batch({**combined, "profile_id": "unused-profile"})
+    with pytest.raises(ValidationError, match="restore_only requires profile_id=null"):
+        _parse_batch({**_restore_only_body(), "subtitle": subtitle, "profile_id": "unused-profile"})
+    with pytest.raises(ValidationError, match="upscale_only requires profile_id=null"):
+        _parse_batch({
+            **_restore_only_body(),
+            "mode": "upscale_only",
+            "restoration_settings": None,
+            "upscale": _upscale_settings(),
+            "subtitle": subtitle,
+            "profile_id": "unused-profile",
+        })
+    with pytest.raises(ValidationError, match="restore_only_and_subtitle requires"):
+        _parse_batch({**restore_sub, "upscale": _upscale_settings()})
+    with pytest.raises(ValidationError, match="restore_only_and_subtitle requires"):
+        _parse_batch({**restore_sub, "subtitle": None})
+    with pytest.raises(ValidationError, match="upscale_only_and_subtitle requires"):
+        _parse_batch({**upscale_sub, "restoration_settings": {"model_id": "kiyo-ltx-v1.2"}})
+    with pytest.raises(ValidationError, match="upscale_only_and_subtitle requires"):
+        _parse_batch({**upscale_sub, "subtitle": None})
     with pytest.raises(ValidationError, match="restore_then_upscale_and_subtitle requires"):
         _parse_batch({**combined, "upscale": None})
-    with pytest.raises(ValidationError):
-        _parse_batch({**subtitle_only, "subtitle": {"checkpoint": "turbo", "device": "cpu"}})
+    # Old draft checkpoint names and unknown checkpoints are rejected.
+    for rejected_checkpoint in ("auto", "tiny", "medium", "large-v3", "turbo"):
+        with pytest.raises(ValidationError):
+            _parse_batch({**subtitle_only, "subtitle": {"checkpoint": rejected_checkpoint, "device": "cpu"}})
     with pytest.raises(ValidationError, match="only valid for subtitle modes"):
         _parse_batch({**_restore_only_body(), "subtitle": subtitle})
+    # Unaligned Studio wire names must be rejected explicitly (no silent aliasing).
+    for unaligned_mode in ("restore_and_subtitle", "upscale_and_subtitle"):
+        with pytest.raises(ValidationError):
+            _parse_batch({**subtitle_only, "mode": unaligned_mode})
 
 
 def test_v2_upscale_scale_device_path_and_segmentation_validation():
@@ -155,6 +217,20 @@ def test_v2_http_validation_is_422_and_does_not_reach_engine(tmp_path):
         # Combined mode is structurally valid and reaches the explicit slice gate.
         assert response.status_code == 422
         assert response.json()["error"]["code"] == "unsupported_mode"
+
+        # Subtitle modes with profile_id fail with 422 and report field=profile_id.
+        subtitle = {"checkpoint": "faster-whisper-small", "device": "cpu"}
+        for payload in (
+            {**_restore_only_body(), "mode": "subtitle_only", "restoration_settings": None, "subtitle": subtitle, "profile_id": "p1"},
+            {**_restore_only_body(), "mode": "restore_only_and_subtitle", "subtitle": subtitle, "profile_id": "p1"},
+            {**_restore_only_body(), "mode": "upscale_only_and_subtitle", "restoration_settings": None, "upscale": _upscale_settings(), "subtitle": subtitle, "profile_id": "p1"},
+            {**_restore_only_body(), "mode": "restore_only", "subtitle": subtitle, "profile_id": "p1"},
+            {**_restore_only_body(), "mode": "upscale_only", "restoration_settings": None, "upscale": _upscale_settings(), "subtitle": subtitle, "profile_id": "p1"},
+        ):
+            res = client.post("/api/v2/batches", headers=headers, json=payload)
+            assert res.status_code == 422, res.text
+            assert res.json()["error"]["code"] == "validation_error"
+            assert res.json()["error"]["details"]["field"] == "profile_id"
 
 
 def test_single_job_request_requires_file_and_the_same_mode_settings():

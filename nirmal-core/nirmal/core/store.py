@@ -50,7 +50,7 @@ from .models import (
     VerificationVerdict,
 )
 from .paths import resolve_temp_root, validate_job_paths
-from .schema import SCHEMA_SQL, SCHEMA_VERSION, migrate_v1_to_v2
+from .schema import SCHEMA_SQL, SCHEMA_VERSION, migrate_v1_to_v2, migrate_v2_to_v3
 
 _ACTIVE_STATES = {
     JobState.PROBING.value,
@@ -283,6 +283,9 @@ class JobStore:
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             if version == 1:
                 migrate_v1_to_v2(connection)
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version == 2:
+                migrate_v2_to_v3(connection)
             self._initialized = True
 
     def close(self) -> None:
@@ -577,11 +580,12 @@ class JobStore:
             for item in prepared_items
         ]
         counts = self._v2_counts(frozen_manifest)
+        batch_state = "queued" if counts["queued"] > 0 else "no_work"
         with self._tx() as (connection, _emitted):
             connection.execute(
                 "INSERT INTO v2_batches(batch_id,created_at,settings_revision,settings_json,output_json,sources_json,expansion_json,manifest_json,counts_json,state) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (batch_id, at, 1, _json({"mode": request.get("mode"), "restoration_settings": restoration_settings, "upscale": upscale, "subtitle": subtitle, "segmentation": segmentation}), _json(output), _json(sources), _json(expansion), _json(frozen_manifest), _json(counts), "queued"),
+                (batch_id, at, 1, _json({"mode": request.get("mode"), "restoration_settings": restoration_settings, "upscale": upscale, "subtitle": subtitle, "segmentation": segmentation}), _json(output), _json(sources), _json(expansion), _json(frozen_manifest), _json(counts), batch_state),
             )
             for ordinal, item in enumerate(prepared_items):
                 job_id = item.get("job_id")
@@ -609,14 +613,15 @@ class JobStore:
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (job_id, batch_id, ordinal, at, at, "queued", None, _json(job_request), str(item["input"]), output_path, _json(plan)),
                 )
-                if request.get("mode") == "upscale_only":
+                mode = request.get("mode")
+                if mode in {"upscale_only", "upscale_only_and_subtitle"}:
                     skipped = {"scan", "restore", "verify"}
                     skipped_reason = "standalone_upscale"
-                elif request.get("mode") == "subtitle_only":
+                elif mode == "subtitle_only":
                     # Subtitles read the original source; the mux input is that source.
                     skipped = {"scan", "restore", "verify", "upscale"}
                     skipped_reason = "standalone_subtitles"
-                elif request.get("mode") == "restore_only":
+                elif mode in {"restore_only", "restore_only_and_subtitle"}:
                     skipped = {"upscale"}
                     skipped_reason = "restore_only"
                 else:
@@ -630,7 +635,7 @@ class JobStore:
                 connection,
                 batch_id,
                 "batch.snapshot",
-                {"batch_id": batch_id, "settings_revision": 1, "manifest": frozen_manifest, "counts": counts},
+                {"batch_id": batch_id, "state": batch_state, "settings_revision": 1, "manifest": frozen_manifest, "counts": counts},
             )
             for item in frozen_manifest:
                 self._v2_emit(
@@ -681,10 +686,11 @@ class JobStore:
             request = json.loads(row["request_json"])
             probe = request.get("probe") or {}
             upscale = request.get("upscale")
-            if request.get("mode") == "restore_only":
+            mode = request.get("mode")
+            if mode in {"restore_only", "restore_only_and_subtitle"}:
                 target_geometry = {"width": probe.get("width"), "height": probe.get("height")} if probe else None
                 selected_model = (request.get("restoration_settings") or {}).get("model_id")
-            elif request.get("mode") == "subtitle_only":
+            elif mode == "subtitle_only":
                 # Output geometry equals the source; the subtitle checkpoint is not a registry model id.
                 target_geometry = {"width": probe.get("width"), "height": probe.get("height")} if probe else None
                 selected_model = None
@@ -986,55 +992,61 @@ class JobStore:
         self._v2_job_id(batch_id)
         changed = False
         with self._tx() as (connection, _emitted):
-            if connection.execute("SELECT 1 FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone() is None:
+            batch_row = connection.execute("SELECT state FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone()
+            if batch_row is None:
                 raise NotFoundError("Batch not found")
-            rows = connection.execute("SELECT * FROM v2_jobs WHERE batch_id=? ORDER BY item_ordinal", (batch_id,)).fetchall()
-            now = _now()
-            for row in rows:
-                job_id, state = str(row["job_id"]), str(row["state"])
-                if action == "pause":
-                    if state == "queued":
-                        connection.execute("UPDATE v2_jobs SET state='paused',paused_from_state='queued',updated_at=? WHERE job_id=?", (now, job_id))
-                        self._write_v2_manifest_item(connection, job_id, "paused")
-                        changed = True
-                    elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"} and row["requested_action"] != "pause":
-                        connection.execute("UPDATE v2_jobs SET requested_action='pause',updated_at=? WHERE job_id=?", (now, job_id))
-                        changed = True
-                elif action == "resume":
-                    if state == "paused":
-                        connection.execute("UPDATE v2_jobs SET state='queued',stage=NULL,paused_from_state=NULL,requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
-                        connection.execute("UPDATE v2_stage_runs SET state='queued' WHERE job_id=? AND state='paused'", (job_id,))
-                        self._write_v2_manifest_item(connection, job_id, "queued")
-                        changed = True
-                    elif state == "stopped" and bool(row["resume_eligible"]):
-                        connection.execute("UPDATE v2_jobs SET state='queued',stage=NULL,requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
-                        self._write_v2_manifest_item(connection, job_id, "queued")
-                        changed = True
-                    elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"} and row["requested_action"] == "pause":
-                        connection.execute("UPDATE v2_jobs SET requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
-                        changed = True
-                elif action == "stop":
-                    if state in {"queued", "paused"}:
-                        connection.execute("UPDATE v2_jobs SET state='stopped',stage=NULL,requested_action=NULL,resume_eligible=0,updated_at=? WHERE job_id=?", (now, job_id))
-                        self._write_v2_manifest_item(connection, job_id, "cancelled")
-                        self._v2_emit(connection, batch_id, "job.stopped", {"job_id": job_id, "state": "stopped", "completed_percent": 0, "ready_part_ids": [], "partial_ready_part_ids": [], "partial_output_path": None, "resume_eligible": False, "assembly_error": None}, job_id=job_id)
-                        changed = True
-                    elif state in {"completed", "failed", "cancelled", "stopped", "stopping"}:
-                        pass
-                    else:
-                        connection.execute("UPDATE v2_jobs SET state='stopping',requested_action='stop',updated_at=? WHERE job_id=?", (now, job_id))
-                        self._v2_emit(connection, batch_id, "job.stopping", {"job_id": job_id, "state": "stopping", "draining": state != "paused", "last_committed_frame": None, "last_committed_pts": None}, job_id=job_id)
-                        changed = True
-            if action == "stop":
-                pending = connection.execute("SELECT 1 FROM v2_jobs WHERE batch_id=? AND state IN ('stopping','probing','scanning','restoring','verifying','upscaling','output_verifying','assembling') LIMIT 1", (batch_id,)).fetchone()
-                batch_state = "stopping" if pending is not None else "stopped"
+            if str(batch_row["state"]) == "no_work":
+                is_no_work = True
             else:
-                batch_state = "paused" if action == "pause" else "queued"
-            connection.execute("UPDATE v2_batches SET state=? WHERE batch_id=?", (batch_state, batch_id))
-            batch = connection.execute("SELECT manifest_json FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone()
-            manifest = json.loads(batch["manifest_json"])
-            connection.execute("UPDATE v2_batches SET counts_json=? WHERE batch_id=?", (_json(self._v2_counts(manifest)), batch_id))
-            self._v2_emit(connection, batch_id, "batch.snapshot", {"batch_id": batch_id, "action": action, "manifest": manifest, "counts": self._v2_counts(manifest)})
+                is_no_work = False
+                rows = connection.execute("SELECT * FROM v2_jobs WHERE batch_id=? ORDER BY item_ordinal", (batch_id,)).fetchall()
+            if not is_no_work:
+                now = _now()
+                for row in rows:
+                    job_id, state = str(row["job_id"]), str(row["state"])
+                    if action == "pause":
+                        if state == "queued":
+                            connection.execute("UPDATE v2_jobs SET state='paused',paused_from_state='queued',updated_at=? WHERE job_id=?", (now, job_id))
+                            self._write_v2_manifest_item(connection, job_id, "paused")
+                            changed = True
+                        elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"} and row["requested_action"] != "pause":
+                            connection.execute("UPDATE v2_jobs SET requested_action='pause',updated_at=? WHERE job_id=?", (now, job_id))
+                            changed = True
+                    elif action == "resume":
+                        if state == "paused":
+                            connection.execute("UPDATE v2_jobs SET state='queued',stage=NULL,paused_from_state=NULL,requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+                            connection.execute("UPDATE v2_stage_runs SET state='queued' WHERE job_id=? AND state='paused'", (job_id,))
+                            self._write_v2_manifest_item(connection, job_id, "queued")
+                            changed = True
+                        elif state == "stopped" and bool(row["resume_eligible"]):
+                            connection.execute("UPDATE v2_jobs SET state='queued',stage=NULL,requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+                            self._write_v2_manifest_item(connection, job_id, "queued")
+                            changed = True
+                        elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"} and row["requested_action"] == "pause":
+                            connection.execute("UPDATE v2_jobs SET requested_action=NULL,updated_at=? WHERE job_id=?", (now, job_id))
+                            changed = True
+                    elif action == "stop":
+                        if state in {"queued", "paused"}:
+                            connection.execute("UPDATE v2_jobs SET state='stopped',stage=NULL,requested_action=NULL,resume_eligible=0,updated_at=? WHERE job_id=?", (now, job_id))
+                            self._write_v2_manifest_item(connection, job_id, "cancelled")
+                            self._v2_emit(connection, batch_id, "job.stopped", {"job_id": job_id, "state": "stopped", "completed_percent": 0, "ready_part_ids": [], "partial_ready_part_ids": [], "partial_output_path": None, "resume_eligible": False, "assembly_error": None}, job_id=job_id)
+                            changed = True
+                        elif state in {"completed", "failed", "cancelled", "stopped", "stopping"}:
+                            pass
+                        else:
+                            connection.execute("UPDATE v2_jobs SET state='stopping',requested_action='stop',updated_at=? WHERE job_id=?", (now, job_id))
+                            self._v2_emit(connection, batch_id, "job.stopping", {"job_id": job_id, "state": "stopping", "draining": state != "paused", "last_committed_frame": None, "last_committed_pts": None}, job_id=job_id)
+                            changed = True
+                if action == "stop":
+                    pending = connection.execute("SELECT 1 FROM v2_jobs WHERE batch_id=? AND state IN ('stopping','probing','scanning','restoring','verifying','upscaling','output_verifying','assembling') LIMIT 1", (batch_id,)).fetchone()
+                    batch_state = "stopping" if pending is not None else "stopped"
+                else:
+                    batch_state = "paused" if action == "pause" else "queued"
+                connection.execute("UPDATE v2_batches SET state=? WHERE batch_id=?", (batch_state, batch_id))
+                batch = connection.execute("SELECT manifest_json FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone()
+                manifest = json.loads(batch["manifest_json"])
+                connection.execute("UPDATE v2_batches SET counts_json=? WHERE batch_id=?", (_json(self._v2_counts(manifest)), batch_id))
+                self._v2_emit(connection, batch_id, "batch.snapshot", {"batch_id": batch_id, "action": action, "manifest": manifest, "counts": self._v2_counts(manifest)})
         return {"changed": changed, "snapshot": self.get_v2_batch(batch_id)}
 
     def create_job_part(

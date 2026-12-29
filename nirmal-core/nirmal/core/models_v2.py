@@ -38,9 +38,24 @@ _V2_MODE = Literal[
     "upscale_only",
     "restore_then_upscale",
     "subtitle_only",
+    "restore_only_and_subtitle",
+    "upscale_only_and_subtitle",
     "restore_then_upscale_and_subtitle",
 ]
-SUBTITLE_MODES = frozenset({"subtitle_only", "restore_then_upscale_and_subtitle"})
+SUBTITLE_MODES = frozenset({
+    "subtitle_only",
+    "restore_only_and_subtitle",
+    "upscale_only_and_subtitle",
+    "restore_then_upscale_and_subtitle",
+})
+COMBINED_SUBTITLE_MODES = frozenset({
+    "restore_only_and_subtitle",
+    "upscale_only_and_subtitle",
+    "restore_then_upscale_and_subtitle",
+})
+VIDEO_ONLY_MODES = frozenset({"restore_only", "upscale_only", "restore_then_upscale"})
+VIDEO_REQUIRED_MODES = VIDEO_ONLY_MODES | COMBINED_SUBTITLE_MODES
+SUBTITLE_CHECKPOINT = "faster-whisper-small"
 
 
 def _absolute_local_path(value: str, field: str) -> str:
@@ -163,7 +178,7 @@ class SubtitleSettings(StrictV2Model):
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    checkpoint: Literal["auto", "large-v3", "medium", "tiny"] = "auto"
+    checkpoint: Literal["faster-whisper-small"] = SUBTITLE_CHECKPOINT
     device: Literal["auto", "cuda", "cpu"] = "auto"
 
 
@@ -176,6 +191,10 @@ def _validate_mode_shape(
     profile_id: str | None = None,
 ) -> None:
     """Shared mode/settings matrix for batch and single-job v2 requests."""
+    if subtitle is not None and profile_id is not None:
+        raise ValueError(f"{mode} requires profile_id=null when subtitle settings are provided")
+    if mode in SUBTITLE_MODES and profile_id is not None:
+        raise ValueError(f"{mode} requires profile_id=null")
     if mode == "restore_only" and (restoration_settings is None or upscale is not None):
         raise ValueError("restore_only requires restoration_settings and upscale=null")
     if mode == "upscale_only" and (restoration_settings is not None or upscale is None):
@@ -183,9 +202,17 @@ def _validate_mode_shape(
     if mode == "restore_then_upscale" and (restoration_settings is None or upscale is None):
         raise ValueError("restore_then_upscale requires restoration_settings and upscale settings")
     if mode == "subtitle_only" and (
-        profile_id is not None or restoration_settings is not None or upscale is not None or subtitle is None
+        restoration_settings is not None or upscale is not None or subtitle is None
     ):
         raise ValueError("subtitle_only requires subtitle settings and null restoration_settings/upscale")
+    if mode == "restore_only_and_subtitle" and (
+        restoration_settings is None or upscale is not None or subtitle is None
+    ):
+        raise ValueError("restore_only_and_subtitle requires restoration_settings, upscale=null, and subtitle settings")
+    if mode == "upscale_only_and_subtitle" and (
+        restoration_settings is not None or upscale is None or subtitle is None
+    ):
+        raise ValueError("upscale_only_and_subtitle requires restoration_settings=null, upscale, and subtitle settings")
     if mode == "restore_then_upscale_and_subtitle" and (
         restoration_settings is None or upscale is None or subtitle is None
     ):

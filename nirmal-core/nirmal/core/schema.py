@@ -2,7 +2,7 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -219,3 +219,45 @@ def migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
     except BaseException:
         connection.rollback()
         raise
+
+
+V3_V2_BATCHES_DDL = """CREATE TABLE v2_batches_new (
+    batch_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    settings_revision INTEGER NOT NULL CHECK(settings_revision > 0),
+    settings_json TEXT NOT NULL,
+    output_json TEXT NOT NULL,
+    sources_json TEXT NOT NULL,
+    expansion_json TEXT NOT NULL,
+    manifest_json TEXT NOT NULL,
+    counts_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued','paused','stopping','stopped','completed','failed','cancelled','no_work'))
+)"""
+
+
+def migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
+    """Allow ``no_work`` in ``v2_batches.state`` without losing existing v2 rows."""
+    fk_was_on = int(connection.execute("PRAGMA foreign_keys").fetchone()[0])
+    if fk_was_on:
+        connection.execute("PRAGMA foreign_keys=OFF")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.execute(V3_V2_BATCHES_DDL)
+            connection.execute(
+                "INSERT INTO v2_batches_new(batch_id,created_at,settings_revision,settings_json,output_json,sources_json,expansion_json,manifest_json,counts_json,state) "
+                "SELECT batch_id,created_at,settings_revision,settings_json,output_json,sources_json,expansion_json,manifest_json,counts_json,state FROM v2_batches"
+            )
+            connection.execute("DROP TABLE v2_batches")
+            connection.execute("ALTER TABLE v2_batches_new RENAME TO v2_batches")
+            violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise sqlite3.IntegrityError(f"Foreign key check failed during v2->v3 migration: {violations}")
+            connection.execute("PRAGMA user_version=3")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    finally:
+        if fk_was_on:
+            connection.execute("PRAGMA foreign_keys=ON")

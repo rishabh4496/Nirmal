@@ -1,10 +1,9 @@
 ﻿"""API v2 subtitle batch contract tests.
 
-NIR-013 (the offline subtitle engine) is not present in this build. Tests that run
-without it prove fail-closed behavior. Tests that need an "available" engine stub
-``engine_status`` only to exercise the route contract; they never run ASR and never
-claim the engine is ready. Restoration and upscale readiness are stubbed the same way
-only where a test is about the subtitle contract, never to claim inference works.
+Tests that need an "available" subtitle engine stub ``engine_status`` only to
+exercise the route contract; they never run ASR and never claim the engine is
+ready. Restoration and upscale readiness are stubbed the same way only where a
+test is about the subtitle contract, never to claim inference works.
 """
 
 from __future__ import annotations
@@ -117,8 +116,40 @@ def _subtitle_body(source: Path, tmp_path: Path, *, subtitle: dict | None = None
         "profile_id": None,
         "restoration_settings": None,
         "upscale": None,
-        "subtitle": subtitle if subtitle is not None else {"checkpoint": "tiny", "device": "cpu"},
+        "subtitle": subtitle if subtitle is not None else {"checkpoint": "faster-whisper-small", "device": "cpu"},
         "output": _output(tmp_path, "out"),
+    }
+
+
+def _restore_subtitle_body(source: Path, tmp_path: Path, *, output_name: str = "restore-sub-out", container: str = "auto") -> dict:
+    output = _output(tmp_path, output_name)
+    output["container"] = container
+    return {
+        "sources": [{"kind": "file", "path": str(source)}],
+        "recursive": False,
+        "on_error": "continue",
+        "mode": "restore_only_and_subtitle",
+        "profile_id": None,
+        "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+        "upscale": None,
+        "subtitle": {"checkpoint": "faster-whisper-small", "device": "auto"},
+        "output": output,
+    }
+
+
+def _upscale_subtitle_body(source: Path, tmp_path: Path, *, output_name: str = "upscale-sub-out", container: str = "auto") -> dict:
+    output = _output(tmp_path, output_name)
+    output["container"] = container
+    return {
+        "sources": [{"kind": "file", "path": str(source)}],
+        "recursive": False,
+        "on_error": "continue",
+        "mode": "upscale_only_and_subtitle",
+        "profile_id": None,
+        "restoration_settings": None,
+        "upscale": _upscale_settings(),
+        "subtitle": {"checkpoint": "faster-whisper-small", "device": "auto"},
+        "output": output,
     }
 
 
@@ -133,7 +164,7 @@ def _combined_body(source: Path, tmp_path: Path, *, output_name: str = "combined
         "profile_id": None,
         "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
         "upscale": _upscale_settings(),
-        "subtitle": {"checkpoint": "medium", "device": "auto"},
+        "subtitle": {"checkpoint": "faster-whisper-small", "device": "auto"},
         "output": output,
     }
 
@@ -282,13 +313,107 @@ def test_subtitle_only_batch_persists_frozen_settings_with_fixture_engine(tmp_pa
         job = store.get_v2_job(item["job_id"])
         batch = store.get_v2_batch(payload["batch_id"])
         assert batch["settings"]["mode"] == "subtitle_only"
-        assert batch["settings"]["subtitle"] == {"checkpoint": "tiny", "device": "cpu"}
-        assert job["request"]["subtitle"] == {"checkpoint": "tiny", "device": "cpu"}
+        assert batch["settings"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "cpu"}
+        assert job["request"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "cpu"}
         assert job["request"]["subtitle_action"] == "generate"
         assert job["request"]["upscale"] is None
         assert job["request"]["restoration_settings"] is None
         assert Path(job["output_path"]).name == "source.subtitled.mp4"
         assert executor.submitted[0][0] == item["job_id"]
+        assert executor.submitted[0][1]["request"]["mode"] == "subtitle_only"
+
+
+@pytest.mark.skipif(not NIR_013_PRESENT, reason="requires integrated NIR-013 subtitle engine")
+def test_real_nir013_engine_accepts_contract_checkpoint_and_reports_model_missing(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "real-engine.mkv"
+    _write_clip(source, tmp_path, audio=True)
+    missing_root = tmp_path / "empty-subtitle-models"
+    missing_root.mkdir()
+    monkeypatch.setenv("NIRMAL_SUBTITLE_MODEL_ROOT", str(missing_root))
+    store = JobStore(tmp_path / "real-engine.sqlite3")
+    executor = _RecordingExecutor()
+    app = _app(store, port=45142, executor=executor, selectable=False)
+    with TestClient(app, base_url="http://127.0.0.1:45142") as client:
+        response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_subtitle_body(source, tmp_path, subtitle={"checkpoint": "faster-whisper-small", "device": "auto"}),
+        )
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert error["code"] == "subtitle_engine_not_available"
+    assert error["details"]["reason_code"] == "model_missing"
+    assert executor.submitted == []
+    assert _count(store.db_path, "v2_batches") == 0
+
+
+@pytest.mark.skipif(not NIR_013_PRESENT, reason="requires integrated NIR-013 subtitle engine")
+def test_real_nir013_engine_uses_default_root_when_env_unset(monkeypatch) -> None:
+    monkeypatch.delenv("NIRMAL_SUBTITLE_MODEL_ROOT", raising=False)
+    status = api_app._subtitle_engine_status(None)
+    assert status is not None
+    assert status.checkpoint == "faster-whisper-small"
+    assert status.reason_code != "unknown_checkpoint"
+    assert status.reason_code != "invalid_model_root"
+
+
+def test_subtitle_ready_alone_does_not_authorize_restore_only_or_health(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "gate.mkv"
+    _write_clip(source, tmp_path, audio=True)
+    _fake_engine_available(monkeypatch)
+    _route_fixtures_for_combined(monkeypatch)
+    store = JobStore(tmp_path / "subtitle-only-gate.sqlite3")
+    executor = _RecordingExecutor()
+    # selectable=False uses the production default video selector (no video engine ready).
+    app = _app(store, port=45143, executor=executor, selectable=False)
+    with TestClient(app, base_url="http://127.0.0.1:45143") as client:
+        health = client.get("/api/v2/health", headers={"Authorization": f"Bearer {TOKEN}"})
+        assert health.status_code == 200
+        assert health.json()["processing_workers_ready"] is False
+
+        restore_response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={
+                "sources": [{"kind": "file", "path": str(source)}],
+                "recursive": False,
+                "on_error": "continue",
+                "mode": "restore_only",
+                "profile_id": None,
+                "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+                "upscale": None,
+                "output": _output(tmp_path, "restore-blocked"),
+            },
+        )
+        assert restore_response.status_code == 503, restore_response.text
+        assert restore_response.json()["error"]["code"] == "workers_not_ready"
+
+        for blocked_body in (
+            _restore_subtitle_body(source, tmp_path, output_name="rsub-blocked"),
+            _upscale_subtitle_body(source, tmp_path, output_name="usub-blocked"),
+            _combined_body(source, tmp_path, output_name="comb-blocked"),
+        ):
+            blocked = client.post(
+                "/api/v2/batches",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+                json=blocked_body,
+            )
+            assert blocked.status_code == 503, blocked.text
+            assert blocked.json()["error"]["code"] == "workers_not_ready"
+
+        assert executor.submitted == []
+        assert _count(store.db_path, "v2_batches") == 0
+        assert _count(store.db_path, "v2_jobs") == 0
+
+        # subtitle_only IS accepted when executor is bound and subtitle engine is ready,
+        # without flipping processing_workers_ready to True.
+        sub_response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_subtitle_body(source, tmp_path),
+        )
+        assert sub_response.status_code == 202, sub_response.text
+        assert len(executor.submitted) == 1
         assert executor.submitted[0][1]["request"]["mode"] == "subtitle_only"
 
 
@@ -305,9 +430,11 @@ def test_subtitle_only_source_with_existing_subtitles_is_an_explicit_skip(tmp_pa
             headers={"Authorization": f"Bearer {TOKEN}"},
             json=_subtitle_body(source, tmp_path),
         )
-    assert response.status_code == 202, response.text
-    payload = response.json()
-    item = payload["items"][0]
+        assert response.status_code == 202, response.text
+        payload = response.json()
+        item = payload["items"][0]
+        assert payload["state"] == "no_work"
+        assert store.get_v2_batch(payload["batch_id"])["state"] == "no_work"
     assert item["state"] == "skipped"
     assert item["job_id"] is None
     assert item["error"] is None
@@ -315,7 +442,7 @@ def test_subtitle_only_source_with_existing_subtitles_is_an_explicit_skip(tmp_pa
     assert payload["accepted_count"] == 0
     assert payload["rejected_count"] == 0
     assert payload["skipped_count"] == 1
-    # The batch is recorded as a no-op: no job, no hand-off, and no output file.
+    # The batch is recorded as no_work: no job, no hand-off, and no output file.
     assert _count(store.db_path, "v2_batches") == 1
     assert _count(store.db_path, "v2_jobs") == 0
     assert executor.submitted == []
@@ -333,7 +460,7 @@ def test_subtitle_job_route_reports_existing_subtitles_as_skipped_without_a_job(
         "source": {"kind": "file", "path": str(source)},
         "restoration_settings": None,
         "upscale": None,
-        "subtitle": {"checkpoint": "tiny", "device": "cpu"},
+        "subtitle": {"checkpoint": "faster-whisper-small", "device": "cpu"},
         "output": _output(tmp_path, "skip-job-out"),
         "mode": "subtitle_only",
     }
@@ -343,7 +470,9 @@ def test_subtitle_job_route_reports_existing_subtitles_as_skipped_without_a_job(
     error = response.json()["error"]
     assert error["code"] == "subtitle_already_present"
     assert error["details"] == {"reason_code": "subtitle_stream_present"}
+    assert _count(store.db_path, "v2_batches") == 0
     assert _count(store.db_path, "v2_jobs") == 0
+    assert _count(store.db_path, "v2_events") == 0
     assert executor.submitted == []
     assert not (tmp_path / "skip-job-out").exists()
 
@@ -359,7 +488,7 @@ def test_subtitle_job_route_carries_subtitle_settings(tmp_path: Path, monkeypatc
         "source": {"kind": "file", "path": str(source)},
         "restoration_settings": None,
         "upscale": None,
-        "subtitle": {"checkpoint": "medium", "device": "auto"},
+        "subtitle": {"checkpoint": "faster-whisper-small", "device": "auto"},
         "output": _output(tmp_path, "job-out"),
         "mode": "subtitle_only",
     }
@@ -367,7 +496,7 @@ def test_subtitle_job_route_carries_subtitle_settings(tmp_path: Path, monkeypatc
         response = client.post("/api/v2/jobs", headers={"Authorization": f"Bearer {TOKEN}"}, json=body)
         assert response.status_code == 202, response.text
         job = store.get_v2_job(response.json()["job_id"])
-    assert job["request"]["subtitle"] == {"checkpoint": "medium", "device": "auto"}
+    assert job["request"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "auto"}
     assert Path(job["output_path"]).name == "single.subtitled.mp4"
 
 
@@ -381,7 +510,7 @@ def test_subtitle_mode_rejects_source_without_audio_at_preflight(tmp_path: Path,
         "source": {"kind": "file", "path": str(source)},
         "restoration_settings": None,
         "upscale": None,
-        "subtitle": {"checkpoint": "tiny", "device": "cpu"},
+        "subtitle": {"checkpoint": "faster-whisper-small", "device": "cpu"},
         "output": _output(tmp_path, "silent-out"),
         "mode": "subtitle_only",
     }
@@ -389,7 +518,68 @@ def test_subtitle_mode_rejects_source_without_audio_at_preflight(tmp_path: Path,
         response = client.post("/api/v2/jobs", headers={"Authorization": f"Bearer {TOKEN}"}, json=body)
     assert response.status_code == 422, response.text
     assert response.json()["error"]["code"] == "subtitle_audio_missing"
+    assert _count(store.db_path, "v2_batches") == 0
     assert _count(store.db_path, "v2_jobs") == 0
+
+
+def test_restore_and_upscale_subtitle_modes_persist_frozen_settings(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "single-stage.mkv"
+    _write_clip(source, tmp_path, audio=True)
+    _fake_engine_available(monkeypatch)
+    _route_fixtures_for_combined(monkeypatch)
+    store = JobStore(tmp_path / "single-stage-sub.sqlite3")
+    executor = _RecordingExecutor()
+    app = _combined_app(store, executor, port=45144)
+    with TestClient(app, base_url="http://127.0.0.1:45144") as client:
+        restore_resp = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_restore_subtitle_body(source, tmp_path),
+        )
+        assert restore_resp.status_code == 202, restore_resp.text
+        restore_job = store.get_v2_job(restore_resp.json()["items"][0]["job_id"])
+        assert restore_job["request"]["mode"] == "restore_only_and_subtitle"
+        assert restore_job["request"]["upscale"] is None
+        assert restore_job["request"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "auto"}
+        assert restore_job["request"]["subtitle_action"] == "generate"
+        assert Path(restore_job["output_path"]).name == "single-stage.restored-subtitled.mp4"
+
+        upscale_resp = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_upscale_subtitle_body(source, tmp_path),
+        )
+        assert upscale_resp.status_code == 202, upscale_resp.text
+        upscale_job = store.get_v2_job(upscale_resp.json()["items"][0]["job_id"])
+        assert upscale_job["request"]["mode"] == "upscale_only_and_subtitle"
+        assert upscale_job["request"]["restoration_settings"] is None
+        assert upscale_job["request"]["upscale"]["model_id"] == "route-test-model"
+        assert upscale_job["request"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "auto"}
+        assert upscale_job["request"]["subtitle_action"] == "generate"
+        assert Path(upscale_job["output_path"]).name == "single-stage.upscaled-subtitled.mp4"
+
+
+def test_restore_only_and_subtitle_fails_closed_when_restoration_unavailable(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "no-restore-single.mkv"
+    _write_clip(source, tmp_path, audio=True)
+    _fake_engine_available(monkeypatch)
+    monkeypatch.delenv("NIRMAL_LTX_WORKER_PYTHON", raising=False)
+    monkeypatch.delenv("KUKKIRI_WEIGHTS_ROOT", raising=False)
+    monkeypatch.delenv("NIRMAL_WEIGHTS_ROOTS", raising=False)
+    store = JobStore(tmp_path / "no-restore-single.sqlite3")
+    executor = _RecordingExecutor()
+    app = _app(store, port=45145, executor=executor)
+    with TestClient(app, base_url="http://127.0.0.1:45145") as client:
+        response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_restore_subtitle_body(source, tmp_path, output_name="no-restore-single-out"),
+        )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "engine_not_available"
+    assert response.json()["error"]["details"] == {"model_id": "kiyo-ltx-v1.2", "reason_code": "worker_disabled"}
+    assert executor.submitted == []
+    assert _count(store.db_path, "v2_batches") == 0
 
 
 def test_combined_batch_persists_frozen_settings_with_fixture_engine(tmp_path: Path, monkeypatch) -> None:
@@ -411,10 +601,10 @@ def test_combined_batch_persists_frozen_settings_with_fixture_engine(tmp_path: P
         job = store.get_v2_job(item["job_id"])
         batch = store.get_v2_batch(payload["batch_id"])
         assert batch["settings"]["mode"] == "restore_then_upscale_and_subtitle"
-        assert batch["settings"]["subtitle"] == {"checkpoint": "medium", "device": "auto"}
+        assert batch["settings"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "auto"}
         assert job["request"]["restoration_settings"]["model_id"] == "kiyo-ltx-v1.2"
         assert job["request"]["upscale"]["model_id"] == "route-test-model"
-        assert job["request"]["subtitle"] == {"checkpoint": "medium", "device": "auto"}
+        assert job["request"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "auto"}
         assert job["request"]["subtitle_action"] == "generate"
         assert Path(job["output_path"]).name == "combined-source.restored-upscaled-subtitled.mp4"
         assert executor.submitted[0][1]["request"]["mode"] == "restore_then_upscale_and_subtitle"
@@ -535,7 +725,7 @@ def test_combined_job_route_turns_container_incompatibility_into_a_422(tmp_path:
         "source": {"kind": "file", "path": str(source)},
         "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
         "upscale": _upscale_settings(),
-        "subtitle": {"checkpoint": "medium", "device": "auto"},
+        "subtitle": {"checkpoint": "faster-whisper-small", "device": "auto"},
         "output": {**_output(tmp_path, "job-incompatible-out"), "container": "mp4"},
         "mode": "restore_then_upscale_and_subtitle",
     }
@@ -543,5 +733,6 @@ def test_combined_job_route_turns_container_incompatibility_into_a_422(tmp_path:
         response = client.post("/api/v2/jobs", headers={"Authorization": f"Bearer {TOKEN}"}, json=body)
     assert response.status_code == 422, response.text
     assert response.json()["error"]["code"] == "subtitle_container_incompatible"
+    assert _count(store.db_path, "v2_batches") == 0
     assert _count(store.db_path, "v2_jobs") == 0
     assert executor.submitted == []

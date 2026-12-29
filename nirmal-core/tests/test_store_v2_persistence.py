@@ -11,9 +11,9 @@ from nirmal.core.errors import ConflictError
 
 
 def _settings(mode: str, marker: str) -> dict:
-    has_restoration = mode in {"restore_only", "restore_then_upscale", "restore_then_upscale_and_subtitle"}
-    has_upscale = mode in {"upscale_only", "restore_then_upscale", "restore_then_upscale_and_subtitle"}
-    has_subtitle = mode in {"subtitle_only", "restore_then_upscale_and_subtitle"}
+    has_restoration = mode in {"restore_only", "restore_only_and_subtitle", "restore_then_upscale", "restore_then_upscale_and_subtitle"}
+    has_upscale = mode in {"upscale_only", "upscale_only_and_subtitle", "restore_then_upscale", "restore_then_upscale_and_subtitle"}
+    has_subtitle = mode in {"subtitle_only", "restore_only_and_subtitle", "upscale_only_and_subtitle", "restore_then_upscale_and_subtitle"}
     upscale = None if not has_upscale else {
         "family": "fast",
         "model_id": marker,
@@ -36,7 +36,7 @@ def _settings(mode: str, marker: str) -> dict:
         "profile_id": None,
         "restoration_settings": {"model_id": marker} if has_restoration else None,
         "upscale": upscale,
-        "subtitle": {"checkpoint": "tiny", "device": "cpu"} if has_subtitle else None,
+        "subtitle": {"checkpoint": "faster-whisper-small", "device": "cpu"} if has_subtitle else None,
         "segmentation": {"enabled": "auto", "target_part_duration_seconds": 300, "hard_cut_snap_tolerance_seconds": 30, "keep_parts": True},
         "output": {"output_root": f"C:\\out\\{marker}", "temp_root": None, "container": "auto", "codec": "h264", "quality": "same_as_source", "overwrite": "reject", "color_policy": "sdr_bt709_only"},
     }
@@ -67,6 +67,8 @@ def test_batches_keep_mode_and_settings_isolated_and_stage_plans_are_mode_specif
         upscale_batch, upscale_job = _create_batch(store, "upscale_only", "upscale-model-b")
         combined_batch, combined_job = _create_batch(store, "restore_then_upscale", "combined-model-c")
         subtitle_batch, subtitle_job = _create_batch(store, "subtitle_only", "subtitle-model-d")
+        restore_sub_batch, restore_sub_job = _create_batch(store, "restore_only_and_subtitle", "restore-subtitle-model-f")
+        upscale_sub_batch, upscale_sub_job = _create_batch(store, "upscale_only_and_subtitle", "upscale-subtitle-model-g")
         combined_subtitle_batch, combined_subtitle_job = _create_batch(
             store, "restore_then_upscale_and_subtitle", "combined-subtitle-model-e"
         )
@@ -75,6 +77,8 @@ def test_batches_keep_mode_and_settings_isolated_and_stage_plans_are_mode_specif
         upscale_snapshot = store.get_v2_batch(upscale_batch)
         combined_snapshot = store.get_v2_batch(combined_batch)
         subtitle_snapshot = store.get_v2_batch(subtitle_batch)
+        restore_sub_snapshot = store.get_v2_batch(restore_sub_batch)
+        upscale_sub_snapshot = store.get_v2_batch(upscale_sub_batch)
         combined_subtitle_snapshot = store.get_v2_batch(combined_subtitle_batch)
         assert restore_snapshot["settings"]["mode"] == "restore_only"
         assert restore_snapshot["settings"]["restoration_settings"]["model_id"] == "restore-model-a"
@@ -85,9 +89,13 @@ def test_batches_keep_mode_and_settings_isolated_and_stage_plans_are_mode_specif
         assert combined_snapshot["settings"]["mode"] == "restore_then_upscale"
         assert combined_snapshot["settings"]["upscale"]["model_id"] == "combined-model-c"
         assert subtitle_snapshot["settings"]["mode"] == "subtitle_only"
-        assert subtitle_snapshot["settings"]["subtitle"] == {"checkpoint": "tiny", "device": "cpu"}
+        assert subtitle_snapshot["settings"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "cpu"}
+        assert restore_sub_snapshot["settings"]["mode"] == "restore_only_and_subtitle"
+        assert restore_sub_snapshot["settings"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "cpu"}
+        assert upscale_sub_snapshot["settings"]["mode"] == "upscale_only_and_subtitle"
+        assert upscale_sub_snapshot["settings"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "cpu"}
         assert combined_subtitle_snapshot["settings"]["mode"] == "restore_then_upscale_and_subtitle"
-        assert combined_subtitle_snapshot["settings"]["subtitle"] == {"checkpoint": "tiny", "device": "cpu"}
+        assert combined_subtitle_snapshot["settings"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "cpu"}
 
         restore_job_snapshot = store.get_v2_job(restore_job)
         upscale_job_snapshot = store.get_v2_job(upscale_job)
@@ -105,13 +113,28 @@ def test_batches_keep_mode_and_settings_isolated_and_stage_plans_are_mode_specif
         ]
         assert store.get_v2_job(combined_job)["request"]["restoration_settings"]["model_id"] == "combined-model-c"
         subtitle_job_snapshot = store.get_v2_job(subtitle_job)
-        assert subtitle_job_snapshot["request"]["subtitle"] == {"checkpoint": "tiny", "device": "cpu"}
+        assert subtitle_job_snapshot["request"]["subtitle"] == {"checkpoint": "faster-whisper-small", "device": "cpu"}
         assert [(stage["stage"], stage["state"], stage["reason"]) for stage in subtitle_job_snapshot["stages"]] == [
             ("scan", "skipped", "standalone_subtitles"), ("restore", "skipped", "standalone_subtitles"),
             ("verify", "skipped", "standalone_subtitles"), ("upscale", "skipped", "standalone_subtitles"),
             ("assemble", "queued", None), ("output_verify", "queued", None),
         ]
-        assert store.get_v2_job(combined_subtitle_job)["request"]["subtitle"]["checkpoint"] == "tiny"
+        restore_sub_job_snapshot = store.get_v2_job(restore_sub_job)
+        assert restore_sub_job_snapshot["effective_engine_settings"]["target_geometry"] == {"width": 320, "height": 180}
+        assert restore_sub_job_snapshot["effective_engine_settings"]["model_id"] == "restore-subtitle-model-f"
+        assert [(stage["stage"], stage["state"], stage["reason"]) for stage in restore_sub_job_snapshot["stages"]] == [
+            ("scan", "queued", None), ("restore", "queued", None), ("verify", "queued", None),
+            ("upscale", "skipped", "restore_only"), ("assemble", "queued", None), ("output_verify", "queued", None),
+        ]
+        upscale_sub_job_snapshot = store.get_v2_job(upscale_sub_job)
+        assert upscale_sub_job_snapshot["effective_engine_settings"]["target_geometry"] == {"width": 640, "height": 360}
+        assert upscale_sub_job_snapshot["effective_engine_settings"]["model_id"] == "upscale-subtitle-model-g"
+        assert [(stage["stage"], stage["state"], stage["reason"]) for stage in upscale_sub_job_snapshot["stages"]] == [
+            ("scan", "skipped", "standalone_upscale"), ("restore", "skipped", "standalone_upscale"),
+            ("verify", "skipped", "standalone_upscale"), ("upscale", "queued", None),
+            ("assemble", "queued", None), ("output_verify", "queued", None),
+        ]
+        assert store.get_v2_job(combined_subtitle_job)["request"]["subtitle"]["checkpoint"] == "faster-whisper-small"
 
         before = store.get_v2_batch(restore_batch)
         _create_batch(store, "upscale_only", "upscale-model-d")
@@ -215,3 +238,28 @@ def test_part_publication_verifies_playable_pyav_plumbing_fixture_and_stop_keeps
         assert stopped["state"] == "stopped"
         assert stopped["ready_part_paths"] == ["parts/part-0000.mkv"]
         assert (root / "parts" / "part-0000.mkv").is_file()
+
+
+def test_all_skipped_batch_persists_as_no_work_and_resists_state_flip(tmp_path):
+    with JobStore(tmp_path / "no-work.sqlite3") as store:
+        batch_id = str(uuid.uuid4())
+        request = _settings("subtitle_only", "no-work-subtitle")
+        batch = store.create_v2_batch(batch_id, request, [{
+            "input": request["sources"][0]["path"],
+            "size_bytes": 100,
+            "mtime_ns": 200,
+            "state": "skipped",
+            "job_id": None,
+            "error": None,
+            "reason": "subtitle_stream_present",
+        }])
+        assert batch["state"] == "no_work"
+        assert batch["counts"]["queued"] == 0
+        assert batch["counts"]["skipped"] == 1
+        events = store.v2_events_after(batch_id, 0)
+        assert events[0]["type"] == "batch.snapshot"
+        assert events[0]["data"]["state"] == "no_work"
+        for action in ("pause", "resume", "stop"):
+            result = store.control_v2_batch(batch_id, action)
+            assert result["changed"] is False
+            assert result["snapshot"]["state"] == "no_work"

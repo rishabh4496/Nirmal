@@ -15,7 +15,12 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 from nirmal.core import JobStore
-from nirmal.core.models_v2 import SUBTITLE_MODES
+from nirmal.core.models_v2 import (
+    COMBINED_SUBTITLE_MODES,
+    SUBTITLE_MODES,
+    VIDEO_ONLY_MODES,
+    VIDEO_REQUIRED_MODES,
+)
 
 
 class V2WorkerUnavailable(RuntimeError):
@@ -70,47 +75,105 @@ class V2JobDispatcher:
         self._active_jobs: set[str] = set()
         self._closed = False
 
-    @property
-    def processing_workers_ready(self) -> bool:
-        """Whether this instance has a usable v2 worker and verified model.
-
-        This fails closed unless both the executor hook and the model selector
-        are wired. A selector exception is treated as unavailable.
-        """
-        if self._closed or self._executor is None or self._model_is_selectable is None:
+    def _executor_ready(self) -> bool:
+        if self._closed or self._executor is None:
             return False
-        if not callable(getattr(self._executor, "submit", None)) or not callable(getattr(self._executor, "request_stop", None)):
+        return callable(getattr(self._executor, "submit", None)) and callable(
+            getattr(self._executor, "request_stop", None)
+        )
+
+    def _video_model_ready(self) -> bool:
+        if self._model_is_selectable is None:
             return False
         try:
             return bool(self._model_is_selectable())
         except Exception:  # noqa: BLE001 - readiness is fail-closed
             return False
 
+    @property
+    def processing_workers_ready(self) -> bool:
+        """Whether this instance has a usable v2 video worker and verified model.
+
+        This fails closed unless both the executor hook and the video model
+        selector are wired. Subtitle-only readiness never authorizes this flag.
+        A selector exception is treated as unavailable.
+        """
+        return self._executor_ready() and self._video_model_ready()
+
     def require_worker(self) -> None:
         if not self.processing_workers_ready:
             raise V2WorkerUnavailable("No usable v2 processing worker and verified selectable model are bound.")
 
-    def subtitle_engine_ready_for(self, snapshot: dict[str, Any]) -> bool:
-        """Whether a job's subtitle stage can run; non-subtitle jobs are always eligible.
+    def subtitle_engine_ready_for_settings(self, subtitle: Any) -> bool:
+        """Whether the subtitle engine is ready for one frozen subtitle settings dict.
 
-        Missing or raising readiness checks are treated as not ready (fail closed).
+        Missing callbacks, malformed settings, and callback exceptions fail closed.
         """
-        request = snapshot.get("request") or {}
-        if request.get("mode") not in SUBTITLE_MODES:
-            return True
-        if self._subtitle_engine_is_ready is None:
+        if self._subtitle_engine_is_ready is None or not isinstance(subtitle, dict):
             return False
         try:
-            return bool(self._subtitle_engine_is_ready(dict(request.get("subtitle") or {})))
+            return bool(self._subtitle_engine_is_ready(dict(subtitle)))
         except Exception:  # noqa: BLE001 - readiness is fail-closed
             return False
 
+    def subtitle_workers_ready_for(self, subtitle: Any) -> bool:
+        """Whether a subtitle_only job can be dispatched for one frozen subtitle selection."""
+        return self._executor_ready() and self.subtitle_engine_ready_for_settings(subtitle)
+
+    def subtitle_engine_ready_for(self, snapshot: dict[str, Any]) -> bool:
+        """Whether a job's subtitle stage can run; non-subtitle and preserve-only jobs pass.
+
+        Missing or raising readiness checks are treated as not ready (fail closed).
+        Preserve-only combined jobs never invoke subtitle inference and therefore
+        never consult the subtitle readiness callback.
+        """
+        request = snapshot.get("request") or {}
+        mode = request.get("mode")
+        if mode not in SUBTITLE_MODES:
+            return True
+        if mode in COMBINED_SUBTITLE_MODES and request.get("subtitle_action") == "preserve_existing":
+            return True
+        return self.subtitle_engine_ready_for_settings(request.get("subtitle"))
+
+    def mode_ready_for(self, snapshot: dict[str, Any]) -> tuple[bool, str]:
+        """Evaluate per-mode readiness against one job's frozen request snapshot."""
+        if self._closed:
+            return False, "The v2 dispatcher is shutting down."
+        if not self._executor_ready():
+            return False, "No usable v2 processing worker is bound."
+        request = snapshot.get("request") or {}
+        mode = request.get("mode")
+        if mode in VIDEO_ONLY_MODES:
+            if not self._video_model_ready():
+                return False, "No usable v2 processing worker and verified selectable model are bound."
+            return True, ""
+        if mode == "subtitle_only":
+            if request.get("subtitle_action") == "preserve_existing":
+                return False, "subtitle_only jobs with existing subtitles must be skipped, not dispatched."
+            if not self.subtitle_engine_ready_for_settings(request.get("subtitle")):
+                return False, "The subtitle engine is not available for this job's selected checkpoint and device."
+            return True, ""
+        if mode in COMBINED_SUBTITLE_MODES:
+            if not self._video_model_ready():
+                return False, "No usable v2 processing worker and verified selectable model are bound."
+            if request.get("subtitle_action") != "preserve_existing" and not self.subtitle_engine_ready_for_settings(
+                request.get("subtitle")
+            ):
+                return False, "The subtitle engine is not available for this job's selected checkpoint and device."
+            return True, ""
+        return False, "Unsupported v2 job mode."
+
+    def require_ready_for(self, snapshot: dict[str, Any]) -> None:
+        ready, reason = self.mode_ready_for(snapshot)
+        if not ready:
+            raise V2WorkerUnavailable(reason)
+
     async def startup(self) -> dict[str, list[str]]:
-        """Recover interrupted v2 state and report queued work for dispatch."""
+        """Recover interrupted v2 state and dispatch only jobs ready for their frozen mode."""
         self._closed = False
         recovered = await asyncio.to_thread(self._store.recover_interrupted_v2)
         queued = await asyncio.to_thread(self._store.queued_v2_job_ids)
-        if self.processing_workers_ready:
+        if self._executor_ready():
             for job_id in queued:
                 try:
                     await self.submit(job_id)
@@ -122,17 +185,18 @@ class V2JobDispatcher:
     async def submit(self, job_id: str) -> None:
         """Hand a queued durable job to the configured executor.
 
-        A subtitle job whose selected engine is not ready is left queued and is not
+        Readiness is checked per job using its frozen mode and settings. Jobs
+        whose required workers or engines are not ready stay queued and are not
         handed to the executor; ``V2WorkerUnavailable`` reports that deferral.
         """
         if self._closed:
             raise V2WorkerUnavailable("The v2 dispatcher is shutting down.")
-        self.require_worker()
+        if not self._executor_ready():
+            raise V2WorkerUnavailable("No usable v2 processing worker is bound.")
         snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
         if snapshot["state"] != "queued":
             return
-        if not self.subtitle_engine_ready_for(snapshot):
-            raise V2WorkerUnavailable("The subtitle engine is not available for this job's selected checkpoint and device.")
+        self.require_ready_for(snapshot)
         self._active_jobs.add(job_id)
         try:
             assert self._executor is not None
@@ -152,8 +216,8 @@ class V2JobDispatcher:
 
     async def control_job(self, job_id: str, action: str) -> dict[str, Any]:
         if action == "resume":
-            await asyncio.to_thread(self._store.get_v2_job, job_id)
-            self.require_worker()
+            snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
+            self.require_ready_for(snapshot)
         if action in {"stop", "cancel"}:
             result = await asyncio.to_thread(self._store.request_v2_stop, job_id)
             if result["snapshot"]["state"] == "stopping":
@@ -177,8 +241,40 @@ class V2JobDispatcher:
 
     async def control_batch(self, batch_id: str, action: str) -> dict[str, Any]:
         if action == "resume":
-            await asyncio.to_thread(self._store.get_v2_batch, batch_id)
-            self.require_worker()
+            batch = await asyncio.to_thread(self._store.get_v2_batch, batch_id)
+            if batch["state"] == "no_work":
+                return {"changed": False, "snapshot": batch}
+            if self._closed:
+                raise V2WorkerUnavailable("The v2 dispatcher is shutting down.")
+            if not self._executor_ready():
+                raise V2WorkerUnavailable("No usable v2 processing worker is bound.")
+            resumable_snapshots: list[dict[str, Any]] = []
+            for item in batch.get("manifest", []):
+                job_id = item.get("job_id")
+                if not isinstance(job_id, str):
+                    continue
+                snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
+                state = snapshot["state"]
+                if state in {"queued", "paused"} or (state == "stopped" and snapshot.get("resume_eligible")):
+                    resumable_snapshots.append(snapshot)
+            if resumable_snapshots:
+                requires_video = any(
+                    (snap.get("request") or {}).get("mode") in VIDEO_REQUIRED_MODES
+                    for snap in resumable_snapshots
+                )
+                if requires_video and not self._video_model_ready():
+                    raise V2WorkerUnavailable("No usable v2 processing worker and verified selectable model are bound.")
+                ready_statuses = [self.mode_ready_for(snap) for snap in resumable_snapshots]
+                if not any(ready for ready, _reason in ready_statuses):
+                    first_reason = next((reason for ready, reason in ready_statuses if not ready), "No runnable jobs.")
+                    raise V2WorkerUnavailable(first_reason)
+            else:
+                batch_settings = batch.get("settings") or {}
+                batch_mode = batch_settings.get("mode")
+                if batch_mode in VIDEO_REQUIRED_MODES and not self._video_model_ready():
+                    raise V2WorkerUnavailable("No usable v2 processing worker and verified selectable model are bound.")
+                if batch_mode == "subtitle_only" and not self.subtitle_engine_ready_for_settings(batch_settings.get("subtitle")):
+                    raise V2WorkerUnavailable("The subtitle engine is not available for this batch's selected checkpoint and device.")
         effective_action = "stop" if action == "cancel" else action
         result = await asyncio.to_thread(self._store.control_v2_batch, batch_id, effective_action)
         if effective_action == "stop":
