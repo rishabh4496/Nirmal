@@ -56,6 +56,7 @@ from .capabilities import CapabilityCache
 from .jobs import GpuWorkGate, ScanJobDispatcher
 from .lora import create_lora_router
 from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, model_descriptor
+from .v2_dispatch import V2JobDispatcher, V2WorkerUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -719,6 +720,111 @@ def _expand_directory(path: Path, recursive: bool) -> tuple[list[Path], list[dic
     return supported, excluded
 
 
+def _build_v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Build the immutable, preflighted v2 input manifest without dispatching it."""
+    candidates: list[tuple[Path, int]] = []
+    excluded: list[dict[str, str]] = []
+    for index, source in enumerate(body.sources):
+        path = Path(source.path)
+        if source.kind == "directory":
+            try:
+                root_stat = os.lstat(path)
+            except OSError:
+                raise _ApiFault(422, "validation_error", "Directory source must exist and be readable.", details={"field": f"sources.{index}.path"}) from None
+            if not stat.S_ISDIR(root_stat.st_mode) or _is_reparse_or_symlink(path, root_stat) or _has_reparse_component(path.parent):
+                raise _ApiFault(422, "validation_error", "Directory source must be a regular local directory.", details={"field": f"sources.{index}.path"})
+            found, skipped = _expand_directory(path, body.recursive)
+            if not found:
+                raise _ApiFault(422, "validation_error", "Directory has no supported video files.", details={"field": f"sources.{index}.path"})
+            candidates.extend((candidate, index) for candidate in found)
+            excluded.extend(skipped)
+        else:
+            candidates.append((path, index))
+    candidates.sort(key=lambda pair: _normalized_path_key(pair[0]))
+
+    manifest: list[dict[str, Any]] = []
+    seen_inputs: set[str] = set()
+    seen_outputs: set[str] = set()
+    output_root = Path(body.output.output_root)
+
+    def rejected(path: Path, message: str, *, details: dict[str, Any] | None = None, metadata: os.stat_result | None = None) -> None:
+        manifest.append({
+            "input": str(path),
+            "size_bytes": metadata.st_size if metadata is not None else None,
+            "mtime_ns": metadata.st_mtime_ns if metadata is not None else None,
+            "state": "rejected",
+            "job_id": None,
+            "error": {"code": "validation_error", "message": message, "details": details or {}},
+        })
+
+    for path, source_index in candidates:
+        key = _normalized_path_key(path)
+        try:
+            metadata = os.lstat(path)
+        except OSError:
+            rejected(path, "Input file is missing.", details={"field": f"sources.{source_index}.path"})
+            continue
+        if key in seen_inputs:
+            rejected(path, "Duplicate input path.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
+            continue
+        seen_inputs.add(key)
+        if _is_reparse_or_symlink(path, metadata) or _has_reparse_component(path.parent):
+            rejected(path, "Input must not be a symlink or reparse point.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
+            continue
+        if not stat.S_ISREG(metadata.st_mode):
+            rejected(path, "Input must be a regular file.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
+            continue
+        if path.suffix.casefold() not in VIDEO_EXTENSIONS:
+            rejected(path, "Input extension is not supported.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
+            continue
+        try:
+            probe = package.probe_video(str(path))
+        except (ValueError, OSError):
+            rejected(path, "Input could not be probed.", metadata=metadata)
+            continue
+        try:
+            verdict = package.classify_color(probe)
+        except (ValueError, OSError):
+            rejected(path, "Input could not be probed.", metadata=metadata)
+            continue
+        if not bool(getattr(verdict, "accepted", False)):
+            reason_code = getattr(verdict, "reason_code", "unknown")
+            rejected(path, "Input color profile is not supported.", details={"reason_code": str(reason_code)}, metadata=metadata)
+            manifest[-1]["error"]["code"] = "unsupported_color_profile"
+            continue
+        subtitle_count = int(getattr(probe, "subtitle_stream_count", 0) or 0)
+        container = body.output.container
+        if container == "auto":
+            container = "mkv" if subtitle_count > 0 else "mp4"
+        extension = ".mkv" if container == "mkv" else ".mp4"
+        output_label = "restored" if body.mode == "restore_only" else "upscaled"
+        output_path = output_root / f"{path.stem}.{output_label}{extension}"
+        output_key = _normalized_path_key(output_path)
+        if output_key in seen_outputs:
+            rejected(path, "Another input maps to the same output name.", details={"code": "output_collision"}, metadata=metadata)
+            manifest[-1]["error"]["code"] = "output_collision"
+            continue
+        seen_outputs.add(output_key)
+        exists = output_path.exists()
+        if exists and body.output.overwrite == "reject":
+            rejected(path, "Output file already exists.", details={"code": "output_collision"}, metadata=metadata)
+            manifest[-1]["error"]["code"] = "output_collision"
+            continue
+        manifest.append({
+            "input": str(path.resolve(strict=False)),
+            "size_bytes": metadata.st_size,
+            "mtime_ns": metadata.st_mtime_ns,
+            "state": "queued",
+            "job_id": str(uuid.uuid4()),
+            "error": None,
+            "output_path": str(output_path),
+            "probe": _probe_json(probe),
+            "overwrite_existing": exists,
+        })
+    manifest.sort(key=lambda item: (_normalized_path_key(Path(item["input"])), 1 if item["state"] == "rejected" else 0))
+    return manifest, excluded
+
+
 def create_app(
     *,
     store: JobStore,
@@ -728,7 +834,6 @@ def create_app(
     on_shutdown: Callable[[], None],
     max_body_bytes: int = DEFAULT_BODY_LIMIT,
     engine_status_provider: Callable[[str], Any] | None = None,
-    processing_workers_ready: bool = False,
 ) -> FastAPI:
     """Build an isolated API instance around injected runtime dependencies.
 
@@ -749,6 +854,7 @@ def create_app(
         journal_root=store.db_path.parent / "scan-journals",
         gpu_gate=gpu_work_gate,
     )
+    v2_dispatcher = V2JobDispatcher(store)
     def has_active_video_work() -> bool:
         return store.has_active_video_work()
 
@@ -761,6 +867,7 @@ def create_app(
     async def startup() -> None:
         await asyncio.to_thread(store.initialize)
         await asyncio.to_thread(store.recover_interrupted)
+        await v2_dispatcher.startup()
         for configured in _weight_root_candidates():
             try:
                 root = Path(configured).resolve(strict=True)
@@ -779,6 +886,7 @@ def create_app(
         closing = True
         import_stop.set()
         import_executor.shutdown(wait=False, cancel_futures=True)
+        await v2_dispatcher.close()
         await scan_dispatcher.close()
         await asyncio.to_thread(nemo_run_manager.close)
         await asyncio.to_thread(store.close)
@@ -858,109 +966,6 @@ def create_app(
         selected = body.segmentation or (body.upscale.segmentation if body.upscale is not None else SegmentationSettings())
         return selected.model_dump(mode="json")
 
-    def _v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-        candidates: list[tuple[Path, int]] = []
-        excluded: list[dict[str, str]] = []
-        for index, source in enumerate(body.sources):
-            path = Path(source.path)
-            if source.kind == "directory":
-                try:
-                    root_stat = os.lstat(path)
-                except OSError:
-                    raise _ApiFault(422, "validation_error", "Directory source must exist and be readable.", details={"field": f"sources.{index}.path"}) from None
-                if not stat.S_ISDIR(root_stat.st_mode) or _is_reparse_or_symlink(path, root_stat) or _has_reparse_component(path.parent):
-                    raise _ApiFault(422, "validation_error", "Directory source must be a regular local directory.", details={"field": f"sources.{index}.path"})
-                found, skipped = _expand_directory(path, body.recursive)
-                if not found:
-                    raise _ApiFault(422, "validation_error", "Directory has no supported video files.", details={"field": f"sources.{index}.path"})
-                candidates.extend((candidate, index) for candidate in found)
-                excluded.extend(skipped)
-            else:
-                candidates.append((path, index))
-        candidates.sort(key=lambda pair: _normalized_path_key(pair[0]))
-
-        manifest: list[dict[str, Any]] = []
-        seen_inputs: set[str] = set()
-        seen_outputs: set[str] = set()
-        output_root = Path(body.output.output_root)
-
-        def rejected(path: Path, message: str, *, details: dict[str, Any] | None = None, metadata: os.stat_result | None = None) -> None:
-            manifest.append({
-                "input": str(path),
-                "size_bytes": metadata.st_size if metadata is not None else None,
-                "mtime_ns": metadata.st_mtime_ns if metadata is not None else None,
-                "state": "rejected",
-                "job_id": None,
-                "error": {"code": "validation_error", "message": message, "details": details or {}},
-            })
-
-        for path, source_index in candidates:
-            key = _normalized_path_key(path)
-            try:
-                metadata = os.lstat(path)
-            except OSError:
-                rejected(path, "Input file is missing.", details={"field": f"sources.{source_index}.path"})
-                continue
-            if key in seen_inputs:
-                rejected(path, "Duplicate input path.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
-                continue
-            seen_inputs.add(key)
-            if _is_reparse_or_symlink(path, metadata) or _has_reparse_component(path.parent):
-                rejected(path, "Input must not be a symlink or reparse point.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
-                continue
-            if not stat.S_ISREG(metadata.st_mode):
-                rejected(path, "Input must be a regular file.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
-                continue
-            if path.suffix.casefold() not in VIDEO_EXTENSIONS:
-                rejected(path, "Input extension is not supported.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
-                continue
-            try:
-                probe = package.probe_video(str(path))
-            except (ValueError, OSError):
-                rejected(path, "Input could not be probed.", metadata=metadata)
-                continue
-            try:
-                verdict = package.classify_color(probe)
-            except (ValueError, OSError):
-                rejected(path, "Input could not be probed.", metadata=metadata)
-                continue
-            if not bool(getattr(verdict, "accepted", False)):
-                reason_code = getattr(verdict, "reason_code", "unknown")
-                rejected(path, "Input color profile is not supported.", details={"reason_code": str(reason_code)}, metadata=metadata)
-                manifest[-1]["error"]["code"] = "unsupported_color_profile"
-                continue
-            subtitle_count = int(getattr(probe, "subtitle_stream_count", 0) or 0)
-            container = body.output.container
-            if container == "auto":
-                container = "mkv" if subtitle_count > 0 else "mp4"
-            extension = ".mkv" if container == "mkv" else ".mp4"
-            output_label = "restored" if body.mode == "restore_only" else "upscaled"
-            output_path = output_root / f"{path.stem}.{output_label}{extension}"
-            output_key = _normalized_path_key(output_path)
-            if output_key in seen_outputs:
-                rejected(path, "Another input maps to the same output name.", details={"code": "output_collision"}, metadata=metadata)
-                manifest[-1]["error"]["code"] = "output_collision"
-                continue
-            seen_outputs.add(output_key)
-            exists = output_path.exists()
-            if exists and body.output.overwrite == "reject":
-                rejected(path, "Output file already exists.", details={"code": "output_collision"}, metadata=metadata)
-                manifest[-1]["error"]["code"] = "output_collision"
-                continue
-            manifest.append({
-                "input": str(path.resolve(strict=False)),
-                "size_bytes": metadata.st_size,
-                "mtime_ns": metadata.st_mtime_ns,
-                "state": "queued",
-                "job_id": str(uuid.uuid4()),
-                "error": None,
-                "output_path": str(output_path),
-                "probe": _probe_json(probe),
-                "overwrite_existing": exists,
-            })
-        manifest.sort(key=lambda item: (_normalized_path_key(Path(item["input"])), 1 if item["state"] == "rejected" else 0))
-        return manifest, excluded
-
     async def accept_v2_batch(body: BatchCreateRequest) -> dict[str, Any]:
         if body.mode == "restore_then_upscale":
             raise _ApiFault(422, "unsupported_mode", "restore_then_upscale is not implemented in this slice.", details={"field": "mode"})
@@ -968,14 +973,14 @@ def create_app(
             package = _validate_upscale_engine(body.upscale, engine_status_provider)
         else:
             package = _load_upscale_api()
-        if not processing_workers_ready:
+        if not v2_dispatcher.processing_workers_ready:
             raise _ApiFault(
                 503,
                 "workers_not_ready",
                 "This build has no connected video processing worker, so the batch cannot be queued.",
                 retryable=True,
             )
-        manifest, excluded = await asyncio.to_thread(_v2_manifest, body, package)
+        manifest, excluded = await asyncio.to_thread(_build_v2_manifest, body, package)
         request_data = body.model_dump(mode="json")
         request_data["segmentation"] = _v2_segmentation(body)
         result = await asyncio.to_thread(store.create_v2_batch, str(uuid.uuid4()), request_data, manifest, excluded=excluded)
@@ -991,15 +996,15 @@ def create_app(
     @app.get("/api/v2/health")
     async def health_v2() -> dict[str, Any]:
         # ``state`` means the HTTP/WebSocket service is up. It does not imply that
-        # processing workers or models are ready: ``processing_workers_ready`` is false
-        # until a runner exists, and ``available_engine_count`` counts only engines whose
-        # registry status is ``available`` (every shipped model is unverified today).
+        # processing workers or models are ready. The v2 executor is not integrated,
+        # and ``available_engine_count`` counts only engines whose registry status is
+        # ``available`` (every shipped model is unverified today).
         return {
             "protocol_version": 2,
             "session_id": session_id,
             "state": "ready",
             "http_ready": True,
-            "processing_workers_ready": processing_workers_ready,
+            "processing_workers_ready": v2_dispatcher.processing_workers_ready,
             "available_engine_count": await asyncio.to_thread(_available_engine_count),
             "core_version": __version__,
         }
@@ -1030,7 +1035,7 @@ def create_app(
                 "checkpoint_license": model.checkpoint_license,
                 "notes": model.notes,
                 "verification_state": _status_state(status),
-                "selectable": processing_workers_ready and _status_state(status) == "available" and bool(getattr(status, "available", False)),
+                "selectable": v2_dispatcher.processing_workers_ready and _status_state(status) == "available" and bool(getattr(status, "available", False)),
             })
         return {"models": result}
 
@@ -1044,7 +1049,10 @@ def create_app(
         return await asyncio.to_thread(store.get_v2_batch, batch_id)
 
     async def control_v2_batch(action: str, batch_id: str) -> JSONResponse:
-        result = await asyncio.to_thread(store.control_v2_batch, batch_id, action)
+        try:
+            result = await v2_dispatcher.control_batch(batch_id, action)
+        except V2WorkerUnavailable as exc:
+            raise _ApiFault(503, "workers_not_ready", str(exc), retryable=True) from None
         return JSONResponse(status_code=202 if result["changed"] else 200, content=result["snapshot"])
 
     @app.post("/api/v2/batches/{batch_id}/pause")
@@ -1090,24 +1098,30 @@ def create_app(
     async def get_v2_job(job_id: str) -> Any:
         return await asyncio.to_thread(store.get_v2_job, job_id)
 
+    async def control_v2_job(action: str, job_id: str) -> dict[str, Any]:
+        try:
+            return await v2_dispatcher.control_job(job_id, action)
+        except V2WorkerUnavailable as exc:
+            raise _ApiFault(503, "workers_not_ready", str(exc), retryable=True) from None
+
     @app.post("/api/v2/jobs/{job_id}/pause")
     async def pause_v2_job(job_id: str) -> JSONResponse:
-        result = await asyncio.to_thread(store.control_v2_job, job_id, "pause")
+        result = await control_v2_job("pause", job_id)
         return JSONResponse(status_code=202 if result["changed"] else 200, content=result["snapshot"])
 
     @app.post("/api/v2/jobs/{job_id}/resume")
     async def resume_v2_job(job_id: str) -> JSONResponse:
-        result = await asyncio.to_thread(store.control_v2_job, job_id, "resume")
+        result = await control_v2_job("resume", job_id)
         return JSONResponse(status_code=202 if result["changed"] else 200, content=result["snapshot"])
 
     @app.post("/api/v2/jobs/{job_id}/stop")
     async def stop_v2_job(job_id: str) -> JSONResponse:
-        result = await asyncio.to_thread(store.request_v2_stop, job_id)
+        result = await control_v2_job("stop", job_id)
         return JSONResponse(status_code=202 if result["changed"] else 200, content=result["snapshot"])
 
     @app.post("/api/v2/jobs/{job_id}/cancel")
     async def cancel_v2_job(job_id: str) -> JSONResponse:
-        result = await asyncio.to_thread(store.request_v2_stop, job_id)
+        result = await control_v2_job("cancel", job_id)
         return JSONResponse(status_code=202 if result["changed"] else 200, content=result["snapshot"])
 
     @app.post("/api/v2/jobs/{job_id}/discard")

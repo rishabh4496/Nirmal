@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import json
 import subprocess
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import av
 import numpy as np
 import pytest
 from av.video.reformatter import ColorPrimaries, Colorspace, ColorTrc
 from fastapi.testclient import TestClient
-from nirmal.api.app import create_app
+from nirmal.api.app import _ApiFault, _build_v2_manifest, create_app
 from nirmal.core import JobStore
+from nirmal.core.models_v2 import BatchCreateRequest
 
 pytest.importorskip("nirmal.upscale", reason="upscale package not yet integrated")
 import nirmal.upscale as upscale_api
@@ -139,19 +142,14 @@ def _restore_only_request(sources: list[dict], output_root: Path) -> dict:
     }
 
 
-def _client(store: JobStore):
-    # This test seam enables manifest/store contract tests only; it does not run
-    # or mock inference. The production server leaves worker readiness disabled.
-    app = create_app(
-        store=store,
-        session_token=TOKEN,
-        bound_port=45124,
-        session_id="session",
-        on_shutdown=lambda: None,
-        engine_status_provider=lambda _: SimpleNamespace(state="available", available=True),
-        processing_workers_ready=True,
-    )
-    return TestClient(app, base_url="http://127.0.0.1:45124")
+def _manifest(request: dict, package=upscale_api):
+    body = BatchCreateRequest.model_validate_json(json.dumps(request))
+    return body, _build_v2_manifest(body, package)
+
+
+def _persist_manifest(store: JobStore, body: BatchCreateRequest, manifest, excluded=()):
+    store.initialize()
+    return store.create_v2_batch(str(uuid4()), body.model_dump(mode="json"), manifest, excluded=list(excluded))
 
 
 def test_mixed_media_batch_isolates_probe_color_and_extension_errors(tmp_path):
@@ -167,21 +165,20 @@ def test_mixed_media_batch_isolates_probe_color_and_extension_errors(tmp_path):
     corrupt.write_bytes(b"random bytes are not a video")
     non_video.write_text("not a video", encoding="utf-8")
     store = JobStore(tmp_path / "mixed.sqlite3")
-    with _client(store) as client:
-        response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=_request([clean, hdr, untagged, corrupt, non_video], tmp_path / "out", settings))
-        assert response.status_code == 202, response.text
-        body = response.json()
-        assert body["accepted_count"] == 1
-        assert body["rejected_count"] == 4
-        assert next(item for item in body["items"] if item["input"].endswith("clean.mkv"))["state"] == "queued"
-        errors = {Path(item["input"]).name: item["error"]["code"] for item in body["items"] if item["state"] == "rejected"}
-        assert errors == {
-            "corrupt.mkv": "validation_error",
-            "hdr.mkv": "unsupported_color_profile",
-            "notes.txt": "validation_error",
-            "untagged.mkv": "unsupported_color_profile",
-        }
-        assert store._require_connection().execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 1
+    body, (manifest, excluded) = _manifest(_request([clean, hdr, untagged, corrupt, non_video], tmp_path / "out", settings))
+    assert excluded == []
+    assert sum(item["state"] == "queued" for item in manifest) == 1
+    assert sum(item["state"] == "rejected" for item in manifest) == 4
+    assert next(item for item in manifest if item["input"].endswith("clean.mkv"))["state"] == "queued"
+    errors = {Path(item["input"]).name: item["error"]["code"] for item in manifest if item["state"] == "rejected"}
+    assert errors == {
+        "corrupt.mkv": "validation_error",
+        "hdr.mkv": "unsupported_color_profile",
+        "notes.txt": "validation_error",
+        "untagged.mkv": "unsupported_color_profile",
+    }
+    _persist_manifest(store, body, manifest, excluded)
+    assert store._require_connection().execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 1
     store.close()
 
 
@@ -205,96 +202,52 @@ def test_mpegts_m2ts_and_avi_candidates_are_probed_in_directories_and_explicit_j
     notes.write_text("not a supported video source", encoding="utf-8")
 
     store = JobStore(tmp_path / "containers.sqlite3")
-    with _client(store) as client:
-        for index, (root, expected_name, expected_accepted, expected_rejected) in enumerate(
-            ((ts_root, "clip.ts", 1, 1), (m2ts_root, "clip.m2ts", 1, 0), (avi_root, "clip.avi", 1, 0))
-        ):
-            directory_request = _request([], tmp_path / f"directory-output-{index}", settings)
-            directory_request["sources"] = [{"kind": "directory", "path": str(root)}]
-            directory_request["recursive"] = True
-            if root == avi_root:
-                avi_probe = upscale_api.probe_video(str(avi_file))
-                assert avi_probe.video_codec == "mpeg4"
-                # FFmpeg's AVI demuxer does not expose the requested color tags
-                # for MPEG-4 Part 2. Isolate suffix routing with a positive
-                # classifier verdict after checking the real PyAV probe above.
-                assert upscale_api.classify_color(avi_probe).reason_code == "unknown_color_metadata"
-                with monkeypatch.context() as patcher:
-                    patcher.setattr(
-                        upscale_api,
-                        "classify_color",
-                        lambda _probe: SimpleNamespace(accepted=True, reason_code="test_sdr", detail="extension routing seam"),
-                    )
-                    response = client.post(
-                        "/api/v2/batches",
-                        headers={"Authorization": f"Bearer {TOKEN}"},
-                        json=directory_request,
-                    )
-            else:
-                response = client.post(
-                    "/api/v2/batches",
-                    headers={"Authorization": f"Bearer {TOKEN}"},
-                    json=directory_request,
+    for index, (root, expected_name, expected_accepted, expected_rejected) in enumerate(
+        ((ts_root, "clip.ts", 1, 1), (m2ts_root, "clip.m2ts", 1, 0), (avi_root, "clip.avi", 1, 0))
+    ):
+        directory_request = _request([], tmp_path / f"directory-output-{index}", settings)
+        directory_request["sources"] = [{"kind": "directory", "path": str(root)}]
+        directory_request["recursive"] = True
+        if root == avi_root:
+            avi_probe = upscale_api.probe_video(str(avi_file))
+            assert avi_probe.video_codec == "mpeg4"
+            # FFmpeg's AVI demuxer does not expose the requested color tags
+            # for MPEG-4 Part 2. Isolate suffix routing with a positive
+            # classifier verdict after checking the real PyAV probe above.
+            assert upscale_api.classify_color(avi_probe).reason_code == "unknown_color_metadata"
+            with monkeypatch.context() as patcher:
+                patcher.setattr(
+                    upscale_api,
+                    "classify_color",
+                    lambda _probe: SimpleNamespace(accepted=True, reason_code="test_sdr", detail="extension routing seam"),
                 )
-            assert response.status_code == 202, response.text
-            body = response.json()
-            assert body["accepted_count"] == expected_accepted, body
-            assert body["rejected_count"] == expected_rejected
-            assert next(item for item in body["items"] if item["input"].endswith(expected_name))["state"] == "queued"
-            if root == ts_root:
-                rejected = next(item for item in body["items"] if item["input"].endswith("bad.ts"))
-                assert rejected["state"] == "rejected"
-                assert rejected["error"]["code"] == "validation_error"
-                snapshot = store.get_v2_batch(body["batch_id"])
-                assert [Path(item["input"]).name for item in snapshot["expansion"]["excluded"]] == ["notes.txt"]
-        for index, source in enumerate((ts_file, m2ts_file)):
-            output = {
-                "output_root": str(tmp_path / f"explicit-output-{index}"),
-                "container": "auto",
-                "codec": "h264",
-                "quality": "same_as_source",
-                "color_policy": "sdr_bt709_only",
-            }
-            job_request = {
-                "source": {"kind": "file", "path": str(source)},
-                "mode": "upscale_only",
-                "restoration_settings": None,
-                "upscale": settings,
-                "output": output,
-            }
-            response = client.post(
-                "/api/v2/jobs",
-                headers={"Authorization": f"Bearer {TOKEN}"},
-                json=job_request,
-            )
-            assert response.status_code == 202, response.text
-            assert response.json()["state"] == "queued"
-        avi_request = {
-            "source": {"kind": "file", "path": str(avi_file)},
-            "mode": "upscale_only",
-            "restoration_settings": None,
-            "upscale": settings,
-            "output": {
-                "output_root": str(tmp_path / "explicit-output-avi"),
-                "container": "auto",
-                "codec": "h264",
-                "quality": "same_as_source",
-                "color_policy": "sdr_bt709_only",
-            },
-        }
-        with monkeypatch.context() as patcher:
-            patcher.setattr(
-                upscale_api,
-                "classify_color",
-                lambda _probe: SimpleNamespace(accepted=True, reason_code="test_sdr", detail="extension routing seam"),
-            )
-            response = client.post(
-                "/api/v2/jobs",
-                headers={"Authorization": f"Bearer {TOKEN}"},
-                json=avi_request,
-            )
-        assert response.status_code == 202, response.text
-        assert response.json()["state"] == "queued"
+                _body, (manifest, excluded) = _manifest(directory_request)
+        else:
+            _body, (manifest, excluded) = _manifest(directory_request)
+        assert sum(item["state"] == "queued" for item in manifest) == expected_accepted
+        assert sum(item["state"] == "rejected" for item in manifest) == expected_rejected
+        assert next(item for item in manifest if item["input"].endswith(expected_name))["state"] == "queued"
+        if root == ts_root:
+            rejected = next(item for item in manifest if item["input"].endswith("bad.ts"))
+            assert rejected["state"] == "rejected"
+            assert rejected["error"]["code"] == "validation_error"
+            assert [Path(item["input"]).name for item in excluded] == ["notes.txt"]
+        _persist_manifest(store, _body, manifest, excluded)
+
+    for index, source in enumerate((ts_file, m2ts_file)):
+        request = _request([source], tmp_path / f"explicit-output-{index}", settings)
+        _body, (manifest, _) = _manifest(request)
+        assert manifest[0]["state"] == "queued"
+
+    avi_request = _request([avi_file], tmp_path / "explicit-output-avi", settings)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(
+            upscale_api,
+            "classify_color",
+            lambda _probe: SimpleNamespace(accepted=True, reason_code="test_sdr", detail="extension routing seam"),
+        )
+        _body, (manifest, _) = _manifest(avi_request)
+    assert manifest[0]["state"] == "queued"
     store.close()
 
 
@@ -384,31 +337,17 @@ def test_v2_manifest_rejects_file_and_directory_sources_under_a_parent_symlink(t
     source = real_parent / "clean.mkv"
     _write_clip(source, primaries=ColorPrimaries.BT709, transfer=ColorTrc.BT709, matrix=Colorspace.ITU709)
 
-    store = JobStore(tmp_path / "parent-symlink.sqlite3")
-    with _client(store) as client:
-        file_response = client.post(
-            "/api/v2/batches",
-            headers={"Authorization": f"Bearer {TOKEN}"},
-            json=_restore_only_request([{"kind": "file", "path": str(linked_parent / source.name)}], tmp_path / "file-output"),
-        )
-        assert file_response.status_code == 202, file_response.text
-        file_body = file_response.json()
-        assert file_body["accepted_count"] == 0
-        assert file_body["rejected_count"] == 1
-        rejected = file_body["items"][0]
-        assert rejected["state"] == "rejected"
-        assert rejected["error"]["code"] == "validation_error"
+    _body, (manifest, _) = _manifest(
+        _restore_only_request([{"kind": "file", "path": str(linked_parent / source.name)}], tmp_path / "file-output")
+    )
+    assert manifest[0]["state"] == "rejected"
+    assert manifest[0]["error"]["code"] == "validation_error"
 
-        directory_request = _restore_only_request([{"kind": "directory", "path": str(linked_parent)}], tmp_path / "directory-output")
-        directory_response = client.post(
-            "/api/v2/batches",
-            headers={"Authorization": f"Bearer {TOKEN}"},
-            json=directory_request,
-        )
-        assert directory_response.status_code == 422, directory_response.text
-        assert directory_response.json()["error"]["code"] == "validation_error"
-        assert store._require_connection().execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 0
-    store.close()
+    directory_request = _restore_only_request([{"kind": "directory", "path": str(linked_parent)}], tmp_path / "directory-output")
+    with pytest.raises(_ApiFault) as fault:
+        _manifest(directory_request)
+    assert fault.value.status == 422
+    assert fault.value.code == "validation_error"
 
 
 def test_v2_manifest_rejects_file_and_directory_sources_under_a_parent_junction(tmp_path):
@@ -429,29 +368,17 @@ def test_v2_manifest_rejects_file_and_directory_sources_under_a_parent_junction(
     source = real_parent / "clean.mkv"
     _write_clip(source, primaries=ColorPrimaries.BT709, transfer=ColorTrc.BT709, matrix=Colorspace.ITU709)
 
-    store = JobStore(tmp_path / "parent-junction.sqlite3")
-    with _client(store) as client:
-        file_response = client.post(
-            "/api/v2/batches",
-            headers={"Authorization": f"Bearer {TOKEN}"},
-            json=_restore_only_request([{"kind": "file", "path": str(junction_parent / source.name)}], tmp_path / "file-output"),
-        )
-        assert file_response.status_code == 202, file_response.text
-        file_body = file_response.json()
-        assert file_body["accepted_count"] == 0
-        assert file_body["rejected_count"] == 1
-        assert file_body["items"][0]["error"]["code"] == "validation_error"
+    _body, (manifest, _) = _manifest(
+        _restore_only_request([{"kind": "file", "path": str(junction_parent / source.name)}], tmp_path / "file-output")
+    )
+    assert manifest[0]["state"] == "rejected"
+    assert manifest[0]["error"]["code"] == "validation_error"
 
-        directory_request = _restore_only_request([{"kind": "directory", "path": str(junction_parent)}], tmp_path / "directory-output")
-        directory_response = client.post(
-            "/api/v2/batches",
-            headers={"Authorization": f"Bearer {TOKEN}"},
-            json=directory_request,
-        )
-        assert directory_response.status_code == 422, directory_response.text
-        assert directory_response.json()["error"]["code"] == "validation_error"
-        assert store._require_connection().execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 0
-    store.close()
+    directory_request = _restore_only_request([{"kind": "directory", "path": str(junction_parent)}], tmp_path / "directory-output")
+    with pytest.raises(_ApiFault) as fault:
+        _manifest(directory_request)
+    assert fault.value.status == 422
+    assert fault.value.code == "validation_error"
 
 
 def test_directory_manifest_is_frozen_after_creation(tmp_path):
@@ -463,18 +390,16 @@ def test_directory_manifest_is_frozen_after_creation(tmp_path):
     request = _request([], tmp_path / "out", settings)
     request["sources"] = [{"kind": "directory", "path": str(source_root)}]
     request["recursive"] = True
+    body, (manifest, excluded) = _manifest(request)
     store = JobStore(tmp_path / "immutable.sqlite3")
-    with _client(store) as client:
-        response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=request)
-        assert response.status_code == 202, response.text
-        batch_id = response.json()["batch_id"]
-        before = store.get_v2_batch(batch_id)
-        second = source_root / "second.mkv"
-        _write_clip(second, primaries=ColorPrimaries.BT709, transfer=ColorTrc.BT709, matrix=Colorspace.ITU709)
-        first.write_bytes(b"changed after preflight")
-        after = store.get_v2_batch(batch_id)
-        assert after["manifest"] == before["manifest"]
-        assert [Path(item["input"]).name for item in after["manifest"]] == ["first.mkv"]
+    created = _persist_manifest(store, body, manifest, excluded)
+    before = store.get_v2_batch(created["batch_id"])
+    second = source_root / "second.mkv"
+    _write_clip(second, primaries=ColorPrimaries.BT709, transfer=ColorTrc.BT709, matrix=Colorspace.ITU709)
+    first.write_bytes(b"changed after preflight")
+    after = store.get_v2_batch(created["batch_id"])
+    assert after["manifest"] == before["manifest"]
+    assert [Path(item["input"]).name for item in after["manifest"]] == ["first.mkv"]
     store.close()
 
 
@@ -488,15 +413,14 @@ def test_output_collisions_reject_later_siblings_and_replace_records_existing_fi
     second = right / "same.mkv"
     _write_clip(first, primaries=ColorPrimaries.BT709, transfer=ColorTrc.BT709, matrix=Colorspace.ITU709)
     _write_clip(second, primaries=ColorPrimaries.BT709, transfer=ColorTrc.BT709, matrix=Colorspace.ITU709)
+    collision_body, (collision_manifest, _) = _manifest(_request([first, second], tmp_path / "out", settings))
+    assert sum(item["state"] == "queued" for item in collision_manifest) == 1
+    assert sum(item["state"] == "rejected" for item in collision_manifest) == 1
+    rejected = next(item for item in collision_manifest if item["state"] == "rejected")
+    assert rejected["error"]["code"] == "output_collision"
     store = JobStore(tmp_path / "collisions.sqlite3")
-    with _client(store) as client:
-        response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=_request([first, second], tmp_path / "out", settings))
-        assert response.status_code == 202, response.text
-        body = response.json()
-        assert body["accepted_count"] == 1
-        assert body["rejected_count"] == 1
-        rejected = next(item for item in body["items"] if item["state"] == "rejected")
-        assert rejected["error"]["code"] == "output_collision"
+    _persist_manifest(store, collision_body, collision_manifest)
+    store.close()
 
     existing_root = tmp_path / "existing"
     existing_root.mkdir()
@@ -505,16 +429,17 @@ def test_output_collisions_reject_later_siblings_and_replace_records_existing_fi
     existing_output = existing_root / "source.upscaled.mp4"
     existing_output.write_bytes(b"old output")
     existing_store = JobStore(tmp_path / "existing-collisions.sqlite3")
-    with _client(existing_store) as client:
-        rejected_request = _request([source], existing_root, settings)
-        rejected_response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=rejected_request)
-        assert rejected_response.status_code == 202
-        assert rejected_response.json()["items"][0]["error"]["code"] == "output_collision"
+    rejected_request = _request([source], existing_root, settings)
+    rejected_body, (rejected_manifest, _) = _manifest(rejected_request)
+    assert rejected_manifest[0]["error"]["code"] == "output_collision"
+    _persist_manifest(existing_store, rejected_body, rejected_manifest)
 
-        rejected_request["output"]["overwrite"] = "replace"
-        replace_response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=rejected_request)
-        assert replace_response.status_code == 202
-        accepted_item = replace_response.json()["items"][0]
-        assert accepted_item["state"] == "queued"
-        assert existing_store.get_v2_job(accepted_item["job_id"])["request"]["overwrite_existing"] is True
+    rejected_request["output"]["overwrite"] = "replace"
+    replace_body, (replace_manifest, _) = _manifest(rejected_request)
+    accepted_item = replace_manifest[0]
+    assert accepted_item["state"] == "queued"
+    assert accepted_item["overwrite_existing"] is True
+    replace_batch = _persist_manifest(existing_store, replace_body, replace_manifest)
+    replace_job_id = replace_batch["manifest"][0]["job_id"]
+    assert existing_store.get_v2_job(replace_job_id)["request"]["overwrite_existing"] is True
     existing_store.close()

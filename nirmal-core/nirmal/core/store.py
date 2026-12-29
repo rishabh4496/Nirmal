@@ -748,6 +748,105 @@ class JobStore:
             row = self._require_connection().execute("SELECT COALESCE(MAX(batch_seq),0) FROM v2_events WHERE batch_id=?", (batch_id,)).fetchone()
             return int(row[0])
 
+    def queued_v2_job_ids(self) -> list[str]:
+        """Return durable API v2 jobs waiting for a processing dispatcher."""
+        with self._lock:
+            rows = self._require_connection().execute(
+                "SELECT job_id FROM v2_jobs WHERE state='queued' ORDER BY created_at,job_id"
+            ).fetchall()
+            return [str(row[0]) for row in rows]
+
+    def recover_interrupted_v2(self) -> list[str]:
+        """Move v2 work left by a stopped process to durable safe states.
+
+        In-flight stages pause at their persisted checkpoint boundary. A pending
+        Stop completes without publishing an unverified partial output, and a
+        pending Cancel becomes terminal. Queued work remains queued for a real
+        dispatcher to claim after startup.
+        """
+        with self._lock:
+            rows = self._require_connection().execute(
+                "SELECT job_id,state,batch_id FROM v2_jobs "
+                "WHERE state IN ('probing','scanning','restoring','verifying','upscaling','output_verifying','assembling','stopping','cancelling') "
+                "ORDER BY created_at,job_id"
+            ).fetchall()
+        if not rows:
+            return []
+
+        stopping_ids = [str(row["job_id"]) for row in rows if row["state"] == "stopping"]
+        cancelled_ids = [str(row["job_id"]) for row in rows if row["state"] == "cancelling"]
+        active_rows = [row for row in rows if row["state"] not in {"stopping", "cancelling"}]
+        recovered = [*stopping_ids, *cancelled_ids]
+
+        for job_id in stopping_ids:
+            self.complete_v2_stop(job_id)
+
+        with self._tx() as (connection, _emitted):
+            for row in active_rows:
+                job_id = str(row["job_id"])
+                state = str(row["state"])
+                connection.execute(
+                    "UPDATE v2_jobs SET state='paused',paused_from_state=?,requested_action=NULL,updated_at=? WHERE job_id=?",
+                    (state, _now(), job_id),
+                )
+                connection.execute(
+                    "UPDATE v2_stage_runs SET state='paused' WHERE job_id=? AND state='running'",
+                    (job_id,),
+                )
+                self._write_v2_manifest_item(connection, job_id, "paused")
+                self._v2_emit(
+                    connection,
+                    str(row["batch_id"]),
+                    "job.state",
+                    {"job_id": job_id, "state": "paused", "reason": "core_restarted"},
+                    job_id=job_id,
+                )
+                recovered.append(job_id)
+
+            for job_id in cancelled_ids:
+                row = connection.execute("SELECT batch_id FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+                if row is None:
+                    continue
+                connection.execute(
+                    "UPDATE job_parts SET state='failed',failure_details_json=?,updated_at=? "
+                    "WHERE job_id=? AND state IN ('queued','processing','finalizing')",
+                    (_json({"code": "cancelled_after_restart", "message": "The part did not reach verified atomic publication."}), _now(), job_id),
+                )
+                connection.execute(
+                    "UPDATE v2_stage_runs SET state='failed',reason='core_restarted' WHERE job_id=? AND state='running'",
+                    (job_id,),
+                )
+                connection.execute(
+                    "UPDATE v2_jobs SET state='cancelled',stage=NULL,requested_action=NULL,updated_at=? WHERE job_id=?",
+                    (_now(), job_id),
+                )
+                self._write_v2_manifest_item(connection, job_id, "cancelled")
+                self._v2_emit(
+                    connection,
+                    str(row["batch_id"]),
+                    "job.state",
+                    {"job_id": job_id, "state": "cancelled", "reason": "core_restarted"},
+                    job_id=job_id,
+                )
+
+            affected_batches = {str(row["batch_id"]) for row in rows}
+            for batch_id in affected_batches:
+                active = connection.execute(
+                    "SELECT 1 FROM v2_jobs WHERE batch_id=? AND state IN ('probing','scanning','restoring','verifying','upscaling','output_verifying','assembling','stopping') LIMIT 1",
+                    (batch_id,),
+                ).fetchone()
+                if active is None:
+                    paused = connection.execute(
+                        "SELECT 1 FROM v2_jobs WHERE batch_id=? AND state='paused' LIMIT 1", (batch_id,)
+                    ).fetchone()
+                    queued = connection.execute(
+                        "SELECT 1 FROM v2_jobs WHERE batch_id=? AND state='queued' LIMIT 1", (batch_id,)
+                    ).fetchone()
+                    batch_state = "paused" if paused is not None else "queued" if queued is not None else "stopped"
+                    connection.execute("UPDATE v2_batches SET state=? WHERE batch_id=?", (batch_state, batch_id))
+
+        return recovered
+
     def _write_v2_manifest_item(self, connection: sqlite3.Connection, job_id: str, state: str, error: dict[str, Any] | None = None) -> None:
         row = connection.execute("SELECT batch_id FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None:
@@ -776,6 +875,13 @@ class JobStore:
             if action == "pause":
                 if state == "paused":
                     pass
+                elif state == "queued":
+                    connection.execute(
+                        "UPDATE v2_jobs SET state='paused',paused_from_state='queued',updated_at=? WHERE job_id=?",
+                        (now, job_id),
+                    )
+                    self._write_v2_manifest_item(connection, job_id, "paused")
+                    changed = True
                 elif state in {"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"}:
                     if row["requested_action"] != "pause":
                         connection.execute("UPDATE v2_jobs SET requested_action='pause',updated_at=? WHERE job_id=?", (now, job_id))
