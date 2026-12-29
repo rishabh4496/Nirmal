@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from fractions import Fraction
 from pathlib import Path
 
 import av
@@ -122,6 +123,83 @@ def test_real_media_uses_pyav_fallback_and_preserves_decoded_frame_timestamps(
         assert "mpegts_container" in probe.fallback_reasons
     else:
         assert probe.variable_frame_rate
+
+
+@pytest.mark.parametrize(
+    ("rate", "expected_deltas"),
+    [
+        ("30", {33, 34}),
+        ("30000/1001", {33, 34}),
+        ("24", {41, 42}),
+    ],
+)
+def test_real_cfr_ffv1_mkv_with_quantized_timestamps_is_not_flagged_vfr(
+    tmp_path: Path, rate: str, expected_deltas: set[int]
+) -> None:
+    path = tmp_path / f"cfr-ffv1-{rate.replace('/', '_')}.mkv"
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"testsrc2=size=128x72:rate={rate}",
+        "-frames:v", "30", "-c:v", "ffv1", "-an", str(path),
+    )
+
+    probe = probe_media(path)
+    video = probe.streams[probe.video_stream_index]
+    pts = [stamp.pts for stamp in probe.frame_stamps]
+    assert all(value is not None for value in pts)
+    deltas = {pts[i + 1] - pts[i] for i in range(len(pts) - 1)}  # type: ignore[operator]
+
+    assert video.time_base == Fraction(1, 1000)
+    assert video.average_frame_rate == Fraction(rate)
+    assert video.nominal_frame_rate == Fraction(rate)
+    assert probe.frame_count == 30
+    assert deltas == expected_deltas
+    assert not probe.variable_frame_rate
+    assert not probe.timestamp_discontinuity
+    assert probe.timeline_source == "ffprobe"
+    assert probe.fallback_reasons == ()
+
+
+@pytest.mark.parametrize(
+    ("rate", "frame_count", "shift_ms", "expected_deltas", "expect_discontinuity"),
+    [
+        ("30", 30, "if(eq(N\\,10)\\,2\\,0)", {32, 33, 34, 35}, False),
+        ("25", 25, "if(eq(N\\,10)\\,1\\,0)", {39, 40, 41}, False),
+        ("30", 30, "if(gte(N\\,15)\\,500\\,0)", {33, 34, 533}, True),
+    ],
+)
+def test_real_irregular_ffv1_mkv_timestamps_remain_flagged(
+    tmp_path: Path,
+    rate: str,
+    frame_count: int,
+    shift_ms: str,
+    expected_deltas: set[int],
+    expect_discontinuity: bool,
+) -> None:
+    path = tmp_path / f"irregular-ffv1-{rate}-{frame_count}.mkv"
+    _ffmpeg(
+        "-f", "lavfi", "-i", f"testsrc2=size=128x72:rate={rate}",
+        "-vf", f"settb=1/1000,setpts=PTS+{shift_ms}",
+        "-fps_mode", "passthrough",
+        "-enc_time_base:v", "1/1000",
+        "-frames:v", str(frame_count), "-c:v", "ffv1", "-an", str(path),
+    )
+
+    probe = probe_media(path)
+    video = probe.streams[probe.video_stream_index]
+    pts = [stamp.pts for stamp in probe.frame_stamps]
+    assert all(value is not None for value in pts)
+    deltas = {pts[i + 1] - pts[i] for i in range(len(pts) - 1)}  # type: ignore[operator]
+
+    assert video.time_base == Fraction(1, 1000)
+    assert video.average_frame_rate == Fraction(rate)
+    assert video.nominal_frame_rate == Fraction(rate)
+    assert probe.frame_count == frame_count
+    assert deltas == expected_deltas
+    assert probe.timeline_source == "pyav"
+    assert probe.variable_frame_rate
+    assert probe.timestamp_discontinuity is expect_discontinuity
+    if expect_discontinuity:
+        assert "timestamp_discontinuity" in probe.fallback_reasons
 
 
 def _blurred_target_scene() -> tuple[np.ndarray, np.ndarray, Box]:
