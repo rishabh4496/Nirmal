@@ -11,7 +11,21 @@ export const STAGE_ORDER_V2 = [
   'output_verify',
 ] as const
 
-export type UpscaleMode = 'restore_only' | 'upscale_only' | 'restore_then_upscale'
+export type UpscaleMode =
+  | 'restore_only'
+  | 'upscale_only'
+  | 'restore_then_upscale'
+  | 'subtitle_only'
+  | 'restore_only_and_subtitle'
+  | 'upscale_only_and_subtitle'
+  | 'restore_then_upscale_and_subtitle'
+export const SUBTITLE_CHECKPOINT = 'faster-whisper-small' as const
+export type SubtitleCheckpoint = typeof SUBTITLE_CHECKPOINT
+export type SubtitleDevice = 'auto' | 'cuda' | 'cpu'
+export interface SubtitleSettings {
+  checkpoint: SubtitleCheckpoint
+  device: SubtitleDevice
+}
 export type UpscaleFamily = 'fast' | 'temporal' | 'generative'
 export type QualityPreset = 'fast' | 'balanced' | 'detail'
 export type UpscaleScale =
@@ -117,6 +131,7 @@ export interface CreateBatchRequest {
   profile_id?: string | null
   restoration_settings: RestorationSettingsSubset | null
   upscale: UpscaleSettings | null
+  subtitle?: SubtitleSettings | null
   segmentation?: SegmentationSettings | null
   output: OutputSettings
 }
@@ -129,6 +144,7 @@ export interface SerializedCreateBatchRequest {
   profile_id: string | null
   restoration_settings: RestorationSettingsSubset | null
   upscale: SerializedUpscaleSettings | null
+  subtitle?: SubtitleSettings | null
   segmentation?: SerializedSegmentationSettings | null
   output: OutputSettings
 }
@@ -138,6 +154,7 @@ export interface CreateJobRequest {
   mode: UpscaleMode
   restoration_settings: RestorationSettingsSubset | null
   upscale: UpscaleSettings | null
+  subtitle?: SubtitleSettings | null
   segmentation?: SegmentationSettings | null
   output: OutputSettings
 }
@@ -147,6 +164,7 @@ export interface SerializedCreateJobRequest {
   mode: UpscaleMode
   restoration_settings: RestorationSettingsSubset | null
   upscale: SerializedUpscaleSettings | null
+  subtitle?: SubtitleSettings | null
   segmentation?: SerializedSegmentationSettings | null
   output: OutputSettings
 }
@@ -161,6 +179,9 @@ export type ApiV2ErrorCode =
   | 'checkpoint_identity_mismatch'
   | 'engine_not_available'
   | 'workers_not_ready'
+  | 'subtitle_engine_not_available'
+  | 'subtitle_already_present'
+  | 'subtitle_container_incompatible'
   | 'batch_item_rejected'
   | 'invalid_response'
   | 'request_failed'
@@ -194,12 +215,14 @@ export type BatchItemState =
   | 'completed'
   | 'failed'
   | 'cancelled'
+  | 'skipped'
 
 export interface BatchItem {
   input: string
   job_id: string | null
   state: BatchItemState
   error: ApiV2Error | null
+  reason?: string | null
 }
 
 export interface BatchCreateResponse {
@@ -207,6 +230,7 @@ export interface BatchCreateResponse {
   state: string
   accepted_count: number
   rejected_count: number
+  skipped_count?: number
   items: BatchItem[]
 }
 
@@ -224,6 +248,7 @@ export interface BatchSnapshot {
   event_cursor?: number
   accepted_count?: number
   rejected_count?: number
+  skipped_count?: number
   items?: BatchItem[]
   recursive?: boolean
   mode?: UpscaleMode
@@ -416,6 +441,7 @@ export interface BatchSnapshotEventData {
   batch_id: string
   settings_revision?: number | null
   action?: string
+  skipped_count?: number
   manifest: BatchManifestItem[]
   counts: Record<string, number>
 }
@@ -703,7 +729,25 @@ const VALID_CONTAINERS: readonly OutputContainer[] = ['auto', 'mp4', 'mkv']
 const VALID_CODECS: readonly OutputCodec[] = ['h264', 'hevc', 'av1']
 const VALID_QUALITIES: readonly OutputQuality[] = ['same_as_source', 'higher']
 const VALID_OVERWRITE: readonly OverwritePolicy[] = ['reject', 'replace']
-const VALID_MODES: readonly UpscaleMode[] = ['restore_only', 'upscale_only', 'restore_then_upscale']
+const VALID_MODES: readonly UpscaleMode[] = [
+  'restore_only',
+  'upscale_only',
+  'restore_then_upscale',
+  'subtitle_only',
+  'restore_only_and_subtitle',
+  'upscale_only_and_subtitle',
+  'restore_then_upscale_and_subtitle',
+]
+const NIR014_SUBTITLE_MODES: readonly UpscaleMode[] = [
+  'subtitle_only',
+  'restore_then_upscale_and_subtitle',
+]
+const UNSUPPORTED_SUBTITLE_MODES: readonly UpscaleMode[] = [
+  'restore_only_and_subtitle',
+  'upscale_only_and_subtitle',
+]
+const VALID_SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = [SUBTITLE_CHECKPOINT]
+const VALID_SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu']
 const VALID_BATCH_ITEM_STATES: readonly BatchItemState[] = [
   'queued',
   'rejected',
@@ -721,6 +765,7 @@ const VALID_BATCH_ITEM_STATES: readonly BatchItemState[] = [
   'completed',
   'failed',
   'cancelled',
+  'skipped',
 ]
 
 export function isValidLocalAbsolutePath(value: string): boolean {
@@ -821,7 +866,7 @@ export function validateCreateBatchRequest(request: CreateBatchRequest): ApiV2Er
   }
   if (typeof request.recursive !== 'boolean') errors.push(validationError('recursive', 'recursive must be a boolean.'))
   if (request.on_error !== 'continue') errors.push(validationError('on_error', 'on_error must be continue.'))
-  errors.push(...validateModeSettings(request.mode, request.profile_id ?? null, request.restoration_settings, request.upscale, true))
+  errors.push(...validateModeSettings(request.mode, request.profile_id ?? null, request.restoration_settings, request.upscale, request.subtitle ?? null, true))
   errors.push(...validateTopLevelSegmentation(request.segmentation, request.upscale))
   errors.push(...validateOutputSettings(request.output))
   return errors
@@ -840,7 +885,7 @@ export function validateCreateJobRequest(request: CreateJobRequest): ApiV2Error[
     if (request.source.kind !== 'file') errors.push(validationError('source.kind', 'source.kind must be file for POST /api/v2/jobs.'))
     if (!isValidLocalAbsolutePath(request.source.path)) errors.push(validationError('source.path', 'source.path must be an absolute local file path.'))
   }
-  errors.push(...validateModeSettings(request.mode, null, request.restoration_settings, request.upscale, false))
+  errors.push(...validateModeSettings(request.mode, null, request.restoration_settings, request.upscale, request.subtitle ?? null, false))
   errors.push(...validateTopLevelSegmentation(request.segmentation, request.upscale))
   errors.push(...validateOutputSettings(request.output))
   return errors
@@ -927,6 +972,13 @@ export function serializeRestorationSettings(settings: RestorationSettingsSubset
   }
 }
 
+export function serializeSubtitleSettings(settings: SubtitleSettings): SubtitleSettings {
+  return {
+    checkpoint: settings.checkpoint,
+    device: settings.device,
+  }
+}
+
 export function serializeCreateBatchRequest(request: CreateBatchRequest): SerializedCreateBatchRequest {
   const base: SerializedCreateBatchRequest = {
     sources: request.sources.map((source) => ({ kind: source.kind, path: source.path })),
@@ -937,6 +989,9 @@ export function serializeCreateBatchRequest(request: CreateBatchRequest): Serial
     restoration_settings: request.restoration_settings === null ? null : serializeRestorationSettings(request.restoration_settings),
     upscale: request.upscale === null ? null : serializeUpscaleSettings(request.upscale),
     output: serializeOutputSettings(request.output),
+  }
+  if (request.subtitle !== undefined) {
+    base.subtitle = request.subtitle === null ? null : serializeSubtitleSettings(request.subtitle)
   }
   if (request.segmentation !== undefined) {
     base.segmentation = request.segmentation === null ? null : serializeSegmentationSettings(request.segmentation)
@@ -951,6 +1006,9 @@ export function serializeCreateJobRequest(request: CreateJobRequest): Serialized
     restoration_settings: request.restoration_settings === null ? null : serializeRestorationSettings(request.restoration_settings),
     upscale: request.upscale === null ? null : serializeUpscaleSettings(request.upscale),
     output: serializeOutputSettings(request.output),
+  }
+  if (request.subtitle !== undefined) {
+    base.subtitle = request.subtitle === null ? null : serializeSubtitleSettings(request.subtitle)
   }
   if (request.segmentation !== undefined) {
     base.segmentation = request.segmentation === null ? null : serializeSegmentationSettings(request.segmentation)
@@ -1148,6 +1206,9 @@ export function parseBatchCreateResponse(payload: unknown): BatchCreateResponse 
   if (!isNonEmptyString(payload.state)) throw new Error('state must be a non-empty string.')
   if (!isNonNegativeInteger(payload.accepted_count)) throw new Error('accepted_count must be a non-negative integer.')
   if (!isNonNegativeInteger(payload.rejected_count)) throw new Error('rejected_count must be a non-negative integer.')
+  if (payload.skipped_count !== undefined && !isNonNegativeInteger(payload.skipped_count)) {
+    throw new Error('skipped_count must be a non-negative integer when present.')
+  }
   if (!Array.isArray(payload.items)) throw new Error('items must be an array.')
   const items = payload.items.map((item, index) => parseBatchItem(item, `items[${index}]`))
   return {
@@ -1155,6 +1216,7 @@ export function parseBatchCreateResponse(payload: unknown): BatchCreateResponse 
     state: payload.state,
     accepted_count: payload.accepted_count,
     rejected_count: payload.rejected_count,
+    ...(payload.skipped_count === undefined ? {} : { skipped_count: payload.skipped_count as number }),
     items,
   }
 }
@@ -1163,11 +1225,15 @@ export function parseBatchSnapshot(payload: unknown): BatchSnapshot {
   if (!isRecord(payload)) throw new Error('Expected JSON object for batch snapshot.')
   if (!isNonEmptyString(payload.batch_id)) throw new Error('batch_id must be a non-empty string.')
   if (!isNonEmptyString(payload.state)) throw new Error('state must be a non-empty string.')
+  if (payload.skipped_count !== undefined && !isNonNegativeInteger(payload.skipped_count)) {
+    throw new Error('skipped_count must be a non-negative integer when present.')
+  }
   if (payload.items !== undefined && !Array.isArray(payload.items)) throw new Error('items must be an array when present.')
   return {
     ...(payload as Record<string, unknown>),
     batch_id: payload.batch_id,
     state: payload.state,
+    ...(payload.skipped_count === undefined ? {} : { skipped_count: payload.skipped_count as number }),
     ...(payload.items === undefined ? {} : { items: (payload.items as unknown[]).map((item, index) => parseBatchItem(item, `items[${index}]`)) }),
   }
 }
@@ -1803,11 +1869,44 @@ function validateTopLevelSegmentation(
   return errors
 }
 
+function validateSubtitleSettings(settings: SubtitleSettings | null, required: boolean): ApiV2Error[] {
+  if (settings === null) {
+    return required ? [validationError('subtitle', 'subtitle settings are required for this mode.')] : []
+  }
+  if (!isRecord(settings)) return [validationError('subtitle', 'subtitle must be an object or null.')]
+  const errors: ApiV2Error[] = []
+  for (const key of Object.keys(settings)) {
+    if (key !== 'checkpoint' && key !== 'device') {
+      errors.push(validationError(`subtitle.${key}`, 'field is not accepted by NIR-014 SubtitleSettings.'))
+    }
+  }
+  if (!VALID_SUBTITLE_CHECKPOINTS.includes(settings.checkpoint)) {
+    errors.push(validationError('subtitle.checkpoint', `checkpoint must be ${SUBTITLE_CHECKPOINT} (other checkpoints are rejected by the backend as unknown_checkpoint).`))
+  }
+  if (!VALID_SUBTITLE_DEVICES.includes(settings.device)) {
+    errors.push(validationError('subtitle.device', 'device must be auto, cuda, or cpu.'))
+  }
+  return errors
+}
+
+function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2Error[] {
+  if (!isRecord(settings)) return [validationError('restoration_settings', 'restoration_settings must be an object.')]
+  const errors = validateDevicePolicy(settings.device_policy, settings.device_ids, 'restoration_settings')
+  if (settings.detector_id !== 'rfdetr-seg-medium') {
+    errors.push(validationError('restoration_settings.detector_id', 'detector_id must be rfdetr-seg-medium.'))
+  }
+  if (typeof settings.model_id !== 'string' || !MODEL_ID_RE.test(settings.model_id)) {
+    errors.push(validationError('restoration_settings.model_id', 'restoration_settings.model_id must be a registered-style lowercase identifier.'))
+  }
+  return errors
+}
+
 function validateModeSettings(
   mode: UpscaleMode,
   profileId: string | null,
   restorationSettings: RestorationSettingsSubset | null,
   upscale: UpscaleSettings | null,
+  subtitle: SubtitleSettings | null,
   allowProfileId: boolean,
 ): ApiV2Error[] {
   const errors: ApiV2Error[] = []
@@ -1815,6 +1914,73 @@ function validateModeSettings(
   if (allowProfileId && profileId !== null && (typeof profileId !== 'string' || profileId.trim().length === 0)) {
     errors.push(validationError('profile_id', 'profile_id must be a non-empty string or null.'))
   }
+
+  if (UNSUPPORTED_SUBTITLE_MODES.includes(mode)) {
+    errors.push(validationError('mode', `${mode} is gated in this build until the connected API v2 backend exposes readiness and executor support.`))
+    if (allowProfileId && profileId !== null) {
+      errors.push(validationError('profile_id', `${mode} requires profile_id to be null.`))
+    }
+    if (mode === 'restore_only_and_subtitle') {
+      if (restorationSettings === null) {
+        errors.push(validationError('restoration_settings', 'restore_only_and_subtitle requires restoration_settings.'))
+      } else {
+        errors.push(...validateRestorationSettings(restorationSettings))
+      }
+      if (upscale !== null) errors.push(validationError('upscale', 'restore_only_and_subtitle requires upscale to be null.'))
+    } else {
+      if (restorationSettings !== null) {
+        errors.push(validationError('restoration_settings', 'upscale_only_and_subtitle requires restoration_settings to be null.'))
+      }
+      if (upscale === null) {
+        errors.push(validationError('upscale', 'upscale_only_and_subtitle requires upscale settings.'))
+      } else {
+        errors.push(...validateUpscaleSettings(upscale))
+      }
+    }
+    errors.push(...validateSubtitleSettings(subtitle, true))
+    return errors
+  }
+
+  if (mode === 'subtitle_only') {
+    if (allowProfileId && profileId !== null) {
+      errors.push(validationError('profile_id', 'subtitle_only requires profile_id to be null.'))
+    }
+    if (restorationSettings !== null) {
+      errors.push(validationError('restoration_settings', 'subtitle_only requires restoration_settings to be null.'))
+    }
+    if (upscale !== null) errors.push(validationError('upscale', 'subtitle_only requires upscale to be null.'))
+    errors.push(...validateSubtitleSettings(subtitle, true))
+    return errors
+  }
+
+  if (mode === 'restore_then_upscale_and_subtitle') {
+    if (allowProfileId && profileId !== null) {
+      errors.push(validationError('profile_id', 'restore_then_upscale_and_subtitle requires profile_id to be null.'))
+    }
+    if (restorationSettings === null) {
+      errors.push(validationError('restoration_settings', 'restore_then_upscale_and_subtitle requires restoration_settings.'))
+    } else {
+      errors.push(...validateRestorationSettings(restorationSettings))
+    }
+    if (upscale === null) {
+      errors.push(validationError('upscale', 'restore_then_upscale_and_subtitle requires upscale settings.'))
+    } else {
+      errors.push(...validateUpscaleSettings(upscale))
+    }
+    errors.push(...validateSubtitleSettings(subtitle, true))
+    return errors
+  }
+
+  if (!NIR014_SUBTITLE_MODES.includes(mode)) {
+    if (allowProfileId && profileId !== null && subtitle !== null) {
+      errors.push(validationError('profile_id', `${mode} requires profile_id to be null when subtitle settings are provided.`))
+    }
+    errors.push(...validateSubtitleSettings(subtitle, false))
+    if (subtitle !== null) {
+      errors.push(validationError('subtitle', 'subtitle settings are only valid for subtitle modes.'))
+    }
+  }
+
   if (mode === 'upscale_only') {
     if (allowProfileId && profileId !== null) {
       errors.push(validationError('profile_id', 'upscale_only requires profile_id to be null.'))
@@ -1824,16 +1990,8 @@ function validateModeSettings(
     }
   } else if (restorationSettings === null) {
     errors.push(validationError('restoration_settings', `${mode} requires restoration_settings.`))
-  } else if (!isRecord(restorationSettings)) {
-    errors.push(validationError('restoration_settings', 'restoration_settings must be an object.'))
   } else {
-    errors.push(...validateDevicePolicy(restorationSettings.device_policy, restorationSettings.device_ids, 'restoration_settings'))
-    if (restorationSettings.detector_id !== 'rfdetr-seg-medium') {
-      errors.push(validationError('restoration_settings.detector_id', 'detector_id must be rfdetr-seg-medium.'))
-    }
-    if (typeof restorationSettings.model_id !== 'string' || !MODEL_ID_RE.test(restorationSettings.model_id)) {
-      errors.push(validationError('restoration_settings.model_id', 'restoration_settings.model_id must be a registered-style lowercase identifier.'))
-    }
+    errors.push(...validateRestorationSettings(restorationSettings))
   }
   if (mode === 'restore_only') {
     if (upscale !== null) errors.push(validationError('upscale', 'restore_only requires upscale to be null.'))
@@ -1861,10 +2019,14 @@ function parseBatchSnapshotEventData(data: Record<string, unknown>): BatchSnapsh
   if (data.action !== undefined && typeof data.action !== 'string') {
     throw new Error('batch.snapshot.action must be a string when present.')
   }
+  if (data.skipped_count !== undefined && !isNonNegativeInteger(data.skipped_count)) {
+    throw new Error('batch.snapshot.skipped_count must be a non-negative integer when present.')
+  }
   return {
     batch_id: data.batch_id,
     ...(data.settings_revision !== undefined ? { settings_revision: data.settings_revision as number | null } : {}),
     ...(data.action !== undefined ? { action: data.action } : {}),
+    ...(data.skipped_count === undefined ? {} : { skipped_count: data.skipped_count as number }),
     manifest,
     counts,
   }
@@ -2219,11 +2381,15 @@ function parseBatchItem(payload: unknown, field: string): BatchItem {
       ...(isRecord(payload.error.details) ? { details: payload.error.details } : {}),
     }
   }
+  if (payload.reason !== undefined && payload.reason !== null && typeof payload.reason !== 'string') {
+    throw new Error(`${field}.reason must be a string or null when present.`)
+  }
   return {
     input: payload.input,
     job_id: payload.job_id,
     state: payload.state,
     error,
+    ...(payload.reason === undefined ? {} : { reason: payload.reason as string | null }),
   }
 }
 

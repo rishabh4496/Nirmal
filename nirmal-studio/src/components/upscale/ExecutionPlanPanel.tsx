@@ -1,5 +1,11 @@
 import type { CapabilitiesV2Response } from '../../lib/upscaleApiV2'
-import type { OutputSettings, UpscaleMode, UpscaleSettings } from './types'
+import type { OutputSettings, SubtitleWorkflowSettings, UpscaleMode, UpscaleSettings } from './types'
+import {
+  describeSubtitleContainerBehavior,
+  isSubtitleMode,
+  modeNeedsRestoration,
+  modeNeedsUpscale,
+} from './subtitleWorkflow'
 import './upscale.css'
 
 type CapabilityProbe =
@@ -10,6 +16,7 @@ type CapabilityProbe =
 type ExecutionPlanPanelProps = {
   mode: UpscaleMode
   upscale: UpscaleSettings
+  subtitle?: SubtitleWorkflowSettings
   output: OutputSettings
   sourceCount: number
   recursive: boolean
@@ -26,9 +33,9 @@ const STAGES: readonly { id: 'scan' | 'restore' | 'verify' | 'upscale' | 'assemb
 ]
 
 function stageRuns(mode: UpscaleMode, stage: (typeof STAGES)[number]['id']): boolean {
-  if (mode === 'upscale_only') return stage === 'upscale' || stage === 'assemble' || stage === 'output_verify'
-  if (mode === 'restore_only') return stage === 'scan' || stage === 'restore' || stage === 'verify' || stage === 'assemble' || stage === 'output_verify'
-  return true
+  if (stage === 'scan' || stage === 'restore' || stage === 'verify') return modeNeedsRestoration(mode)
+  if (stage === 'upscale') return modeNeedsUpscale(mode)
+  return mode !== 'subtitle_only'
 }
 
 function encoderMatches(codec: OutputSettings['codec'], encoder: string): boolean {
@@ -44,11 +51,35 @@ function formatScale(settings: UpscaleSettings): string {
     : `${settings.scale.width} × ${settings.scale.height}`
 }
 
-export function ExecutionPlanPanel({ mode, upscale, output, sourceCount, recursive, capabilities }: ExecutionPlanPanelProps) {
+export function ExecutionPlanPanel({ mode, upscale, subtitle, output, sourceCount, recursive, capabilities }: ExecutionPlanPanelProps) {
   const encoderCandidates = capabilities.state === 'loaded'
     ? capabilities.value.media_tools.ffmpeg_features.video_encoders.filter((name) => encoderMatches(output.codec, name))
     : []
   const mediaTools = capabilities.state === 'loaded' ? capabilities.value.media_tools : null
+  const includesSubtitles = isSubtitleMode(mode)
+
+  if (mode === 'subtitle_only') {
+    return (
+      <section className="nirmal-upscale-panel nirmal-execution-plan" aria-labelledby="nirmal-execution-plan-title">
+        <header className="nirmal-upscale-panel-head">
+          <div>
+            <p className="nirmal-upscale-eyebrow">PREFLIGHT PLAN</p>
+            <h2 id="nirmal-execution-plan-title">Subtitle draft plan</h2>
+          </div>
+          <span className="nirmal-upscale-protocol">Draft · readiness unverified</span>
+        </header>
+        <div className="nirmal-execution-plan-body">
+          <div className="nirmal-execution-summary-grid">
+            <div><span>Inputs</span><strong>{sourceCount} selected</strong><small>{recursive ? 'Folder expansion requested' : 'Folders are not expanded recursively'}</small></div>
+            <div><span>Languages (client-captured)</span><strong>Auto → English (en)</strong><small>Draft policy; not sent or probed</small></div>
+            <div><span>Existing subtitles (client-captured)</span><strong>{subtitle?.skip_if_subtitles_exist === false ? 'No skip (unsupported)' : 'Skip if present'}</strong><small>Backend skips embedded subtitles without creating a job</small></div>
+            <div><span>Output container</span><strong>{output.container.toUpperCase()}</strong><small>{describeSubtitleContainerBehavior(output.container)}</small></div>
+          </div>
+          <p className="nirmal-upscale-muted">The connected backend does not expose subtitle execution stages or a non-mutating subtitle readiness probe. No progress stages are claimed for this draft.</p>
+        </div>
+      </section>
+    )
+  }
 
   return (
     <section className="nirmal-upscale-panel nirmal-execution-plan" aria-labelledby="nirmal-execution-plan-title">
@@ -63,9 +94,14 @@ export function ExecutionPlanPanel({ mode, upscale, output, sourceCount, recursi
         <div className="nirmal-execution-summary-grid">
           <div><span>Inputs</span><strong>{sourceCount} selected</strong><small>{recursive ? 'Folder expansion requested' : 'Folders are not expanded recursively'}</small></div>
           <div><span>Workflow</span><strong>{mode.replaceAll('_', ' ')}</strong><small>Profile: {upscale.model_id === 'auto' ? 'automatic selection requested' : upscale.model_id}</small></div>
-          <div><span>Upscale</span><strong>{formatScale(upscale)}</strong><small>{upscale.quality_preset} · {upscale.family} engine family</small></div>
+          <div><span>Upscale</span><strong>{modeNeedsUpscale(mode) ? formatScale(upscale) : 'Not requested'}</strong><small>{modeNeedsUpscale(mode) ? `${upscale.quality_preset} · ${upscale.family} engine family` : 'No upscale stage in this mode'}</small></div>
           <div><span>Output</span><strong>{output.container.toUpperCase()} · {output.codec.toUpperCase()}</strong><small>{output.quality.replaceAll('_', ' ')}</small></div>
         </div>
+        {includesSubtitles && (
+          <p className="nirmal-upscale-muted">
+            Subtitle policy (client-captured draft, not sent in <code>request.subtitle</code>): source language auto-detect → English (en), {subtitle?.skip_if_subtitles_exist === false ? 'no-skip override requested (unsupported by backend)' : 'skip/preserve existing subtitle streams'}. {describeSubtitleContainerBehavior(output.container)} Subtitle progress is not emitted or fabricated here.
+          </p>
+        )}
 
         <ol className="nirmal-execution-stage-plan" aria-label="Planned processing stages">
           {STAGES.map((stage, index) => {

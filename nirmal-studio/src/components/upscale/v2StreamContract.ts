@@ -65,6 +65,7 @@ const KNOWN_ITEM_STATES = new Set<string>([
   'completed',
   'failed',
   'cancelled',
+  'skipped',
 ]);
 
 const KNOWN_STAGES = new Set<string>(STAGE_ORDER);

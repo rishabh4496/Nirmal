@@ -7,6 +7,7 @@ import type {
   UpscaleSettings,
 } from './types';
 import { PRESET_FAMILY_MAP } from './types';
+import { modeNeedsUpscale } from './subtitleWorkflow';
 import './upscale.css';
 
 export type PresetModePanelProps = {
@@ -60,6 +61,8 @@ export function PresetModePanel({
     if (parsed !== null) update('scale', { ...settings.scale, [key]: parsed });
   };
 
+  const showUpscaleControls = modeNeedsUpscale(mode);
+
   return (
     <section className="nirmal-upscale-panel" aria-labelledby="nirmal-upscale-mode-title">
       <header className="nirmal-upscale-panel-head">
@@ -79,24 +82,57 @@ export function PresetModePanel({
             onChange={(event) => onModeChange(event.currentTarget.value as UpscaleMode)}
           >
             <option value="upscale_only">Standalone upscaling</option>
+            <option value="restore_only">Restore + demosaic only</option>
             <option value="restore_then_upscale">Restore + upscale</option>
+            <option value="subtitle_only">Subtitles only</option>
+            <option value="restore_only_and_subtitle">Restore + demosaic + subtitles</option>
+            <option value="upscale_only_and_subtitle">Upscale + subtitles</option>
+            <option value="restore_then_upscale_and_subtitle">Restore + upscale + subtitles</option>
           </select>
         </label>
-        <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-preset">
-          <span>Quality preset</span>
-          <select
-            id="nirmal-upscale-preset"
-            value={settings.quality_preset}
-            onChange={(event) => update('quality_preset', event.currentTarget.value as QualityPreset)}
-          >
-            {Object.entries(PRESET_LABELS).map(([value, label]) => (
-              <option key={value} value={value}>{label}</option>
-            ))}
-          </select>
-        </label>
+        {showUpscaleControls && (
+          <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-preset">
+            <span>Quality preset</span>
+            <select
+              id="nirmal-upscale-preset"
+              value={settings.quality_preset}
+              onChange={(event) => update('quality_preset', event.currentTarget.value as QualityPreset)}
+            >
+              {Object.entries(PRESET_LABELS).map(([value, label]) => (
+                <option key={value} value={value}>{label}</option>
+              ))}
+            </select>
+          </label>
+        )}
       </div>
 
-      {mode === 'upscale_only' ? (
+      {mode === 'subtitle_only' ? (
+        <div className="nirmal-upscale-notice" role="note">
+          <strong>Subtitle-only workflow</strong>
+          <p>Auto-detect source language and generate English SRT subtitles from source audio. Existing subtitle streams are skipped without creating a job or output.</p>
+        </div>
+      ) : mode === 'restore_only_and_subtitle' ? (
+        <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
+          <strong>Restore + demosaic + subtitles</strong>
+          <p>Requested workflow combines restoration/demosaic with English subtitles (skipping/preserving existing subtitle streams). Submission stays blocked until restoration settings, workers, and connected API readiness/executor support for this mode are available.</p>
+        </div>
+      ) : mode === 'upscale_only_and_subtitle' ? (
+        <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
+          <strong>Upscale + subtitles</strong>
+          <p>Requested workflow combines upscaling with English subtitles (skipping/preserving existing subtitle streams). Submission stays blocked until a selectable model, workers, and connected API readiness/executor support for this mode are available.</p>
+        </div>
+      ) : mode === 'restore_then_upscale_and_subtitle' ? (
+        <div className="nirmal-upscale-notice" role="note">
+          <strong>Combined restore, upscale, and subtitle workflow</strong>
+          <p>Existing subtitle streams are preserved. Subtitle generation runs only when an input has no subtitle stream. Requires valid restoration settings, a selectable upscale model, and a ready subtitle engine.</p>
+        </div>
+      ) : mode === 'restore_only' ? (
+        <div className="nirmal-upscale-notice" role="note">
+          <strong>Restore + demosaic only</strong>
+          <p>scan → restore → verify → output verify → assemble</p>
+          <p>Submission requires a valid API v2 restoration_settings payload and a connected restoration worker.</p>
+        </div>
+      ) : mode === 'upscale_only' ? (
         <div className="nirmal-upscale-notice" role="note">
           <strong>Standalone stage order</strong>
           <p>scan → restore → verify → upscale → output verify → assemble</p>
@@ -112,6 +148,8 @@ export function PresetModePanel({
           <p>Submission requires a valid v1 restoration profile or the strict restoration settings subset.</p>
         </div>
       )}
+
+      {showUpscaleControls && <>
 
       <div className="nirmal-upscale-grid">
         <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-family">
@@ -318,6 +356,7 @@ export function PresetModePanel({
           </fieldset>
         </div>
       </details>
+      </>}
     </section>
   );
 }

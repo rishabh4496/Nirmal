@@ -24,10 +24,12 @@ import type {
   JobStageView,
   ObservedEta,
   ObservedThroughput,
+  OutputContainer,
   PartialOutputView,
   ProgressMeasurement,
   StageKey,
   StageRunState,
+  SubtitleWorkflowSettings,
   TelemetrySample,
   UpscaleProgressSnapshot,
 } from './types.ts';
@@ -64,6 +66,7 @@ export const TERMINAL_ITEM_STATES = new Set<BatchItemState>([
   'completed',
   'failed',
   'cancelled',
+  'skipped',
 ]);
 
 export const ACTIVE_ITEM_STATES = new Set<BatchItemState>([
@@ -85,6 +88,7 @@ export const BATCH_NON_PAUSEABLE_STATES = new Set([
   'completed',
   'failed',
   'cancelled',
+  'no_work',
 ]);
 
 export const BATCH_NON_STOPPABLE_STATES = new Set([
@@ -93,6 +97,7 @@ export const BATCH_NON_STOPPABLE_STATES = new Set([
   'completed',
   'failed',
   'cancelled',
+  'no_work',
 ]);
 
 const STAGE_RUN_STATES = new Set<string>(['queued', 'running', 'paused', 'completed', 'failed', 'skipped']);
@@ -429,11 +434,15 @@ export function computeItemProgress(item: BatchItemView): ProgressMeasurement {
       scope: 'unavailable',
     };
   }
-  if (item.state === 'failed' || item.state === 'rejected') {
+  if (item.state === 'failed' || item.state === 'rejected' || item.state === 'skipped') {
     return {
       ratio: null,
-      label: item.state === 'rejected' ? 'Rejected' : 'Failed',
-      ariaValueText: item.state === 'rejected' ? 'Item rejected during intake' : 'Job failed',
+      label: item.state === 'rejected' ? 'Rejected' : item.state === 'skipped' ? 'Skipped' : 'Failed',
+      ariaValueText: item.state === 'rejected'
+        ? 'Item rejected during intake'
+        : item.state === 'skipped'
+          ? 'Skipped — no job created'
+          : 'Job failed',
       scope: 'unavailable',
     };
   }
@@ -457,6 +466,7 @@ function manifestItemsFromUnknown(raw: unknown): BatchItemView[] {
       job_id: asNonEmptyString(entry.job_id),
       state: entry.state,
       error: parseApiV2Error(entry.error),
+      reason: asNonEmptyString(entry.reason),
       output_path: asNonEmptyString(entry.output_path),
       output_path_verified: entry.state === 'completed' && asNonEmptyString(entry.output_path) !== null,
     });
@@ -497,6 +507,7 @@ function mergeBatchItems(
       ...next,
       state: nextState,
       error: next.error ?? prev.error,
+      reason: next.reason ?? prev.reason,
       output_path: next.output_path ?? prev.output_path,
       output_path_verified: nextState === 'completed' && (next.output_path ?? prev.output_path ?? null) !== null,
     });
@@ -526,24 +537,35 @@ function countsFromItems(items: BatchItemView[], countsObj?: Record<string, numb
 
 export function createBatchViewFromCreateResponse(
   response: BatchCreateResponse,
-  meta: { outputRoot?: string | null; tempRoot?: string | null; mode?: BatchSummaryView['mode'] } = {},
+  meta: {
+    outputRoot?: string | null;
+    tempRoot?: string | null;
+    outputContainer?: OutputContainer | null;
+    subtitleWorkflow?: SubtitleWorkflowSettings | null;
+    mode?: BatchSummaryView['mode'];
+  } = {},
 ): BatchSummaryView {
   const items: BatchItemView[] = response.items.map((item) => ({
     input: item.input,
     job_id: item.job_id,
     state: item.state,
     error: item.error,
+    reason: item.reason ?? null,
     output_root: meta.outputRoot ?? null,
     temp_root: meta.tempRoot ?? null,
   }));
+  const skippedCount = response.skipped_count ?? items.filter((item) => item.state === 'skipped').length;
   return {
     batch_id: response.batch_id,
     state: response.state,
     accepted_count: response.accepted_count,
     rejected_count: response.rejected_count,
+    skipped_count: skippedCount,
     event_cursor: 0,
     output_root: meta.outputRoot ?? null,
     temp_root: meta.tempRoot ?? null,
+    output_container: meta.outputContainer ?? null,
+    subtitle_workflow: meta.subtitleWorkflow ? { ...meta.subtitleWorkflow } : null,
     mode: meta.mode ?? null,
     items,
   };
@@ -565,6 +587,7 @@ export function mergeBatchSnapshot(
         job_id: item.job_id,
         state: item.state,
         error: item.error,
+        reason: item.reason ?? null,
       }))
     : manifestItemsFromUnknown(rawItems);
   const items = existing ? mergeBatchItems(existing.items, parsedIncoming, snapshot.state) : parsedIncoming;
@@ -577,15 +600,22 @@ export function mergeBatchSnapshot(
     output_root: item.output_root ?? outputRoot,
     temp_root: item.temp_root ?? tempRoot,
   }));
+  const skippedFromCounts = snapshot.counts ? asSafeNonNegativeInt(snapshot.counts.skipped) : null;
+  const skippedCount = asSafeNonNegativeInt(snapshot.skipped_count)
+    ?? skippedFromCounts
+    ?? items.filter((item) => item.state === 'skipped').length;
   return {
     batch_id: snapshot.batch_id,
     state: snapshot.state,
     accepted_count: asSafeNonNegativeInt(snapshot.accepted_count) ?? derivedCounts.accepted,
     rejected_count: asSafeNonNegativeInt(snapshot.rejected_count) ?? derivedCounts.rejected,
+    skipped_count: skippedCount,
     settings_revision: snapshot.settings_revision ?? existing?.settings_revision ?? null,
     event_cursor: Math.max(existing?.event_cursor ?? 0, nextCursor ?? 0),
     output_root: outputRoot,
     temp_root: tempRoot,
+    output_container: existing?.output_container ?? null,
+    subtitle_workflow: existing?.subtitle_workflow ?? null,
     mode: snapshot.mode ?? existing?.mode ?? null,
     created_at: snapshot.created_at ?? existing?.created_at ?? null,
     items: withRoots,
@@ -803,17 +833,31 @@ export function applyApiV2EventToBatches(
       const rawCounts = isRecord(data.counts)
         ? (data.counts as Record<string, number>)
         : undefined;
-      if (!asNonEmptyString(data.state) && manifestItems.length === 0 && !rawCounts && !asNonEmptyString(data.batch_id)) {
+      const explicitSkipped = asSafeNonNegativeInt(data.skipped_count);
+      if (
+        !asNonEmptyString(data.state)
+        && manifestItems.length === 0
+        && !rawCounts
+        && !asNonEmptyString(data.batch_id)
+        && explicitSkipped === null
+      ) {
         break;
       }
       const nextItems = manifestItems.length > 0 ? mergeBatchItems(batch.items, manifestItems, nextState) : batch.items;
       const counts = countsFromItems(nextItems, rawCounts);
+      const skippedFromCounts = rawCounts ? asSafeNonNegativeInt(rawCounts.skipped) : null;
+      const skippedCount = explicitSkipped
+        ?? skippedFromCounts
+        ?? (manifestItems.length > 0
+          ? nextItems.filter((item) => item.state === 'skipped').length
+          : batch.skipped_count ?? 0);
       nextBatch = {
         ...batch,
         state: nextState,
         settings_revision: asSafeNonNegativeInt(data.settings_revision) ?? batch.settings_revision ?? null,
         accepted_count: asSafeNonNegativeInt(data.accepted_count) ?? counts.accepted,
         rejected_count: asSafeNonNegativeInt(data.rejected_count) ?? counts.rejected,
+        skipped_count: skippedCount,
         items: nextItems,
       };
       applied = true;
@@ -829,12 +873,27 @@ export function applyApiV2EventToBatches(
           job_id: dataJobId,
           state,
           error: parseApiV2Error(data.error),
+          reason: asNonEmptyString(data.reason),
           output_path: asNonEmptyString(data.output_path),
         };
-        const exists = batch.items.some((item) => (incoming.job_id && item.job_id === incoming.job_id) || item.input === incoming.input);
+        const prevItem = batch.items.find(
+          (item) => (incoming.job_id && item.job_id === incoming.job_id) || item.input === incoming.input,
+        );
+        const nextItems = prevItem
+          ? mergeBatchItems(batch.items, [incoming], batch.state)
+          : [...batch.items, incoming];
+        const itemSkippedCount = nextItems.filter((item) => item.state === 'skipped').length;
+        const wasSkipped = prevItem?.state === 'skipped';
+        const isSkipped = state === 'skipped';
+        const nextSkippedCount = isSkipped && !wasSkipped
+          ? Math.max(itemSkippedCount, batch.skipped_count ?? 0)
+          : wasSkipped && !isSkipped
+            ? Math.max(itemSkippedCount, Math.max(0, (batch.skipped_count ?? 0) - 1))
+            : batch.skipped_count ?? itemSkippedCount;
         nextBatch = {
           ...batch,
-          items: exists ? mergeBatchItems(batch.items, [incoming], batch.state) : [...batch.items, incoming],
+          items: nextItems,
+          skipped_count: nextSkippedCount,
         };
         applied = true;
       }

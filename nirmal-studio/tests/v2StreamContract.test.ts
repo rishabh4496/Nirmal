@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import {
   API_V2_PERSISTED_EVENT_TYPES,
   API_V2_STREAM_CONTRACT_VERSION,
+  isBatchItemState,
   parseApiV2EventEnvelope,
   parseJobStoppedData,
   parsePartialOutputReadyData,
@@ -41,6 +42,10 @@ const EXPECTED_PERSISTED_TYPES = [
 ] as const
 
 describe('v2StreamContract', () => {
+  it('accepts skipped preflight rows as terminal v2 batch items', () => {
+    assert.equal(isBatchItemState('skipped'), true)
+  })
+
   it('defines the exact 12 persisted v2_events types without stage.changed', () => {
     assert.equal(API_V2_STREAM_CONTRACT_VERSION, 2)
     assert.equal(API_V2_PERSISTED_EVENT_TYPES.length, 12)

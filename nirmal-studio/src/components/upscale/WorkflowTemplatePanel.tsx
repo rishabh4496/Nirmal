@@ -1,9 +1,24 @@
 import { useEffect, useState } from 'react'
-import type { OutputSettings, UpscaleMode, UpscaleSettings } from './types'
+import { createDefaultSubtitleWorkflowSettings } from './types'
+import type { OutputSettings, SubtitleWorkflowSettings, UpscaleMode, UpscaleSettings } from './types'
+import {
+  NIR013_PINNED_CHECKPOINT,
+  describeWorkflowTemplate,
+  isValidSubtitleCheckpoint,
+  isValidSubtitleDevice,
+} from './subtitleWorkflow'
 import './upscale.css'
 
 const STORAGE_KEY = 'nirmal.workflow-templates.v1'
-const MODES: readonly UpscaleMode[] = ['restore_only', 'upscale_only', 'restore_then_upscale']
+const MODES: readonly UpscaleMode[] = [
+  'restore_only',
+  'upscale_only',
+  'restore_then_upscale',
+  'subtitle_only',
+  'restore_only_and_subtitle',
+  'upscale_only_and_subtitle',
+  'restore_then_upscale_and_subtitle',
+]
 const CONTAINERS: readonly OutputSettings['container'][] = ['auto', 'mp4', 'mkv']
 const CODECS: readonly OutputSettings['codec'][] = ['h264', 'hevc', 'av1']
 const QUALITIES: readonly OutputSettings['quality'][] = ['same_as_source', 'higher']
@@ -15,14 +30,16 @@ export type WorkflowTemplate = {
   saved_at: string
   mode: UpscaleMode
   upscale: UpscaleSettings
+  subtitle: SubtitleWorkflowSettings
   output: OutputSettings
 }
 
 type WorkflowTemplatePanelProps = {
   mode: UpscaleMode
   upscale: UpscaleSettings
+  subtitle: SubtitleWorkflowSettings
   output: OutputSettings
-  onApply: (template: Pick<WorkflowTemplate, 'mode' | 'upscale' | 'output'>) => void
+  onApply: (template: Pick<WorkflowTemplate, 'mode' | 'upscale' | 'subtitle' | 'output'>) => void
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -33,7 +50,13 @@ function cloneTemplateValue<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
 }
 
-function parseTemplate(value: unknown): WorkflowTemplate | null {
+export type StoredWorkflowTemplatesResult = {
+  templates: WorkflowTemplate[]
+  droppedCount: number
+  droppedLegacyCheckpoints: string[]
+}
+
+export function parseWorkflowTemplate(value: unknown): WorkflowTemplate | null {
   if (!isRecord(value) || !isRecord(value.upscale) || !isRecord(value.output)) return null
   if (typeof value.id !== 'string' || value.id.length === 0 || value.id.length > 128) return null
   if (typeof value.name !== 'string' || value.name.trim().length === 0 || value.name.length > 64) return null
@@ -42,6 +65,28 @@ function parseTemplate(value: unknown): WorkflowTemplate | null {
 
   const upscale = value.upscale
   const output = value.output
+  const rawSubtitle = value.subtitle
+  let subtitle: SubtitleWorkflowSettings
+  if (rawSubtitle === undefined) {
+    subtitle = createDefaultSubtitleWorkflowSettings()
+  } else if (
+    isRecord(rawSubtitle)
+    && isValidSubtitleCheckpoint(rawSubtitle.checkpoint)
+    && isValidSubtitleDevice(rawSubtitle.device)
+    && (rawSubtitle.source_language === undefined || rawSubtitle.source_language === 'auto')
+    && (rawSubtitle.output_language === undefined || rawSubtitle.output_language === 'en')
+    && (rawSubtitle.skip_if_subtitles_exist === undefined || typeof rawSubtitle.skip_if_subtitles_exist === 'boolean')
+  ) {
+    subtitle = {
+      source_language: 'auto',
+      output_language: 'en',
+      skip_if_subtitles_exist: rawSubtitle.skip_if_subtitles_exist ?? true,
+      checkpoint: rawSubtitle.checkpoint,
+      device: rawSubtitle.device,
+    }
+  } else {
+    return null
+  }
   if (
     !['fast', 'temporal', 'generative'].includes(String(upscale.family))
     || !['fast', 'balanced', 'detail'].includes(String(upscale.quality_preset))
@@ -78,20 +123,63 @@ function parseTemplate(value: unknown): WorkflowTemplate | null {
     saved_at: value.saved_at,
     mode: value.mode as UpscaleMode,
     upscale: cloneTemplateValue(upscale) as unknown as UpscaleSettings,
+    subtitle: cloneTemplateValue(subtitle),
     output: cloneTemplateValue(output) as unknown as OutputSettings,
   }
 }
 
-function readTemplates(): WorkflowTemplate[] {
+export function parseStoredWorkflowTemplates(raw: string | null): StoredWorkflowTemplatesResult {
+  if (raw === null) {
+    return { templates: [], droppedCount: 0, droppedLegacyCheckpoints: [] }
+  }
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY)
-    if (raw === null) return []
     const parsed: unknown = JSON.parse(raw)
-    return Array.isArray(parsed)
-      ? parsed.map(parseTemplate).filter((template): template is WorkflowTemplate => template !== null)
-      : []
+    if (!Array.isArray(parsed)) {
+      return { templates: [], droppedCount: 0, droppedLegacyCheckpoints: [] }
+    }
+    const templates: WorkflowTemplate[] = []
+    const droppedLegacyCheckpoints = new Set<string>()
+    let droppedCount = 0
+    for (const entry of parsed) {
+      const template = parseWorkflowTemplate(entry)
+      if (template !== null) {
+        templates.push(template)
+        continue
+      }
+      droppedCount += 1
+      if (isRecord(entry) && isRecord(entry.subtitle)) {
+        const checkpoint = entry.subtitle.checkpoint
+        if (typeof checkpoint === 'string' && checkpoint.length > 0 && !isValidSubtitleCheckpoint(checkpoint)) {
+          droppedLegacyCheckpoints.add(checkpoint)
+        }
+      }
+    }
+    return {
+      templates,
+      droppedCount,
+      droppedLegacyCheckpoints: [...droppedLegacyCheckpoints],
+    }
   } catch {
-    return []
+    return { templates: [], droppedCount: 0, droppedLegacyCheckpoints: [] }
+  }
+}
+
+export function formatDroppedTemplatesNotice(result: StoredWorkflowTemplatesResult): string {
+  if (result.droppedCount <= 0) return ''
+  const subject = result.droppedCount === 1
+    ? '1 saved template was ignored because it no longer matches'
+    : `${result.droppedCount} saved templates were ignored because they no longer match`
+  const checkpointNote = result.droppedLegacyCheckpoints.length > 0
+    ? ` (unsupported legacy checkpoint${result.droppedLegacyCheckpoints.length === 1 ? '' : 's'}: ${result.droppedLegacyCheckpoints.join(', ')}; only ${NIR013_PINNED_CHECKPOINT} is supported)`
+    : ''
+  return `${subject} the current schema${checkpointNote}.`
+}
+
+function readTemplates(): StoredWorkflowTemplatesResult {
+  try {
+    return parseStoredWorkflowTemplates(window.localStorage.getItem(STORAGE_KEY))
+  } catch {
+    return { templates: [], droppedCount: 0, droppedLegacyCheckpoints: [] }
   }
 }
 
@@ -105,18 +193,22 @@ function persistTemplates(templates: WorkflowTemplate[]): boolean {
 }
 
 function describeTemplate(template: WorkflowTemplate): string {
-  const scale = template.upscale.scale.kind === 'factor'
-    ? `${template.upscale.scale.value}×`
-    : `${template.upscale.scale.width}×${template.upscale.scale.height}`
-  return `${template.mode.replaceAll('_', ' ')} · ${template.upscale.quality_preset} · ${scale} · ${template.output.container.toUpperCase()} / ${template.output.codec.toUpperCase()}`
+  return describeWorkflowTemplate(template)
 }
 
-export function WorkflowTemplatePanel({ mode, upscale, output, onApply }: WorkflowTemplatePanelProps) {
+export function WorkflowTemplatePanel({ mode, upscale, subtitle, output, onApply }: WorkflowTemplatePanelProps) {
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([])
   const [name, setName] = useState('')
   const [notice, setNotice] = useState('')
 
-  useEffect(() => setTemplates(readTemplates()), [])
+  useEffect(() => {
+    const result = readTemplates()
+    setTemplates(result.templates)
+    const droppedNotice = formatDroppedTemplatesNotice(result)
+    if (droppedNotice) {
+      setNotice(droppedNotice)
+    }
+  }, [])
 
   const save = () => {
     const cleanName = name.trim()
@@ -134,6 +226,7 @@ export function WorkflowTemplatePanel({ mode, upscale, output, onApply }: Workfl
       saved_at: new Date().toISOString(),
       mode,
       upscale: cloneTemplateValue(upscale),
+      subtitle: cloneTemplateValue(subtitle),
       output: cloneTemplateValue(output),
     }
     const next = [template, ...templates]
@@ -180,7 +273,7 @@ export function WorkflowTemplatePanel({ mode, upscale, output, onApply }: Workfl
           Save current workflow
         </button>
       </div>
-      <p className="nirmal-upscale-hint">Saves mode, model/upscale settings, segmentation, and output/mux choices. Source files are never saved in a template.</p>
+      <p className="nirmal-upscale-hint">Saves mode, model/upscale settings, subtitle policy/checkpoint/device, and output/mux choices. Source files are never saved in a template.</p>
       {templates.length === 0 ? (
         <p className="nirmal-upscale-muted">No local templates yet.</p>
       ) : (
@@ -193,7 +286,12 @@ export function WorkflowTemplatePanel({ mode, upscale, output, onApply }: Workfl
               </div>
               <div className="nirmal-upscale-row-actions">
                 <button className="nirmal-upscale-button nirmal-upscale-button-small" type="button" onClick={() => {
-                  onApply({ mode: template.mode, upscale: cloneTemplateValue(template.upscale), output: cloneTemplateValue(template.output) })
+                  onApply({
+                    mode: template.mode,
+                    upscale: cloneTemplateValue(template.upscale),
+                    subtitle: cloneTemplateValue(template.subtitle),
+                    output: cloneTemplateValue(template.output),
+                  })
                   setNotice(`Loaded “${template.name}”. Check the execution plan before submitting.`)
                 }}>Load</button>
                 <button className="nirmal-upscale-button nirmal-upscale-button-small nirmal-upscale-button-danger" type="button" onClick={() => remove(template)}>Delete</button>

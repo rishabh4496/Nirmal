@@ -140,7 +140,8 @@
 
 .nirmal-upscale-panel > .nirmal-upscale-grid,
 .nirmal-upscale-panel > .nirmal-upscale-muted,
-.nirmal-upscale-panel > .nirmal-upscale-model-notes {
+.nirmal-upscale-panel > .nirmal-upscale-model-notes,
+.nirmal-upscale-panel > .nirmal-subtitle-readiness {
   margin-right: 28px;
   margin-left: 28px;
 }
@@ -544,7 +545,59 @@
   white-space: nowrap;
 }
 
+.nirmal-subtitle-readiness {
+  margin-top: 16px;
+}
+
+.nirmal-subtitle-description {
+  margin-top: 14px;
+}
+
+.nirmal-subtitle-policy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 12px 14px;
+  border: 1px solid rgb(167 181 172 / 14%);
+  border-radius: 12px;
+  background: rgb(8 12 9 / 28%);
+}
+
+.nirmal-subtitle-policy-label {
+  color: #8f9e92;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.nirmal-subtitle-policy-card strong {
+  color: #e2ebe4;
+  font-size: 0.92rem;
+}
+
+.nirmal-subtitle-policy-card small {
+  color: #9daaa0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.nirmal-subtitle-checkpoint-invalid {
+  display: grid;
+  justify-items: start;
+  gap: 7px;
+}
+
+.nirmal-subtitle-checkpoint-reset {
+  justify-self: start;
+}
+
+.nirmal-queue-settings-summary {
+  margin-top: 12px;
+}
+
 .nirmal-upscale-state-completed { border-color: rgb(123 215 168 / 25%); color: #9be8bb; }
+.nirmal-upscale-state-skipped { border-color: rgb(167 181 172 / 22%); color: #aab7ad; }
 .nirmal-upscale-state-failed,
 .nirmal-upscale-state-rejected,
 .nirmal-upscale-state-cancelled { border-color: rgb(255 124 135 / 22%); color: #f1aaaa; }
@@ -1066,7 +1119,8 @@
 
   .nirmal-upscale-panel > .nirmal-upscale-grid,
   .nirmal-upscale-panel > .nirmal-upscale-muted,
-  .nirmal-upscale-panel > .nirmal-upscale-model-notes {
+  .nirmal-upscale-panel > .nirmal-upscale-model-notes,
+  .nirmal-upscale-panel > .nirmal-subtitle-readiness {
     margin-right: 20px;
     margin-left: 20px;
   }
@@ -1108,6 +1162,7 @@
   .nirmal-upscale-panel > .nirmal-upscale-grid,
   .nirmal-upscale-panel > .nirmal-upscale-muted,
   .nirmal-upscale-panel > .nirmal-upscale-model-notes,
+  .nirmal-upscale-panel > .nirmal-subtitle-readiness,
   .nirmal-upscale-grid,
   .nirmal-upscale-fieldset {
     grid-template-columns: 1fr;
@@ -1115,7 +1170,8 @@
 
   .nirmal-upscale-panel > .nirmal-upscale-grid,
   .nirmal-upscale-panel > .nirmal-upscale-muted,
-  .nirmal-upscale-panel > .nirmal-upscale-model-notes {
+  .nirmal-upscale-panel > .nirmal-upscale-model-notes,
+  .nirmal-upscale-panel > .nirmal-subtitle-readiness {
     margin-right: 17px;
     margin-left: 17px;
   }
