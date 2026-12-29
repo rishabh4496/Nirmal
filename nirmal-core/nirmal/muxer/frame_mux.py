@@ -1148,6 +1148,23 @@ def mux_video_with_replacements(
                 details={"problems": problems},
             )
 
+        if _is_cancelled(cancel_event, cancel_check):
+            # A pause or cancel that arrived during output verification must take effect
+            # before the atomic publish; once published, the output exists for good.
+            return _result(
+                FrameMuxStatus.CANCELLED,
+                total=total_frames,
+                replaced=replaced_count,
+                passthrough=passthrough_count,
+                src_codec=src_video_codec,
+                out_codec=config.video_codec,
+                audio_copied=audio_copied,
+                subtitle_copied=subtitle_copied,
+                error_code="frame_mux_cancelled",
+                error_message="Muxing cancelled before output publication.",
+                video_reencoded=video_reencoded,
+            )
+
         _publish_output(partial, output, overwrite=config.overwrite)
         return _result(
             FrameMuxStatus.COMPLETED,

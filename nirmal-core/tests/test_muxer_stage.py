@@ -310,6 +310,39 @@ def test_nonzero_start_pts_and_zero_replacement_passthrough_and_mid_cancel(tmp_p
     assert not list(tmp_path.glob("*.partial*"))
 
 
+def test_cancel_that_arrives_during_output_verification_prevents_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import nirmal.muxer.frame_mux as frame_mux
+
+    src = tmp_path / "pre_publish_src.mkv"
+    out = tmp_path / "pre_publish_out.mkv"
+    _write_vfr_mkv(src, [(30, 60, 180), (60, 180, 60)], [0, 42], title="pre-publish-cancel")
+
+    cancel_event = threading.Event()
+    original_verify = frame_mux._verify_muxed_output
+
+    def verify_then_receive_cancel(*args, **kwargs):
+        result = original_verify(*args, **kwargs)
+        # A pause or cancel lands while the complete partial output is being verified.
+        cancel_event.set()
+        return result
+
+    monkeypatch.setattr(frame_mux, "_verify_muxed_output", verify_then_receive_cancel)
+    with ReplacementFrameStore(expected_hw=(32, 48)) as empty_store:
+        res = mux_video_with_replacements(
+            source_path=src,
+            output_path=out,
+            replacements=empty_store,
+            config=FrameMuxConfig(codec_options=(("preset", "ultrafast"), ("crf", "0"))),
+            cancel_event=cancel_event,
+        )
+
+    assert res.status is FrameMuxStatus.CANCELLED
+    assert not out.exists()
+    assert not list(tmp_path.glob("*.partial*"))
+
+
 # ---------------------------------------------------------------------------
 # Clean passthrough constraints, range/shape validation, unsupported/cancel
 # ---------------------------------------------------------------------------
