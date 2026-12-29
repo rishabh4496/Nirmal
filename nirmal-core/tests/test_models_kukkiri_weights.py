@@ -337,7 +337,7 @@ def test_same_hash_pinned_under_conflicting_licenses_is_byte_matched_but_license
     assert {entry["model_id"] for entry in verdict.pinned} == {"model-a", "model-b"}
 
 
-def test_real_registry_pins_keep_byte_identity_separate_from_kiyo_ltx_license_proof():
+def test_real_registry_pins_keep_byte_identity_separate_from_unresolved_license_proof():
     pins = pins_from_registry()
     ltx_identity_pins = {
         "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327": 141176868,
@@ -365,11 +365,11 @@ def test_real_registry_pins_keep_byte_identity_separate_from_kiyo_ltx_license_pr
 
     shared_digest = "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327"
     shared_matches = [pin for pin in pins if pin.sha256 == shared_digest]
-    assert {pin.license_id for pin in shared_matches if pin.license_status == "verified"} == {"gpl-3.0-only"}
-    assert any(pin.model_id == "kiyo-ltx-v1.2" and pin.license_status == "unverified" for pin in shared_matches)
+    assert {pin.model_id for pin in shared_matches} >= {"kiyo-v4", "kiyo-ltx-v1.2", "rfdetr-seg-medium"}
+    assert all(pin.license_id is None and pin.license_status == "unverified" for pin in shared_matches)
     shared_verdict = classify_candidate(shared_digest, 141176868, pins)
     assert shared_verdict.state == HASH_MATCHED
-    assert "ambiguous_pinned_license" in shared_verdict.reasons
+    assert "pinned_license_unverified" in shared_verdict.reasons
     assert shared_verdict.license is None
 
     assert classify_candidate("0" * 64, 1, pins).reasons == ("no_pinned_hash",)

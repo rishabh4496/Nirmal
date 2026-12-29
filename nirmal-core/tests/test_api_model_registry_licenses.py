@@ -17,7 +17,7 @@ TOKEN = "model-registry-license-test-token"
 UNVERIFIED_LTX_LABEL = "Unverified (artifact-specific license evidence missing)"
 
 
-def test_models_api_keeps_kiyo_ltx_byte_pins_but_fails_closed_on_license_proof(tmp_path):
+def test_models_api_keeps_byte_pins_but_fails_closed_without_artifact_license_proof(tmp_path):
     store = JobStore(tmp_path / "models.sqlite3")
     app = create_app(
         store=store,
@@ -47,8 +47,9 @@ def test_models_api_keeps_kiyo_ltx_byte_pins_but_fails_closed_on_license_proof(t
     ]
     assert "docs/weights.md:3" in ltx["licenses"][0]["license_evidence"]
     assert "docs/kiyo-ltx.md:67-69" in ltx["licenses"][0]["license_evidence"]
-    assert "README.md:181-184" in ltx["licenses"][0]["license_evidence"]
-    assert "LTX LICENSE and NOTICE files are on Hugging Face and absent" in ltx["licenses"][0]["license_evidence"]
+    assert "README.md:179-184" in ltx["licenses"][0]["license_evidence"]
+    assert "LTX LICENSE and NOTICE files referenced by the Kukkiri docs are absent from reference/kukkiri" in ltx["licenses"][0]["license_evidence"]
+    assert "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327" in ltx["licenses"][0]["license_evidence"]
 
     expected_identities = {
         ("detector.safetensors", "ltx-v1.2/detector.safetensors", 141176868, "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327"),
@@ -77,16 +78,34 @@ def test_models_api_keeps_kiyo_ltx_byte_pins_but_fails_closed_on_license_proof(t
     )
 
     kiyo_v4 = models["kiyo-v4"]
-    assert kiyo_v4["license_id"] == "gpl-3.0-only"
-    assert kiyo_v4["license_status"] == "verified"
+    assert kiyo_v4["license_id"] is None
+    assert kiyo_v4["license_status"] == "unverified"
+    assert all(
+        artifact["license"]["license_id"] is None
+        and artifact["license"]["license_status"] == "unverified"
+        for artifact in kiyo_v4["expected_artifacts"]
+    )
+    ltx_hashes = {artifact["sha256"] for artifact in ltx["expected_artifacts"]}
+    assert {artifact["sha256"] for artifact in kiyo_v4["expected_artifacts"]} <= ltx_hashes
+    v4_detector = next(
+        artifact for artifact in kiyo_v4["expected_artifacts"] if artifact["name"] == "detector.safetensors"
+    )
+    ltx_detector = next(
+        artifact for artifact in ltx["expected_artifacts"] if artifact["name"] == "detector.safetensors"
+    )
+    assert v4_detector["sha256"] == ltx_detector["sha256"]
+    assert v4_detector["license"] == ltx_detector["license"]
+
+    rfdetr = models["rfdetr-seg-medium"]
+    assert rfdetr["license_id"] is None
+    assert rfdetr["license_status"] == "unverified"
+    assert all(artifact["license"]["license_id"] is None for artifact in rfdetr["expected_artifacts"])
     restore_detector = next(
         artifact for artifact in kiyo_v4["expected_artifacts"]
         if artifact["sha256"] == "7b312f555dbe758cd97dfb7ee2ca3dc13b3c4017aa3138509ab944eb5c3e2ee4"
     )
-    assert restore_detector["license"]["license_id"] == "gpl-3.0-only"
-    assert "reference/kukkiri/docs/weights.md:3-4,21-28" in restore_detector["license"]["license_evidence"]
-    assert "reference/kukkiri/LICENSE-EXCEPTION.md:11-14" in restore_detector["license"]["license_evidence"]
-    assert "NOTICE.md" not in restore_detector["license"]["license_evidence"]
+    assert restore_detector["license"]["license_id"] is None
+    assert restore_detector["license"]["license_status"] == "unverified"
 
 
 def test_model_descriptor_preserves_mixed_license_fields_per_artifact():
