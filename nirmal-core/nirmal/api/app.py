@@ -1030,6 +1030,23 @@ def create_app(
             "core_version": __version__,
         }
 
+    @app.get("/api/v2/capabilities")
+    async def capabilities_v2() -> dict[str, Any]:
+        """Return observed host/media-tool facts for the Studio workflow plan.
+
+        These are tool-presence and advertised encoder observations only. They do
+        not certify model inference or an end-to-end mux path.
+        """
+        observed = await capability_cache.get(credentials["huggingface"] is not None)
+        return {
+            "protocol_version": 2,
+            "host": observed["host"],
+            "gpu_probe": observed["gpu_probe"],
+            "gpus": observed["gpus"],
+            "media_tools": observed["media_tools"],
+            "pipeline": observed["pipeline"],
+        }
+
     @app.get("/api/v2/models")
     async def models_v2() -> dict[str, Any]:
         package = _load_upscale_api()

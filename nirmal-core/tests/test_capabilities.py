@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import importlib.machinery
 import importlib.util
+import subprocess
 
 import pytest
 
@@ -39,6 +40,41 @@ def _stub_host_probes(monkeypatch: pytest.MonkeyPatch, system_name: str) -> None
 
 def _fake_spec(name: str) -> importlib.machinery.ModuleSpec:
     return importlib.machinery.ModuleSpec(name=name, loader=None)
+
+
+def test_ffmpeg_capabilities_report_only_observed_video_encoders(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        capabilities,
+        "_tool_version",
+        lambda name: {
+            "available": name == "ffmpeg",
+            "path": "C:\\ffmpeg.exe" if name == "ffmpeg" else None,
+            "version": "ffmpeg test build" if name == "ffmpeg" else None,
+            "reason": None if name == "ffmpeg" else "ffprobe missing",
+        },
+    )
+    monkeypatch.setattr(capabilities, "_gpu_probe", lambda: ([], {"available": False, "reason": "not probed"}))
+    monkeypatch.setattr(capabilities, "_host_memory", lambda: {"total_bytes": None, "available_bytes": None})
+
+    def run(command: list[str], timeout: float = capabilities.PROBE_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
+        if command[-1] == "-hwaccels":
+            stdout = "Hardware acceleration methods:\n cuda\n d3d11va\n"
+        else:
+            stdout = (
+                "Encoders:\n"
+                " V....D h264_nvenc NVIDIA NVENC H.264 encoder\n"
+                " V..... libx264 libx264 H.264 encoder\n"
+                " A..... aac AAC audio encoder\n"
+            )
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    monkeypatch.setattr(capabilities, "_run", run)
+    result = capabilities.probe_capabilities()["media_tools"]["ffmpeg_features"]
+
+    assert result["verified"] is True
+    assert result["hwaccels"] == ["cuda", "d3d11va"]
+    assert result["video_encoders"] == ["h264_nvenc", "libx264"]
+    assert result["nvenc_encoders"] == ["h264_nvenc"]
 
 
 def test_configured_python_probes_are_top_level_and_exclude_rtx_video_sdk() -> None:

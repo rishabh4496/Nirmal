@@ -7,6 +7,8 @@
  */
 
 import { isValidLocalAbsolutePath } from '../../lib/upscaleApiV2.ts';
+import { isTauri } from '@tauri-apps/api/core';
+import { inspectUpscaleSourcePath } from '../../lib/upscalePicker.ts';
 import type { JobPartView, PartialOutputView } from './types.ts';
 
 const SHA256_RE = /^[0-9a-f]{64}$/i;
@@ -316,7 +318,6 @@ export async function verifyLocalOutputBeforeOpen(
   const lexical = validateLocalOutputFilePath(path, options);
   if (!lexical.valid) return lexical;
 
-  const { isTauri } = await import('@tauri-apps/api/core');
   if (!isTauri()) {
     return {
       valid: false,
@@ -324,7 +325,6 @@ export async function verifyLocalOutputBeforeOpen(
     };
   }
 
-  const { inspectUpscaleSourcePath } = await import('../../lib/upscalePicker');
   const inspection = await inspectUpscaleSourcePath(lexical.normalizedPath);
   if (inspection.is_reparse_point) {
     return { valid: false, reason: inspection.note ?? 'Refusing to open a symlink or Windows reparse point.' };

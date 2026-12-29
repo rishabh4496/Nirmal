@@ -4,6 +4,7 @@ import './upscale.css';
 export type OutputPreflightPanelProps = {
   settings: OutputSettings;
   preflightChecks: PreflightCheck[];
+  availableVideoEncoders?: string[] | null;
   onSettingsChange: (settings: OutputSettings) => void;
   onBrowseOutputRoot?: () => void;
   onBrowseTempRoot?: () => void;
@@ -12,6 +13,7 @@ export type OutputPreflightPanelProps = {
 export function OutputPreflightPanel({
   settings,
   preflightChecks,
+  availableVideoEncoders = null,
   onSettingsChange,
   onBrowseOutputRoot,
   onBrowseTempRoot,
@@ -19,6 +21,34 @@ export function OutputPreflightPanel({
   const update = <K extends keyof OutputSettings>(key: K, value: OutputSettings[K]) => {
     onSettingsChange({ ...settings, [key]: value });
   };
+  const applyOutputProfile = (profile: Pick<OutputSettings, 'container' | 'codec' | 'quality'>) => {
+    onSettingsChange({ ...settings, ...profile });
+  };
+  const outputProfiles: Array<{
+    id: string;
+    label: string;
+    detail: string;
+    settings: Pick<OutputSettings, 'container' | 'codec' | 'quality'>;
+  }> = [
+    {
+      id: 'auto-safe',
+      label: 'Automatic container',
+      detail: 'Keep subtitle and attachment compatibility in the container choice.',
+      settings: { container: 'auto', codec: 'h264', quality: 'same_as_source' },
+    },
+    {
+      id: 'mp4-compatible',
+      label: 'MP4 compatibility',
+      detail: 'MP4 with H.264 at source-matched quality.',
+      settings: { container: 'mp4', codec: 'h264', quality: 'same_as_source' },
+    },
+    {
+      id: 'mkv-hevc',
+      label: 'MKV HEVC',
+      detail: 'MKV with HEVC and the higher quality target.',
+      settings: { container: 'mkv', codec: 'hevc', quality: 'higher' },
+    },
+  ];
 
   return (
     <section className="nirmal-upscale-panel" aria-labelledby="nirmal-upscale-output-title">
@@ -29,6 +59,43 @@ export function OutputPreflightPanel({
         </div>
       </header>
       <div className="nirmal-upscale-advanced-body">
+        <fieldset className="nirmal-upscale-fieldset nirmal-output-profiles">
+          <legend>Output and mux profiles</legend>
+          <div className="nirmal-output-profile-grid">
+            {outputProfiles.map((profile) => {
+              const names = availableVideoEncoders?.filter((name) => {
+                const value = name.toLowerCase();
+                if (profile.settings.codec === 'h264') return value.includes('264');
+                if (profile.settings.codec === 'hevc') return value.includes('265') || value.includes('hevc');
+                return value.includes('av1');
+              }) ?? null;
+              const selected = settings.container === profile.settings.container
+                && settings.codec === profile.settings.codec
+                && settings.quality === profile.settings.quality;
+              return (
+                <button
+                  key={profile.id}
+                  type="button"
+                  className={`nirmal-output-profile${selected ? ' nirmal-output-profile-selected' : ''}`}
+                  aria-pressed={selected}
+                  onClick={() => applyOutputProfile(profile.settings)}
+                >
+                  <strong>{profile.label}</strong>
+                  <small>{profile.detail}</small>
+                  <small className={names?.length === 0 ? 'nirmal-output-profile-warning' : ''}>
+                    {names === null
+                      ? 'Encoder capability has not been checked.'
+                      : names.length > 0
+                        ? `FFmpeg candidate: ${names.slice(0, 2).join(', ')}${names.length > 2 ? ` +${names.length - 2}` : ''}`
+                        : `No ${profile.settings.codec.toUpperCase()} encoder was listed by the FFmpeg probe.`}
+                  </small>
+                </button>
+              );
+            })}
+          </div>
+          <p className="nirmal-upscale-hint">Profiles only set the selected container, codec, and quality fields. FFmpeg encoder listings are observed candidates, not proof that Nirmal’s processing worker can encode this output.</p>
+        </fieldset>
+
         <div className="nirmal-upscale-field-row">
           <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-output-root">
             <span>Output folder</span>

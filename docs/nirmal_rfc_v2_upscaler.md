@@ -141,6 +141,11 @@ Response:
 - `POST /api/v2/jobs/{job_id}/discard` is a separate explicit destructive operation. It accepts only enumerated artifact IDs returned by the job snapshot; it cannot remove the source or final successful output. Stop never calls it.
 - Job and batch snapshots include segment plan, per-part state and progress, ready part paths, partial output path, and resume eligibility. An active part becomes visible/openable only after atomic finalization and media verification.
 - `GET /api/v2/models` returns model family, exact code/checkpoint/dependency license evidence, revision and hashes, OS compatibility, scale constraints, temporal/tiling support, required hardware, and verification state. Unknown-license or unverified artifacts cannot be selected for a verified job.
+- `GET /api/v2/capabilities` returns an observed host/media-tool snapshot, including FFmpeg and FFprobe presence/version, FFmpeg-advertised video encoders, NVENC encoder names, GPU probe results, and the pipeline availability reason. An encoder listed by FFmpeg is a capability observation only; it does not establish that a registered Nirmal worker can use it for the requested job.
+
+Studio workflow templates are device-local configuration conveniences. They save processing mode, upscaler settings, segmentation settings, and output/mux settings; source paths are excluded. Loading a template only updates the editable draft. Normal client and server validation still apply, and the accepted batch snapshot remains authoritative and immutable.
+
+Studio's proposed execution plan shows stage inclusion/skips, selected draft settings, segmentation policy, and observed media-tool capabilities. Part counts and scene-cut positions remain unknown until source probing. The current stage history display uses persisted stage state, attempts, timestamps, reasons, and errors from job snapshots; it is not a raw process log. A future durable command-log contract must redact secrets and identify the executable and argument vector separately before command output is exposed.
 
 ## 5. Persisted stages
 

@@ -269,16 +269,29 @@ def probe_capabilities() -> dict[str, Any]:
     ffmpeg = _tool_version("ffmpeg")
     ffprobe = _tool_version("ffprobe")
     gpus, gpu_probe = _gpu_probe()
-    ffmpeg_features: dict[str, Any] = {"hwaccels": [], "nvenc_encoders": [], "verified": False}
+    ffmpeg_features: dict[str, Any] = {
+        "hwaccels": [],
+        "video_encoders": [],
+        "nvenc_encoders": [],
+        "verified": False,
+    }
     if ffmpeg["available"] and ffmpeg["path"]:
         hwaccels = _run([str(ffmpeg["path"]), "-hide_banner", "-hwaccels"])
         encoders = _run([str(ffmpeg["path"]), "-hide_banner", "-encoders"])
         if hwaccels and hwaccels.returncode == 0:
             ffmpeg_features["hwaccels"] = [line.strip() for line in hwaccels.stdout.splitlines() if line.strip() and not line.startswith("Hardware acceleration methods:")]
         if encoders and encoders.returncode == 0:
+            video_encoders: list[str] = []
+            for line in encoders.stdout.splitlines():
+                fields = line.split()
+                # FFmpeg's encoder listing starts video rows with a V flag. Keep
+                # the observed executable names, not guessed availability by GPU.
+                if len(fields) >= 2 and len(fields[0]) == 6 and fields[0][0] == "V":
+                    video_encoders.append(fields[1])
+            ffmpeg_features["video_encoders"] = sorted(set(video_encoders))
             ffmpeg_features["nvenc_encoders"] = [
-                line.split()[1] for line in encoders.stdout.splitlines()
-                if len(line.split()) >= 2 and line.split()[1].endswith("_nvenc")
+                encoder for encoder in ffmpeg_features["video_encoders"]
+                if encoder.endswith("_nvenc")
             ]
         ffmpeg_features["verified"] = bool(hwaccels and hwaccels.returncode == 0 and encoders and encoders.returncode == 0)
 

@@ -608,6 +608,27 @@ function ItemCard({
               </div>
             )}
 
+            {item.stages && item.stages.length > 0 && (
+              <div className="nirmal-v2-detail-block">
+                <h4>Stage history</h4>
+                <ol className="nirmal-v2-stage-history" aria-label="Persisted stage history">
+                  {item.stages.map((stage, index) => (
+                    <li key={`${stage.stage}-${stage.at ?? index}-${stage.attempt}`}>
+                      <span className={`nirmal-v2-stage-history-state nirmal-v2-stage-history-${stage.state}`}>
+                        {stage.state}
+                      </span>
+                      <strong>{stage.stage.replaceAll('_', ' ')}</strong>
+                      <small>Attempt {stage.attempt}</small>
+                      {stage.at && <time dateTime={stage.at}>{new Date(stage.at).toLocaleString()}</time>}
+                      {stage.finished_at && <small>Finished {new Date(stage.finished_at).toLocaleString()}</small>}
+                      {stage.reason && <p>{stage.reason}</p>}
+                      {stage.error && <p className="nirmal-upscale-error-detail">{stage.error.code}: {stage.error.message}</p>}
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
+
             {item.profile && (
               <div className="nirmal-v2-detail-block">
                 <h4>Measured runtime profile</h4>

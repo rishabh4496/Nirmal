@@ -301,6 +301,37 @@ export interface ModelListResponseV2 {
   models: ModelDescriptorV2[]
 }
 
+export interface MediaToolCapabilityV2 {
+  available: boolean
+  path: string | null
+  version: string | null
+  reason: string | null
+}
+
+export interface CapabilitiesV2Response {
+  protocol_version: 2
+  host: { platform: string; python: string }
+  gpu_probe: { available: boolean; reason: string | null }
+  gpus: Array<{
+    capability_id: string
+    name: string
+    compute_capability: string | null
+    vram_total_bytes: number | null
+    vram_free_bytes: number | null
+  }>
+  media_tools: {
+    ffmpeg: MediaToolCapabilityV2
+    ffprobe: MediaToolCapabilityV2
+    ffmpeg_features: {
+      hwaccels: string[]
+      video_encoders: string[]
+      nvenc_encoders: string[]
+      verified: boolean
+    }
+  }
+  pipeline: { available: boolean; reason: string | null }
+}
+
 export type StageKeyV2 = typeof STAGE_ORDER_V2[number]
 export type StageOrderV2 = typeof STAGE_ORDER_V2
 
@@ -619,6 +650,7 @@ export interface UpscaleApiV2Config {
 
 export interface UpscaleApiV2Client {
   health(): Promise<ApiResult<HealthV2Response>>
+  capabilities(): Promise<ApiResult<CapabilitiesV2Response>>
   createBatch(request: CreateBatchRequest): Promise<ApiResult<BatchCreateResponse>>
   createJob(request: CreateJobRequest): Promise<ApiResult<JobCreateResponseV2>>
   getBatch(batchId: string): Promise<ApiResult<BatchSnapshot>>
@@ -943,6 +975,95 @@ export function parseHealthV2Response(payload: unknown): HealthV2Response {
     processing_workers_ready: payload.processing_workers_ready,
     available_engine_count: payload.available_engine_count,
     core_version: payload.core_version,
+  }
+}
+
+export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Response {
+  if (!isRecord(payload)) throw new Error('Expected JSON object from /api/v2/capabilities.')
+  if (payload.protocol_version !== PROTOCOL_VERSION_V2) throw new Error('capabilities.protocol_version must be 2.')
+  if (!isRecord(payload.host) || !isNonEmptyString(payload.host.platform) || !isNonEmptyString(payload.host.python)) {
+    throw new Error('capabilities.host must include platform and python strings.')
+  }
+  if (!isRecord(payload.gpu_probe) || typeof payload.gpu_probe.available !== 'boolean') {
+    throw new Error('capabilities.gpu_probe.available must be a boolean.')
+  }
+  if (payload.gpu_probe.reason !== null && typeof payload.gpu_probe.reason !== 'string') {
+    throw new Error('capabilities.gpu_probe.reason must be a string or null.')
+  }
+  if (!Array.isArray(payload.gpus)) throw new Error('capabilities.gpus must be an array.')
+  const gpus = payload.gpus.map((entry, index) => {
+    const field = `capabilities.gpus[${index}]`
+    if (!isRecord(entry)) throw new Error(`${field} must be an object.`)
+    if (!isNonEmptyString(entry.capability_id) || !isNonEmptyString(entry.name)) {
+      throw new Error(`${field} must include capability_id and name.`)
+    }
+    if (entry.compute_capability !== null && typeof entry.compute_capability !== 'string') {
+      throw new Error(`${field}.compute_capability must be a string or null.`)
+    }
+    for (const key of ['vram_total_bytes', 'vram_free_bytes'] as const) {
+      if (entry[key] !== null && !isNonNegativeInteger(entry[key])) {
+        throw new Error(`${field}.${key} must be a non-negative integer or null.`)
+      }
+    }
+    return {
+      capability_id: entry.capability_id,
+      name: entry.name,
+      compute_capability: entry.compute_capability as string | null,
+      vram_total_bytes: entry.vram_total_bytes as number | null,
+      vram_free_bytes: entry.vram_free_bytes as number | null,
+    }
+  })
+  if (!isRecord(payload.media_tools)) throw new Error('capabilities.media_tools must be an object.')
+  const parseTool = (value: unknown, field: string): MediaToolCapabilityV2 => {
+    if (!isRecord(value) || typeof value.available !== 'boolean') {
+      throw new Error(`${field} must include an available boolean.`)
+    }
+    for (const key of ['path', 'version', 'reason'] as const) {
+      if (value[key] !== null && typeof value[key] !== 'string') {
+        throw new Error(`${field}.${key} must be a string or null.`)
+      }
+    }
+    return {
+      available: value.available,
+      path: value.path as string | null,
+      version: value.version as string | null,
+      reason: value.reason as string | null,
+    }
+  }
+  const ffmpeg = parseTool(payload.media_tools.ffmpeg, 'capabilities.media_tools.ffmpeg')
+  const ffprobe = parseTool(payload.media_tools.ffprobe, 'capabilities.media_tools.ffprobe')
+  const features = payload.media_tools.ffmpeg_features
+  if (!isRecord(features) || typeof features.verified !== 'boolean') {
+    throw new Error('capabilities.media_tools.ffmpeg_features must include a verified boolean.')
+  }
+  const parseStrings = (value: unknown, field: string): string[] => {
+    if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
+      throw new Error(`${field} must be an array of strings.`)
+    }
+    return [...value] as string[]
+  }
+  if (!isRecord(payload.pipeline) || typeof payload.pipeline.available !== 'boolean') {
+    throw new Error('capabilities.pipeline.available must be a boolean.')
+  }
+  if (payload.pipeline.reason !== null && typeof payload.pipeline.reason !== 'string') {
+    throw new Error('capabilities.pipeline.reason must be a string or null.')
+  }
+  return {
+    protocol_version: PROTOCOL_VERSION_V2,
+    host: { platform: payload.host.platform, python: payload.host.python },
+    gpu_probe: { available: payload.gpu_probe.available, reason: payload.gpu_probe.reason as string | null },
+    gpus,
+    media_tools: {
+      ffmpeg,
+      ffprobe,
+      ffmpeg_features: {
+        hwaccels: parseStrings(features.hwaccels, 'capabilities.media_tools.ffmpeg_features.hwaccels'),
+        video_encoders: parseStrings(features.video_encoders, 'capabilities.media_tools.ffmpeg_features.video_encoders'),
+        nvenc_encoders: parseStrings(features.nvenc_encoders, 'capabilities.media_tools.ffmpeg_features.nvenc_encoders'),
+        verified: features.verified,
+      },
+    },
+    pipeline: { available: payload.pipeline.available, reason: payload.pipeline.reason as string | null },
   }
 }
 
@@ -1293,6 +1414,7 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
 
   return {
     health: () => request('GET', '/api/v2/health', undefined, parseHealthV2Response),
+    capabilities: () => request('GET', '/api/v2/capabilities', undefined, parseCapabilitiesV2Response),
     createBatch: async (requestBody) => {
       const errors = validateCreateBatchRequest(requestBody)
       if (errors.length > 0) return localValidationFailure(errors)

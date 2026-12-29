@@ -1,34 +1,32 @@
 import { MotionConfig, motion } from 'framer-motion'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
-import { LoraModulesPanel } from './components/LoraModulesPanel'
 import { ProcessingTelemetryPanel, type ProcessingTelemetry, type ProcessingStatus } from './components/ProcessingTelemetry'
 import {
   applyApiV2EventToBatches,
   batchHasActiveWork,
-  BatchQueuePanel,
   createBatchViewFromCreateResponse,
-  createDefaultOutputSettings,
-  createDefaultUpscaleSettings,
   mergeBatchSnapshot,
   mergeJobSnapshotIntoBatch,
-  OutputPreflightPanel,
-  PresetModePanel,
-  type ApiV2EventsSubscriber,
-  type BackendAvailability,
-  type BatchSummaryView,
-  type DraftSourceItem,
-  type OutputSettings,
-  type PreflightCheck,
-  type StreamStatusView,
-  type UpscaleMode,
-  type UpscaleSettings,
-} from './components/upscale'
+} from './components/upscale/v2QueueState'
+import { createDefaultOutputSettings, createDefaultUpscaleSettings } from './components/upscale/types'
+import type {
+  BackendAvailability,
+  BatchSummaryView,
+  DraftSourceItem,
+  OutputSettings,
+  PreflightCheck,
+  StreamStatusView,
+  UpscaleMode,
+  UpscaleSettings,
+} from './components/upscale/types'
+import type { ApiV2EventsSubscriber } from './components/upscale/v2StreamContract'
 import {
   createUpscaleApiV2Client,
   type ApiResult,
   type ApiV2Error,
   type HealthV2Response,
+  type CapabilitiesV2Response,
   type ModelDescriptorV2,
   type UpscaleApiV2Client,
 } from './lib/upscaleApiV2'
@@ -50,6 +48,12 @@ import {
 } from './lib/upscalePicker'
 
 const StudioEmblem = lazy(() => import('./components/StudioEmblem'))
+const LoraModulesPanel = lazy(() => import('./components/LoraModulesPanel').then((module) => ({ default: module.LoraModulesPanel })))
+const BatchQueuePanel = lazy(() => import('./components/upscale/BatchQueuePanel').then((module) => ({ default: module.BatchQueuePanel })))
+const ExecutionPlanPanel = lazy(() => import('./components/upscale/ExecutionPlanPanel').then((module) => ({ default: module.ExecutionPlanPanel })))
+const OutputPreflightPanel = lazy(() => import('./components/upscale/OutputPreflightPanel').then((module) => ({ default: module.OutputPreflightPanel })))
+const PresetModePanel = lazy(() => import('./components/upscale/PresetModePanel').then((module) => ({ default: module.PresetModePanel })))
+const WorkflowTemplatePanel = lazy(() => import('./components/upscale/WorkflowTemplatePanel').then((module) => ({ default: module.WorkflowTemplatePanel })))
 
 const initialStatus: ShellStatus = {
   appName: 'Nirmal Studio',
@@ -246,6 +250,9 @@ export default function App({
   const modelsProbe: ModelsProbe = apiV2Client === null
     ? { kind: 'failed', message: 'API v2 is not connected, so the model registry was not requested.' }
     : currentProbe?.models ?? { kind: 'pending' }
+  const capabilitiesProbe: CapabilitiesProbe = apiV2Client === null
+    ? { state: 'failed', message: 'API v2 is not connected, so host media capabilities were not requested.' }
+    : currentProbe?.capabilities ?? { state: 'pending' }
   const restorationBlocker = restorationSettingsCheck(upscaleMode)
   const apiV2Readiness = buildApiV2Readiness(healthProbe, modelsProbe, upscaleSettings, upscaleMode)
   const upscalePreflightChecks = apiV2Readiness.checks
@@ -659,9 +666,9 @@ export default function App({
     <MotionConfig reducedMotion="user">
       <motion.main
         className="studio-frame"
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        transition={{ duration: 0.32, ease: 'easeOut' }}
+        initial={{ opacity: 0, y: 22, rotateX: 1.2 }}
+        animate={{ opacity: 1, y: 0, rotateX: 0 }}
+        transition={{ type: 'spring', stiffness: 82, damping: 20, mass: 0.85 }}
       >
         <header className="topbar">
           <a className="brand" href="#overview" aria-label="Nirmal Studio home">
@@ -677,16 +684,23 @@ export default function App({
         <section className="hero" id="overview" aria-labelledby="hero-title">
           <div className="hero-copy">
             <p className="eyebrow">Local video restoration · desktop shell</p>
-            <h1 id="hero-title">A foundation for careful restoration.</h1>
+            <h1 id="hero-title">Precision restoration. Frame by frame.</h1>
             <p className="hero-description">
-              Start a real detector scan and watch phase progress, measured throughput, and ETA from the local core.
+              A focused workspace for video restoration, model-aware enhancement, and measured processing telemetry. Start with a real detector scan; unavailable stages remain clearly marked.
             </p>
+            <div className="hero-signals" aria-label="Workstation status">
+              <span className={connection.connected ? 'hero-signal hero-signal-live' : 'hero-signal'}>
+                <i aria-hidden="true" />{connection.connected ? 'Local core connected' : 'Waiting for local core'}
+              </span>
+              <span className="hero-signal"><i aria-hidden="true" />Measured scan telemetry</span>
+              <span className="hero-signal"><i aria-hidden="true" />Batch workspace</span>
+            </div>
           </div>
           <div className="emblem-panel" aria-label="Decorative wireframe emblem">
             <Suspense fallback={<div className="emblem-fallback" aria-hidden="true" />}>
-              <StudioEmblem />
+              <StudioEmblem paused={jobStatus === 'running' || hasActiveBatches} />
             </Suspense>
-            <span className="emblem-caption">NIRMAL / STUDIO</span>
+            <span className="emblem-caption">NIRMAL / RESTORATION ENGINE</span>
           </div>
         </section>
 
@@ -747,7 +761,9 @@ export default function App({
 
         <ProcessingTelemetryPanel telemetry={telemetry} />
 
-        <LoraModulesPanel connection={connection} />
+        <Suspense fallback={<section className="lora-panel panel-loading" role="status">Loading adapter workspace…</section>}>
+          <LoraModulesPanel connection={connection} />
+        </Suspense>
 
         <section className="nirmal-upscale-panel" aria-labelledby="upscale-unavailable-title">
           <header className="nirmal-upscale-panel-head">
@@ -767,50 +783,75 @@ export default function App({
           )}
         </section>
 
-        <PresetModePanel
-          mode={upscaleMode}
-          settings={upscaleSettings}
-          models={modelsProbe.kind === 'loaded' ? modelsProbe.models : null}
-          onModeChange={setUpscaleMode}
-          onSettingsChange={setUpscaleSettings}
-        />
+        <Suspense fallback={<section className="nirmal-upscale-panel panel-loading" role="status">Loading workflow panels…</section>}>
+          <PresetModePanel
+            mode={upscaleMode}
+            settings={upscaleSettings}
+            models={modelsProbe.kind === 'loaded' ? modelsProbe.models : null}
+            onModeChange={setUpscaleMode}
+            onSettingsChange={setUpscaleSettings}
+          />
 
-        <OutputPreflightPanel
-          settings={outputSettings}
-          preflightChecks={upscalePreflightChecks}
-          onSettingsChange={setOutputSettings}
-          onBrowseOutputRoot={() => void browseOutputDirectory('output_root')}
-          onBrowseTempRoot={() => void browseOutputDirectory('temp_root')}
-        />
+          <WorkflowTemplatePanel
+            mode={upscaleMode}
+            upscale={upscaleSettings}
+            output={outputSettings}
+            onApply={(template) => {
+              setUpscaleMode(template.mode)
+              setUpscaleSettings(template.upscale)
+              setOutputSettings(template.output)
+            }}
+          />
 
-        {upscaleIntakeMessage && <p className="scan-status-message" role="status">{upscaleIntakeMessage}</p>}
+          <ExecutionPlanPanel
+            mode={upscaleMode}
+            upscale={upscaleSettings}
+            output={outputSettings}
+            sourceCount={draftSources.length}
+            recursive={recursiveSources}
+            capabilities={capabilitiesProbe}
+          />
 
-        <BatchQueuePanel
-          draftSources={draftSources}
-          recursive={recursiveSources}
-          backendAvailability={apiV2Readiness.backendAvailability}
-          preflightChecks={upscalePreflightChecks}
-          submitError={upscaleSubmitError}
-          actionError={upscaleActionError}
-          batches={batches}
-          streamStatus={streamStatus}
-          pendingControlIds={pendingControlIds}
-          onAddFiles={() => void addUpscaleFiles()}
-          onAddFolder={() => void addUpscaleFolder()}
-          onAddManualPath={addDraftSource}
-          onRemoveSource={(id) => setDraftSources((current) => current.filter((source) => source.id !== id))}
-          onRecursiveChange={setRecursiveSources}
-          onSubmitBatch={() => void submitUpscale('batch')}
-          onSubmitSingle={() => void submitUpscale('single')}
-          onRefreshBatch={apiV2Client ? (batchId) => void refreshBatchAndJobs(apiV2Client, batchId) : undefined}
-          onPauseBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'pause') : undefined}
-          onResumeBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'resume') : undefined}
-          onStopBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'stop') : undefined}
-          onPauseItem={apiV2Client ? (jobId) => void controlJob(jobId, 'pause') : undefined}
-          onResumeItem={apiV2Client ? (jobId) => void controlJob(jobId, 'resume') : undefined}
-          onStopItem={apiV2Client ? (jobId) => void controlJob(jobId, 'stop') : undefined}
-          onOpenOutputFile={onOpenOutputFile}
-        />
+          <OutputPreflightPanel
+            settings={outputSettings}
+            preflightChecks={upscalePreflightChecks}
+            availableVideoEncoders={capabilitiesProbe.state === 'loaded'
+              ? capabilitiesProbe.value.media_tools.ffmpeg_features.video_encoders
+              : null}
+            onSettingsChange={setOutputSettings}
+            onBrowseOutputRoot={() => void browseOutputDirectory('output_root')}
+            onBrowseTempRoot={() => void browseOutputDirectory('temp_root')}
+          />
+
+          {upscaleIntakeMessage && <p className="scan-status-message" role="status">{upscaleIntakeMessage}</p>}
+
+          <BatchQueuePanel
+            draftSources={draftSources}
+            recursive={recursiveSources}
+            backendAvailability={apiV2Readiness.backendAvailability}
+            preflightChecks={upscalePreflightChecks}
+            submitError={upscaleSubmitError}
+            actionError={upscaleActionError}
+            batches={batches}
+            streamStatus={streamStatus}
+            pendingControlIds={pendingControlIds}
+            onAddFiles={() => void addUpscaleFiles()}
+            onAddFolder={() => void addUpscaleFolder()}
+            onAddManualPath={addDraftSource}
+            onRemoveSource={(id) => setDraftSources((current) => current.filter((source) => source.id !== id))}
+            onRecursiveChange={setRecursiveSources}
+            onSubmitBatch={() => void submitUpscale('batch')}
+            onSubmitSingle={() => void submitUpscale('single')}
+            onRefreshBatch={apiV2Client ? (batchId) => void refreshBatchAndJobs(apiV2Client, batchId) : undefined}
+            onPauseBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'pause') : undefined}
+            onResumeBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'resume') : undefined}
+            onStopBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'stop') : undefined}
+            onPauseItem={apiV2Client ? (jobId) => void controlJob(jobId, 'pause') : undefined}
+            onResumeItem={apiV2Client ? (jobId) => void controlJob(jobId, 'resume') : undefined}
+            onStopItem={apiV2Client ? (jobId) => void controlJob(jobId, 'stop') : undefined}
+            onOpenOutputFile={onOpenOutputFile}
+          />
+        </Suspense>
 
         <section className="status-panel" aria-labelledby="status-title">
           <div className="panel-heading">
@@ -882,10 +923,16 @@ type ModelsProbe =
   | { kind: 'loaded'; models: ModelDescriptorV2[] }
   | { kind: 'failed'; message: string }
 
+type CapabilitiesProbe =
+  | { state: 'pending' }
+  | { state: 'loaded'; value: CapabilitiesV2Response }
+  | { state: 'failed'; message: string }
+
 interface ApiV2Probe {
   client: UpscaleApiV2Client
   health: HealthProbe
   models: ModelsProbe
+  capabilities: CapabilitiesProbe
 }
 
 interface ApiV2Readiness {
@@ -898,12 +945,26 @@ interface ApiV2Readiness {
 
 async function probeApiV2(client: UpscaleApiV2Client): Promise<Omit<ApiV2Probe, 'client'>> {
   try {
-    const [health, models] = await Promise.all([client.health(), client.listModels()])
-    return { health: toHealthProbe(health), models: toModelsProbe(models) }
+    const [health, models, capabilities] = await Promise.all([client.health(), client.listModels(), client.capabilities()])
+    return {
+      health: toHealthProbe(health),
+      models: toModelsProbe(models),
+      capabilities: toCapabilitiesProbe(capabilities),
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'The API v2 probe failed.'
-    return { health: { kind: 'unavailable', message }, models: { kind: 'failed', message } }
+    return {
+      health: { kind: 'unavailable', message },
+      models: { kind: 'failed', message },
+      capabilities: { state: 'failed', message },
+    }
   }
+}
+
+function toCapabilitiesProbe(result: ApiResult<CapabilitiesV2Response>): CapabilitiesProbe {
+  return result.ok
+    ? { state: 'loaded', value: result.data }
+    : { state: 'failed', message: result.error.message }
 }
 
 /** The client validates the health body against core app.py `health_v2` and reports a malformed body as `invalid_response`. */
