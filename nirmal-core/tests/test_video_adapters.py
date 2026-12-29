@@ -177,6 +177,8 @@ def test_valid_ordered_stack_verifies_read_only_and_never_claims_loaded(tmp_path
     assert descriptor.active is False
     assert descriptor.inference_backend_available is False
     assert descriptor.runtime_state == "validated_not_loaded"
+    assert "isolated LTX worker boundary exists" in descriptor.runtime_reason
+    assert "not connected to Stage 2 job processing" in descriptor.runtime_reason
     assert descriptor.local_training_available is False
     assert "32 GB+" in descriptor.local_training_reason
     assert [entry.order_index for entry in descriptor.adapters] == [0, 1, 2]

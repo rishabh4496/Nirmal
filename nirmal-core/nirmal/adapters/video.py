@@ -4,10 +4,11 @@ This module validates local ``.safetensors`` adapter manifests for Nirmal's vide
 restoration workflow and keeps them strictly separate from NVIDIA NeMo LLM/VLM
 adapter workflows.
 
-Stage 2 LTX inference is not implemented yet. Verification inspects only the
-JSON manifest and the bounded ``.safetensors`` header while streaming the file
-for SHA-256 verification. No pickle loader, PyTorch loader, or weight materializer
-is imported or called, and every verified stack descriptor reports
+An isolated LTX worker boundary is available, but it is not connected to the
+Stage 2 job pipeline. Verification inspects only the JSON manifest and the
+bounded ``.safetensors`` header while streaming the file for SHA-256
+verification. No pickle loader, PyTorch loader, or weight materializer is
+imported or called, and every verified stack descriptor reports
 ``weights_loaded=False``, ``active=False``, and
 ``runtime_state="validated_not_loaded"``.
 """
@@ -49,8 +50,9 @@ MAX_ADAPTERS_PER_STACK = 16
 MAX_TENSOR_NAME_SAMPLES = 16
 
 RUNTIME_NOT_LOADED_REASON = (
-    "Stage 2 LTX inference engine is not implemented; adapter manifests and "
-    "safetensors files were verified read-only, and no weights were loaded or applied."
+    "The isolated LTX worker boundary exists but is not connected to Stage 2 job "
+    "processing; adapter manifests and safetensors files were verified read-only, "
+    "and no weights were loaded or applied."
 )
 LOCAL_TRAINING_UNAVAILABLE_REASON = (
     "Official ltx-trainer requires Linux with CUDA/Triton and roughly 32 GB+ VRAM "

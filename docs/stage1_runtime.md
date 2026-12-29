@@ -120,9 +120,15 @@ scans in SQLite, and emits durable telemetry. A run on Kukkiri's synthetic mosai
 sample detected one continuous 192-frame mosaic span. The measured scanner and
 minimal LTX smoke results are recorded in [`benchmark_report.md`](benchmark_report.md).
 
-The LTX smoke used Kukkiri's existing isolated interpreter and Kukkiri's
-`LtxRestorer`; it did not run through a Nirmal restoration worker. Nirmal still has
-no connected Stage 2 restore worker, no Stage 3 verification gate, no Stage 4 job
-orchestration, and no integrated AI upscaler job runner. Full Studio-to-core
-processing and release packaging remain open. The Stage 2 branch is not merged to
-`main` in this checkpoint.
+The isolated Nirmal LTX subprocess boundary now calls Kukkiri's real
+`LtxRestorer` in the separate `F:\kukkiri\python.exe` environment, and a real
+9-frame synthetic request passed through that boundary. Its API jobs are still
+not connected to scan manifests, ROI extraction/compositing, verification, or the
+muxer. Stage 3 verification orchestration and integrated upscaler inference remain
+open. The API exposes v1 and v2, but v2 processing reports
+`processing_workers_ready: false` and refuses new submissions instead of leaving
+them queued. Full Studio-to-core processing and release packaging remain open.
+
+The current feature branch also contains the v2 batch preflight and upscaler
+registry, but the advertised model checkpoints remain unverified and no upscaler
+inference has run. The Stage 2 branch is not merged to `main` in this checkpoint.

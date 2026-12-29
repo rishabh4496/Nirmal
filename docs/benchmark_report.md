@@ -17,6 +17,10 @@ The mosaic sample run took 1.945 s to load the detector and 5.813 s in detector 
 
 These figures measure Stage 1 only. They do not measure restoration, upscaling, Stage 3 quality, muxing, full-project throughput, or Kukkiri-versus-Nirmal performance. There is no valid head-to-head benchmark yet because the Nirmal restoration and upscaling workers are not connected.
 
+## Studio-to-core telemetry smoke
+
+The Windows Studio build launched the local Nirmal core, submitted the same 192-frame mosaic sample, and received the scan completion over the live event connection. Studio displayed job `ea72e5b6-efc4-4562-8ee1-2c3ea1376e06`, Stage 1 at 100%, and `192 / 192` frames processed. It also marked restore, verification, and assembly unavailable; no output video was produced by this scan-only job. This verifies the real UI-to-core Stage 1 telemetry path, not a complete restoration job.
+
 ## LTX local inference smoke check
 
 The Kukkiri `LtxRestorer` was run once through the existing `F:\kukkiri\python.exe` environment with `compile=False`, `resident_blocks=0`, `map_blocks=True`, and `low_memory=True`. All temp, CUDA, Triton, and log cache paths were redirected under `F:\Nirmal\temp\kiyo-ltx-smoke`; no Kukkiri files or weights were edited.
@@ -31,6 +35,21 @@ The Kukkiri `LtxRestorer` was run once through the existing `F:\kukkiri\python.e
 | Peak CUDA reserved | 1,581,252,608 bytes (~1.47 GiB) |
 
 This proves that the local weights and installed Kukkiri runtime can execute a minimal synthetic LTX call on this RTX 4070. It does not prove Nirmal has an LTX worker, that the output is visually good, or that full-resolution production spans fit the same memory profile. The process exited with OpenImageIO/nanobind leak warnings. This needs follow-up before the runtime can be treated as production-ready.
+
+## Nirmal LTX subprocess boundary smoke
+
+After adding the isolated worker boundary, one request was sent through `LtxWorkerClient` using `F:\kukkiri\python.exe` and `F:\kukkiri\models` as read-only runtime and weights. The request used `compile=False`, `resident_blocks=0`, `map_blocks=True`, `low_memory=True`, and Nirmal-owned cache/request directories under `F:\Nirmal\temp\ltx-worker-integration`.
+
+| Check | Result |
+| --- | --- |
+| Availability preflight | available |
+| Input/output | nine synthetic 512×512 RGB frames; output shape `(9, 512, 512, 3)`, `uint8` |
+| Pixel range | 0–247 |
+| Process wall time | 45.458 s |
+| Worker-reported inference time | 42.75 s |
+| Output SHA-256 | `501dcb1c5a33c38d3b5705e5eeea7f5e38bfbef393aa8d20f240f626fde63ccf` |
+
+This verifies the actual subprocess transport and a real model call with the installed Kukkiri runtime. It is still a synthetic smoke, not a visually reviewed result, a Nirmal scan-to-restore job, or a production quality benchmark. The LTX worker is not connected to the scanner dispatcher or muxer, so the production API continues to report workers unavailable and rejects processing submissions.
 
 ## Outstanding benchmark work
 
