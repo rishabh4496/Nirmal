@@ -145,9 +145,11 @@ export function V2ProgressBar({
                   ? 'Failed'
                   : runState === 'paused'
                     ? 'Paused'
-                    : isCurrent
-                      ? 'Current stage'
-                      : 'Waiting';
+                    : runState === 'running'
+                      ? 'Running'
+                      : isCurrent
+                        ? 'Current stage'
+                        : 'Waiting';
             return (
               <li
                 key={stageKey}

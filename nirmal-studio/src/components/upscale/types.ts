@@ -153,7 +153,7 @@ export type StoppedJobSummary = {
   ready_part_ids: string[];
   partial_ready_part_ids: string[];
   partial_output_path: string | null;
-  resume_eligible: boolean;
+  resume_eligible: boolean | null;
   assembly_error: ApiV2Error | null;
   last_committed_frame: number | null;
   last_committed_pts: number | null;
@@ -242,7 +242,9 @@ export type BatchItemView = {
   output_root?: string | null;
   temp_root?: string | null;
   requested_action?: string | null;
-  resume_eligible?: boolean;
+  resume_eligible?: boolean | null;
+  /** Strictly a per-job `job_seq` cursor (never a per-batch `batch_seq`). */
+  event_cursor?: number;
   progress?: UpscaleProgressSnapshot | null;
   profile?: UpscaleProfileView | null;
   output_verification?: OutputVerificationView | null;
@@ -265,6 +267,7 @@ export type BatchSummaryView = {
   accepted_count: number;
   rejected_count: number;
   settings_revision?: number | null;
+  /** Strictly a per-batch `batch_seq` cursor (never a per-job `job_seq`). */
   event_cursor?: number;
   output_root?: string | null;
   temp_root?: string | null;
@@ -307,7 +310,17 @@ export type BackendAvailability = {
 };
 
 export type StreamStatusView = {
-  state: 'unconfigured' | 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'polling' | 'error' | 'closed';
+  state:
+    | 'unconfigured'
+    | 'idle'
+    | 'connecting'
+    | 'authenticating'
+    | 'connected'
+    | 'reconnecting'
+    | 'polling'
+    | 'failed'
+    | 'error'
+    | 'closed';
   message: string;
 };
 

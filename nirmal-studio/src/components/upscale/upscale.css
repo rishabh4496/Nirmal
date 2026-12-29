@@ -592,12 +592,14 @@
 
 .nirmal-v2-stream-polling,
 .nirmal-v2-stream-connecting,
+.nirmal-v2-stream-authenticating,
 .nirmal-v2-stream-reconnecting {
   border-color: rgb(130 202 255 / 28%);
   color: #b5ddfb;
 }
 
-.nirmal-v2-stream-error {
+.nirmal-v2-stream-error,
+.nirmal-v2-stream-failed {
   border-color: rgb(255 124 135 / 30%);
   color: #f1aaaa;
 }

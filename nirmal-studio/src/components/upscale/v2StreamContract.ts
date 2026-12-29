@@ -22,33 +22,16 @@ import type {
   PartVerificationSummary,
   StageKey,
   VerificationVerdict,
-} from './types';
-import { STAGE_ORDER } from './types';
+} from './types.ts';
+import { STAGE_ORDER } from './types.ts';
 
 export const API_V2_STREAM_CONTRACT_NAME = 'ApiV2EventsSubscriber' as const;
-export const API_V2_STREAM_CONTRACT_VERSION = 1 as const;
+export const API_V2_STREAM_CONTRACT_VERSION = 2 as const;
 
-export type ApiV2StreamEventType =
-  | 'batch.snapshot'
-  | 'batch.item'
-  | 'job.snapshot'
-  | 'job.state'
-  | 'stage.changed'
-  | 'upscale.progress'
-  | 'upscale.profile'
-  | 'output_verification.result'
-  | 'part.progress'
-  | 'part.ready'
-  | 'output.partial_ready'
-  | 'job.stopping'
-  | 'job.stopped';
-
-const KNOWN_EVENT_TYPES = new Set<string>([
+/** Exact 12 persisted event types from `nirmal-core` `schema.py` `v2_events` CHECK constraint and NIR-003. */
+export const API_V2_PERSISTED_EVENT_TYPES = [
   'batch.snapshot',
   'batch.item',
-  'job.snapshot',
-  'job.state',
-  'stage.changed',
   'upscale.progress',
   'upscale.profile',
   'output_verification.result',
@@ -57,7 +40,13 @@ const KNOWN_EVENT_TYPES = new Set<string>([
   'output.partial_ready',
   'job.stopping',
   'job.stopped',
-]);
+  'job.state',
+  'job.snapshot',
+] as const;
+
+export type ApiV2StreamEventType = typeof API_V2_PERSISTED_EVENT_TYPES[number];
+
+const KNOWN_EVENT_TYPES = new Set<string>(API_V2_PERSISTED_EVENT_TYPES);
 
 const KNOWN_ITEM_STATES = new Set<string>([
   'queued',
@@ -82,35 +71,57 @@ const KNOWN_STAGES = new Set<string>(STAGE_ORDER);
 const KNOWN_PART_STATES = new Set<string>(['queued', 'processing', 'finalizing', 'ready', 'partial_ready', 'failed']);
 const KNOWN_VERDICTS = new Set<string>(['pass', 'borderline', 'fail']);
 
-/** Wire envelope emitted by `nirmal-core` `JobStore.v2_events_after` and RFC v2. */
-export interface ApiV2EventEnvelope<TData = Record<string, unknown>> {
+/** Wire envelope emitted by `nirmal-core` `JobStore.v2_events_after` and NIR-003 `WsV2Event`. */
+export interface ApiV2EventEnvelope<TData = unknown> {
   protocol_version: 2;
-  batch_id: string | null;
+  batch_id: string;
   job_id: string | null;
   seq: number;
-  batch_seq?: number | null;
-  job_seq?: number | null;
+  batch_seq: number;
+  job_seq: number | null;
   at: string;
   type: ApiV2StreamEventType;
   data: TData;
 }
 
-export type ApiV2SubscriptionState = 'connecting' | 'connected' | 'reconnecting' | 'error' | 'closed';
+/** Matches NIR-003 `WsV2SubscriptionStatus`. */
+export type ApiV2SubscriptionState =
+  | 'connecting'
+  | 'authenticating'
+  | 'connected'
+  | 'reconnecting'
+  | 'failed'
+  | 'closed';
 
+/** Matches NIR-003 `WsV2InvalidEventInfo`. */
+export interface ApiV2InvalidEventInfo {
+  reason: string;
+  eventType?: string;
+}
+
+/** Matches NIR-003 `WsV2Subscription` (getters optional for lightweight fakes/adapters). */
 export interface ApiV2StreamSubscription {
-  close: () => void;
+  close(): void;
+  getStatus?(): ApiV2SubscriptionState;
+  getCursors?(): Record<string, number>;
 }
 
-export interface ApiV2BatchEventsSubscriptionParams {
-  batchIds: string[];
-  afterSeqByBatchId: Record<string, number>;
+/** Matches NIR-003 `WsV2SubscribeOptions` (batch target) 1:1. */
+export interface ApiV2SubscribeEventsParams {
+  batchIds: readonly string[];
+  jobIds?: never;
+  afterSeq?: number;
+  afterSeqByBatch?: Readonly<Record<string, number>>;
   onEvent: (event: ApiV2EventEnvelope) => void;
-  onStateChange?: (state: ApiV2SubscriptionState, detail?: string) => void;
+  onStatus?: (status: ApiV2SubscriptionState, message: string) => void;
   onError?: (error: ApiV2Error) => void;
+  onInvalidEvent?: (info: ApiV2InvalidEventInfo) => void;
+  onAuthenticated?: (sessionId: string) => void;
 }
 
+/** Structural subset of NIR-003 `UpscaleApiV2Client` for live event streaming. */
 export interface ApiV2EventsSubscriber {
-  subscribeBatchEvents(params: ApiV2BatchEventsSubscriptionParams): ApiV2StreamSubscription;
+  subscribeEvents(options: ApiV2SubscribeEventsParams): ApiV2StreamSubscription;
 }
 
 /** Parsed typed payloads derived strictly from documented backend schemas. */
@@ -198,7 +209,7 @@ export interface ParsedJobStoppedData {
   ready_part_ids: string[];
   partial_ready_part_ids: string[];
   partial_output_path: string | null;
-  resume_eligible: boolean;
+  resume_eligible: boolean | null;
   assembly_error: ApiV2Error | null;
   completed_percent: number | null;
 }
@@ -257,24 +268,39 @@ export function parseApiV2Error(value: unknown): ApiV2Error | null {
 }
 
 /** Validate a raw WebSocket envelope strictly before it enters UI state. */
-export function parseApiV2EventEnvelope(raw: unknown): ApiV2EventEnvelope | null {
+export function parseApiV2EventEnvelope(raw: unknown): ApiV2EventEnvelope<Record<string, unknown>> | null {
   if (!isRecord(raw)) return null;
   if (raw.protocol_version !== 2) return null;
   if (typeof raw.type !== 'string' || !KNOWN_EVENT_TYPES.has(raw.type)) return null;
-  const seq = asSafeNonNegativeInt(raw.seq);
-  const batchSeq = raw.batch_seq === undefined || raw.batch_seq === null ? null : asSafeNonNegativeInt(raw.batch_seq);
-  const jobSeq = raw.job_seq === undefined || raw.job_seq === null ? null : asSafeNonNegativeInt(raw.job_seq);
-  const effectiveSeq = batchSeq ?? seq;
-  if (effectiveSeq === null) return null;
+  const seq = asSafePositiveInt(raw.seq);
+  if (seq === null) return null;
+  let batchSeq = seq;
+  if (raw.batch_seq !== undefined && raw.batch_seq !== null) {
+    const parsedBatchSeq = asSafePositiveInt(raw.batch_seq);
+    if (parsedBatchSeq === null || parsedBatchSeq !== seq) return null;
+    batchSeq = parsedBatchSeq;
+  }
+  let jobSeq: number | null = null;
+  if (raw.job_seq !== undefined && raw.job_seq !== null) {
+    const parsedJobSeq = asSafePositiveInt(raw.job_seq);
+    if (parsedJobSeq === null) return null;
+    jobSeq = parsedJobSeq;
+  }
   if (typeof raw.at !== 'string' || !Number.isFinite(Date.parse(raw.at))) return null;
-  const batchId = raw.batch_id === undefined || raw.batch_id === null ? null : asNonEmptyString(raw.batch_id);
-  const jobId = raw.job_id === undefined || raw.job_id === null ? null : asNonEmptyString(raw.job_id);
+  const batchId = asNonEmptyString(raw.batch_id);
+  if (!batchId) return null;
+  let jobId: string | null = null;
+  if (raw.job_id !== undefined && raw.job_id !== null) {
+    const parsedJobId = asNonEmptyString(raw.job_id);
+    if (!parsedJobId) return null;
+    jobId = parsedJobId;
+  }
   if (!isRecord(raw.data)) return null;
   return {
     protocol_version: 2,
     batch_id: batchId,
     job_id: jobId,
-    seq: effectiveSeq,
+    seq,
     batch_seq: batchSeq,
     job_seq: jobSeq,
     at: raw.at,
@@ -473,7 +499,7 @@ export function parseJobStoppedData(data: Record<string, unknown>): ParsedJobSto
     ready_part_ids: readyPartIds,
     partial_ready_part_ids: partialReadyPartIds,
     partial_output_path: asNonEmptyString(data.partial_output_path),
-    resume_eligible: data.resume_eligible === true,
+    resume_eligible: typeof data.resume_eligible === 'boolean' ? data.resume_eligible : null,
     assembly_error: parseApiV2Error(data.assembly_error),
     completed_percent: rawPct !== null && rawPct <= 100 ? rawPct : null,
   };

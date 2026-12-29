@@ -15,7 +15,7 @@ import type {
   BatchCreateResponse,
   BatchSnapshot,
   JobSnapshotV2,
-} from '../../lib/upscaleApiV2';
+} from '../../lib/upscaleApiV2.ts';
 import type {
   BatchItemState,
   BatchItemView,
@@ -30,7 +30,7 @@ import type {
   StageRunState,
   TelemetrySample,
   UpscaleProgressSnapshot,
-} from './types';
+} from './types.ts';
 import {
   asFiniteNonNegative,
   asNonEmptyString,
@@ -51,7 +51,7 @@ import {
   parseUpscaleProfileData,
   parseUpscaleProgressData,
   type ApiV2EventEnvelope,
-} from './v2StreamContract';
+} from './v2StreamContract.ts';
 
 export const MIN_THROUGHPUT_SAMPLES = 2;
 export const MIN_THROUGHPUT_SPAN_SECONDS = 0.25;
@@ -96,6 +96,16 @@ export const BATCH_NON_STOPPABLE_STATES = new Set([
 ]);
 
 const STAGE_RUN_STATES = new Set<string>(['queued', 'running', 'paused', 'completed', 'failed', 'skipped']);
+
+/** Map persisted `job.state` item states to pipeline stages (no `stage.changed` event in API v2). */
+const ITEM_STATE_STAGE_MAP: Partial<Record<BatchItemState, StageKey>> = {
+  scanning: 'scan',
+  restoring: 'restore',
+  verifying: 'verify',
+  upscaling: 'upscale',
+  assembling: 'assemble',
+  output_verifying: 'output_verify',
+};
 
 function asStageRunState(value: unknown): StageRunState {
   return typeof value === 'string' && STAGE_RUN_STATES.has(value) ? (value as StageRunState) : 'queued';
@@ -454,7 +464,11 @@ function manifestItemsFromUnknown(raw: unknown): BatchItemView[] {
   return items;
 }
 
-function mergeBatchItems(existing: BatchItemView[], incoming: BatchItemView[]): BatchItemView[] {
+function mergeBatchItems(
+  existing: BatchItemView[],
+  incoming: BatchItemView[],
+  batchState?: string,
+): BatchItemView[] {
   const byJobId = new Map<string, BatchItemView>();
   const byInput = new Map<string, BatchItemView>();
   for (const item of existing) {
@@ -465,12 +479,19 @@ function mergeBatchItems(existing: BatchItemView[], incoming: BatchItemView[]): 
     const prev = (next.job_id ? byJobId.get(next.job_id) : undefined) ?? byInput.get(next.input);
     if (!prev) return next;
     // Preserve richer job-snapshot / event state when a coarse batch manifest lags behind:
-    // - `control_v2_batch(..., 'stop')` writes manifest 'cancelled' for a 'stopped' job.
+    // - `control_v2_batch(..., 'stop')` writes manifest 'cancelled' before `getJob` resolves 'stopped'.
     // - Active/stopping jobs still read 'queued' in the batch manifest between mutations.
-    const preserveStopped = prev.state === 'stopped' && next.state === 'cancelled';
+    const preserveStopped = (prev.state === 'stopped' || prev.state === 'stopping') && next.state === 'cancelled';
+    const preserveStopTransition = (batchState === 'stopping' || batchState === 'stopped')
+      && next.state === 'cancelled'
+      && prev.state !== 'cancelled';
     const preserveActive = (ACTIVE_ITEM_STATES.has(prev.state) || TRANSITION_ITEM_STATES.has(prev.state))
       && next.state === 'queued';
-    const nextState = preserveStopped || preserveActive ? prev.state : next.state;
+    const nextState: BatchItemState = preserveStopped || preserveActive
+      ? prev.state
+      : preserveStopTransition
+        ? (prev.state === 'stopped' ? 'stopped' : 'stopping')
+        : next.state;
     return recomputeDerivedTelemetry({
       ...prev,
       ...next,
@@ -520,6 +541,7 @@ export function createBatchViewFromCreateResponse(
     state: response.state,
     accepted_count: response.accepted_count,
     rejected_count: response.rejected_count,
+    event_cursor: 0,
     output_root: meta.outputRoot ?? null,
     temp_root: meta.tempRoot ?? null,
     mode: meta.mode ?? null,
@@ -531,6 +553,11 @@ export function mergeBatchSnapshot(
   existing: BatchSummaryView | undefined,
   snapshot: BatchSnapshot,
 ): BatchSummaryView {
+  const nextCursor = asSafeNonNegativeInt(snapshot.event_cursor);
+  // Ignore out-of-order HTTP batch snapshots whose batch_seq cursor regresses behind applied state.
+  if (existing?.event_cursor !== undefined && nextCursor !== null && nextCursor < existing.event_cursor) {
+    return existing;
+  }
   const rawItems = snapshot.manifest ?? snapshot.items;
   const parsedIncoming = snapshot.items
     ? snapshot.items.map((item): BatchItemView => ({
@@ -540,7 +567,7 @@ export function mergeBatchSnapshot(
         error: item.error,
       }))
     : manifestItemsFromUnknown(rawItems);
-  const items = existing ? mergeBatchItems(existing.items, parsedIncoming) : parsedIncoming;
+  const items = existing ? mergeBatchItems(existing.items, parsedIncoming, snapshot.state) : parsedIncoming;
   const derivedCounts = countsFromItems(items, snapshot.counts);
   const roots = extractRootFromObject(snapshot.output);
   const outputRoot = roots.output_root ?? existing?.output_root ?? null;
@@ -550,7 +577,6 @@ export function mergeBatchSnapshot(
     output_root: item.output_root ?? outputRoot,
     temp_root: item.temp_root ?? tempRoot,
   }));
-  const nextCursor = asSafeNonNegativeInt(snapshot.event_cursor);
   return {
     batch_id: snapshot.batch_id,
     state: snapshot.state,
@@ -575,6 +601,12 @@ export function mergeJobSnapshotIntoBatch(
   if (index === -1) return batch;
 
   const existing = batch.items[index]!;
+  // `getJob`'s `event_cursor` is strictly a per-job `job_seq`; ignore snapshots that regress behind applied state.
+  const incomingJobCursor = asSafeNonNegativeInt(snapshot.event_cursor);
+  if (existing.event_cursor !== undefined && incomingJobCursor !== null && incomingJobCursor < existing.event_cursor) {
+    return batch;
+  }
+
   const requestOutput = isRecord(snapshot.request) ? extractRootFromObject(snapshot.request.output) : { output_root: null, temp_root: null };
   const outputRoot = requestOutput.output_root ?? existing.output_root ?? batch.output_root ?? null;
   const tempRoot = requestOutput.temp_root ?? existing.temp_root ?? batch.temp_root ?? null;
@@ -605,7 +637,8 @@ export function mergeJobSnapshotIntoBatch(
   let partialOutput: PartialOutputView | null = existing.partial_output ?? null;
   if (snapshotPartialPath) {
     if (partialOutput && partialOutput.output_path === snapshotPartialPath) {
-      partialOutput = { ...partialOutput, verified: true };
+      // Preserve existing event/snapshot verification metadata when paths match.
+      partialOutput = { ...partialOutput };
     } else {
       const committedParts = (mergedParts ?? []).filter((part) => part.state === 'ready' || part.state === 'partial_ready');
       const totalCommittedFrames = committedParts.reduce((sum, part) => sum + (part.frame_count ?? 0), 0);
@@ -619,18 +652,25 @@ export function mergeJobSnapshotIntoBatch(
         time_base_num: committedParts[committedParts.length - 1]?.time_base_num ?? null,
         time_base_den: committedParts[committedParts.length - 1]?.time_base_den ?? null,
         frame_count: totalCommittedFrames > 0 ? totalCommittedFrames : null,
-        // `store.py` only persists `partial_output_path` after `_verify_partial_media` passes.
+        // `store.py` only persists `partial_output_path` after `_verify_partial_media` passes,
+        // but the snapshot does not include verdict/playable fields — never fabricate them.
         verified: true,
-        verification_verdict: 'pass',
-        playable: true,
+        verification_verdict: null,
+        playable: null,
         source: 'snapshot',
       };
     }
   } else if (snapshot.partial_output_path === null) {
-    partialOutput = null;
+    const keepEventPartial = partialOutput?.source === 'event'
+      && (incomingJobCursor === null || existing.event_cursor === undefined || incomingJobCursor <= existing.event_cursor);
+    if (!keepEventPartial) {
+      partialOutput = null;
+    }
   }
 
-  const stage: StageKey | null = isStageKey(snapshot.stage) ? snapshot.stage : existing.stage ?? null;
+  const stage: StageKey | null = isStageKey(snapshot.stage)
+    ? snapshot.stage
+    : existing.stage ?? ITEM_STATE_STAGE_MAP[snapshot.state] ?? null;
   const timestampMs = parseTimestampMs(snapshot.updated_at);
   let frameSamples = existing.frame_samples;
   let windowSamples = existing.window_samples;
@@ -659,7 +699,33 @@ export function mergeJobSnapshotIntoBatch(
     }
   }
 
+  const resumeEligible = typeof snapshot.resume_eligible === 'boolean'
+    ? snapshot.resume_eligible
+    : existing.resume_eligible ?? null;
+
+  let stoppedSummary = existing.stopped_summary ?? null;
+  if (snapshot.state === 'stopped') {
+    const allParts = mergedParts ?? [];
+    const readyPartIds = allParts.filter((part) => part.state === 'ready').map((part) => part.part_id);
+    const partialReadyPartIds = allParts.filter((part) => part.state === 'partial_ready').map((part) => part.part_id);
+    stoppedSummary = {
+      ready_part_ids: stoppedSummary?.ready_part_ids.length ? stoppedSummary.ready_part_ids : readyPartIds,
+      partial_ready_part_ids: stoppedSummary?.partial_ready_part_ids.length ? stoppedSummary.partial_ready_part_ids : partialReadyPartIds,
+      partial_output_path: snapshotPartialPath ?? stoppedSummary?.partial_output_path ?? null,
+      resume_eligible: resumeEligible,
+      assembly_error: stoppedSummary?.assembly_error ?? null,
+      last_committed_frame: stoppedSummary?.last_committed_frame ?? null,
+      last_committed_pts: stoppedSummary?.last_committed_pts ?? null,
+      draining: false,
+      // Never invent `server_completed_percent` in polling mode.
+      server_completed_percent: stoppedSummary?.server_completed_percent ?? null,
+    };
+  }
+
   const nextOutputPath = asNonEmptyString(snapshot.output_path) ?? existing.output_path ?? null;
+  const nextJobCursor = incomingJobCursor !== null
+    ? Math.max(existing.event_cursor ?? 0, incomingJobCursor)
+    : existing.event_cursor;
   const updatedItem = recomputeDerivedTelemetry({
     ...existing,
     state: snapshot.state,
@@ -670,12 +736,14 @@ export function mergeJobSnapshotIntoBatch(
     output_root: outputRoot,
     temp_root: tempRoot,
     requested_action: asNonEmptyString(snapshot.requested_action),
-    resume_eligible: typeof snapshot.resume_eligible === 'boolean' ? snapshot.resume_eligible : existing.resume_eligible,
+    resume_eligible: resumeEligible,
+    ...(nextJobCursor !== undefined ? { event_cursor: nextJobCursor } : {}),
     error: snapshot.error === undefined ? existing.error : snapshot.error,
     progress,
     parts: mergedParts,
     ready_part_paths: readyPartPaths,
     partial_output: partialOutput,
+    stopped_summary: stoppedSummary,
     total_frames_planned: parseTotalFramesFromSegmentPlan(snapshot.segment_plan) ?? existing.total_frames_planned ?? null,
     frame_samples: frameSamples,
     window_samples: windowSamples,
@@ -692,15 +760,25 @@ export function mergeJobSnapshotIntoBatch(
 
 /**
  * Apply a validated API v2 WebSocket event to its owning batch ONLY.
- * Returns the original map reference when the event is stale or unrelated,
- * guaranteeing strict sibling-batch isolation.
+ * Returns the original map reference when the event is stale, invalid, unparseable,
+ * or targets an unknown batch/job — guaranteeing strict sibling-batch isolation and
+ * cursor monotonicity without permanently skipping unapplied events.
  */
 export function applyApiV2EventToBatches(
   batchesById: Record<string, BatchSummaryView>,
   event: ApiV2EventEnvelope,
 ): Record<string, BatchSummaryView> {
-  const targetBatchId = event.batch_id
-    ?? asNonEmptyString(event.data.batch_id)
+  if (!isRecord(event.data)) return batchesById;
+  const data = event.data;
+
+  const seq = asSafePositiveInt(event.seq);
+  const batchSeq = asSafePositiveInt(event.batch_seq);
+  if (seq === null || batchSeq === null || seq !== batchSeq) {
+    return batchesById;
+  }
+
+  const targetBatchId = asNonEmptyString(event.batch_id)
+    ?? asNonEmptyString(data.batch_id)
     ?? (event.job_id ? findBatchIdForJob(batchesById, event.job_id) : null);
   if (!targetBatchId) return batchesById;
 
@@ -708,118 +786,114 @@ export function applyApiV2EventToBatches(
   if (!batch) return batchesById;
 
   const currentCursor = batch.event_cursor ?? 0;
-  if (event.seq > 0 && event.seq <= currentCursor) {
+  if (batchSeq <= currentCursor) {
     return batchesById;
   }
 
-  let nextBatch: BatchSummaryView = {
-    ...batch,
-    event_cursor: Math.max(currentCursor, event.seq),
-  };
+  let nextBatch: BatchSummaryView = batch;
+  let applied = false;
   const eventTs = parseTimestampMs(event.at);
-  const dataJobId = event.job_id ?? asNonEmptyString(event.data.job_id);
+  const dataJobId = asNonEmptyString(event.job_id) ?? asNonEmptyString(data.job_id);
+  const jobSeq = asSafePositiveInt(event.job_seq);
 
   switch (event.type) {
     case 'batch.snapshot': {
-      const nextState = asNonEmptyString(event.data.state) ?? batch.state;
-      const manifestItems = manifestItemsFromUnknown(event.data.manifest ?? event.data.items);
-      const nextItems = manifestItems.length > 0 ? mergeBatchItems(batch.items, manifestItems) : batch.items;
-      const rawCounts = isRecord(event.data.counts)
-        ? (event.data.counts as Record<string, number>)
+      const nextState = asNonEmptyString(data.state) ?? batch.state;
+      const manifestItems = manifestItemsFromUnknown(data.manifest ?? data.items);
+      const rawCounts = isRecord(data.counts)
+        ? (data.counts as Record<string, number>)
         : undefined;
+      if (!asNonEmptyString(data.state) && manifestItems.length === 0 && !rawCounts && !asNonEmptyString(data.batch_id)) {
+        break;
+      }
+      const nextItems = manifestItems.length > 0 ? mergeBatchItems(batch.items, manifestItems, nextState) : batch.items;
       const counts = countsFromItems(nextItems, rawCounts);
       nextBatch = {
-        ...nextBatch,
+        ...batch,
         state: nextState,
-        settings_revision: asSafeNonNegativeInt(event.data.settings_revision) ?? batch.settings_revision ?? null,
-        accepted_count: asSafeNonNegativeInt(event.data.accepted_count) ?? counts.accepted,
-        rejected_count: asSafeNonNegativeInt(event.data.rejected_count) ?? counts.rejected,
+        settings_revision: asSafeNonNegativeInt(data.settings_revision) ?? batch.settings_revision ?? null,
+        accepted_count: asSafeNonNegativeInt(data.accepted_count) ?? counts.accepted,
+        rejected_count: asSafeNonNegativeInt(data.rejected_count) ?? counts.rejected,
         items: nextItems,
       };
+      applied = true;
       break;
     }
 
     case 'batch.item': {
-      const input = asNonEmptyString(event.data.input);
-      const state = event.data.state;
+      const input = asNonEmptyString(data.input);
+      const state = data.state;
       if (input && isBatchItemState(state)) {
         const incoming: BatchItemView = {
           input,
           job_id: dataJobId,
           state,
-          error: parseApiV2Error(event.data.error),
-          output_path: asNonEmptyString(event.data.output_path),
+          error: parseApiV2Error(data.error),
+          output_path: asNonEmptyString(data.output_path),
         };
         const exists = batch.items.some((item) => (incoming.job_id && item.job_id === incoming.job_id) || item.input === incoming.input);
         nextBatch = {
-          ...nextBatch,
-          items: exists ? mergeBatchItems(batch.items, [incoming]) : [...batch.items, incoming],
+          ...batch,
+          items: exists ? mergeBatchItems(batch.items, [incoming], batch.state) : [...batch.items, incoming],
         };
+        applied = true;
       }
       break;
     }
 
     case 'job.snapshot': {
       const rawJobId = dataJobId;
-      const rawState = event.data.state;
+      const rawState = data.state;
       if (rawJobId && isBatchItemState(rawState)) {
-        nextBatch = mergeJobSnapshotIntoBatch(nextBatch, {
-          ...(event.data as Record<string, unknown>),
+        const existingItem = batch.items.find((item) => item.job_id === rawJobId);
+        if (!existingItem) break;
+        const incomingJobCursor = asSafeNonNegativeInt(data.event_cursor) ?? jobSeq;
+        if (existingItem.event_cursor !== undefined && incomingJobCursor !== null && incomingJobCursor < existingItem.event_cursor) {
+          break;
+        }
+        nextBatch = mergeJobSnapshotIntoBatch(batch, {
+          ...data,
           job_id: rawJobId,
           batch_id: targetBatchId,
           state: rawState,
+          ...(incomingJobCursor !== null ? { event_cursor: incomingJobCursor } : {}),
         });
+        applied = true;
       }
       break;
     }
 
     case 'job.state': {
-      if (dataJobId && isBatchItemState(event.data.state)) {
-        const nextState = event.data.state;
-        nextBatch = updateJobItem(nextBatch, dataJobId, (item) => {
+      if (dataJobId && isBatchItemState(data.state) && hasJobInBatch(batch, dataJobId)) {
+        const nextState = data.state;
+        nextBatch = updateJobItem(batch, dataJobId, (item) => {
           const resetSamples = nextState === 'paused' || nextState === 'stopped' || nextState === 'queued';
+          const nextStage = ITEM_STATE_STAGE_MAP[nextState] ?? item.stage ?? null;
+          const nextJobCursor = jobSeq !== null ? Math.max(item.event_cursor ?? 0, jobSeq) : item.event_cursor;
           return recomputeDerivedTelemetry({
             ...item,
             state: nextState,
+            stage: nextStage,
             requested_action: nextState === 'paused' || nextState === 'queued' || nextState === 'completed' || nextState === 'stopped'
               ? null
               : item.requested_action,
             output_path_verified: nextState === 'completed' && Boolean(item.output_path),
+            ...(nextJobCursor !== undefined ? { event_cursor: nextJobCursor } : {}),
             frame_samples: resetSamples ? [] : item.frame_samples,
             window_samples: resetSamples ? [] : item.window_samples,
             updated_at: event.at,
           });
         });
-      }
-      break;
-    }
-
-    case 'stage.changed': {
-      if (dataJobId && isStageKey(event.data.stage)) {
-        const stageKey = event.data.stage;
-        const stageState = asStageRunState(event.data.state);
-        nextBatch = updateJobItem(nextBatch, dataJobId, (item) => {
-          const prevStages = item.stages ?? [];
-          const hasStage = prevStages.some((entry) => entry.stage === stageKey);
-          const nextStages = hasStage
-            ? prevStages.map((entry) => entry.stage === stageKey ? { ...entry, state: stageState, reason: asNonEmptyString(event.data.reason) ?? entry.reason } : entry)
-            : [...prevStages, { stage: stageKey, attempt: 1, state: stageState, at: event.at, reason: asNonEmptyString(event.data.reason) }];
-          return recomputeDerivedTelemetry({
-            ...item,
-            stage: stageState === 'running' ? stageKey : item.stage,
-            stages: nextStages,
-            updated_at: event.at,
-          });
-        });
+        applied = true;
       }
       break;
     }
 
     case 'upscale.progress': {
-      const parsed = parseUpscaleProgressData(event.data);
+      const parsed = parseUpscaleProgressData(data);
       const jobId = dataJobId ?? parsed.job_id;
-      if (jobId) {
-        nextBatch = updateJobItem(nextBatch, jobId, (item) => {
+      if (jobId && hasJobInBatch(batch, jobId)) {
+        nextBatch = updateJobItem(batch, jobId, (item) => {
           const nextProgress: UpscaleProgressSnapshot = {
             job_id: jobId,
             model_id: parsed.model_id ?? item.progress?.model_id ?? null,
@@ -852,60 +926,73 @@ export function applyApiV2EventToBatches(
               });
             }
           }
+          const nextJobCursor = jobSeq !== null ? Math.max(item.event_cursor ?? 0, jobSeq) : item.event_cursor;
           return recomputeDerivedTelemetry({
             ...item,
             stage: item.stage ?? 'upscale',
             progress: nextProgress,
+            ...(nextJobCursor !== undefined ? { event_cursor: nextJobCursor } : {}),
             frame_samples: frameSamples,
             window_samples: windowSamples,
             updated_at: event.at,
           });
         });
+        applied = true;
       }
       break;
     }
 
     case 'upscale.profile': {
-      const parsed = parseUpscaleProfileData(event.data);
+      const parsed = parseUpscaleProfileData(data);
       const jobId = dataJobId ?? parsed.job_id;
-      if (jobId) {
-        nextBatch = updateJobItem(nextBatch, jobId, (item) => ({
-          ...item,
-          profile: {
-            model_id: parsed.model_id ?? item.profile?.model_id ?? null,
-            vram_bytes: parsed.vram_bytes ?? item.profile?.vram_bytes ?? null,
-            ram_bytes: parsed.ram_bytes ?? item.profile?.ram_bytes ?? null,
-            elapsed_seconds: parsed.elapsed_seconds ?? item.profile?.elapsed_seconds ?? null,
-            selected_device: parsed.selected_device ?? item.profile?.selected_device ?? null,
-            device_rationale: parsed.device_rationale ?? item.profile?.device_rationale ?? null,
-          },
-          updated_at: event.at,
-        }));
+      if (jobId && hasJobInBatch(batch, jobId)) {
+        nextBatch = updateJobItem(batch, jobId, (item) => {
+          const nextJobCursor = jobSeq !== null ? Math.max(item.event_cursor ?? 0, jobSeq) : item.event_cursor;
+          return {
+            ...item,
+            profile: {
+              model_id: parsed.model_id ?? item.profile?.model_id ?? null,
+              vram_bytes: parsed.vram_bytes ?? item.profile?.vram_bytes ?? null,
+              ram_bytes: parsed.ram_bytes ?? item.profile?.ram_bytes ?? null,
+              elapsed_seconds: parsed.elapsed_seconds ?? item.profile?.elapsed_seconds ?? null,
+              selected_device: parsed.selected_device ?? item.profile?.selected_device ?? null,
+              device_rationale: parsed.device_rationale ?? item.profile?.device_rationale ?? null,
+            },
+            ...(nextJobCursor !== undefined ? { event_cursor: nextJobCursor } : {}),
+            updated_at: event.at,
+          };
+        });
+        applied = true;
       }
       break;
     }
 
     case 'output_verification.result': {
-      const parsed = parseOutputVerificationData(event.data);
+      const parsed = parseOutputVerificationData(data);
       const jobId = dataJobId ?? parsed?.job_id ?? null;
-      if (parsed && jobId) {
-        nextBatch = updateJobItem(nextBatch, jobId, (item) => ({
-          ...item,
-          output_verification: {
-            verdict: parsed.verdict,
-            checks: parsed.checks,
-          },
-          updated_at: event.at,
-        }));
+      if (parsed && jobId && hasJobInBatch(batch, jobId)) {
+        nextBatch = updateJobItem(batch, jobId, (item) => {
+          const nextJobCursor = jobSeq !== null ? Math.max(item.event_cursor ?? 0, jobSeq) : item.event_cursor;
+          return {
+            ...item,
+            output_verification: {
+              verdict: parsed.verdict,
+              checks: parsed.checks,
+            },
+            ...(nextJobCursor !== undefined ? { event_cursor: nextJobCursor } : {}),
+            updated_at: event.at,
+          };
+        });
+        applied = true;
       }
       break;
     }
 
     case 'part.progress': {
-      const parsed = parsePartProgressData(event.data);
+      const parsed = parsePartProgressData(data);
       const jobId = dataJobId ?? parsed?.job_id ?? null;
-      if (parsed && jobId) {
-        nextBatch = updateJobItem(nextBatch, jobId, (item) => {
+      if (parsed && jobId && hasJobInBatch(batch, jobId)) {
+        nextBatch = updateJobItem(batch, jobId, (item) => {
           const prevParts = item.parts ?? [];
           const exists = prevParts.some((part) => part.part_id === parsed.part_id);
           const nextParts = exists
@@ -918,21 +1005,24 @@ export function applyApiV2EventToBatches(
                   }
                 : part)
             : prevParts;
+          const nextJobCursor = jobSeq !== null ? Math.max(item.event_cursor ?? 0, jobSeq) : item.event_cursor;
           return {
             ...item,
             parts: nextParts,
+            ...(nextJobCursor !== undefined ? { event_cursor: nextJobCursor } : {}),
             updated_at: event.at,
           };
         });
+        applied = true;
       }
       break;
     }
 
     case 'part.ready': {
-      const parsed = parsePartReadyData(event.data);
+      const parsed = parsePartReadyData(data);
       const jobId = dataJobId ?? parsed?.job_id ?? null;
-      if (parsed && jobId) {
-        nextBatch = updateJobItem(nextBatch, jobId, (item) => {
+      if (parsed && jobId && hasJobInBatch(batch, jobId)) {
+        nextBatch = updateJobItem(batch, jobId, (item) => {
           const partView: JobPartView = {
             part_id: parsed.part_id,
             job_id: jobId,
@@ -956,106 +1046,135 @@ export function applyApiV2EventToBatches(
           const nextPaths = nextParts
             .filter((part) => part.state === 'ready' || part.state === 'partial_ready')
             .map((part) => part.output_relpath);
+          const nextJobCursor = jobSeq !== null ? Math.max(item.event_cursor ?? 0, jobSeq) : item.event_cursor;
           return {
             ...item,
             parts: nextParts,
             ready_part_paths: nextPaths,
+            ...(nextJobCursor !== undefined ? { event_cursor: nextJobCursor } : {}),
             updated_at: event.at,
           };
         });
+        applied = true;
       }
       break;
     }
 
     case 'output.partial_ready': {
-      const parsed = parsePartialOutputReadyData(event.data);
+      const parsed = parsePartialOutputReadyData(data);
       const jobId = dataJobId ?? parsed?.job_id ?? null;
-      if (parsed && jobId) {
+      if (parsed && jobId && hasJobInBatch(batch, jobId)) {
         const verified = parsed.verification_verdict === 'pass' && parsed.playable !== false;
-        nextBatch = updateJobItem(nextBatch, jobId, (item) => ({
-          ...item,
-          partial_output: {
-            output_path: parsed.output_path,
-            included_part_ids: parsed.included_part_ids,
-            start_frame: parsed.start_frame,
-            end_frame: parsed.end_frame,
-            first_pts: parsed.first_pts,
-            last_pts: parsed.last_pts,
-            time_base_num: parsed.time_base_num,
-            time_base_den: parsed.time_base_den,
-            frame_count: parsed.frame_count,
-            verified,
-            verification_verdict: parsed.verification_verdict,
-            playable: parsed.playable,
-            source: 'event',
-          },
-          updated_at: event.at,
-        }));
+        nextBatch = updateJobItem(batch, jobId, (item) => {
+          const nextJobCursor = jobSeq !== null ? Math.max(item.event_cursor ?? 0, jobSeq) : item.event_cursor;
+          return {
+            ...item,
+            partial_output: {
+              output_path: parsed.output_path,
+              included_part_ids: parsed.included_part_ids,
+              start_frame: parsed.start_frame,
+              end_frame: parsed.end_frame,
+              first_pts: parsed.first_pts,
+              last_pts: parsed.last_pts,
+              time_base_num: parsed.time_base_num,
+              time_base_den: parsed.time_base_den,
+              frame_count: parsed.frame_count,
+              verified,
+              verification_verdict: parsed.verification_verdict,
+              playable: parsed.playable,
+              source: 'event',
+            },
+            ...(nextJobCursor !== undefined ? { event_cursor: nextJobCursor } : {}),
+            updated_at: event.at,
+          };
+        });
+        applied = true;
       }
       break;
     }
 
     case 'job.stopping': {
-      const parsed = parseJobStoppingData(event.data);
+      const parsed = parseJobStoppingData(data);
       const jobId = dataJobId ?? parsed.job_id;
-      if (jobId) {
-        nextBatch = updateJobItem(nextBatch, jobId, (item) => recomputeDerivedTelemetry({
-          ...item,
-          state: 'stopping',
-          requested_action: 'stop',
-          stopped_summary: {
-            ready_part_ids: item.stopped_summary?.ready_part_ids ?? [],
-            partial_ready_part_ids: item.stopped_summary?.partial_ready_part_ids ?? [],
-            partial_output_path: item.stopped_summary?.partial_output_path ?? null,
-            resume_eligible: item.resume_eligible ?? false,
-            assembly_error: item.stopped_summary?.assembly_error ?? null,
-            last_committed_frame: parsed.last_committed_frame,
-            last_committed_pts: parsed.last_committed_pts,
-            draining: parsed.draining,
-            server_completed_percent: null,
-          },
-          updated_at: event.at,
-        }));
+      if (jobId && hasJobInBatch(batch, jobId)) {
+        nextBatch = updateJobItem(batch, jobId, (item) => {
+          const nextJobCursor = jobSeq !== null ? Math.max(item.event_cursor ?? 0, jobSeq) : item.event_cursor;
+          return recomputeDerivedTelemetry({
+            ...item,
+            state: 'stopping',
+            requested_action: 'stop',
+            ...(nextJobCursor !== undefined ? { event_cursor: nextJobCursor } : {}),
+            stopped_summary: {
+              ready_part_ids: item.stopped_summary?.ready_part_ids ?? [],
+              partial_ready_part_ids: item.stopped_summary?.partial_ready_part_ids ?? [],
+              partial_output_path: item.stopped_summary?.partial_output_path ?? null,
+              resume_eligible: item.resume_eligible ?? null,
+              assembly_error: item.stopped_summary?.assembly_error ?? null,
+              last_committed_frame: parsed.last_committed_frame,
+              last_committed_pts: parsed.last_committed_pts,
+              draining: parsed.draining,
+              server_completed_percent: null,
+            },
+            updated_at: event.at,
+          });
+        });
+        applied = true;
       }
       break;
     }
 
     case 'job.stopped': {
-      const parsed = parseJobStoppedData(event.data);
+      const parsed = parseJobStoppedData(data);
       const jobId = dataJobId ?? parsed.job_id;
-      if (jobId) {
-        nextBatch = updateJobItem(nextBatch, jobId, (item) => recomputeDerivedTelemetry({
-          ...item,
-          state: 'stopped',
-          requested_action: null,
-          resume_eligible: parsed.resume_eligible,
-          frame_samples: [],
-          window_samples: [],
-          stopped_summary: {
-            ready_part_ids: parsed.ready_part_ids,
-            partial_ready_part_ids: parsed.partial_ready_part_ids,
-            partial_output_path: parsed.partial_output_path,
+      if (jobId && hasJobInBatch(batch, jobId)) {
+        nextBatch = updateJobItem(batch, jobId, (item) => {
+          const nextJobCursor = jobSeq !== null ? Math.max(item.event_cursor ?? 0, jobSeq) : item.event_cursor;
+          return recomputeDerivedTelemetry({
+            ...item,
+            state: 'stopped',
+            requested_action: null,
             resume_eligible: parsed.resume_eligible,
-            assembly_error: parsed.assembly_error,
-            last_committed_frame: item.stopped_summary?.last_committed_frame ?? null,
-            last_committed_pts: item.stopped_summary?.last_committed_pts ?? null,
-            draining: false,
-            // Only preserve server_completed_percent when frame totals actually exist (never show a fabricated 0%).
-            server_completed_percent: item.total_frames_planned !== null && item.total_frames_planned !== undefined && item.total_frames_planned > 0
-              ? parsed.completed_percent
-              : null,
-          },
-          updated_at: event.at,
-        }));
+            ...(nextJobCursor !== undefined ? { event_cursor: nextJobCursor } : {}),
+            frame_samples: [],
+            window_samples: [],
+            stopped_summary: {
+              ready_part_ids: parsed.ready_part_ids,
+              partial_ready_part_ids: parsed.partial_ready_part_ids,
+              partial_output_path: parsed.partial_output_path,
+              resume_eligible: parsed.resume_eligible,
+              assembly_error: parsed.assembly_error,
+              last_committed_frame: item.stopped_summary?.last_committed_frame ?? null,
+              last_committed_pts: item.stopped_summary?.last_committed_pts ?? null,
+              draining: false,
+              // Only preserve server_completed_percent when frame totals actually exist (never show a fabricated 0%).
+              server_completed_percent: item.total_frames_planned !== null && item.total_frames_planned !== undefined && item.total_frames_planned > 0
+                ? parsed.completed_percent
+                : null,
+            },
+            updated_at: event.at,
+          });
+        });
+        applied = true;
       }
       break;
     }
   }
 
+  if (!applied) {
+    return batchesById;
+  }
+
   return {
     ...batchesById,
-    [targetBatchId]: nextBatch,
+    [targetBatchId]: {
+      ...nextBatch,
+      event_cursor: Math.max(currentCursor, batchSeq),
+    },
   };
+}
+
+function hasJobInBatch(batch: BatchSummaryView, jobId: string): boolean {
+  return batch.items.some((item) => item.job_id === jobId);
 }
 
 function updateJobItem(
@@ -1084,13 +1203,16 @@ function findBatchIdForJob(
 }
 
 export function batchHasActiveWork(batch: BatchSummaryView): boolean {
-  if (!BATCH_NON_STOPPABLE_STATES.has(batch.state) && batch.state !== 'paused') {
-    return true;
-  }
   if (batch.state === 'stopping') return true;
-  return batch.items.some(
-    (item) => item.job_id !== null && !TERMINAL_ITEM_STATES.has(item.state) && item.state !== 'stopped' && item.state !== 'paused',
-  );
+  if (batch.items.length === 0) {
+    return !BATCH_NON_STOPPABLE_STATES.has(batch.state) && batch.state !== 'paused';
+  }
+  if (batch.state === 'queued' || batch.state === 'paused' || BATCH_NON_STOPPABLE_STATES.has(batch.state)) {
+    return batch.items.some(
+      (item) => item.job_id !== null && !TERMINAL_ITEM_STATES.has(item.state) && item.state !== 'stopped' && item.state !== 'paused',
+    );
+  }
+  return true;
 }
 
 export function formatCount(value: number | null | undefined): string {

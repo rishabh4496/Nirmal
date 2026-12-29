@@ -71,6 +71,31 @@ function StatusValue({ ready, children }: { ready: boolean; children: string }) 
   )
 }
 
+function redactTokenText(value: string, token: string): string {
+  return token.length === 0 ? value : value.split(token).join('[redacted]')
+}
+
+function redactUnknown(value: unknown, token: string): unknown {
+  if (typeof value === 'string') return redactTokenText(value, token)
+  if (Array.isArray(value)) return value.map((entry) => redactUnknown(entry, token))
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([key, entry]) => [key, redactUnknown(entry, token)]),
+    )
+  }
+  return value
+}
+
+function redactApiError(error: ApiV2Error, token: string | null | undefined): ApiV2Error {
+  if (!token) return error
+  return {
+    ...error,
+    code: redactTokenText(error.code, token),
+    message: redactTokenText(error.message, token),
+    ...(error.details === undefined ? {} : { details: redactUnknown(error.details, token) as Record<string, unknown> }),
+  }
+}
+
 export interface AppProps {
   /** Optional API v2 live events client matching the NIR-003/NIR-004 subscription contract. */
   apiV2EventsSubscriber?: ApiV2EventsSubscriber | null
@@ -126,8 +151,14 @@ export default function App({
 
   const apiV2ClientRef = useRef<UpscaleApiV2Client | null>(null)
   apiV2ClientRef.current = apiV2Client
+  const sessionTokenRef = useRef<string | null>(null)
+  sessionTokenRef.current = connection.sessionToken
   const batchesByIdRef = useRef<Record<string, BatchSummaryView>>({})
   batchesByIdRef.current = batchesById
+  const batchOrderRef = useRef<string[]>([])
+  batchOrderRef.current = batchOrder
+  const batchRequestSeqRef = useRef<Record<string, number>>({})
+  const batchAbortControllersRef = useRef<Record<string, AbortController>>({})
 
   const batches = useMemo<BatchSummaryView[]>(
     () => batchOrder.map((id) => batchesById[id]).filter((entry): entry is BatchSummaryView => entry !== undefined),
@@ -135,6 +166,29 @@ export default function App({
   )
   const batchIdsKey = useMemo(() => [...batchOrder].sort().join(','), [batchOrder])
   const hasActiveBatches = useMemo(() => batches.some(batchHasActiveWork), [batches])
+
+  const abortAllBatchRequests = useCallback(() => {
+    for (const controller of Object.values(batchAbortControllersRef.current)) {
+      controller.abort()
+    }
+    batchAbortControllersRef.current = {}
+    batchRequestSeqRef.current = {}
+  }, [])
+
+  const beginBatchRequest = useCallback((batchId: string): { token: number; signal: AbortSignal } => {
+    batchAbortControllersRef.current[batchId]?.abort()
+    const controller = new AbortController()
+    batchAbortControllersRef.current[batchId] = controller
+    const token = (batchRequestSeqRef.current[batchId] ?? 0) + 1
+    batchRequestSeqRef.current[batchId] = token
+    return { token, signal: controller.signal }
+  }, [])
+
+  const invalidateBatchRequests = useCallback((batchId: string) => {
+    batchAbortControllersRef.current[batchId]?.abort()
+    delete batchAbortControllersRef.current[batchId]
+    batchRequestSeqRef.current[batchId] = (batchRequestSeqRef.current[batchId] ?? 0) + 1
+  }, [])
 
   const setControlBusy = useCallback((id: string, busy: boolean) => {
     setPendingControlIds((current) => {
@@ -147,16 +201,23 @@ export default function App({
 
   const refreshBatchAndJobs = useCallback(async (client: UpscaleApiV2Client, batchId: string) => {
     if (apiV2ClientRef.current !== client) return
+    const { token, signal } = beginBatchRequest(batchId)
+    const isCurrent = () => (
+      !signal.aborted
+      && apiV2ClientRef.current === client
+      && batchRequestSeqRef.current[batchId] === token
+    )
     const batchResult = await client.getBatch(batchId)
-    if (apiV2ClientRef.current !== client) return
+    if (!isCurrent()) return
     if (!batchResult.ok) {
-      setUpscaleActionError(batchResult.error)
+      setUpscaleActionError(redactApiError(batchResult.error, sessionTokenRef.current))
       return
     }
-    setBatchesById((current) => ({
-      ...current,
-      [batchId]: mergeBatchSnapshot(current[batchId], batchResult.data),
-    }))
+    setBatchesById((current) => {
+      const existing = current[batchId]
+      const merged = mergeBatchSnapshot(existing, batchResult.data)
+      return merged === existing ? current : { ...current, [batchId]: merged }
+    })
     setBatchOrder((current) => (current.includes(batchId) ? current : [batchId, ...current]))
     const nextBatch = mergeBatchSnapshot(batchesByIdRef.current[batchId], batchResult.data)
     const jobIds = nextBatch.items
@@ -164,7 +225,7 @@ export default function App({
       .map((item) => item.job_id!)
     if (jobIds.length === 0) return
     const jobResults = await Promise.all(jobIds.map((jobId) => client.getJob(jobId)))
-    if (apiV2ClientRef.current !== client) return
+    if (!isCurrent()) return
     setBatchesById((current) => {
       const existing = current[batchId]
       if (!existing) return current
@@ -176,7 +237,7 @@ export default function App({
       }
       return updated === existing ? current : { ...current, [batchId]: updated }
     })
-  }, [])
+  }, [beginBatchRequest])
 
   // A probe result is only trusted for the client that produced it, so a reconnect never shows stale health.
   const currentProbe = apiV2Client !== null && apiV2Probe?.client === apiV2Client ? apiV2Probe : null
@@ -206,7 +267,8 @@ export default function App({
   }, [])
 
   useEffect(() => {
-    // Clear previous session batches whenever the loopback client/token changes.
+    // Clear previous session batches and abort in-flight requests whenever the loopback client/token changes.
+    abortAllBatchRequests()
     setBatchesById({})
     setBatchOrder([])
     setUpscaleActionError(null)
@@ -218,9 +280,11 @@ export default function App({
     })
     return () => {
       active = false
+      abortAllBatchRequests()
     }
-  }, [apiV2Client])
+  }, [abortAllBatchRequests, apiV2Client])
 
+  // WebSocket subscription effect: independent of `hasActiveBatches` so active/idle transitions never reconnect.
   useEffect(() => {
     if (!apiV2Client || batchIdsKey.length === 0) {
       setStreamStatus({
@@ -231,44 +295,57 @@ export default function App({
       })
       return
     }
+    if (!apiV2EventsSubscriber) return
 
     const activeBatchIds = batchIdsKey.split(',').filter(Boolean)
-
-    if (apiV2EventsSubscriber) {
-      const afterSeqByBatchId: Record<string, number> = {}
-      for (const batchId of activeBatchIds) {
-        afterSeqByBatchId[batchId] = batchesByIdRef.current[batchId]?.event_cursor ?? 0
-      }
-      setStreamStatus({
-        state: 'connecting',
-        message: `Subscribing to live events for ${activeBatchIds.length} batch${activeBatchIds.length === 1 ? '' : 'es'}…`,
-      })
-      const handle = apiV2EventsSubscriber.subscribeBatchEvents({
-        batchIds: activeBatchIds,
-        afterSeqByBatchId,
-        onEvent: (event) => {
-          setBatchesById((current) => applyApiV2EventToBatches(current, event))
-        },
-        onStateChange: (nextState, detail) => {
-          setStreamStatus({
-            state: nextState,
-            message: detail ?? (nextState === 'connected'
-              ? 'Receiving live API v2 batch and job events.'
+    const afterSeqByBatch: Record<string, number> = {}
+    for (const batchId of activeBatchIds) {
+      afterSeqByBatch[batchId] = batchesByIdRef.current[batchId]?.event_cursor ?? 0
+    }
+    setStreamStatus({
+      state: 'connecting',
+      message: `Subscribing to live events for ${activeBatchIds.length} batch${activeBatchIds.length === 1 ? '' : 'es'}…`,
+    })
+    const handle = apiV2EventsSubscriber.subscribeEvents({
+      batchIds: activeBatchIds,
+      afterSeqByBatch,
+      onEvent: (event) => {
+        setBatchesById((current) => applyApiV2EventToBatches(current, event))
+      },
+      onStatus: (nextState, detail) => {
+        const redactedDetail = sessionTokenRef.current ? redactTokenText(detail, sessionTokenRef.current) : detail
+        setStreamStatus({
+          state: nextState,
+          message: redactedDetail || (nextState === 'connected'
+            ? 'Receiving live API v2 batch and job events.'
+            : nextState === 'authenticating'
+              ? 'Authenticating API v2 event stream…'
               : nextState === 'reconnecting'
                 ? 'Live API v2 event stream interrupted; reconnecting…'
-                : nextState === 'error'
-                  ? 'API v2 event stream reported an error.'
+                : nextState === 'failed'
+                  ? 'API v2 event stream failed.'
                   : 'API v2 event stream closed.'),
-          })
-        },
-        onError: (error) => {
-          setUpscaleActionError(error)
-        },
-      })
-      return () => {
-        handle.close()
-      }
+        })
+      },
+      onError: (error) => {
+        setUpscaleActionError(redactApiError(error, sessionTokenRef.current))
+      },
+      onInvalidEvent: (info) => {
+        const reason = sessionTokenRef.current ? redactTokenText(info.reason, sessionTokenRef.current) : info.reason
+        setStreamStatus((current) => ({
+          state: current.state,
+          message: `Ignored invalid event${info.eventType ? ` (${info.eventType})` : ''}: ${reason}`,
+        }))
+      },
+    })
+    return () => {
+      handle.close()
     }
+  }, [apiV2Client, apiV2EventsSubscriber, batchIdsKey])
+
+  // HTTP snapshot polling fallback effect: only runs when no live WS subscriber is configured.
+  useEffect(() => {
+    if (apiV2EventsSubscriber || !apiV2Client || batchIdsKey.length === 0) return
 
     if (!hasActiveBatches) {
       setStreamStatus({
@@ -278,6 +355,7 @@ export default function App({
       return
     }
 
+    const activeBatchIds = batchIdsKey.split(',').filter(Boolean)
     setStreamStatus({
       state: 'polling',
       message: 'Event stream client pending integration (NIR-003); refreshing HTTP snapshots every 3s while work is active.',
@@ -475,13 +553,16 @@ export default function App({
         setUpscaleIntakeMessage(`Single job was not accepted: ${result.error.message}`)
         return
       }
-      const { batch_id, job_id, state, event_cursor } = result.data
+      const { batch_id, job_id, state } = result.data
+      // `result.data.event_cursor` from POST /api/v2/jobs is a per-job `job_seq`,
+      // whereas `BatchSummaryView.event_cursor` is strictly a per-batch `batch_seq` cursor.
+      // Seed at 0 so the batch snapshot / WS stream establishes the real batch_seq cursor.
       const placeholderBatch: BatchSummaryView = {
         batch_id,
         state,
         accepted_count: 1,
         rejected_count: 0,
-        event_cursor,
+        event_cursor: 0,
         output_root: outputSettings.output_root,
         temp_root: outputSettings.temp_root,
         mode: upscaleMode,
@@ -518,6 +599,7 @@ export default function App({
         return
       }
       if (apiV2ClientRef.current !== apiV2Client) return
+      invalidateBatchRequests(batchId)
       setBatchesById((current) => ({
         ...current,
         [batchId]: mergeBatchSnapshot(current[batchId], result.data),
@@ -530,7 +612,7 @@ export default function App({
 
   async function controlJob(jobId: string, action: 'pause' | 'resume' | 'stop') {
     if (!apiV2Client) return
-    const ownerBatchId = batchOrder.find((id) => batchesByIdRef.current[id]?.items.some((item) => item.job_id === jobId))
+    const ownerBatchId = batchOrderRef.current.find((id) => batchesByIdRef.current[id]?.items.some((item) => item.job_id === jobId))
     setControlBusy(jobId, true)
     setUpscaleActionError(null)
     try {
@@ -540,12 +622,13 @@ export default function App({
           ? await apiV2Client.resumeJob(jobId)
           : await apiV2Client.stopJob(jobId)
       if (!result.ok) {
-        setUpscaleActionError(result.error)
+        setUpscaleActionError(redactApiError(result.error, sessionTokenRef.current))
         return
       }
       if (apiV2ClientRef.current !== apiV2Client) return
       const targetBatchId = result.data.batch_id ?? ownerBatchId
       if (!targetBatchId) return
+      invalidateBatchRequests(targetBatchId)
       setBatchesById((current) => {
         const existing = current[targetBatchId]
         if (!existing) return current

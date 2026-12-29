@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   validateLocalOutputFilePath,
   validateVerifiedPartialOutput,
@@ -123,13 +123,28 @@ function VerifiedPathActions({
   onOpenOutputFile?: (validatedPath: string) => void | Promise<void>;
 }) {
   const [actionState, setActionState] = useState<PathActionState | null>(null);
+  const mountedRef = useRef(true);
+  const requestIdRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isVerifying = actionState?.status === 'verifying';
 
   const runVerify = async (openAfter: boolean) => {
+    const requestId = ++requestIdRef.current;
+    const isCurrent = () => mountedRef.current && requestIdRef.current === requestId;
     setActionState({ status: 'verifying', message: 'Validating local path…' });
     const result = await verifyLocalOutputBeforeOpen(path, {
       sourceInputPath,
-      allowedRoot,
+      allowedRoot: allowedRoot ?? null,
+      requireAllowedRoot: true,
     });
+    if (!isCurrent()) return;
     if (!result.valid) {
       setActionState({ status: 'blocked', message: result.reason });
       return;
@@ -137,12 +152,16 @@ function VerifiedPathActions({
     if (openAfter && onOpenOutputFile) {
       try {
         await onOpenOutputFile(result.normalizedPath);
-        setActionState({ status: 'valid', message: 'Validated and sent to desktop opener.' });
+        if (isCurrent()) {
+          setActionState({ status: 'valid', message: 'Validated and sent to desktop opener.' });
+        }
       } catch (error) {
-        setActionState({
-          status: 'blocked',
-          message: error instanceof Error ? error.message : 'Desktop file opener failed.',
-        });
+        if (isCurrent()) {
+          setActionState({
+            status: 'blocked',
+            message: error instanceof Error ? error.message : 'Desktop file opener failed.',
+          });
+        }
       }
       return;
     }
@@ -151,11 +170,17 @@ function VerifiedPathActions({
 
   const copyPath = async () => {
     if (!lexicalValid) return;
+    const requestId = ++requestIdRef.current;
+    const isCurrent = () => mountedRef.current && requestIdRef.current === requestId;
     try {
       await navigator.clipboard.writeText(path);
-      setActionState({ status: 'copied', message: 'Validated path copied to clipboard.' });
+      if (isCurrent()) {
+        setActionState({ status: 'copied', message: 'Validated path copied to clipboard.' });
+      }
     } catch {
-      setActionState({ status: 'blocked', message: 'Clipboard access was denied.' });
+      if (isCurrent()) {
+        setActionState({ status: 'blocked', message: 'Clipboard access was denied.' });
+      }
     }
   };
 
@@ -172,6 +197,7 @@ function VerifiedPathActions({
       <button
         className="nirmal-upscale-button nirmal-upscale-button-small"
         type="button"
+        disabled={isVerifying}
         onClick={() => void runVerify(false)}
         aria-label={`Verify ${label}`}
       >
@@ -181,6 +207,7 @@ function VerifiedPathActions({
         <button
           className="nirmal-upscale-button nirmal-upscale-button-small"
           type="button"
+          disabled={isVerifying}
           onClick={() => void runVerify(true)}
           aria-label={`Validate and open ${label}`}
         >
@@ -237,7 +264,7 @@ function ItemControls({
   if (!canResume && !canPause && !canStop) return null;
 
   return (
-    <div className="nirmal-upscale-row-actions" aria-label={`Controls for ${label}`}>
+    <div className="nirmal-upscale-row-actions" role="group" aria-label={`Controls for ${label}`}>
       {canResume ? (
         <button
           className="nirmal-upscale-button nirmal-upscale-button-small"
@@ -369,17 +396,30 @@ function ItemCard({
       ? 'Needs ≥3 samples (≥5s) & total'
       : 'Unavailable';
 
+  const confirmedOutputRoot = item.output_root ?? null;
   const partialValidation = item.partial_output
     ? validateVerifiedPartialOutput(item.partial_output, {
         sourceInputPath: item.input,
-        allowedRoot: item.output_root ?? undefined,
+        allowedRoot: confirmedOutputRoot,
+        requireAllowedRoot: true,
       })
     : null;
+  const isSnapshotOnlyPartial = Boolean(
+    item.partial_output
+    && item.partial_output.source === 'snapshot'
+    && item.partial_output.verification_verdict === null,
+  );
+  const partialRegionLabel = partialValidation?.valid
+    ? isSnapshotOnlyPartial
+      ? `Persisted partial output for ${label} (verdict details not in snapshot)`
+      : `Verified partial output for ${label}`
+    : `Unverified or blocked partial output for ${label}`;
 
   const finalOutputValidation = item.state === 'completed' && item.output_path
     ? validateLocalOutputFilePath(item.output_path, {
         sourceInputPath: item.input,
-        allowedRoot: item.output_root ?? undefined,
+        allowedRoot: confirmedOutputRoot,
+        requireAllowedRoot: true,
       })
     : null;
 
@@ -407,13 +447,13 @@ function ItemCard({
             {item.requested_action && (
               <span className="nirmal-v2-pending-action">Pending: {item.requested_action}</span>
             )}
-            {item.state === 'stopped' && item.resume_eligible && (
+            {item.state === 'stopped' && item.resume_eligible === true && (
               <span className="nirmal-v2-resume-pill">Checkpoint resumable</span>
             )}
           </div>
         </div>
         <div className="nirmal-v2-item-status-col">
-          <span className={stateClass} aria-label={`State: ${stateInfo.label}`}>
+          <span className={stateClass} role="status" aria-label={`State: ${stateInfo.label}`}>
             <span aria-hidden="true">{stateInfo.icon} </span>
             {stateInfo.label}
           </span>
@@ -485,7 +525,7 @@ function ItemCard({
             path={finalOutputValidation.valid ? finalOutputValidation.normalizedPath : item.output_path}
             label={`completed output for ${label}`}
             sourceInputPath={item.input}
-            allowedRoot={item.output_root ?? undefined}
+            allowedRoot={confirmedOutputRoot}
             lexicalValid={finalOutputValidation.valid}
             lexicalReason={finalOutputValidation.valid ? undefined : finalOutputValidation.reason}
             onOpenOutputFile={onOpenOutputFile}
@@ -497,10 +537,14 @@ function ItemCard({
         <div
           className={`nirmal-v2-output-box ${partialValidation.valid ? 'nirmal-v2-output-box-partial' : 'nirmal-v2-output-box-blocked'}`}
           role="region"
-          aria-label={`Verified partial output for ${label}`}
+          aria-label={partialRegionLabel}
         >
           <p className="nirmal-upscale-eyebrow">
-            {partialValidation.valid ? '✅ VERIFIED PARTIAL-READY OUTPUT' : '⚠️ UNVERIFIED PARTIAL OUTPUT'}
+            {!partialValidation.valid
+              ? '⚠️ UNVERIFIED PARTIAL OUTPUT'
+              : isSnapshotOnlyPartial
+                ? 'PARTIAL OUTPUT (persisted by backend; verdict details not in snapshot)'
+                : '✅ VERIFIED PARTIAL-READY OUTPUT'}
           </p>
           <code>{partialValidation.valid ? partialValidation.normalizedPath : item.partial_output.output_path}</code>
           <span className="nirmal-upscale-muted">
@@ -511,13 +555,14 @@ function ItemCard({
             {item.partial_output.included_part_ids.length > 0
               ? `${item.partial_output.included_part_ids.length} committed part(s) · `
               : ''}
-            verdict: {item.partial_output.verification_verdict ?? 'unreported'}
+            verdict: {item.partial_output.verification_verdict ?? (isSnapshotOnlyPartial ? 'unreported (snapshot-only)' : 'unreported')}
+            {' · '}playable: {item.partial_output.playable === null ? 'unreported' : item.partial_output.playable ? 'yes' : 'no'}
           </span>
           <VerifiedPathActions
             path={partialValidation.valid ? partialValidation.normalizedPath : item.partial_output.output_path}
             label={`partial output for ${label}`}
             sourceInputPath={item.input}
-            allowedRoot={item.output_root ?? undefined}
+            allowedRoot={confirmedOutputRoot}
             lexicalValid={partialValidation.valid}
             lexicalReason={partialValidation.valid ? undefined : partialValidation.reason}
             onOpenOutputFile={onOpenOutputFile}
@@ -538,7 +583,12 @@ function ItemCard({
                 <p className="nirmal-upscale-muted">
                   Ready parts: {item.stopped_summary.ready_part_ids.length}
                   {' · '}Partial-ready parts: {item.stopped_summary.partial_ready_part_ids.length}
-                  {' · '}Resume eligible: {item.stopped_summary.resume_eligible ? 'yes' : 'no'}
+                  {' · '}Resume eligible:{' '}
+                  {item.stopped_summary.resume_eligible === true
+                    ? 'yes'
+                    : item.stopped_summary.resume_eligible === false
+                      ? 'no'
+                      : 'unknown'}
                   {item.stopped_summary.server_completed_percent !== null
                     ? ` · Server-reported completed: ${item.stopped_summary.server_completed_percent}%`
                     : ''}
@@ -691,9 +741,9 @@ export function BatchQueuePanel({
                 ? 'Stream live'
                 : streamStatus.state === 'polling'
                   ? 'Snapshot refresh'
-                  : streamStatus.state === 'connecting' || streamStatus.state === 'reconnecting'
+                  : streamStatus.state === 'connecting' || streamStatus.state === 'authenticating' || streamStatus.state === 'reconnecting'
                     ? 'Stream connecting'
-                    : streamStatus.state === 'error'
+                    : streamStatus.state === 'error' || streamStatus.state === 'failed'
                       ? 'Stream error'
                       : streamStatus.state === 'unconfigured'
                         ? 'Stream client pending'
@@ -801,13 +851,14 @@ export function BatchQueuePanel({
                     : ''}
                 </p>
               </div>
-              <div className="nirmal-upscale-toolbar" aria-label={`Controls for batch ${currentBatch.batch_id}`}>
+              <div className="nirmal-upscale-toolbar" role="group" aria-label={`Controls for batch ${currentBatch.batch_id}`}>
                 {onRefreshBatch && (
                   <button
                     className="nirmal-upscale-button nirmal-upscale-button-small nirmal-upscale-button-secondary"
                     type="button"
                     disabled={batchBusy}
                     onClick={() => onRefreshBatch(currentBatch.batch_id)}
+                    aria-label={`Refresh batch ${currentBatch.batch_id}`}
                   >
                     Refresh
                   </button>
@@ -817,6 +868,7 @@ export function BatchQueuePanel({
                   type="button"
                   disabled={batchBusy || !onPauseBatch || BATCH_NON_PAUSEABLE_STATES.has(currentBatch.state)}
                   onClick={() => onPauseBatch?.(currentBatch.batch_id)}
+                  aria-label={`Pause batch ${currentBatch.batch_id}`}
                 >
                   <span aria-hidden="true">⏸️ </span>Pause
                 </button>
@@ -825,6 +877,7 @@ export function BatchQueuePanel({
                   type="button"
                   disabled={batchBusy || !onResumeBatch || !canResumeBatch}
                   onClick={() => onResumeBatch?.(currentBatch.batch_id)}
+                  aria-label={`Resume batch ${currentBatch.batch_id}`}
                 >
                   <span aria-hidden="true">▶️ </span>Resume
                 </button>
@@ -834,6 +887,7 @@ export function BatchQueuePanel({
                   disabled={batchBusy || !onStopBatch || BATCH_NON_STOPPABLE_STATES.has(currentBatch.state)}
                   title="Gracefully stop active jobs at a safe boundary and retain verified parts."
                   onClick={() => onStopBatch?.(currentBatch.batch_id)}
+                  aria-label={`Stop batch ${currentBatch.batch_id}`}
                 >
                   <span aria-hidden="true">⏹️ </span>Stop
                 </button>

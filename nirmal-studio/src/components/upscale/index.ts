@@ -59,19 +59,30 @@ export type {
   UpscaleSettings,
   VerificationVerdict,
 } from './types';
+import type {
+  ApiV2EventsSubscriber,
+  ApiV2InvalidEventInfo,
+  ApiV2StreamEventType,
+  ApiV2StreamSubscription,
+  ApiV2SubscribeEventsParams,
+  ApiV2SubscriptionState,
+  ApiV2EventEnvelope,
+} from './v2StreamContract';
 export {
+  API_V2_PERSISTED_EVENT_TYPES,
   API_V2_STREAM_CONTRACT_NAME,
   API_V2_STREAM_CONTRACT_VERSION,
   parseApiV2EventEnvelope,
 } from './v2StreamContract';
 export type {
-  ApiV2BatchEventsSubscriptionParams,
   ApiV2EventEnvelope,
   ApiV2EventsSubscriber,
+  ApiV2InvalidEventInfo,
   ApiV2StreamEventType,
   ApiV2StreamSubscription,
+  ApiV2SubscribeEventsParams,
   ApiV2SubscriptionState,
-} from './v2StreamContract';
+};
 export {
   applyApiV2EventToBatches,
   batchHasActiveWork,
