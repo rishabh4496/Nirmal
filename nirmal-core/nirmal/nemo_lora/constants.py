@@ -1,6 +1,12 @@
 """Documented NVIDIA NeMo RL constants and separation metadata.
 
-Sources checked for this module (mirroring ``docs/lora_optional_modules.md``):
+These values mirror NVIDIA's public NeMo RL documentation (see
+``docs/nemo_lora.md`` for the verification boundary). No NeMo RL package or
+container is installed in this repository's environment, so entrypoints, config
+paths, and Hydra keys are NOT verified against an installed package. Only the
+``nvidia-smi`` and ``uv run`` invocations are checked against installed ``--help``.
+
+Documentation sources (mirroring ``docs/lora_optional_modules.md``):
 - LoRA guide: https://docs.nvidia.com/nemo/rl/guides/lora
 - Model support: https://docs.nvidia.com/nemo/rl/about/model-support
 - Installation prerequisites: https://docs.nvidia.com/nemo/rl/about/installation

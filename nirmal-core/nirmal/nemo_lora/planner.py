@@ -207,11 +207,19 @@ def build_nemo_rl_plan(
     docker_parts.extend(inner_argv)
     docker_argv = assert_safe_argv(docker_parts)
 
+    # A plan is executable only when the Docker/WSL/NVIDIA runtime AND the exact
+    # requested image are present. The probe deliberately keeps ``container_ready``
+    # (runtime-only) separate from image presence, so the image must be gated here;
+    # otherwise a plan would report can_execute_locally=True for an image that is
+    # not cached and no blocker would explain why.
     blockers = list(report.blockers)
-    if report.container_ready and report.nemo_rl_image.state == "unavailable":
-        warnings.append(
-            f"Image '{request.container_image}' is not cached locally yet; docker run would fail unless pulled first."
+    image_ready = report.nemo_rl_image.available
+    if report.container_ready and not image_ready:
+        blockers.append(
+            report.nemo_rl_image.reason
+            or f"Container image '{request.container_image}' is not present locally; pull it before running."
         )
+    can_execute = report.container_ready and image_ready
 
     digest_payload: dict[str, object] = {
         "workflow": request.workflow.value,
@@ -240,7 +248,7 @@ def build_nemo_rl_plan(
         overrides=tuple(overrides),
         inner_argv=inner_argv,
         docker_argv=docker_argv,
-        can_execute_locally=report.container_ready,
+        can_execute_locally=can_execute,
         execution_blockers=tuple(blockers),
         warnings=tuple(warnings),
         plan_sha256=_plan_digest(digest_payload),

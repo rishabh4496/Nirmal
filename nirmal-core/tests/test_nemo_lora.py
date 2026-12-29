@@ -243,6 +243,30 @@ def test_rejects_video_models_and_unsafe_model_ids(bad_model: str) -> None:
         validate_model_id(bad_model)
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "relative/adapter",
+        "\\\\server\\share\\adapter",
+        "/adapters/../etc/adapter",
+        "/adapters/x;rm -rf",
+        "C:\\",
+    ],
+)
+def test_adapter_record_rejects_unsafe_adapter_paths(bad_path: str) -> None:
+    # Field validators raise ValidationFailure (not ValueError), so pydantic does not wrap it.
+    with pytest.raises((ValidationError, ValidationFailure)):
+        NeMoAdapterRecord(
+            base_model_id="Qwen/Qwen2.5-1.5B",
+            workflow=NeMoWorkflow.SFT,
+            backend=NeMoBackend.AUTOMODEL,
+            lora_config_prefix="policy.automodel_cfg.lora_cfg",
+            adapter_path=bad_path,
+            sha256="a" * 64,
+            license_id="Apache-2.0",
+        )
+
+
 def test_adapter_record_enforces_separation_and_backend_prefix() -> None:
     rec = NeMoAdapterRecord(
         base_model_id="Qwen/Qwen2.5-1.5B",
@@ -536,6 +560,27 @@ def test_linux_probe_detects_ready_runtime_and_missing_image() -> None:
     missing_img = _ready_linux_report(image_present=False)
     assert missing_img.container_ready is True
     assert missing_img.nemo_rl_image.available is False
+
+
+def test_plan_is_not_executable_when_runtime_ready_but_image_missing() -> None:
+    req = NeMoRunRequest(
+        workflow=NeMoWorkflow.SFT,
+        backend=NeMoBackend.AUTOMODEL,
+        model_id="Qwen/Qwen2.5-1.5B",
+    )
+    missing_img_report = _ready_linux_report(image_present=False)
+    assert missing_img_report.container_ready is True
+
+    plan = build_nemo_rl_plan(req, prerequisites=missing_img_report)
+    assert plan.can_execute_locally is False
+    assert any("not present locally" in item for item in plan.execution_blockers)
+    with pytest.raises(PrerequisiteUnavailableError, match="not present locally"):
+        prepare_nemo_rl_run(req, prerequisites=missing_img_report, require_ready=True)
+
+    ready_plan = build_nemo_rl_plan(req, prerequisites=_ready_linux_report(image_present=True))
+    assert ready_plan.can_execute_locally is True
+    assert ready_plan.execution_blockers == ()
+    assert not any("cached locally" in item for item in ready_plan.warnings)
 
 
 def test_runner_refuses_when_prerequisites_missing_or_image_absent() -> None:

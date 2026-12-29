@@ -344,6 +344,13 @@ class NeMoAdapterRecord(_StrictModel):
     def _validate_base_model(cls, value: str) -> str:
         return validate_model_id(value)
 
+    @field_validator("adapter_path")
+    @classmethod
+    def _validate_adapter_path(cls, value: str) -> str:
+        # Host-side metadata path: must be an absolute local path with no UNC/share,
+        # traversal, or shell metacharacters, matching the mount-source policy.
+        return validate_host_path(value, label="adapter_path")
+
     @field_validator("sha256")
     @classmethod
     def _validate_digest(cls, value: str) -> str:

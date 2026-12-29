@@ -19,19 +19,41 @@ adapters.
   through `JobSettings.lora_paths`.
 - **Adapter metadata tag:** `NeMoAdapterRecord` sets
   `adapter_family="nemo_rl_llm_vlm_lora"` and `is_video_adapter=False`, requires
-  a 64-hex SHA-256 digest and license ID, and enforces the backend-matching LoRA
-  config prefix.
+  a 64-hex SHA-256 digest and license ID, requires `adapter_path` to be an
+  absolute local host path (no UNC, traversal, or shell metacharacters), and
+  enforces the backend-matching LoRA config prefix.
 - **NeMo Framework QLoRA is distinct and unavailable:**
   `describe_qlora_status()` returns `available=False` and points to the separate
   [NeMo Framework QLoRA guide](https://docs.nvidia.com/nemo-framework/user-guide/24.12/sft_peft/qlora.html).
   Any request or override referencing `qlora`, `quantization`, `bitsandbytes`,
   `bnb_`, `load_in_4bit`, `load_in_8bit`, `nf4`, or `4bit` is rejected.
-- **No live run verified on this Windows host:** At implementation time,
-  `docker` is missing from `PATH` and `wsl.exe --status` reports that WSL is not
-  installed. `probe_nemo_prerequisites()` truthfully reports `container_ready=False`
+- **No live run verified on this Windows host:** Observed 2026-12-29 on the
+  development host: `docker` is missing from `PATH`, `wsl.exe --status` reports
+  that WSL is not installed, and `nvidia-smi` detects one NVIDIA GeForce RTX 4070
+  (12 GB). `probe_nemo_prerequisites()` truthfully reports `container_ready=False`
   with actionable blockers, and `run_nemo_rl_plan()` raises
   `PrerequisiteUnavailableError` instead of fabricating a training run.
   `local_training_verified` and `live_execution_verified_in_repo` remain `False`.
+- **Execution gate (runtime and image):** `container_ready` reports only the
+  Docker/WSL/NVIDIA runtime. A plan's `can_execute_locally` is `True` only when
+  that runtime is ready *and* the exact requested image is present locally. When
+  the image is absent, the plan lists `execution_blockers` naming it (for example
+  "... is not present locally; pull it before running"), and
+  `prepare_nemo_rl_run(require_ready=True)` raises.
+- **Verification boundary (what is and is not checked):**
+
+  | Item | Status | Evidence |
+  | --- | --- | --- |
+  | `nvidia-smi --query-gpu=uuid,name,memory.total,memory.free` and `--format=csv,noheader,nounits` | Verified against installed `nvidia-smi --help` / `--help-query-gpu` output | Host help text lists these fields and format options |
+  | `uv run [COMMAND]` (inner argv prefix `uv run python <entrypoint>`) | Verified against installed `uv run --help` | `uv 0.14.0` help shows `run [OPTIONS] [COMMAND]` |
+  | `wsl.exe --status` "not installed" detection | Observed | Live probe output on this host |
+  | `docker run` flags (`--runtime=nvidia`, `--gpus all`, `--mount`, `--shm-size`, `--ulimit`, `--name`, `-e NAME`), `docker version/info/image inspect` output formats | **Not verified** | Docker is not installed on the host; no `docker --help` available |
+  | NeMo RL entrypoints (`examples/run_sft.py`, `run_dpo.py`, `run_grpo.py`), YAML config paths, and `policy.*_cfg` Hydra keys | **Not verified** | No NeMo RL package or container is installed here; values follow NVIDIA's public NeMo RL documentation and are not checked against an installed package |
+  | NeMo Framework QLoRA | Out of scope (unavailable) | Separate workflow; rejected by validation |
+
+  Until a Linux GPU host with Docker, the NVIDIA runtime, and a pinned NeMo RL
+  image is available and these rows are checked there, the module must be treated
+  as a plan/preflight boundary only.
 - **API / Studio status and execution routes:** The authenticated core API exposes
   `GET /api/v1/lora/modules`, `POST /api/v1/nemo-lora/plan`,
   `POST /api/v1/nemo-lora/runs`, `GET /api/v1/nemo-lora/runs/{run_id}`, and
@@ -110,7 +132,8 @@ request = NeMoRunRequest(
     ),
 )
 
-# Returns a plan with execution_blockers when Docker/WSL/NVIDIA runtime is absent.
+# Returns a plan with execution_blockers when the Docker/WSL/NVIDIA runtime or the
+# requested image is absent (can_execute_locally is True only when both are present).
 plan = prepare_nemo_rl_run(request, require_ready=False)
 
 # On a configured Linux GPU Docker host with the image pulled locally:
