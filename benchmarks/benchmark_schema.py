@@ -32,7 +32,7 @@ MEASURED_STAGES = ("stage1_scan", "stage2_restore", "stage3_verify", "stage4_ass
 APPLICATIONS = ("nirmal", "kukkiri", "comparison")
 
 RECORD_STATUSES = ("measured", "not_run")
-EXECUTION_STATES = ("measured", "gated", "skipped")
+EXECUTION_STATES = ("measured", "ready", "gated", "skipped")
 
 RECORD_KEYS = (
     "schema_version",
@@ -713,8 +713,8 @@ def validate_record(record: Any) -> dict[str, Any]:
     _validate_string_list(obj["prerequisites"], "record.prerequisites")
 
     if obj["status"] == "not_run":
-        if obj["execution_state"] not in ("gated", "skipped"):
-            _fail("record.execution_state", "not_run records must be gated or skipped")
+        if obj["execution_state"] not in ("ready", "gated", "skipped"):
+            _fail("record.execution_state", "not_run records must be ready, gated, or skipped")
         if not obj["prerequisites"]:
             _fail("record.prerequisites", "not_run records require explicit prerequisites")
         if obj["command"] != []:
@@ -751,6 +751,31 @@ def validate_record(record: Any) -> dict[str, Any]:
         _fail("record.artifacts", "measured records require at least one input artifact")
     if roles.count("result") != 1:
         _fail("record.artifacts", "measured records require exactly one result artifact")
+
+    # Imported lazily because benchmark_cases uses this module to build plans.
+    # Keeping the canonical guard here also rejects forged JSON records that
+    # bypass the CLI's earlier, friendlier measurement check.
+    try:
+        from benchmark_cases import get_case
+    except ModuleNotFoundError as exc:
+        if exc.name != "benchmark_cases":
+            raise
+        from .benchmark_cases import get_case
+    try:
+        canonical_case = get_case(obj["case_id"])
+    except KeyError:
+        canonical_case = None
+    if canonical_case is not None:
+        if canonical_case.execution_state != "ready":
+            _fail(
+                "record.case_id",
+                f"canonical case is {canonical_case.execution_state}; only ready canonical cases may be measured",
+            )
+        if canonical_case.requires_model_artifact and "model" not in roles:
+            _fail(
+                "record.artifacts",
+                "ready model-dependent canonical cases require at least one model artifact",
+            )
 
     _validate_hardware(obj["hardware"], "record.hardware")
     _validate_runtime(obj["runtime"], "record.runtime")
@@ -1315,7 +1340,7 @@ def build_not_run_record(
     generated_at: str | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build and validate an explicit NOT RUN record."""
+    """Build and validate an explicit not-run record for a ready/gated/skipped case."""
 
     record: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,

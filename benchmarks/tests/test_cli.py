@@ -8,9 +8,10 @@ import sys
 
 import pytest
 
+import benchmark_cases
 import benchmark_schema as schema
 import run_benchmark
-from benchmark_cases import CANONICAL_CASES, build_plan
+from benchmark_cases import CANONICAL_CASES, BenchmarkCase, build_plan, get_case
 from benchmark_schema import validate_plan, validate_record
 
 
@@ -90,7 +91,7 @@ def _measure_argv(
     out_name: str = "record.json",
     result_name: str = "stage1.result.json",
     output_name: str = "stage1.output.bin",
-    case_id: str = "test.stage1.measure",
+    case_id: str = "test-fixture.stage1.measure",
     application: str | None = None,
     extra: list[str] | None = None,
 ) -> list[str]:
@@ -246,7 +247,7 @@ def test_measure_end_to_end_publishes_valid_record(
     assert run_benchmark.main(argv) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["status"] == "measured"
-    assert summary["case_id"] == "test.stage1.measure"
+    assert summary["case_id"] == "test-fixture.stage1.measure"
     assert summary["stage"] == "stage1_scan"
     assert summary["application"] == "nirmal"
     assert summary["source_frames"] == 24
@@ -258,6 +259,7 @@ def test_measure_end_to_end_publishes_valid_record(
     record = json.loads(record_path.read_text(encoding="utf-8"))
     validate_record(record)
     assert record["run_id"].startswith("run-")
+    assert record["case_id"].startswith("test-fixture.")
     assert record["command"][0] == sys.executable
     assert "measure" not in record["command"]
     assert record["runtime"]["source"] == "stage_payload"
@@ -281,6 +283,11 @@ def test_measure_end_to_end_publishes_valid_record(
     assert record["quality"]["status"] == "not_applicable"
     assert record["memory"]["peak_vram"]["value"] is None
     assert record["memory"]["peak_vram"]["reason"]
+
+    forged_canonical = dict(record)
+    forged_canonical["case_id"] = "nirmal.stage1.scan.representative"
+    with pytest.raises(schema.BenchmarkValidationError, match="canonical case is gated"):
+        validate_record(forged_canonical)
 
     assert run_benchmark.main(["validate", str(record_path)]) == 0
     assert json.loads(capsys.readouterr().out)["valid"] is True
@@ -319,6 +326,117 @@ def test_measure_dry_run_does_not_execute_command(
     assert summary["result_json_path"] == str((output_dir / "stage-result.json").resolve())
     assert summary["record_path"] == str((output_dir / "benchmark-record.json").resolve())
     assert not output_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "nirmal.stage1.scan.representative",
+        "nirmal.stage1.scan.ts-zero-frames",
+    ],
+)
+def test_canonical_gated_or_skipped_case_cannot_publish_measured_record(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    case_id: str,
+) -> None:
+    script = _write_fixture_command(tmp_path)
+    argv = _measure_argv(tmp_path, script, case_id=case_id)
+    assert run_benchmark.main(argv) == 2
+    error = capsys.readouterr().err
+    assert "only a ready canonical case can produce a measured record" in error
+    assert not (tmp_path / "record.json").exists()
+    assert not (tmp_path / "stage1.result.json").exists()
+    assert not (tmp_path / "stage1.output.bin").exists()
+
+    dry_argv = _measure_argv(
+        tmp_path,
+        script,
+        case_id=case_id,
+        out_name="dry-record.json",
+        result_name="dry-result.json",
+        output_name="dry-output.bin",
+        extra=["--dry-run"],
+    )
+    assert run_benchmark.main(dry_argv) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["dry_run"] is True
+    assert summary["execution"] == "not_started"
+    assert not (tmp_path / "dry-record.json").exists()
+
+
+def test_ready_model_dependent_case_requires_model_artifact_provenance(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = _write_fixture_command(tmp_path)
+    case = get_case("nirmal.stage1.scan.representative")
+    ready_case = BenchmarkCase(
+        case_id="test-fixture.ready-model-dependent.stage1",
+        title="Synthetic ready model-dependent test case",
+        stage=case.stage,
+        application=case.application,
+        execution_state="ready",
+        prerequisites=case.prerequisites,
+        notes=case.notes,
+        requires_model_artifact=True,
+    )
+    canonical_ready_case = BenchmarkCase(
+        case_id=case.case_id,
+        title=case.title,
+        stage=case.stage,
+        application=case.application,
+        execution_state="ready",
+        prerequisites=case.prerequisites,
+        notes=case.notes,
+        requires_model_artifact=True,
+    )
+    monkeypatch.setitem(benchmark_cases._BY_ID, canonical_ready_case.case_id, canonical_ready_case)
+    monkeypatch.setitem(benchmark_cases._BY_ID, ready_case.case_id, ready_case)
+
+    argv = _measure_argv(tmp_path, script, case_id=canonical_ready_case.case_id)
+    assert run_benchmark.main(argv) == 2
+    assert "requires at least one --model-artifact" in capsys.readouterr().err
+    assert not (tmp_path / "record.json").exists()
+
+    empty_model = tmp_path / "empty-model-fixture.bin"
+    empty_model.write_bytes(b"")
+    argv = _measure_argv(
+        tmp_path,
+        script,
+        case_id=canonical_ready_case.case_id,
+        out_name="empty-model-record.json",
+        result_name="empty-model-result.json",
+        output_name="empty-model-output.bin",
+        extra=["--model-artifact", str(empty_model)],
+    )
+    assert run_benchmark.main(argv) == 2
+    assert "requires a non-empty model artifact file" in capsys.readouterr().err
+    assert not (tmp_path / "empty-model-record.json").exists()
+
+    model = tmp_path / "model-fixture.bin"
+    model.write_bytes(b"test model artifact fixture")
+    argv = _measure_argv(
+        tmp_path,
+        script,
+        case_id=ready_case.case_id,
+        extra=["--model-artifact", str(model), "--note", "Synthetic test fixture only."],
+    )
+    assert run_benchmark.main(argv) == 0
+    capsys.readouterr()
+    record = json.loads((tmp_path / "record.json").read_text(encoding="utf-8"))
+    validate_record(record)
+    model_record = next(artifact for artifact in record["artifacts"] if artifact["role"] == "model")
+    assert model_record["path"] == str(model.resolve())
+    assert model_record["size_bytes"] == len(b"test model artifact fixture")
+    assert record["disk_footprint"]["model_bytes"] == len(b"test model artifact fixture")
+
+    record["case_id"] = canonical_ready_case.case_id
+    record["artifacts"] = [artifact for artifact in record["artifacts"] if artifact["role"] != "model"]
+    record["disk_footprint"]["model_bytes"] = 0
+    with pytest.raises(schema.BenchmarkValidationError, match="require at least one model artifact"):
+        validate_record(record)
 
 
 def test_measure_samples_user_supplied_temp_directory(
@@ -653,7 +771,7 @@ def test_measure_rejects_missing_or_mismatched_metadata_and_comparison(
     no_input_argv = [
         "measure",
         "--case",
-        "test.stage1.measure",
+        "test-fixture.stage1.measure",
         "--stage",
         "stage1_scan",
         "--result-json",
@@ -674,7 +792,7 @@ def test_measure_rejects_missing_or_mismatched_metadata_and_comparison(
     no_command_argv = [
         "measure",
         "--case",
-        "test.stage1.measure",
+        "test-fixture.stage1.measure",
         "--stage",
         "stage1_scan",
         "--input",
@@ -712,7 +830,7 @@ def test_render_plan_and_measured_record_without_invented_comparison(
     assert "### `comparison.nirmal-vs-kukkiri.representative`" in markdown
     assert "— GATED" in markdown
     assert "Verified selectable restoration and upscaling artifacts" in markdown
-    assert "| `test.stage1.measure` | stage1_scan | nirmal | MEASURED |" in markdown
+    assert "| `test-fixture.stage1.measure` | stage1_scan | nirmal | MEASURED |" in markdown
     assert f"{record['timing']['wall_seconds']:.6f}" in markdown
     assert str(record["artifacts"][0]["sha256"]) in markdown
     assert "Peak VRAM: unavailable" in markdown

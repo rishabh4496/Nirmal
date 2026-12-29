@@ -528,6 +528,10 @@ def test_not_run_record_and_plan_rules() -> None:
     for key in schema.MEASURED_ONLY_KEYS:
         assert record[key] is None
 
+    ready = copy.deepcopy(record)
+    ready["execution_state"] = "ready"
+    validate_record(ready)
+
     with pytest.raises(BenchmarkValidationError, match="prerequisites"):
         build_not_run_record(
             case_id="test.empty",
@@ -609,6 +613,7 @@ def test_schema_json_matches_python_schema() -> None:
     not_run_then = defs["record"]["allOf"][0]["then"]["properties"]
     assert set(not_run_then) - {"command", "prerequisites", "execution_state"} == set(schema.MEASURED_ONLY_KEYS)
     assert defs["record"]["properties"]["execution_state"]["enum"] == list(schema.EXECUTION_STATES)
+    assert "ready" in defs["record"]["allOf"][0]["then"]["properties"]["execution_state"]["enum"]
     assert set(defs["diskFootprint"]["required"]) == {
         "input_bytes", "model_bytes", "output_bytes", "total_bytes", "peak_temp_dir", "method"
     }

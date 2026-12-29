@@ -28,7 +28,7 @@ import sys
 import tempfile
 import uuid
 
-from benchmark_cases import build_plan, get_case
+from benchmark_cases import BenchmarkCase, build_plan, get_case
 from benchmark_measure import (
     BenchmarkMeasurementError,
     build_disk_footprint,
@@ -170,7 +170,9 @@ def _strip_command_prefix(parts: list[str]) -> list[str]:
     return list(parts)
 
 
-def _resolve_measure_metadata(args: argparse.Namespace) -> tuple[str, str, str, str]:
+def _resolve_measure_metadata(
+    args: argparse.Namespace,
+) -> tuple[str, str, str, str, BenchmarkCase | None]:
     try:
         case = get_case(args.case)
     except KeyError:
@@ -203,7 +205,7 @@ def _resolve_measure_metadata(args: argparse.Namespace) -> tuple[str, str, str, 
         raise ValueError(
             f"stage {stage!r} has no measured schema v1 result contract; leave it NOT RUN"
         )
-    return args.case, title, stage, application
+    return args.case, title, stage, application, case
 
 
 def _run_plan(args: argparse.Namespace) -> int:
@@ -229,7 +231,7 @@ def _run_plan(args: argparse.Namespace) -> int:
 
 
 def _run_measure(args: argparse.Namespace) -> int:
-    case_id, title, stage, application = _resolve_measure_metadata(args)
+    case_id, title, stage, application, case = _resolve_measure_metadata(args)
     command = _strip_command_prefix(args.command)
     if not command:
         raise ValueError("--command requires a benchmark command after --")
@@ -241,6 +243,22 @@ def _run_measure(args: argparse.Namespace) -> int:
         raise ValueError("--sample-interval-seconds must be a positive finite number")
     if not args.input:
         raise ValueError("measure requires at least one --input artifact")
+    if case is not None and not args.dry_run:
+        if case.execution_state in ("gated", "skipped"):
+            raise ValueError(
+                f"canonical case {case_id!r} is {case.execution_state}; "
+                "only a ready canonical case can produce a measured record"
+            )
+        if case.execution_state != "ready":
+            raise ValueError(
+                f"canonical case {case_id!r} has invalid measurement state "
+                f"{case.execution_state!r}; expected 'ready'"
+            )
+        if case.requires_model_artifact and not args.model_artifact:
+            raise ValueError(
+                f"ready model-dependent canonical case {case_id!r} requires "
+                "at least one --model-artifact"
+            )
 
     output_dir: Path | None = None
     if args.output_dir is not None:
@@ -271,6 +289,15 @@ def _run_measure(args: argparse.Namespace) -> int:
     entries.extend(("model", path) for path in args.model_artifact)
     entries.extend(("model_metadata", path) for path in args.metadata_artifact)
     pending = hash_input_artifacts(entries)
+    if (
+        case is not None
+        and not args.dry_run
+        and case.requires_model_artifact
+        and not any(item.role == "model" and item.identity["size_bytes"] > 0 for item in pending)
+    ):
+        raise ValueError(
+            f"ready model-dependent canonical case {case_id!r} requires a non-empty model artifact file"
+        )
     protected_inputs = [item.path for item in pending]
 
     raw_out = Path(out_arg).expanduser().resolve(strict=False)

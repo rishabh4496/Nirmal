@@ -1,6 +1,6 @@
 # Nirmal benchmark harness
 
-The unified CLI defines canonical Stage 1–4, upscaler, Kukkiri, and comparison cases. It records a measured row only after a real command exits successfully, emits a stage result payload, and supplies input/model/output artifact provenance. Measured records include wrapper wall time, frames and throughput, host and GPU probes, peak process RAM, best-effort per-process VRAM, peak size under an optional temporary directory, quality values reported by Stage 3 or the upscaler, and SHA-256 identities.
+The unified CLI defines canonical Stage 1–4, upscaler, Kukkiri, and comparison cases. A canonical case can be measured only after its state is changed to `ready`; gated and skipped canonical cases cannot produce measured records, even if a command emits a valid result payload. A ready model-dependent case must include at least one hashed, non-empty `--model-artifact`. Measured records include wrapper wall time, frames and throughput, host and GPU probes, peak process RAM, best-effort per-process VRAM, peak size under an optional temporary directory, quality values reported by Stage 3 or the upscaler, and SHA-256 identities.
 
 ## Plan and dry run
 
@@ -10,11 +10,11 @@ Write the case matrix to a user-chosen directory:
 F:/Nirmal/nirmal-core/.venv/Scripts/python.exe benchmarks/run_benchmark.py --dry-run --output-dir D:/NirmalBenchmarks/run-001
 ```
 
-The output is `benchmark-plan.json`. Each case is explicitly `gated` or `skipped`; plans contain no timings, scores, or hardware results. The zero-decodable-frame `.ts` case is `skipped` as a regression/rejection case. The sparse approximately 70%-clean and prior-demosaiced rescue cases are `gated` until documented fixtures are supplied.
+The output is `benchmark-plan.json`. Each case is explicitly `ready`, `gated`, or `skipped`; plans contain no timings, scores, or hardware results. A ready plan entry still has `status: not_run` until the measurement command completes. The zero-decodable-frame `.ts` case is `skipped` as a regression/rejection case. The sparse approximately 70%-clean and prior-demosaiced rescue cases are `gated` until documented fixtures are supplied. `measure --dry-run` remains available for gated and skipped cases and never publishes a measured record.
 
 ## Measure a real stage command
 
-The stage command must write its genuine JSON result to `--result-json`; list each produced artifact with `--output`. Supply `--input`, model artifacts, and metadata artifacts so their SHA-256 identities are recorded. The command is invoked without a shell.
+The stage command must write its genuine JSON result to `--result-json`; list each produced artifact with `--output`. Supply `--input`, model artifacts, and metadata artifacts so their SHA-256 identities are recorded. Model artifacts are mandatory for ready canonical cases marked model-dependent. The command is invoked without a shell.
 
 ```powershell
 F:/Nirmal/nirmal-core/.venv/Scripts/python.exe benchmarks/run_benchmark.py measure `
@@ -29,6 +29,13 @@ F:/Nirmal/nirmal-core/.venv/Scripts/python.exe benchmarks/run_benchmark.py measu
     --weights-root D:/models `
     --output-json {result_json}
 ```
+
+The canonical Stage 1 representative case is currently gated, so the example
+cannot publish a measured record until that case is marked `ready` after its
+prerequisites are verified. Dry-run inspection still works while the case is
+gated. Synthetic CLI and schema tests use the reserved `test-fixture.*` case-id
+prefix; their fixture commands exercise record formatting and validation only
+and are not application benchmark measurements.
 
 `--temp-dir` must already exist; the CLI sets `TMP`, `TEMP`, and `TMPDIR` for the command and samples its recursive regular-file size. Without it, the record explains that this measurement is unavailable. Use `measure --dry-run` to inspect the command and paths without executing it.
 

@@ -6,9 +6,9 @@ Date: 2026-12-29
 
 No real Nirmal stage benchmark, real model inference benchmark, GPU performance run, or Kukkiri pipeline benchmark was run for this report. No timings, quality scores, or performance comparisons are reported.
 
-The benchmark CLI dry run completed with exit code `0`. It emitted `11` planned cases: `10` gated and `1` skipped. This was a plan generation check and did not execute a stage command or inference.
+The benchmark CLI dry run `F:/Nirmal/.venv/Scripts/python.exe benchmarks/run_benchmark.py --dry-run` completed with exit code `0`. Its exact plan summary was: `document_type=nirmal-benchmark-plan`, `records=11`, `gated=10`, `skipped=1`, `ready=0`, `measured=0`, `command_executed=false`. No stage command or inference ran. A single-case dry run for `nirmal.stage1.scan.representative` also exited `0` and emitted `status=not_run`, `execution_state=gated`, and an empty command.
 
-The requested command `F:/Nirmal/nirmal-core/.venv/Scripts/python.exe -m pytest benchmarks/tests -q` completed with `50 passed in 7.79s`. The suite exercises the measurement wrapper with synthetic result payloads and temporary fixture files to validate parsing, provenance, path safety, resource sampling, and comparison gates. Its generated fixture values are not benchmark results.
+The requested benchmark suite command `F:/Nirmal/.venv/Scripts/python.exe -m pytest benchmarks/tests -q` completed with `53 passed in 8.62s`. Its synthetic commands and temporary artifacts use the reserved `test-fixture.*` case-id prefix to check parsing, provenance, path safety, resource sampling, and comparison gates. Fixture records can have `status=measured` to exercise the record schema, but they are not application benchmark measurements and none of their values are reported here.
 
 ## Case status
 

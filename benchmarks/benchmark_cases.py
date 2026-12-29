@@ -1,7 +1,8 @@
 """Canonical Nirmal benchmark case matrix and NOT RUN planning.
 
-Every case is explicit about whether it is gated or skipped. Plans contain no
-measurements; real rows require a successful command and stage result payload.
+Every case is explicit about whether it is ready, gated, or skipped. Plans
+contain no measurements; measured canonical rows require a ready case and a
+successful command with the declared artifact provenance.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ class BenchmarkCase:
     execution_state: str
     prerequisites: tuple[str, ...]
     notes: tuple[str, ...] = ()
+    requires_model_artifact: bool = False
 
 
 CANONICAL_CASES: tuple[BenchmarkCase, ...] = (
@@ -42,6 +44,7 @@ CANONICAL_CASES: tuple[BenchmarkCase, ...] = (
             "Nirmal core environment with detect and video extras plus CUDA-capable PyTorch",
             "Fresh stage result JSON path and output record path outside read-only weights and input files",
         ),
+        requires_model_artifact=True,
         notes=(
             "No representative 720p/1080p measurement is reported in docs/benchmark_report.md.",
         ),
@@ -57,6 +60,7 @@ CANONICAL_CASES: tuple[BenchmarkCase, ...] = (
             "Verified RF-DETR detector weights and metadata with recorded SHA-256 digests",
             "Fresh result paths outside source media and read-only model roots",
         ),
+        requires_model_artifact=True,
         notes=(
             "The clean-frame proportion is a fixture definition to verify from annotations; no clip or measured percentage is bundled here.",
         ),
@@ -85,6 +89,7 @@ CANONICAL_CASES: tuple[BenchmarkCase, ...] = (
             "Verified RF-DETR detector weights and metadata with recorded SHA-256 digests",
             "Fresh result paths outside source media and read-only model roots",
         ),
+        requires_model_artifact=True,
         notes=(
             "No prior-demosaiced rescue quality or timing is inferred from a different fixture.",
         ),
@@ -102,6 +107,7 @@ CANONICAL_CASES: tuple[BenchmarkCase, ...] = (
             "Benchmark driver that calls restore_manifest/restore_span and emits the documented Stage 2 result JSON contract",
             "Writable replacement-frame spill and output directories outside read-only weights and source media",
         ),
+        requires_model_artifact=True,
         notes=(
             "Nirmal core has Stage 2 library APIs, but no integrated runnable Stage 2 benchmark driver is wired yet.",
         ),
@@ -118,6 +124,7 @@ CANONICAL_CASES: tuple[BenchmarkCase, ...] = (
             "Benchmark driver that calls verify_frame_pairs and emits the serialized VerificationResult JSON contract",
             "Production calibration evidence for thresholds (current thresholds are provisional and uncalibrated)",
         ),
+        requires_model_artifact=True,
         notes=(
             "Stage 3 metrics are descriptive until verification thresholds are calibrated; pass/borderline/fail labels are not production quality guarantees.",
         ),
@@ -150,6 +157,7 @@ CANONICAL_CASES: tuple[BenchmarkCase, ...] = (
             "Benchmark driver that runs the real Spandrel adapter on the representative clip and emits the documented upscale result JSON contract",
             "Representative 720p/1080p clip for the requested scale and quality preset",
         ),
+        requires_model_artifact=True,
         notes=(
             "No verified selectable upscaler artifact exists in the registry, so no upscale timing, memory, or quality claim is made.",
         ),
@@ -166,6 +174,7 @@ CANONICAL_CASES: tuple[BenchmarkCase, ...] = (
             "Representative input clip and fixture manifest shared with any comparison run",
             "End-to-end benchmark driver contract (schema v1 does not define a measured end_to_end result payload)",
         ),
+        requires_model_artifact=True,
         notes=(
             "processing_workers_ready remains false; no integrated restoration, upscaling, or muxing job is represented as complete.",
         ),
@@ -182,6 +191,7 @@ CANONICAL_CASES: tuple[BenchmarkCase, ...] = (
             "Kukkiri benchmark adapter that emits the documented stage result JSON contract without writing inside the Kukkiri installation or weights roots",
             "Writable cache and output directories outside read-only Kukkiri installation and weights roots",
         ),
+        requires_model_artifact=True,
         notes=(
             "The existing LTX smoke check exercised only a synthetic in-memory call, not a full Kukkiri pipeline benchmark.",
         ),

@@ -4,7 +4,7 @@ Date: 2026-12-29
 Host: Windows 11 x64; workspace `F:\Nirmal`
 Status: passed (Stage 1 scaffold gates)
 
-> Historical note: the original Stage 1 scaffold record below predates the Stage 2 scanner branch. The current implementation status and measurements are recorded in the Stage 2 section at the end of this file and in [`benchmark_report.md`](benchmark_report.md).
+> Historical note: the original Stage 1 scaffold record below predates the Stage 2 scanner branch. The current implementation status is recorded in the Stage 2 section at the end of this file. [`benchmark_report.md`](benchmark_report.md) reports that no real scanner or LTX benchmark measurement has been made; synthetic smoke checks are not performance measurements.
 
 ## Python core
 
@@ -116,9 +116,11 @@ The host reports one RTX 4070. No RTX 3060 is currently visible, so dual-GPU and
 The feature branch `t3/advance-stage-2-scanner-and-muxer` adds a real Stage 1
 continuous scanner and standalone timestamp-aware Stage 4 muxer primitives. The scanner loads Kukkiri's
 verified RF-DETR artifact read-only, probes media with PyAV/ffprobe, checkpoints
-scans in SQLite, and emits durable telemetry. A run on Kukkiri's synthetic mosaic
-sample detected one continuous 192-frame mosaic span. The measured scanner and
-minimal LTX smoke results are recorded in [`benchmark_report.md`](benchmark_report.md).
+scans in SQLite, and emits durable telemetry. A scanner smoke check on Kukkiri's
+synthetic mosaic sample detected one continuous 192-frame mosaic span. This was
+a functional smoke check on a synthetic sample, not a representative benchmark
+measurement. The benchmark report records no real scanner or LTX performance
+measurement.
 
 Persisted v1 jobs still in `queued` state are resubmitted to the Stage 1
 dispatcher on core startup. Jobs interrupted after entering probe or scan are
@@ -126,8 +128,9 @@ recovered as paused and can be resumed. Neither path advances a job beyond the
 scan stage.
 
 The isolated Nirmal LTX subprocess boundary now calls Kukkiri's real
-`LtxRestorer` in the separate `F:\kukkiri\python.exe` environment, and a real
-9-frame synthetic request passed through that boundary. Its API jobs are still
+`LtxRestorer` in the separate `F:\kukkiri\python.exe` environment, and a synthetic
+9-frame smoke request passed through that boundary. This validates the subprocess
+path only; it is not an LTX benchmark measurement. Its API jobs are still
 not connected to scan manifests, ROI extraction/compositing, verification, or the
 muxer. Stage 3 verification orchestration and integrated upscaler inference remain
 open. The API exposes v1 and v2, but v2 processing reports

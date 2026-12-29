@@ -1040,6 +1040,7 @@
         "execution_state": {
           "enum": [
             "measured",
+            "ready",
             "gated",
             "skipped"
           ]
@@ -1106,6 +1107,7 @@
               },
               "execution_state": {
                 "enum": [
+                  "ready",
                   "gated",
                   "skipped"
                 ]
@@ -1309,6 +1311,93 @@
                 }
               }
             ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "case_id": {
+                "enum": [
+                  "nirmal.stage1.scan.representative",
+                  "nirmal.stage1.scan.sparse-70-clean",
+                  "nirmal.stage1.scan.ts-zero-frames",
+                  "nirmal.stage1.scan.prior-demosaiced-rescue",
+                  "nirmal.stage2.restore.representative",
+                  "nirmal.stage3.verify.representative",
+                  "nirmal.stage4.assemble.representative",
+                  "nirmal.upscale.representative",
+                  "nirmal.end-to-end.representative",
+                  "kukkiri.end-to-end.representative",
+                  "comparison.nirmal-vs-kukkiri.representative"
+                ]
+              }
+            },
+            "required": [
+              "case_id"
+            ]
+          },
+          "then": {
+            "not": {
+              "properties": {
+                "status": {
+                  "const": "measured"
+                }
+              },
+              "required": [
+                "status"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "allOf": [
+              {
+                "properties": {
+                  "case_id": {
+                    "enum": [
+                      "nirmal.stage1.scan.representative",
+                      "nirmal.stage1.scan.sparse-70-clean",
+                      "nirmal.stage1.scan.prior-demosaiced-rescue",
+                      "nirmal.stage2.restore.representative",
+                      "nirmal.stage3.verify.representative",
+                      "nirmal.upscale.representative",
+                      "nirmal.end-to-end.representative",
+                      "kukkiri.end-to-end.representative"
+                    ]
+                  }
+                },
+                "required": [
+                  "case_id"
+                ]
+              },
+              {
+                "properties": {
+                  "status": {
+                    "const": "measured"
+                  }
+                },
+                "required": [
+                  "status"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "artifacts": {
+                "contains": {
+                  "properties": {
+                    "role": {
+                      "const": "model"
+                    }
+                  },
+                  "required": [
+                    "role"
+                  ]
+                }
+              }
+            }
           }
         }
       ]
