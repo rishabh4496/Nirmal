@@ -335,7 +335,10 @@ class V2JobDispatcher:
     async def control_job(self, job_id: str, action: str) -> dict[str, Any]:
         if action == "resume":
             snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
-            self.require_ready_for(snapshot)
+            if snapshot["state"] == "paused" or (
+                snapshot["state"] == "stopped" and snapshot.get("resume_eligible")
+            ):
+                self.require_ready_for(snapshot)
         if action in {"stop", "cancel"}:
             result = await asyncio.to_thread(self._store.request_v2_stop, job_id)
             if result["snapshot"]["state"] == "stopping":
@@ -369,15 +372,15 @@ class V2JobDispatcher:
                     continue
                 snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
                 state = snapshot["state"]
-                if state in {"queued", "paused"} or (state == "stopped" and snapshot.get("resume_eligible")):
+                if state == "paused" or (state == "stopped" and snapshot.get("resume_eligible")):
                     resumable_snapshots.append(snapshot)
             if not resumable_snapshots and batch["state"] in {"stopped", "completed", "failed", "cancelled"}:
                 return {"changed": False, "snapshot": batch}
-            if self._closed:
-                raise V2WorkerUnavailable("The v2 dispatcher is shutting down.")
-            if not self._executor_ready():
-                raise V2WorkerUnavailable("No usable v2 processing worker is bound.")
             if resumable_snapshots:
+                if self._closed:
+                    raise V2WorkerUnavailable("The v2 dispatcher is shutting down.")
+                if not self._executor_ready():
+                    raise V2WorkerUnavailable("No usable v2 processing worker is bound.")
                 requires_video = any(
                     (snap.get("request") or {}).get("mode") in VIDEO_REQUIRED_MODES
                     for snap in resumable_snapshots
@@ -388,13 +391,6 @@ class V2JobDispatcher:
                 if not any(ready for ready, _reason in ready_statuses):
                     first_reason = next((reason for ready, reason in ready_statuses if not ready), "No runnable jobs.")
                     raise V2WorkerUnavailable(first_reason)
-            else:
-                batch_settings = batch.get("settings") or {}
-                batch_mode = batch_settings.get("mode")
-                if batch_mode in VIDEO_REQUIRED_MODES and not self._video_model_ready():
-                    raise V2WorkerUnavailable("No usable v2 processing worker and verified selectable model are bound.")
-                if batch_mode == "subtitle_only" and not self.subtitle_engine_ready_for_settings(batch_settings.get("subtitle")):
-                    raise V2WorkerUnavailable("The subtitle engine is not available for this batch's selected checkpoint and device.")
         effective_action = "stop" if action == "cancel" else action
         result = await asyncio.to_thread(self._store.control_v2_batch, batch_id, effective_action)
         if effective_action == "stop":

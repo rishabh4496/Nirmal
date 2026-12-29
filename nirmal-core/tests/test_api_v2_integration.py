@@ -1312,21 +1312,28 @@ def test_real_v2_recovery_pauses_active_job_and_stops_without_worker(tmp_path: P
             assert stopped["partial_output_path"] is None
             final_batch = client.get(f"/api/v2/batches/{batch_id}").json()
             assert final_batch["state"] == "stopped"
-            assert final_batch["event_cursor"] == 4
+            assert final_batch["event_cursor"] == 5
 
         with _websocket(first) as socket:
             _authenticate(socket, first)
             socket.send(json.dumps({"type": "subscribe", "batch_ids": [batch_id], "after_seq": 0}))
-            events = _recv_many(socket, 4)
+            events = _recv_many(socket, 5)
             assert [event["type"] for event in events] == [
-                "batch.snapshot", "batch.item", "job.state", "job.stopped"
+                "batch.snapshot", "batch.item", "job.state", "job.stopping", "job.stopped"
             ]
             assert events[2]["data"] == {
                 "job_id": job_id,
                 "state": "paused",
                 "reason": "core_restarted",
             }
-            assert events[3]["data"]["state"] == "stopped"
+            assert events[3]["data"] == {
+                "job_id": job_id,
+                "state": "stopping",
+                "draining": False,
+                "last_committed_frame": None,
+                "last_committed_pts": None,
+            }
+            assert events[4]["data"]["state"] == "stopped"
     finally:
         first.stop()
 
