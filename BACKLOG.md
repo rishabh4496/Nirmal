@@ -33,7 +33,7 @@ This file tracks implementation and verification work. A task is `DONE` only aft
 | Slot | Provider | Model | Task ID | Child thread ID | Status | Updated |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | claudeAgent | claude-haiku-5-5 (high) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A631ccb90-745f-4b6c-a0fc-b5afb30e263b` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A631ccb90-745f-4b6c-a0fc-b5afb30e263b` | RUNNING (NIR-005) | 2026-12-29T13:44:17+05:30 |
-| 2 | pending | pending | — | — | EMPTY (NIR-006 merged as `67eeb29`) | 2026-12-29T13:51:03+05:30 |
+| 2 | claudeAgent | claude-haiku-5-5 (high) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A7fdc0c49-0953-4d8d-b44f-bca878ac2ac0` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A7fdc0c49-0953-4d8d-b44f-bca878ac2ac0` | RUNNING (NIR-010) | 2026-12-29T13:51:35+05:30 |
 | 3 | codex_2 | gpt-6-luna (xhigh) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A12dde8e9-f763-41b0-af21-1340841a218b` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A12dde8e9-f763-41b0-af21-1340841a218b` | RUNNING (NIR-001) | 2026-12-29T13:45:03+05:30 |
 | 4 | codex | gpt-6-luna (xhigh) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Aeddcbf69-88ad-4bbe-ad8d-59a37a702761` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Aeddcbf69-88ad-4bbe-ad8d-59a37a702761` | RUNNING (NIR-002) | 2026-12-29T13:45:24+05:30 |
 | 5 | antigravity | gemini-helium (high) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Adf089069-a346-4504-82cc-b82737181560` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Adf089069-a346-4504-82cc-b82737181560` | RUNNING (NIR-003) | 2026-12-29T13:45:46+05:30 |
@@ -48,3 +48,4 @@ This file tracks implementation and verification work. A task is `DONE` only aft
 - No connected API v2 processing worker is ready. API v2 submission stays disabled in Studio.
 - No real GPU inference benchmark has been run as part of this checkpoint.
 - The current host's remaining token/quota counters are not exposed by T3; delegated terminal status and errors are the observable health signals.
+- Provider steering recorded 2026-12-29: new Antigravity/Gemini workers use `antigravity_antigravity_premlata` with the advertised `gemini-helium` model. Existing workers retain their launch-time provider; their work is not migrated mid-run.
