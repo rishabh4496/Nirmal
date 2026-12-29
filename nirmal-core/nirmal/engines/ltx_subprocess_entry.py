@@ -1,0 +1,454 @@
+"""Standalone subprocess entrypoint for isolated Kukkiri LTX restoration.
+
+Executed by a separately configured worker Python interpreter (for example,
+``F:\\kukkiri\\python.exe``). Uses only the Python standard library at import
+time and imports ``numpy`` and ``kukkiri.ltx.LtxRestorer`` inside ``main`` only
+when executing a real request. Never fabricates model inference and never
+writes inside the weights root or Kukkiri installation directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+PROTOCOL_VERSION = 1
+_SAFE_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+_DTYPE_ITEMSIZE = {"uint8": 1, "float16": 2, "float32": 4}
+_SUPPORTED_VERSIONS = frozenset({"ltx-v1.2", "ltx-v1.1", "ltx-v1"})
+
+
+class _WorkerFailure(Exception):
+    def __init__(self, code: str, message: str, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.exit_code = exit_code
+
+
+def _is_safe_filename(name: Any) -> bool:
+    return (
+        isinstance(name, str)
+        and 1 <= len(name) <= 128
+        and ".." not in name
+        and name[0].isalnum()
+        and all(ch in _SAFE_CHARS for ch in name)
+    )
+
+
+def _contained_path(base_dir: Path, filename: str) -> Path:
+    if not _is_safe_filename(filename):
+        raise _WorkerFailure("invalid_request", f"Unsafe artifact filename: {filename!r}")
+    base = base_dir.resolve()
+    candidate = base_dir / filename
+    if candidate.is_symlink():
+        raise _WorkerFailure("invalid_request", f"Refusing symlinked artifact: {filename!r}")
+    resolved = candidate.resolve()
+    try:
+        inside = (
+            os.path.commonpath([os.path.normcase(str(base)), os.path.normcase(str(resolved))])
+            == os.path.normcase(str(base))
+        )
+    except ValueError:
+        inside = False
+    if not inside or resolved == base:
+        raise _WorkerFailure("invalid_request", f"Artifact escapes request directory: {filename!r}")
+    return resolved
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_name(f"{path.name}.tmp")
+    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    try:
+        tmp.write_bytes(raw)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _write_error_result(
+    result_path: Path | None,
+    request_id: str,
+    code: str,
+    message: str,
+    runtime: dict[str, Any] | None = None,
+) -> None:
+    if result_path is None:
+        return
+    truncated = message.strip().replace("\r", " ")[:1024]
+    payload: dict[str, Any] = {
+        "protocol_version": PROTOCOL_VERSION,
+        "request_id": request_id,
+        "ok": False,
+        "error_code": code,
+        "error_message": truncated or code,
+        "output": None,
+        "runtime": dict(runtime or {}),
+    }
+    try:
+        _write_json_atomic(result_path, payload)
+    except OSError:
+        pass
+
+
+def _read_request(request_path: Path) -> tuple[dict[str, Any], Path]:
+    if request_path.is_symlink() or not request_path.is_file():
+        raise _WorkerFailure("invalid_request", f"Request manifest not found: {request_path}")
+    size = request_path.stat().st_size
+    if size <= 0 or size > 256 * 1024:
+        raise _WorkerFailure("invalid_request", f"Request manifest size out of bounds: {size}")
+    try:
+        data = json.loads(request_path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _WorkerFailure("invalid_request", f"Malformed request manifest: {exc}") from exc
+    if not isinstance(data, dict):
+        raise _WorkerFailure("invalid_request", "Request manifest must be a JSON object")
+    if data.get("protocol_version") != PROTOCOL_VERSION:
+        raise _WorkerFailure(
+            "invalid_request",
+            f"Unsupported protocol_version: {data.get('protocol_version')!r}",
+        )
+    max_manifest_bytes = data.get("max_manifest_bytes", 256 * 1024)
+    if isinstance(max_manifest_bytes, int) and size > max_manifest_bytes:
+        raise _WorkerFailure("invalid_request", f"Request manifest exceeds max_manifest_bytes ({size})")
+    return data, request_path.resolve().parent
+
+
+def _validate_descriptor(desc: Any, *, field: str, max_tensor_bytes: int) -> dict[str, Any]:
+    if not isinstance(desc, dict):
+        raise _WorkerFailure("invalid_request", f"{field} must be an object")
+    filename = desc.get("file")
+    shape = desc.get("shape")
+    dtype = desc.get("dtype")
+    color_order = desc.get("color_order")
+    byte_length = desc.get("byte_length")
+    sha256 = desc.get("sha256")
+    if not _is_safe_filename(filename):
+        raise _WorkerFailure("invalid_request", f"{field}.file is invalid")
+    if (
+        not isinstance(shape, list)
+        or len(shape) != 4
+        or any(isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in shape)
+        or shape[3] != 3
+    ):
+        raise _WorkerFailure("invalid_request", f"{field}.shape must be [N, H, W, 3]")
+    if dtype != "uint8":
+        raise _WorkerFailure("invalid_request", f"{field}.dtype must be 'uint8'")
+    if color_order not in ("RGB", "BGR"):
+        raise _WorkerFailure("invalid_request", f"{field}.color_order must be 'RGB' or 'BGR'")
+    expected_len = shape[0] * shape[1] * shape[2] * shape[3] * _DTYPE_ITEMSIZE[dtype]
+    if isinstance(byte_length, bool) or byte_length != expected_len or byte_length > max_tensor_bytes:
+        raise _WorkerFailure("invalid_request", f"{field}.byte_length is invalid or exceeds bounds")
+    if not isinstance(sha256, str) or len(sha256) != 64:
+        raise _WorkerFailure("invalid_request", f"{field}.sha256 is invalid")
+    return {
+        "file": filename,
+        "shape": tuple(shape),
+        "dtype": dtype,
+        "color_order": color_order,
+        "byte_length": byte_length,
+        "sha256": sha256.lower(),
+    }
+
+
+def _read_tensor_bytes(work_dir: Path, desc: dict[str, Any], max_tensor_bytes: int) -> bytes:
+    path = _contained_path(work_dir, desc["file"])
+    if not path.is_file():
+        raise _WorkerFailure("invalid_request", f"Missing tensor file: {desc['file']}")
+    size = path.stat().st_size
+    if size > max_tensor_bytes or size != desc["byte_length"]:
+        raise _WorkerFailure(
+            "invalid_request",
+            f"Tensor file {desc['file']} size mismatch ({size} != {desc['byte_length']})",
+        )
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != desc["sha256"]:
+        raise _WorkerFailure("invalid_request", f"Tensor file {desc['file']} sha256 mismatch")
+    return raw
+
+
+def _resolve_weights_dir(weights_root: Path, version: str) -> Path:
+    if weights_root.name == version:
+        return weights_root
+    sub = weights_root / version
+    if sub.is_dir():
+        return sub
+    return weights_root
+
+
+def _import_runtime() -> tuple[Any, Any, Any, str | None]:
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise _WorkerFailure(
+            "runtime_unavailable",
+            f"numpy is unavailable in the configured worker interpreter: {exc}",
+            exit_code=3,
+        ) from exc
+
+    try:
+        import kukkiri
+        from kukkiri import weights as kukkiri_weights
+        from kukkiri.ltx import LtxRestorer
+    except ImportError as exc:
+        raise _WorkerFailure(
+            "runtime_unavailable",
+            f"kukkiri.ltx.LtxRestorer is unavailable in the configured worker interpreter: {exc}",
+            exit_code=3,
+        ) from exc
+
+    if not callable(LtxRestorer) or not hasattr(LtxRestorer, "restore_canvas"):
+        raise _WorkerFailure(
+            "runtime_unavailable",
+            "Imported kukkiri.ltx.LtxRestorer does not expose restore_canvas",
+            exit_code=3,
+        )
+    version = getattr(kukkiri, "__version__", None)
+    return np, LtxRestorer, kukkiri_weights, str(version) if version is not None else None
+
+
+def _check_weights_read_only(
+    kukkiri_weights: Any,
+    weights_dir: Path,
+    version: str,
+    adapter_path: Path | None,
+) -> None:
+    if not weights_dir.is_dir():
+        raise _WorkerFailure(
+            "weights_unavailable",
+            f"Weights directory does not exist: {weights_dir}",
+            exit_code=4,
+        )
+    required = list(kukkiri_weights.ltx_paths(weights_dir, version))
+    if kukkiri_weights.has_adapter(version):
+        required.append(adapter_path if adapter_path is not None else kukkiri_weights.lora_path(weights_dir, version))
+    missing = [str(p) for p in required if not Path(p).is_file()]
+    if missing:
+        raise _WorkerFailure(
+            "weights_unavailable",
+            f"Missing required LTX weight files (read-only check): {', '.join(missing)}",
+            exit_code=4,
+        )
+
+
+def _to_bgr(np: Any, raw: bytes, desc: dict[str, Any]) -> Any:
+    arr = np.frombuffer(raw, dtype=np.uint8).reshape(desc["shape"])
+    if desc["color_order"] == "RGB":
+        return np.ascontiguousarray(arr[..., ::-1]).copy()
+    return arr.copy(order="C")
+
+
+def _run_request(request_path: Path) -> int:
+    started = time.monotonic()
+    request_id = "unknown"
+    result_path: Path | None = None
+    runtime: dict[str, Any] = {
+        "python": platform.python_version(),
+        "executable": sys.executable,
+    }
+    try:
+        req, work_dir = _read_request(request_path)
+        request_id = str(req.get("request_id") or "unknown")
+        result_file = req.get("result_file", "result.json")
+        result_path = _contained_path(work_dir, result_file)
+        output_file = req.get("output_file", "output.bin")
+        output_path = _contained_path(work_dir, output_file)
+
+        max_tensor_bytes = int(req.get("max_tensor_bytes", 512 * 1024 * 1024))
+        weights_version = req.get("weights_version")
+        if weights_version not in _SUPPORTED_VERSIONS:
+            raise _WorkerFailure("invalid_request", f"Unsupported weights_version: {weights_version!r}")
+
+        weights_root_raw = req.get("weights_root")
+        if not isinstance(weights_root_raw, str) or not weights_root_raw:
+            raise _WorkerFailure("invalid_request", "weights_root must be a non-empty string")
+        weights_dir = _resolve_weights_dir(Path(weights_root_raw), weights_version)
+        runtime["weights_dir"] = str(weights_dir)
+
+        adapter_raw = req.get("adapter_path")
+        adapter_path = Path(adapter_raw) if isinstance(adapter_raw, str) and adapter_raw else None
+        if adapter_path is not None and not adapter_path.is_file():
+            raise _WorkerFailure(
+                "weights_unavailable",
+                f"Configured adapter file does not exist: {adapter_path}",
+                exit_code=4,
+            )
+
+        crops_desc = _validate_descriptor(req.get("crops"), field="crops", max_tensor_bytes=max_tensor_bytes)
+        lead_raw_desc = req.get("lead")
+        lead_desc = (
+            _validate_descriptor(lead_raw_desc, field="lead", max_tensor_bytes=max_tensor_bytes)
+            if lead_raw_desc is not None
+            else None
+        )
+        output_color_order = req.get("output_color_order")
+        if output_color_order not in ("RGB", "BGR"):
+            raise _WorkerFailure("invalid_request", f"Invalid output_color_order: {output_color_order!r}")
+        expected_shape_raw = req.get("expected_output_shape")
+        if not isinstance(expected_shape_raw, list) or len(expected_shape_raw) != 4:
+            raise _WorkerFailure("invalid_request", "expected_output_shape must be [N, H, W, 3]")
+        expected_shape = tuple(expected_shape_raw)
+
+        device = str(req.get("device", "cuda"))
+        compile_enabled = bool(req.get("compile", False))
+        strength = float(req.get("strength", 1.05))
+        resident_blocks = req.get("resident_blocks")
+        map_blocks = bool(req.get("map_blocks", False))
+        low_memory = bool(req.get("low_memory", False))
+        runtime.update(
+            {
+                "device": device,
+                "compile": compile_enabled,
+                "weights_version": weights_version,
+                "input_color_order": crops_desc["color_order"],
+                "output_color_order": output_color_order,
+            }
+        )
+
+        # Read input tensors and verify hashes before loading heavyweight runtime.
+        crops_bytes = _read_tensor_bytes(work_dir, crops_desc, max_tensor_bytes)
+        lead_bytes = (
+            _read_tensor_bytes(work_dir, lead_desc, max_tensor_bytes) if lead_desc is not None else None
+        )
+
+        # Import actual Kukkiri LTX runtime; fail as unavailable if absent.
+        np, LtxRestorer, kukkiri_weights, kukkiri_version = _import_runtime()
+        runtime["kukkiri_version"] = kukkiri_version
+
+        _check_weights_read_only(kukkiri_weights, weights_dir, weights_version, adapter_path)
+
+        # Explicit conversion to BGR because kukkiri.ltx.LtxRestorer.restore_canvas
+        # calls .flip(-1) on crops and lead before VAE encoding and on output afterward.
+        crops_bgr = _to_bgr(np, crops_bytes, crops_desc)
+        lead_bgr = _to_bgr(np, lead_bytes, lead_desc) if lead_desc is not None and lead_bytes is not None else None
+
+        try:
+            restorer = LtxRestorer(
+                weights_dir=weights_dir,
+                device=device,
+                compile=compile_enabled,
+                resident_blocks=resident_blocks,
+                strength=strength,
+                adapter=adapter_path,
+                map_blocks=map_blocks,
+                version=weights_version,
+                low_memory=low_memory,
+            )
+            output_bgr = restorer.restore_canvas(crops_bgr, lead=lead_bgr)
+        except _WorkerFailure:
+            raise
+        except Exception as exc:
+            raise _WorkerFailure(
+                "inference_failed",
+                f"LtxRestorer failed ({type(exc).__name__}): {exc}",
+                exit_code=5,
+            ) from exc
+
+        if not isinstance(output_bgr, np.ndarray):
+            raise _WorkerFailure(
+                "invalid_response",
+                f"LtxRestorer returned {type(output_bgr).__name__}, expected numpy.ndarray",
+                exit_code=6,
+            )
+        if np.issubdtype(output_bgr.dtype, np.floating) and not bool(np.all(np.isfinite(output_bgr))):
+            raise _WorkerFailure(
+                "invalid_response",
+                "LtxRestorer output contains non-finite values (NaN or Inf)",
+                exit_code=6,
+            )
+        if output_bgr.dtype != np.uint8:
+            raise _WorkerFailure(
+                "invalid_response",
+                f"LtxRestorer output dtype {output_bgr.dtype} != uint8",
+                exit_code=6,
+            )
+        if tuple(output_bgr.shape) != expected_shape:
+            raise _WorkerFailure(
+                "invalid_response",
+                f"LtxRestorer output shape {tuple(output_bgr.shape)} != expected {expected_shape}",
+                exit_code=6,
+            )
+        if not bool(np.all(np.isfinite(output_bgr))):
+            raise _WorkerFailure(
+                "invalid_response",
+                "LtxRestorer output contains non-finite values",
+                exit_code=6,
+            )
+
+        if output_color_order == "RGB":
+            output_final = np.ascontiguousarray(output_bgr[..., ::-1])
+        else:
+            output_final = np.ascontiguousarray(output_bgr)
+
+        out_bytes = output_final.tobytes()
+        if len(out_bytes) > max_tensor_bytes:
+            raise _WorkerFailure(
+                "invalid_response",
+                f"Serialized output exceeds max_tensor_bytes ({len(out_bytes)} > {max_tensor_bytes})",
+                exit_code=6,
+            )
+        out_sha256 = hashlib.sha256(out_bytes).hexdigest()
+        tmp_out = output_path.with_name(f"{output_path.name}.tmp")
+        try:
+            tmp_out.write_bytes(out_bytes)
+            os.replace(tmp_out, output_path)
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+
+        runtime["elapsed_seconds"] = round(time.monotonic() - started, 6)
+        _write_json_atomic(
+            result_path,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": request_id,
+                "ok": True,
+                "error_code": None,
+                "error_message": None,
+                "output": {
+                    "file": output_file,
+                    "shape": list(expected_shape),
+                    "dtype": "uint8",
+                    "color_order": output_color_order,
+                    "byte_length": len(out_bytes),
+                    "sha256": out_sha256,
+                },
+                "runtime": runtime,
+            },
+        )
+        return 0
+    except _WorkerFailure as exc:
+        runtime["elapsed_seconds"] = round(time.monotonic() - started, 6)
+        _write_error_result(result_path, request_id, exc.code, exc.message, runtime)
+        sys.stderr.write(f"[{exc.code}] {exc.message}\n")
+        return exc.exit_code
+    except Exception as exc:
+        runtime["elapsed_seconds"] = round(time.monotonic() - started, 6)
+        _write_error_result(result_path, request_id, "inference_failed", f"{type(exc).__name__}: {exc}", runtime)
+        sys.stderr.write(f"[inference_failed] {type(exc).__name__}: {exc}\n")
+        return 5
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Isolated Nirmal LTX restoration worker")
+    parser.add_argument("--request", required=True, help="Path to bounded request JSON manifest")
+    args = parser.parse_args(argv)
+    return _run_request(Path(args.request))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
