@@ -105,10 +105,35 @@ def test_unavailable_backends_when_specs_missing(monkeypatch: pytest.MonkeyPatch
     backends = result["optional_backends"]
 
     assert result["pipeline"]["available"] is False
+    assert result["pipeline"]["reason_code"] == "v2_executor_unbound"
     assert "Stage 1 detector scans run through the v1 job API" in result["pipeline"]["reason"]
     assert "v2 processing submissions are rejected" in result["pipeline"]["reason"]
     assert "restore_then_upscale" in result["pipeline"]["reason"]
     assert "restore_then_upscale_and_subtitle" in result["pipeline"]["reason"]
+    components = result["pipeline"]["components"]
+    assert result["pipeline"]["blocking_components"] == list(components)
+    assert set(components) == {
+        "executor",
+        "scanner",
+        "restore",
+        "upscale",
+        "subtitles",
+        "verifier",
+        "muxer",
+        "scheduler",
+        "ltx_worker",
+    }
+    assert all(component["ready"] is False for component in components.values())
+    assert all(component["v2_bound"] is False for component in components.values())
+    assert components["executor"]["implemented"] is False
+    assert components["scanner"]["reason_code"] == "v1_request_schema_only"
+    assert components["restore"]["reason_code"] == "v1_restore_binding_only"
+    assert components["upscale"]["reason_code"] == "no_verified_selectable_model"
+    assert components["subtitles"]["reason_code"] == "subtitle_worker_unbound"
+    assert components["verifier"]["reason_code"] == "verification_thresholds_uncalibrated"
+    assert components["muxer"]["reason_code"] == "v1_assembly_binding_only"
+    assert components["scheduler"]["reason_code"] == "scheduler_not_connected_to_v2"
+    assert components["ltx_worker"]["reason_code"] == "isolated_runtime_and_weights_required"
     assert set(backends) == EXPECTED_BACKEND_KEYS
     assert set(probed) == set(capabilities.OPTIONAL_BACKENDS.values())
     assert "rtx_video_sdk" not in probed

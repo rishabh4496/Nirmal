@@ -310,16 +310,128 @@ def probe_capabilities() -> dict[str, Any]:
             )
             for name, spec in OPTIONAL_BACKEND_SPECS.items()
         },
-        "pipeline": {
-            "available": False,
+        "pipeline": _pipeline_readiness(),
+    }
+
+
+def _pipeline_readiness() -> dict[str, Any]:
+    """Describe why the production API cannot execute a v2 job end to end.
+
+    This is an architectural readiness report, not a claim that locally
+    configured optional workers or weights are absent. The status for each
+    component separates code that exists from an executable v2 binding.
+    """
+    components: dict[str, dict[str, Any]] = {
+        "executor": {
+            "implemented": False,
+            "v2_bound": False,
+            "ready": False,
+            "reason_code": "v2_executor_unbound",
             "reason": (
-                "Stage 1 detector scans run through the v1 job API. Stage 2 restoration, "
-                "Stage 3 verification, Stage 4 assembly, and upscaler workers are not connected; "
-                "v2 processing submissions are rejected until those workers are ready. "
-                "Combined modes restore_then_upscale and restore_then_upscale_and_subtitle "
-                "are unavailable until a v2 executor implements them."
+                "The production API server constructs create_app without a V2Executor; "
+                "V2Executor is only a lifecycle protocol."
             ),
         },
+        "scanner": {
+            "implemented": True,
+            "v2_bound": False,
+            "ready": False,
+            "reason_code": "v1_request_schema_only",
+            "reason": (
+                "The real scanner runs through ScanJobDispatcher using v1 JobStore requests "
+                "(input and settings); no v2 request-to-scan binding exists. The RF-DETR "
+                "loader also requires verified local detector artifacts."
+            ),
+        },
+        "restore": {
+            "implemented": True,
+            "v2_bound": False,
+            "ready": False,
+            "reason_code": "v1_restore_binding_only",
+            "reason": (
+                "The restore stage and isolated LTX client are called by the v1 scan dispatcher, "
+                "not by a v2 executor. The LTX worker separately requires a configured worker "
+                "interpreter and matching read-only weights."
+            ),
+        },
+        "upscale": {
+            "implemented": True,
+            "v2_bound": False,
+            "ready": False,
+            "reason_code": "no_verified_selectable_model",
+            "reason": (
+                "The Spandrel adapter and media path exist, but the current registry has no "
+                "verified selectable model. The Real-ESRGAN candidate lacks pinned artifact "
+                "identity and its .pth file is refused by the loader."
+            ),
+        },
+        "subtitles": {
+            "implemented": True,
+            "v2_bound": False,
+            "ready": False,
+            "reason_code": "subtitle_worker_unbound",
+            "reason": (
+                "Per-selection subtitle checkpoint and runtime preflight exists, but no v2 "
+                "executor accepts subtitle jobs. Checkpoint and optional runtime availability "
+                "remain host-specific."
+            ),
+        },
+        "verifier": {
+            "implemented": True,
+            "v2_bound": False,
+            "ready": False,
+            "reason_code": "verification_thresholds_uncalibrated",
+            "reason": (
+                "The verification stage and RF-DETR residual adapter exist, but verification "
+                "reports thresholds_calibrated=false and requires a verified detector; it is "
+                "not an evidence-backed production acceptance gate."
+            ),
+        },
+        "muxer": {
+            "implemented": True,
+            "v2_bound": False,
+            "ready": False,
+            "reason_code": "v1_assembly_binding_only",
+            "reason": (
+                "Verified frame assembly is used by the v1 pipeline, but no v2 executor "
+                "connects completed v2 stage artifacts to final assembly."
+            ),
+        },
+        "scheduler": {
+            "implemented": True,
+            "v2_bound": False,
+            "ready": False,
+            "reason_code": "scheduler_not_connected_to_v2",
+            "reason": (
+                "GPU scheduler and v1 GPU reservation primitives exist, but no v2 stage "
+                "handlers are registered with a production executor."
+            ),
+        },
+        "ltx_worker": {
+            "implemented": True,
+            "v2_bound": False,
+            "ready": False,
+            "reason_code": "isolated_runtime_and_weights_required",
+            "reason": (
+                "The isolated LTX subprocess boundary is implemented, but it is opt-in and "
+                "requires NIRMAL_LTX_WORKER_PYTHON plus the matching external read-only "
+                "weights tree; the v2 API does not bind it."
+            ),
+        },
+    }
+    return {
+        "available": False,
+        "reason_code": "v2_executor_unbound",
+        "reason": (
+            "Stage 1 detector scans run through the v1 job API. The production API does not "
+            "bind a V2Executor, so Stage 2 restoration, Stage 3 verification, Stage 4 assembly, "
+            "and upscaler workers are not connected to v2 jobs. v2 processing submissions are "
+            "rejected until those worker bindings and verified prerequisites are ready. Combined "
+            "modes restore_then_upscale and restore_then_upscale_and_subtitle are unavailable "
+            "until a v2 executor implements them. See components for the stage-specific blockers."
+        ),
+        "components": components,
+        "blocking_components": list(components),
     }
 
 
