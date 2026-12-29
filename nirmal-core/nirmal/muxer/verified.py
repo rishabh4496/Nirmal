@@ -3,9 +3,9 @@
 ``assemble_verified_output`` is the public entry point. It accepts one or more real
 Stage 3 ``VerificationResult`` values only when every result and metric passed, each
 result names the same source SHA-256, and the exact union of verified absolute frame
-ranges matches the replacement store. Rejected calls fail before opening the source or
-creating an output. Accepted calls verify the source hash again and delegate to the
-real frame muxer.
+ranges matches the replacement store. Rejected verification calls fail before opening
+the source or creating an output. Accepted calls verify the source hash before muxing
+and again immediately before atomic publication.
 
 Limits of this gate:
 - Stage 3 thresholds are uncalibrated (``thresholds_calibrated`` is False on every
@@ -18,10 +18,10 @@ Limits of this gate:
 
 from __future__ import annotations
 
-import threading
-from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import re
+import threading
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from nirmal.verifier import CheckStatus, VerificationResult, VerificationStatus
@@ -44,13 +44,21 @@ REQUIRED_VERIFICATION_METRICS: tuple[str, ...] = (
 
 
 class VerifiedAssemblyRejectedError(FrameMuxContractError):
-    """Raised before any I/O when Stage 3 verification does not authorize assembly."""
+    """Raised when Stage 3 evidence or source identity does not authorize assembly."""
 
     code = "verification_gate_rejected"
 
 
 def _reject(code: str, message: str) -> VerifiedAssemblyRejectedError:
     return VerifiedAssemblyRejectedError(message, code=code)
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _require_passed(verification: object) -> tuple[VerificationResult, ...]:
@@ -178,9 +186,9 @@ def assemble_verified_output(
 ) -> FrameMuxResult:
     """Mux verified replacement frames into ``output_path``; refuse unless Stage 3 PASSed.
 
-    The gate runs first and performs no I/O. On success the call is delegated unchanged
-    to ``mux_video_with_replacements``, so ``config`` (overwrite, expected clean ranges,
-    audio/subtitle/metadata options) and cancellation behave exactly as documented there.
+    The gate runs first and performs no I/O. Muxing uses the supplied config and writes
+    to a private sibling output. The source identity is rechecked after the muxer has
+    consumed it; only then is the staged result atomically published to ``output_path``.
     """
     require_verified_assembly(
         replacements,
@@ -189,13 +197,17 @@ def assemble_verified_output(
         expected_replacement_sha256=expected_replacement_sha256,
     )
     source = Path(source_path).resolve(strict=True)
-    digest = hashlib.sha256()
-    with source.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != source_sha256:
+    if _file_sha256(source) != source_sha256:
         raise _reject("verification_source_mismatch", "source file changed after Stage 3 verification")
-    return mux_video_with_replacements(
+
+    def require_source_identity_at_publication() -> None:
+        if _file_sha256(source) != source_sha256:
+            raise _reject(
+                "verification_source_mismatch",
+                "source file changed during Stage 4 assembly",
+            )
+
+    result = mux_video_with_replacements(
         source_path=source_path,
         output_path=output_path,
         replacements=replacements,
@@ -203,4 +215,11 @@ def assemble_verified_output(
         cancel_event=cancel_event,
         cancel_check=cancel_check,
         progress_callback=progress_callback,
+        pre_publish_check=require_source_identity_at_publication,
     )
+    if isinstance(result, FrameMuxResult) and result.error_code == "verification_source_mismatch":
+        raise _reject(
+            "verification_source_mismatch",
+            "source file changed during Stage 4 assembly",
+        )
+    return result

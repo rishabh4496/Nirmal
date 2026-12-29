@@ -707,6 +707,7 @@ def mux_video_with_replacements(
     cancel_event: threading.Event | None = None,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
+    pre_publish_check: Callable[[], None] | None = None,
 ) -> FrameMuxResult:
     """Mux ``source_path`` into ``output_path`` replacing only supplied frame indices.
 
@@ -718,7 +719,8 @@ def mux_video_with_replacements(
       supported by the target container; unsupported codecs or stream types fail
       explicitly.
     - ``.partial`` output is verified before atomic publication and always
-      removed on error or cancellation.
+      removed on error or cancellation. ``pre_publish_check`` runs after output
+      verification and before atomic publication.
     """
     source = Path(source_path).resolve(strict=False)
     output = Path(output_path).absolute()
@@ -765,6 +767,13 @@ def mux_video_with_replacements(
             FrameMuxStatus.CANCELLED,
             error_code="frame_mux_cancelled",
             error_message="Muxing cancelled before opening source media.",
+        )
+
+    if pre_publish_check is not None and not callable(pre_publish_check):
+        return _result(
+            FrameMuxStatus.FAILED,
+            error_code="invalid_pre_publish_check",
+            error_message="pre_publish_check must be callable.",
         )
 
     try:
@@ -1165,6 +1174,8 @@ def mux_video_with_replacements(
                 video_reencoded=video_reencoded,
             )
 
+        if pre_publish_check is not None:
+            pre_publish_check()
         _publish_output(partial, output, overwrite=config.overwrite)
         return _result(
             FrameMuxStatus.COMPLETED,
