@@ -9,8 +9,11 @@ import {
   type WheelEvent,
 } from 'react'
 import {
+  AdditiveBlending,
   AmbientLight,
   BoxGeometry,
+  BufferAttribute,
+  BufferGeometry as ThreeBufferGeometry,
   Color,
   DirectionalLight,
   EdgesGeometry,
@@ -22,6 +25,8 @@ import {
   MeshBasicMaterial,
   MeshStandardMaterial,
   PerspectiveCamera,
+  Points,
+  PointsMaterial,
   Raycaster,
   Scene,
   TorusGeometry,
@@ -541,7 +546,12 @@ interface StageMeshNode {
   coreMaterial: MeshStandardMaterial
   rimMaterial: LineBasicMaterial
   haloMesh: Mesh
+  haloMaterial: MeshBasicMaterial
+  pulseRingMesh: Mesh
+  pulseRingMaterial: MeshBasicMaterial
   hitMesh: Mesh
+  status: PipelineStageVisualStatus
+  selected: boolean
 }
 
 interface SceneController {
@@ -680,15 +690,13 @@ export function PipelineVisualizer3D({
       const baseEdgesGeo = new EdgesGeometry(baseGeo)
       const coreGeo = new BoxGeometry(0.92, 1, 0.92)
       const coreEdgesGeo = new EdgesGeometry(coreGeo)
-      const haloGeo = new TorusGeometry(0.86, 0.025, 10, 48)
+      const haloGeo = new TorusGeometry(0.86, 0.028, 12, 56)
+      const pulseRingGeo = new TorusGeometry(1.06, 0.018, 10, 56)
       const hitGeo = new BoxGeometry(1.5, 1.7, 1.5)
-      geometries.push(baseGeo, baseEdgesGeo, coreGeo, coreEdgesGeo, haloGeo, hitGeo)
+      geometries.push(baseGeo, baseEdgesGeo, coreGeo, coreEdgesGeo, haloGeo, pulseRingGeo, hitGeo)
 
       const hitMaterial = new MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })
       materials.push(hitMaterial)
-
-      const haloMaterial = new MeshBasicMaterial({ color: 0x75efbd, transparent: true, opacity: 0.78 })
-      materials.push(haloMaterial)
 
       STAGE_ORDER.forEach((key, index) => {
         const group = new Group()
@@ -711,7 +719,17 @@ export function PipelineVisualizer3D({
           transparent: true,
           opacity: 0.88,
         })
-        materials.push(baseMaterial, rimMaterial, coreMaterial)
+        const haloMaterial = new MeshBasicMaterial({
+          color: 0x22d3ee,
+          transparent: true,
+          opacity: 0.82,
+        })
+        const pulseRingMaterial = new MeshBasicMaterial({
+          color: 0x8b5cf6,
+          transparent: true,
+          opacity: 0.42,
+        })
+        materials.push(baseMaterial, rimMaterial, coreMaterial, haloMaterial, pulseRingMaterial)
 
         const baseMesh = new Mesh(baseGeo, baseMaterial)
         baseMesh.position.y = -0.34
@@ -729,12 +747,17 @@ export function PipelineVisualizer3D({
         haloMesh.position.y = -0.26
         haloMesh.visible = false
 
+        const pulseRingMesh = new Mesh(pulseRingGeo, pulseRingMaterial)
+        pulseRingMesh.rotation.x = Math.PI / 2
+        pulseRingMesh.position.y = -0.24
+        pulseRingMesh.visible = false
+
         const hitMesh = new Mesh(hitGeo, hitMaterial)
         hitMesh.position.y = 0.2
         hitMesh.userData.stageKey = key
         hitTargets.push(hitMesh)
 
-        group.add(baseMesh, baseEdges, coreMesh, haloMesh, hitMesh)
+        group.add(baseMesh, baseEdges, coreMesh, haloMesh, pulseRingMesh, hitMesh)
         scene.add(group)
         stageNodes.set(key, {
           key,
@@ -744,7 +767,12 @@ export function PipelineVisualizer3D({
           coreMaterial,
           rimMaterial,
           haloMesh,
+          haloMaterial,
+          pulseRingMesh,
+          pulseRingMaterial,
           hitMesh,
+          status: 'idle',
+          selected: false,
         })
 
         if (index < STAGE_ORDER.length - 1) {
@@ -766,6 +794,90 @@ export function PipelineVisualizer3D({
         }
       })
 
+      // Animated floating neon energy particles traveling along the 6-stage pipeline path
+      const PARTICLE_COUNT = 54
+      const particlePositions = new Float32Array(PARTICLE_COUNT * 3)
+      const particleColors = new Float32Array(PARTICLE_COUNT * 3)
+      const particleProgress = new Float32Array(PARTICLE_COUNT)
+      const particleSpeeds = new Float32Array(PARTICLE_COUNT)
+      const particleOrbits = new Float32Array(PARTICLE_COUNT)
+      const particlePhases = new Float32Array(PARTICLE_COUNT)
+      const paletteColors = [new Color(0x22d3ee), new Color(0x8b5cf6), new Color(0x10b981)]
+      const minX = getStageWorldX(0) - 0.6
+      const maxX = getStageWorldX(STAGE_ORDER.length - 1) + 0.6
+      const spanX = maxX - minX
+
+      for (let i = 0; i < PARTICLE_COUNT; i += 1) {
+        const frac = i / PARTICLE_COUNT
+        particleProgress[i] = frac
+        particleSpeeds[i] = 0.055 + (i % 5) * 0.012
+        particleOrbits[i] = 0.14 + (i % 4) * 0.065
+        particlePhases[i] = (i * 1.73) % (Math.PI * 2)
+        const c = paletteColors[i % paletteColors.length]!
+        particleColors[i * 3] = c.r
+        particleColors[i * 3 + 1] = c.g
+        particleColors[i * 3 + 2] = c.b
+      }
+
+      const particleGeo = new ThreeBufferGeometry()
+      const positionAttr = new BufferAttribute(particlePositions, 3)
+      particleGeo.setAttribute('position', positionAttr)
+      particleGeo.setAttribute('color', new BufferAttribute(particleColors, 3))
+      const particleMat = new PointsMaterial({
+        size: 0.13,
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+        blending: AdditiveBlending,
+      })
+      geometries.push(particleGeo)
+      materials.push(particleMat)
+      const energyParticles = new Points(particleGeo, particleMat)
+      scene.add(energyParticles)
+
+      let hasActiveStage = false
+      let lastFrameTs = performance.now()
+      let ambientClock = 0
+
+      const updateParticlesAndRings = (elapsedSec: number, dtSec: number) => {
+        const speedBoost = hasActiveStage ? 1.85 : 1.0
+        for (let i = 0; i < PARTICLE_COUNT; i += 1) {
+          let t = particleProgress[i]! + particleSpeeds[i]! * speedBoost * dtSec
+          if (t > 1) t -= 1
+          particleProgress[i] = t
+          const wx = minX + t * spanX
+          const stageFloat = t * (STAGE_ORDER.length - 1)
+          const centered = Math.abs(stageFloat - (STAGE_ORDER.length - 1) / 2)
+          const baseZ = -centered * 0.22
+          const orbit = particleOrbits[i]!
+          const phase = particlePhases[i]! + elapsedSec * (1.8 + (i % 3) * 0.4)
+          particlePositions[i * 3] = wx
+          particlePositions[i * 3 + 1] = -0.05 + Math.sin(phase) * orbit + Math.sin(t * Math.PI) * 0.22
+          particlePositions[i * 3 + 2] = baseZ + Math.cos(phase) * orbit * 1.15
+        }
+        positionAttr.needsUpdate = true
+
+        let idx = 0
+        for (const node of stageNodes.values()) {
+          const phase = elapsedSec * 2.4 + idx * 0.7
+          if (node.haloMesh.visible) {
+            const innerPulse = 1 + Math.sin(phase) * 0.045
+            node.haloMesh.scale.set(innerPulse, innerPulse, 1)
+            node.haloMaterial.opacity = 0.68 + Math.sin(phase) * 0.22
+          }
+          if (node.pulseRingMesh.visible) {
+            const wave = (elapsedSec * (node.status === 'active' ? 0.95 : 0.6) + idx * 0.25) % 1
+            const outerScale = 0.96 + wave * 0.32
+            node.pulseRingMesh.scale.set(outerScale, outerScale, 1)
+            node.pulseRingMaterial.opacity = (1 - wave) * (node.status === 'active' ? 0.72 : 0.48)
+          }
+          idx += 1
+        }
+      }
+
+      updateParticlesAndRings(0, 0)
+
       const applyCameraTransform = (cam: PipelineVisualizerCamera) => {
         const yawRad = (cam.yaw * Math.PI) / 180
         const pitchRad = (cam.pitch * Math.PI) / 180
@@ -784,64 +896,102 @@ export function PipelineVisualizer3D({
         renderer.render(scene, threeCamera)
       }
 
-      const stepTransition = () => {
+      const stepAnimation = (now: number) => {
         rafId = 0
         if (disposed) return
+        if (typeof document !== 'undefined' && document.hidden) {
+          lastFrameTs = now
+          return
+        }
+        const dtSec = Math.min(0.05, Math.max(0, (now - lastFrameTs) / 1000))
+        lastFrameTs = now
+        ambientClock += dtSec
+
         const ease = 0.22
         const dyaw = targetCam.yaw - currentCam.yaw
         const dpitch = targetCam.pitch - currentCam.pitch
         const dzoom = targetCam.zoom - currentCam.zoom
         if (Math.abs(dyaw) < 0.05 && Math.abs(dpitch) < 0.05 && Math.abs(dzoom) < 0.002) {
           currentCam = { ...targetCam }
-          renderNow()
-          return
+        } else {
+          currentCam = {
+            yaw: currentCam.yaw + dyaw * ease,
+            pitch: currentCam.pitch + dpitch * ease,
+            zoom: currentCam.zoom + dzoom * ease,
+          }
         }
-        currentCam = {
-          yaw: currentCam.yaw + dyaw * ease,
-          pitch: currentCam.pitch + dpitch * ease,
-          zoom: currentCam.zoom + dzoom * ease,
+
+        if (!reducedMotionQuery?.matches) {
+          updateParticlesAndRings(ambientClock, dtSec)
         }
         renderNow()
-        rafId = window.requestAnimationFrame(stepTransition)
+
+        const cameraStillMoving =
+          Math.abs(targetCam.yaw - currentCam.yaw) >= 0.05 ||
+          Math.abs(targetCam.pitch - currentCam.pitch) >= 0.05 ||
+          Math.abs(targetCam.zoom - currentCam.zoom) >= 0.002
+
+        if (!reducedMotionQuery?.matches || cameraStillMoving) {
+          rafId = window.requestAnimationFrame(stepAnimation)
+        }
+      }
+
+      const ensureLoopRunning = () => {
+        if (disposed || rafId !== 0) return
+        if (typeof document !== 'undefined' && document.hidden) return
+        lastFrameTs = performance.now()
+        rafId = window.requestAnimationFrame(stepAnimation)
+      }
+
+      const onVisibilityChange = () => {
+        if (typeof document === 'undefined' || disposed) return
+        if (document.hidden) {
+          if (rafId !== 0) {
+            window.cancelAnimationFrame(rafId)
+            rafId = 0
+          }
+        } else if (!reducedMotionQuery?.matches) {
+          ensureLoopRunning()
+        }
+      }
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibilityChange)
       }
 
       const syncCamera = (next: PipelineVisualizerCamera, immediate: boolean) => {
         targetCam = { ...next }
         if (immediate || reducedMotionQuery?.matches) {
-          if (rafId !== 0) {
-            window.cancelAnimationFrame(rafId)
-            rafId = 0
-          }
           currentCam = { ...targetCam }
           renderNow()
           return
         }
-        if (rafId === 0) {
-          rafId = window.requestAnimationFrame(stepTransition)
-        }
+        ensureLoopRunning()
       }
 
       const syncStages = (nextStages: PipelineStageSnapshot[], selected: StageKey) => {
+        hasActiveStage = nextStages.some((entry) => entry.status === 'active')
         nextStages.forEach((stage, index) => {
           const node = stageNodes.get(stage.key)
           if (!node) return
           const palette = STATUS_COLORS[stage.status]
+          node.status = stage.status
+          node.selected = stage.key === selected
           node.baseMaterial.color = new Color(stage.status === 'skipped' || stage.status === 'unavailable' ? 0x101818 : 0x172b28)
           node.baseMaterial.opacity = stage.status === 'skipped' ? 0.45 : stage.status === 'unavailable' ? 0.56 : 0.92
           node.coreMaterial.color = new Color(palette.base)
           node.coreMaterial.emissive = new Color(palette.emissive)
           node.coreMaterial.emissiveIntensity = stage.status === 'active'
-            ? 0.95
+            ? 1.05
             : stage.status === 'completed'
-              ? 0.65
+              ? 0.72
               : stage.status === 'failed'
                 ? 0.85
                 : stage.status === 'paused'
-                  ? 0.6
-                  : 0.25
-          node.coreMaterial.opacity = stage.status === 'skipped' ? 0.28 : stage.status === 'unavailable' ? 0.36 : 0.9
+                  ? 0.62
+                  : 0.28
+          node.coreMaterial.opacity = stage.status === 'skipped' ? 0.28 : stage.status === 'unavailable' ? 0.36 : 0.92
           node.rimMaterial.color = new Color(palette.rim)
-          node.rimMaterial.opacity = stage.key === selected ? 1 : stage.status === 'skipped' || stage.status === 'unavailable' ? 0.36 : 0.78
+          node.rimMaterial.opacity = stage.key === selected ? 1 : stage.status === 'skipped' || stage.status === 'unavailable' ? 0.36 : 0.8
           // Only reflect measured progress height; unknown/idle/active-without-total stays a flat honest slab.
           const coreHeight = stage.status === 'completed'
             ? 1.15
@@ -854,7 +1004,11 @@ export function PipelineVisualizer3D({
                   : 0.3
           node.coreMesh.scale.y = coreHeight
           node.coreMesh.position.y = -0.27 + coreHeight / 2
-          node.haloMesh.visible = stage.key === selected
+          const showHalo = stage.key === selected || stage.status === 'active'
+          node.haloMesh.visible = showHalo
+          node.haloMaterial.color = new Color(stage.status === 'active' ? 0x10b981 : palette.rim)
+          node.pulseRingMesh.visible = showHalo
+          node.pulseRingMaterial.color = new Color(stage.status === 'active' ? 0x22d3ee : 0x8b5cf6)
 
           if (index < nextStages.length - 1) {
             const connector = connectorMaterials[index]
@@ -863,12 +1017,15 @@ export function PipelineVisualizer3D({
               const lit = (stage.status === 'completed' || stage.status === 'active')
                 && nextStage.status !== 'skipped'
                 && nextStage.status !== 'unavailable'
-              connector.color = new Color(lit ? 0x75efbd : 0x3b514a)
-              connector.opacity = stage.status === 'skipped' || nextStage.status === 'skipped' ? 0.25 : lit ? 0.9 : 0.48
+              connector.color = new Color(lit ? 0x22d3ee : 0x3b514a)
+              connector.opacity = stage.status === 'skipped' || nextStage.status === 'skipped' ? 0.25 : lit ? 0.92 : 0.48
             }
           }
         })
         renderNow()
+        if (!reducedMotionQuery?.matches) {
+          ensureLoopRunning()
+        }
       }
 
       const resize = () => {
@@ -912,6 +1069,9 @@ export function PipelineVisualizer3D({
         resizeObserver.observe(viewport)
       }
       resize()
+      if (!reducedMotionQuery?.matches) {
+        ensureLoopRunning()
+      }
 
       const controller: SceneController = {
         renderNow,
@@ -920,6 +1080,9 @@ export function PipelineVisualizer3D({
         dispose: () => {
           disposed = true
           if (rafId !== 0) window.cancelAnimationFrame(rafId)
+          if (typeof document !== 'undefined') {
+            document.removeEventListener('visibilitychange', onVisibilityChange)
+          }
           canvas.removeEventListener('click', onCanvasClick)
           resizeObserver?.disconnect()
           for (const geo of geometries) geo.dispose()
