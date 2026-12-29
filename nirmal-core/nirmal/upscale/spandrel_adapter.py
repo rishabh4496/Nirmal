@@ -127,6 +127,8 @@ class _SpandrelFrameAdapter:
             image = image.div(255.0)
             with self._torch.inference_mode():
                 result = self._descriptor(image)
+            if not bool(self._torch.isfinite(result).all()):
+                raise ValueError("Spandrel descriptor returned non-finite output (NaN or Inf).")
             result_array = (
                 result[0]
                 .detach()

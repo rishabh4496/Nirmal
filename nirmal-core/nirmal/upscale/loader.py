@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from nirmal.upscale.registry import FAST, ModelSpec
+from nirmal.upscale.registry import FAST, ModelSpec, _VerifiedArtifact, _is_verified_artifact
 
 
 class ModelLoadError(ValueError):
@@ -15,12 +15,22 @@ class ModelLoadError(ValueError):
         self.reason_code = reason_code
 
 
-def load_model(spec: ModelSpec, artifact_path: Path) -> object:
+def load_model(artifact: object, artifact_path: Path | None = None) -> object:
     """Load a fast single-frame RGB safetensors model on CUDA when available.
 
     PyTorch and Spandrel imports stay inside this function so importing
-    ``nirmal.upscale`` does not initialize either dependency.
+    ``nirmal.upscale`` does not initialize either dependency. The only accepted
+    input is the short-lived capability for a registry-verified private snapshot.
     """
+    if artifact_path is not None or not _is_verified_artifact(artifact):
+        raise ModelLoadError(
+            "unverified_artifact",
+            "Spandrel loading requires an artifact snapshot verified by the model registry.",
+        )
+
+    verified_artifact: _VerifiedArtifact = artifact
+    spec = verified_artifact.spec
+    artifact_path = verified_artifact.path
     if artifact_path.suffix.lower() != ".safetensors":
         raise ModelLoadError(
             "unsafe_format",

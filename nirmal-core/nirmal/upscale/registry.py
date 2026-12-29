@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeGuard
 
 FAST = "fast"
 TEMPORAL = "temporal"
@@ -164,12 +168,51 @@ class EngineLoadResult:
     descriptor: object | None = None
 
 
-def _sha256(path: Path) -> str:
+@dataclass(frozen=True)
+class _VerifiedArtifact:
+    """Short-lived capability for the exact snapshot checked by this registry."""
+
+    spec: ModelSpec
+    path: Path
+    _seal: object
+
+
+_VERIFIED_ARTIFACT_SEAL = object()
+
+
+def _is_verified_artifact(value: object) -> TypeGuard[_VerifiedArtifact]:
+    """Recognize only handles issued by the verified snapshot path below."""
+    return isinstance(value, _VerifiedArtifact) and value._seal is _VERIFIED_ARTIFACT_SEAL
+
+
+def _snapshot_artifact(source: Path, snapshot: Path, spec: ModelSpec) -> tuple[str, int]:
+    """Copy and hash one opened source stream into a new regular snapshot file."""
+    assert spec.artifact_filename is not None
+    pinned_extension = Path(spec.artifact_filename).suffix.casefold()
+    if (
+        not pinned_extension
+        or source.suffix.casefold() != pinned_extension
+        or snapshot.suffix.casefold() != pinned_extension
+    ):
+        raise ValueError("The model artifact extension does not match the pinned registry filename.")
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     digest = hashlib.sha256()
-    with path.open("rb") as artifact:
-        for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    byte_count = 0
+    with source.open("rb") as source_stream:
+        descriptor = os.open(snapshot, flags, 0o600)
+        with os.fdopen(descriptor, "wb") as snapshot_stream:
+            for chunk in iter(lambda: source_stream.read(1024 * 1024), b""):
+                snapshot_stream.write(chunk)
+                digest.update(chunk)
+                byte_count += len(chunk)
+
+    snapshot_stat = snapshot.lstat()
+    if not stat.S_ISREG(snapshot_stat.st_mode):
+        raise OSError("The private model snapshot is not a regular, non-symlink file.")
+    return digest.hexdigest(), byte_count
 
 
 def load_verified_model(model_id: str, weights_root: Path | None = None) -> EngineLoadResult:
@@ -233,62 +276,86 @@ def load_verified_model(model_id: str, weights_root: Path | None = None) -> Engi
         )
 
     try:
-        if artifact_path.stat().st_size != spec.expected_bytes:
+        # Spandrel sees only a private copy of the bytes read and hashed below.
+        # TemporaryDirectory's context manager removes it on every exit path,
+        # including cancellation and other BaseException subclasses.
+        with tempfile.TemporaryDirectory(prefix="nirmal-model-") as private_directory:
+            snapshot_path = Path(private_directory) / spec.artifact_filename
+            try:
+                digest, byte_count = _snapshot_artifact(artifact_path, snapshot_path, spec)
+            except FileNotFoundError as exc:
+                return EngineLoadResult(
+                    EngineStatus(model_id, "missing", "missing", f"The model artifact cannot be read: {exc}"),
+                    spec,
+                )
+            except OSError as exc:
+                return EngineLoadResult(
+                    EngineStatus(model_id, "missing", "missing", f"The model artifact cannot be read: {exc}"),
+                    spec,
+                )
+            except ValueError as exc:
+                return EngineLoadResult(
+                    EngineStatus(model_id, "format_failed", "format_failed", str(exc)),
+                    spec,
+                )
+
+            if byte_count != spec.expected_bytes:
+                return EngineLoadResult(
+                    EngineStatus(
+                        model_id,
+                        "size_failed",
+                        "size_failed",
+                        "The model artifact byte count does not match the registry pin.",
+                    ),
+                    spec,
+                )
+            if digest.lower() != spec.sha256.lower():
+                return EngineLoadResult(
+                    EngineStatus(
+                        model_id,
+                        "hash_failed",
+                        "hash_failed",
+                        "The model artifact SHA-256 does not match the registry pin.",
+                    ),
+                    spec,
+                )
+
+            from nirmal.upscale.loader import load_model
+
+            artifact = _VerifiedArtifact(spec, snapshot_path, _VERIFIED_ARTIFACT_SEAL)
+            try:
+                descriptor = load_model(artifact)
+            except ImportError as exc:
+                return EngineLoadResult(
+                    EngineStatus(
+                        model_id,
+                        "dependency_missing",
+                        "dependency_missing",
+                        f"The Spandrel/PyTorch loader dependency is unavailable: {exc}",
+                    ),
+                    spec,
+                )
+            except Exception as exc:  # noqa: BLE001 - third-party loader failures map to invalid_weights.
+                return EngineLoadResult(
+                    EngineStatus(
+                        model_id,
+                        "invalid_weights",
+                        "invalid_weights",
+                        f"Spandrel could not load the pinned model artifact: {exc}",
+                    ),
+                    spec,
+                )
+
             return EngineLoadResult(
-                EngineStatus(
-                    model_id,
-                    "size_failed",
-                    "size_failed",
-                    "The model artifact byte count does not match the registry pin.",
-                ),
+                EngineStatus(model_id, "available", "available", "Artifact and image-model descriptor verified."),
                 spec,
-            )
-        if _sha256(artifact_path).lower() != spec.sha256.lower():
-            return EngineLoadResult(
-                EngineStatus(
-                    model_id,
-                    "hash_failed",
-                    "hash_failed",
-                    "The model artifact SHA-256 does not match the registry pin.",
-                ),
-                spec,
+                descriptor,
             )
     except OSError as exc:
         return EngineLoadResult(
-            EngineStatus(model_id, "missing", "missing", f"The model artifact cannot be read: {exc}"),
+            EngineStatus(model_id, "missing", "missing", f"The model artifact snapshot failed: {exc}"),
             spec,
         )
-
-    try:
-        from nirmal.upscale.loader import load_model
-
-        descriptor = load_model(spec, artifact_path)
-    except ImportError as exc:
-        return EngineLoadResult(
-            EngineStatus(
-                model_id,
-                "dependency_missing",
-                "dependency_missing",
-                f"The Spandrel/PyTorch loader dependency is unavailable: {exc}",
-            ),
-            spec,
-        )
-    except Exception as exc:  # noqa: BLE001 - third-party loader failures map to invalid_weights.
-        return EngineLoadResult(
-            EngineStatus(
-                model_id,
-                "invalid_weights",
-                "invalid_weights",
-                f"Spandrel could not load the pinned model artifact: {exc}",
-            ),
-            spec,
-        )
-
-    return EngineLoadResult(
-        EngineStatus(model_id, "available", "available", "Artifact and image-model descriptor verified."),
-        spec,
-        descriptor,
-    )
 
 
 def engine_status(model_id: str, weights_root: Path | None = None) -> EngineStatus:

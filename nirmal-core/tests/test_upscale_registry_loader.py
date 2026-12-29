@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from nirmal.upscale import (
     list_models,
     registry,
 )
+from nirmal.upscale import loader
 from nirmal.upscale.loader import ModelLoadError, load_model
 
 
@@ -83,7 +86,7 @@ def test_engine_status_checks_missing_and_wrong_hash(tmp_path: Path, monkeypatch
     assert engine_status(spec.model_id, tmp_path).state == "hash_failed"
 
 
-def test_loader_refuses_pickle_model_files_without_loading_them(tmp_path: Path) -> None:
+def test_loader_rejects_direct_unpinned_spec_and_path(tmp_path: Path) -> None:
     spec = get_model("fast.span")
     assert spec is not None
     checkpoint = tmp_path / "untrusted.pth"
@@ -92,7 +95,83 @@ def test_loader_refuses_pickle_model_files_without_loading_them(tmp_path: Path) 
     with pytest.raises(ModelLoadError) as error:
         load_model(spec, checkpoint)
 
-    assert error.value.reason_code == "unsafe_format"
+    assert error.value.reason_code == "unverified_artifact"
+
+
+def test_registry_loads_private_snapshot_after_source_is_swapped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = b"verified safetensors bytes"
+    replacement = b"different bytes swapped after verification"
+    base = get_model("fast.span")
+    assert base is not None
+    spec = replace(
+        base,
+        artifact_filename="candidate.safetensors",
+        expected_bytes=len(original),
+        sha256=hashlib.sha256(original).hexdigest(),
+        code_license="MIT",
+        checkpoint_license="MIT",
+        source_repository="test-only snapshot artifact",
+        pinned_revision="test-only revision",
+    )
+    monkeypatch.setitem(registry._MODEL_BY_ID, spec.model_id, spec)
+    source = tmp_path / spec.artifact_filename
+    source.write_bytes(original)
+    observed: dict[str, object] = {}
+
+    def swap_source_and_load_snapshot(artifact: object) -> object:
+        assert registry._is_verified_artifact(artifact)
+        observed["snapshot_path"] = artifact.path
+        observed["snapshot_is_symlink"] = artifact.path.is_symlink()
+        source.write_bytes(replacement)
+        observed["loaded_bytes"] = artifact.path.read_bytes()
+        return object()
+
+    monkeypatch.setattr(loader, "load_model", swap_source_and_load_snapshot)
+    loaded = registry.load_verified_model(spec.model_id, tmp_path)
+
+    assert loaded.status.available
+    assert source.read_bytes() == replacement
+    assert observed["snapshot_is_symlink"] is False
+    assert observed["loaded_bytes"] == original
+    assert not Path(observed["snapshot_path"]).exists()
+
+
+def test_registry_removes_private_snapshot_when_loading_is_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = b"verified bytes before cancellation"
+    base = get_model("fast.span")
+    assert base is not None
+    spec = replace(
+        base,
+        artifact_filename="candidate.safetensors",
+        expected_bytes=len(payload),
+        sha256=hashlib.sha256(payload).hexdigest(),
+        code_license="MIT",
+        checkpoint_license="MIT",
+        source_repository="test-only cancellation artifact",
+        pinned_revision="test-only revision",
+    )
+    monkeypatch.setitem(registry._MODEL_BY_ID, spec.model_id, spec)
+    (tmp_path / spec.artifact_filename).write_bytes(payload)
+    observed: dict[str, Path] = {}
+
+    def cancel_load(artifact: object) -> object:
+        assert registry._is_verified_artifact(artifact)
+        observed["snapshot"] = artifact.path
+        observed["directory"] = artifact.path.parent
+        raise asyncio.CancelledError("injected model loading cancellation")
+
+    monkeypatch.setattr(loader, "load_model", cancel_load)
+    with pytest.raises(asyncio.CancelledError, match="injected model loading cancellation"):
+        registry.load_verified_model(spec.model_id, tmp_path)
+
+    assert not observed["snapshot"].exists()
+    assert not observed["directory"].exists()
 
 
 def test_spandrel_adapter_refuses_candidate_without_verified_artifact(tmp_path: Path) -> None:

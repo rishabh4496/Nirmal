@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -236,6 +237,36 @@ def _encode_rgb_frame(
         container.mux(packet)
 
 
+def _publish_no_overwrite(temporary: Path, final: Path) -> None:
+    """Publish a sibling temp file atomically, failing if final already exists."""
+    publication_source = temporary
+    staged: Path | None = None
+    if temporary.parent.resolve() != final.parent.resolve():
+        descriptor, staged_name = tempfile.mkstemp(
+            prefix=f".{final.stem}.",
+            suffix=final.suffix,
+            dir=final.parent,
+        )
+        os.close(descriptor)
+        staged = Path(staged_name)
+        try:
+            shutil.copyfile(temporary, staged)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+        publication_source = staged
+
+    try:
+        os.link(publication_source, final)
+    except BaseException:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+        raise
+    if staged is not None:
+        staged.unlink()
+    temporary.unlink()
+
+
 def encode_part(
     source_path: str | Path,
     spec: PartSpec,
@@ -373,10 +404,16 @@ def encode_part(
         if not verdict.verified:
             raise MediaPlumbingError("part_verification_failed", verdict.detail)
         return PartEncodeResult(frame_count, int(first_pts), int(last_pts), actual_time_base)
-    except Exception:
-        if output_container is not None:
-            output_container.close()
-        temporary.unlink(missing_ok=True)
+    except BaseException:
+        try:
+            if output_container is not None:
+                output_container.close()
+        except BaseException:
+            pass
+        try:
+            temporary.unlink(missing_ok=True)
+        except BaseException:
+            pass
         raise
 
 
@@ -391,9 +428,10 @@ def finalize_part(
     final = Path(final_path)
     if not temporary.is_file():
         raise FileNotFoundError(f"Temporary part does not exist: {temporary}")
-    if final.exists() and not overwrite:
-        raise FileExistsError(f"Final part already exists: {final}")
-    os.replace(temporary, final)
+    if overwrite:
+        os.replace(temporary, final)
+    else:
+        _publish_no_overwrite(temporary, final)
 
 
 def publish_verified_spandrel_part(
@@ -416,7 +454,7 @@ def publish_verified_spandrel_part(
     result = encode_part(source_path, spec, out_tmp_path, adapter=adapter)
     try:
         finalize_part(out_tmp_path, final_path)
-    except Exception:
+    except BaseException:
         Path(out_tmp_path).unlink(missing_ok=True)
         raise
     return result
@@ -434,9 +472,6 @@ def merge_parts(part_paths_in_order: Sequence[str | Path], out_path: str | Path)
         raise MediaPlumbingError("no_parts", "At least one ready part is required for merge.")
     final = Path(out_path)
     _, container_format = _output_format(final)
-    if final.exists():
-        raise FileExistsError(f"Merged output already exists: {final}")
-
     part_probes = [probe_video(str(path)) for path in part_paths_in_order]
     for probe in part_probes:
         color_verdict = classify_color(probe)
@@ -539,9 +574,7 @@ def merge_parts(part_paths_in_order: Sequence[str | Path], out_path: str | Path)
                 "timestamp_precision_loss",
                 "The selected container cannot preserve the input PTS timeline exactly.",
             )
-        if final.exists():
-            raise FileExistsError(f"Merged output already exists: {final}")
-        os.replace(temporary, final)
+        _publish_no_overwrite(temporary, final)
         return MergeResult(
             path=str(final),
             frame_count=merged_stats.frame_count,
@@ -549,10 +582,16 @@ def merge_parts(part_paths_in_order: Sequence[str | Path], out_path: str | Path)
             last_pts=merged_stats.last_pts,
             time_base=merged_stats.time_base,
         )
-    except Exception:
-        if output_container is not None:
-            output_container.close()
-        temporary.unlink(missing_ok=True)
+    except BaseException:
+        try:
+            if output_container is not None:
+                output_container.close()
+        except BaseException:
+            pass
+        try:
+            temporary.unlink(missing_ok=True)
+        except BaseException:
+            pass
         raise
 
 

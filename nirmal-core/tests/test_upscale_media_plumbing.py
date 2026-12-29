@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 from av.video.reformatter import ColorPrimaries, ColorRange, Colorspace, ColorTrc
 
 import nirmal.upscale as upscale
+from nirmal.upscale import media_plumbing
 from nirmal.upscale.contract import AdapterCapabilities, FrameIdentity, FrameOutput, WindowSpec
 from nirmal.upscale import (
     MediaPlumbingError,
@@ -245,6 +247,64 @@ def test_verified_spandrel_publish_refuses_unverified_candidate(tmp_path: Path) 
     assert not published.exists()
 
 
+def test_encode_part_cleans_container_and_temp_on_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source.mp4"
+    pts, time_base = _write_ten_second_clip(source)
+    probe = probe_video(str(source))
+    geometry = StreamGeometry(
+        width=probe.width,
+        height=probe.height,
+        pix_fmt="rgb24",
+        color_primaries=probe.color_primaries,
+        color_transfer=probe.color_transfer,
+        color_space=probe.color_space,
+        color_range=probe.color_range,
+        fps_num=probe.fps_num,
+        fps_den=probe.fps_den,
+        frame_count=probe.frame_count,
+        time_base_num=time_base.numerator,
+        time_base_den=time_base.denominator,
+    )
+    temporary = tmp_path / "cancelled.tmp.mp4"
+    output_containers: list[object] = []
+    real_open = av.open
+
+    class _TrackedContainer:
+        def __init__(self, wrapped: object) -> None:
+            self.wrapped = wrapped
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+            self.wrapped.close()
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self.wrapped, name)
+
+    def tracked_open(*args: object, **kwargs: object) -> object:
+        container = real_open(*args, **kwargs)
+        if kwargs.get("mode") == "w":
+            tracked = _TrackedContainer(container)
+            output_containers.append(tracked)
+            return tracked
+        return container
+
+    def cancel_encoding(*_args: object, **_kwargs: object) -> None:
+        raise asyncio.CancelledError("injected frame encoding cancellation")
+
+    monkeypatch.setattr(media_plumbing.av, "open", tracked_open)
+    monkeypatch.setattr(media_plumbing, "_encode_rgb_frame", cancel_encoding)
+    with pytest.raises(asyncio.CancelledError, match="injected frame encoding cancellation"):
+        encode_part(source, _make_parts(pts, time_base)[0], temporary, adapter=_IdentityTestAdapter(geometry))
+
+    assert len(output_containers) == 1
+    assert output_containers[0].closed is True
+    assert not temporary.exists()
+
+
 def test_corrupted_part_and_output_are_rejected(tmp_path: Path) -> None:
     corrupted = tmp_path / "corrupted.mp4"
     corrupted.write_bytes(b"not a video container")
@@ -265,7 +325,10 @@ def test_corrupted_part_and_output_are_rejected(tmp_path: Path) -> None:
     assert verdict.reason_code == "decode_failed"
 
 
-def test_merge_refuses_noncontiguous_parts_and_finalize_collision(tmp_path: Path) -> None:
+def test_merge_refuses_noncontiguous_parts_and_finalize_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     source = tmp_path / "source.mp4"
     pts, time_base = _write_ten_second_clip(source)
     geometry_probe = probe_video(str(source))
@@ -302,6 +365,22 @@ def test_merge_refuses_noncontiguous_parts_and_finalize_collision(tmp_path: Path
     collision_final.write_bytes(b"existing")
     with pytest.raises(FileExistsError):
         finalize_part(collision_tmp, collision_final)
+    assert collision_final.read_bytes() == b"existing"
     finalize_part(collision_tmp, collision_final, overwrite=True)
     assert collision_final.read_bytes() == b"temporary"
+
+    raced_tmp = tmp_path / "raced.tmp"
+    raced_final = tmp_path / "raced.mp4"
+    raced_tmp.write_bytes(b"temporary race bytes")
+    real_link = media_plumbing.os.link
+
+    def create_destination_race(source_path: Path, destination_path: Path, *args: object, **kwargs: object) -> None:
+        Path(destination_path).write_bytes(b"destination created concurrently")
+        real_link(source_path, destination_path, *args, **kwargs)
+
+    monkeypatch.setattr(media_plumbing.os, "link", create_destination_race)
+    with pytest.raises(FileExistsError):
+        finalize_part(raced_tmp, raced_final)
+    assert raced_final.read_bytes() == b"destination created concurrently"
+    assert raced_tmp.read_bytes() == b"temporary race bytes"
 
