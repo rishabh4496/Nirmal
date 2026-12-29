@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import shutil
 import subprocess
 from fractions import Fraction
@@ -8,7 +9,6 @@ from pathlib import Path
 import av
 import numpy as np
 import pytest
-
 from nirmal.scanner import (
     Box,
     Detection,
@@ -78,7 +78,7 @@ def test_grouping_bridges_exact_missing_frame_limit_and_partitions_source() -> N
     assert [(span.start_frame, span.end_frame) for span in positives] == [(20, 20), (40, 40)]
     ranges = sorted((span.start_frame, span.end_frame) for span in split)
     assert ranges[0][0] == 0 and ranges[-1][1] == 79
-    assert all(left[1] + 1 == right[0] for left, right in zip(ranges, ranges[1:]))
+    assert all(left[1] + 1 == right[0] for left, right in itertools.pairwise(ranges))
 
 
 def test_grouping_keeps_positive_spans_and_context_inside_hard_cut_shots() -> None:

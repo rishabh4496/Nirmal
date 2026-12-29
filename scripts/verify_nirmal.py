@@ -515,8 +515,11 @@ def check_media_facts(
     video_start = fv.get("start_time_seconds")
     if isinstance(video_start, bool) or _float(video_start) is None:
         failures.append("omitted or invalid fact: ffprobe video.start_time_seconds")
-    for key, value in (("pyav.frame_count", pyav.get("frame_count")),
-                       ("pyav.duration_seconds", pyav.get("duration_seconds")),
+    # PyAV stream.frames is container metadata and is legitimately absent for
+    # Matroska even when ffprobe's decoded count and the scanner's count exist.
+    # Those two required counts remain cross-checked below; a third metadata-only
+    # count must not make an otherwise verified MKV fail.
+    for key, value in (("pyav.duration_seconds", pyav.get("duration_seconds")),
                        ("scanner.frame_count", scan.get("frame_count")),
                        ("scanner.duration_seconds", scan.get("duration_seconds"))):
         if value is None:

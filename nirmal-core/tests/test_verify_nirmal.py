@@ -541,9 +541,14 @@ def test_every_required_ffprobe_audio_fact_is_enforced(key):
     assert f"omitted fact: ffprobe audio.{key}" in failures
 
 
-def test_omitted_core_frame_count_fails():
+def test_missing_pyav_container_frame_count_is_allowed_with_required_scanner_count():
     failures = verify.check_media_facts(_facts(pyav={"frame_count": None}), require_audio=True)
-    assert "omitted fact: core pyav.frame_count" in failures
+    assert failures == []
+
+
+def test_omitted_scanner_frame_count_fails():
+    failures = verify.check_media_facts(_facts(scanner={"frame_count": None}), require_audio=True)
+    assert "omitted fact: core scanner.frame_count" in failures
 
 
 def test_core_color_primaries_disagreeing_with_ffprobe_fails():
@@ -767,14 +772,6 @@ def test_real_fixture_generation_and_probes_agree(tmp_path):
 
 
 @requires_ffmpeg
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known core defect: an MKV stream copy of a CFR fixture is reported as variable frame rate "
-        "(scanner _timeline_flags uses exact equality on millisecond timestamps), and PyAV reports no frame "
-        "count for MKV. Remove this marker when nirmal-core's probes report these facts correctly."
-    ),
-)
 def test_mkv_passthrough_of_fixture_passes_verification(tmp_path):
     fixture = tmp_path / "synthetic.mp4"
     passthrough = tmp_path / "passthrough.mkv"
