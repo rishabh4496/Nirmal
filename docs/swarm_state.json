@@ -8,7 +8,7 @@
       "reasoning_effort": "xhigh",
       "branch": "main",
       "status": "active",
-      "last_checkpoint_sha": "81d5d00",
+      "last_checkpoint_sha": "272ff6c",
       "failover_active": false
     },
     {
@@ -482,8 +482,8 @@
       "model": "codex/gpt-6-luna",
       "reasoning_effort": "xhigh",
       "branch": "T3-managed isolated worktree (branch not returned)",
-      "role": "NIR-010 junction race safety fix",
-      "status": "completed_review_pending",
+      "role": "NIR-010 initial Windows lease fix; integrated and corrected by iterative traversal fix",
+      "status": "integrated_then_review_fixed",
       "last_checkpoint_sha": "1db50e2",
       "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A6a5a8298-9064-4c57-beb3-995ea088bdaa",
       "failover_active": false
@@ -548,30 +548,30 @@
       "model": "codex/gpt-6-luna",
       "reasoning_effort": "xhigh",
       "branch": "T3-managed isolated worktree (branch not returned)",
-      "role": "NIR-012 release audit failover; Nirmal-root guard",
-      "status": "active",
+      "role": "NIR-012 correct-root release readiness audit; gaps recorded",
+      "status": "completed",
       "last_checkpoint_sha": "81d5d00",
       "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A6e78ae55-4b83-4854-9c28-745de6557bf5",
-      "failover_active": true
+      "failover_active": false
     },
     {
       "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Aa3311a21-4c9b-420d-8651-b6e3565aa34a",
       "model": "codex/gpt-6-luna",
       "reasoning_effort": "xhigh",
       "branch": "T3-managed isolated worktree (branch not returned)",
-      "role": "NIR-013 subtitle audit; Nirmal-root guard",
-      "status": "active",
+      "role": "NIR-013 correct-root subtitle audit; implementation and product integration gaps recorded",
+      "status": "completed",
       "last_checkpoint_sha": "81d5d00",
       "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Aa3311a21-4c9b-420d-8651-b6e3565aa34a",
-      "failover_active": true
+      "failover_active": false
     },
     {
       "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Abc6e42e3-2134-455c-9b7d-4bf38c00eac5",
       "model": "claudeAgent/claude-haiku-5-5",
       "reasoning_effort": "high",
       "branch": "T3-managed isolated worktree (branch not returned)",
-      "role": "independent NIR-010 junction lease review",
-      "status": "active",
+      "role": "NIR-010 independent review; P1 recursion finding returned and fixed",
+      "status": "completed",
       "last_checkpoint_sha": "1db50e2",
       "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Abc6e42e3-2134-455c-9b7d-4bf38c00eac5",
       "failover_active": false
@@ -585,6 +585,39 @@
       "status": "active",
       "last_checkpoint_sha": "2ef4a05",
       "task_id": "node:delegated-task:bef23d17-56bb-4c01-80f1-3fca0c94403b",
+      "failover_active": false
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A86cf2b4b-ee80-4381-abbb-d9b01913f6a2",
+      "model": "claudeAgent/claude-haiku-5-5",
+      "reasoning_effort": "high",
+      "branch": "t3/nir-010-review-fixes",
+      "role": "NIR-010 iterative traversal correction",
+      "status": "completed_integrated",
+      "last_checkpoint_sha": "58ed45f",
+      "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A86cf2b4b-ee80-4381-abbb-d9b01913f6a2",
+      "failover_active": false
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A3a24063a-1729-4ee7-9b01-6780f66f2262",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "T3-managed isolated worktree (branch not returned)",
+      "role": "NIR-013 real subtitle engine implementation",
+      "status": "active",
+      "last_checkpoint_sha": "f63cc89",
+      "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A3a24063a-1729-4ee7-9b01-6780f66f2262",
+      "failover_active": false
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A4d6065df-a4e1-435f-93df-8297d80be127",
+      "model": "claudeAgent/claude-haiku-5-5",
+      "reasoning_effort": "high",
+      "branch": "t3/integrate-nir-014-subtitle-batch-api-and",
+      "role": "NIR-014 subtitle API and mux integration",
+      "status": "completed_review_pending",
+      "last_checkpoint_sha": "78d2433",
+      "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A4d6065df-a4e1-435f-93df-8297d80be127",
       "failover_active": false
     }
   ],
