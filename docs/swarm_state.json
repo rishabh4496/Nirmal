@@ -454,6 +454,83 @@
       "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Adb305234-6a8b-4920-9e7c-b10d774b3923",
       "child_thread_id": "thread:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Adb305234-6a8b-4920-9e7c-b10d774b3923",
       "failover_active": false
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Ad142719a-20dc-405f-8320-e55138029610",
+      "model": "claudeAgent/claude-haiku-5-5",
+      "reasoning_effort": "high",
+      "branch": "t3/nir-005-gpu-reservation-race-fix",
+      "role": "NIR-005 GPU reservation race test fix",
+      "status": "completed_review_pending",
+      "last_checkpoint_sha": "322aeda",
+      "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Ad142719a-20dc-405f-8320-e55138029610",
+      "failover_active": false
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Ab804e907-bdf1-4117-8c55-774a8b95103f",
+      "model": "claudeAgent/claude-haiku-5-5",
+      "reasoning_effort": "high",
+      "branch": "T3-managed isolated worktree (branch not returned)",
+      "role": "NIR-009 startup cleanup recheck",
+      "status": "completed_review_pending",
+      "last_checkpoint_sha": "aeb21b3",
+      "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Ab804e907-bdf1-4117-8c55-774a8b95103f",
+      "failover_active": false
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A6a5a8298-9064-4c57-beb3-995ea088bdaa",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "T3-managed isolated worktree (branch not returned)",
+      "role": "NIR-010 junction race safety fix",
+      "status": "active",
+      "last_checkpoint_sha": "7cba53e",
+      "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A6a5a8298-9064-4c57-beb3-995ea088bdaa",
+      "failover_active": false
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A278bcb67-5722-43d2-bb38-c1a9e2cb032c",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "T3-managed isolated worktree (branch not returned)",
+      "role": "NIR-012 Windows release readiness audit (DeepSeek failover)",
+      "status": "active",
+      "last_checkpoint_sha": "7cba53e",
+      "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A278bcb67-5722-43d2-bb38-c1a9e2cb032c",
+      "failover_active": true
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A54704b4a-5544-4a00-aeaa-ce2a663d04ba",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "T3-managed isolated worktree (branch not returned)",
+      "role": "NIR-013 subtitle engine integration check (DeepSeek failover)",
+      "status": "active",
+      "last_checkpoint_sha": "7cba53e",
+      "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3A54704b4a-5544-4a00-aeaa-ce2a663d04ba",
+      "failover_active": true
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Aff96d6e5-9d9e-4583-90a0-56ded8ba274c",
+      "model": "antigravity_antigravity_premlata/gemini-helium",
+      "reasoning_effort": "high",
+      "branch": "T3-managed isolated worktree (branch not returned)",
+      "role": "independent NIR-005 GPU gate test review",
+      "status": "active",
+      "last_checkpoint_sha": "322aeda",
+      "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Aff96d6e5-9d9e-4583-90a0-56ded8ba274c",
+      "failover_active": false
+    },
+    {
+      "agent_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Af74ae23a-21ab-4cfb-8ce6-cfb23d6b1482",
+      "model": "antigravity_antigravity_premlata/gemini-helium",
+      "reasoning_effort": "high",
+      "branch": "T3-managed isolated worktree (branch not returned)",
+      "role": "independent NIR-009 startup cleanup review",
+      "status": "active",
+      "last_checkpoint_sha": "aeb21b3",
+      "task_id": "node:delegated-task:command%3Amcp%3Ae0da1046-42ac-45c5-aebe-80056a2172ca%3Adelegate-task%3Af74ae23a-21ab-4cfb-8ce6-cfb23d6b1482",
+      "failover_active": false
     }
   ],
   "failovers": [
