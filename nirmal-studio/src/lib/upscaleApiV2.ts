@@ -324,6 +324,27 @@ export type WsV2EventType =
   | 'job.cancelled'
   | 'job.completed'
 
+/** Maximum number of batch_ids or job_ids accepted by /api/v2/events per subscribe frame. */
+export const WS_V2_MAX_SUBSCRIBE_IDS = 128 as const
+
+/** Event types persisted in v2_events (nirmal-core schema.py CHECK constraint). */
+export const WS_V2_PERSISTED_EVENT_TYPES = [
+  'batch.snapshot',
+  'batch.item',
+  'upscale.progress',
+  'upscale.profile',
+  'output_verification.result',
+  'part.progress',
+  'part.ready',
+  'output.partial_ready',
+  'job.stopping',
+  'job.stopped',
+  'job.state',
+  'job.snapshot',
+] as const
+
+export type WsV2PersistedEventType = typeof WS_V2_PERSISTED_EVENT_TYPES[number]
+
 export interface WsV2Envelope<TData = unknown> {
   protocol_version: 2
   job_id?: string | null
@@ -338,6 +359,218 @@ export interface WsV2AuthFrame {
   type: 'auth'
   protocol_version: 2
   token: string
+}
+
+export interface WsV2AuthOkFrame {
+  type: 'auth.ok'
+  session_id: string
+}
+
+export interface WsV2ErrorFrame {
+  protocol_version: 2
+  type: 'error'
+  error: ApiV2Error
+}
+
+export type WsV2SubscribeFrame =
+  | { type: 'subscribe'; batch_ids: string[]; after_seq: number }
+  | { type: 'subscribe'; job_ids: string[]; after_seq: number }
+
+export interface BatchManifestItem extends BatchItem {
+  size_bytes?: number | null
+  mtime_ns?: number | null
+}
+
+export interface BatchSnapshotEventData {
+  batch_id: string
+  settings_revision?: number | null
+  action?: string
+  manifest: BatchManifestItem[]
+  counts: Record<string, number>
+}
+
+export interface BatchItemEventData extends BatchItem {
+  batch_id: string
+}
+
+export interface JobStateEventData {
+  job_id: string
+  state: BatchItemState
+  action?: string
+}
+
+export interface JobStoppingEventData {
+  job_id: string
+  state: 'stopping'
+  draining: boolean
+  last_committed_frame: number | null
+  last_committed_pts: number | null
+}
+
+export interface JobStoppedEventData {
+  job_id: string
+  state: 'stopped'
+  completed_percent: number
+  ready_part_ids: string[]
+  partial_ready_part_ids: string[]
+  partial_output_path: string | null
+  resume_eligible: boolean
+  assembly_error: ApiV2Error | null
+  committed_part_ids?: string[]
+}
+
+export interface JobPartVerificationResult {
+  verdict: 'pass' | 'borderline' | 'fail'
+  playable: boolean
+  frame_count: number
+  first_pts: number
+  last_pts: number
+  time_base_num: number
+  time_base_den: number
+}
+
+export interface PartReadyEventData {
+  part_id: string
+  job_id: string
+  part_index: number
+  start_frame: number
+  end_frame: number
+  first_pts: number
+  last_pts: number
+  time_base_num: number
+  time_base_den: number
+  engine_context_start: number
+  engine_context_end: number
+  state: 'ready' | 'partial_ready'
+  output_relpath: string
+  sha256: string
+  frame_count: number
+  verification_result: JobPartVerificationResult
+  failure_details: Record<string, unknown> | null
+  created_at: string
+  updated_at: string
+}
+
+export interface OutputPartialReadyEventData {
+  job_id: string
+  output_path: string
+  included_part_ids: string[]
+  start_frame: number
+  end_frame: number
+  first_pts: number
+  last_pts: number
+  time_base_num: number
+  time_base_den: number
+  frame_count: number
+  verification: {
+    verdict: 'pass' | 'borderline' | 'fail'
+    playable: boolean
+  }
+}
+
+/**
+ * No backend producer currently emits part.progress in nirmal-core; keep its payload
+ * typed as an opaque JSON object rather than guessing unverified field names.
+ */
+export type PartProgressEventData = Record<string, unknown>
+
+export interface WsV2EventEnvelopeBase {
+  protocol_version: 2
+  batch_id: string
+  job_id: string | null
+  seq: number
+  batch_seq: number
+  job_seq: number | null
+  at: string
+}
+
+export type WsV2Event =
+  | (WsV2EventEnvelopeBase & { type: 'batch.snapshot'; data: BatchSnapshotEventData })
+  | (WsV2EventEnvelopeBase & { type: 'batch.item'; data: BatchItemEventData })
+  | (WsV2EventEnvelopeBase & { type: 'job.state'; data: JobStateEventData })
+  | (WsV2EventEnvelopeBase & { type: 'job.snapshot'; data: JobSnapshotV2 })
+  | (WsV2EventEnvelopeBase & { type: 'job.stopping'; data: JobStoppingEventData })
+  | (WsV2EventEnvelopeBase & { type: 'job.stopped'; data: JobStoppedEventData })
+  | (WsV2EventEnvelopeBase & { type: 'upscale.progress'; data: UpscaleProgressEventData })
+  | (WsV2EventEnvelopeBase & { type: 'upscale.profile'; data: UpscaleProfileEventData })
+  | (WsV2EventEnvelopeBase & { type: 'output_verification.result'; data: OutputVerificationEventData })
+  | (WsV2EventEnvelopeBase & { type: 'part.progress'; data: PartProgressEventData })
+  | (WsV2EventEnvelopeBase & { type: 'part.ready'; data: PartReadyEventData })
+  | (WsV2EventEnvelopeBase & { type: 'output.partial_ready'; data: OutputPartialReadyEventData })
+
+export type WsV2ParsedServerFrame =
+  | { kind: 'auth.ok'; frame: WsV2AuthOkFrame }
+  | { kind: 'error'; frame: WsV2ErrorFrame }
+  | { kind: 'event'; event: WsV2Event }
+  | { kind: 'invalid'; reason: string; eventType?: string }
+
+export interface WsV2MessageEventLike {
+  data: unknown
+}
+
+export interface WsV2CloseEventLike {
+  code?: number
+  reason?: string
+}
+
+export interface WsV2SocketLike {
+  addEventListener(type: 'open', listener: () => void): void
+  addEventListener(type: 'message', listener: (event: WsV2MessageEventLike) => void): void
+  addEventListener(type: 'error', listener: () => void): void
+  addEventListener(type: 'close', listener: (event: WsV2CloseEventLike) => void): void
+  removeEventListener(type: 'open', listener: () => void): void
+  removeEventListener(type: 'message', listener: (event: WsV2MessageEventLike) => void): void
+  removeEventListener(type: 'error', listener: () => void): void
+  removeEventListener(type: 'close', listener: (event: WsV2CloseEventLike) => void): void
+  send(data: string): void
+  close(code?: number, reason?: string): void
+}
+
+export type WsV2SocketConstructor = new (url: string) => WsV2SocketLike
+
+export type WsV2SubscriptionStatus =
+  | 'connecting'
+  | 'authenticating'
+  | 'connected'
+  | 'reconnecting'
+  | 'failed'
+  | 'closed'
+
+export type WsV2SubscriptionTarget =
+  | { batchIds: readonly string[]; jobIds?: never }
+  | { jobIds: readonly string[]; batchIds?: never }
+
+export interface WsV2InvalidEventInfo {
+  reason: string
+  eventType?: string
+}
+
+export interface WsV2SubscriptionOptions {
+  /** Initial batch_seq cursor applied to targets without an explicit entry in afterSeqByBatch. Defaults to 0. */
+  afterSeq?: number
+  /** Optional per-batch initial cursors (batch_id -> batch_seq). */
+  afterSeqByBatch?: Readonly<Record<string, number>>
+  /** Deliver batch-level events (job_id === null) when subscribing by jobIds. Defaults to false. */
+  includeBatchEventsForJobs?: boolean
+  /** Initial reconnect delay in milliseconds. Defaults to 500. */
+  initialReconnectDelayMs?: number
+  /** Maximum reconnect delay in milliseconds. Defaults to 10000. */
+  maxReconnectDelayMs?: number
+  /** Maximum consecutive reconnect attempts before failing. Defaults to Infinity. */
+  maxReconnectAttempts?: number
+  onEvent: (event: WsV2Event) => void
+  onStatus?: (status: WsV2SubscriptionStatus, message: string) => void
+  onError?: (error: ApiV2Error) => void
+  onInvalidEvent?: (info: WsV2InvalidEventInfo) => void
+  onAuthenticated?: (sessionId: string) => void
+}
+
+export type WsV2SubscribeOptions = WsV2SubscriptionTarget & WsV2SubscriptionOptions
+
+export interface WsV2Subscription {
+  close(): void
+  getStatus(): WsV2SubscriptionStatus
+  getCursors(): Record<string, number>
 }
 
 export interface UpscaleProgressEventData {
@@ -381,6 +614,7 @@ export interface UpscaleApiV2Config {
   baseUrl: string | null
   token: string | null
   fetchImpl?: typeof fetch
+  webSocketImpl?: WsV2SocketConstructor
 }
 
 export interface UpscaleApiV2Client {
@@ -401,6 +635,8 @@ export interface UpscaleApiV2Client {
   /** Returns null when no in-memory token is available; the token is never put in a URL. */
   createEventsAuthFrame(): WsV2AuthFrame | null
   buildEventsWebSocketUrl(): string | null
+  /** Opens an authenticated /api/v2/events subscription with per-batch cursor resume and backoff reconnect. */
+  subscribeEvents(options: WsV2SubscribeOptions): WsV2Subscription
 }
 
 const unavailableError = (): ApiV2Error => ({
@@ -410,8 +646,22 @@ const unavailableError = (): ApiV2Error => ({
 })
 
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/
+const CANONICAL_UUID4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const MAX_LOCAL_PATH_LEN = 4096
 const MAX_DEVICE_ID_LEN = 256
+const DEFAULT_WS_RECONNECT_INITIAL_MS = 500
+const DEFAULT_WS_RECONNECT_MAX_MS = 10_000
+const VALID_VERDICTS: readonly ('pass' | 'borderline' | 'fail')[] = ['pass', 'borderline', 'fail']
+const VALID_PERSISTED_EVENT_TYPE_SET: ReadonlySet<string> = new Set(WS_V2_PERSISTED_EVENT_TYPES)
+const KNOWN_EVENT_TYPE_LABEL_SET: ReadonlySet<string> = new Set([
+  'auth.ok',
+  'error',
+  'stage.changed',
+  'job.failed',
+  'job.cancelled',
+  'job.completed',
+  ...WS_V2_PERSISTED_EVENT_TYPES,
+])
 const VALID_FAMILIES: readonly UpscaleFamily[] = ['fast', 'temporal', 'generative']
 const VALID_PRESETS: readonly QualityPreset[] = ['fast', 'balanced', 'detail']
 const VALID_TARGET_POLICIES: readonly TargetPolicy[] = ['preserve_aspect', 'crop', 'pad']
@@ -812,10 +1062,160 @@ export function parseJobSnapshotV2(payload: unknown): JobSnapshotV2 {
   }
 }
 
+export function isCanonicalUuidV4(value: unknown): value is string {
+  return typeof value === 'string' && CANONICAL_UUID4_RE.test(value)
+}
+
+export function validateWsV2SubscribeTarget(options: WsV2SubscribeOptions): ApiV2Error | null {
+  if (!isRecord(options)) {
+    return validationError('subscription', 'Subscription options are required.')
+  }
+  const hasBatchIds = options.batchIds !== undefined
+  const hasJobIds = options.jobIds !== undefined
+  if (hasBatchIds === hasJobIds) {
+    return validationError('subscription', 'Specify exactly one of batchIds or jobIds.')
+  }
+  const field = hasBatchIds ? 'batchIds' : 'jobIds'
+  const rawIds = hasBatchIds ? options.batchIds : options.jobIds
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    return validationError(field, `${field} must be a non-empty array of canonical lowercase UUIDv4 strings.`)
+  }
+  const uniqueIds = Array.from(new Set(rawIds))
+  if (uniqueIds.length > WS_V2_MAX_SUBSCRIBE_IDS) {
+    return validationError(field, `${field} cannot exceed ${WS_V2_MAX_SUBSCRIBE_IDS} entries.`)
+  }
+  if (uniqueIds.some((id) => !isCanonicalUuidV4(id))) {
+    return validationError(field, `${field} must contain only canonical lowercase UUIDv4 strings.`)
+  }
+  if (options.afterSeq !== undefined && !isNonNegativeInteger(options.afterSeq)) {
+    return validationError('afterSeq', 'afterSeq must be a non-negative safe integer.')
+  }
+  if (options.afterSeqByBatch !== undefined) {
+    if (!isRecord(options.afterSeqByBatch)) {
+      return validationError('afterSeqByBatch', 'afterSeqByBatch must be an object mapping batch_id to batch_seq.')
+    }
+    for (const [batchId, cursor] of Object.entries(options.afterSeqByBatch)) {
+      if (!isCanonicalUuidV4(batchId)) {
+        return validationError('afterSeqByBatch', 'afterSeqByBatch keys must be canonical lowercase UUIDv4 strings.')
+      }
+      if (!isNonNegativeInteger(cursor)) {
+        return validationError('afterSeqByBatch', 'afterSeqByBatch values must be non-negative safe integers.')
+      }
+    }
+  }
+  return null
+}
+
+export function parseWsV2Event(payload: unknown): WsV2Event {
+  if (!isRecord(payload)) throw new Error('Event frame must be a JSON object.')
+  if (payload.protocol_version !== PROTOCOL_VERSION_V2) throw new Error('Event protocol_version must be 2.')
+  if (typeof payload.type !== 'string' || !VALID_PERSISTED_EVENT_TYPE_SET.has(payload.type)) {
+    throw new Error('Unrecognized v2 event type.')
+  }
+  if (!isCanonicalUuidV4(payload.batch_id)) throw new Error('Event batch_id must be a canonical lowercase UUIDv4.')
+  if (payload.job_id !== null && !isCanonicalUuidV4(payload.job_id)) {
+    throw new Error('Event job_id must be null or a canonical lowercase UUIDv4.')
+  }
+  if (!isPositiveInteger(payload.seq)) throw new Error('Event seq must be a positive safe integer.')
+  if (!isPositiveInteger(payload.batch_seq)) throw new Error('Event batch_seq must be a positive safe integer.')
+  if (payload.seq !== payload.batch_seq) throw new Error('Event seq and batch_seq must match.')
+  if (payload.job_seq !== null && !isPositiveInteger(payload.job_seq)) {
+    throw new Error('Event job_seq must be null or a positive safe integer.')
+  }
+  if (!isNonEmptyString(payload.at)) throw new Error('Event at timestamp must be a non-empty string.')
+  if (!isRecord(payload.data)) throw new Error('Event data must be a JSON object.')
+
+  const base: WsV2EventEnvelopeBase = {
+    protocol_version: PROTOCOL_VERSION_V2,
+    batch_id: payload.batch_id,
+    job_id: payload.job_id,
+    seq: payload.seq,
+    batch_seq: payload.batch_seq,
+    job_seq: payload.job_seq,
+    at: payload.at,
+  }
+  const eventType = payload.type as WsV2PersistedEventType
+  const data = payload.data
+
+  switch (eventType) {
+    case 'batch.snapshot':
+      return { ...base, type: 'batch.snapshot', data: parseBatchSnapshotEventData(data) }
+    case 'batch.item':
+      return { ...base, type: 'batch.item', data: parseBatchItemEventData(data) }
+    case 'job.state':
+      return { ...base, type: 'job.state', data: parseJobStateEventData(data) }
+    case 'job.snapshot':
+      return { ...base, type: 'job.snapshot', data: parseJobSnapshotV2(data) }
+    case 'job.stopping':
+      return { ...base, type: 'job.stopping', data: parseJobStoppingEventData(data) }
+    case 'job.stopped':
+      return { ...base, type: 'job.stopped', data: parseJobStoppedEventData(data) }
+    case 'upscale.progress':
+      return { ...base, type: 'upscale.progress', data: parseUpscaleProgressEventData(data) }
+    case 'upscale.profile':
+      return { ...base, type: 'upscale.profile', data: parseUpscaleProfileEventData(data) }
+    case 'output_verification.result':
+      return { ...base, type: 'output_verification.result', data: parseOutputVerificationEventData(data) }
+    case 'part.progress':
+      return { ...base, type: 'part.progress', data: { ...data } }
+    case 'part.ready':
+      return { ...base, type: 'part.ready', data: parsePartReadyEventData(data) }
+    case 'output.partial_ready':
+      return { ...base, type: 'output.partial_ready', data: parseOutputPartialReadyEventData(data) }
+  }
+}
+
+export function parseWsV2ServerFrame(raw: unknown): WsV2ParsedServerFrame {
+  let decoded: unknown = raw
+  if (typeof raw === 'string') {
+    try {
+      decoded = JSON.parse(raw) as unknown
+    } catch {
+      return { kind: 'invalid', reason: 'WebSocket frame is not valid JSON.' }
+    }
+  }
+  if (!isRecord(decoded)) {
+    return { kind: 'invalid', reason: 'WebSocket frame must be a JSON object.' }
+  }
+  const eventType = safeEventTypeLabel(decoded.type)
+  if (decoded.type === 'auth.ok') {
+    if (!isNonEmptyString(decoded.session_id)) {
+      return { kind: 'invalid', reason: 'auth.ok frame is missing session_id.', eventType: 'auth.ok' }
+    }
+    return { kind: 'auth.ok', frame: { type: 'auth.ok', session_id: decoded.session_id } }
+  }
+  if (decoded.type === 'error') {
+    if (decoded.protocol_version !== PROTOCOL_VERSION_V2 || !isRecord(decoded.error)) {
+      return { kind: 'invalid', reason: 'Malformed API v2 error frame.', eventType: 'error' }
+    }
+    return {
+      kind: 'error',
+      frame: {
+        protocol_version: PROTOCOL_VERSION_V2,
+        type: 'error',
+        error: parseApiError(decoded, 0),
+      },
+    }
+  }
+  try {
+    return { kind: 'event', event: parseWsV2Event(decoded) }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'Invalid API v2 event frame.'
+    return {
+      kind: 'invalid',
+      reason,
+      ...(eventType === undefined ? {} : { eventType }),
+    }
+  }
+}
+
 export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApiV2Client {
   const baseUrl = normalizeLoopbackBaseUrl(config.baseUrl)
   const token = typeof config.token === 'string' && config.token.length > 0 ? config.token : null
   const fetchImpl = config.fetchImpl ?? fetch
+  const webSocketImpl = config.webSocketImpl ?? (typeof globalThis.WebSocket === 'function'
+    ? (globalThis.WebSocket as unknown as WsV2SocketConstructor)
+    : undefined)
   const unavailable = (): ApiResult<never> => ({ ok: false, status: null, error: unavailableError() })
 
   async function request<T>(
@@ -907,6 +1307,311 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
     buildEventsWebSocketUrl: () => baseUrl === null || token === null
       ? null
       : baseUrl.replace(/^http:/, 'ws:') + '/api/v2/events',
+    subscribeEvents: (options) => {
+      let status: WsV2SubscriptionStatus = 'closed'
+      const batchCursors = new Map<string, number>()
+
+      const emitStatus = (next: WsV2SubscriptionStatus, message: string) => {
+        status = next
+        const safeMessage = token === null ? message : redactText(message, token)
+        options.onStatus?.(next, safeMessage)
+      }
+      const emitError = (error: ApiV2Error) => {
+        options.onError?.(token === null ? error : redactError(error, token))
+      }
+      const emitInvalid = (reason: string, eventType?: string) => {
+        const safeReason = token === null ? reason : redactText(reason, token)
+        const safeType = eventType !== undefined && (token === null || !eventType.includes(token))
+          ? eventType
+          : undefined
+        options.onInvalidEvent?.({
+          reason: safeReason,
+          ...(safeType === undefined ? {} : { eventType: safeType }),
+        })
+      }
+      const getCursors = (): Record<string, number> => Object.fromEntries(batchCursors.entries())
+
+      const failImmediately = (error: ApiV2Error): WsV2Subscription => {
+        emitStatus('failed', error.message)
+        emitError(error)
+        return {
+          close: () => {
+            if (status !== 'closed') emitStatus('closed', 'Subscription closed.')
+          },
+          getStatus: () => status,
+          getCursors,
+        }
+      }
+
+      if (baseUrl === null || token === null) {
+        return failImmediately(unavailableError())
+      }
+      const targetError = validateWsV2SubscribeTarget(options)
+      if (targetError !== null) {
+        return failImmediately(targetError)
+      }
+      if (webSocketImpl === undefined) {
+        return failImmediately({
+          code: 'engine_not_available',
+          message: 'WebSocket client is not available in this runtime.',
+          retryable: false,
+        })
+      }
+
+      const wsUrl = `${baseUrl.replace(/^http:/, 'ws:')}/api/v2/events`
+      const mode: 'batch' | 'job' = options.batchIds !== undefined ? 'batch' : 'job'
+      const targetIds = Array.from(new Set(mode === 'batch' ? options.batchIds! : options.jobIds!))
+      const targetIdSet = new Set(targetIds)
+      const initialAfterSeq = options.afterSeq ?? 0
+      const includeBatchEventsForJobs = options.includeBatchEventsForJobs === true
+      const initialReconnectDelayMs = Math.max(
+        10,
+        Number.isFinite(options.initialReconnectDelayMs) ? options.initialReconnectDelayMs! : DEFAULT_WS_RECONNECT_INITIAL_MS,
+      )
+      const maxReconnectDelayMs = Math.max(
+        initialReconnectDelayMs,
+        Number.isFinite(options.maxReconnectDelayMs) ? options.maxReconnectDelayMs! : DEFAULT_WS_RECONNECT_MAX_MS,
+      )
+      const maxReconnectAttempts = options.maxReconnectAttempts === undefined
+        ? Number.POSITIVE_INFINITY
+        : Math.max(0, options.maxReconnectAttempts)
+
+      if (options.afterSeqByBatch !== undefined) {
+        for (const [batchId, cursor] of Object.entries(options.afterSeqByBatch)) {
+          batchCursors.set(batchId, cursor)
+        }
+      }
+      if (mode === 'batch') {
+        for (const batchId of targetIds) {
+          if (!batchCursors.has(batchId)) {
+            batchCursors.set(batchId, initialAfterSeq)
+          }
+        }
+      }
+
+      const jobToBatch = new Map<string, string>()
+      let socket: WsV2SocketLike | null = null
+      let detachListeners: (() => void) | null = null
+      let reconnectTimer: ReturnType<typeof globalThis.setTimeout> | null = null
+      let retryDelayMs = initialReconnectDelayMs
+      let reconnectAttempts = 0
+      let authenticated = false
+      let disposed = false
+      let terminal = false
+
+      const clearReconnectTimer = () => {
+        if (reconnectTimer !== null) {
+          globalThis.clearTimeout(reconnectTimer)
+          reconnectTimer = null
+        }
+      }
+
+      const cleanupSocket = (closeCode?: number, closeReason?: string) => {
+        const currentDetach = detachListeners
+        const currentSocket = socket
+        detachListeners = null
+        socket = null
+        currentDetach?.()
+        if (currentSocket !== null && closeCode !== undefined) {
+          try {
+            currentSocket.close(closeCode, closeReason)
+          } catch {
+            // Closing an already closed or failed socket is a safe no-op.
+          }
+        }
+      }
+
+      const buildSubscribeFrames = (): WsV2SubscribeFrame[] => {
+        if (mode === 'batch') {
+          return groupIdsByCursor(targetIds, (batchId) => batchCursors.get(batchId) ?? initialAfterSeq)
+            .map(({ ids, afterSeq }) => ({ type: 'subscribe', batch_ids: ids, after_seq: afterSeq }))
+        }
+        const frames: WsV2SubscribeFrame[] = []
+        const knownBatches = new Set<string>()
+        const unknownJobIds: string[] = []
+        for (const jobId of targetIds) {
+          const batchId = jobToBatch.get(jobId)
+          if (batchId !== undefined) {
+            knownBatches.add(batchId)
+          } else {
+            unknownJobIds.push(jobId)
+          }
+        }
+        if (knownBatches.size > 0) {
+          for (const group of groupIdsByCursor(Array.from(knownBatches), (batchId) => batchCursors.get(batchId) ?? initialAfterSeq)) {
+            frames.push({ type: 'subscribe', batch_ids: group.ids, after_seq: group.afterSeq })
+          }
+        }
+        if (unknownJobIds.length > 0) {
+          frames.push({ type: 'subscribe', job_ids: unknownJobIds, after_seq: initialAfterSeq })
+        }
+        return frames
+      }
+
+      const scheduleReconnect = (message: string) => {
+        if (disposed || terminal) return
+        if (reconnectAttempts >= maxReconnectAttempts) {
+          terminal = true
+          const err: ApiV2Error = {
+            code: 'engine_not_available',
+            message: 'API v2 event stream exceeded maximum reconnect attempts.',
+            retryable: true,
+          }
+          emitStatus('failed', err.message)
+          emitError(err)
+          return
+        }
+        const delay = retryDelayMs
+        reconnectAttempts += 1
+        retryDelayMs = Math.min(retryDelayMs * 2, maxReconnectDelayMs)
+        emitStatus('reconnecting', message)
+        clearReconnectTimer()
+        reconnectTimer = globalThis.setTimeout(() => {
+          reconnectTimer = null
+          connect()
+        }, delay)
+      }
+
+      const connect = () => {
+        if (disposed || terminal) return
+        authenticated = false
+        emitStatus(reconnectAttempts > 0 ? 'reconnecting' : 'connecting', 'Connecting to API v2 event stream…')
+        let currentSocket: WsV2SocketLike
+        try {
+          currentSocket = new webSocketImpl(wsUrl)
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : 'Could not open WebSocket.'
+          scheduleReconnect(`API v2 event stream connection failed: ${detail}`)
+          return
+        }
+        socket = currentSocket
+
+        const handleOpen = () => {
+          if (disposed || terminal || socket !== currentSocket) return
+          emitStatus('authenticating', 'Authenticating API v2 event stream…')
+          const authFrame: WsV2AuthFrame = { type: 'auth', protocol_version: PROTOCOL_VERSION_V2, token }
+          try {
+            currentSocket.send(JSON.stringify(authFrame))
+          } catch {
+            cleanupSocket(1011, 'Failed to send auth frame')
+            scheduleReconnect('API v2 event stream auth frame could not be sent; reconnecting…')
+          }
+        }
+
+        const handleMessage = (messageEvent: WsV2MessageEventLike) => {
+          if (disposed || terminal || socket !== currentSocket) return
+          if (typeof messageEvent.data !== 'string') {
+            emitInvalid('WebSocket frame payload must be a JSON string.')
+            return
+          }
+          const parsed = parseWsV2ServerFrame(messageEvent.data)
+          if (parsed.kind === 'invalid') {
+            emitInvalid(parsed.reason, parsed.eventType)
+            return
+          }
+          if (parsed.kind === 'auth.ok') {
+            if (authenticated) {
+              emitInvalid('Unexpected duplicate auth.ok frame.', 'auth.ok')
+              return
+            }
+            authenticated = true
+            retryDelayMs = initialReconnectDelayMs
+            reconnectAttempts = 0
+            try {
+              for (const frame of buildSubscribeFrames()) {
+                currentSocket.send(JSON.stringify(frame))
+              }
+            } catch {
+              cleanupSocket(1011, 'Failed to send subscribe frame')
+              scheduleReconnect('API v2 event subscription frame could not be sent; reconnecting…')
+              return
+            }
+            emitStatus('connected', 'Connected to API v2 event stream.')
+            options.onAuthenticated?.(parsed.frame.session_id)
+            return
+          }
+          if (parsed.kind === 'error') {
+            emitError(parsed.frame.error)
+            return
+          }
+          if (!authenticated) {
+            emitInvalid('Received event frame before auth.ok.', parsed.event.type)
+            return
+          }
+          const event = parsed.event
+          if (mode === 'batch' && !targetIdSet.has(event.batch_id)) {
+            return
+          }
+          const previousCursor = batchCursors.get(event.batch_id) ?? initialAfterSeq
+          if (event.batch_seq <= previousCursor) {
+            return
+          }
+          batchCursors.set(event.batch_id, event.batch_seq)
+          if (mode === 'job') {
+            if (event.job_id !== null && targetIdSet.has(event.job_id)) {
+              jobToBatch.set(event.job_id, event.batch_id)
+            } else if (!(includeBatchEventsForJobs && event.job_id === null)) {
+              return
+            }
+          }
+          options.onEvent(event)
+        }
+
+        const handleError = () => {
+          if (disposed || terminal || socket !== currentSocket) return
+          if (authenticated) {
+            emitStatus('reconnecting', 'API v2 event stream interrupted; waiting for reconnect…')
+          }
+        }
+
+        const handleClose = (closeEvent: WsV2CloseEventLike) => {
+          if (socket !== currentSocket) return
+          cleanupSocket()
+          if (disposed || terminal) return
+          if (closeEvent.code === 1008) {
+            terminal = true
+            const err: ApiV2Error = {
+              code: 'request_failed',
+              message: authenticated
+                ? 'Core rejected the API v2 event subscription.'
+                : 'Core rejected API v2 WebSocket authentication.',
+              retryable: false,
+            }
+            emitStatus('failed', err.message)
+            emitError(err)
+            return
+          }
+          scheduleReconnect('API v2 event stream disconnected; reconnecting…')
+        }
+
+        detachListeners = () => {
+          currentSocket.removeEventListener('open', handleOpen)
+          currentSocket.removeEventListener('message', handleMessage)
+          currentSocket.removeEventListener('error', handleError)
+          currentSocket.removeEventListener('close', handleClose)
+        }
+
+        currentSocket.addEventListener('open', handleOpen)
+        currentSocket.addEventListener('message', handleMessage)
+        currentSocket.addEventListener('error', handleError)
+        currentSocket.addEventListener('close', handleClose)
+      }
+
+      connect()
+
+      return {
+        close: () => {
+          if (disposed) return
+          disposed = true
+          terminal = true
+          clearReconnectTimer()
+          cleanupSocket(1000, 'Studio unsubscribed')
+          emitStatus('closed', 'API v2 event subscription closed.')
+        },
+        getStatus: () => status,
+        getCursors: getCursors,
+      }
+    },
   }
 }
 
@@ -990,6 +1695,365 @@ function validateModeSettings(
     errors.push(...validateUpscaleSettings(upscale))
   }
   return errors
+}
+
+function parseBatchSnapshotEventData(data: Record<string, unknown>): BatchSnapshotEventData {
+  if (!isCanonicalUuidV4(data.batch_id)) throw new Error('batch.snapshot.batch_id must be a canonical lowercase UUIDv4.')
+  if (!Array.isArray(data.manifest)) throw new Error('batch.snapshot.manifest must be an array.')
+  if (!isRecord(data.counts)) throw new Error('batch.snapshot.counts must be an object.')
+  const counts: Record<string, number> = {}
+  for (const [key, value] of Object.entries(data.counts)) {
+    if (!isNonNegativeInteger(value)) throw new Error(`batch.snapshot.counts.${key} must be a non-negative integer.`)
+    counts[key] = value
+  }
+  const manifest = data.manifest.map((item, index) => parseBatchManifestItem(item, `batch.snapshot.manifest[${index}]`))
+  if (data.settings_revision !== undefined && data.settings_revision !== null && !isNonNegativeInteger(data.settings_revision)) {
+    throw new Error('batch.snapshot.settings_revision must be a non-negative integer or null.')
+  }
+  if (data.action !== undefined && typeof data.action !== 'string') {
+    throw new Error('batch.snapshot.action must be a string when present.')
+  }
+  return {
+    batch_id: data.batch_id,
+    ...(data.settings_revision !== undefined ? { settings_revision: data.settings_revision as number | null } : {}),
+    ...(data.action !== undefined ? { action: data.action } : {}),
+    manifest,
+    counts,
+  }
+}
+
+function parseBatchManifestItem(payload: unknown, field: string): BatchManifestItem {
+  const base = parseBatchItem(payload, field)
+  const raw = payload as Record<string, unknown>
+  if (raw.size_bytes !== undefined && raw.size_bytes !== null && !isNonNegativeInteger(raw.size_bytes)) {
+    throw new Error(`${field}.size_bytes must be a non-negative integer or null.`)
+  }
+  if (raw.mtime_ns !== undefined && raw.mtime_ns !== null && !isFiniteNumber(raw.mtime_ns)) {
+    throw new Error(`${field}.mtime_ns must be a finite number or null.`)
+  }
+  return {
+    ...base,
+    ...(raw.size_bytes !== undefined ? { size_bytes: raw.size_bytes as number | null } : {}),
+    ...(raw.mtime_ns !== undefined ? { mtime_ns: raw.mtime_ns as number | null } : {}),
+  }
+}
+
+function parseBatchItemEventData(data: Record<string, unknown>): BatchItemEventData {
+  if (!isCanonicalUuidV4(data.batch_id)) throw new Error('batch.item.batch_id must be a canonical lowercase UUIDv4.')
+  return {
+    batch_id: data.batch_id,
+    ...parseBatchItem(data, 'batch.item'),
+  }
+}
+
+function parseJobStateEventData(data: Record<string, unknown>): JobStateEventData {
+  if (!isNonEmptyString(data.job_id)) throw new Error('job.state.job_id must be a non-empty string.')
+  if (!isValidBatchItemState(data.state)) throw new Error('job.state.state is not a recognized v2 job state.')
+  if (data.action !== undefined && typeof data.action !== 'string') {
+    throw new Error('job.state.action must be a string when present.')
+  }
+  return {
+    job_id: data.job_id,
+    state: data.state,
+    ...(data.action !== undefined ? { action: data.action } : {}),
+  }
+}
+
+function parseJobStoppingEventData(data: Record<string, unknown>): JobStoppingEventData {
+  if (!isNonEmptyString(data.job_id)) throw new Error('job.stopping.job_id must be a non-empty string.')
+  if (data.state !== 'stopping') throw new Error('job.stopping.state must be "stopping".')
+  if (typeof data.draining !== 'boolean') throw new Error('job.stopping.draining must be a boolean.')
+  if (!isNullableFiniteNumber(data.last_committed_frame)) {
+    throw new Error('job.stopping.last_committed_frame must be a finite number or null.')
+  }
+  if (!isNullableFiniteNumber(data.last_committed_pts)) {
+    throw new Error('job.stopping.last_committed_pts must be a finite number or null.')
+  }
+  return {
+    job_id: data.job_id,
+    state: 'stopping',
+    draining: data.draining,
+    last_committed_frame: data.last_committed_frame,
+    last_committed_pts: data.last_committed_pts,
+  }
+}
+
+function parseJobStoppedEventData(data: Record<string, unknown>): JobStoppedEventData {
+  if (!isNonEmptyString(data.job_id)) throw new Error('job.stopped.job_id must be a non-empty string.')
+  if (data.state !== 'stopped') throw new Error('job.stopped.state must be "stopped".')
+  if (!isFiniteNumber(data.completed_percent)) throw new Error('job.stopped.completed_percent must be a finite number.')
+  if (!isStringArray(data.ready_part_ids)) throw new Error('job.stopped.ready_part_ids must be an array of strings.')
+  if (!isStringArray(data.partial_ready_part_ids)) {
+    throw new Error('job.stopped.partial_ready_part_ids must be an array of strings.')
+  }
+  if (data.partial_output_path !== null && typeof data.partial_output_path !== 'string') {
+    throw new Error('job.stopped.partial_output_path must be a string or null.')
+  }
+  if (typeof data.resume_eligible !== 'boolean') throw new Error('job.stopped.resume_eligible must be a boolean.')
+  const assemblyError = data.assembly_error === null ? null : parseRequiredApiError(data.assembly_error, 'job.stopped.assembly_error')
+  if (data.committed_part_ids !== undefined && !isStringArray(data.committed_part_ids)) {
+    throw new Error('job.stopped.committed_part_ids must be an array of strings when present.')
+  }
+  return {
+    job_id: data.job_id,
+    state: 'stopped',
+    completed_percent: data.completed_percent,
+    ready_part_ids: [...data.ready_part_ids],
+    partial_ready_part_ids: [...data.partial_ready_part_ids],
+    partial_output_path: data.partial_output_path,
+    resume_eligible: data.resume_eligible,
+    assembly_error: assemblyError,
+    ...(data.committed_part_ids !== undefined ? { committed_part_ids: [...data.committed_part_ids] } : {}),
+  }
+}
+
+function parsePartReadyEventData(data: Record<string, unknown>): PartReadyEventData {
+  if (!isNonEmptyString(data.part_id)) throw new Error('part.ready.part_id must be a non-empty string.')
+  if (!isNonEmptyString(data.job_id)) throw new Error('part.ready.job_id must be a non-empty string.')
+  if (!isNonNegativeInteger(data.part_index)) throw new Error('part.ready.part_index must be a non-negative integer.')
+  if (!isNonNegativeInteger(data.start_frame)) throw new Error('part.ready.start_frame must be a non-negative integer.')
+  if (!isNonNegativeInteger(data.end_frame) || data.end_frame < data.start_frame) {
+    throw new Error('part.ready.end_frame must be an integer >= start_frame.')
+  }
+  if (!isFiniteNumber(data.first_pts) || !isFiniteNumber(data.last_pts)) {
+    throw new Error('part.ready PTS bounds must be finite numbers.')
+  }
+  if (!isPositiveInteger(data.time_base_num) || !isPositiveInteger(data.time_base_den)) {
+    throw new Error('part.ready time_base_num and time_base_den must be positive integers.')
+  }
+  if (!isNonNegativeInteger(data.engine_context_start) || !isNonNegativeInteger(data.engine_context_end)) {
+    throw new Error('part.ready engine context bounds must be non-negative integers.')
+  }
+  if (data.state !== 'ready' && data.state !== 'partial_ready') {
+    throw new Error('part.ready.state must be "ready" or "partial_ready".')
+  }
+  if (!isNonEmptyString(data.output_relpath)) throw new Error('part.ready.output_relpath must be a non-empty string.')
+  if (!isNonEmptyString(data.sha256)) throw new Error('part.ready.sha256 must be a non-empty string.')
+  if (!isNonNegativeInteger(data.frame_count)) throw new Error('part.ready.frame_count must be a non-negative integer.')
+  if (!isRecord(data.verification_result)) throw new Error('part.ready.verification_result must be an object.')
+  const vr = data.verification_result
+  if (!isVerdict(vr.verdict)) throw new Error('part.ready.verification_result.verdict is invalid.')
+  if (typeof vr.playable !== 'boolean') throw new Error('part.ready.verification_result.playable must be a boolean.')
+  if (!isNonNegativeInteger(vr.frame_count)) throw new Error('part.ready.verification_result.frame_count must be a non-negative integer.')
+  if (!isFiniteNumber(vr.first_pts) || !isFiniteNumber(vr.last_pts)) {
+    throw new Error('part.ready.verification_result PTS bounds must be finite numbers.')
+  }
+  if (!isPositiveInteger(vr.time_base_num) || !isPositiveInteger(vr.time_base_den)) {
+    throw new Error('part.ready.verification_result time base must be positive integers.')
+  }
+  if (data.failure_details !== null && !isRecord(data.failure_details)) {
+    throw new Error('part.ready.failure_details must be an object or null.')
+  }
+  if (!isNonEmptyString(data.created_at) || !isNonEmptyString(data.updated_at)) {
+    throw new Error('part.ready timestamps must be non-empty strings.')
+  }
+  return {
+    part_id: data.part_id,
+    job_id: data.job_id,
+    part_index: data.part_index,
+    start_frame: data.start_frame,
+    end_frame: data.end_frame,
+    first_pts: data.first_pts,
+    last_pts: data.last_pts,
+    time_base_num: data.time_base_num,
+    time_base_den: data.time_base_den,
+    engine_context_start: data.engine_context_start,
+    engine_context_end: data.engine_context_end,
+    state: data.state,
+    output_relpath: data.output_relpath,
+    sha256: data.sha256,
+    frame_count: data.frame_count,
+    verification_result: {
+      verdict: vr.verdict,
+      playable: vr.playable,
+      frame_count: vr.frame_count,
+      first_pts: vr.first_pts,
+      last_pts: vr.last_pts,
+      time_base_num: vr.time_base_num,
+      time_base_den: vr.time_base_den,
+    },
+    failure_details: data.failure_details,
+    created_at: data.created_at,
+    updated_at: data.updated_at,
+  }
+}
+
+function parseOutputPartialReadyEventData(data: Record<string, unknown>): OutputPartialReadyEventData {
+  if (!isNonEmptyString(data.job_id)) throw new Error('output.partial_ready.job_id must be a non-empty string.')
+  if (!isNonEmptyString(data.output_path)) throw new Error('output.partial_ready.output_path must be a non-empty string.')
+  if (!isStringArray(data.included_part_ids)) {
+    throw new Error('output.partial_ready.included_part_ids must be an array of strings.')
+  }
+  if (!isNonNegativeInteger(data.start_frame) || !isNonNegativeInteger(data.end_frame) || data.end_frame < data.start_frame) {
+    throw new Error('output.partial_ready frame bounds are invalid.')
+  }
+  if (!isFiniteNumber(data.first_pts) || !isFiniteNumber(data.last_pts)) {
+    throw new Error('output.partial_ready PTS bounds must be finite numbers.')
+  }
+  if (!isPositiveInteger(data.time_base_num) || !isPositiveInteger(data.time_base_den)) {
+    throw new Error('output.partial_ready time base must be positive integers.')
+  }
+  if (!isNonNegativeInteger(data.frame_count)) throw new Error('output.partial_ready.frame_count must be a non-negative integer.')
+  if (!isRecord(data.verification)) throw new Error('output.partial_ready.verification must be an object.')
+  if (!isVerdict(data.verification.verdict)) throw new Error('output.partial_ready.verification.verdict is invalid.')
+  if (typeof data.verification.playable !== 'boolean') {
+    throw new Error('output.partial_ready.verification.playable must be a boolean.')
+  }
+  return {
+    job_id: data.job_id,
+    output_path: data.output_path,
+    included_part_ids: [...data.included_part_ids],
+    start_frame: data.start_frame,
+    end_frame: data.end_frame,
+    first_pts: data.first_pts,
+    last_pts: data.last_pts,
+    time_base_num: data.time_base_num,
+    time_base_den: data.time_base_den,
+    frame_count: data.frame_count,
+    verification: {
+      verdict: data.verification.verdict,
+      playable: data.verification.playable,
+    },
+  }
+}
+
+function parseUpscaleProgressEventData(data: Record<string, unknown>): UpscaleProgressEventData {
+  if (data.job_id !== undefined && typeof data.job_id !== 'string') {
+    throw new Error('upscale.progress.job_id must be a string when present.')
+  }
+  if (!isNonEmptyString(data.model_id)) throw new Error('upscale.progress.model_id must be a non-empty string.')
+  if (!isNullableFiniteNumber(data.current_frame)) throw new Error('upscale.progress.current_frame must be a finite number or null.')
+  if (data.current_window !== undefined && !isNullableFiniteNumber(data.current_window)) {
+    throw new Error('upscale.progress.current_window must be a finite number or null.')
+  }
+  if (!isNullableFiniteNumber(data.completed_windows)) {
+    throw new Error('upscale.progress.completed_windows must be a finite number or null.')
+  }
+  if (!isNullableFiniteNumber(data.total_windows)) {
+    throw new Error('upscale.progress.total_windows must be a finite number or null.')
+  }
+  const effectiveResolution = requireNullableString(data.effective_resolution, 'upscale.progress.effective_resolution')
+  const effectiveDevice = requireNullableString(data.effective_device, 'upscale.progress.effective_device')
+  return {
+    ...(data.job_id !== undefined ? { job_id: data.job_id } : {}),
+    model_id: data.model_id,
+    current_frame: data.current_frame,
+    ...(data.current_window !== undefined ? { current_window: data.current_window as number | null } : {}),
+    completed_windows: data.completed_windows,
+    total_windows: data.total_windows,
+    effective_resolution: effectiveResolution,
+    effective_device: effectiveDevice,
+  }
+}
+
+function parseUpscaleProfileEventData(data: Record<string, unknown>): UpscaleProfileEventData {
+  if (data.job_id !== undefined && typeof data.job_id !== 'string') {
+    throw new Error('upscale.profile.job_id must be a string when present.')
+  }
+  if (!isNonEmptyString(data.model_id)) throw new Error('upscale.profile.model_id must be a non-empty string.')
+  if (!isNullableFiniteNumber(data.vram_bytes)) throw new Error('upscale.profile.vram_bytes must be a finite number or null.')
+  if (!isNullableFiniteNumber(data.ram_bytes)) throw new Error('upscale.profile.ram_bytes must be a finite number or null.')
+  if (!isNullableFiniteNumber(data.elapsed_seconds)) {
+    throw new Error('upscale.profile.elapsed_seconds must be a finite number or null.')
+  }
+  const selectedDevice = requireNullableString(data.selected_device, 'upscale.profile.selected_device')
+  const deviceRationale = requireNullableString(data.device_rationale, 'upscale.profile.device_rationale')
+  return {
+    ...(data.job_id !== undefined ? { job_id: data.job_id } : {}),
+    model_id: data.model_id,
+    vram_bytes: data.vram_bytes,
+    ram_bytes: data.ram_bytes,
+    elapsed_seconds: data.elapsed_seconds,
+    selected_device: selectedDevice,
+    device_rationale: deviceRationale,
+  }
+}
+
+function parseOutputVerificationEventData(data: Record<string, unknown>): OutputVerificationEventData {
+  if (data.job_id !== undefined && typeof data.job_id !== 'string') {
+    throw new Error('output_verification.result.job_id must be a string when present.')
+  }
+  if (!isVerdict(data.verdict)) throw new Error('output_verification.result.verdict is invalid.')
+  if (!Array.isArray(data.checks)) throw new Error('output_verification.result.checks must be an array.')
+  const checks = data.checks.map((entry, index) => {
+    const field = `output_verification.result.checks[${index}]`
+    if (!isRecord(entry)) throw new Error(`${field} must be an object.`)
+    if (!isNonEmptyString(entry.name)) throw new Error(`${field}.name must be a non-empty string.`)
+    if (!isVerdict(entry.verdict)) throw new Error(`${field}.verdict is invalid.`)
+    if (!isVerificationScalar(entry.measured)) throw new Error(`${field}.measured must be a scalar or null.`)
+    if (entry.expected !== undefined && !isVerificationScalar(entry.expected)) {
+      throw new Error(`${field}.expected must be a scalar or null.`)
+    }
+    if (entry.detail !== undefined && entry.detail !== null && typeof entry.detail !== 'string') {
+      throw new Error(`${field}.detail must be a string or null.`)
+    }
+    return {
+      name: entry.name,
+      verdict: entry.verdict,
+      measured: entry.measured,
+      ...(entry.expected !== undefined ? { expected: entry.expected as number | string | boolean | null } : {}),
+      ...(entry.detail !== undefined ? { detail: entry.detail as string | null } : {}),
+    }
+  })
+  return {
+    ...(data.job_id !== undefined ? { job_id: data.job_id } : {}),
+    verdict: data.verdict,
+    checks,
+  }
+}
+
+function parseRequiredApiError(value: unknown, field: string): ApiV2Error {
+  if (!isRecord(value)) throw new Error(`${field} must be an object or null.`)
+  return {
+    code: typeof value.code === 'string' ? value.code : 'request_failed',
+    message: typeof value.message === 'string' ? value.message : 'Operation failed.',
+    ...(typeof value.retryable === 'boolean' ? { retryable: value.retryable } : {}),
+    ...(isRecord(value.details) ? { details: value.details } : {}),
+  }
+}
+
+function groupIdsByCursor(
+  ids: readonly string[],
+  cursorFor: (id: string) => number,
+): Array<{ afterSeq: number; ids: string[] }> {
+  const groups = new Map<number, string[]>()
+  for (const id of ids) {
+    const afterSeq = cursorFor(id)
+    const bucket = groups.get(afterSeq)
+    if (bucket !== undefined) {
+      bucket.push(id)
+    } else {
+      groups.set(afterSeq, [id])
+    }
+  }
+  return Array.from(groups.entries()).map(([afterSeq, groupedIds]) => ({ afterSeq, ids: groupedIds }))
+}
+
+function safeEventTypeLabel(value: unknown): string | undefined {
+  return typeof value === 'string' && KNOWN_EVENT_TYPE_LABEL_SET.has(value) ? value : undefined
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function isNullableFiniteNumber(value: unknown): value is number | null {
+  return value === null || isFiniteNumber(value)
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === 'string')
+}
+
+function isVerdict(value: unknown): value is 'pass' | 'borderline' | 'fail' {
+  return typeof value === 'string' && VALID_VERDICTS.includes(value as 'pass' | 'borderline' | 'fail')
+}
+
+function isVerificationScalar(value: unknown): value is number | string | boolean | null {
+  return value === null
+    || typeof value === 'string'
+    || typeof value === 'boolean'
+    || (typeof value === 'number' && Number.isFinite(value))
 }
 
 function parseBatchItem(payload: unknown, field: string): BatchItem {
