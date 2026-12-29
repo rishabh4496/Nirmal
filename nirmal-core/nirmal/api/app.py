@@ -17,7 +17,9 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 from urllib.parse import parse_qsl
 
@@ -44,10 +46,12 @@ from nirmal.core import (
     ValidationFailure,
 )
 from nirmal.core.models_v2 import (
+    SUBTITLE_MODES,
     BatchCreateRequest,
     DiscardRequest,
     JobCreateV2Request,
     SegmentationSettings,
+    SubtitleSettings,
     UpscaleSettings,
     validate_upscale_against_model,
 )
@@ -643,6 +647,80 @@ def _validate_upscale_engine(settings: UpscaleSettings, provider: Callable[[str]
     return package
 
 
+def _subtitle_engine_status(settings: SubtitleSettings | None) -> Any | None:
+    """Read the optional NIR-013 engine's offline checkpoint status.
+
+    Returns ``None`` when the engine package is absent. This API never provides a
+    substitute engine and never runs ASR from a readiness check; it only calls
+    ``engine_status``.
+    """
+    try:
+        engine = importlib.import_module("nirmal.subtitles.engine")
+    except ImportError:
+        return None
+    model_root = os.environ.get("NIRMAL_SUBTITLE_MODEL_ROOT")
+    return engine.engine_status(
+        Path(model_root) if model_root else None,
+        checkpoint=settings.checkpoint if settings is not None else "auto",
+        device=settings.device if settings is not None else "auto",
+    )
+
+
+def _subtitle_engine_reason(settings: SubtitleSettings | None) -> str | None:
+    """``None`` when the selected subtitle engine is available, else a safe reason code.
+
+    Every failure (absent package, raised status, unexpected shape) fails closed.
+    """
+    try:
+        status = _subtitle_engine_status(settings)
+    except Exception:  # noqa: BLE001 - readiness must not leak engine detail
+        return "subtitle_engine_unavailable"
+    if status is None:
+        return "engine_not_installed"
+    if bool(getattr(status, "available", False)):
+        return None
+    reason = getattr(status, "reason_code", None)
+    if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_.-]{1,80}", reason):
+        return reason
+    return "subtitle_engine_unavailable"
+
+
+def _probe_subtitle_input(path: Path) -> Any:
+    """Build the small probe shape used by subtitle-only v2 preflight.
+
+    Subtitle-only intake does not depend on the optional upscale package or its
+    color classifier. It uses the core ffprobe/PyAV media probe to freeze stream
+    counts and the input timeline.
+    """
+    from nirmal.scanner.probe import MediaProbeError, probe_media
+
+    try:
+        media = probe_media(path)
+    except (MediaProbeError, OSError, ValueError) as exc:
+        raise ValueError("Input could not be probed.") from exc
+    video = media.video_stream
+    rate = media.frame_rate or Fraction(0, 1)
+    return SimpleNamespace(
+        path=str(path),
+        container=media.format_name or "unknown",
+        video_codec=video.codec_name or "unknown",
+        width=video.width,
+        height=video.height,
+        fps_num=int(rate.numerator),
+        fps_den=int(rate.denominator),
+        duration_seconds=float(media.duration) if media.duration is not None else None,
+        frame_count=media.frame_count,
+        pix_fmt=video.pixel_format,
+        bit_depth=None,
+        color_primaries=None,
+        color_transfer=None,
+        color_space=None,
+        color_range=None,
+        audio_stream_count=sum(stream.codec_type == "audio" for stream in media.streams),
+        subtitle_stream_count=sum(stream.codec_type == "subtitle" for stream in media.streams),
+    )
+
+
 def _probe_json(probe: Any) -> dict[str, Any]:
     fields = (
         "path", "container", "video_codec", "width", "height", "fps_num", "fps_den", "duration_seconds",
@@ -778,26 +856,39 @@ def _build_v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dic
             rejected(path, "Input extension is not supported.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
             continue
         try:
-            probe = package.probe_video(str(path))
+            probe = _probe_subtitle_input(path) if body.mode == "subtitle_only" else package.probe_video(str(path))
         except (ValueError, OSError):
             rejected(path, "Input could not be probed.", metadata=metadata)
             continue
-        try:
-            verdict = package.classify_color(probe)
-        except (ValueError, OSError):
-            rejected(path, "Input could not be probed.", metadata=metadata)
-            continue
-        if not bool(getattr(verdict, "accepted", False)):
-            reason_code = getattr(verdict, "reason_code", "unknown")
-            rejected(path, "Input color profile is not supported.", details={"reason_code": str(reason_code)}, metadata=metadata)
-            manifest[-1]["error"]["code"] = "unsupported_color_profile"
-            continue
+        if body.mode != "subtitle_only":
+            try:
+                verdict = package.classify_color(probe)
+            except (ValueError, OSError):
+                rejected(path, "Input could not be probed.", metadata=metadata)
+                continue
+            if not bool(getattr(verdict, "accepted", False)):
+                reason_code = getattr(verdict, "reason_code", "unknown")
+                rejected(path, "Input color profile is not supported.", details={"reason_code": str(reason_code)}, metadata=metadata)
+                manifest[-1]["error"]["code"] = "unsupported_color_profile"
+                continue
         subtitle_count = int(getattr(probe, "subtitle_stream_count", 0) or 0)
+        audio_count = int(getattr(probe, "audio_stream_count", 0) or 0)
+        if body.mode in SUBTITLE_MODES and subtitle_count == 0 and audio_count == 0:
+            # Generation needs audio; sources that already carry subtitles skip generation.
+            rejected(path, "Subtitle generation requires an audio stream.", details={"reason_code": "audio_stream_missing"}, metadata=metadata)
+            manifest[-1]["error"]["code"] = "subtitle_audio_missing"
+            continue
         container = body.output.container
         if container == "auto":
             container = "mkv" if subtitle_count > 0 else "mp4"
         extension = ".mkv" if container == "mkv" else ".mp4"
-        output_label = "restored" if body.mode == "restore_only" else "upscaled"
+        output_label = {
+            "restore_only": "restored",
+            "upscale_only": "upscaled",
+            "restore_then_upscale": "restored-upscaled",
+            "subtitle_only": "subtitled",
+            "restore_then_upscale_and_subtitle": "restored-upscaled-subtitled",
+        }[body.mode]
         output_path = output_root / f"{path.stem}.{output_label}{extension}"
         output_key = _normalized_path_key(output_path)
         if output_key in seen_outputs:
@@ -859,7 +950,8 @@ def create_app(
     v2_dispatcher = V2JobDispatcher(
         store,
         executor=v2_executor,
-        model_is_selectable=v2_model_is_selectable or (lambda: _available_engine_count() > 0),
+        model_is_selectable=v2_model_is_selectable or (lambda: _available_engine_count() > 0 or _subtitle_engine_reason(None) is None),
+        subtitle_engine_is_ready=lambda subtitle: _subtitle_engine_reason(SubtitleSettings.model_validate(subtitle)) is None,
     )
     def has_active_video_work() -> bool:
         return store.has_active_video_work()
@@ -977,8 +1069,20 @@ def create_app(
             raise _ApiFault(422, "unsupported_mode", "restore_then_upscale is not implemented in this slice.", details={"field": "mode"})
         if body.upscale is not None:
             package = _validate_upscale_engine(body.upscale, engine_status_provider)
+        elif body.mode == "subtitle_only":
+            package = None
         else:
             package = _load_upscale_api()
+        if body.subtitle is not None:
+            # Fail closed before any manifest or durable row exists.
+            reason = await asyncio.to_thread(_subtitle_engine_reason, body.subtitle)
+            if reason is not None:
+                raise _ApiFault(
+                    409,
+                    "subtitle_engine_not_available",
+                    "The selected local subtitle engine is not available.",
+                    details={"reason_code": reason},
+                )
         if not v2_dispatcher.processing_workers_ready:
             raise _ApiFault(
                 503,
@@ -1119,6 +1223,7 @@ def create_app(
             "profile_id": None,
             "restoration_settings": body.restoration_settings.model_dump(mode="json", exclude_unset=True) if body.restoration_settings else None,
             "upscale": body.upscale.model_dump(mode="json") if body.upscale else None,
+            "subtitle": body.subtitle.model_dump(mode="json") if body.subtitle else None,
             "segmentation": body.segmentation.model_dump(mode="json") if body.segmentation else None,
             "output": body.output.model_dump(mode="json"),
         }))

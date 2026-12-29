@@ -74,6 +74,42 @@ def test_v2_mode_models_are_strict_for_all_three_modes():
         _parse_batch(unknown_restoration)
 
 
+def test_v2_subtitle_modes_require_the_documented_settings_shape():
+    subtitle = {"checkpoint": "tiny", "device": "cpu"}
+    subtitle_only = _restore_only_body()
+    subtitle_only.update(mode="subtitle_only", restoration_settings=None, upscale=None, subtitle=subtitle)
+    assert _parse_batch(subtitle_only).subtitle.model_dump(mode="json") == subtitle
+
+    combined = _restore_only_body()
+    combined.update(
+        mode="restore_then_upscale_and_subtitle",
+        upscale=_upscale_settings(),
+        subtitle=subtitle,
+    )
+    assert _parse_batch(combined).mode == "restore_then_upscale_and_subtitle"
+
+    single_job = {
+        "source": {"kind": "file", "path": "C:\\media\\clip.mkv"},
+        "restoration_settings": None,
+        "upscale": None,
+        "subtitle": subtitle,
+        "output": _restore_only_body()["output"],
+        "mode": "subtitle_only",
+    }
+    assert JobCreateV2Request.model_validate_json(json.dumps(single_job)).subtitle.device == "cpu"
+
+    with pytest.raises(ValidationError, match="subtitle_only requires"):
+        _parse_batch({**subtitle_only, "subtitle": None})
+    with pytest.raises(ValidationError, match="subtitle_only requires"):
+        _parse_batch({**subtitle_only, "profile_id": "unused-profile"})
+    with pytest.raises(ValidationError, match="restore_then_upscale_and_subtitle requires"):
+        _parse_batch({**combined, "upscale": None})
+    with pytest.raises(ValidationError):
+        _parse_batch({**subtitle_only, "subtitle": {"checkpoint": "turbo", "device": "cpu"}})
+    with pytest.raises(ValidationError, match="only valid for subtitle modes"):
+        _parse_batch({**_restore_only_body(), "subtitle": subtitle})
+
+
 def test_v2_upscale_scale_device_path_and_segmentation_validation():
     body = _restore_only_body()
     body.update(mode="upscale_only", restoration_settings=None, upscale=_upscale_settings())

@@ -13,6 +13,7 @@ from .planner import (
     verify_stream_copy_video_content,
 )
 from .runner import MuxExecution, MuxExecutionError, run_full_stream_nvenc, run_mux, run_stream_copy
+from .subtitles import SubtitleMuxError, SubtitleMuxResult, mux_generated_english_subtitles
 from .verified import (
     VerifiedAssemblyRejectedError,
     assemble_verified_output,
@@ -20,6 +21,9 @@ from .verified import (
 )
 
 __all__ = [
+    "SubtitleMuxError",
+    "SubtitleMuxResult",
+    "mux_generated_english_subtitles",
     "MuxAssessment",
     "MuxExecution",
     "MuxExecutionError",

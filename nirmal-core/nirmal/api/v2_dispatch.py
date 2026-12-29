@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 from nirmal.core import JobStore
+from nirmal.core.models_v2 import SUBTITLE_MODES
 
 
 class V2WorkerUnavailable(RuntimeError):
@@ -58,10 +59,14 @@ class V2JobDispatcher:
         *,
         executor: V2Executor | None = None,
         model_is_selectable: Callable[[], bool] | None = None,
+        subtitle_engine_is_ready: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
         self._store = store
         self._executor = executor
         self._model_is_selectable = model_is_selectable
+        # Receives the frozen ``subtitle`` settings of one job. Subtitle jobs stay
+        # queued, never executed, unless this returns True for their own selection.
+        self._subtitle_engine_is_ready = subtitle_engine_is_ready
         self._active_jobs: set[str] = set()
         self._closed = False
 
@@ -85,6 +90,21 @@ class V2JobDispatcher:
         if not self.processing_workers_ready:
             raise V2WorkerUnavailable("No usable v2 processing worker and verified selectable model are bound.")
 
+    def subtitle_engine_ready_for(self, snapshot: dict[str, Any]) -> bool:
+        """Whether a job's subtitle stage can run; non-subtitle jobs are always eligible.
+
+        Missing or raising readiness checks are treated as not ready (fail closed).
+        """
+        request = snapshot.get("request") or {}
+        if request.get("mode") not in SUBTITLE_MODES:
+            return True
+        if self._subtitle_engine_is_ready is None:
+            return False
+        try:
+            return bool(self._subtitle_engine_is_ready(dict(request.get("subtitle") or {})))
+        except Exception:  # noqa: BLE001 - readiness is fail-closed
+            return False
+
     async def startup(self) -> dict[str, list[str]]:
         """Recover interrupted v2 state and report queued work for dispatch."""
         self._closed = False
@@ -94,19 +114,25 @@ class V2JobDispatcher:
             for job_id in queued:
                 try:
                     await self.submit(job_id)
-                except V2SubmissionFailed:
+                except (V2SubmissionFailed, V2WorkerUnavailable):
                     continue
             queued = await asyncio.to_thread(self._store.queued_v2_job_ids)
         return {"recovered": recovered, "queued": queued}
 
     async def submit(self, job_id: str) -> None:
-        """Hand a queued durable job to the configured executor."""
+        """Hand a queued durable job to the configured executor.
+
+        A subtitle job whose selected engine is not ready is left queued and is not
+        handed to the executor; ``V2WorkerUnavailable`` reports that deferral.
+        """
         if self._closed:
             raise V2WorkerUnavailable("The v2 dispatcher is shutting down.")
         self.require_worker()
         snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
         if snapshot["state"] != "queued":
             return
+        if not self.subtitle_engine_ready_for(snapshot):
+            raise V2WorkerUnavailable("The subtitle engine is not available for this job's selected checkpoint and device.")
         self._active_jobs.add(job_id)
         try:
             assert self._executor is not None
@@ -143,7 +169,8 @@ class V2JobDispatcher:
         if action == "resume" and result["snapshot"]["state"] == "queued":
             try:
                 await self.submit(job_id)
-            except V2SubmissionFailed:
+            except (V2SubmissionFailed, V2WorkerUnavailable):
+                # The job remains durably queued until its worker or engine is ready.
                 pass
             result["snapshot"] = await asyncio.to_thread(self._store.get_v2_job, job_id)
         return result
@@ -174,7 +201,8 @@ class V2JobDispatcher:
                 if snapshot["batch_id"] == batch_id:
                     try:
                         await self.submit(job_id)
-                    except V2SubmissionFailed:
+                    except (V2SubmissionFailed, V2WorkerUnavailable):
+                        # Deferred (for example, subtitle engine not ready): the job stays queued.
                         continue
             result["snapshot"] = await asyncio.to_thread(self._store.get_v2_batch, batch_id)
         return result

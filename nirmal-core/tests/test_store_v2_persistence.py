@@ -11,7 +11,10 @@ from nirmal.core.errors import ConflictError
 
 
 def _settings(mode: str, marker: str) -> dict:
-    upscale = None if mode == "restore_only" else {
+    has_restoration = mode in {"restore_only", "restore_then_upscale", "restore_then_upscale_and_subtitle"}
+    has_upscale = mode in {"upscale_only", "restore_then_upscale", "restore_then_upscale_and_subtitle"}
+    has_subtitle = mode in {"subtitle_only", "restore_then_upscale_and_subtitle"}
+    upscale = None if not has_upscale else {
         "family": "fast",
         "model_id": marker,
         "quality_preset": "balanced",
@@ -31,8 +34,9 @@ def _settings(mode: str, marker: str) -> dict:
         "on_error": "continue",
         "mode": mode,
         "profile_id": None,
-        "restoration_settings": {"model_id": marker} if mode != "upscale_only" else None,
+        "restoration_settings": {"model_id": marker} if has_restoration else None,
         "upscale": upscale,
+        "subtitle": {"checkpoint": "tiny", "device": "cpu"} if has_subtitle else None,
         "segmentation": {"enabled": "auto", "target_part_duration_seconds": 300, "hard_cut_snap_tolerance_seconds": 30, "keep_parts": True},
         "output": {"output_root": f"C:\\out\\{marker}", "temp_root": None, "container": "auto", "codec": "h264", "quality": "same_as_source", "overwrite": "reject", "color_policy": "sdr_bt709_only"},
     }
@@ -62,10 +66,16 @@ def test_batches_keep_mode_and_settings_isolated_and_stage_plans_are_mode_specif
         restore_batch, restore_job = _create_batch(store, "restore_only", "restore-model-a")
         upscale_batch, upscale_job = _create_batch(store, "upscale_only", "upscale-model-b")
         combined_batch, combined_job = _create_batch(store, "restore_then_upscale", "combined-model-c")
+        subtitle_batch, subtitle_job = _create_batch(store, "subtitle_only", "subtitle-model-d")
+        combined_subtitle_batch, combined_subtitle_job = _create_batch(
+            store, "restore_then_upscale_and_subtitle", "combined-subtitle-model-e"
+        )
 
         restore_snapshot = store.get_v2_batch(restore_batch)
         upscale_snapshot = store.get_v2_batch(upscale_batch)
         combined_snapshot = store.get_v2_batch(combined_batch)
+        subtitle_snapshot = store.get_v2_batch(subtitle_batch)
+        combined_subtitle_snapshot = store.get_v2_batch(combined_subtitle_batch)
         assert restore_snapshot["settings"]["mode"] == "restore_only"
         assert restore_snapshot["settings"]["restoration_settings"]["model_id"] == "restore-model-a"
         assert restore_snapshot["settings"]["upscale"] is None
@@ -74,6 +84,10 @@ def test_batches_keep_mode_and_settings_isolated_and_stage_plans_are_mode_specif
         assert upscale_snapshot["settings"]["upscale"]["model_id"] == "upscale-model-b"
         assert combined_snapshot["settings"]["mode"] == "restore_then_upscale"
         assert combined_snapshot["settings"]["upscale"]["model_id"] == "combined-model-c"
+        assert subtitle_snapshot["settings"]["mode"] == "subtitle_only"
+        assert subtitle_snapshot["settings"]["subtitle"] == {"checkpoint": "tiny", "device": "cpu"}
+        assert combined_subtitle_snapshot["settings"]["mode"] == "restore_then_upscale_and_subtitle"
+        assert combined_subtitle_snapshot["settings"]["subtitle"] == {"checkpoint": "tiny", "device": "cpu"}
 
         restore_job_snapshot = store.get_v2_job(restore_job)
         upscale_job_snapshot = store.get_v2_job(upscale_job)
@@ -90,6 +104,14 @@ def test_batches_keep_mode_and_settings_isolated_and_stage_plans_are_mode_specif
             ("assemble", "queued", None), ("output_verify", "queued", None),
         ]
         assert store.get_v2_job(combined_job)["request"]["restoration_settings"]["model_id"] == "combined-model-c"
+        subtitle_job_snapshot = store.get_v2_job(subtitle_job)
+        assert subtitle_job_snapshot["request"]["subtitle"] == {"checkpoint": "tiny", "device": "cpu"}
+        assert [(stage["stage"], stage["state"], stage["reason"]) for stage in subtitle_job_snapshot["stages"]] == [
+            ("scan", "skipped", "standalone_subtitles"), ("restore", "skipped", "standalone_subtitles"),
+            ("verify", "skipped", "standalone_subtitles"), ("upscale", "skipped", "standalone_subtitles"),
+            ("assemble", "queued", None), ("output_verify", "queued", None),
+        ]
+        assert store.get_v2_job(combined_subtitle_job)["request"]["subtitle"]["checkpoint"] == "tiny"
 
         before = store.get_v2_batch(restore_batch)
         _create_batch(store, "upscale_only", "upscale-model-d")
