@@ -2,15 +2,18 @@
 
 Nothing in this module writes, copies, renames, or deletes a file. Roots come only from
 explicit arguments, the ``KUKKIRI_WEIGHTS_ROOT`` and ``NIRMAL_WEIGHTS_ROOTS`` environment
-variables, or the documented ``F:/kukkiri/models`` folder when it exists. Symlinks and
-Windows reparse points (junctions included) are rejected for every component of a root
-and for every inventoried entry, so an inventoried path never resolves outside its root.
+variables, or a ``documented_root`` the caller passes explicitly. No location is assumed by
+default. Symlinks and Windows reparse points (junctions included) are rejected for every raw
+component of a root and for every inventoried entry, so an inventoried path never resolves
+outside its root.
 
-Each recognized weight file is hashed locally with SHA-256. A candidate is ``verified``
-only when its exact hash matches a repository-pinned artifact whose model carries verified
-license evidence and a pinned version, and no other pin with that hash names a different
-license. Everything else is ``unverified``. Filenames and folder names never supply a
-license.
+Each recognized weight file is hashed locally with SHA-256 and compared against the SHA-256
+values pinned in ``registry.py``. A match is labelled ``hash_matched_registry_pin`` only when
+every matched pin carries complete registry evidence under one license identity. That label
+means the file's bytes are identical to a registry pin. It does NOT verify upstream commit
+provenance or upstream license text: the registry pins no upstream commit SHA and no upstream
+license-file hash. Everything else is ``unverified``. Filenames and folder names never supply
+a license.
 """
 
 from __future__ import annotations
@@ -26,10 +29,12 @@ from typing import Any
 from nirmal.api.registry import REGISTRY
 
 DOCUMENTED_KUKKIRI_MODELS_ROOT = Path("F:/kukkiri/models")
+# Opt-in only: pass ``documented_root=DOCUMENTED_KUKKIRI_ROOT`` to scan this location.
+DOCUMENTED_KUKKIRI_ROOT = DOCUMENTED_KUKKIRI_MODELS_ROOT
 RECOGNIZED_SUFFIXES: frozenset[str] = frozenset({".safetensors", ".pth", ".pt", ".ckpt", ".onnx", ".engine"})
 DEFAULT_MAX_DEPTH = 8
 
-STATE_VERIFIED = "verified"
+STATE_HASH_MATCHED_REGISTRY_PIN = "hash_matched_registry_pin"
 STATE_UNVERIFIED = "unverified"
 
 ROOT_SCANNED = "scanned"
@@ -130,7 +135,11 @@ def pins_from_registry() -> tuple[PinnedArtifact, ...]:
 
 
 def classify_candidate(sha256: str, size_bytes: int, pins: Iterable[PinnedArtifact]) -> Classification:
-    """Label a locally computed hash against pinned evidence. Never infers from names or folders."""
+    """Label a locally computed hash against registry pins. Never infers from names or folders.
+
+    ``hash_matched_registry_pin`` reflects a byte-identity match against ``registry.py`` only.
+    It is not upstream commit verification and not upstream license verification.
+    """
     matches = [pin for pin in pins if pin.sha256 == sha256]
     if not matches:
         return Classification(STATE_UNVERIFIED, ("no_pinned_hash",), None, ())
@@ -149,41 +158,47 @@ def classify_candidate(sha256: str, size_bytes: int, pins: Iterable[PinnedArtifa
     if len({(pin.license_id, pin.license_label, pin.license_status) for pin in matches}) > 1:
         return Classification(STATE_UNVERIFIED, ("ambiguous_pinned_license",), None, pinned)
 
-    pin = matches[0]
+    # Every matched entry must satisfy the evidence checks, not only the first one.
     reasons: list[str] = []
-    if pin.expected_bytes is not None and pin.expected_bytes != size_bytes:
+    if any(pin.expected_bytes is not None and pin.expected_bytes != size_bytes for pin in matches):
         reasons.append("pinned_size_mismatch")
-    if pin.license_status != "verified" or not pin.license_id:
+    if any(pin.license_status != "verified" or not pin.license_id for pin in matches):
         reasons.append("pinned_license_unverified")
-    if not pin.version:
+    if any(not pin.version for pin in matches):
         reasons.append("pinned_version_missing")
     if reasons:
         return Classification(STATE_UNVERIFIED, tuple(reasons), None, pinned)
 
+    # All matches share one license identity (checked above), so the first one is representative.
+    pin = matches[0]
     license_record = {
         "license_id": pin.license_id,
         "license_label": pin.license_label,
         "license_status": pin.license_status,
         "source": "pinned_registry",
     }
-    return Classification(STATE_VERIFIED, (), license_record, pinned)
+    return Classification(STATE_HASH_MATCHED_REGISTRY_PIN, (), license_record, pinned)
 
 
 def discover_weights(
     explicit_roots: Iterable[str | os.PathLike[str]] = (),
     *,
     environ: Mapping[str, str] | None = None,
-    documented_root: str | os.PathLike[str] | None = DOCUMENTED_KUKKIRI_MODELS_ROOT,
+    documented_root: str | os.PathLike[str] | None = None,
     pins: Sequence[PinnedArtifact] | None = None,
     max_depth: int = DEFAULT_MAX_DEPTH,
 ) -> DiscoveryReport:
     """Inventory recognized weight files under configured roots without modifying anything.
 
     Roots are processed in this order: explicit arguments, ``KUKKIRI_WEIGHTS_ROOT``,
-    ``NIRMAL_WEIGHTS_ROOTS`` (``os.pathsep`` separated), then ``documented_root`` when it
-    exists. Duplicate roots are scanned once. Pass ``documented_root=None`` to disable it.
-    ``max_depth`` bounds how many path components below a root a file may sit.
+    ``NIRMAL_WEIGHTS_ROOTS`` (``os.pathsep`` separated), then ``documented_root`` when one is
+    given and exists. No location is assumed by default; pass
+    ``documented_root=DOCUMENTED_KUKKIRI_ROOT`` to opt in. Blank roots are ignored and duplicate
+    roots are scanned once. ``max_depth`` (at least 1) bounds how many path components below a
+    root a file may sit. Directories beyond that bound are reported as ``max_depth_exceeded``.
     """
+    if max_depth < 1:
+        raise ValueError("max_depth must be at least 1")
     env = os.environ if environ is None else environ
     pin_set = pins_from_registry() if pins is None else tuple(pins)
 
@@ -203,16 +218,17 @@ def discover_weights(
     rejected: list[RejectedEntry] = []
     seen: set[str] = set()
     for source, configured in requested:
-        absolute = os.path.abspath(configured)
-        key = os.path.normcase(absolute)
+        if not configured.strip():
+            continue
+        key = os.path.normcase(os.path.abspath(configured))
         if key in seen:
             continue
         seen.add(key)
 
-        state, reason = _check_root(absolute)
+        absolute, state, reason, identity = _check_root(configured)
         statuses.append(RootStatus(source, configured, state, reason, absolute))
-        if state == ROOT_SCANNED:
-            _scan_root(absolute, max_depth, pin_set, candidates, rejected)
+        if state == ROOT_SCANNED and identity is not None:
+            _scan_root(absolute, identity, max_depth, pin_set, candidates, rejected)
 
     candidates.sort(key=lambda item: (item.root, item.relative_path))
     rejected.sort(key=lambda item: (item.root, item.relative_path))
@@ -226,20 +242,38 @@ def _is_link_like(st: os.stat_result) -> bool:
     return bool((getattr(st, "st_file_attributes", None) or 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _check_root(absolute: str) -> tuple[str, str | None]:
-    """Reject a root whose own path or any ancestor is a link, and require an existing directory."""
-    for node in (absolute, *map(str, Path(absolute).parents)):
+def _check_root(configured: str) -> tuple[str, str, str | None, tuple[int, int] | None]:
+    """Validate one configured root. Returns ``(absolute, state, reason, identity)``.
+
+    Each raw component is lstat-ed before any ``..`` is applied, so a link named earlier in the
+    configured path cannot be hidden by a later ``..`` that lexically collapses back into a clean
+    path. Ancestors of the normalized path are checked as well.
+    """
+    absolute = os.path.abspath(configured)
+    raw = Path(os.path.join(os.getcwd(), configured))
+    nodes: list[str] = []
+    current = Path(raw.anchor)
+    for part in raw.parts[1:]:
+        current = current / part
+        if part != "..":
+            nodes.append(str(current))
+    nodes.extend([absolute, *map(str, Path(absolute).parents)])
+
+    identity: tuple[int, int] | None = None
+    for node in nodes:
         try:
             st = os.lstat(node)
         except (FileNotFoundError, NotADirectoryError):
-            return ROOT_MISSING, "not_found"
+            return absolute, ROOT_MISSING, "not_found", None
         except OSError:
-            return ROOT_REJECTED, "unreadable"
+            return absolute, ROOT_REJECTED, "unreadable", None
         if _is_link_like(st):
-            return ROOT_REJECTED, "reparse_point_in_root_path"
-        if node == absolute and not stat.S_ISDIR(st.st_mode):
-            return ROOT_MISSING, "not_a_directory"
-    return ROOT_SCANNED, None
+            return absolute, ROOT_REJECTED, "reparse_point_in_root_path", None
+        if node == absolute:
+            if not stat.S_ISDIR(st.st_mode):
+                return absolute, ROOT_REJECTED, "not_a_directory", None
+            identity = (st.st_dev, st.st_ino)
+    return absolute, ROOT_SCANNED, None, identity
 
 
 def _is_within(root: str, path: str) -> bool:
@@ -249,21 +283,40 @@ def _is_within(root: str, path: str) -> bool:
         return False
 
 
+def _directory_problem(path: str, identity: tuple[int, int]) -> str | None:
+    """Re-check a directory immediately before listing it. Returns a rejection reason, or None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return "unreadable_directory"
+    if _is_link_like(st):
+        return "reparse_point"
+    if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != identity:
+        return "changed_during_scan"
+    return None
+
+
 def _scan_root(
     root: str,
+    root_identity: tuple[int, int],
     max_depth: int,
     pins: tuple[PinnedArtifact, ...],
     candidates: list[WeightCandidate],
     rejected: list[RejectedEntry],
 ) -> None:
-    stack: list[tuple[str, tuple[str, ...]]] = [(root, ())]
+    stack: list[tuple[str, tuple[str, ...], tuple[int, int]]] = [(root, (), root_identity)]
     while stack:
-        directory, parts = stack.pop()
+        directory, parts, identity = stack.pop()
+        dir_rel = "/".join(parts) or "."
+        problem = _directory_problem(directory, identity)
+        if problem is not None:
+            rejected.append(RejectedEntry(root, dir_rel, problem))
+            continue
         try:
             with os.scandir(directory) as iterator:
                 entries = sorted(iterator, key=lambda entry: entry.name)
         except OSError:
-            rejected.append(RejectedEntry(root, "/".join(parts) or ".", "unreadable_directory"))
+            rejected.append(RejectedEntry(root, dir_rel, "unreadable_directory"))
             continue
 
         for entry in entries:
@@ -283,14 +336,14 @@ def _scan_root(
                 continue
             if stat.S_ISDIR(st.st_mode):
                 if len(rel_parts) < max_depth:
-                    stack.append((path, rel_parts))
+                    stack.append((path, rel_parts, (st.st_dev, st.st_ino)))
+                else:
+                    rejected.append(RejectedEntry(root, rel, "max_depth_exceeded"))
                 continue
             if os.path.splitext(entry.name)[1].casefold() not in RECOGNIZED_SUFFIXES:
                 continue
             if not stat.S_ISREG(st.st_mode):
                 rejected.append(RejectedEntry(root, rel, "not_a_regular_file"))
-                continue
-            if len(rel_parts) > max_depth:
                 continue
             try:
                 digest = _sha256_stable(path, st)
@@ -316,15 +369,25 @@ def _scan_root(
 
 
 def _sha256_stable(path: str, before: os.stat_result) -> str:
-    """Stream-hash a file opened read-only, rejecting it if its identity or metadata moves."""
+    """Stream-hash a file opened read-only, rejecting it if its identity, size, or mtime moves.
+
+    Identity is checked on the opened handle before reading. Identity, size, and mtime are checked
+    again on the handle after reading and on a fresh path lstat after that.
+    """
+    expected_identity = (before.st_dev, before.st_ino)
+    expected_meta = (before.st_size, before.st_mtime_ns)
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
         opened = os.fstat(stream.fileno())
-        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+        if (opened.st_dev, opened.st_ino) != expected_identity:
             raise _ChangedDuringScan(path)
         while block := stream.read(_HASH_BLOCK_BYTES):
             digest.update(block)
+        finished = os.fstat(stream.fileno())
     after = os.lstat(path)
-    if _is_link_like(after) or (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+    if _is_link_like(after):
         raise _ChangedDuringScan(path)
+    for seen in (finished, after):
+        if (seen.st_dev, seen.st_ino) != expected_identity or (seen.st_size, seen.st_mtime_ns) != expected_meta:
+            raise _ChangedDuringScan(path)
     return digest.hexdigest()

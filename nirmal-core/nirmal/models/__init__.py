@@ -2,6 +2,7 @@
 
 from .kukkiri_weights import (
     DOCUMENTED_KUKKIRI_MODELS_ROOT,
+    DOCUMENTED_KUKKIRI_ROOT,
     RECOGNIZED_SUFFIXES,
     DiscoveryReport,
     PinnedArtifact,

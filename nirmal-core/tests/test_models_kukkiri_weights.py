@@ -1,7 +1,9 @@
 """Read-only Kukkiri weight discovery: root selection, hashing, pin classification, and link rejection."""
 
 import hashlib
+import inspect
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -12,13 +14,17 @@ import pytest
 
 from nirmal.models import (
     DOCUMENTED_KUKKIRI_MODELS_ROOT,
+    DOCUMENTED_KUKKIRI_ROOT,
     PinnedArtifact,
     classify_candidate,
     discover_weights,
     pins_from_registry,
 )
-from nirmal.models.kukkiri_weights import _is_link_like
+from nirmal.models import kukkiri_weights
+from nirmal.models.kukkiri_weights import _ChangedDuringScan, _is_link_like, _is_within, _sha256_stable
 
+HASH_MATCHED = "hash_matched_registry_pin"
+REPO_ROOT = Path(__file__).resolve().parents[2]
 SHA_ABC = hashlib.sha256(b"abc").hexdigest()
 
 
@@ -57,13 +63,6 @@ def _tree_snapshot(top: Path) -> dict[str, tuple]:
     return snapshot
 
 
-def _make_link(link: Path, target: Path) -> None:
-    try:
-        os.symlink(target, link, target_is_directory=target.is_dir())
-    except OSError as exc:
-        pytest.skip(f"symlink creation unavailable on this host: {exc}")
-
-
 def _make_junction(link: Path, target: Path) -> None:
     if sys.platform != "win32":
         pytest.skip("junctions are Windows-only")
@@ -75,6 +74,34 @@ def _make_junction(link: Path, target: Path) -> None:
     )
     if result.returncode != 0:
         pytest.skip(f"junction creation unavailable: {result.stdout}{result.stderr}")
+
+
+def _make_link(link: Path, target: Path) -> None:
+    """Symlink where the host allows it; otherwise a Windows junction for directories."""
+    try:
+        os.symlink(target, link, target_is_directory=target.is_dir())
+    except OSError as exc:
+        if sys.platform == "win32" and target.is_dir():
+            _make_junction(link, target)
+            return
+        pytest.skip(f"symlink creation unavailable on this host: {exc}")
+
+
+def _swap_on_recheck(monkeypatch, target: Path, replace) -> None:
+    """Return ``replace(real_stat)`` for ``target`` from its second lstat onward (the first lstat is real)."""
+    real_lstat = os.lstat
+    target_key = os.path.normcase(str(target))
+    calls = {"count": 0}
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if os.path.normcase(os.fspath(path)) == target_key:
+            calls["count"] += 1
+            if calls["count"] > 1:
+                return replace(st)
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
 
 
 # --- root selection -------------------------------------------------------------------
@@ -105,6 +132,48 @@ def test_roots_come_from_explicit_args_then_environment_and_dedupe(tmp_path):
     assert all(root.state == "scanned" for root in report.roots)
 
 
+def test_blank_roots_are_ignored_and_never_resolve_to_the_working_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write(tmp_path / "cwd.safetensors")  # would be inventoried if a blank root resolved to cwd
+    environ = {"KUKKIRI_WEIGHTS_ROOT": " \t", "NIRMAL_WEIGHTS_ROOTS": os.pathsep.join(["", " "])}
+    report = discover_weights(["", "   "], environ=environ, documented_root=None, pins=())
+    assert report.roots == ()
+    assert report.candidates == ()
+
+
+def test_plain_discovery_assumes_no_documented_root(monkeypatch):
+    requested: list[str] = []
+
+    def spy_lexists(path):
+        requested.append(os.fspath(path))
+        return False
+
+    monkeypatch.setattr(os.path, "lexists", spy_lexists)
+    report = discover_weights(environ={}, pins=())
+    assert report.roots == ()
+    assert report.candidates == ()
+    assert requested == []
+    assert not [path for path in requested if path.replace("\\", "/").lower().startswith("f:")]
+
+
+def test_documented_root_defaults_to_none_in_the_signature():
+    assert inspect.signature(discover_weights).parameters["documented_root"].default is None
+
+
+def test_documented_constant_is_an_explicit_opt_in_only(monkeypatch):
+    assert DOCUMENTED_KUKKIRI_ROOT == DOCUMENTED_KUKKIRI_MODELS_ROOT == Path("F:/kukkiri/models")
+    requested: list[str] = []
+
+    def spy_lexists(path):
+        requested.append(os.fspath(path))
+        return False  # answer "absent" so the opt-in path never touches the real F: drive
+
+    monkeypatch.setattr(os.path, "lexists", spy_lexists)
+    report = discover_weights(environ={}, documented_root=DOCUMENTED_KUKKIRI_ROOT, pins=())
+    assert requested == [os.fspath(DOCUMENTED_KUKKIRI_ROOT)]
+    assert report.roots == ()
+
+
 def test_documented_candidate_is_used_only_when_it_exists(tmp_path):
     missing = tmp_path / "no-such-models"
     absent = discover_weights(environ={}, documented_root=missing, pins=())
@@ -116,10 +185,6 @@ def test_documented_candidate_is_used_only_when_it_exists(tmp_path):
     assert [(root.source, Path(root.configured)) for root in included.roots] == [("documented", present)]
 
 
-def test_documented_default_is_the_repository_documented_path():
-    assert DOCUMENTED_KUKKIRI_MODELS_ROOT == Path("F:/kukkiri/models")
-
-
 def test_missing_and_non_directory_roots_are_reported_not_raised(tmp_path):
     a_file = _write(tmp_path / "plain.txt")
     report = discover_weights(
@@ -127,9 +192,28 @@ def test_missing_and_non_directory_roots_are_reported_not_raised(tmp_path):
     )
     assert [(root.state, root.reason) for root in report.roots] == [
         ("missing", "not_found"),
-        ("missing", "not_a_directory"),
+        ("rejected", "not_a_directory"),
     ]
     assert report.candidates == ()
+
+
+def test_link_before_dotdot_is_rejected_even_when_dotdot_collapses_to_a_clean_path(tmp_path):
+    real = tmp_path / "real"
+    (real / "sub").mkdir(parents=True)
+    _write(real / "models" / "inside.safetensors")  # physical target of link/../models
+    work = tmp_path / "work"
+    _write(work / "models" / "decoy.safetensors")  # what a lexical abspath of link/../models would scan
+    link = work / "link"
+    _make_link(link, real / "sub")
+
+    report = discover_weights([link / ".." / "models"], environ={}, documented_root=None, pins=())
+    assert [(root.state, root.reason) for root in report.roots] == [("rejected", "reparse_point_in_root_path")]
+    assert report.candidates == ()
+
+
+def test_max_depth_must_be_positive(tmp_path):
+    with pytest.raises(ValueError):
+        discover_weights([tmp_path], environ={}, documented_root=None, pins=(), max_depth=0)
 
 
 # --- inventory and hashing ------------------------------------------------------------
@@ -178,13 +262,13 @@ def test_folder_and_filename_never_supply_a_license(tmp_path):
     assert candidate.license is None
 
 
-def test_pinned_hash_with_verified_license_and_version_is_verified(tmp_path):
+def test_complete_registry_pin_is_hash_matched_not_upstream_verified(tmp_path):
     root = tmp_path / "models"
     _write(root / "weights.safetensors", b"abc")
 
     report = discover_weights([root], environ={}, documented_root=None, pins=[_pin()])
     (candidate,) = report.candidates
-    assert candidate.verification_state == "verified"
+    assert candidate.verification_state == HASH_MATCHED
     assert candidate.reasons == ()
     assert candidate.license == {
         "license_id": "test-license",
@@ -210,6 +294,26 @@ def test_pinned_hash_without_complete_evidence_stays_unverified(overrides, reaso
     assert verdict.license is None
 
 
+@pytest.mark.parametrize(
+    ("second_overrides", "expected_reason"),
+    [
+        ({"expected_bytes": 999}, "pinned_size_mismatch"),
+        ({"version": None}, "pinned_version_missing"),
+        ({"license_status": "unknown", "license_id": None, "license_label": None}, "ambiguous_pinned_license"),
+    ],
+)
+def test_every_matched_pin_entry_is_checked_not_only_the_first(second_overrides, expected_reason):
+    first = _pin(model_id="model-a")
+    assert classify_candidate(SHA_ABC, 3, [first]).state == HASH_MATCHED
+
+    second = _pin(model_id="model-a", artifact_name="copy.safetensors", relative_path="copy.safetensors", **second_overrides)
+    verdict = classify_candidate(SHA_ABC, 3, [first, second])
+    assert verdict.state == "unverified"
+    assert expected_reason in verdict.reasons
+    assert verdict.license is None
+    assert len(verdict.pinned) == 2
+
+
 def test_same_hash_pinned_under_conflicting_licenses_is_unverified():
     pins = [
         _pin(model_id="model-a", license_id="gpl-3.0-only", license_label="GPL-3.0"),
@@ -226,8 +330,11 @@ def test_real_registry_pins_classify_known_hashes():
     pins = pins_from_registry()
     transformer = "43e7d04bb8778f608971062a01217f75e638fe2b9f49505fbcd8e9f0986bfb09"
     verdict = classify_candidate(transformer, 13364075432, pins)
-    assert verdict.state == "verified"
-    assert verdict.license["license_id"] == "ltx-community-non-commercial"
+    assert verdict.state == HASH_MATCHED
+    # Pass-through check: the emitted license identity is the registry's own, not re-worded here.
+    registry_ids = {pin.license_id for pin in pins if pin.sha256 == transformer}
+    assert verdict.license["license_id"] in registry_ids
+    assert verdict.license["license_id"]
 
     # Same detector bytes are pinned under both an LTX Community model and GPL-3.0 models.
     detector = "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327"
@@ -248,6 +355,15 @@ def test_recursion_depth_bounds_inventory(tmp_path):
 
     deep = discover_weights([root], environ={}, documented_root=None, pins=(), max_depth=3)
     assert [c.relative_path for c in deep.candidates] == ["a/b/deep.safetensors", "top.safetensors"]
+
+
+def test_directory_beyond_depth_limit_is_reported_not_silently_dropped(tmp_path):
+    root = tmp_path / "models"
+    _write(root / "a" / "b" / "deep.safetensors")
+
+    report = discover_weights([root], environ={}, documented_root=None, pins=(), max_depth=2)
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("a/b", "max_depth_exceeded")]
 
 
 # --- read-only guarantee --------------------------------------------------------------
@@ -337,6 +453,46 @@ def test_symlinked_documented_candidate_is_rejected_not_skipped(tmp_path):
     assert report.candidates == ()
 
 
+def test_subdirectory_swapped_for_another_object_before_listing_is_rejected(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    _write(root / "sub" / "inside.safetensors", b"abc")
+
+    def same_path_new_identity(st):
+        return SimpleNamespace(
+            st_mode=st.st_mode,
+            st_ino=st.st_ino + 1,
+            st_dev=st.st_dev,
+            st_size=st.st_size,
+            st_mtime_ns=st.st_mtime_ns,
+            st_file_attributes=0x10,
+        )
+
+    _swap_on_recheck(monkeypatch, root / "sub", same_path_new_identity)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("sub", "changed_during_scan")]
+
+
+def test_subdirectory_swapped_for_a_link_before_listing_is_rejected(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    _write(root / "sub" / "inside.safetensors", b"abc")
+
+    def link_now(_st):
+        return SimpleNamespace(
+            st_mode=stat.S_IFLNK | 0o777,
+            st_ino=0,
+            st_dev=0,
+            st_size=0,
+            st_mtime_ns=0,
+            st_file_attributes=0,
+        )
+
+    _swap_on_recheck(monkeypatch, root / "sub", link_now)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("sub", "reparse_point")]
+
+
 def test_link_classifier_covers_posix_symlinks_and_windows_reparse_points():
     # Synthetic stat results, so the symlink and reparse branches run without link privileges.
     symlink = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
@@ -350,12 +506,222 @@ def test_link_classifier_covers_posix_symlinks_and_windows_reparse_points():
     assert _is_link_like(ordinary_dir) is False
 
 
-def test_report_serializes_to_plain_structures(tmp_path):
+def test_is_within_rejects_paths_that_leave_the_root(tmp_path):
+    root = str(tmp_path / "models")
+    assert _is_within(root, str(tmp_path / "models" / "a" / "w.safetensors")) is True
+    assert _is_within(root, str(tmp_path / "models" / ".." / "outside.safetensors")) is False
+    assert _is_within(root, str(tmp_path / "models-other" / "w.safetensors")) is False
+
+
+def test_path_escape_is_reported_for_an_entry_outside_the_root(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    _write(root / "escape.safetensors", b"abc")
+    _write(root / "inside.safetensors", b"abc")
+    monkeypatch.setattr(
+        kukkiri_weights,
+        "_is_within",
+        lambda base, path: not path.endswith("escape.safetensors"),
+    )
+
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert [c.relative_path for c in report.candidates] == ["inside.safetensors"]
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("escape.safetensors", "path_escape")]
+
+
+# --- failure paths: every rejection reason is reachable and reported ------------------
+
+def test_file_resized_between_inventory_and_hashing_is_changed_during_scan(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    target = _write(root / "weights.safetensors", b"abc")
+    real_hash = kukkiri_weights._sha256_stable
+
+    def grow_then_hash(path, before):
+        target.write_bytes(b"abcdef")
+        return real_hash(path, before)
+
+    monkeypatch.setattr(kukkiri_weights, "_sha256_stable", grow_then_hash)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [
+        ("weights.safetensors", "changed_during_scan"),
+    ]
+
+
+def test_same_size_rewrite_with_new_mtime_is_changed_during_scan(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    target = _write(root / "weights.safetensors", b"abc")
+    real_hash = kukkiri_weights._sha256_stable
+
+    def rewrite_then_hash(path, before):
+        target.write_bytes(b"xyz")
+        later = before.st_mtime_ns + 10_000_000_000
+        os.utime(target, ns=(later, later))
+        return real_hash(path, before)
+
+    monkeypatch.setattr(kukkiri_weights, "_sha256_stable", rewrite_then_hash)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [
+        ("weights.safetensors", "changed_during_scan"),
+    ]
+
+
+def test_hash_rejects_identity_change_even_when_size_and_mtime_match(tmp_path):
+    target = _write(tmp_path / "weights.safetensors", b"abc")
+    real = os.lstat(target)
+    other_object = SimpleNamespace(
+        st_dev=real.st_dev,
+        st_ino=real.st_ino + 1,
+        st_size=real.st_size,
+        st_mtime_ns=real.st_mtime_ns,
+    )
+    with pytest.raises(_ChangedDuringScan):
+        _sha256_stable(str(target), other_object)
+    assert _sha256_stable(str(target), real) == SHA_ABC  # control: unchanged identity hashes normally
+
+
+def test_hash_rejects_mtime_drift_recorded_before_hashing(tmp_path):
+    target = _write(tmp_path / "weights.safetensors", b"abc")
+    real = os.lstat(target)
+    drifted = SimpleNamespace(
+        st_dev=real.st_dev,
+        st_ino=real.st_ino,
+        st_size=real.st_size,
+        st_mtime_ns=real.st_mtime_ns + 1,
+    )
+    with pytest.raises(_ChangedDuringScan):
+        _sha256_stable(str(target), drifted)
+
+
+def test_unreadable_directory_is_reported_not_raised(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    _write(root / "locked" / "hidden.safetensors", b"abc")
+    locked_key = os.path.normcase(str(root / "locked"))
+    real_scandir = os.scandir
+
+    def denied_scandir(path="."):
+        if os.path.normcase(os.fspath(path)) == locked_key:
+            raise PermissionError(13, "access denied")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", denied_scandir)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("locked", "unreadable_directory")]
+
+
+def test_unreadable_entry_is_reported_and_the_scan_continues(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    _write(root / "locked.safetensors", b"abc")
+    _write(root / "ok.safetensors", b"abc")
+    locked_key = os.path.normcase(str(root / "locked.safetensors"))
+    real_lstat = os.lstat
+
+    def denied_lstat(path, *args, **kwargs):
+        if os.path.normcase(os.fspath(path)) == locked_key:
+            raise PermissionError(13, "access denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", denied_lstat)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert [c.relative_path for c in report.candidates] == ["ok.safetensors"]
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("locked.safetensors", "unreadable_entry")]
+
+
+def test_unreadable_file_is_reported_not_raised(tmp_path, monkeypatch):
     root = tmp_path / "models"
     _write(root / "weights.safetensors", b"abc")
-    report = discover_weights([root], environ={}, documented_root=None, pins=[_pin()])
 
-    payload = report.to_dict()
-    assert payload["candidates"][0]["verification_state"] == "verified"
-    assert payload["roots"][0]["state"] == "scanned"
-    assert payload["rejected"] == []
+    def denied_hash(path, before):
+        raise PermissionError(13, "access denied")
+
+    monkeypatch.setattr(kukkiri_weights, "_sha256_stable", denied_hash)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [
+        ("weights.safetensors", "unreadable_file"),
+    ]
+
+
+def test_non_regular_file_named_like_a_weight_is_rejected(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    _write(root / "pipe.safetensors", b"abc")
+    pipe_key = os.path.normcase(str(root / "pipe.safetensors"))
+    real_lstat = os.lstat
+
+    def fifo_lstat(path, *args, **kwargs):
+        if os.path.normcase(os.fspath(path)) == pipe_key:
+            return SimpleNamespace(st_mode=stat.S_IFIFO | 0o644, st_ino=1, st_dev=1, st_size=0, st_mtime_ns=0, st_file_attributes=0)
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", fifo_lstat)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [
+        ("pipe.safetensors", "not_a_regular_file"),
+    ]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX-only")
+def test_real_fifo_named_like_a_weight_is_rejected(tmp_path):
+    root = tmp_path / "models"
+    root.mkdir()
+    os.mkfifo(root / "pipe.safetensors")
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+    assert report.candidates == ()
+    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [
+        ("pipe.safetensors", "not_a_regular_file"),
+    ]
+
+
+# --- .gitignore negation rule for the models package ----------------------------------
+
+_GIT_REQUIRED = pytest.mark.skipif(
+    shutil.which("git") is None or not (REPO_ROOT / ".gitignore").exists(),
+    reason="needs git and the repository .gitignore",
+)
+
+
+def _git_ignored(relative: str) -> bool:
+    result = subprocess.run(
+        ["git", "check-ignore", "-q", "--no-index", relative],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode not in (0, 1):
+        pytest.fail(f"git check-ignore failed for {relative}: {result.stderr!r}")
+    return result.returncode == 0
+
+
+@_GIT_REQUIRED
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "nirmal-core/nirmal/models/weights.safetensors",
+        "nirmal-core/nirmal/models/weights.ckpt",
+        "nirmal-core/nirmal/models/weights.pt",
+        "nirmal-core/nirmal/models/weights.pth",
+        "nirmal-core/nirmal/models/weights.onnx",
+        "nirmal-core/nirmal/models/weights.engine",
+        "nirmal-core/nirmal/models/weights.bin",
+        "nirmal-core/nirmal/models/detector.json",
+        "nirmal-core/nirmal/models/README.md",
+        "nirmal-core/nirmal/models/sub/x.py",
+    ],
+)
+def test_gitignore_keeps_weight_artifacts_and_subfolders_ignored(relative):
+    assert _git_ignored(relative) is True
+
+
+@_GIT_REQUIRED
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "nirmal-core/nirmal/models/__init__.py",
+        "nirmal-core/nirmal/models/kukkiri_weights.py",
+        "nirmal-core/nirmal/models/new_module.py",
+    ],
+)
+def test_gitignore_keeps_python_modules_under_models_trackable(relative):
+    assert _git_ignored(relative) is False

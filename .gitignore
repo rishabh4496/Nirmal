@@ -27,6 +27,8 @@ logs/
 models/
 **/models/
 !nirmal-core/nirmal/models/
+nirmal-core/nirmal/models/*
+!nirmal-core/nirmal/models/*.py
 weights/
 **/weights/
 *.safetensors
