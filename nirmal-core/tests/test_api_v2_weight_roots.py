@@ -29,11 +29,11 @@ def test_no_roots_configured_yields_empty_list(monkeypatch):
 
 def test_matching_filename_never_makes_unverified_model_available(monkeypatch, tmp_path):
     model = get_model("fast.realesrgan-x4plus")
-    assert model is not None and model.artifact_filename == "RealESRGAN_x4plus.pth"
+    assert model is not None and model.artifact_filename == "RealESRGAN_x4plus.safetensors"
     (tmp_path / model.artifact_filename).write_bytes(b"not a real checkpoint; discovery must not hash-verify it as available")
     monkeypatch.setenv("NIRMAL_WEIGHTS_ROOTS", str(tmp_path))
     status = _upscale_engine_status(upscale_package, model.model_id)
-    assert status.state == "unverified"
+    assert status.state in {"size_failed", "hash_failed"}
     assert status.available is False
 
 

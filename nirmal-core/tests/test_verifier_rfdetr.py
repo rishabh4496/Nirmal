@@ -41,11 +41,33 @@ def _roi(frame: int, x0: int, y0: int, x1: int, y1: int) -> SpanROI:
     return SpanROI(frame=frame, x0=x0, y0=y0, x1=x1, y1=y1)
 
 
-def test_inspect_rfdetr_artifact_fails_closed_with_current_unverified_registry(tmp_path) -> None:
+def test_inspect_rfdetr_artifact_fails_closed_with_current_unverified_registry(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     model = registry.BY_ID["rfdetr-seg-medium"]
+    assert model.license_status == "verified"
+    assert model.license_id == "GPL-3.0-only"
+    with pytest.raises(DetectorGateError, match="not found"):
+        inspect_rfdetr_artifact(tmp_path)
 
-    assert model.license_status == "unverified"
-    assert model.license_id is None
+    unverified = ModelSpec(
+        model.model_id,
+        model.display_name,
+        model.version,
+        model.required_hardware,
+        tuple(
+            ArtifactSpec(
+                a.name,
+                a.relative_path,
+                a.expected_bytes,
+                a.sha256,
+                ArtifactLicense(None, "Unverified", "unverified", "test unverified gate"),
+            )
+            for a in model.artifacts
+        ),
+        "test unverified gate",
+    )
+    monkeypatch.setitem(registry.BY_ID, "rfdetr-seg-medium", unverified)
     with pytest.raises(DetectorGateError, match="license is not verified"):
         inspect_rfdetr_artifact(tmp_path)
 

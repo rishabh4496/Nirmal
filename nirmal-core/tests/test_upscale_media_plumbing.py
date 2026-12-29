@@ -238,11 +238,25 @@ def test_verified_spandrel_publish_refuses_unverified_candidate(tmp_path: Path) 
             spec,
             temporary,
             published,
-            model_id="fast.realesrgan-x4plus",
+            model_id="temporal.realbasicvsr",
             weights_root=tmp_path,
         )
 
     assert error.value.reason_code == "unverified"
+    assert not temporary.exists()
+    assert not published.exists()
+
+    with pytest.raises(ModelLoadError) as missing_error:
+        publish_verified_spandrel_part(
+            source,
+            spec,
+            temporary,
+            published,
+            model_id="fast.realesrgan-x4plus",
+            weights_root=tmp_path,
+        )
+
+    assert missing_error.value.reason_code == "missing"
     assert not temporary.exists()
     assert not published.exists()
 

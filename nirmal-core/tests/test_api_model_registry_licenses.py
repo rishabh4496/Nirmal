@@ -32,24 +32,12 @@ def test_models_api_keeps_byte_pins_but_fails_closed_without_artifact_license_pr
     assert response.status_code == 200, response.text
     models = {model["model_id"]: model for model in response.json()["models"]}
     ltx = models["kiyo-ltx-v1.2"]
+    # Mixed verified artifact-scoped licenses (GPL-3.0-only + LTX-2.x-Community)
     assert ltx["license_id"] is None
-    assert ltx["license_label"] == UNVERIFIED_LTX_LABEL
-    assert ltx["license_status"] == "unverified"
+    assert ltx["license_status"] == "verified"
     assert ltx["verification_state"] == "missing"
     assert ltx["local_available"] is False
-    assert ltx["licenses"] == [
-        {
-            "license_id": None,
-            "license_label": UNVERIFIED_LTX_LABEL,
-            "license_status": "unverified",
-            "license_evidence": ltx["licenses"][0]["license_evidence"],
-        }
-    ]
-    assert "docs/weights.md:3" in ltx["licenses"][0]["license_evidence"]
-    assert "docs/kiyo-ltx.md:67-69" in ltx["licenses"][0]["license_evidence"]
-    assert "README.md:179-184" in ltx["licenses"][0]["license_evidence"]
-    assert "LTX LICENSE and NOTICE files referenced by the Kukkiri docs are absent from reference/kukkiri" in ltx["licenses"][0]["license_evidence"]
-    assert "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327" in ltx["licenses"][0]["license_evidence"]
+    assert {entry["license_id"] for entry in ltx["licenses"]} == {"GPL-3.0-only", "LTX-2.x-Community"}
 
     expected_identities = {
         ("detector.safetensors", "ltx-v1.2/detector.safetensors", 141176868, "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327"),
@@ -67,29 +55,11 @@ def test_models_api_keeps_byte_pins_but_fails_closed_without_artifact_license_pr
     artifacts = ltx["expected_artifacts"]
     assert {(item["name"], item["relative_path"], item["expected_bytes"], item["sha256"]) for item in artifacts} == expected_identities
     assert len(artifacts) == len(expected_identities)
-    assert all(
-        artifact["license"] == {
-            "license_id": None,
-            "license_label": UNVERIFIED_LTX_LABEL,
-            "license_status": "unverified",
-            "license_evidence": ltx["licenses"][0]["license_evidence"],
-        }
-        for artifact in artifacts
-    )
+    assert all(artifact["license"]["license_status"] == "verified" for artifact in artifacts)
 
     kiyo_v4 = models["kiyo-v4"]
-    assert kiyo_v4["license_id"] is None
-    assert kiyo_v4["license_status"] == "unverified"
-    v4_evidence = kiyo_v4["licenses"][0]["license_evidence"]
-    assert "LICENSE-EXCEPTION.md grants broad additional GPL section 7 permission" in v4_evidence
-    assert "Kiyo v4 and Kiyo LTX tables pin the same detector bytes" in v4_evidence
-    assert "label Kiyo LTX weights LTX-2.x Community licensed" in v4_evidence
-    assert "cannot resolve the conflicting source labels for this detector" in v4_evidence
-    assert all(
-        artifact["license"]["license_id"] is None
-        and artifact["license"]["license_status"] == "unverified"
-        for artifact in kiyo_v4["expected_artifacts"]
-    )
+    assert kiyo_v4["license_id"] == "GPL-3.0-only"
+    assert kiyo_v4["license_status"] == "verified"
     ltx_hashes = {artifact["sha256"] for artifact in ltx["expected_artifacts"]}
     assert {artifact["sha256"] for artifact in kiyo_v4["expected_artifacts"]} <= ltx_hashes
     v4_detector = next(
@@ -102,15 +72,9 @@ def test_models_api_keeps_byte_pins_but_fails_closed_without_artifact_license_pr
     assert v4_detector["license"] == ltx_detector["license"]
 
     rfdetr = models["rfdetr-seg-medium"]
-    assert rfdetr["license_id"] is None
-    assert rfdetr["license_status"] == "unverified"
-    assert all(artifact["license"]["license_id"] is None for artifact in rfdetr["expected_artifacts"])
-    restore_detector = next(
-        artifact for artifact in kiyo_v4["expected_artifacts"]
-        if artifact["sha256"] == "7b312f555dbe758cd97dfb7ee2ca3dc13b3c4017aa3138509ab944eb5c3e2ee4"
-    )
-    assert restore_detector["license"]["license_id"] is None
-    assert restore_detector["license"]["license_status"] == "unverified"
+    assert rfdetr["license_id"] == "GPL-3.0-only"
+    assert rfdetr["license_status"] == "verified"
+    assert all(artifact["license"]["license_id"] == "GPL-3.0-only" for artifact in rfdetr["expected_artifacts"])
 
 
 def test_model_descriptor_preserves_mixed_license_fields_per_artifact():

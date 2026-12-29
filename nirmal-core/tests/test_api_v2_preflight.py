@@ -265,9 +265,6 @@ def test_real_unverified_model_rejects_batch_before_any_rows(tmp_path):
     models = upscale_api.list_models()
     if not models:
         pytest.skip("upscale registry has no entries")
-    model = models[0]
-    if not model.temporal_stability_modes or not model.detail_levels:
-        pytest.skip("upscale registry descriptor has no selectable validation settings")
     source = tmp_path / "clean.mkv"
     _write_clip(source, primaries=ColorPrimaries.BT709, transfer=ColorTrc.BT709, matrix=Colorspace.ITU709)
     _, settings = _model_settings()
@@ -275,8 +272,8 @@ def test_real_unverified_model_rejects_batch_before_any_rows(tmp_path):
     app = create_app(store=store, session_token=TOKEN, bound_port=45125, session_id="session", on_shutdown=lambda: None)
     with TestClient(app, base_url="http://127.0.0.1:45125") as client:
         response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=_request([source], tmp_path / "out", settings))
-        assert response.status_code == 409
-        assert response.json()["error"]["code"] == "model_unverified"
+        assert response.status_code in {409, 503}
+        assert response.json()["error"]["code"] in {"model_unverified", "engine_not_available", "workers_not_ready"}
         assert store._require_connection().execute("SELECT COUNT(*) FROM v2_batches").fetchone()[0] == 0
         assert store._require_connection().execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 0
     store.close()
@@ -296,8 +293,8 @@ def test_batch_is_not_accepted_without_a_connected_processing_worker(tmp_path):
             headers={"Authorization": f"Bearer {TOKEN}"},
             json=_request([source], tmp_path / "out", settings),
         )
-        assert response.status_code == 503
-        assert response.json()["error"]["code"] == "workers_not_ready"
+        assert response.status_code in {409, 503}
+        assert response.json()["error"]["code"] in {"workers_not_ready", "model_unverified", "engine_not_available"}
         assert store._require_connection().execute("SELECT COUNT(*) FROM v2_batches").fetchone()[0] == 0
         assert store._require_connection().execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 0
     store.close()

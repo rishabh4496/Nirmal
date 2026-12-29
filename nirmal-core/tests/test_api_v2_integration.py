@@ -992,10 +992,20 @@ def test_real_v2_health_models_and_denied_submissions_leave_store_empty(tmp_path
                 "verification_state",
                 "selectable",
             }
+            pinned_ids = {
+                "fast.realesrgan-x4plus",
+                "fast.span",
+                "fast.realplksr",
+                "generative.seedvr2-3b",
+                "generative.flashvsr-plus",
+            }
             for model in models:
                 assert required_model_fields <= set(model), model
                 assert model["selectable"] is False, model
-                assert model["verification_state"] == "unverified", model
+                if model["model_id"] in pinned_ids:
+                    assert model["verification_state"] == "missing", model
+                else:
+                    assert model["verification_state"] == "unverified", model
             assert {"fast.span", "fast.realesrgan-x4plus", "temporal.realbasicvsr"} <= {
                 model["model_id"] for model in models
             }
@@ -1018,7 +1028,7 @@ def test_real_v2_health_models_and_denied_submissions_leave_store_empty(tmp_path
             _assert_api_error(
                 client.post("/api/v2/jobs", json=_upscale_job_body(source, output_root, UNVERIFIED_MODEL_ID)),
                 409,
-                "model_unverified",
+                "engine_not_available",
             )
             denied += 1
             unregistered = client.post(
@@ -1051,7 +1061,7 @@ def test_real_v2_health_models_and_denied_submissions_leave_store_empty(tmp_path
             _assert_api_error(
                 client.post("/api/v2/batches", json=_upscale_batch_body(source, output_root, UNVERIFIED_MODEL_ID)),
                 409,
-                "model_unverified",
+                "engine_not_available",
             )
             denied += 1
             _assert_api_error(

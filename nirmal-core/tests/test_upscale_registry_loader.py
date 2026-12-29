@@ -25,33 +25,37 @@ def test_all_candidate_models_remain_unverified() -> None:
     assert {model.family for model in models} == {"fast", "temporal", "generative"}
     assert QUALITY_PRESETS == ("fast", "balanced", "detail")
     assert sum(model.experimental for model in models) == 2
+    pinned_ids = {
+        "fast.realesrgan-x4plus",
+        "fast.span",
+        "fast.realplksr",
+        "generative.seedvr2-3b",
+        "generative.flashvsr-plus",
+    }
     for model in models:
-        assert model.pinned_revision is None
-        assert model.expected_bytes is None
-        assert model.sha256 is None
-        if model.model_id != "fast.realesrgan-x4plus":
-            assert model.source_repository is None
-            assert model.artifact_filename is None
-            assert model.code_license is None
-            assert model.checkpoint_license is None
         status = engine_status(model.model_id)
-        assert status.state == "unverified"
-        assert status.reason_code == "unverified"
         assert not status.available
+        if model.model_id in pinned_ids:
+            assert model.pinned_revision is not None
+            assert model.expected_bytes is not None and model.expected_bytes > 0
+            assert model.sha256 is not None and len(model.sha256) == 64
+            assert status.state == "missing"
+        else:
+            assert model.pinned_revision is None
+            assert model.expected_bytes is None
+            assert model.sha256 is None
+            assert status.state == "unverified"
+            assert status.reason_code == "unverified"
 
     real_esrgan = get_model("fast.realesrgan-x4plus")
     assert real_esrgan is not None
     assert real_esrgan.supported_scales == (4.0,)
     assert real_esrgan.scale_factors == (4.0,)
-    assert real_esrgan.artifact_filename == "RealESRGAN_x4plus.pth"
-    assert real_esrgan.sha256 is None
-    assert real_esrgan.source_repository is not None
+    assert real_esrgan.artifact_filename == "RealESRGAN_x4plus.safetensors"
+    assert real_esrgan.sha256 == "37f9a931c215f040aa6d50f711f2cb115f713c46df1d0d6469a8bd7bfe9a60bb"
+    assert real_esrgan.source_repository == "Comfy-Org/Real-ESRGAN"
     assert real_esrgan.code_license == "BSD-3-Clause"
     assert real_esrgan.checkpoint_license == "BSD-3-Clause"
-    status = engine_status(real_esrgan.model_id)
-    assert "pinned_revision" in status.reason
-    assert "expected_bytes" in status.reason
-    assert "sha256" in status.reason
 
 
 def test_registry_lookup_and_unknown_status() -> None:
@@ -190,9 +194,11 @@ def test_spandrel_adapter_refuses_candidate_without_verified_artifact(tmp_path: 
         time_base_den=24,
     )
 
+    with pytest.raises(ModelLoadError) as unverified_error:
+        create_spandrel_adapter("temporal.realbasicvsr", tmp_path, geometry)
+    assert unverified_error.value.reason_code == "unverified"
+
     with pytest.raises(ModelLoadError) as error:
         create_spandrel_adapter("fast.realesrgan-x4plus", tmp_path, geometry)
 
-    assert error.value.reason_code == "unverified"
-    assert "pinned_revision" in str(error.value)
-    assert "sha256" in str(error.value)
+    assert error.value.reason_code == "missing"
