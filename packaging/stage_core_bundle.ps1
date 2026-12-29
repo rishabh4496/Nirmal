@@ -37,6 +37,35 @@ function Assert-NotReparsePoint {
     }
 }
 
+function Get-CorePayloadHash {
+    param([Parameter(Mandatory = $true)][string]$StageDirectory)
+
+    $stagePrefix = [System.IO.Path]::GetFullPath($StageDirectory).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $sourceFiles = @(
+        Get-ChildItem -LiteralPath (Join-Path $StageDirectory 'nirmal-core') -Recurse -File -Force
+        Get-Item -LiteralPath (Join-Path $StageDirectory 'scripts\setup_core.ps1') -Force
+    )
+    $records = @($sourceFiles | ForEach-Object {
+        $relative = [System.IO.Path]::GetFullPath($_.FullName).Substring($stagePrefix.Length).Replace('\', '/')
+        [pscustomobject]@{
+            RelativePath = $relative
+            Hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    })
+    [object[]]$sortedRecords = $records
+    [string[]]$sortKeys = @($sortedRecords | ForEach-Object { $_.RelativePath })
+    [System.Array]::Sort($sortKeys, $sortedRecords, [System.StringComparer]::Ordinal)
+    $lines = @($sortedRecords | ForEach-Object { "$($_.Hash)  $($_.RelativePath)" })
+    $material = ($lines -join "`n") + "`n"
+    $algorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return [System.BitConverter]::ToString($algorithm.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($material))).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $algorithm.Dispose()
+    }
+}
+
 $secretNamePattern = '(?i)(?:^\.env(?:\..*)?$|^\.(?:npmrc|pypirc|netrc)$|(?:^|[._-])(?:secret|secrets|credential|credentials|password|access[-_]?token|auth[-_]?token|refresh[-_]?token|client[-_]?secret|private[-_]?key|id_rsa|id_ed25519|id_ecdsa)(?:[._-]|$)|api[-_]?key|token)'
 
 if (-not (Test-Path -LiteralPath $coreDir -PathType Container)) {
@@ -159,11 +188,13 @@ foreach ($item in $items) {
 
 # Write truthful staging manifest (explicitly records what is NOT bundled).
 $manifestObj = [ordered]@{
-    schema_version = 1
+    schema_version = 2
     artifact_kind = 'nirmal-core-source-stage'
     core_version = $coreVersion
     license = 'GPL-3.0-only'
     python_requirement = '>=3.12 (3.12 verified)'
+    uv_lock_sha256 = (Get-FileHash -LiteralPath (Join-Path $coreDir 'uv.lock') -Algorithm SHA256).Hash.ToLowerInvariant()
+    core_payload_sha256 = Get-CorePayloadHash -StageDirectory $stageDir
     staged_package_files = $copiedCount
     cuda_bundled = $false
     weights_bundled = $false

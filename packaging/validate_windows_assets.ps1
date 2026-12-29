@@ -83,6 +83,35 @@ function Get-AssetIssue {
     return $null
 }
 
+function Get-CorePayloadHash {
+    param([Parameter(Mandatory = $true)][string]$StageDirectory)
+
+    $stagePrefix = [System.IO.Path]::GetFullPath($StageDirectory).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $sourceFiles = @(
+        Get-ChildItem -LiteralPath (Join-Path $StageDirectory 'nirmal-core') -Recurse -File -Force
+        Get-Item -LiteralPath (Join-Path $StageDirectory 'scripts\setup_core.ps1') -Force
+    )
+    $records = @($sourceFiles | ForEach-Object {
+        $relative = [System.IO.Path]::GetFullPath($_.FullName).Substring($stagePrefix.Length).Replace('\', '/')
+        [pscustomobject]@{
+            RelativePath = $relative
+            Hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    })
+    [object[]]$sortedRecords = $records
+    [string[]]$sortKeys = @($sortedRecords | ForEach-Object { $_.RelativePath })
+    [System.Array]::Sort($sortKeys, $sortedRecords, [System.StringComparer]::Ordinal)
+    $lines = @($sortedRecords | ForEach-Object { "$($_.Hash)  $($_.RelativePath)" })
+    $material = ($lines -join "`n") + "`n"
+    $algorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return [System.BitConverter]::ToString($algorithm.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($material))).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $algorithm.Dispose()
+    }
+}
+
 function Get-ZipEntryIssue {
     param(
         [Parameter(Mandatory = $true)][string]$ArchivePath,
@@ -290,6 +319,34 @@ try {
             if (-not ($validatedFiles | Where-Object { $_.RelativePath -eq $required })) {
                 throw "Required core-stage file missing: $required"
             }
+        }
+        $stageManifestPath = Join-Path $stageRoot 'stage-manifest.json'
+        try {
+            $stageManifest = Get-Content -LiteralPath $stageManifestPath -Raw | ConvertFrom-Json
+        }
+        catch {
+            throw 'Core-stage manifest is missing or invalid JSON.'
+        }
+        if ($stageManifest.schema_version -ne 2) {
+            throw 'Core-stage manifest schema version must be 2.'
+        }
+        if ($stageManifest.weights_bundled -ne $false -or $stageManifest.cuda_bundled -ne $false -or $stageManifest.python_runtime_bundled -ne $false) {
+            throw 'Core-stage manifest must state that weights, CUDA, and the Python runtime are not bundled.'
+        }
+        if ($stageManifest.uv_lock_sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'Core-stage manifest must contain the SHA-256 of nirmal-core/uv.lock.'
+        }
+        if ($stageManifest.core_payload_sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'Core-stage manifest must contain the runtime source payload SHA-256.'
+        }
+        $lockPath = Join-Path $stageRoot 'nirmal-core/uv.lock'
+        $actualLockHash = (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash
+        if (-not [string]::Equals($actualLockHash, $stageManifest.uv_lock_sha256, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Core-stage manifest uv.lock SHA-256 does not match the staged lock file.'
+        }
+        $actualPayloadHash = Get-CorePayloadHash -StageDirectory $stageRoot
+        if (-not [string]::Equals($actualPayloadHash, $stageManifest.core_payload_sha256, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Core-stage manifest runtime source payload SHA-256 does not match staged files.'
         }
     }
 

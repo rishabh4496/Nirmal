@@ -1,6 +1,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::env;
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -49,22 +50,26 @@ struct RuntimeInner {
 
 pub struct CoreRuntime {
     inner: Mutex<RuntimeInner>,
+    runtime_present: bool,
 }
 
 impl CoreRuntime {
-    pub fn start() -> Self {
-        match start_session() {
+    pub fn start(resource_dir: Option<PathBuf>, app_data_dir: Option<PathBuf>) -> Self {
+        let runtime_present = runtime_source_present(resource_dir.as_deref());
+        match start_session(resource_dir.as_deref(), app_data_dir.as_deref()) {
             Ok(session) => Self {
                 inner: Mutex::new(RuntimeInner {
                     session: Some(session),
                     status_message: "Connected to the local Nirmal core runtime.".to_owned(),
                 }),
+                runtime_present: true,
             },
             Err(message) => Self {
                 inner: Mutex::new(RuntimeInner {
                     session: None,
                     status_message: message,
                 }),
+                runtime_present,
             },
         }
     }
@@ -100,9 +105,7 @@ impl CoreRuntime {
 
     /// Whether the source core package can be located for this installation.
     pub fn runtime_present(&self) -> bool {
-        project_root()
-            .and_then(|root| core_directory(&root))
-            .is_ok()
+        self.runtime_present
     }
 }
 
@@ -115,13 +118,14 @@ fn disconnected(message: &str) -> CoreConnection {
     }
 }
 
-fn start_session() -> Result<CoreSession, String> {
-    let project_root = project_root()?;
-    let core_root = core_directory(&project_root)?;
-    let python = python_executable(&project_root, &core_root)?;
+fn start_session(
+    resource_dir: Option<&Path>,
+    app_data_dir: Option<&Path>,
+) -> Result<CoreSession, String> {
+    let runtime = runtime_location(resource_dir, app_data_dir)?;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
-    let mut command = Command::new(python);
+    let mut command = Command::new(&runtime.python);
     command
         .args([
             "-m",
@@ -133,13 +137,20 @@ fn start_session() -> Result<CoreSession, String> {
             "--protocol-version",
             "1",
         ])
-        .current_dir(&core_root)
+        .current_dir(&runtime.working_dir)
         .env("NIRMAL_SESSION_TOKEN", &token)
         .env("NIRMAL_ALLOWED_ORIGIN", allowed_origins())
         .env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if runtime.packaged {
+        // A packaged installation always uses its private app-data environment.
+        // Do not let developer overrides redirect it into another application tree.
+        command
+            .env_remove("NIRMAL_CORE_DIR")
+            .env_remove("NIRMAL_CORE_PYTHON");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -217,6 +228,206 @@ fn start_session() -> Result<CoreSession, String> {
         #[cfg(windows)]
         job,
     })
+}
+
+struct RuntimeLocation {
+    python: PathBuf,
+    working_dir: PathBuf,
+    packaged: bool,
+}
+
+fn runtime_location(
+    resource_dir: Option<&Path>,
+    app_data_dir: Option<&Path>,
+) -> Result<RuntimeLocation, String> {
+    if let Some(payload_dir) = packaged_payload_directory(resource_dir) {
+        #[cfg(windows)]
+        {
+            return packaged_runtime_location(&payload_dir, app_data_dir);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = payload_dir;
+            return Err(
+                "The bundled Windows core runtime is not supported on this platform.".to_owned(),
+            );
+        }
+    }
+
+    if cfg!(windows) && !cfg!(debug_assertions) {
+        return Err("The installed Nirmal Studio package is missing its bundled core payload. Reinstall Nirmal Studio using the Windows installer.".to_owned());
+    }
+
+    let project_root = project_root()?;
+    let core_root = core_directory(&project_root)?;
+    let python = python_executable(&project_root, &core_root)?;
+    Ok(RuntimeLocation {
+        python,
+        working_dir: core_root,
+        packaged: false,
+    })
+}
+
+fn packaged_payload_directory(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    resource_dir
+        .map(|path| path.join("nirmal-core-runtime"))
+        .filter(|path| path.join("stage-manifest.json").is_file())
+}
+
+fn runtime_source_present(resource_dir: Option<&Path>) -> bool {
+    if let Some(payload_dir) = packaged_payload_directory(resource_dir) {
+        return is_core_directory(&payload_dir.join("nirmal-core"));
+    }
+    if cfg!(windows) && !cfg!(debug_assertions) {
+        return false;
+    }
+    project_root()
+        .and_then(|root| core_directory(&root))
+        .is_ok()
+}
+
+#[cfg(windows)]
+fn packaged_runtime_location(
+    payload_dir: &Path,
+    app_data_dir: Option<&Path>,
+) -> Result<RuntimeLocation, String> {
+    let core_root = payload_dir.join("nirmal-core");
+    if !is_core_directory(&core_root)
+        || !core_root.join("pyproject.toml").is_file()
+        || !core_root.join("uv.lock").is_file()
+    {
+        return Err("The installed Nirmal Studio package contains an incomplete core payload. Repair or reinstall the Windows installer.".to_owned());
+    }
+    let app_data_dir = app_data_dir.ok_or_else(|| {
+        "Nirmal Studio could not locate its private application data directory for the isolated core runtime.".to_owned()
+    })?;
+    let manifest_path = payload_dir.join("stage-manifest.json");
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(&manifest_path)
+            .map_err(|_| "The packaged core stage manifest could not be read.".to_owned())?,
+    )
+    .map_err(|_| "The packaged core stage manifest is invalid.".to_owned())?;
+    if manifest.get("schema_version").and_then(Value::as_u64) != Some(2) {
+        return Err("The packaged core stage manifest version is not supported. Repair or reinstall Nirmal Studio.".to_owned());
+    }
+    let core_version = manifest
+        .get("core_version")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
+        })
+        .ok_or_else(|| "The packaged core manifest has an invalid version.".to_owned())?;
+    let lock_hash = manifest
+        .get("uv_lock_sha256")
+        .and_then(Value::as_str)
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| "The packaged core manifest has no valid uv.lock SHA-256.".to_owned())?;
+    let payload_hash = manifest
+        .get("core_payload_sha256")
+        .and_then(Value::as_str)
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            "The packaged core manifest has no valid source payload SHA-256.".to_owned()
+        })?;
+    if manifest.get("weights_bundled").and_then(Value::as_bool) != Some(false)
+        || manifest.get("cuda_bundled").and_then(Value::as_bool) != Some(false)
+        || manifest
+            .get("python_runtime_bundled")
+            .and_then(Value::as_bool)
+            != Some(false)
+    {
+        return Err(
+            "The packaged core manifest does not meet the source-only runtime policy.".to_owned(),
+        );
+    }
+
+    let runtime_root = app_data_dir.join("core-runtime").join(format!(
+        "{core_version}-{}-{}",
+        &lock_hash[..16],
+        &payload_hash[..16]
+    ));
+    let venv = runtime_root.join(".venv");
+    let python = venv.join("Scripts").join("python.exe");
+    if !python.is_file() {
+        bootstrap_packaged_core(payload_dir, &runtime_root, &venv)?;
+    }
+    if !python.is_file() {
+        return Err("The isolated Python 3.12 environment was not created. Install 64-bit Python 3.12 and uv, then restart Nirmal Studio.".to_owned());
+    }
+    probe_python(&python, &runtime_root).map_err(|_| {
+        "The isolated Nirmal Core runtime is incomplete or incompatible. Repair the runtime by removing Nirmal Studio's core-runtime app-data folder and restarting with uv available.".to_owned()
+    })?;
+
+    Ok(RuntimeLocation {
+        python,
+        working_dir: runtime_root,
+        packaged: true,
+    })
+}
+
+#[cfg(windows)]
+fn bootstrap_packaged_core(
+    payload_dir: &Path,
+    runtime_root: &Path,
+    venv: &Path,
+) -> Result<(), String> {
+    let setup_script = payload_dir.join("scripts").join("setup_core.ps1");
+    if !setup_script.is_file() {
+        return Err("The packaged Nirmal Core bootstrap script is missing. Repair or reinstall Nirmal Studio.".to_owned());
+    }
+    fs::create_dir_all(runtime_root).map_err(|_| {
+        "Nirmal Studio could not create its private core-runtime app-data folder.".to_owned()
+    })?;
+
+    let uv = Command::new("uv").arg("--version").output().map_err(|_| {
+        "Nirmal Studio needs uv on PATH to install the Python core's locked dependencies. Install uv and restart Nirmal Studio.".to_owned()
+    })?;
+    if !uv.status.success() {
+        return Err(
+            "uv is installed but could not start. Repair uv, then restart Nirmal Studio."
+                .to_owned(),
+        );
+    }
+
+    let result = Command::new("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(setup_script)
+        .args(["-Installer", "uv", "-NoEditable", "-VenvDir"])
+        .arg(venv)
+        .env("UV_CACHE_DIR", runtime_root.join("uv-cache"))
+        .env("UV_PYTHON_INSTALL_DIR", runtime_root.join("uv-python"))
+        .output()
+        .map_err(|_| {
+            "Nirmal Studio could not start Windows PowerShell to prepare its isolated Python core runtime.".to_owned()
+        })?;
+    if !result.status.success() {
+        let output = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if output.contains("Python 3.12 was not found")
+            || output.contains("unexpected Python version")
+            || output.contains("64-bit Python required")
+        {
+            return Err("Nirmal Studio could not find a usable 64-bit Python 3.12 runtime. Install Python 3.12 x64 or allow uv to obtain it, then restart Nirmal Studio.".to_owned());
+        }
+        if output.contains("uv sync failed") {
+            return Err("Nirmal Studio could not install the locked Python core dependencies. Check network access and restart; the Kukkiri and Pinokio environments are not used.".to_owned());
+        }
+        return Err("Nirmal Studio could not prepare its isolated Python core runtime with uv. Check that Python 3.12 x64 and uv are available, then restart the app.".to_owned());
+    }
+    Ok(())
 }
 
 struct ReadyMessage {
@@ -528,7 +739,7 @@ mod tests {
 
     #[test]
     fn launches_authenticated_python_core_and_terminates_its_job_on_drop() {
-        let runtime = CoreRuntime::start();
+        let runtime = CoreRuntime::start(None, None);
         assert!(runtime.runtime_present());
         let connection = runtime.connection();
         assert!(connection.connected, "{}", connection.status_message);

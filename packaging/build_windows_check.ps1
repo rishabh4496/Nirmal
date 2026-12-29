@@ -162,7 +162,7 @@ if ($TauriMode -eq 'binary-only') {
     }
     $exeInfo = Get-Item -LiteralPath $releaseExe
     Write-Output ("Verified release executable: {0} ({1} bytes)" -f $exeInfo.FullName, $exeInfo.Length)
-    Write-Output 'Note: No installer (.exe setup / .msi) was built in binary-only mode.'
+    Write-Output 'Shell-only build: no installer or packaged resource bundle was produced; this executable does not verify first-run core bootstrap.'
 } else {
     $bundleRoot = Join-Path $studioDir 'src-tauri\target\release\bundle'
     if (-not (Test-Path -LiteralPath $bundleRoot -PathType Container)) {

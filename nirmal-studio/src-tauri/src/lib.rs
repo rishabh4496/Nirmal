@@ -41,7 +41,9 @@ fn get_core_connection(runtime: State<'_, CoreRuntime>) -> CoreConnection {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            app.manage(CoreRuntime::start());
+            let resource_dir = app.path().resource_dir().ok();
+            let app_data_dir = app.path().app_data_dir().ok();
+            app.manage(CoreRuntime::start(resource_dir, app_data_dir));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
