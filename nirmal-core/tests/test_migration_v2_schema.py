@@ -7,6 +7,7 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 from nirmal.api.app import create_app
+from nirmal.api.jobs import ScanJobDispatcher
 from nirmal.core import JobStore, schema
 
 # Frozen copy of fe44858's v1 DDL. Migration tests intentionally don't read Git.
@@ -156,7 +157,7 @@ def _v1_checksum(path) -> str:
     return digest.hexdigest()
 
 
-def test_v1_database_migrates_additively_without_changing_v1_rows(tmp_path):
+def test_v1_database_migrates_additively_without_changing_v1_rows(tmp_path, monkeypatch):
     database = tmp_path / "legacy.sqlite3"
     _seed_v1(database)
     before = _v1_checksum(database)
@@ -174,6 +175,11 @@ def test_v1_database_migrates_additively_without_changing_v1_rows(tmp_path):
     store = JobStore(database)
     store.initialize()
     expected = store.get_job(JOB_ID).model_dump(mode="json")
+
+    async def ignore_scan_submission(self: ScanJobDispatcher, job_id: str) -> None:
+        return None
+
+    monkeypatch.setattr(ScanJobDispatcher, "submit", ignore_scan_submission)
     app = create_app(store=store, session_token="migration-test-token", bound_port=45126, session_id="migration-session", on_shutdown=lambda: None)
     with TestClient(app, base_url="http://127.0.0.1:45126") as client:
         response = client.get(f"/api/v1/jobs/{JOB_ID}", headers={"Authorization": "Bearer migration-test-token"})

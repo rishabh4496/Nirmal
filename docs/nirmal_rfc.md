@@ -237,6 +237,8 @@ The first client frame must be:
 
 The server answers `{"type":"auth.ok","session_id":"uuid"}` or closes with policy code `1008`. After auth, the client may send `{"type":"subscribe","job_ids":["uuid"],"after_seq":123}`. The server replays durable events after that cursor, then streams live events. Reconnect uses the greatest observed `seq`; the UI de-duplicates by `(job_id, seq)`.
 
+If an authenticated subscription cannot be resolved, the server sends an unsequenced error frame before any job-specific event: `{"protocol_version":1,"type":"error","error":{"code":"not_found","message":"A subscribed job was not found.","retryable":false,"details":{}}}`. The client handles this envelope before applying job ID or sequence checks. Protocol v2 uses the same envelope with `protocol_version: 2`.
+
 Every event has this envelope:
 
 ```json

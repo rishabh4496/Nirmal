@@ -181,4 +181,5 @@ def test_model_and_capability_routes_report_stage1_without_claiming_workers(api)
     capabilities = client.get("/api/v1/capabilities", headers=auth())
     assert capabilities.status_code == 200
     assert capabilities.json()["pipeline"]["available"] is False
-    assert "No stage worker" in capabilities.json()["pipeline"]["reason"]
+    assert "Stage 1 detector scans run through the v1 job API" in capabilities.json()["pipeline"]["reason"]
+    assert "v2 processing submissions are rejected" in capabilities.json()["pipeline"]["reason"]

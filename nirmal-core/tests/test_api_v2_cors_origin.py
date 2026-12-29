@@ -1,17 +1,17 @@
-"""Exact-origin CORS for /api/v2 only, layered inside the existing bearer boundary.
+"""Exact-origin CORS for Tauri and localhost, layered inside the bearer boundary.
 
 The allowed origin comes from NIRMAL_ALLOWED_ORIGIN, which the Tauri runtime sets to the
 exact webview origin. Tests cover: the allowed origin with v2 preflight and actual
 requests; rejection of other origins, disallowed methods and headers, and a bad Host;
-v1 receiving no CORS headers at all; and rejection of wildcard or malformed origin
-values at startup.
+the configured v1 Studio client receiving only its exact origin; and rejection of
+wildcard, external, or malformed origin values through the startup parser.
 """
 
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from nirmal.api.app import _validated_allowed_origin, create_app
+from nirmal.api.app import _parse_allowed_origins, _validated_allowed_origin, create_app
 from nirmal.core import JobStore
 
 TOKEN = "c" * 43
@@ -165,3 +165,14 @@ def test_exact_tauri_and_localhost_origins_are_accepted(value):
 def test_unset_origin_is_none():
     assert _validated_allowed_origin(None) is None
     assert _validated_allowed_origin("") is None
+
+
+def test_startup_parser_accepts_only_exact_tauri_and_localhost_origins():
+    assert _parse_allowed_origins("http://localhost:1420, https://tauri.localhost") == (
+        "http://localhost:1420",
+        "https://tauri.localhost",
+    )
+    with pytest.raises(ValueError):
+        _parse_allowed_origins("http://evil.example")
+    with pytest.raises(ValueError):
+        _parse_allowed_origins("tauri://localhost")

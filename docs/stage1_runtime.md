@@ -114,11 +114,16 @@ The host reports one RTX 4070. No RTX 3060 is currently visible, so dual-GPU and
 ## Stage 2 branch checkpoint — 2026-12-29
 
 The feature branch `t3/advance-stage-2-scanner-and-muxer` adds a real Stage 1
-continuous scanner and timestamp-aware Stage 4 muxer. The scanner loads Kukkiri's
+continuous scanner and standalone timestamp-aware Stage 4 muxer primitives. The scanner loads Kukkiri's
 verified RF-DETR artifact read-only, probes media with PyAV/ffprobe, checkpoints
 scans in SQLite, and emits durable telemetry. A run on Kukkiri's synthetic mosaic
 sample detected one continuous 192-frame mosaic span. The measured scanner and
 minimal LTX smoke results are recorded in [`benchmark_report.md`](benchmark_report.md).
+
+Persisted v1 jobs still in `queued` state are resubmitted to the Stage 1
+dispatcher on core startup. Jobs interrupted after entering probe or scan are
+recovered as paused and can be resumed. Neither path advances a job beyond the
+scan stage.
 
 The isolated Nirmal LTX subprocess boundary now calls Kukkiri's real
 `LtxRestorer` in the separate `F:\kukkiri\python.exe` environment, and a real

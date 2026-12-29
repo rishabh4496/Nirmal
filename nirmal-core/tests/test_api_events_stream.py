@@ -120,7 +120,8 @@ def test_multi_job_subscription_is_validated_before_any_replay(tmp_path: Path) -
             })
             errors = await _wait_for(socket, lambda item: item.get("error", {}).get("code") == "not_found")
             assert errors
-            assert [message.get("type", "error") for message in socket.sent] == ["auth.ok", "error"]
+            assert [message.get("type") for message in socket.sent] == ["auth.ok", "error"]
+            assert errors[-1]["protocol_version"] == 1
             await _disconnect(socket, task)
 
         asyncio.run(run())

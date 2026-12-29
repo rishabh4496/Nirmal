@@ -1310,6 +1310,14 @@ class JobStore:
             rows = connection.execute("SELECT job_id FROM jobs ORDER BY created_at DESC, job_id LIMIT ?", (limit,)).fetchall()
             return [self._snapshot(connection, row[0]) for row in rows]
 
+    def queued_job_ids(self) -> list[str]:
+        """Return every durable v1 job waiting for its Stage 1 dispatcher."""
+        with self._lock:
+            rows = self._require_connection().execute(
+                "SELECT job_id FROM jobs WHERE state='queued' ORDER BY created_at,job_id"
+            ).fetchall()
+            return [str(row[0]) for row in rows]
+
     def has_active_video_work(self) -> bool:
         """Return whether any durable video job could still own or acquire a GPU.
 

@@ -23,7 +23,7 @@ fn get_shell_status(runtime: State<'_, CoreRuntime>) -> ShellStatus {
     ShellStatus {
         app_name: "Nirmal Studio",
         app_version: env!("CARGO_PKG_VERSION"),
-        stage: "stage-2-live-telemetry",
+        stage: "Stage 1 telemetry",
         protocol_version: 1,
         core_runtime_present: runtime.runtime_present(),
         core_process_connected: connection.connected,

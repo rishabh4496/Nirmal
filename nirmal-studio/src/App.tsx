@@ -39,7 +39,7 @@ export default function App() {
   const [connection, setConnection] = useState<CoreConnection>(disconnectedCore)
   const [inputPath, setInputPath] = useState('')
   const [outputPath, setOutputPath] = useState('')
-  const [weightsRoot, setWeightsRoot] = useState('F:\\kukkiri\\models')
+  const [weightsRoot, setWeightsRoot] = useState('')
   const [activeJobId, setActiveJobId] = useState<string | null>(null)
   const [eventCursor, setEventCursor] = useState(0)
   const [telemetry, setTelemetry] = useState<ProcessingTelemetry | null>(null)
@@ -73,7 +73,11 @@ export default function App() {
       setTelemetry,
       (nextStatus, nextMessage) => {
         setJobStatus(nextStatus)
-        setTelemetry((current) => current ? { ...current, status: nextStatus } : current)
+        setTelemetry((current) => current
+          ? { ...current, status: nextStatus }
+          : nextStatus === 'stage-complete' && activeJobId !== null
+            ? stageCompleteTelemetry(activeJobId)
+            : current)
         setMessage(nextMessage)
       },
     )
@@ -169,7 +173,7 @@ export default function App() {
               />
             </label>
             <label className="scan-field">
-              <span>Output file path</span>
+              <span>Output file path (later stage)</span>
               <input
                 autoComplete="off"
                 value={outputPath}
@@ -177,6 +181,7 @@ export default function App() {
                 placeholder="F:\\Videos\\source-restored.mkv"
                 required
               />
+              <small>Stage 1 scans and saves its manifest. It does not create this video yet.</small>
             </label>
             <label className="scan-field scan-field-wide">
               <span>Verified detector weights folder</span>
@@ -184,7 +189,7 @@ export default function App() {
                 autoComplete="off"
                 value={weightsRoot}
                 onChange={(event) => setWeightsRoot(event.currentTarget.value)}
-                placeholder="F:\\kukkiri\\models"
+                placeholder="F:\\path\\to\\kukkiri\\models"
                 required
               />
             </label>
@@ -241,4 +246,24 @@ export default function App() {
       </motion.main>
     </MotionConfig>
   )
+}
+
+function stageCompleteTelemetry(jobId: string): ProcessingTelemetry {
+  return {
+    jobId,
+    status: 'stage-complete',
+    stage: 'scan',
+    phase: 'Stage 1 complete',
+    progressScope: 'stage',
+    processed: null,
+    total: null,
+    progressPercent: null,
+    unit: 'frames',
+    throughput: null,
+    elapsedSeconds: null,
+    etaSeconds: null,
+    cleanFrames: null,
+    positiveFrames: null,
+    lastProcessedFrame: null,
+  }
 }

@@ -9,6 +9,7 @@ environment variables. Never imports ``torch``, ``numpy``, ``kukkiri``, or
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import signal
@@ -59,6 +60,15 @@ _UNAVAILABLE_CODES = frozenset(
 )
 
 
+def _finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
+
+
 @dataclass(frozen=True)
 class LtxWorkerConfig:
     enabled: bool = False
@@ -77,9 +87,9 @@ class LtxWorkerConfig:
     extra_env: Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
-        if isinstance(self.timeout_seconds, bool) or self.timeout_seconds <= 0:
+        if not _finite_number(self.timeout_seconds) or self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be greater than zero")
-        if isinstance(self.kill_grace_seconds, bool) or self.kill_grace_seconds < 0:
+        if not _finite_number(self.kill_grace_seconds) or self.kill_grace_seconds < 0:
             raise ValueError("kill_grace_seconds must be non-negative")
 
 
@@ -341,7 +351,7 @@ class LtxWorkerClient:
             )
 
         effective_timeout = cfg.timeout_seconds if timeout_seconds is None else timeout_seconds
-        if isinstance(effective_timeout, bool) or effective_timeout <= 0:
+        if not _finite_number(effective_timeout) or effective_timeout <= 0:
             raise LtxWorkerError(
                 "timeout_seconds must be greater than zero",
                 code=LtxWorkerErrorCode.INVALID_REQUEST,
@@ -648,7 +658,13 @@ class LtxWorkerClient:
                 runtime=parsed_result.runtime,
             )
         finally:
-            _cleanup_work_dir(work_dir)
+            cleanup_error = _cleanup_work_dir(work_dir)
+            if cleanup_error is not None:
+                raise LtxWorkerError(
+                    "LTX worker request files could not be removed from temporary storage.",
+                    code=LtxWorkerErrorCode.CLEANUP_FAILED,
+                    details={"request_id": req_id},
+                )
 
 
 def run_ltx_restore(config: LtxWorkerConfig, crops: Any, **kwargs: Any) -> LtxRestorationResult:

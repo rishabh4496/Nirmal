@@ -26,9 +26,11 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+import nirmal.engines.ltx_worker as ltx_worker_module
 from nirmal.core.errors import PrerequisiteUnavailableError
 from nirmal.engines import (
     WORKER_CACHE_ENV_VARS,
+    LtxAvailability,
     LtxBounds,
     LtxWorkerClient,
     LtxWorkerConfig,
@@ -82,6 +84,65 @@ def _sample_rgb_bytes(n: int = 2, h: int = 4, w: int = 4) -> tuple[bytes, tuple[
 def _write_stub_entry(path: Path, body: str) -> Path:
     path.write_text(body, encoding="utf-8")
     return path
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("timeout_seconds", float("nan")),
+        ("timeout_seconds", float("inf")),
+        ("timeout_seconds", float("-inf")),
+        ("kill_grace_seconds", float("nan")),
+        ("kill_grace_seconds", float("inf")),
+    ],
+)
+def test_worker_config_rejects_nonfinite_deadlines(field: str, value: float) -> None:
+    with pytest.raises(ValueError):
+        LtxWorkerConfig(**{field: value})
+
+
+@pytest.mark.parametrize("timeout_seconds", [float("nan"), float("inf")])
+def test_restore_rejects_nonfinite_timeout_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout_seconds: float) -> None:
+    client = LtxWorkerClient(LtxWorkerConfig(enabled=True))
+    monkeypatch.setattr(client, "check_availability", lambda **_: LtxAvailability(available=True))
+
+    with pytest.raises(LtxWorkerError) as exc_info:
+        client.restore(
+            b"\0" * 12,
+            crops_shape=(1, 2, 2, 3),
+            crops_dtype="uint8",
+            timeout_seconds=timeout_seconds,
+        )
+
+    assert exc_info.value.code == LtxWorkerErrorCode.INVALID_REQUEST.value
+
+
+def test_cleanup_failure_is_reported_without_exposing_temp_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    weights_root = _make_fake_ltx_weights(tmp_path / "weights")
+    temp_root = tmp_path / "temp"
+    stub = _write_stub_entry(tmp_path / "crash_before_result.py", "import sys; sys.exit(7)")
+    client = LtxWorkerClient(
+        LtxWorkerConfig(
+            enabled=True,
+            python_executable=sys.executable,
+            weights_root=weights_root,
+            cache_root=tmp_path / "cache",
+            temp_root=temp_root,
+            entry_script=stub,
+        )
+    )
+    crops, shape = _sample_rgb_bytes(1, 2, 2)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(ltx_worker_module, "_cleanup_work_dir", lambda _path: "permission denied")
+        with pytest.raises(LtxWorkerError) as exc_info:
+            client.restore(crops, crops_shape=shape, crops_dtype="uint8")
+
+    assert exc_info.value.code == LtxWorkerErrorCode.CLEANUP_FAILED.value
+    assert "permission denied" not in str(exc_info.value)
+    assert len(list(temp_root.glob("ltx_*"))) == 1
+    for stale_work_dir in temp_root.glob("ltx_*"):
+        assert ltx_worker_module._cleanup_work_dir(stale_work_dir) is None
 
 
 def _snapshot_tree(root: Path) -> dict[str, tuple[int, int]]:

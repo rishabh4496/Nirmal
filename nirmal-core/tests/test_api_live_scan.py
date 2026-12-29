@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 import nirmal.api.app as app_module
 from nirmal.api.app import _SecurityMiddleware, _parse_allowed_origins, create_app
@@ -310,4 +311,36 @@ def test_dispatcher_shutdown_releases_waiting_queued_job_without_starting_it(tmp
     finally:
         gate.release("nemo:test")
         store.close()
+
+
+def test_startup_resubmits_persisted_queued_scans(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = JobStore(tmp_path / "restart.sqlite3")
+    store.initialize()
+    source = tmp_path / "source.mkv"
+    source.write_bytes(b"source")
+    job = store.create_job(
+        JobCreateRequest(
+            input=str(source),
+            output=str(tmp_path / "out.mkv"),
+            selection=WholeSelection(kind="whole"),
+            settings=JobSettings(weights_root=str(tmp_path), output_root=str(tmp_path), temp_root=str(tmp_path)),
+        )
+    )
+    submitted: list[str] = []
+
+    async def record_submit(self: ScanJobDispatcher, job_id: str) -> None:
+        submitted.append(job_id)
+
+    monkeypatch.setattr(ScanJobDispatcher, "submit", record_submit)
+    monkeypatch.setattr(app_module, "_weight_root_candidates", lambda: ())
+    app = create_app(
+        store=store,
+        session_token="s" * 64,
+        bound_port=43131,
+        session_id="queued-recovery-test",
+        on_shutdown=lambda: None,
+    )
+
+    with TestClient(app, base_url="http://127.0.0.1:43131"):
+        assert submitted == [job.job_id]
 

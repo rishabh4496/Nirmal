@@ -45,6 +45,7 @@ class LtxWorkerErrorCode(str, Enum):
     TIMEOUT = "worker_timeout"
     CANCELLED = "worker_cancelled"
     INFERENCE_FAILED = "inference_failed"
+    CLEANUP_FAILED = "cleanup_failed"
 
 
 class LtxWorkerError(NirmalError):

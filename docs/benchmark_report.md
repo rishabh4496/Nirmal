@@ -49,7 +49,7 @@ After adding the isolated worker boundary, one request was sent through `LtxWork
 | Worker-reported inference time | 42.75 s |
 | Output SHA-256 | `501dcb1c5a33c38d3b5705e5eeea7f5e38bfbef393aa8d20f240f626fde63ccf` |
 
-This verifies the actual subprocess transport and a real model call with the installed Kukkiri runtime. It is still a synthetic smoke, not a visually reviewed result, a Nirmal scan-to-restore job, or a production quality benchmark. The LTX worker is not connected to the scanner dispatcher or muxer, so the production API continues to report workers unavailable and rejects processing submissions.
+This verifies the actual subprocess transport and a real model call with the installed Kukkiri runtime. It is still a synthetic smoke, not a visually reviewed result, a Nirmal scan-to-restore job, or a production quality benchmark. The LTX worker is not connected to the scanner dispatcher or muxer; the v2 processing API reports workers unavailable and rejects those submissions, while the v1 API remains scan-only.
 
 ## Outstanding benchmark work
 

@@ -125,12 +125,18 @@ export function subscribeToScanJob(
   let authenticated = false
   let terminal = false
   let scanStageComplete = false
+  let observedStatus: ProcessingStatus = 'running'
+
+  const publishStatus = (nextStatus: ProcessingStatus, nextMessage: string) => {
+    observedStatus = nextStatus
+    onStatus(nextStatus, nextMessage)
+  }
 
   const connect = () => {
     if (closed) return
     authenticated = false
     if (!scanStageComplete && !terminal) {
-      onStatus('running', 'Connecting to the live scan event stream…')
+      publishStatus('running', 'Connecting to the live scan event stream…')
     }
     const currentSocket = new WebSocket(`${base.replace(/^http:/, 'ws:')}/api/v1/events`)
     socket = currentSocket
@@ -142,7 +148,9 @@ export function subscribeToScanJob(
       try {
         frame = JSON.parse(String(message.data))
       } catch {
-        onStatus('failed', 'Core sent an unreadable event frame.')
+        terminal = true
+        publishStatus('failed', 'Core sent an unreadable event frame.')
+        currentSocket.close(1002, 'Core sent invalid event data')
         return
       }
       if (!isRecord(frame)) return
@@ -151,14 +159,17 @@ export function subscribeToScanJob(
         retryDelay = 500
         currentSocket.send(JSON.stringify({ type: 'subscribe', job_ids: [jobId], after_seq: lastSequence }))
         if (!scanStageComplete && !terminal) {
-          onStatus('running', 'Connected to live scan telemetry.')
+          publishStatus('running', 'Connected to live scan telemetry.')
         }
         return
       }
-      if (frame.type === 'error') {
+      if (frame.type === 'error' || isRecord(frame.error)) {
         const error = isRecord(frame.error) ? frame.error : frame.data
         const detail = isRecord(error) && typeof error.message === 'string' ? error.message : 'Core event subscription failed.'
-        onStatus('failed', detail)
+        terminal = true
+        scanStageComplete = false
+        publishStatus('failed', detail)
+        currentSocket.close(1008, 'Core rejected event subscription')
         return
       }
       if (frame.job_id !== jobId || frame.protocol_version !== 1) return
@@ -177,7 +188,7 @@ export function subscribeToScanJob(
         const status: ProcessingStatus = isStage1CompleteWaiting ? 'stage-complete' : statusFromCore(rawState)
         scanStageComplete = isStage1CompleteWaiting
         terminal = status === 'failed' || status === 'cancelled' || status === 'completed'
-        onStatus(
+        publishStatus(
           status,
           isStage1CompleteWaiting
             ? STAGE_1_COMPLETE_MESSAGE
@@ -197,23 +208,25 @@ export function subscribeToScanJob(
         return
       }
       if (frame.type === 'scan.progress' && isScanProgressData(frame.data)) {
+        if (terminal) return
         const nextTelemetry = telemetryFromProgressEvent(frame as unknown as Extract<ProcessingProgressEvent, { type: 'scan.progress' }>)
         if (frame.data.phase === 'complete') {
           scanStageComplete = true
-          onTelemetry(nextTelemetry)
-          if (!terminal) {
-            onStatus('stage-complete', STAGE_1_COMPLETE_MESSAGE)
-          }
+          publishStatus('stage-complete', STAGE_1_COMPLETE_MESSAGE)
+          onTelemetry({ ...nextTelemetry, status: 'stage-complete' })
         } else {
           scanStageComplete = false
-          onTelemetry(nextTelemetry)
+          if (observedStatus !== 'paused') {
+            publishStatus('running', 'Scanning video and measuring progress.')
+          }
+          onTelemetry({ ...nextTelemetry, status: observedStatus })
         }
         return
       }
       if (frame.type === 'stage.changed' && isRecord(frame.data)) {
         if (frame.data.stage === 'scan' && frame.data.state === 'completed' && !terminal) {
           scanStageComplete = true
-          onStatus('stage-complete', STAGE_1_COMPLETE_MESSAGE)
+          publishStatus('stage-complete', STAGE_1_COMPLETE_MESSAGE)
         } else if (frame.data.stage !== 'scan' && frame.data.state === 'running') {
           scanStageComplete = false
         }
@@ -227,7 +240,7 @@ export function subscribeToScanJob(
           scanStageComplete = false
         }
         terminal = status === 'failed' || status === 'cancelled' || status === 'completed'
-        onStatus(
+        publishStatus(
           status,
           isStage1CompleteWaiting
             ? STAGE_1_COMPLETE_MESSAGE
@@ -237,12 +250,12 @@ export function subscribeToScanJob(
         const status: ProcessingStatus = frame.type === 'job.failed' ? 'failed' : frame.type === 'job.cancelled' ? 'cancelled' : 'completed'
         scanStageComplete = false
         terminal = true
-        onStatus(status, frame.type === 'job.completed' ? 'Job completed.' : frame.type === 'job.failed' ? 'Job failed.' : 'Job cancelled.')
+        publishStatus(status, frame.type === 'job.completed' ? 'Job completed.' : frame.type === 'job.failed' ? 'Job failed.' : 'Job cancelled.')
       }
     })
     currentSocket.addEventListener('error', () => {
       if (authenticated) {
-        onStatus(
+        publishStatus(
           scanStageComplete ? 'stage-complete' : 'running',
           scanStageComplete
             ? `${STAGE_1_COMPLETE_MESSAGE} Live event stream interrupted; reconnecting…`
@@ -255,10 +268,11 @@ export function subscribeToScanJob(
       socket = null
       if (closed || terminal) return
       if (event.code === 1008) {
-        onStatus('failed', 'Core rejected the session or job subscription.')
+        terminal = true
+        publishStatus('failed', 'Core rejected the session or job subscription.')
         return
       }
-      onStatus(
+      publishStatus(
         scanStageComplete ? 'stage-complete' : 'running',
         scanStageComplete
           ? `${STAGE_1_COMPLETE_MESSAGE} Live event stream disconnected; reconnecting…`
@@ -309,15 +323,19 @@ function isScanProgressData(value: unknown): value is Extract<ProcessingProgress
     && isNullableNumber(value.samples_per_second)
     && isNullableNumber(value.phase_eta_seconds)
     && isNullableNumber(value.last_processed_frame)
-    && isNullableNumber(value.decoded_frame)
-    && isNullableNumber(value.total_frames)
-    && isNullableNumber(value.detector_fps)
-    && isNullableNumber(value.positive_count)
-    && isNullableNumber(value.skipped_frame_count)
+    && isOptionalNullableNumber(value.decoded_frame)
+    && isOptionalNullableNumber(value.total_frames)
+    && isOptionalNullableNumber(value.detector_fps)
+    && isOptionalNullableNumber(value.positive_count)
+    && isOptionalNullableNumber(value.skipped_frame_count)
 }
 
 function isNullableNumber(value: unknown): value is number | null {
   return value === null || (typeof value === 'number' && Number.isFinite(value))
+}
+
+function isOptionalNullableNumber(value: unknown): value is number | null | undefined {
+  return value === undefined || isNullableNumber(value)
 }
 
 function hasCompletedScanStage(stageRuns: unknown): boolean {

@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl
 
 from fastapi import Depends, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
@@ -91,6 +91,20 @@ class _CredentialBody(_StrictBody):
 
 def _error_content(code: str, message: str, retryable: bool = False, details: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"error": {"code": code, "message": message, "retryable": retryable, "details": details or {}}}
+
+
+def _websocket_error_content(
+    protocol_version: int,
+    code: str,
+    message: str,
+    retryable: bool = False,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "protocol_version": protocol_version,
+        "type": "error",
+        "error": _error_content(code, message, retryable, details)["error"],
+    }
 
 
 def _header_values(scope: dict[str, Any], name: bytes) -> list[bytes]:
@@ -421,7 +435,7 @@ def _at_now() -> str:
 
 
 def _parse_allowed_origins(value: str | None) -> tuple[str, ...] | None:
-    """Parse a comma-separated list of exact browser origins (no wildcard forms)."""
+    """Parse exact Tauri webview and localhost origins only."""
     if value is None:
         return None
     entries = tuple(part.strip() for part in value.split(","))
@@ -430,18 +444,7 @@ def _parse_allowed_origins(value: str | None) -> tuple[str, ...] | None:
     if len(set(entries)) != len(entries):
         raise ValueError("NIRMAL_ALLOWED_ORIGIN contains a duplicate origin")
     for entry in entries:
-        parsed = urlsplit(entry)
-        if (
-            parsed.scheme not in {"http", "https", "tauri"}
-            or not parsed.netloc
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.path
-            or parsed.query
-            or parsed.fragment
-            or "*" in entry
-        ):
-            raise ValueError("NIRMAL_ALLOWED_ORIGIN entries must be exact origins without paths or wildcards")
+        _validated_allowed_origin(entry)
     return entries
 
 
@@ -755,6 +758,9 @@ def create_app(
                         await asyncio.to_thread(store.upsert_model_artifact, record)
             except (OSError, RuntimeError):
                 continue
+        queued_jobs = await asyncio.to_thread(store.queued_job_ids)
+        for job_id in queued_jobs:
+            await scan_dispatcher.submit(job_id)
 
     async def shutdown() -> None:
         nonlocal closing
@@ -1389,14 +1395,14 @@ def create_app(
                         ]))
                     except NirmalError as exc:
                         status = _core_error_status(exc)
-                        await websocket.send_json(_error_content(_core_error_code(exc, status), "The subscription could not be completed."))
+                        await websocket.send_json(_websocket_error_content(2, _core_error_code(exc, status), "The subscription could not be completed."))
                         continue
                 for batch_id in selected_batches:
                     try:
                         highwater = await asyncio.to_thread(store.v2_event_cursor, batch_id)
                     except NirmalError as exc:
                         status = _core_error_status(exc)
-                        await websocket.send_json(_error_content(_core_error_code(exc, status), "The subscription could not be completed."))
+                        await websocket.send_json(_websocket_error_content(2, _core_error_code(exc, status), "The subscription could not be completed."))
                         continue
                     if after_seq > highwater:
                         await websocket.close(code=1008)
@@ -1615,10 +1621,11 @@ def create_app(
                         await websocket.close(code=1008)
                         break
                     except NotFoundError:
-                        await websocket.send_json(_error_content("not_found", "A subscribed job was not found."))
+                        await websocket.send_json(_websocket_error_content(1, "not_found", "A subscribed job was not found."))
                     except NirmalError as exc:
                         status = _core_error_status(exc)
-                        await websocket.send_json(_error_content(
+                        await websocket.send_json(_websocket_error_content(
+                            1,
                             _core_error_code(exc, status),
                             "The subscription could not be completed.",
                             bool(getattr(exc, "retryable", False)),

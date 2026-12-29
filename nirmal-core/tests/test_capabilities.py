@@ -69,6 +69,8 @@ def test_unavailable_backends_when_specs_missing(monkeypatch: pytest.MonkeyPatch
     backends = result["optional_backends"]
 
     assert result["pipeline"]["available"] is False
+    assert "Stage 1 detector scans run through the v1 job API" in result["pipeline"]["reason"]
+    assert "v2 processing submissions are rejected" in result["pipeline"]["reason"]
     assert set(backends) == EXPECTED_BACKEND_KEYS
     assert set(probed) == set(capabilities.OPTIONAL_BACKENDS.values())
     assert "rtx_video_sdk" not in probed

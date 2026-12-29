@@ -299,7 +299,7 @@ def probe_capabilities() -> dict[str, Any]:
         },
         "pipeline": {
             "available": False,
-            "reason": "No stage worker is implemented in this build; accepted jobs remain queued.",
+            "reason": "Stage 1 detector scans run through the v1 job API. Stage 2 restoration, Stage 3 verification, Stage 4 assembly, and upscaler workers are not connected; v2 processing submissions are rejected until those workers are ready.",
         },
     }
 
