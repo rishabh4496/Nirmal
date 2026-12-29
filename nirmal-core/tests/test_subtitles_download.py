@@ -433,3 +433,185 @@ def test_result_dataclass_reports_ready_only_for_installed_or_already_installed(
     assert make("already_installed").ready
     assert not make("cancelled").ready
     assert not make("failed").ready
+
+
+@pytest.mark.parametrize("raw_length", ["\u00b2", "\u0661\u0662", "12\u00b3", "-5", "12.3", "abc"])
+def test_content_length_requires_ascii_digits_only(raw_length: str) -> None:
+    response = _FakeResponse(b"abc", url=download._pinned_url("model.bin"), declared_length=None)
+    response.headers["Content-Length"] = raw_length
+    assert download._content_length(response) is None
+
+
+def test_streaming_aborts_immediately_when_bytes_exceed_declared_content_length(
+    pinned: dict[str, bytes],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(download, "_TRANSFER_CHUNK_BYTES", 4)
+    reads = {"count": 0}
+
+    class _OversizedResponse:
+        def __init__(self, url: str) -> None:
+            self._url = url
+            self.headers = {"Content-Length": "4"}
+            self.closed = False
+
+        def read(self, size: int = -1) -> bytes:
+            reads["count"] += 1
+            return b"x" * (size if size > 0 else 4)
+
+        def geturl(self) -> str:
+            return self._url
+
+        def close(self) -> None:
+            self.closed = True
+
+    def opener(url: str, timeout: float) -> _OversizedResponse:
+        return _OversizedResponse(url)
+
+    result = download.download_checkpoint(tmp_path, opener=opener)
+
+    assert result.status == "failed"
+    assert result.reason_code == "size_mismatch"
+    assert reads["count"] == 2
+    assert _entries(tmp_path) == []
+
+
+def test_streaming_enforces_upper_cap_when_content_length_is_absent(
+    pinned: dict[str, bytes],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(download, "_TRANSFER_CHUNK_BYTES", 8)
+    monkeypatch.setattr(download, "_MAX_FILE_BYTES", 12)
+    reads = {"count": 0}
+
+    class _UnboundedResponse:
+        def __init__(self, url: str) -> None:
+            self._url = url
+            self.headers: dict[str, str] = {}
+            self.closed = False
+
+        def read(self, size: int = -1) -> bytes:
+            reads["count"] += 1
+            return b"z" * (size if size > 0 else 8)
+
+        def geturl(self) -> str:
+            return self._url
+
+        def close(self) -> None:
+            self.closed = True
+
+    result = download.download_checkpoint(tmp_path, opener=lambda url, _t: _UnboundedResponse(url))
+
+    assert result.status == "failed"
+    assert result.reason_code == "size_mismatch"
+    assert reads["count"] == 2
+    assert _entries(tmp_path) == []
+
+
+def test_rejected_redirect_closes_fp_and_redacts_query_string() -> None:
+    opener = download._https_only_opener()
+    handler = next(h for h in opener.handlers if type(h).__name__ == "_HttpsOnlyRedirects")
+
+    class _ClosableFp:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    fp = _ClosableFp()
+    with pytest.raises(DownloadTransportError) as exc_info:
+        handler.redirect_request(
+            None,
+            fp,
+            302,
+            "Found",
+            {},
+            "http://cdn.example.invalid/model.bin?X-Amz-Signature=supersecret",
+        )
+    assert fp.closed is True
+    assert "non-HTTPS" in str(exc_info.value)
+    assert "supersecret" not in str(exc_info.value)
+    assert "X-Amz-Signature" not in str(exc_info.value)
+
+    fp2 = _ClosableFp()
+    req = urllib.request.Request("https://huggingface.co/repo/file?token=secret123")
+    req.redirect_dict = {"https://cdn.example.invalid/target?token=secret456": 99}
+    with pytest.raises(DownloadTransportError) as loop_exc:
+        handler.http_error_302(
+            req,
+            fp2,
+            302,
+            "Found",
+            {"location": "https://cdn.example.invalid/target?token=secret456"},
+        )
+    assert fp2.closed is True
+    assert "secret123" not in str(loop_exc.value)
+    assert "secret456" not in str(loop_exc.value)
+
+
+def test_staging_not_removed_if_mkdir_fails_and_cleared_after_rename(
+    pinned: dict[str, bytes],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. If staging.mkdir() fails with FileExistsError, pre-existing directory must remain intact.
+    monkeypatch.setattr(download.secrets, "token_hex", lambda _n: "deadbeef12345678")
+    colliding = tmp_path / f"{download.STAGING_PREFIX}deadbeef12345678"
+    colliding.mkdir()
+    marker = colliding / "keep.txt"
+    marker.write_text("do not delete", encoding="utf-8")
+
+    failed = download.download_checkpoint(tmp_path, opener=_FakeServer(pinned))
+    assert failed.status == "failed"
+    assert failed.reason_code == "io_error"
+    assert marker.read_text(encoding="utf-8") == "do not delete"
+
+    # 2. On successful rename, staging is cleared so rmtree is not invoked in finally.
+    colliding_removed_root = tmp_path / "clean"
+    rmtree_calls: list[Path] = []
+    real_rmtree = download.shutil.rmtree
+
+    def spy_rmtree(path, *args, **kwargs):
+        rmtree_calls.append(Path(path))
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(download.shutil, "rmtree", spy_rmtree)
+    installed = download.download_checkpoint(colliding_removed_root, opener=_FakeServer(pinned))
+    assert installed.status == "installed"
+    assert rmtree_calls == []
+
+
+def test_windows_permission_error_retry_and_file_exists_error_on_rename(
+    pinned: dict[str, bytes],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(download, "_RENAME_RETRY_DELAY_SECONDS", 0.0)
+    real_rename = download.os.rename
+
+    # Transient PermissionError succeeds on third attempt.
+    attempts = {"count": 0}
+
+    def flaky_rename(src, dst):
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise PermissionError("transient AV lock")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(download.os, "rename", flaky_rename)
+    res_ok = download.download_checkpoint(tmp_path / "retry_ok", opener=_FakeServer(pinned))
+    assert res_ok.status == "installed"
+    assert attempts["count"] == 3
+
+    # FileExistsError maps cleanly to destination_appeared.
+    def race_exists(src, dst):
+        raise FileExistsError("already exists")
+
+    monkeypatch.setattr(download.os, "rename", race_exists)
+    res_exists = download.download_checkpoint(tmp_path / "race", opener=_FakeServer(pinned))
+    assert res_exists.status == "failed"
+    assert res_exists.reason_code == "destination_appeared"
+    assert _entries(tmp_path / "race") == []

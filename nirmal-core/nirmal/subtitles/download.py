@@ -38,6 +38,7 @@ import re
 import secrets
 import shutil
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,12 +58,16 @@ HF_ORIGIN = "https://huggingface.co"
 REVISION_MARKER = "nirmal-revision.txt"
 STAGING_PREFIX = ".faster-whisper-small.download-"
 _TRANSFER_CHUNK_BYTES = 1024 * 1024
+_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety ceiling when Content-Length is absent
+_RENAME_MAX_ATTEMPTS = 5
+_RENAME_RETRY_DELAY_SECONDS = 0.05
 _TIMEOUT_SECONDS = 60.0
 _USER_AGENT = "nirmal-subtitle-checkpoint-fetch/1"
 _FILENAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _REPOSITORY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 _REVISION_RE = re.compile(r"[0-9a-f]{40}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_URL_QUERY_RE = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>)]*")
 
 Stage = Literal["downloading", "verifying", "installing"]
 Status = Literal["installed", "already_installed", "cancelled", "failed"]
@@ -165,8 +170,9 @@ def download_checkpoint(
                 "The existing destination was left unchanged.",
             )
 
-        staging = root / f"{STAGING_PREFIX}{secrets.token_hex(8)}"
-        staging.mkdir()
+        candidate_staging = root / f"{STAGING_PREFIX}{secrets.token_hex(8)}"
+        candidate_staging.mkdir()
+        staging = candidate_staging
         written = _stage_pinned_files(
             staging,
             pins,
@@ -188,13 +194,8 @@ def download_checkpoint(
                 f"{model_path} appeared during the download; the new contents were left unchanged "
                 "and the staged copy was discarded.",
             )
-        try:
-            os.rename(staging, model_path)
-        except OSError as exc:
-            raise _Failure(
-                "placement_failed",
-                f"Could not move the verified checkpoint into place: {exc}",
-            ) from exc
+        _rename_staging_into_place(staging, model_path)
+        staging = None
         return CheckpointDownloadResult(
             status="installed",
             reason_code="installed",
@@ -275,6 +276,56 @@ def _describe(url: str) -> str:
     return f"{parts.scheme or '<no scheme>'}://{parts.hostname or '<no host>'}"
 
 
+def _redact_query_strings(text: str) -> str:
+    """Strip query strings from any URLs appearing in error text."""
+    return _URL_QUERY_RE.sub(r"\1", text)
+
+
+def _close_quietly(fp: Any) -> None:
+    if fp is not None:
+        close = getattr(fp, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+
+def _rename_staging_into_place(staging: Path, destination: Path) -> None:
+    """Move ``staging`` to ``destination`` with bounded Windows PermissionError retries."""
+    attempts = max(1, int(_RENAME_MAX_ATTEMPTS))
+    for attempt in range(attempts):
+        try:
+            os.rename(staging, destination)
+            return
+        except FileExistsError as exc:
+            raise _Failure(
+                "destination_appeared",
+                f"{destination} appeared during the download; the new contents were left unchanged "
+                "and the staged copy was discarded.",
+            ) from exc
+        except PermissionError as exc:
+            if os.path.lexists(destination):
+                raise _Failure(
+                    "destination_appeared",
+                    f"{destination} appeared during the download; the new contents were left unchanged "
+                    "and the staged copy was discarded.",
+                ) from exc
+            if attempt + 1 < attempts:
+                if _RENAME_RETRY_DELAY_SECONDS > 0:
+                    time.sleep(_RENAME_RETRY_DELAY_SECONDS * (attempt + 1))
+                continue
+            raise _Failure(
+                "placement_failed",
+                f"Could not move the verified checkpoint into place: {exc}",
+            ) from exc
+        except OSError as exc:
+            raise _Failure(
+                "placement_failed",
+                f"Could not move the verified checkpoint into place: {exc}",
+            ) from exc
+
+
 def _require_https(url: str) -> None:
     parts = urlsplit(url)
     if parts.scheme != "https" or not parts.hostname:
@@ -287,12 +338,41 @@ def _https_only_opener() -> Any:
     urllib is imported here, not at module import, so importing this module never
     loads the network stack.
     """
+    import urllib.error
     import urllib.request
 
     class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-            _require_https(newurl)
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
+            try:
+                _require_https(newurl)
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+            except urllib.error.HTTPError:
+                _close_quietly(fp)
+                raise DownloadTransportError(
+                    f"Refusing redirect ({code}) to {_describe(newurl)}"
+                ) from None
+            except BaseException:
+                _close_quietly(fp)
+                raise
+
+        def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[no-untyped-def]
+            try:
+                return super().http_error_302(req, fp, code, msg, headers)
+            except DownloadTransportError:
+                _close_quietly(fp)
+                raise
+            except urllib.error.HTTPError as exc:
+                _close_quietly(fp)
+                location = headers.get("location") or headers.get("uri") if headers else None
+                target = _describe(str(location)) if location else _describe(getattr(req, "full_url", ""))
+                raise DownloadTransportError(
+                    f"Refusing redirect ({code}) to {target}: {_redact_query_strings(str(exc))}"
+                ) from None
+            except BaseException:
+                _close_quietly(fp)
+                raise
+
+        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     return urllib.request.build_opener(_HttpsOnlyRedirects)
 
@@ -310,7 +390,10 @@ def _open_response(opener: Opener, url: str) -> Any:
         _require_https(url)
         response = opener(url, _TIMEOUT_SECONDS)
     except (OSError, ValueError) as exc:
-        raise _Failure("download_failed", f"Could not open pinned checkpoint URL: {exc}") from exc
+        raise _Failure(
+            "download_failed",
+            f"Could not open pinned checkpoint URL: {_redact_query_strings(str(exc))}",
+        ) from exc
     try:
         _require_https(response.geturl())
     except DownloadTransportError as exc:
@@ -330,7 +413,7 @@ def _content_length(response: Any) -> int | None:
     if raw is None:
         return None
     text = str(raw).strip()
-    return int(text) if text.isdigit() else None
+    return int(text) if text.isascii() and text.isdigit() else None
 
 
 def _stage_pinned_files(
@@ -348,6 +431,11 @@ def _stage_pinned_files(
         response = _open_response(opener, _pinned_url(filename))
         try:
             total = _content_length(response)
+            if total is not None and total > _MAX_FILE_BYTES:
+                raise _Failure(
+                    "size_mismatch",
+                    f"{filename} declared Content-Length {total} exceeds safety cap {_MAX_FILE_BYTES}.",
+                )
             digest = hashlib.sha256()
             received = 0
             part = staging / f"{filename}.part"
@@ -364,9 +452,20 @@ def _stage_pinned_files(
                             ) from exc
                         if not chunk:
                             break
+                        next_received = received + len(chunk)
+                        if total is not None and next_received > total:
+                            raise _Failure(
+                                "size_mismatch",
+                                f"{filename} exceeded declared Content-Length of {total} bytes.",
+                            )
+                        if total is None and next_received > _MAX_FILE_BYTES:
+                            raise _Failure(
+                                "size_mismatch",
+                                f"{filename} exceeded maximum allowed download size of {_MAX_FILE_BYTES} bytes.",
+                            )
                         output.write(chunk)
                         digest.update(chunk)
-                        received += len(chunk)
+                        received = next_received
                         _emit(progress, "downloading", filename, index, file_count, received, total)
             except OSError as exc:
                 raise _Failure("io_error", f"Could not write staged {filename}: {exc}") from exc
