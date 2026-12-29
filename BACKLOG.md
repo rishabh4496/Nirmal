@@ -1,17 +1,18 @@
 ﻿# Nirmal project backlog
 
-Updated: 2026-12-29T21:35:07+05:30 (Asia/Calcutta)
+Updated: 2026-12-29T21:38:45+05:30 (Asia/Calcutta)
 
 This backlog records implementation and evidence. `DONE` means the scoped code is merged and its real checks passed. A test fixture or a CUDA matmul smoke does not count as video inference or performance evidence.
 
 ## Verified checkpoint
 
-- Main: `b34051f` (`Merge truthful adaptive stage telemetry fixes`).
+- Main: `08c5aad` (`docs: record verified telemetry integration`).
 - Core + repository integration suite, before this UI-only merge: `865 passed, 13 skipped, 64 warnings in 56.72s`; the same core source includes the checkpoint-hash fix at `3a9ec0b`.
 - Subtitle engine focused tests after the hash fix: `25 passed`.
 - Studio after NIR-021 integration: `npm test` `71 passed`; `npm run typecheck` passed; `npm run build` passed (489 modules).
 - Tauri: `cargo test --locked` `13 passed`.
 - NVIDIA RTX 4070 CUDA runtime smoke passed earlier (`torch 2.14.0+cu130`), but no Nirmal model/video inference ran.
+- Read-only inspection of `F:\kukkiri\models` found the complete Kiyo LTX v1.2 inventory. All 11 artifacts in Nirmal's pinned Kiyo LTX registry (including detector, restorer, transformer, VAE, prompt, LoRA, and ONNX exports) matched expected byte counts and SHA-256 values. Registry `license_status` remains `unverified` because the checked-in Kukkiri sources conflict and do not bind an artifact-scoped license to these hashes; no inference ran.
 - Benchmark harness: `85 passed`; records remain gated and no Nirmal-vs-Kukkiri or real media timings were measured.
 - `processing_workers_ready` remains false. Production has no bound v2 executor and no verified selectable restoration/upscaler artifacts.
 - NSIS/MSI and portable ZIP currently in build output predate current main. They are unsigned and must be rebuilt; installed first-run, read-only MSI startup, and clean-machine checks are outstanding.
@@ -20,7 +21,7 @@ This backlog records implementation and evidence. `DONE` means the scoped code i
 
 | ID | Status | Current evidence / remaining work |
 | --- | --- | --- |
-| NIR-001 | BLOCKED | Capability response now details missing executor/scanner/restore/upscale/subtitle/verifier/muxer/scheduler bindings. No production executor or verified model can be truthfully wired; keep readiness false until real bindings and artifacts exist. |
+| NIR-001 | BLOCKED | Capability response details missing executor/scanner/restore/upscale/subtitle/verifier/muxer/scheduler bindings. Local Kiyo LTX artifacts match all 11 byte/hash pins but remain license-unverified, so no model is eligible for selection and readiness stays false until artifact-scoped licensing and production bindings exist. |
 | NIR-002 | BLOCKED | Spandrel engine code and contract tests exist. No eligible, pinned, license-verified upscaler artifact is available; no real upscaler inference. |
 | NIR-003 | DONE | Typed API v2 WebSocket parsing/subscription and cursor handling merged and covered by Studio contract tests. |
 | NIR-004 | PARTIAL | Queue, controls, telemetry display and progress truthfulness tests exist. No live processing events from a production worker. |
@@ -38,7 +39,7 @@ This backlog records implementation and evidence. `DONE` means the scoped code i
 | NIR-016 | PARTIAL | Distinct animated Studio theme and responsive/reduced-motion behavior are merged. No claim of a completed 3D production workstation or end-to-end processing UI. |
 | NIR-017 | IN_PROGRESS | Independent review found paused-stop resumability, resume idempotency, stopped/cancelled status, interrupted-part reconciliation, post-stop part creation, GPU guard and partial-output contract gaps. Isolated lifecycle/RFC remediation worker active. |
 | NIR-018 | PARTIAL | Stage 4 evidence-gated driver/harness tests are merged. No real verified frames or production mux assembly is connected. |
-| NIR-019 | DONE | Ambiguous Kukkiri artifact license/provenance gates fail closed; direct RF-DETR gate test and conflict documentation merged. Detector/kiyo artifacts remain unavailable until evidence resolves the conflict. |
+| NIR-019 | DONE | Ambiguous Kukkiri artifact license/provenance gates fail closed; direct RF-DETR gate test and conflict documentation merged. Local Kiyo detector/restoration/LTX bytes match registry pins but remain non-selectable until artifact-scoped license evidence resolves the conflict. |
 | NIR-020 | DONE | Stale broad license claims and local artifact claims corrected; tests and independent review passed. |
 | NIR-021 | DONE | Merged as `b34051f`. Stage telemetry uses real event contracts, clears stale/cross-stage samples, expires stalled ETA/FPS, keeps ETA units consistent, and exposes component-level pipeline blockers. Main verification: Studio `71 passed`, typecheck and build passed. |
 
