@@ -1,28 +1,41 @@
-# Stage 1 scanner benchmark
+# Nirmal benchmark harness
 
-`run_stage1_scan.py` runs the real Stage 1 RF-DETR scanner against a local video and writes one JSON record. It loads the detector through `RfdetrDetector.load_verified`, so the registry license, artifact size, and SHA-256 checks must pass before inference. It never downloads, copies, or edits the source video or detector weights. The benchmark artifact is the requested result JSON; the SQLite scan journal and temporary checkpoint conversion are kept in temporary directories and removed when the run ends.
+The unified CLI defines canonical Stage 1–4, upscaler, Kukkiri, and comparison cases. It records a measured row only after a real command exits successfully, emits a stage result payload, and supplies input/model/output artifact provenance. Measured records include wrapper wall time, frames and throughput, host and GPU probes, peak process RAM, best-effort per-process VRAM, peak size under an optional temporary directory, quality values reported by Stage 3 or the upscaler, and SHA-256 identities.
 
-Run from the repository root with the locked Nirmal Python project and the detector/video extras installed:
+## Plan and dry run
+
+Write the case matrix to a user-chosen directory:
 
 ```powershell
-uv run --project nirmal-core --extra detect --extra video python benchmarks/run_stage1_scan.py `
-  --input "D:\media\sample.mkv" `
-  --weights-root "F:\kukkiri\models" `
-  --output-json "D:\benchmarks\sample-stage1.json"
+F:/Nirmal/nirmal-core/.venv/Scripts/python.exe benchmarks/run_benchmark.py --dry-run --output-dir D:/NirmalBenchmarks/run-001
 ```
 
-The existing artifact is not overwritten unless `--force` is supplied. `--weights-root` may be a model directory or the verified `detector.safetensors` file. The output path must be outside the read-only weights tree and cannot be the input video.
+The output is `benchmark-plan.json`. Each case is explicitly `gated` or `skipped`; plans contain no timings, scores, or hardware results. The zero-decodable-frame `.ts` case is `skipped` as a regression/rejection case. The sparse approximately 70%-clean and prior-demosaiced rescue cases are `gated` until documented fixtures are supplied.
 
-Use `--help` for all options. Defaults are coarse stride 6, RF-DETR confidence threshold 0.35, normal prior-demosaic sensitivity, an 18-frame gap bridge, 12 frames of context padding, and 2% minimum ROI area. The scanner always respects hard cuts. `--device` accepts `cuda`, `cuda:<index>`, or `cpu`; `cuda` is the default.
+## Measure a real stage command
 
-The result JSON includes:
+The stage command must write its genuine JSON result to `--result-json`; list each produced artifact with `--output`. Supply `--input`, model artifacts, and metadata artifacts so their SHA-256 identities are recorded. The command is invoked without a shell.
 
-- Input and verified detector SHA-256 identities.
-- Probe metadata for the video and every media stream, including frame count/rate, dimensions, codec, VFR and timestamp-discontinuity flags.
-- Requested scan settings, load/scan timings, measured source-frame throughput, actual detector call count/rate, and span counts/details.
-- PyTorch GPU name, VRAM capacity, compute capability and driver version when exposed by the local runtime, plus OS/Python and installed library versions.
-- Progress observations emitted by the scanner, grouped by phase.
+```powershell
+F:/Nirmal/nirmal-core/.venv/Scripts/python.exe benchmarks/run_benchmark.py measure `
+  --case nirmal.stage1.scan.representative `
+  --input D:/media/fixture.mkv `
+  --model-artifact D:/models/detector.safetensors `
+  --metadata-artifact D:/models/detector.json `
+  --output-dir D:/NirmalBenchmarks/run-001 `
+  --temp-dir D:/NirmalBenchmarks/run-001/temp `
+  --command -- F:/Nirmal/nirmal-core/.venv/Scripts/python.exe benchmarks/run_stage1_scan.py `
+    --input D:/media/fixture.mkv `
+    --weights-root D:/models `
+    --output-json {result_json}
+```
 
-`frames_per_second_including_probe_decode_and_scan` is the source frame count divided by scanner wall time (model loading is excluded). `detector_calls_per_second_excluding_decode` measures only actual calls into the loaded RF-DETR detector. These are distinct rates and should not be compared as if they measure the same work.
+`--temp-dir` must already exist; the CLI sets `TMP`, `TEMP`, and `TMPDIR` for the command and samples its recursive regular-file size. Without it, the record explains that this measurement is unavailable. Use `measure --dry-run` to inspect the command and paths without executing it.
 
-This harness measures Stage 1 only. It does not run restoration, verification, muxing, or the Nirmal Studio UI, and it does not claim a Kukkiri head-to-head benchmark or performance on a different GPU. Preserve the generated JSON with any published figures; report the exact command, host, and input identity from that record. Do not infer values for runs that were not executed.
+## Validate and compare
+
+`--validate-only record.json` runs strict Python schema validation. `validate --verify-artifacts record.json` also checks that each artifact still exists and matches the recorded size and SHA-256. The JSON Schema is at `benchmarks/schema/benchmark.schema.json` and its structure is checked against the Python validator in unit tests.
+
+`compare --nirmal ... --kukkiri ...` produces a comparison only when both inputs are measured records for the same stage, identical input hashes, settings, and hardware. The case plan remains gated until real runs exist.
+
+`run_stage1_scan.py` remains the direct Stage 1 scanner entry point. Neither CLI chooses a fixed output or temp directory; provide locations outside source media and read-only model roots. Keep generated media, weights, result files, and temporary data outside the repository.

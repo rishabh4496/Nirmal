@@ -1,59 +1,50 @@
 # Nirmal benchmark report
 
-Date: 2026-12-29  
-Host: Windows 11, NVIDIA GeForce RTX 4070 12 GB, driver 621.47, CUDA runtime 13.0  
-Python: 3.12.10 in the isolated Nirmal core environment
+Date: 2026-12-29
 
-## Stage 1 scanner
+## Measurement status
 
-Both runs used the verified Kukkiri RF-DETR artifact from `F:\kukkiri\models` without changing that directory. The detector SHA-256 was `43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327`.
+No real Nirmal stage benchmark, real model inference benchmark, GPU performance run, or Kukkiri pipeline benchmark was run for this report. No timings, quality scores, or performance comparisons are reported.
 
-| Input | Frames | Wall time | Throughput | Detector calls | Result |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `reference/kukkiri/docs/media/strawberry.mp4` (Kukkiri's synthetic mosaic sample) | 192 | 9.115 s | 21.06 source frames/s | 192 | One `mosaic_ltx` span, frames 0–191 |
-| `F:\Nirmal\temp\studio-live-telemetry\scan-throughput.mp4` (synthetic clean clip) | 288 | 2.634 s | 109.33 source frames/s | 49 | One `clean_passthrough` span, frames 0–287 |
+The benchmark CLI dry run completed with exit code `0`. It emitted `11` planned cases: `10` gated and `1` skipped. This was a plan generation check and did not execute a stage command or inference.
 
-The mosaic sample run took 1.945 s to load the detector and 5.813 s in detector calls. The clean-clip run is a throughput smoke check on a 128×72 synthetic clip; it is not representative of production resolution. The mosaic sample is an 8-second generated demonstration, not a representative benchmark dataset. RF-DETR reported that its model was not optimized for inference, and `supervision` used its NumPy fallback because OpenCV is absent in the Nirmal environment.
+The requested command `F:/Nirmal/nirmal-core/.venv/Scripts/python.exe -m pytest benchmarks/tests -q` completed with `50 passed in 7.79s`. The suite exercises the measurement wrapper with synthetic result payloads and temporary fixture files to validate parsing, provenance, path safety, resource sampling, and comparison gates. Its generated fixture values are not benchmark results.
 
-These figures measure Stage 1 only. They do not measure restoration, upscaling, Stage 3 quality, muxing, full-project throughput, or Kukkiri-versus-Nirmal performance. There is no valid head-to-head benchmark yet because the Nirmal restoration and upscaling workers are not connected.
+## Case status
 
-## Studio-to-core telemetry smoke
+| Case | State | Gate or skip reason |
+| --- | --- | --- |
+| `nirmal.stage1.scan.representative` | GATED | Representative 720p/1080p fixtures and verified detector artifacts are not attached to this report. |
+| `nirmal.stage1.scan.sparse-70-clean` | GATED | Requires an annotated source whose clean-frame proportion is verified independently. |
+| `nirmal.stage1.scan.ts-zero-frames` | SKIPPED | Regression/rejection case; it must not produce performance or quality measurements. |
+| `nirmal.stage1.scan.prior-demosaiced-rescue` | GATED | Requires an independently confirmed prior-demosaiced fixture and annotations. |
+| `nirmal.stage2.restore.representative` | GATED | Requires the Stage 2 driver, manifest, and verified local restoration model. |
+| `nirmal.stage3.verify.representative` | GATED | Requires paired real restored frames and calibrated production thresholds. |
+| `nirmal.stage4.assemble.representative` | GATED | Requires verified replacement frames and a real assembly result. |
+| `nirmal.upscale.representative` | GATED | Requires a verified selectable upscaler artifact and real model execution. |
+| `nirmal.end-to-end.representative` | GATED | The integrated scan-to-output driver is not available in the benchmark contract. |
+| `kukkiri.end-to-end.representative` | GATED | No Kukkiri run on the same representative fixture was made. |
+| `comparison.nirmal-vs-kukkiri.representative` | GATED | Both measured application records, with identical inputs, settings, and hardware, are required. |
 
-The Windows Studio build launched the local Nirmal core, submitted the same 192-frame mosaic sample, and received the scan completion over the live event connection. Studio displayed job `ea72e5b6-efc4-4562-8ee1-2c3ea1376e06`, Stage 1 at 100%, and `192 / 192` frames processed. It also marked restore, verification, and assembly unavailable; no output video was produced by this scan-only job. This verifies the real UI-to-core Stage 1 telemetry path, not a complete restoration job.
+**Real-model GPU inference: NOT MEASURED / GATED.**
 
-## LTX local inference smoke check
+**Kukkiri head-to-head: NOT MEASURED / GATED.** The comparison command refuses planned, missing, unaligned, or otherwise unmeasured records.
 
-The Kukkiri `LtxRestorer` was run once through the existing `F:\kukkiri\python.exe` environment with `compile=False`, `resident_blocks=0`, `map_blocks=True`, and `low_memory=True`. All temp, CUDA, Triton, and log cache paths were redirected under `F:\Nirmal\temp\kiyo-ltx-smoke`; no Kukkiri files or weights were edited.
+## Record template
 
-| Check | Result |
+Fill this section from validated measured record JSON only. Leave fields unreported until a real run exists.
+
+| Field | Value |
 | --- | --- |
-| Input | Nine constant 512×512 RGB-array frames, generated in memory |
-| Output | `(9, 512, 512, 3)`, `uint8`, finite, pixel range 0–251 |
-| Model load | 13.054 s |
-| Inference | 10.251 s |
-| Peak CUDA allocated | 1,524,403,200 bytes (~1.42 GiB) |
-| Peak CUDA reserved | 1,581,252,608 bytes (~1.47 GiB) |
+| Case ID | Not measured |
+| Run ID | Not measured |
+| Input artifact SHA-256 | Not measured |
+| Model artifact SHA-256 | Not measured |
+| Hardware and runtime | Not measured |
+| Wall time and throughput | Not measured |
+| Peak RAM, VRAM, and temp footprint | Not measured |
+| Quality metrics | Not measured |
+| Output artifact SHA-256 | Not measured |
+| Command | Not measured |
 
-This proves that the local weights and installed Kukkiri runtime can execute a minimal synthetic LTX call on this RTX 4070. It does not prove Nirmal has an LTX worker, that the output is visually good, or that full-resolution production spans fit the same memory profile. The process exited with OpenImageIO/nanobind leak warnings. This needs follow-up before the runtime can be treated as production-ready.
-
-## Nirmal LTX subprocess boundary smoke
-
-After adding the isolated worker boundary, one request was sent through `LtxWorkerClient` using `F:\kukkiri\python.exe` and `F:\kukkiri\models` as read-only runtime and weights. The request used `compile=False`, `resident_blocks=0`, `map_blocks=True`, `low_memory=True`, and Nirmal-owned cache/request directories under `F:\Nirmal\temp\ltx-worker-integration`.
-
-| Check | Result |
-| --- | --- |
-| Availability preflight | available |
-| Input/output | nine synthetic 512×512 RGB frames; output shape `(9, 512, 512, 3)`, `uint8` |
-| Pixel range | 0–247 |
-| Process wall time | 45.458 s |
-| Worker-reported inference time | 42.75 s |
-| Output SHA-256 | `501dcb1c5a33c38d3b5705e5eeea7f5e38bfbef393aa8d20f240f626fde63ccf` |
-
-This verifies the actual subprocess transport and a real model call with the installed Kukkiri runtime. It is still a synthetic smoke, not a visually reviewed result, a Nirmal scan-to-restore job, or a production quality benchmark. The LTX worker is not connected to the scanner dispatcher or muxer; the v2 processing API reports workers unavailable and rejects those submissions, while the v1 API remains scan-only.
-
-## Outstanding benchmark work
-
-- Run representative clips at 720p and 1080p with confirmed mosaic and prior-demosaic content.
-- Measure memory and throughput for the integrated Nirmal restore, verify, upscale, and assembly workers.
-- Compare against Kukkiri 0.19.8 on identical inputs, settings, hardware, and output validation.
-- Repeat the scan and inference checks on an RTX 3060 6 GB and on a dual-GPU host.
+The machine-readable record schema is `benchmarks/schema/benchmark.schema.json`. Validate records with `python benchmarks/run_benchmark.py --validate-only <record.json>`; use `validate --verify-artifacts <record.json>` when artifact files are available for hash rechecking.
