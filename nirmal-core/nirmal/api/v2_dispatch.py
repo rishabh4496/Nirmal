@@ -77,6 +77,7 @@ class V2JobDispatcher:
         self._subtitle_engine_is_ready = subtitle_engine_is_ready
         self._active_jobs: dict[str, object] = {}
         self._submitting_jobs: set[str] = set()
+        self._stop_notification_tasks: dict[str, asyncio.Task[None]] = {}
         self._closed = False
 
     def _executor_ready(self) -> bool:
@@ -274,15 +275,46 @@ class V2JobDispatcher:
         return await self.worker_finished(job_id, token)
 
     async def _send_stop_notification(self, job_id: str, token: object, *, already_claimed: bool = False) -> None:
-        """Send one claimed Stop and make a failed delivery eligible for retry."""
-        if not already_claimed and not self._store.mark_v2_stop_notified(job_id, token):
+        """Serialize Stop delivery so a waiter retries when an in-flight send fails."""
+        retried_failed_delivery = False
+        while True:
+            in_flight = self._stop_notification_tasks.get(job_id)
+            if in_flight is not None:
+                try:
+                    await asyncio.shield(in_flight)
+                    return
+                except asyncio.CancelledError:
+                    if not in_flight.cancelled():
+                        raise
+                    if retried_failed_delivery:
+                        raise
+                    retried_failed_delivery = True
+                    continue
+                except Exception:
+                    if retried_failed_delivery:
+                        raise
+                    retried_failed_delivery = True
+                    continue
+
+            if not already_claimed and not self._store.mark_v2_stop_notified(job_id, token):
+                return
+            assert self._executor is not None
+            executor = self._executor
+
+            async def deliver() -> None:
+                try:
+                    await executor.request_stop(job_id)
+                except BaseException:
+                    self._store.retry_v2_stop_notification(job_id, token)
+                    raise
+                finally:
+                    if self._stop_notification_tasks.get(job_id) is asyncio.current_task():
+                        self._stop_notification_tasks.pop(job_id, None)
+
+            notification = asyncio.create_task(deliver())
+            self._stop_notification_tasks[job_id] = notification
+            await asyncio.shield(notification)
             return
-        assert self._executor is not None
-        try:
-            await self._executor.request_stop(job_id)
-        except BaseException:
-            self._store.retry_v2_stop_notification(job_id, token)
-            raise
 
     async def worker_finished(self, job_id: str, token: object | None = None) -> dict[str, Any]:
         """Release executor ownership for the matching token and finish a pending Stop."""

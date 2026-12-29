@@ -726,6 +726,52 @@ def test_failed_stop_notification_after_handoff_can_be_retried(tmp_path) -> None
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("stop_via", ["job", "batch"])
+def test_concurrent_stop_waiter_retries_failed_notification(tmp_path, stop_via: str) -> None:
+    store = _initialized_store(tmp_path / f"concurrent-retry-{stop_via}.sqlite3")
+    batch_id, job_id = _create_job(store, "restore_only", None)
+
+    class _ConcurrentRetryExecutor:
+        def __init__(self) -> None:
+            self.first_entered = asyncio.Event()
+            self.release_first = asyncio.Event()
+            self.stop_requests = 0
+
+        async def submit(self, _job_id: str, _snapshot: dict[str, Any], _on_finished) -> None:
+            return None
+
+        async def request_stop(self, _job_id: str) -> None:
+            self.stop_requests += 1
+            if self.stop_requests == 1:
+                self.first_entered.set()
+                await self.release_first.wait()
+                raise RuntimeError("first concurrent Stop delivery failed")
+
+    async def stop(dispatcher: V2JobDispatcher) -> dict[str, Any]:
+        if stop_via == "job":
+            return await dispatcher.control_job(job_id, "stop")
+        return await dispatcher.control_batch(batch_id, "stop")
+
+    async def exercise() -> None:
+        executor = _ConcurrentRetryExecutor()
+        dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
+        await dispatcher.submit(job_id)
+        first = asyncio.create_task(stop(dispatcher))
+        await executor.first_entered.wait()
+        second = asyncio.create_task(stop(dispatcher))
+        await asyncio.sleep(0)  # Let the second Stop attach to the first in-flight delivery.
+        assert not second.done()
+        executor.release_first.set()
+
+        first_result, second_result = await asyncio.gather(first, second, return_exceptions=True)
+        assert isinstance(first_result, RuntimeError)
+        assert isinstance(second_result, dict)
+        assert second_result["snapshot"]["state"] in {"stopping", "stopped"}
+        assert executor.stop_requests == 2
+
+    asyncio.run(exercise())
+
+
 def test_cancelled_submit_releases_ownership_without_swallowing_cancellation(tmp_path) -> None:
     store = _initialized_store(tmp_path / "cancel-submit.sqlite3")
     _batch_id, job_id = _create_job(store, "subtitle_only", {"checkpoint": "faster-whisper-small", "device": "cpu"})
