@@ -381,8 +381,33 @@ export function StudioPreferencesPanel({ defaultOpen = false }: StudioPreference
   }, [])
 
   useEffect(() => {
-    applyStudioPreferencesToRoot(preferences, document.documentElement, osPrefersReducedMotion)
+    const effective = applyStudioPreferencesToRoot(preferences, document.documentElement, osPrefersReducedMotion)
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(
+        new CustomEvent('nirmal:preferences-change', {
+          detail: { preferences, effectiveMotion: effective },
+        }),
+      )
+    }
   }, [preferences, osPrefersReducedMotion])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onExternalLiteToggle = (event: Event) => {
+      const detail = (event as CustomEvent<{ liteMode?: boolean }>).detail
+      if (typeof detail?.liteMode !== 'boolean') return
+      setPreferences((current) => {
+        if (current.liteMode === detail.liteMode) return current
+        const next = sanitizeStudioPreferences({ ...current, liteMode: detail.liteMode })
+        saveStudioPreferences(next)
+        return next
+      })
+    }
+    window.addEventListener('nirmal:set-lite-mode', onExternalLiteToggle)
+    return () => {
+      window.removeEventListener('nirmal:set-lite-mode', onExternalLiteToggle)
+    }
+  }, [])
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -398,18 +423,16 @@ export function StudioPreferencesPanel({ defaultOpen = false }: StudioPreference
       updater: (current: StudioPreferences) => StudioPreferences,
       message?: string | ((next: StudioPreferences) => string),
     ) => {
-      setPreferences((current) => {
-        const next = sanitizeStudioPreferences(updater(current))
-        const saved = saveStudioPreferences(next)
-        if (!saved) {
-          setStatusNote('Applied for this session. Local storage is unavailable; preference was not persisted.')
-        } else {
-          setStatusNote(typeof message === 'function' ? message(next) : (message ?? 'Saved locally.'))
-        }
-        return next
-      })
+      const next = sanitizeStudioPreferences(updater(preferences))
+      setPreferences(next)
+      const saved = saveStudioPreferences(next)
+      if (!saved) {
+        setStatusNote('Applied for this session. Local storage is unavailable; preference was not persisted.')
+      } else {
+        setStatusNote(typeof message === 'function' ? message(next) : (message ?? 'Saved locally.'))
+      }
     },
-    [],
+    [preferences],
   )
 
   const closePanel = useCallback(() => {

@@ -64,6 +64,17 @@ import {
   pickUpscaleFolder,
   type PickerResult,
 } from './lib/upscalePicker'
+import { FxSurface3D, StudioVisualFxContext, type StudioVisualFxState } from './components/FxSurface3D'
+import { StudioTimelinePreview } from './components/StudioTimelinePreview'
+import { ModelHubPanel } from './components/ModelHubPanel'
+import { AdvancedSettingsStudio } from './components/AdvancedSettingsStudio'
+import {
+  loadStudioPreferences,
+  readOsPrefersReducedMotion,
+  resolveEffectiveMotion,
+  type EffectiveMotion,
+  type StudioPreferences,
+} from './components/StudioPreferencesPanel'
 
 const StudioEmblem = lazy(() => import('./components/StudioEmblem'))
 const PipelineVisualizer3D = lazy(() => import('./components/PipelineVisualizer3D'))
@@ -194,6 +205,46 @@ export default function App({
     state: 'idle',
     message: 'Core API v2 is not connected; live event stream is inactive.',
   })
+  const [hoverFxEnabled, setHoverFxEnabled] = useState(true)
+  const [liteMode, setLiteMode] = useState<boolean>(() => loadStudioPreferences().liteMode)
+  const [effectiveMotion, setEffectiveMotion] = useState<EffectiveMotion>(() =>
+    resolveEffectiveMotion(loadStudioPreferences().animation, readOsPrefersReducedMotion()),
+  )
+  const [simulateProcessingSaver, setSimulateProcessingSaver] = useState(false)
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onPrefsChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ preferences?: StudioPreferences; effectiveMotion?: EffectiveMotion }>).detail
+      if (detail?.preferences) {
+        setLiteMode(Boolean(detail.preferences.liteMode))
+      }
+      if (detail?.effectiveMotion) {
+        setEffectiveMotion(detail.effectiveMotion)
+      }
+    }
+    window.addEventListener('nirmal:preferences-change', onPrefsChange)
+    return () => {
+      window.removeEventListener('nirmal:preferences-change', onPrefsChange)
+    }
+  }, [])
+
+  const toggleLiteMode = useCallback(() => {
+    setLiteMode((prev) => {
+      const next = !prev
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('nirmal:set-lite-mode', { detail: { liteMode: next } }))
+      }
+      if (typeof document !== 'undefined') {
+        document.documentElement.setAttribute('data-nirmal-lite', next ? 'on' : 'off')
+      }
+      return next
+    })
+  }, [])
+
+  const toggleHoverFx = useCallback(() => {
+    setHoverFxEnabled((prev) => !prev)
+  }, [])
 
   const apiV2Client = useMemo<UpscaleApiV2Client | null>(() => (
     connection.connected && connection.port !== null && connection.sessionToken
@@ -748,58 +799,126 @@ export default function App({
   }, [])
 
   const queueBadgeCount = batches.length > 0 ? batches.length : draftSources.length
+  const processingActive = jobStatus === 'running' || hasActiveBatches
+  const gpuSaverActive = processingActive || simulateProcessingSaver
+  const suspendWebgl = liteMode || gpuSaverActive || effectiveMotion !== 'full'
+  const coreBaseUrl = connection.connected && connection.port !== null ? `http://127.0.0.1:${connection.port}` : null
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    document.documentElement.setAttribute('data-nirmal-gpu-saver', gpuSaverActive ? 'active' : 'idle')
+  }, [gpuSaverActive])
+
+  const visualFxState = useMemo<StudioVisualFxState>(
+    () => ({
+      hoverFxEnabled,
+      liteMode,
+      gpuSaverActive,
+      effectiveMotion,
+      toggleHoverFx,
+      toggleLiteMode,
+    }),
+    [effectiveMotion, gpuSaverActive, hoverFxEnabled, liteMode, toggleHoverFx, toggleLiteMode],
+  )
 
   return (
-    <MotionConfig reducedMotion="user">
-      <motion.main
-        className="studio-frame"
-        initial={{ opacity: 0, y: 16 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ type: 'spring', stiffness: 90, damping: 22, mass: 0.85 }}
-      >
-        <header className="topbar">
-          <a
-            className="brand"
-            href="#overview"
-            aria-label="Nirmal Studio home"
-            onClick={(event) => {
-              event.preventDefault()
-              setActiveTab('overview')
-            }}
-          >
-            <span className="brand-mark" aria-hidden="true">N</span>
-            <span>{status.appName}</span>
-          </a>
-          <div className="topbar-meta">
-            <span className="stage-tag">{status.stage}</span>
-            <span className="version-label">v{status.appVersion}</span>
-          </div>
-        </header>
-
-        <section className="hero studio-hero-compact" id="overview" aria-labelledby="hero-title">
-          <div className="hero-copy">
-            <p className="eyebrow">Local video restoration · desktop shell</p>
-            <h1 id="hero-title">Precision restoration. Frame by frame.</h1>
-            <p className="hero-description">
-              A focused workspace for video restoration, model-aware enhancement, and measured processing telemetry. Start with a real detector scan; unavailable stages remain clearly marked.
-            </p>
-            <div className="hero-signals" aria-label="Workstation status">
-              <span className={connection.connected ? 'hero-signal hero-signal-live' : 'hero-signal'}>
-                <i aria-hidden="true" />{connection.connected ? 'Local core connected' : 'Waiting for local core'}
-              </span>
-              <span className="hero-signal"><i aria-hidden="true" />Measured scan telemetry</span>
-              <span className="hero-signal">
-                <i aria-hidden="true" />{apiV2Readiness.connectionLabel}
-              </span>
+    <StudioVisualFxContext.Provider value={visualFxState}>
+      <MotionConfig reducedMotion={suspendWebgl ? 'always' : 'user'}>
+        <motion.main
+          className="studio-frame"
+          initial={suspendWebgl ? false : { opacity: 0, y: 16 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={suspendWebgl ? { duration: 0 } : { type: 'spring', stiffness: 90, damping: 22, mass: 0.85 }}
+        >
+          {!suspendWebgl ? (
+            <div className="nle-aurora-backdrop" aria-hidden="true">
+              <div className="nle-aurora-orb nle-aurora-orb-1" />
+              <div className="nle-aurora-orb nle-aurora-orb-2" />
+              <div className="nle-aurora-orb nle-aurora-orb-3" />
             </div>
-          </div>
-          <div className="emblem-panel studio-emblem-compact" aria-label="Decorative wireframe emblem">
-            <Suspense fallback={<div className="emblem-fallback" aria-hidden="true" />}>
-              <StudioEmblem paused={jobStatus === 'running' || hasActiveBatches} />
-            </Suspense>
-            <span className="emblem-caption">NIRMAL / ENGINE</span>
-          </div>
-        </section>
+          ) : null}
+
+          <header className="topbar nle-command-bar">
+            <div className="nle-brand-cluster">
+              <a
+                className="brand"
+                href="#overview"
+                aria-label="Nirmal Studio home"
+                onClick={(event) => {
+                  event.preventDefault()
+                  setActiveTab('overview')
+                }}
+              >
+                <span className="brand-mark" aria-hidden="true">N</span>
+                <span className="nle-brand-title">{status.appName}</span>
+              </a>
+              <span className="nle-brand-badge">2027 Pro NLE · Local GPU</span>
+            </div>
+
+            <div className="nle-command-controls">
+              <button
+                type="button"
+                className={`nle-fx-toggle${hoverFxEnabled && !suspendWebgl ? ' nle-fx-toggle-on' : ''}`}
+                aria-pressed={hoverFxEnabled}
+                onClick={toggleHoverFx}
+                disabled={liteMode || gpuSaverActive}
+                title="Toggle 3D perspective tilt, cursor spotlight, and neon border hover effects"
+              >
+                <span>✦ 3D Hover FX: {hoverFxEnabled && !suspendWebgl ? 'ON' : 'OFF'}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`nle-fx-toggle${liteMode ? ' nle-fx-toggle-lite-on' : ''}`}
+                aria-pressed={liteMode}
+                onClick={toggleLiteMode}
+                title="Lite Mode disables all 3D WebGL, blur, and motion for zero GPU overhead"
+              >
+                <span>⚡ Lite Mode: {liteMode ? 'ON (Basic)' : 'OFF'}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`nle-gpu-saver-pill${gpuSaverActive ? ' nle-gpu-saver-pill-active' : ''}`}
+                onClick={() => setSimulateProcessingSaver((prev) => !prev)}
+                title="Automatically suspends 3D & FX whenever CUDA processing starts (click to preview GPU Saver state)"
+              >
+                {gpuSaverActive
+                  ? '● GPU Saver Active · 3D Paused for CUDA'
+                  : '○ Auto GPU Saver: Armed'}
+              </button>
+
+              <div className="topbar-meta">
+                <span className="stage-tag">{status.stage}</span>
+                <span className="version-label">v{status.appVersion}</span>
+              </div>
+            </div>
+          </header>
+
+          <FxSurface3D accent="cyan" intensity="subtle" as="section" className="hero studio-hero-compact" id="overview" aria-labelledby="hero-title">
+            <div className="hero-copy">
+              <p className="eyebrow">Local GPU Video Restoration · LTX-2.5 · Spandrel · Whisper</p>
+              <h1 id="hero-title">Precision restoration. Frame by frame.</h1>
+              <p className="hero-description">
+                2027-grade offline Windows 11 workstation for continuous-span LTX-2.5 de-pixelation, photorealistic prior-demosaic rescue, 4× Spandrel upscaling, and local subtitle generation. Visual FX auto-suspend to zero GPU overhead during processing.
+              </p>
+              <div className="hero-signals" aria-label="Workstation status">
+                <span className={connection.connected ? 'hero-signal hero-signal-live' : 'hero-signal'}>
+                  <i aria-hidden="true" />{connection.connected ? 'Local core connected' : 'Waiting for local core'}
+                </span>
+                <span className="hero-signal"><i aria-hidden="true" />Measured scan telemetry</span>
+                <span className="hero-signal">
+                  <i aria-hidden="true" />{apiV2Readiness.connectionLabel}
+                </span>
+              </div>
+            </div>
+            <div className="emblem-panel studio-emblem-compact" aria-label="Decorative wireframe emblem">
+              <Suspense fallback={<div className="emblem-fallback" aria-hidden="true" />}>
+                <StudioEmblem paused={gpuSaverActive} suspendWebgl={suspendWebgl} />
+              </Suspense>
+              <span className="emblem-caption">{suspendWebgl ? 'LITE / GPU SAVER' : 'NIRMAL / 3D ENGINE'}</span>
+            </div>
+          </FxSurface3D>
 
         <nav className="studio-tabs-nav" aria-label="Studio workspace navigation">
           <div className="studio-tablist" role="tablist" aria-label="Studio workspace sections">
@@ -859,24 +978,34 @@ export default function App({
                   coreConnected={connection.connected}
                   processingWorkersReady={status.processingWorkersReady}
                   capabilities={capabilitiesProbe}
+                  suspendWebgl={suspendWebgl}
                 />
               </Suspense>
+
+              <StudioTimelinePreview
+                sourcePath={inputPath}
+                onJumpToScan={() => setActiveTab('scan')}
+              />
 
               <ProcessingTelemetryPanel telemetry={telemetry} />
 
               <div className="studio-quick-actions" aria-label="Quick workspace jumps">
-                <button type="button" className="studio-quick-action" onClick={() => setActiveTab('scan')}>
+                <FxSurface3D accent="cyan" intensity="medium" onClick={() => setActiveTab('scan')} role="button" tabIndex={0} className="studio-quick-action">
                   <strong>Stage 1 scan</strong>
                   <span>{connection.connected ? 'Core connected · open launcher' : 'Core unavailable · inspect form'}</span>
-                </button>
-                <button type="button" className="studio-quick-action" onClick={() => setActiveTab('workflow')}>
-                  <strong>Workflow settings</strong>
-                  <span>{upscaleMode.replaceAll('_', ' ')} · {apiV2Readiness.connectionLabel}</span>
-                </button>
-                <button type="button" className="studio-quick-action" onClick={() => setActiveTab('queue')}>
+                </FxSurface3D>
+                <FxSurface3D accent="violet" intensity="medium" onClick={() => setActiveTab('workflow')} role="button" tabIndex={0} className="studio-quick-action">
+                  <strong>Workflow &amp; Advanced Studio</strong>
+                  <span>{upscaleMode.replaceAll('_', ' ')} · Presets, Rescue &amp; Caps</span>
+                </FxSurface3D>
+                <FxSurface3D accent="emerald" intensity="medium" onClick={() => setActiveTab('adapters')} role="button" tabIndex={0} className="studio-quick-action">
+                  <strong>Model Hub &amp; LoRA Stack</strong>
+                  <span>11 AI Models · Kukkiri Import · SHA-256 Verified</span>
+                </FxSurface3D>
+                <FxSurface3D accent="amber" intensity="medium" onClick={() => setActiveTab('queue')} role="button" tabIndex={0} className="studio-quick-action">
                   <strong>Batch queue</strong>
                   <span>{batches.length} batches · {draftSources.length} draft sources</span>
-                </button>
+                </FxSurface3D>
               </div>
             </div>
           )}
@@ -1040,6 +1169,8 @@ export default function App({
 
                 {upscaleIntakeMessage && <p className="scan-status-message" role="status">{upscaleIntakeMessage}</p>}
               </Suspense>
+
+              <AdvancedSettingsStudio />
             </div>
           )}
         </div>
@@ -1108,6 +1239,11 @@ export default function App({
         >
           {activeTab === 'adapters' && (
             <div className="studio-panel-stack">
+              <ModelHubPanel
+                coreBaseUrl={coreBaseUrl}
+                sessionToken={connection.sessionToken}
+                coreConnected={connection.connected}
+              />
               <Suspense fallback={<section className="lora-panel panel-loading" role="status">Loading adapter workspace…</section>}>
                 <LoraModulesPanel connection={connection} />
               </Suspense>
@@ -1158,11 +1294,12 @@ export default function App({
         <footer className="stage-note">
           <span className="note-marker" aria-hidden="true">01</span>
           <p>
-            This workspace reports live Stage 1 scan events and verified API v2 snapshots only. Generative restoration, verification, and final muxing remain separate pipeline work.
+            This workspace reports live Stage 1 scan events and verified API v2 snapshots only. Visual 3D FX automatically pause whenever CUDA processing starts or Lite Mode is enabled.
           </p>
         </footer>
       </motion.main>
     </MotionConfig>
+    </StudioVisualFxContext.Provider>
   )
 }
 

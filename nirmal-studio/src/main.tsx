@@ -7,6 +7,7 @@ import {
 } from './components/StudioPreferencesPanel'
 import './index.css'
 import './studio-preferences.css'
+import './studio-2027.css'
 
 const rootElement = document.getElementById('root')
 

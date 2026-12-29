@@ -104,6 +104,8 @@ export interface DerivePipelineStagesInput {
 export interface PipelineVisualizer3DProps extends DerivePipelineStagesInput {
   /** Optional initial selected stage for inspection. */
   initialSelectedStage?: StageKey
+  /** Suspend and dispose WebGL during Lite Mode or active CUDA GPU Saver. */
+  suspendWebgl?: boolean
 }
 
 export const DEFAULT_PIPELINE_CAMERA: PipelineVisualizerCamera = {
@@ -567,6 +569,7 @@ export function PipelineVisualizer3D({
   processingWorkersReady,
   capabilities,
   initialSelectedStage = 'scan',
+  suspendWebgl = false,
 }: PipelineVisualizer3DProps) {
   const stages = useMemo(
     () => derivePipelineStages({
@@ -614,8 +617,13 @@ export function PipelineVisualizer3D({
     setCamera(DEFAULT_PIPELINE_CAMERA)
   }, [])
 
-  // Mount WebGL scene once on client; fall back cleanly to interactive CSS 3D deck when WebGL is unavailable.
+  // Mount WebGL scene once on client; dispose immediately when suspendWebgl is true (Lite Mode / GPU Saver).
   useEffect(() => {
+    if (suspendWebgl) {
+      setRenderMode('css3d')
+      controllerRef.current = null
+      return
+    }
     const canvas = canvasRef.current
     const viewport = viewportRef.current
     if (!canvas || !viewport || typeof window === 'undefined') return
@@ -645,14 +653,14 @@ export function PipelineVisualizer3D({
       const scene = new Scene()
       const threeCamera = new PerspectiveCamera(36, 16 / 9, 0.1, 60)
 
-      const ambient = new AmbientLight(0x8bc7b5, 0.9)
-      const keyLight = new DirectionalLight(0xdafdf0, 1.35)
+      const ambient = new AmbientLight(0x6ee7f9, 1.05)
+      const keyLight = new DirectionalLight(0xe0f7ff, 1.55)
       keyLight.position.set(4, 9, 7)
-      const rimLight = new DirectionalLight(0x82caff, 0.65)
+      const rimLight = new DirectionalLight(0xa78bfa, 0.95)
       rimLight.position.set(-7, 4, -5)
       scene.add(ambient, keyLight, rimLight)
 
-      const grid = new GridHelper(16, 18, 0x2f5a50, 0x162926)
+      const grid = new GridHelper(16, 18, 0x22d3ee, 0x1e293b)
       grid.position.y = -0.62
       if (Array.isArray(grid.material)) {
         for (const mat of grid.material) {
@@ -933,7 +941,7 @@ export function PipelineVisualizer3D({
       controllerRef.current = null
       setRenderMode('css3d')
     }
-  }, [])
+  }, [suspendWebgl])
 
   // Push stage telemetry updates into the active WebGL scene without recreating renderer resources.
   useEffect(() => {

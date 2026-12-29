@@ -14,16 +14,19 @@ import type { BufferGeometry, Material } from 'three'
 interface StudioEmblemProps {
   /** Stop drawing while an inference workload is active to release the render loop. */
   paused?: boolean
+  /** Fully unmount/dispose WebGL when Lite Mode or GPU Saver is active. */
+  suspendWebgl?: boolean
 }
 
-export default function StudioEmblem({ paused = false }: StudioEmblemProps) {
+export default function StudioEmblem({ paused = false, suspendWebgl = false }: StudioEmblemProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const pausedRef = useRef(paused)
+  const pausedRef = useRef(paused || suspendWebgl)
   const loopRef = useRef<{ start: () => void; stop: () => void; draw: () => void } | null>(null)
   const [unavailable, setUnavailable] = useState(false)
-  pausedRef.current = paused
+  pausedRef.current = paused || suspendWebgl
 
   useEffect(() => {
+    if (suspendWebgl) return
     const canvas = canvasRef.current
     if (!canvas) return
 
@@ -45,22 +48,22 @@ export default function StudioEmblem({ paused = false }: StudioEmblemProps) {
 
       const outerGeometry = new IcosahedronGeometry(0.76, 1)
       const outerMaterial = new MeshBasicMaterial({
-        color: 0x84f0c5,
+        color: 0x22d3ee,
         wireframe: true,
         transparent: true,
-        opacity: 0.72,
+        opacity: 0.85,
       })
       const innerGeometry = new OctahedronGeometry(0.38, 1)
       const innerMaterial = new MeshBasicMaterial({
-        color: 0xa9d9ff,
+        color: 0x8b5cf6,
         wireframe: true,
         transparent: true,
-        opacity: 0.62,
+        opacity: 0.78,
       })
-      const orbitGeometry = new TorusGeometry(1.05, 0.008, 8, 112)
-      const orbitMaterial = new MeshBasicMaterial({ color: 0x7fb6ff, transparent: true, opacity: 0.45 })
-      const orbitWideGeometry = new TorusGeometry(1.2, 0.005, 8, 128)
-      const orbitWideMaterial = new MeshBasicMaterial({ color: 0x84f0c5, transparent: true, opacity: 0.25 })
+      const orbitGeometry = new TorusGeometry(1.05, 0.011, 10, 112)
+      const orbitMaterial = new MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.58 })
+      const orbitWideGeometry = new TorusGeometry(1.22, 0.007, 10, 128)
+      const orbitWideMaterial = new MeshBasicMaterial({ color: 0x10b981, transparent: true, opacity: 0.36 })
       geometries.push(outerGeometry, innerGeometry, orbitGeometry, orbitWideGeometry)
       materials.push(outerMaterial, innerMaterial, orbitMaterial, orbitWideMaterial)
 
@@ -151,20 +154,20 @@ export default function StudioEmblem({ paused = false }: StudioEmblemProps) {
       renderer?.dispose()
       loopRef.current = null
     }
-  }, [])
+  }, [suspendWebgl])
 
   useEffect(() => {
     const loop = loopRef.current
     if (!loop) return
-    if (paused) {
+    if (paused || suspendWebgl) {
       loop.stop()
       loop.draw()
     } else {
       loop.start()
     }
-  }, [paused])
+  }, [paused, suspendWebgl])
 
-  if (unavailable) {
+  if (unavailable || suspendWebgl) {
     return <div className="emblem-fallback" aria-hidden="true" />
   }
 
