@@ -29,10 +29,10 @@ function modeDescription(mode: UpscaleMode): string {
   switch (mode) {
     case 'subtitle_only':
       return 'Generate English SRT subtitles from source audio without running restoration or upscaling. Inputs that already contain subtitle streams are skipped without creating a job or output.';
-    case 'restore_and_subtitle':
-      return 'Restore/demosaic video and generate English subtitles when no subtitle stream exists. This combined mode is not yet defined in the API v2 / NIR-014 backend contract and stays blocked.';
-    case 'upscale_and_subtitle':
-      return 'Upscale video and generate English subtitles when no subtitle stream exists. This combined mode is not yet defined in the API v2 / NIR-014 backend contract and stays blocked.';
+    case 'restore_only_and_subtitle':
+      return 'Restore/demosaic video and generate English subtitles when no subtitle stream exists. This combined mode is not yet supported by the connected API v2 / NIR-014 backend contract and stays blocked.';
+    case 'upscale_only_and_subtitle':
+      return 'Upscale video and generate English subtitles when no subtitle stream exists. This combined mode is not yet supported by the connected API v2 / NIR-014 backend contract and stays blocked.';
     case 'restore_then_upscale_and_subtitle':
       return 'Restore/demosaic, upscale, and preserve or generate English subtitles. Requires valid restoration settings, a selectable upscale model, and a ready local subtitle engine.';
     default:
@@ -63,6 +63,10 @@ export function SubtitleWorkflowPanel({
       || (modeNeedsUpscale(mode) && check.id === 'model-selection'),
   );
   const contractSupported = isNir014ContractSubtitleMode(mode);
+  const blockedCount = subtitleChecks.filter((check) => check.status === 'blocked').length;
+  const pendingCount = subtitleChecks.filter((check) => check.status === 'pending').length;
+  const readyCount = subtitleChecks.filter((check) => check.status === 'ready').length;
+  const readinessSummary = `${blockedCount} blocked, ${pendingCount} pending, ${readyCount} ready.`;
 
   return (
     <section className="nirmal-upscale-panel" aria-labelledby="nirmal-subtitle-workflow-title">
@@ -82,12 +86,12 @@ export function SubtitleWorkflowPanel({
 
       <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">
         <div className="nirmal-subtitle-policy-card">
-          <span className="nirmal-subtitle-policy-label">{SUBTITLE_WORKFLOW_POLICIES.sourceLanguage.label}</span>
+          <span className="nirmal-subtitle-policy-label">{SUBTITLE_WORKFLOW_POLICIES.sourceLanguage.label} (client-captured)</span>
           <strong>{SUBTITLE_WORKFLOW_POLICIES.sourceLanguage.status}</strong>
           <small>{SUBTITLE_WORKFLOW_POLICIES.sourceLanguage.detail}</small>
         </div>
         <div className="nirmal-subtitle-policy-card">
-          <span className="nirmal-subtitle-policy-label">{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.label}</span>
+          <span className="nirmal-subtitle-policy-label">{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.label} (client-captured)</span>
           <strong>{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.status}</strong>
           <small>{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.detail}</small>
         </div>
@@ -135,9 +139,9 @@ export function SubtitleWorkflowPanel({
             value={outputContainer}
             onChange={(event) => onOutputContainerChange(event.currentTarget.value as OutputContainer)}
           >
-            <option value="auto">Automatic (MKV if needed, else MP4)</option>
-            <option value="mkv">MKV (copy streams + SRT)</option>
-            <option value="mp4">MP4 (SRT → mov_text)</option>
+            <option value="auto">Automatic (prefer MP4, then MKV)</option>
+            <option value="mp4">MP4 (mov_text only)</option>
+            <option value="mkv">MKV (subrip/ass/webvtt)</option>
           </select>
           <small className="nirmal-upscale-hint">{describeSubtitleContainerBehavior(outputContainer)}</small>
         </label>
@@ -150,7 +154,7 @@ export function SubtitleWorkflowPanel({
               checked={settings.skip_if_subtitles_exist}
               onChange={(event) => update('skip_if_subtitles_exist', event.currentTarget.checked)}
             />
-            <span>{SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.label}</span>
+            <span>{SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.label} (client-captured)</span>
           </label>
           <strong>
             {settings.skip_if_subtitles_exist
@@ -168,9 +172,11 @@ export function SubtitleWorkflowPanel({
       <section
         className="nirmal-upscale-preflight nirmal-subtitle-readiness"
         aria-labelledby="nirmal-subtitle-readiness-title"
-        aria-live="polite"
       >
         <h3 id="nirmal-subtitle-readiness-title">Subtitle capability and readiness gates</h3>
+        <p className="nirmal-upscale-muted" role="status" aria-live="polite" aria-atomic="true">
+          {readinessSummary}
+        </p>
         <ul className="nirmal-upscale-check-list">
           {subtitleChecks.map((check) => (
             <li key={check.id} className={`nirmal-upscale-check nirmal-upscale-check-${check.status}`}>

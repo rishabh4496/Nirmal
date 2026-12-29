@@ -9,6 +9,7 @@ import {
   buildBatchQueueModeSummary,
   buildModeRequestDraft,
   describeSubtitleContainerBehavior,
+  describeWorkflowTemplate,
   isNir014ContractSubtitleMode,
   isSubtitleMode,
   modeNeedsRestoration,
@@ -74,8 +75,8 @@ describe('NIR-015 subtitle workflow contract', () => {
   it('supports all four subtitle modes and identifies NIR-014 contract coverage accurately', () => {
     assert.deepEqual(SUBTITLE_MODES, [
       'subtitle_only',
-      'restore_and_subtitle',
-      'upscale_and_subtitle',
+      'restore_only_and_subtitle',
+      'upscale_only_and_subtitle',
       'restore_then_upscale_and_subtitle',
     ])
     assert.deepEqual(NIR014_CONTRACT_SUBTITLE_MODES, [
@@ -93,17 +94,17 @@ describe('NIR-015 subtitle workflow contract', () => {
 
     assert.equal(isNir014ContractSubtitleMode('subtitle_only'), true)
     assert.equal(isNir014ContractSubtitleMode('restore_then_upscale_and_subtitle'), true)
-    assert.equal(isNir014ContractSubtitleMode('restore_and_subtitle'), false)
-    assert.equal(isNir014ContractSubtitleMode('upscale_and_subtitle'), false)
+    assert.equal(isNir014ContractSubtitleMode('restore_only_and_subtitle'), false)
+    assert.equal(isNir014ContractSubtitleMode('upscale_only_and_subtitle'), false)
 
     assert.equal(modeNeedsRestoration('subtitle_only'), false)
-    assert.equal(modeNeedsRestoration('upscale_and_subtitle'), false)
-    assert.equal(modeNeedsRestoration('restore_and_subtitle'), true)
+    assert.equal(modeNeedsRestoration('upscale_only_and_subtitle'), false)
+    assert.equal(modeNeedsRestoration('restore_only_and_subtitle'), true)
     assert.equal(modeNeedsRestoration('restore_then_upscale_and_subtitle'), true)
 
     assert.equal(modeNeedsUpscale('subtitle_only'), false)
-    assert.equal(modeNeedsUpscale('restore_and_subtitle'), false)
-    assert.equal(modeNeedsUpscale('upscale_and_subtitle'), true)
+    assert.equal(modeNeedsUpscale('restore_only_and_subtitle'), false)
+    assert.equal(modeNeedsUpscale('upscale_only_and_subtitle'), true)
     assert.equal(modeNeedsUpscale('restore_then_upscale_and_subtitle'), true)
   })
 
@@ -122,8 +123,8 @@ describe('NIR-015 subtitle workflow contract', () => {
       expectSubtitle: boolean
     }> = [
       { mode: 'subtitle_only', expectUpscale: false, expectSubtitle: true },
-      { mode: 'restore_and_subtitle', expectUpscale: false, expectSubtitle: true },
-      { mode: 'upscale_and_subtitle', expectUpscale: true, expectSubtitle: true },
+      { mode: 'restore_only_and_subtitle', expectUpscale: false, expectSubtitle: true },
+      { mode: 'upscale_only_and_subtitle', expectUpscale: true, expectSubtitle: true },
       { mode: 'restore_then_upscale_and_subtitle', expectUpscale: true, expectSubtitle: true },
       { mode: 'upscale_only', expectUpscale: true, expectSubtitle: false },
       { mode: 'restore_only', expectUpscale: false, expectSubtitle: false },
@@ -163,8 +164,8 @@ describe('NIR-015 subtitle workflow contract', () => {
       checkpoint: 'medium' as const,
       device: 'cuda' as const,
     }
-    const autoSummary = buildBatchQueueModeSummary('upscale_and_subtitle', subtitleWorkflow, 'auto')
-    assert.equal(autoSummary.mode, 'upscale_and_subtitle')
+    const autoSummary = buildBatchQueueModeSummary('upscale_only_and_subtitle', subtitleWorkflow, 'auto')
+    assert.equal(autoSummary.mode, 'upscale_only_and_subtitle')
     assert.equal(autoSummary.includesSubtitles, true)
     assert.equal(autoSummary.includesUpscale, true)
     assert.equal(autoSummary.includesRestoration, false)
@@ -172,11 +173,49 @@ describe('NIR-015 subtitle workflow contract', () => {
     assert.equal(autoSummary.outputLanguage, 'en')
     assert.equal(autoSummary.skipIfSubtitlesExist, false)
     assert.equal(autoSummary.outputContainer, 'auto')
-    assert.match(autoSummary.containerBehavior, /MKV/)
-    assert.match(autoSummary.containerBehavior, /MP4/)
+    assert.match(autoSummary.containerBehavior, /prefers MP4.*mov_text.*falls back to MKV.*subrip, ass, webvtt/i)
+    assert.match(autoSummary.containerBehavior, /fails closed/i)
 
-    assert.match(describeSubtitleContainerBehavior('mp4'), /mov_text/)
-    assert.match(describeSubtitleContainerBehavior('mkv'), /English SRT/)
+    assert.match(describeSubtitleContainerBehavior('mp4'), /MP4: mov_text only/i)
+    assert.match(describeSubtitleContainerBehavior('mp4'), /fail closed/i)
+    assert.match(describeSubtitleContainerBehavior('mkv'), /MKV: subrip, ass, and webvtt only/i)
+    assert.match(describeSubtitleContainerBehavior('mkv'), /fail closed/i)
+  })
+
+  it('omits stale upscale summaries for template modes without upscale', () => {
+    const upscale = {
+      ...createDefaultUpscaleSettings(),
+      quality_preset: 'detail' as const,
+      scale: { kind: 'factor' as const, value: 4.0 as const },
+    }
+    const subtitle = {
+      ...createDefaultSubtitleWorkflowSettings(),
+      checkpoint: 'medium' as const,
+      device: 'cuda' as const,
+    }
+    const output = {
+      ...createDefaultOutputSettings(),
+      container: 'mp4' as const,
+      codec: 'hevc' as const,
+    }
+
+    const subtitleOnly = describeWorkflowTemplate({ mode: 'subtitle_only', upscale, subtitle, output })
+    assert.doesNotMatch(subtitleOnly, /detail|4×|HEVC/)
+    assert.match(subtitleOnly, /subtitle only.*medium.*cuda.*MP4/)
+
+    const restoreOnly = describeWorkflowTemplate({ mode: 'restore_only', upscale, subtitle, output })
+    assert.doesNotMatch(restoreOnly, /detail|4×/)
+    assert.match(restoreOnly, /restore only.*MP4 \/ HEVC/)
+
+    const restoreSub = describeWorkflowTemplate({ mode: 'restore_only_and_subtitle', upscale, subtitle, output })
+    assert.doesNotMatch(restoreSub, /detail|4×/)
+    assert.match(restoreSub, /restore only and subtitle.*subtitles auto→en.*medium.*cuda.*MP4 \/ HEVC/)
+
+    const upscaleSub = describeWorkflowTemplate({ mode: 'upscale_only_and_subtitle', upscale, subtitle, output })
+    assert.match(upscaleSub, /upscale only and subtitle.*detail.*4×.*subtitles auto→en.*MP4 \/ HEVC/)
+
+    const full = describeWorkflowTemplate({ mode: 'restore_then_upscale_and_subtitle', upscale, subtitle, output })
+    assert.match(full, /restore then upscale and subtitle.*detail.*4×.*subtitles auto→en.*MP4 \/ HEVC/)
   })
 
   it('keeps subtitle policy labels truthful without claiming detection or probing passed', () => {
@@ -207,9 +246,9 @@ describe('NIR-015 fail-closed readiness gates', () => {
     assert.equal(readiness.checks.find((c) => c.id === 'subtitle-source-media')?.status, 'pending')
   })
 
-  it('blocks restore_and_subtitle and upscale_and_subtitle as unsupported by backend contract', () => {
+  it('blocks restore_only_and_subtitle and upscale_only_and_subtitle as unsupported by backend contract', () => {
     const settings = { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' }
-    for (const mode of ['restore_and_subtitle', 'upscale_and_subtitle'] as const) {
+    for (const mode of ['restore_only_and_subtitle', 'upscale_only_and_subtitle'] as const) {
       const readiness = buildApiV2Readiness(
         VALID_WORKERS_READY,
         LOADED_SELECTABLE_MODELS,
@@ -221,15 +260,45 @@ describe('NIR-015 fail-closed readiness gates', () => {
       const modeCheck = readiness.checks.find((c) => c.id === 'subtitle-mode-support')
       assert.equal(modeCheck?.status, 'blocked')
       assert.match(modeCheck?.detail ?? '', /not defined in the current API v2 backend contract/i)
+      assert.equal(readiness.checks.find((c) => c.id === 'subtitle-skip-policy')?.status, 'blocked')
       assert.equal(
         readiness.checks.some((c) => c.id === 'restoration-settings'),
-        mode === 'restore_and_subtitle',
+        mode === 'restore_only_and_subtitle',
       )
       assert.equal(
         readiness.checks.some((c) => c.id === 'model-selection'),
-        mode === 'upscale_and_subtitle',
+        mode === 'upscale_only_and_subtitle',
       )
     }
+  })
+
+  it('does not report skip policy as backend-ready while health is pending or unavailable', () => {
+    const pendingReadiness = buildApiV2Readiness(
+      { kind: 'pending' },
+      { kind: 'pending' },
+      createDefaultUpscaleSettings(),
+      'subtitle_only',
+      createDefaultSubtitleWorkflowSettings(),
+    )
+    assert.equal(pendingReadiness.checks.find((c) => c.id === 'subtitle-skip-policy')?.status, 'pending')
+
+    const unavailableReadiness = buildApiV2Readiness(
+      { kind: 'unavailable', message: 'connection refused' },
+      { kind: 'failed', message: 'offline' },
+      createDefaultUpscaleSettings(),
+      'subtitle_only',
+      createDefaultSubtitleWorkflowSettings(),
+    )
+    assert.equal(unavailableReadiness.checks.find((c) => c.id === 'subtitle-skip-policy')?.status, 'blocked')
+
+    const missingReadiness = buildApiV2Readiness(
+      { kind: 'route-missing' },
+      { kind: 'failed', message: '404' },
+      createDefaultUpscaleSettings(),
+      'subtitle_only',
+      createDefaultSubtitleWorkflowSettings(),
+    )
+    assert.equal(missingReadiness.checks.find((c) => c.id === 'subtitle-skip-policy')?.status, 'blocked')
   })
 
   it('blocks restore_then_upscale_and_subtitle on workers, model, restoration settings, and subtitle engine', () => {

@@ -3,13 +3,13 @@ export type UpscaleMode =
   | 'upscale_only'
   | 'restore_then_upscale'
   | 'subtitle_only'
-  | 'restore_and_subtitle'
-  | 'upscale_and_subtitle'
+  | 'restore_only_and_subtitle'
+  | 'upscale_only_and_subtitle'
   | 'restore_then_upscale_and_subtitle';
 export type SubtitleMode =
   | 'subtitle_only'
-  | 'restore_and_subtitle'
-  | 'upscale_and_subtitle'
+  | 'restore_only_and_subtitle'
+  | 'upscale_only_and_subtitle'
   | 'restore_then_upscale_and_subtitle';
 export type SubtitleCheckpoint = 'auto' | 'large-v3' | 'medium' | 'tiny';
 export type SubtitleDevice = 'auto' | 'cuda' | 'cpu';

@@ -16,8 +16,8 @@ export type UpscaleMode =
   | 'upscale_only'
   | 'restore_then_upscale'
   | 'subtitle_only'
-  | 'restore_and_subtitle'
-  | 'upscale_and_subtitle'
+  | 'restore_only_and_subtitle'
+  | 'upscale_only_and_subtitle'
   | 'restore_then_upscale_and_subtitle'
 export type SubtitleCheckpoint = 'auto' | 'large-v3' | 'medium' | 'tiny'
 export type SubtitleDevice = 'auto' | 'cuda' | 'cpu'
@@ -247,6 +247,7 @@ export interface BatchSnapshot {
   event_cursor?: number
   accepted_count?: number
   rejected_count?: number
+  skipped_count?: number
   items?: BatchItem[]
   recursive?: boolean
   mode?: UpscaleMode
@@ -439,6 +440,7 @@ export interface BatchSnapshotEventData {
   batch_id: string
   settings_revision?: number | null
   action?: string
+  skipped_count?: number
   manifest: BatchManifestItem[]
   counts: Record<string, number>
 }
@@ -731,8 +733,8 @@ const VALID_MODES: readonly UpscaleMode[] = [
   'upscale_only',
   'restore_then_upscale',
   'subtitle_only',
-  'restore_and_subtitle',
-  'upscale_and_subtitle',
+  'restore_only_and_subtitle',
+  'upscale_only_and_subtitle',
   'restore_then_upscale_and_subtitle',
 ]
 const NIR014_SUBTITLE_MODES: readonly UpscaleMode[] = [
@@ -740,8 +742,8 @@ const NIR014_SUBTITLE_MODES: readonly UpscaleMode[] = [
   'restore_then_upscale_and_subtitle',
 ]
 const UNSUPPORTED_SUBTITLE_MODES: readonly UpscaleMode[] = [
-  'restore_and_subtitle',
-  'upscale_and_subtitle',
+  'restore_only_and_subtitle',
+  'upscale_only_and_subtitle',
 ]
 const VALID_SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = ['auto', 'large-v3', 'medium', 'tiny']
 const VALID_SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu']
@@ -1222,11 +1224,15 @@ export function parseBatchSnapshot(payload: unknown): BatchSnapshot {
   if (!isRecord(payload)) throw new Error('Expected JSON object for batch snapshot.')
   if (!isNonEmptyString(payload.batch_id)) throw new Error('batch_id must be a non-empty string.')
   if (!isNonEmptyString(payload.state)) throw new Error('state must be a non-empty string.')
+  if (payload.skipped_count !== undefined && !isNonNegativeInteger(payload.skipped_count)) {
+    throw new Error('skipped_count must be a non-negative integer when present.')
+  }
   if (payload.items !== undefined && !Array.isArray(payload.items)) throw new Error('items must be an array when present.')
   return {
     ...(payload as Record<string, unknown>),
     batch_id: payload.batch_id,
     state: payload.state,
+    ...(payload.skipped_count === undefined ? {} : { skipped_count: payload.skipped_count as number }),
     ...(payload.items === undefined ? {} : { items: (payload.items as unknown[]).map((item, index) => parseBatchItem(item, `items[${index}]`)) }),
   }
 }
@@ -1910,19 +1916,19 @@ function validateModeSettings(
 
   if (UNSUPPORTED_SUBTITLE_MODES.includes(mode)) {
     errors.push(validationError('mode', `${mode} is not yet supported by the API v2 / NIR-014 backend contract.`))
-    if (mode === 'restore_and_subtitle') {
+    if (mode === 'restore_only_and_subtitle') {
       if (restorationSettings === null) {
-        errors.push(validationError('restoration_settings', 'restore_and_subtitle requires restoration_settings.'))
+        errors.push(validationError('restoration_settings', 'restore_only_and_subtitle requires restoration_settings.'))
       } else {
         errors.push(...validateRestorationSettings(restorationSettings))
       }
-      if (upscale !== null) errors.push(validationError('upscale', 'restore_and_subtitle requires upscale to be null.'))
+      if (upscale !== null) errors.push(validationError('upscale', 'restore_only_and_subtitle requires upscale to be null.'))
     } else {
       if (restorationSettings !== null) {
-        errors.push(validationError('restoration_settings', 'upscale_and_subtitle requires restoration_settings to be null.'))
+        errors.push(validationError('restoration_settings', 'upscale_only_and_subtitle requires restoration_settings to be null.'))
       }
       if (upscale === null) {
-        errors.push(validationError('upscale', 'upscale_and_subtitle requires upscale settings.'))
+        errors.push(validationError('upscale', 'upscale_only_and_subtitle requires upscale settings.'))
       } else {
         errors.push(...validateUpscaleSettings(upscale))
       }
@@ -2003,10 +2009,14 @@ function parseBatchSnapshotEventData(data: Record<string, unknown>): BatchSnapsh
   if (data.action !== undefined && typeof data.action !== 'string') {
     throw new Error('batch.snapshot.action must be a string when present.')
   }
+  if (data.skipped_count !== undefined && !isNonNegativeInteger(data.skipped_count)) {
+    throw new Error('batch.snapshot.skipped_count must be a non-negative integer when present.')
+  }
   return {
     batch_id: data.batch_id,
     ...(data.settings_revision !== undefined ? { settings_revision: data.settings_revision as number | null } : {}),
     ...(data.action !== undefined ? { action: data.action } : {}),
+    ...(data.skipped_count === undefined ? {} : { skipped_count: data.skipped_count as number }),
     manifest,
     counts,
   }

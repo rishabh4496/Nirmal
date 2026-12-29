@@ -29,6 +29,7 @@ export {
   buildBatchQueueModeSummary,
   buildModeRequestDraft,
   describeSubtitleContainerBehavior,
+  describeWorkflowTemplate,
   isNir014ContractSubtitleMode,
   isSubtitleMode,
   modeNeedsRestoration,

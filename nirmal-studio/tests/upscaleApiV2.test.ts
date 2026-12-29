@@ -5,6 +5,7 @@ import {
   createUpscaleApiV2Client,
   isCanonicalUuidV4,
   parseBatchCreateResponse,
+  parseBatchSnapshot,
   parseWsV2Event,
   parseWsV2ServerFrame,
   serializeCreateBatchRequest,
@@ -148,12 +149,12 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
     }).subtitle, { checkpoint: 'auto', device: 'auto' })
   })
 
-  it('fails restore_and_subtitle and upscale_and_subtitle closed against current API v2 contract', () => {
+  it('fails restore_only_and_subtitle and upscale_only_and_subtitle closed against current API v2 contract', () => {
     const restoreSubErrors = validateCreateBatchRequest({
       sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
       recursive: false,
       on_error: 'continue',
-      mode: 'restore_and_subtitle',
+      mode: 'restore_only_and_subtitle',
       restoration_settings: SAMPLE_RESTORATION,
       upscale: null,
       subtitle: { checkpoint: 'auto', device: 'auto' },
@@ -163,7 +164,7 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
 
     const upscaleSubErrors = validateCreateJobRequest({
       source: { kind: 'file', path: 'C:\\media\\clip.mkv' },
-      mode: 'upscale_and_subtitle',
+      mode: 'upscale_only_and_subtitle',
       restoration_settings: null,
       upscale: SAMPLE_UPSCALE,
       subtitle: { checkpoint: 'medium', device: 'cpu' },
@@ -233,6 +234,65 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
     assert.equal(response.items[0]?.job_id, null)
     assert.equal(response.items[0]?.state, 'skipped')
     assert.equal(response.items[0]?.reason, 'subtitle_stream_present')
+  })
+
+  it('parses skipped_count in BatchSnapshot and reason/skipped_count in WS batch events', () => {
+    const snapshot = parseBatchSnapshot({
+      batch_id: BATCH_A,
+      state: 'no_work',
+      skipped_count: 2,
+      items: [{
+        input: 'C:\\media\\already-subtitled.mkv',
+        job_id: null,
+        state: 'skipped',
+        error: null,
+        reason: 'subtitle_stream_present',
+      }],
+    })
+    assert.equal(snapshot.skipped_count, 2)
+    assert.equal(snapshot.items?.[0]?.reason, 'subtitle_stream_present')
+    assert.throws(() => parseBatchSnapshot({
+      batch_id: BATCH_A,
+      state: 'no_work',
+      skipped_count: -1,
+    }), /skipped_count/)
+
+    const snapshotEvent = parseWsV2Event(makeEnvelope('batch.snapshot', {
+      batch_id: BATCH_A,
+      skipped_count: 1,
+      counts: { queued: 0, skipped: 1 },
+      manifest: [{
+        input: 'C:\\media\\already-subtitled.mkv',
+        job_id: null,
+        state: 'skipped',
+        error: null,
+        reason: 'subtitle_stream_present',
+      }],
+    }))
+    assert.equal(snapshotEvent.type, 'batch.snapshot')
+    if (snapshotEvent.type === 'batch.snapshot') {
+      assert.equal(snapshotEvent.data.skipped_count, 1)
+      assert.equal(snapshotEvent.data.manifest[0]?.reason, 'subtitle_stream_present')
+    }
+    assert.throws(() => parseWsV2Event(makeEnvelope('batch.snapshot', {
+      batch_id: BATCH_A,
+      skipped_count: -1,
+      counts: { skipped: 1 },
+      manifest: [],
+    })), /skipped_count/)
+
+    const itemEvent = parseWsV2Event(makeEnvelope('batch.item', {
+      batch_id: BATCH_A,
+      input: 'C:\\media\\already-subtitled.mkv',
+      job_id: null,
+      state: 'skipped',
+      error: null,
+      reason: 'subtitle_stream_present',
+    }))
+    assert.equal(itemEvent.type, 'batch.item')
+    if (itemEvent.type === 'batch.item') {
+      assert.equal(itemEvent.data.reason, 'subtitle_stream_present')
+    }
   })
 })
 

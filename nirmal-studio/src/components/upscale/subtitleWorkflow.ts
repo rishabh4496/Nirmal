@@ -7,8 +7,9 @@
  *   inspection, or processing workers ready without an explicit backend probe.
  * - Never emit unaccepted wire keys inside `request.subtitle`; NIR-014 defines
  *   `SubtitleSettings` with `extra="forbid"` containing only `checkpoint` and `device`.
- * - `restore_and_subtitle` and `upscale_and_subtitle` are selectable in Studio
- *   for NIR-015 planning, but fail closed until the backend API v2 contract adds them.
+ * - `restore_only_and_subtitle` and `upscale_only_and_subtitle` match the NIR-015
+ *   API extension wire names, but remain blocked in this build until the
+ *   connected backend API v2 contract supports and probes them.
  */
 
 import type { ModelDescriptorV2 } from '../../lib/upscaleApiV2.ts';
@@ -28,8 +29,8 @@ import type {
 
 export const SUBTITLE_MODES: readonly SubtitleMode[] = [
   'subtitle_only',
-  'restore_and_subtitle',
-  'upscale_and_subtitle',
+  'restore_only_and_subtitle',
+  'upscale_only_and_subtitle',
   'restore_then_upscale_and_subtitle',
 ] as const;
 
@@ -47,8 +48,8 @@ export const MODE_LABELS: Record<UpscaleMode, string> = {
   restore_only: 'Restore + demosaic only',
   restore_then_upscale: 'Restore + upscale',
   subtitle_only: 'Subtitles only',
-  restore_and_subtitle: 'Restore + demosaic + subtitles',
-  upscale_and_subtitle: 'Upscale + subtitles',
+  restore_only_and_subtitle: 'Restore + demosaic + subtitles',
+  upscale_only_and_subtitle: 'Upscale + subtitles',
   restore_then_upscale_and_subtitle: 'Restore + upscale + subtitles',
 };
 
@@ -129,14 +130,14 @@ export function isNir014ContractSubtitleMode(mode: UpscaleMode): boolean {
 export function modeNeedsRestoration(mode: UpscaleMode): boolean {
   return mode === 'restore_only'
     || mode === 'restore_then_upscale'
-    || mode === 'restore_and_subtitle'
+    || mode === 'restore_only_and_subtitle'
     || mode === 'restore_then_upscale_and_subtitle';
 }
 
 export function modeNeedsUpscale(mode: UpscaleMode): boolean {
   return mode === 'upscale_only'
     || mode === 'restore_then_upscale'
-    || mode === 'upscale_and_subtitle'
+    || mode === 'upscale_only_and_subtitle'
     || mode === 'restore_then_upscale_and_subtitle';
 }
 
@@ -158,13 +159,42 @@ export function toSubtitleWireSettings(settings: SubtitleWorkflowSettings): Subt
 
 export function describeSubtitleContainerBehavior(container: OutputContainer): string {
   switch (container) {
-    case 'mkv':
-      return 'MKV: stream-copy media and append English SRT subtitle track.';
-    case 'mp4':
-      return 'MP4: convert English SRT to mov_text; fails closed on incompatible embedded tracks.';
     case 'auto':
-      return 'Auto: choose MKV when subtitle or attachment compatibility requires it, otherwise MP4.';
+      return 'Auto: prefers MP4 (mov_text only), then falls back to MKV (subrip, ass, webvtt); fails closed if existing subtitle codecs fit neither.';
+    case 'mp4':
+      return 'MP4: mov_text only (converts generated English SRT to mov_text); explicit incompatible containers fail closed.';
+    case 'mkv':
+      return 'MKV: subrip, ass, and webvtt only (stream-copies media and appends generated English SRT); explicit incompatible containers fail closed.';
   }
+}
+
+export function describeWorkflowTemplate(template: {
+  mode: UpscaleMode;
+  upscale: UpscaleSettings;
+  subtitle: SubtitleWorkflowSettings;
+  output: OutputSettings;
+}): string {
+  const container = template.output.container.toUpperCase();
+  const codec = template.output.codec.toUpperCase();
+  const skip = template.subtitle.skip_if_subtitles_exist ? 'skip existing' : 'no-skip (unsupported)';
+  const subtitleDetail = `auto→en · ${skip} · ${template.subtitle.checkpoint} · ${template.subtitle.device}`;
+
+  if (template.mode === 'subtitle_only') {
+    return `subtitle only · ${subtitleDetail} · ${container}`;
+  }
+
+  const parts = [template.mode.replaceAll('_', ' ')];
+  if (modeNeedsUpscale(template.mode)) {
+    const scale = template.upscale.scale.kind === 'factor'
+      ? `${template.upscale.scale.value}×`
+      : `${template.upscale.scale.width}×${template.upscale.scale.height}`;
+    parts.push(template.upscale.quality_preset, scale);
+  }
+  if (isSubtitleMode(template.mode)) {
+    parts.push(`subtitles ${subtitleDetail}`);
+  }
+  parts.push(`${container} / ${codec}`);
+  return parts.join(' · ');
 }
 
 export function buildBatchQueueModeSummary(
@@ -285,19 +315,40 @@ export function subtitleReadinessChecks(
   subtitleWorkflow: SubtitleWorkflowSettings,
 ): PreflightCheck[] {
   const contractSupported = isNir014ContractSubtitleMode(mode);
-  const skipCheck: PreflightCheck = subtitleWorkflow.skip_if_subtitles_exist
+  const skipCheck: PreflightCheck = !subtitleWorkflow.skip_if_subtitles_exist
     ? {
-        id: 'subtitle-skip-policy',
-        label: 'Existing subtitle skip policy',
-        status: 'ready',
-        detail: SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.skipDetail,
-      }
-    : {
         id: 'subtitle-skip-policy',
         label: 'Existing subtitle skip policy',
         status: 'blocked',
         detail: SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.noSkipDetail,
-      };
+      }
+    : health.kind === 'pending'
+      ? {
+          id: 'subtitle-skip-policy',
+          label: 'Existing subtitle skip policy',
+          status: 'pending',
+          detail: 'Waiting for API v2 health before verifying backend skip/preserve handling for existing subtitles.',
+        }
+      : health.kind !== 'valid'
+        ? {
+            id: 'subtitle-skip-policy',
+            label: 'Existing subtitle skip policy',
+            status: 'blocked',
+            detail: 'Backend skip/preserve policy for existing subtitles cannot be verified while API v2 health is unavailable.',
+          }
+        : !contractSupported
+          ? {
+              id: 'subtitle-skip-policy',
+              label: 'Existing subtitle skip policy',
+              status: 'blocked',
+              detail: `${MODE_LABELS[mode]} (${mode}) is not supported by the current backend contract, so backend skip/preserve handling cannot be verified.`,
+            }
+          : {
+              id: 'subtitle-skip-policy',
+              label: 'Existing subtitle skip policy',
+              status: 'ready',
+              detail: SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.skipDetail,
+            };
 
   if (!contractSupported) {
     return [

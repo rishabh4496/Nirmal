@@ -85,8 +85,8 @@ export function PresetModePanel({
             <option value="restore_only">Restore + demosaic only</option>
             <option value="restore_then_upscale">Restore + upscale</option>
             <option value="subtitle_only">Subtitles only</option>
-            <option value="restore_and_subtitle">Restore + demosaic + subtitles</option>
-            <option value="upscale_and_subtitle">Upscale + subtitles</option>
+            <option value="restore_only_and_subtitle">Restore + demosaic + subtitles</option>
+            <option value="upscale_only_and_subtitle">Upscale + subtitles</option>
             <option value="restore_then_upscale_and_subtitle">Restore + upscale + subtitles</option>
           </select>
         </label>
@@ -111,12 +111,12 @@ export function PresetModePanel({
           <strong>Subtitle-only workflow</strong>
           <p>Auto-detect source language and generate English SRT subtitles from source audio. Existing subtitle streams are skipped without creating a job or output.</p>
         </div>
-      ) : mode === 'restore_and_subtitle' ? (
+      ) : mode === 'restore_only_and_subtitle' ? (
         <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
           <strong>Restore + demosaic + subtitles</strong>
           <p>Requested workflow combines restoration/demosaic with English subtitles (skipping/preserving existing subtitle streams). Submission stays blocked until restoration settings, workers, and this backend mode exist.</p>
         </div>
-      ) : mode === 'upscale_and_subtitle' ? (
+      ) : mode === 'upscale_only_and_subtitle' ? (
         <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
           <strong>Upscale + subtitles</strong>
           <p>Requested workflow combines upscaling with English subtitles (skipping/preserving existing subtitle streams). Submission stays blocked until a selectable model, workers, and this backend mode exist.</p>

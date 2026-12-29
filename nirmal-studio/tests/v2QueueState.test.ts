@@ -445,4 +445,148 @@ describe('v2QueueState', () => {
       items: [{ input: 'C:\\in\\a.mkv', job_id: JOB_1, state: 'completed', error: null }],
     })), false)
   })
+
+  it('preserves reason and skipped_count across batch snapshots and WS batch.snapshot/batch.item events', () => {
+    const initial = makeBatch({
+      state: 'queued',
+      mode: 'subtitle_only',
+      accepted_count: 0,
+      rejected_count: 0,
+      skipped_count: 0,
+      items: [],
+    })
+
+    const fromSnapshot = mergeBatchSnapshot(initial, {
+      batch_id: BATCH_A,
+      state: 'no_work',
+      event_cursor: 1,
+      skipped_count: 2,
+      items: [{
+        input: 'C:\\in\\a.mkv',
+        job_id: null,
+        state: 'skipped',
+        error: null,
+        reason: 'subtitle_stream_present',
+      }],
+    })
+    assert.equal(fromSnapshot.skipped_count, 2)
+    assert.equal(fromSnapshot.items[0]?.reason, 'subtitle_stream_present')
+
+    const afterWsSnapshot = applyApiV2EventToBatches(
+      { [BATCH_A]: initial },
+      {
+        protocol_version: 2,
+        batch_id: BATCH_A,
+        job_id: null,
+        seq: 2,
+        batch_seq: 2,
+        job_seq: null,
+        at: '2026-12-29T08:00:02.000Z',
+        type: 'batch.snapshot',
+        data: {
+          batch_id: BATCH_A,
+          state: 'no_work',
+          skipped_count: 1,
+          counts: { queued: 0, skipped: 1 },
+          manifest: [{
+            input: 'C:\\in\\subbed.mkv',
+            job_id: null,
+            state: 'skipped',
+            error: null,
+            reason: 'subtitle_stream_present',
+          }],
+        },
+      },
+    )
+    assert.equal(afterWsSnapshot[BATCH_A]!.skipped_count, 1)
+    assert.equal(afterWsSnapshot[BATCH_A]!.items[0]?.reason, 'subtitle_stream_present')
+
+    // Re-receiving the same skipped item via batch.item preserves reason and does not double-count skipped_count.
+    const afterSameItem = applyApiV2EventToBatches(afterWsSnapshot, {
+      protocol_version: 2,
+      batch_id: BATCH_A,
+      job_id: null,
+      seq: 3,
+      batch_seq: 3,
+      job_seq: null,
+      at: '2026-12-29T08:00:03.000Z',
+      type: 'batch.item',
+      data: {
+        batch_id: BATCH_A,
+        input: 'C:\\in\\subbed.mkv',
+        job_id: null,
+        state: 'skipped',
+        error: null,
+      },
+    })
+    assert.equal(afterSameItem[BATCH_A]!.skipped_count, 1)
+    assert.equal(afterSameItem[BATCH_A]!.items[0]?.reason, 'subtitle_stream_present')
+
+    // A second skipped item increments skipped_count and keeps its reason.
+    const afterSecondItem = applyApiV2EventToBatches(afterSameItem, {
+      protocol_version: 2,
+      batch_id: BATCH_A,
+      job_id: null,
+      seq: 4,
+      batch_seq: 4,
+      job_seq: null,
+      at: '2026-12-29T08:00:04.000Z',
+      type: 'batch.item',
+      data: {
+        batch_id: BATCH_A,
+        input: 'C:\\in\\subbed-2.mkv',
+        job_id: null,
+        state: 'skipped',
+        error: null,
+        reason: 'subtitle_stream_present',
+      },
+    })
+    assert.equal(afterSecondItem[BATCH_A]!.skipped_count, 2)
+    assert.equal(afterSecondItem[BATCH_A]!.items[1]?.reason, 'subtitle_stream_present')
+  })
+
+  it('does not double-count a batch.item skipped event when batch.snapshot already reported skipped_count without items', () => {
+    const afterEmptySnapshot = applyApiV2EventToBatches(
+      { [BATCH_A]: makeBatch({ state: 'queued', mode: 'subtitle_only', items: [], skipped_count: 0 }) },
+      {
+        protocol_version: 2,
+        batch_id: BATCH_A,
+        job_id: null,
+        seq: 1,
+        batch_seq: 1,
+        job_seq: null,
+        at: '2026-12-29T08:00:01.000Z',
+        type: 'batch.snapshot',
+        data: {
+          batch_id: BATCH_A,
+          state: 'no_work',
+          skipped_count: 1,
+          counts: { skipped: 1 },
+          manifest: [],
+        },
+      },
+    )
+    assert.equal(afterEmptySnapshot[BATCH_A]!.skipped_count, 1)
+
+    const afterItem = applyApiV2EventToBatches(afterEmptySnapshot, {
+      protocol_version: 2,
+      batch_id: BATCH_A,
+      job_id: null,
+      seq: 2,
+      batch_seq: 2,
+      job_seq: null,
+      at: '2026-12-29T08:00:02.000Z',
+      type: 'batch.item',
+      data: {
+        batch_id: BATCH_A,
+        input: 'C:\\in\\subbed.mkv',
+        job_id: null,
+        state: 'skipped',
+        error: null,
+        reason: 'subtitle_stream_present',
+      },
+    })
+    assert.equal(afterItem[BATCH_A]!.skipped_count, 1)
+    assert.equal(afterItem[BATCH_A]!.items[0]?.reason, 'subtitle_stream_present')
+  })
 })

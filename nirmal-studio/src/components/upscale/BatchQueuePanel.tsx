@@ -851,17 +851,17 @@ export function BatchQueuePanel({
                 <div className="nirmal-v2-metric">
                   <dt>Source language</dt>
                   <dd>Auto-detect</dd>
-                  <small>Requested ({queueSummary.sourceLanguage}); not yet probed</small>
+                  <small>Client-captured draft ({queueSummary.sourceLanguage}); not sent or probed</small>
                 </div>
                 <div className="nirmal-v2-metric">
                   <dt>Subtitle output</dt>
                   <dd>English (en)</dd>
-                  <small>Transcribe/translate to English SRT</small>
+                  <small>Client-captured draft; transcribe/translate to English SRT</small>
                 </div>
                 <div className="nirmal-v2-metric">
                   <dt>Existing subtitles</dt>
                   <dd>{queueSummary.skipIfSubtitlesExist ? 'Skip if present' : 'Do not skip'}</dd>
-                  <small>{queueSummary.skipIfSubtitlesExist ? 'Backend skips/preserves embedded tracks' : 'Unsupported override; blocked'}</small>
+                  <small>{queueSummary.skipIfSubtitlesExist ? 'Client-captured policy; backend skips/preserves embedded tracks' : 'Client-captured override; unsupported and blocked'}</small>
                 </div>
               </>
             )}
@@ -954,7 +954,7 @@ export function BatchQueuePanel({
                 </p>
                 {currentBatch.subtitle_workflow && (
                   <p className="nirmal-upscale-muted">
-                    Subtitle queue settings: source {currentBatch.subtitle_workflow.source_language} → output {currentBatch.subtitle_workflow.output_language} · {currentBatch.subtitle_workflow.skip_if_subtitles_exist ? 'skip if subtitles exist' : 'no-skip requested (unsupported)'} · {describeSubtitleContainerBehavior(currentBatch.output_container ?? 'auto')}
+                    Client-captured draft settings (not echoed by backend or sent in <code>request.subtitle</code>): source {currentBatch.subtitle_workflow.source_language} → output {currentBatch.subtitle_workflow.output_language} · {currentBatch.subtitle_workflow.skip_if_subtitles_exist ? 'skip if subtitles exist' : 'no-skip requested (unsupported)'} · {describeSubtitleContainerBehavior(currentBatch.output_container ?? 'auto')}
                   </p>
                 )}
               </div>

@@ -601,7 +601,9 @@ export function mergeBatchSnapshot(
     temp_root: item.temp_root ?? tempRoot,
   }));
   const skippedFromCounts = snapshot.counts ? asSafeNonNegativeInt(snapshot.counts.skipped) : null;
-  const skippedCount = skippedFromCounts ?? items.filter((item) => item.state === 'skipped').length;
+  const skippedCount = asSafeNonNegativeInt(snapshot.skipped_count)
+    ?? skippedFromCounts
+    ?? items.filter((item) => item.state === 'skipped').length;
   return {
     batch_id: snapshot.batch_id,
     state: snapshot.state,
@@ -831,17 +833,31 @@ export function applyApiV2EventToBatches(
       const rawCounts = isRecord(data.counts)
         ? (data.counts as Record<string, number>)
         : undefined;
-      if (!asNonEmptyString(data.state) && manifestItems.length === 0 && !rawCounts && !asNonEmptyString(data.batch_id)) {
+      const explicitSkipped = asSafeNonNegativeInt(data.skipped_count);
+      if (
+        !asNonEmptyString(data.state)
+        && manifestItems.length === 0
+        && !rawCounts
+        && !asNonEmptyString(data.batch_id)
+        && explicitSkipped === null
+      ) {
         break;
       }
       const nextItems = manifestItems.length > 0 ? mergeBatchItems(batch.items, manifestItems, nextState) : batch.items;
       const counts = countsFromItems(nextItems, rawCounts);
+      const skippedFromCounts = rawCounts ? asSafeNonNegativeInt(rawCounts.skipped) : null;
+      const skippedCount = explicitSkipped
+        ?? skippedFromCounts
+        ?? (manifestItems.length > 0
+          ? nextItems.filter((item) => item.state === 'skipped').length
+          : batch.skipped_count ?? 0);
       nextBatch = {
         ...batch,
         state: nextState,
         settings_revision: asSafeNonNegativeInt(data.settings_revision) ?? batch.settings_revision ?? null,
         accepted_count: asSafeNonNegativeInt(data.accepted_count) ?? counts.accepted,
         rejected_count: asSafeNonNegativeInt(data.rejected_count) ?? counts.rejected,
+        skipped_count: skippedCount,
         items: nextItems,
       };
       applied = true;
@@ -857,12 +873,27 @@ export function applyApiV2EventToBatches(
           job_id: dataJobId,
           state,
           error: parseApiV2Error(data.error),
+          reason: asNonEmptyString(data.reason),
           output_path: asNonEmptyString(data.output_path),
         };
-        const exists = batch.items.some((item) => (incoming.job_id && item.job_id === incoming.job_id) || item.input === incoming.input);
+        const prevItem = batch.items.find(
+          (item) => (incoming.job_id && item.job_id === incoming.job_id) || item.input === incoming.input,
+        );
+        const nextItems = prevItem
+          ? mergeBatchItems(batch.items, [incoming], batch.state)
+          : [...batch.items, incoming];
+        const itemSkippedCount = nextItems.filter((item) => item.state === 'skipped').length;
+        const wasSkipped = prevItem?.state === 'skipped';
+        const isSkipped = state === 'skipped';
+        const nextSkippedCount = isSkipped && !wasSkipped
+          ? Math.max(itemSkippedCount, batch.skipped_count ?? 0)
+          : wasSkipped && !isSkipped
+            ? Math.max(itemSkippedCount, Math.max(0, (batch.skipped_count ?? 0) - 1))
+            : batch.skipped_count ?? itemSkippedCount;
         nextBatch = {
           ...batch,
-          items: exists ? mergeBatchItems(batch.items, [incoming], batch.state) : [...batch.items, incoming],
+          items: nextItems,
+          skipped_count: nextSkippedCount,
         };
         applied = true;
       }

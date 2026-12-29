@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { createDefaultSubtitleWorkflowSettings } from './types'
 import type { OutputSettings, SubtitleWorkflowSettings, UpscaleMode, UpscaleSettings } from './types'
-import { isSubtitleMode, isValidSubtitleCheckpoint, isValidSubtitleDevice } from './subtitleWorkflow'
+import { describeWorkflowTemplate, isValidSubtitleCheckpoint, isValidSubtitleDevice } from './subtitleWorkflow'
 import './upscale.css'
 
 const STORAGE_KEY = 'nirmal.workflow-templates.v1'
@@ -10,8 +10,8 @@ const MODES: readonly UpscaleMode[] = [
   'upscale_only',
   'restore_then_upscale',
   'subtitle_only',
-  'restore_and_subtitle',
-  'upscale_and_subtitle',
+  'restore_only_and_subtitle',
+  'upscale_only_and_subtitle',
   'restore_then_upscale_and_subtitle',
 ]
 const CONTAINERS: readonly OutputSettings['container'][] = ['auto', 'mp4', 'mkv']
@@ -140,17 +140,7 @@ function persistTemplates(templates: WorkflowTemplate[]): boolean {
 }
 
 function describeTemplate(template: WorkflowTemplate): string {
-  if (template.mode === 'subtitle_only') {
-    const skip = template.subtitle.skip_if_subtitles_exist ? 'skip existing' : 'no-skip (unsupported)'
-    return `subtitle only · auto→en · ${skip} · ${template.subtitle.checkpoint} · ${template.subtitle.device} · ${template.output.container.toUpperCase()}`
-  }
-  const scale = template.upscale.scale.kind === 'factor'
-    ? `${template.upscale.scale.value}×`
-    : `${template.upscale.scale.width}×${template.upscale.scale.height}`
-  const subtitleTag = isSubtitleMode(template.mode)
-    ? ` · subtitles auto→en (${template.subtitle.skip_if_subtitles_exist ? 'skip existing' : 'no-skip'})`
-    : ''
-  return `${template.mode.replaceAll('_', ' ')} · ${template.upscale.quality_preset} · ${scale}${subtitleTag} · ${template.output.container.toUpperCase()} / ${template.output.codec.toUpperCase()}`
+  return describeWorkflowTemplate(template)
 }
 
 export function WorkflowTemplatePanel({ mode, upscale, subtitle, output, onApply }: WorkflowTemplatePanelProps) {
