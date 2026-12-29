@@ -1,4 +1,10 @@
 import { useState } from 'react';
+import {
+  validateLocalOutputFilePath,
+  validateVerifiedPartialOutput,
+  validateVerifiedPartOutput,
+  verifyLocalOutputBeforeOpen,
+} from './outputPathValidation';
 import type {
   ApiV2Error,
   BackendAvailability,
@@ -6,9 +12,24 @@ import type {
   BatchItemView,
   BatchSummaryView,
   DraftSourceItem,
+  JobPartView,
   PreflightCheck,
+  StreamStatusView,
   UpscaleProgressSnapshot,
 } from './types';
+import {
+  ACTIVE_ITEM_STATES,
+  BATCH_NON_PAUSEABLE_STATES,
+  BATCH_NON_STOPPABLE_STATES,
+  computeItemProgress,
+  formatBytes,
+  formatCount,
+  formatDuration,
+  formatThroughput,
+  TERMINAL_ITEM_STATES,
+  TRANSITION_ITEM_STATES,
+} from './v2QueueState';
+import { ITEM_STATE_DISPLAY, V2ProgressBar } from './V2ProgressBar';
 import './upscale.css';
 
 export type BatchQueuePanelProps = {
@@ -17,8 +38,14 @@ export type BatchQueuePanelProps = {
   backendAvailability: BackendAvailability;
   preflightChecks: PreflightCheck[];
   submitError?: ApiV2Error | null;
+  actionError?: ApiV2Error | null;
+  /** Multiple independent accepted batches (preferred). */
+  batches?: BatchSummaryView[];
+  /** Legacy single-batch prop retained for compatibility. */
   batch?: BatchSummaryView | null;
   progressByJobId?: Record<string, UpscaleProgressSnapshot | undefined>;
+  streamStatus?: StreamStatusView | null;
+  pendingControlIds?: ReadonlySet<string>;
   onAddFiles?: () => void;
   onAddFolder?: () => void;
   onAddManualPath?: (path: string, kind: 'file' | 'directory') => void;
@@ -26,41 +53,19 @@ export type BatchQueuePanelProps = {
   onRecursiveChange: (recursive: boolean) => void;
   onSubmitBatch: () => void;
   onSubmitSingle: () => void;
+  onRefreshBatch?: (batchId: string) => void;
   onPauseBatch?: (batchId: string) => void;
   onResumeBatch?: (batchId: string) => void;
-  onCancelBatch?: (batchId: string) => void;
+  onStopBatch?: (batchId: string) => void;
   onPauseItem?: (jobId: string) => void;
   onResumeItem?: (jobId: string) => void;
-  onCancelItem?: (jobId: string) => void;
+  onStopItem?: (jobId: string) => void;
+  /** Optional desktop file opener; called only after lexical + non-following shell validation passes. */
+  onOpenOutputFile?: (validatedPath: string) => void | Promise<void>;
 };
-
-const ITEM_STATE_LABELS: Record<BatchItemState, string> = {
-  queued: 'queued',
-  rejected: 'rejected',
-  probing: 'probing',
-  scanning: 'scanning',
-  restoring: 'restoring',
-  verifying: 'verifying',
-  upscaling: 'upscaling',
-  output_verifying: 'output_verifying',
-  assembling: 'assembling',
-  paused: 'paused',
-  stopping: 'stopping',
-  stopped: 'stopped',
-  cancelling: 'cancelling',
-  completed: 'completed',
-  failed: 'failed',
-  cancelled: 'cancelled',
-};
-
-const TERMINAL_STATES = new Set<BatchItemState>(['rejected', 'completed', 'failed', 'cancelled']);
-const TRANSITION_STATES = new Set<BatchItemState>(['stopping', 'cancelling']);
-const ACTIVE_STATES = new Set<BatchItemState>(['probing', 'scanning', 'restoring', 'verifying', 'upscaling', 'output_verifying', 'assembling']);
-const BATCH_NON_PAUSEABLE_STATES = new Set(['paused', 'stopping', 'stopped', 'completed', 'failed', 'cancelled']);
-const BATCH_NON_CANCELLABLE_STATES = new Set(['stopping', 'stopped', 'completed', 'failed', 'cancelled']);
 
 function isKnownItemState(state: string): state is BatchItemState {
-  return Object.prototype.hasOwnProperty.call(ITEM_STATE_LABELS, state);
+  return Object.prototype.hasOwnProperty.call(ITEM_STATE_DISPLAY, state);
 }
 
 function availabilityBlocker(availability: BackendAvailability): string | null {
@@ -80,50 +85,539 @@ function preflightBlocker(checks: PreflightCheck[]): string | null {
   return null;
 }
 
-function progressLines(progress: UpscaleProgressSnapshot): string[] {
-  const lines: string[] = [];
-  if (progress.model_id) lines.push(`Model: ${progress.model_id}`);
-  if (progress.current_frame !== null && progress.current_frame !== undefined) lines.push(`Current frame: ${progress.current_frame}`);
-  if (progress.completed_windows !== null && progress.completed_windows !== undefined) {
-    const total = progress.total_windows === null || progress.total_windows === undefined ? 'not reported' : String(progress.total_windows);
-    lines.push(`Windows: ${progress.completed_windows} completed; ${total} total`);
-  } else if (progress.total_windows !== null && progress.total_windows !== undefined) {
-    lines.push(`Total windows: ${progress.total_windows}`);
+function fileNameFromPath(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, '');
+  const idx = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'));
+  return idx >= 0 && idx < trimmed.length - 1 ? trimmed.slice(idx + 1) : path;
+}
+
+function formatTimeBase(num: number | null, den: number | null): string {
+  return num && den ? `${num}/${den}` : '—';
+}
+
+function mergeLegacyProgress(
+  item: BatchItemView,
+  legacy: UpscaleProgressSnapshot | undefined,
+): BatchItemView {
+  if (!legacy || item.progress) return item;
+  return { ...item, progress: legacy };
+}
+
+type PathActionState = { status: 'verifying' | 'valid' | 'blocked' | 'copied'; message: string };
+
+function VerifiedPathActions({
+  path,
+  label,
+  sourceInputPath,
+  allowedRoot,
+  lexicalValid,
+  lexicalReason,
+  onOpenOutputFile,
+}: {
+  path: string;
+  label: string;
+  sourceInputPath?: string | null;
+  allowedRoot?: string | null;
+  lexicalValid: boolean;
+  lexicalReason?: string;
+  onOpenOutputFile?: (validatedPath: string) => void | Promise<void>;
+}) {
+  const [actionState, setActionState] = useState<PathActionState | null>(null);
+
+  const runVerify = async (openAfter: boolean) => {
+    setActionState({ status: 'verifying', message: 'Validating local path…' });
+    const result = await verifyLocalOutputBeforeOpen(path, {
+      sourceInputPath,
+      allowedRoot,
+    });
+    if (!result.valid) {
+      setActionState({ status: 'blocked', message: result.reason });
+      return;
+    }
+    if (openAfter && onOpenOutputFile) {
+      try {
+        await onOpenOutputFile(result.normalizedPath);
+        setActionState({ status: 'valid', message: 'Validated and sent to desktop opener.' });
+      } catch (error) {
+        setActionState({
+          status: 'blocked',
+          message: error instanceof Error ? error.message : 'Desktop file opener failed.',
+        });
+      }
+      return;
+    }
+    setActionState({ status: 'valid', message: result.note });
+  };
+
+  const copyPath = async () => {
+    if (!lexicalValid) return;
+    try {
+      await navigator.clipboard.writeText(path);
+      setActionState({ status: 'copied', message: 'Validated path copied to clipboard.' });
+    } catch {
+      setActionState({ status: 'blocked', message: 'Clipboard access was denied.' });
+    }
+  };
+
+  if (!lexicalValid) {
+    return (
+      <span className="nirmal-v2-path-blocked" role="note">
+        Path blocked: {lexicalReason ?? 'Failed validation.'}
+      </span>
+    );
   }
-  if (progress.effective_resolution) lines.push(`Effective resolution: ${progress.effective_resolution}`);
-  if (progress.effective_device) lines.push(`Effective device: ${progress.effective_device}`);
-  return lines;
+
+  return (
+    <div className="nirmal-v2-path-actions">
+      <button
+        className="nirmal-upscale-button nirmal-upscale-button-small"
+        type="button"
+        onClick={() => void runVerify(false)}
+        aria-label={`Verify ${label}`}
+      >
+        Verify file
+      </button>
+      {onOpenOutputFile && (
+        <button
+          className="nirmal-upscale-button nirmal-upscale-button-small"
+          type="button"
+          onClick={() => void runVerify(true)}
+          aria-label={`Validate and open ${label}`}
+        >
+          Open
+        </button>
+      )}
+      <button
+        className="nirmal-upscale-button nirmal-upscale-button-small nirmal-upscale-button-secondary"
+        type="button"
+        onClick={() => void copyPath()}
+        aria-label={`Copy path for ${label}`}
+      >
+        Copy path
+      </button>
+      {actionState && (
+        <span
+          className={`nirmal-v2-path-feedback nirmal-v2-path-feedback-${actionState.status}`}
+          role="status"
+        >
+          {actionState.message}
+        </span>
+      )}
+    </div>
+  );
 }
 
 function ItemControls({
   item,
+  busy,
   onPause,
   onResume,
-  onCancel,
+  onStop,
 }: {
   item: BatchItemView;
+  busy: boolean;
   onPause?: (jobId: string) => void;
   onResume?: (jobId: string) => void;
-  onCancel?: (jobId: string) => void;
+  onStop?: (jobId: string) => void;
 }) {
   if (
-    !item.job_id ||
-    !isKnownItemState(item.state) ||
-    TERMINAL_STATES.has(item.state) ||
-    TRANSITION_STATES.has(item.state) ||
-    item.state === 'stopped'
+    !item.job_id
+    || !isKnownItemState(item.state)
+    || TERMINAL_ITEM_STATES.has(item.state)
+    || TRANSITION_ITEM_STATES.has(item.state)
   ) {
     return null;
   }
+
+  const canResume = item.state === 'paused' || (item.state === 'stopped' && item.resume_eligible === true);
+  const canPause = ACTIVE_ITEM_STATES.has(item.state);
+  const canStop = item.state !== 'stopped';
+  const label = fileNameFromPath(item.input);
+
+  if (!canResume && !canPause && !canStop) return null;
+
   return (
-    <div className="nirmal-upscale-row-actions" aria-label={`Controls for ${item.input}`}>
-      {item.state === 'paused' ? (
-        <button className="nirmal-upscale-button nirmal-upscale-button-small" type="button" onClick={() => onResume?.(item.job_id!)} disabled={!onResume}>Resume</button>
+    <div className="nirmal-upscale-row-actions" aria-label={`Controls for ${label}`}>
+      {canResume ? (
+        <button
+          className="nirmal-upscale-button nirmal-upscale-button-small"
+          type="button"
+          onClick={() => onResume?.(item.job_id!)}
+          disabled={busy || !onResume}
+          aria-label={`Resume ${label}`}
+        >
+          <span aria-hidden="true">▶️ </span>Resume
+        </button>
       ) : (
-        <button className="nirmal-upscale-button nirmal-upscale-button-small" type="button" onClick={() => onPause?.(item.job_id!)} disabled={!onPause || !ACTIVE_STATES.has(item.state)}>Pause</button>
+        <button
+          className="nirmal-upscale-button nirmal-upscale-button-small"
+          type="button"
+          onClick={() => onPause?.(item.job_id!)}
+          disabled={busy || !onPause || !canPause}
+          aria-label={`Pause ${label}`}
+        >
+          <span aria-hidden="true">⏸️ </span>Pause
+        </button>
       )}
-      <button className="nirmal-upscale-button nirmal-upscale-button-small nirmal-upscale-button-danger" type="button" onClick={() => onCancel?.(item.job_id!)} disabled={!onCancel}>Cancel</button>
+      {canStop && (
+        <button
+          className="nirmal-upscale-button nirmal-upscale-button-small nirmal-upscale-button-danger"
+          type="button"
+          onClick={() => onStop?.(item.job_id!)}
+          disabled={busy || !onStop}
+          title="Gracefully stop at a safe frame boundary, retain verified parts, and attempt playable partial assembly."
+          aria-label={`Stop ${label} gracefully`}
+        >
+          <span aria-hidden="true">⏹️ </span>Stop
+        </button>
+      )}
     </div>
+  );
+}
+
+function PartArtifactRow({
+  part,
+  item,
+  onOpenOutputFile,
+}: {
+  part: JobPartView;
+  item: BatchItemView;
+  onOpenOutputFile?: (validatedPath: string) => void | Promise<void>;
+}) {
+  const partRoot = item.temp_root ?? item.output_root ?? null;
+  const validation = validateVerifiedPartOutput(part, {
+    root: partRoot,
+    sourceInputPath: item.input,
+  });
+  const isVerifiedReady = part.state === 'ready' || part.state === 'partial_ready';
+
+  return (
+    <li className={`nirmal-v2-part-row nirmal-v2-part-row-${part.state}`}>
+      <div className="nirmal-v2-part-head">
+        <strong>Part #{part.part_index}</strong>
+        <span className={`nirmal-v2-part-badge nirmal-v2-part-badge-${part.state}`}>
+          {part.state === 'partial_ready' ? 'partial ready' : part.state}
+        </span>
+        <span className="nirmal-upscale-muted">
+          Frames {formatCount(part.start_frame)}–{formatCount(part.end_frame)}
+          {' · '}PTS {formatCount(part.first_pts)}–{formatCount(part.last_pts)} ({formatTimeBase(part.time_base_num, part.time_base_den)})
+        </span>
+      </div>
+      {part.frame_count !== null && (
+        <span className="nirmal-upscale-muted">
+          {formatCount(part.frame_count)} frames
+          {part.sha256 ? ` · SHA-256 ${part.sha256.slice(0, 12)}…` : ''}
+          {part.verification_result ? ` · verify: ${part.verification_result.verdict}` : ''}
+        </span>
+      )}
+      {isVerifiedReady && (
+        <div className="nirmal-v2-artifact-path">
+          <code>{validation.valid ? validation.normalizedPath : part.output_relpath}</code>
+          <VerifiedPathActions
+            path={validation.valid ? validation.normalizedPath : part.output_relpath}
+            label={`part ${part.part_index}`}
+            sourceInputPath={item.input}
+            allowedRoot={partRoot}
+            lexicalValid={validation.valid}
+            lexicalReason={validation.valid ? undefined : validation.reason}
+            onOpenOutputFile={onOpenOutputFile}
+          />
+        </div>
+      )}
+      {part.failure_details && (
+        <span className="nirmal-upscale-error-detail">
+          <strong>{part.failure_details.code}</strong>: {part.failure_details.message}
+        </span>
+      )}
+    </li>
+  );
+}
+
+function ItemCard({
+  item,
+  busy,
+  onPauseItem,
+  onResumeItem,
+  onStopItem,
+  onOpenOutputFile,
+}: {
+  item: BatchItemView;
+  busy: boolean;
+  onPauseItem?: (jobId: string) => void;
+  onResumeItem?: (jobId: string) => void;
+  onStopItem?: (jobId: string) => void;
+  onOpenOutputFile?: (validatedPath: string) => void | Promise<void>;
+}) {
+  const label = fileNameFromPath(item.input);
+  const stateKnown = isKnownItemState(item.state);
+  const stateInfo = stateKnown ? ITEM_STATE_DISPLAY[item.state] : { label: String(item.state), icon: 'ℹ️' };
+  const stateClass = stateKnown
+    ? `nirmal-upscale-state nirmal-upscale-state-${item.state}`
+    : 'nirmal-upscale-state nirmal-upscale-state-unknown';
+  const progress = computeItemProgress(item);
+  const rawProgress = item.progress;
+  const throughputText = formatThroughput(item.observed_throughput);
+  const etaText = item.observed_eta ? formatDuration(item.observed_eta.seconds) : '—';
+  const throughputDetail = item.observed_throughput
+    ? `${item.observed_throughput.sampleCount} samples · ${item.observed_throughput.spanSeconds.toFixed(1)}s span`
+    : ACTIVE_ITEM_STATES.has(item.state)
+      ? 'Needs ≥2 advancing samples'
+      : 'No active measurement';
+  const etaDetail = item.observed_eta
+    ? `${item.observed_eta.basis} · ${item.observed_eta.sampleCount} samples`
+    : ACTIVE_ITEM_STATES.has(item.state)
+      ? 'Needs ≥3 samples (≥5s) & total'
+      : 'Unavailable';
+
+  const partialValidation = item.partial_output
+    ? validateVerifiedPartialOutput(item.partial_output, {
+        sourceInputPath: item.input,
+        allowedRoot: item.output_root ?? undefined,
+      })
+    : null;
+
+  const finalOutputValidation = item.state === 'completed' && item.output_path
+    ? validateLocalOutputFilePath(item.output_path, {
+        sourceInputPath: item.input,
+        allowedRoot: item.output_root ?? undefined,
+      })
+    : null;
+
+  const verifiedParts = (item.parts ?? []).filter(
+    (part) => part.state === 'ready' || part.state === 'partial_ready',
+  );
+  const showDetails = Boolean(
+    item.partial_output
+    || (item.parts && item.parts.length > 0)
+    || item.profile
+    || item.output_verification
+    || item.stopped_summary,
+  );
+
+  return (
+    <article className="nirmal-v2-item-card" aria-label={`Queue item ${label}`}>
+      <header className="nirmal-v2-item-head">
+        <div className="nirmal-v2-item-identity">
+          <div className="nirmal-upscale-item-path" title={item.input}>
+            <strong>{label}</strong>
+          </div>
+          <code className="nirmal-v2-item-fullpath">{item.input}</code>
+          <div className="nirmal-v2-item-meta">
+            <span>Job: <code>{item.job_id ?? '—'}</code></span>
+            {item.requested_action && (
+              <span className="nirmal-v2-pending-action">Pending: {item.requested_action}</span>
+            )}
+            {item.state === 'stopped' && item.resume_eligible && (
+              <span className="nirmal-v2-resume-pill">Checkpoint resumable</span>
+            )}
+          </div>
+        </div>
+        <div className="nirmal-v2-item-status-col">
+          <span className={stateClass} aria-label={`State: ${stateInfo.label}`}>
+            <span aria-hidden="true">{stateInfo.icon} </span>
+            {stateInfo.label}
+          </span>
+          <ItemControls
+            item={item}
+            busy={busy}
+            onPause={onPauseItem}
+            onResume={onResumeItem}
+            onStop={onStopItem}
+          />
+        </div>
+      </header>
+
+      <V2ProgressBar
+        itemLabel={label}
+        itemState={item.state}
+        currentStage={item.stage}
+        stages={item.stages}
+        measurement={progress}
+      />
+
+      <dl className="nirmal-v2-telemetry-grid">
+        <div className="nirmal-v2-metric">
+          <dt>Observed throughput</dt>
+          <dd>{throughputText}</dd>
+          <small>{throughputDetail}</small>
+        </div>
+        <div className="nirmal-v2-metric">
+          <dt>Observed ETA</dt>
+          <dd>{etaText}</dd>
+          <small>{etaDetail}</small>
+        </div>
+        <div className="nirmal-v2-metric">
+          <dt>Frame / windows</dt>
+          <dd>
+            {rawProgress?.current_frame !== null && rawProgress?.current_frame !== undefined
+              ? `f${formatCount(rawProgress.current_frame)}`
+              : '—'}
+            {rawProgress?.completed_windows !== null && rawProgress?.completed_windows !== undefined
+              ? ` · w${formatCount(rawProgress.completed_windows)}${rawProgress.total_windows ? `/${formatCount(rawProgress.total_windows)}` : ''}`
+              : ''}
+          </dd>
+          <small>{rawProgress?.model_id ?? 'Model not reported'}</small>
+        </div>
+        <div className="nirmal-v2-metric">
+          <dt>Resolution / device</dt>
+          <dd>{rawProgress?.effective_resolution ?? '—'}</dd>
+          <small>{rawProgress?.effective_device ?? item.profile?.selected_device ?? 'Device not reported'}</small>
+        </div>
+      </dl>
+
+      {item.error && (
+        <p className="nirmal-upscale-error-detail nirmal-v2-inline-notice" role="alert">
+          <strong>{item.error.code}</strong>: {item.error.message}
+        </p>
+      )}
+
+      {item.output_path && item.state !== 'completed' && (
+        <p className="nirmal-upscale-muted nirmal-v2-planned-output">
+          Planned output (not yet complete): <code>{item.output_path}</code>
+        </p>
+      )}
+
+      {finalOutputValidation && item.output_path && (
+        <div className="nirmal-v2-output-box nirmal-v2-output-box-complete">
+          <p className="nirmal-upscale-eyebrow">COMPLETED OUTPUT</p>
+          <code>{finalOutputValidation.valid ? finalOutputValidation.normalizedPath : item.output_path}</code>
+          <VerifiedPathActions
+            path={finalOutputValidation.valid ? finalOutputValidation.normalizedPath : item.output_path}
+            label={`completed output for ${label}`}
+            sourceInputPath={item.input}
+            allowedRoot={item.output_root ?? undefined}
+            lexicalValid={finalOutputValidation.valid}
+            lexicalReason={finalOutputValidation.valid ? undefined : finalOutputValidation.reason}
+            onOpenOutputFile={onOpenOutputFile}
+          />
+        </div>
+      )}
+
+      {item.partial_output && partialValidation && (
+        <div
+          className={`nirmal-v2-output-box ${partialValidation.valid ? 'nirmal-v2-output-box-partial' : 'nirmal-v2-output-box-blocked'}`}
+          role="region"
+          aria-label={`Verified partial output for ${label}`}
+        >
+          <p className="nirmal-upscale-eyebrow">
+            {partialValidation.valid ? '✅ VERIFIED PARTIAL-READY OUTPUT' : '⚠️ UNVERIFIED PARTIAL OUTPUT'}
+          </p>
+          <code>{partialValidation.valid ? partialValidation.normalizedPath : item.partial_output.output_path}</code>
+          <span className="nirmal-upscale-muted">
+            {item.partial_output.start_frame !== null && item.partial_output.end_frame !== null
+              ? `Frames ${formatCount(item.partial_output.start_frame)}–${formatCount(item.partial_output.end_frame)} · `
+              : ''}
+            {item.partial_output.frame_count !== null ? `${formatCount(item.partial_output.frame_count)} frames · ` : ''}
+            {item.partial_output.included_part_ids.length > 0
+              ? `${item.partial_output.included_part_ids.length} committed part(s) · `
+              : ''}
+            verdict: {item.partial_output.verification_verdict ?? 'unreported'}
+          </span>
+          <VerifiedPathActions
+            path={partialValidation.valid ? partialValidation.normalizedPath : item.partial_output.output_path}
+            label={`partial output for ${label}`}
+            sourceInputPath={item.input}
+            allowedRoot={item.output_root ?? undefined}
+            lexicalValid={partialValidation.valid}
+            lexicalReason={partialValidation.valid ? undefined : partialValidation.reason}
+            onOpenOutputFile={onOpenOutputFile}
+          />
+        </div>
+      )}
+
+      {showDetails && (
+        <details className="nirmal-v2-item-details">
+          <summary>
+            Parts, profile, and verification
+            {verifiedParts.length > 0 ? ` (${verifiedParts.length} verified part${verifiedParts.length === 1 ? '' : 's'})` : ''}
+          </summary>
+          <div className="nirmal-v2-item-details-body">
+            {item.stopped_summary && (
+              <div className="nirmal-v2-detail-block">
+                <h4>Stop summary</h4>
+                <p className="nirmal-upscale-muted">
+                  Ready parts: {item.stopped_summary.ready_part_ids.length}
+                  {' · '}Partial-ready parts: {item.stopped_summary.partial_ready_part_ids.length}
+                  {' · '}Resume eligible: {item.stopped_summary.resume_eligible ? 'yes' : 'no'}
+                  {item.stopped_summary.server_completed_percent !== null
+                    ? ` · Server-reported completed: ${item.stopped_summary.server_completed_percent}%`
+                    : ''}
+                  {item.stopped_summary.draining ? ' · Draining to safe frame boundary' : ''}
+                </p>
+                {item.stopped_summary.last_committed_frame !== null && (
+                  <p className="nirmal-upscale-muted">
+                    Last committed frame: {formatCount(item.stopped_summary.last_committed_frame)}
+                    {item.stopped_summary.last_committed_pts !== null ? ` · PTS ${formatCount(item.stopped_summary.last_committed_pts)}` : ''}
+                  </p>
+                )}
+                {item.stopped_summary.assembly_error && (
+                  <p className="nirmal-upscale-error-detail">
+                    <strong>{item.stopped_summary.assembly_error.code}</strong>: {item.stopped_summary.assembly_error.message}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {item.profile && (
+              <div className="nirmal-v2-detail-block">
+                <h4>Measured runtime profile</h4>
+                <p className="nirmal-upscale-muted">
+                  VRAM: {formatBytes(item.profile.vram_bytes)}
+                  {' · '}RAM: {formatBytes(item.profile.ram_bytes)}
+                  {' · '}Elapsed: {formatDuration(item.profile.elapsed_seconds)}
+                  {item.profile.selected_device ? ` · Device: ${item.profile.selected_device}` : ''}
+                </p>
+                {item.profile.device_rationale && (
+                  <p className="nirmal-upscale-muted">{item.profile.device_rationale}</p>
+                )}
+              </div>
+            )}
+
+            {item.output_verification && (
+              <div className="nirmal-v2-detail-block">
+                <h4>
+                  Output verification:{' '}
+                  <span className={`nirmal-v2-verdict nirmal-v2-verdict-${item.output_verification.verdict}`}>
+                    {item.output_verification.verdict}
+                  </span>
+                </h4>
+                {item.output_verification.checks.length > 0 && (
+                  <ul className="nirmal-v2-check-list">
+                    {item.output_verification.checks.map((check) => (
+                      <li key={check.name}>
+                        <span className={`nirmal-v2-verdict nirmal-v2-verdict-${check.verdict}`}>{check.verdict}</span>
+                        <strong>{check.name}</strong>
+                        <span className="nirmal-upscale-muted">
+                          {check.measured === null ? '—' : String(check.measured)}
+                          {check.expected !== undefined && check.expected !== null ? ` (expected ${String(check.expected)})` : ''}
+                          {check.detail ? ` · ${check.detail}` : ''}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {item.parts && item.parts.length > 0 && (
+              <div className="nirmal-v2-detail-block">
+                <h4>Parts manifest</h4>
+                <ul className="nirmal-v2-parts-list">
+                  {item.parts.map((part) => (
+                    <PartArtifactRow
+                      key={part.part_id}
+                      part={part}
+                      item={item}
+                      onOpenOutputFile={onOpenOutputFile}
+                    />
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        </details>
+      )}
+    </article>
   );
 }
 
@@ -133,8 +627,12 @@ export function BatchQueuePanel({
   backendAvailability,
   preflightChecks,
   submitError,
+  actionError,
+  batches,
   batch,
   progressByJobId = {},
+  streamStatus,
+  pendingControlIds,
   onAddFiles,
   onAddFolder,
   onAddManualPath,
@@ -142,12 +640,14 @@ export function BatchQueuePanel({
   onRecursiveChange,
   onSubmitBatch,
   onSubmitSingle,
+  onRefreshBatch,
   onPauseBatch,
   onResumeBatch,
-  onCancelBatch,
+  onStopBatch,
   onPauseItem,
   onResumeItem,
-  onCancelItem,
+  onStopItem,
+  onOpenOutputFile,
 }: BatchQueuePanelProps) {
   const [manualPath, setManualPath] = useState('');
   const [manualKind, setManualKind] = useState<'file' | 'directory'>('file');
@@ -160,45 +660,17 @@ export function BatchQueuePanel({
   const canSubmitBatch = submitBlocker === null;
   const canSubmitSingle = singleBlocker === null;
 
+  const activeBatches: BatchSummaryView[] = batches && batches.length > 0
+    ? batches
+    : batch
+      ? [batch]
+      : [];
+
   const addManualPath = () => {
     const trimmed = manualPath.trim();
     if (!trimmed || !onAddManualPath) return;
     onAddManualPath(trimmed, manualKind);
     setManualPath('');
-  };
-
-  const renderItem = (item: BatchItemView) => {
-    const progress = item.job_id ? progressByJobId[item.job_id] : undefined;
-    const lines = progress ? progressLines(progress) : [];
-    const stateKnown = isKnownItemState(item.state);
-    const stateClass = stateKnown
-      ? `nirmal-upscale-state nirmal-upscale-state-${item.state}`
-      : 'nirmal-upscale-state nirmal-upscale-state-unknown';
-    const stateLabel = stateKnown ? ITEM_STATE_LABELS[item.state] : String(item.state);
-    return (
-      <tr key={`${item.input}-${item.job_id ?? 'rejected'}`}>
-        <td>
-          <div className="nirmal-upscale-item-path">{item.input}</div>
-          {item.note && <small className="nirmal-upscale-hint">{item.note}</small>}
-        </td>
-        <td><span className={stateClass}>{stateLabel}</span></td>
-        <td><code>{item.job_id ?? '—'}</code></td>
-        <td>{item.stage ?? '—'}</td>
-        <td>{item.output_path ? <code>{item.output_path}</code> : '—'}</td>
-        <td>
-          {item.error ? (
-            <span className="nirmal-upscale-error-detail"><strong>{item.error.code}</strong>: {item.error.message}</span>
-          ) : progress && lines.length > 0 ? (
-            <ul className="nirmal-upscale-progress-lines">{lines.map((line) => <li key={line}>{line}</li>)}</ul>
-          ) : progress ? (
-            <span className="nirmal-upscale-muted">Backend sent a progress snapshot with no populated fields.</span>
-          ) : (
-            <span className="nirmal-upscale-muted">No backend progress reported yet.</span>
-          )}
-          <ItemControls item={item} onPause={onPauseItem} onResume={onResumeItem} onCancel={onCancelItem} />
-        </td>
-      </tr>
-    );
   };
 
   return (
@@ -208,9 +680,30 @@ export function BatchQueuePanel({
           <p className="nirmal-upscale-eyebrow">BATCH INTAKE</p>
           <h2 id="nirmal-upscale-queue-title">Queue</h2>
         </div>
-        <span className={`nirmal-upscale-connection ${backendAvailability.connected ? 'nirmal-upscale-connection-online' : ''}`}>
-          {backendAvailability.connected ? `API v${backendAvailability.protocolVersion ?? '?'}` : 'Backend disconnected'}
-        </span>
+        <div className="nirmal-v2-header-pills">
+          {streamStatus && (
+            <span
+              className={`nirmal-upscale-connection nirmal-v2-stream-${streamStatus.state}`}
+              role="status"
+              title={streamStatus.message}
+            >
+              {streamStatus.state === 'connected'
+                ? 'Stream live'
+                : streamStatus.state === 'polling'
+                  ? 'Snapshot refresh'
+                  : streamStatus.state === 'connecting' || streamStatus.state === 'reconnecting'
+                    ? 'Stream connecting'
+                    : streamStatus.state === 'error'
+                      ? 'Stream error'
+                      : streamStatus.state === 'unconfigured'
+                        ? 'Stream client pending'
+                        : 'Stream idle'}
+            </span>
+          )}
+          <span className={`nirmal-upscale-connection ${backendAvailability.connected ? 'nirmal-upscale-connection-online' : ''}`}>
+            {backendAvailability.connected ? `API v${backendAvailability.protocolVersion ?? '?'}` : 'Backend disconnected'}
+          </span>
+        </div>
       </header>
 
       <div className="nirmal-upscale-queue-body">
@@ -269,38 +762,111 @@ export function BatchQueuePanel({
           {submitBlocker && <p className="nirmal-upscale-blocker" role="status">Batch submission blocked: {submitBlocker}</p>}
           {!backendBlocker && checksBlocker && <p className="nirmal-upscale-muted">Preflight checks shown here are backend results; pending checks are not treated as passed.</p>}
         </div>
+
         {submitError && (
           <p className="nirmal-upscale-error-banner" role="alert" aria-live="polite">
             <strong>{submitError.code}</strong>: {submitError.message}
           </p>
         )}
+        {actionError && (
+          <p className="nirmal-upscale-error-banner" role="alert" aria-live="polite">
+            <strong>{actionError.code}</strong>: {actionError.message}
+          </p>
+        )}
       </div>
 
-      {batch && (
-        <section className="nirmal-upscale-batch-result" aria-labelledby="nirmal-upscale-batch-result-title" aria-live="polite">
-          <div className="nirmal-upscale-batch-head">
-            <div>
-              <p className="nirmal-upscale-eyebrow">SUBMITTED BATCH</p>
-              <h3 id="nirmal-upscale-batch-result-title">Batch <code>{batch.batch_id}</code></h3>
-              <p className="nirmal-upscale-summary-line">
-                State: <strong>{batch.state}</strong> · {batch.accepted_count} accepted · {batch.rejected_count} rejected
-                {batch.settings_revision !== undefined && batch.settings_revision !== null ? ` · Settings revision ${batch.settings_revision}` : ''}
-              </p>
+      {activeBatches.map((currentBatch) => {
+        const batchBusy = pendingControlIds?.has(currentBatch.batch_id) ?? false;
+        const canResumeBatch = currentBatch.state === 'paused'
+          || currentBatch.items.some((item) => item.state === 'stopped' && item.resume_eligible === true);
+        return (
+          <section
+            key={currentBatch.batch_id}
+            className="nirmal-upscale-batch-result"
+            aria-labelledby={`nirmal-upscale-batch-${currentBatch.batch_id}`}
+          >
+            <div className="nirmal-upscale-batch-head">
+              <div>
+                <p className="nirmal-upscale-eyebrow">
+                  {currentBatch.mode ? `SUBMITTED BATCH · ${currentBatch.mode}` : 'SUBMITTED BATCH'}
+                </p>
+                <h3 id={`nirmal-upscale-batch-${currentBatch.batch_id}`}>Batch <code>{currentBatch.batch_id}</code></h3>
+                <p className="nirmal-upscale-summary-line">
+                  State: <strong>{currentBatch.state}</strong> · {currentBatch.accepted_count} accepted · {currentBatch.rejected_count} rejected
+                  {currentBatch.settings_revision !== undefined && currentBatch.settings_revision !== null
+                    ? ` · Settings rev ${currentBatch.settings_revision}`
+                    : ''}
+                  {currentBatch.event_cursor !== undefined && currentBatch.event_cursor > 0
+                    ? ` · Cursor ${currentBatch.event_cursor}`
+                    : ''}
+                </p>
+              </div>
+              <div className="nirmal-upscale-toolbar" aria-label={`Controls for batch ${currentBatch.batch_id}`}>
+                {onRefreshBatch && (
+                  <button
+                    className="nirmal-upscale-button nirmal-upscale-button-small nirmal-upscale-button-secondary"
+                    type="button"
+                    disabled={batchBusy}
+                    onClick={() => onRefreshBatch(currentBatch.batch_id)}
+                  >
+                    Refresh
+                  </button>
+                )}
+                <button
+                  className="nirmal-upscale-button nirmal-upscale-button-small"
+                  type="button"
+                  disabled={batchBusy || !onPauseBatch || BATCH_NON_PAUSEABLE_STATES.has(currentBatch.state)}
+                  onClick={() => onPauseBatch?.(currentBatch.batch_id)}
+                >
+                  <span aria-hidden="true">⏸️ </span>Pause
+                </button>
+                <button
+                  className="nirmal-upscale-button nirmal-upscale-button-small"
+                  type="button"
+                  disabled={batchBusy || !onResumeBatch || !canResumeBatch}
+                  onClick={() => onResumeBatch?.(currentBatch.batch_id)}
+                >
+                  <span aria-hidden="true">▶️ </span>Resume
+                </button>
+                <button
+                  className="nirmal-upscale-button nirmal-upscale-button-small nirmal-upscale-button-danger"
+                  type="button"
+                  disabled={batchBusy || !onStopBatch || BATCH_NON_STOPPABLE_STATES.has(currentBatch.state)}
+                  title="Gracefully stop active jobs at a safe boundary and retain verified parts."
+                  onClick={() => onStopBatch?.(currentBatch.batch_id)}
+                >
+                  <span aria-hidden="true">⏹️ </span>Stop
+                </button>
+              </div>
             </div>
-            <div className="nirmal-upscale-toolbar" aria-label="Batch controls">
-              <button className="nirmal-upscale-button nirmal-upscale-button-small" type="button" disabled={!onPauseBatch || BATCH_NON_PAUSEABLE_STATES.has(batch.state)} onClick={() => onPauseBatch?.(batch.batch_id)}>Pause</button>
-              <button className="nirmal-upscale-button nirmal-upscale-button-small" type="button" disabled={!onResumeBatch || batch.state !== 'paused'} onClick={() => onResumeBatch?.(batch.batch_id)}>Resume</button>
-              <button className="nirmal-upscale-button nirmal-upscale-button-small nirmal-upscale-button-danger" type="button" disabled={!onCancelBatch || BATCH_NON_CANCELLABLE_STATES.has(batch.state)} onClick={() => onCancelBatch?.(batch.batch_id)}>Cancel</button>
+
+            <div className="nirmal-v2-items-list">
+              {currentBatch.items.length === 0 ? (
+                <p className="nirmal-upscale-empty">No items reported in this batch snapshot yet.</p>
+              ) : (
+                currentBatch.items.map((rawItem) => {
+                  const item = mergeLegacyProgress(
+                    rawItem,
+                    rawItem.job_id ? progressByJobId[rawItem.job_id] : undefined,
+                  );
+                  const itemBusy = item.job_id ? (pendingControlIds?.has(item.job_id) ?? false) : false;
+                  return (
+                    <ItemCard
+                      key={`${currentBatch.batch_id}-${item.input}-${item.job_id ?? 'rejected'}`}
+                      item={item}
+                      busy={batchBusy || itemBusy}
+                      onPauseItem={onPauseItem}
+                      onResumeItem={onResumeItem}
+                      onStopItem={onStopItem}
+                      onOpenOutputFile={onOpenOutputFile}
+                    />
+                  );
+                })
+              )}
             </div>
-          </div>
-          <div className="nirmal-upscale-table-wrap">
-            <table className="nirmal-upscale-table">
-              <thead><tr><th scope="col">Input</th><th scope="col">State</th><th scope="col">Job ID</th><th scope="col">Stage</th><th scope="col">Output</th><th scope="col">Error / backend progress</th></tr></thead>
-              <tbody>{batch.items.map(renderItem)}</tbody>
-            </table>
-          </div>
-        </section>
-      )}
+          </section>
+        );
+      })}
     </section>
   );
 }

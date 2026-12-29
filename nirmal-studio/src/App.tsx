@@ -1,18 +1,26 @@
 import { MotionConfig, motion } from 'framer-motion'
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
 import { LoraModulesPanel } from './components/LoraModulesPanel'
 import { ProcessingTelemetryPanel, type ProcessingTelemetry, type ProcessingStatus } from './components/ProcessingTelemetry'
 import {
+  applyApiV2EventToBatches,
+  batchHasActiveWork,
   BatchQueuePanel,
+  createBatchViewFromCreateResponse,
   createDefaultOutputSettings,
   createDefaultUpscaleSettings,
+  mergeBatchSnapshot,
+  mergeJobSnapshotIntoBatch,
   OutputPreflightPanel,
   PresetModePanel,
+  type ApiV2EventsSubscriber,
   type BackendAvailability,
+  type BatchSummaryView,
   type DraftSourceItem,
   type OutputSettings,
   type PreflightCheck,
+  type StreamStatusView,
   type UpscaleMode,
   type UpscaleSettings,
 } from './components/upscale'
@@ -63,7 +71,17 @@ function StatusValue({ ready, children }: { ready: boolean; children: string }) 
   )
 }
 
-export default function App() {
+export interface AppProps {
+  /** Optional API v2 live events client matching the NIR-003/NIR-004 subscription contract. */
+  apiV2EventsSubscriber?: ApiV2EventsSubscriber | null
+  /** Optional validated desktop file opener invoked only after pre-open path verification. */
+  onOpenOutputFile?: (validatedPath: string) => void | Promise<void>
+}
+
+export default function App({
+  apiV2EventsSubscriber = null,
+  onOpenOutputFile,
+}: AppProps = {}) {
   const [status, setStatus] = useState(initialStatus)
   const [connection, setConnection] = useState<CoreConnection>(disconnectedCore)
   const [inputPath, setInputPath] = useState('')
@@ -85,7 +103,17 @@ export default function App() {
   const nextSourceId = useRef(0)
   const upscaleSubmittingRef = useRef(false)
   const [upscaleSubmitError, setUpscaleSubmitError] = useState<ApiV2Error | null>(null)
+  const [upscaleActionError, setUpscaleActionError] = useState<ApiV2Error | null>(null)
   const [apiV2Probe, setApiV2Probe] = useState<ApiV2Probe | null>(null)
+  const [batchesById, setBatchesById] = useState<Record<string, BatchSummaryView>>({})
+  const [batchOrder, setBatchOrder] = useState<string[]>([])
+  const [pendingControlIds, setPendingControlIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [streamStatus, setStreamStatus] = useState<StreamStatusView>({
+    state: apiV2EventsSubscriber ? 'idle' : 'unconfigured',
+    message: apiV2EventsSubscriber
+      ? 'Event stream client connected; waiting for an accepted batch.'
+      : 'API v2 event stream client pending integration (NIR-003).',
+  })
 
   const apiV2Client = useMemo<UpscaleApiV2Client | null>(() => (
     connection.connected && connection.port !== null && connection.sessionToken
@@ -95,6 +123,60 @@ export default function App() {
       })
       : null
   ), [connection.connected, connection.port, connection.sessionToken])
+
+  const apiV2ClientRef = useRef<UpscaleApiV2Client | null>(null)
+  apiV2ClientRef.current = apiV2Client
+  const batchesByIdRef = useRef<Record<string, BatchSummaryView>>({})
+  batchesByIdRef.current = batchesById
+
+  const batches = useMemo<BatchSummaryView[]>(
+    () => batchOrder.map((id) => batchesById[id]).filter((entry): entry is BatchSummaryView => entry !== undefined),
+    [batchOrder, batchesById],
+  )
+  const batchIdsKey = useMemo(() => [...batchOrder].sort().join(','), [batchOrder])
+  const hasActiveBatches = useMemo(() => batches.some(batchHasActiveWork), [batches])
+
+  const setControlBusy = useCallback((id: string, busy: boolean) => {
+    setPendingControlIds((current) => {
+      const next = new Set(current)
+      if (busy) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }, [])
+
+  const refreshBatchAndJobs = useCallback(async (client: UpscaleApiV2Client, batchId: string) => {
+    if (apiV2ClientRef.current !== client) return
+    const batchResult = await client.getBatch(batchId)
+    if (apiV2ClientRef.current !== client) return
+    if (!batchResult.ok) {
+      setUpscaleActionError(batchResult.error)
+      return
+    }
+    setBatchesById((current) => ({
+      ...current,
+      [batchId]: mergeBatchSnapshot(current[batchId], batchResult.data),
+    }))
+    setBatchOrder((current) => (current.includes(batchId) ? current : [batchId, ...current]))
+    const nextBatch = mergeBatchSnapshot(batchesByIdRef.current[batchId], batchResult.data)
+    const jobIds = nextBatch.items
+      .filter((item) => item.job_id !== null && item.state !== 'rejected')
+      .map((item) => item.job_id!)
+    if (jobIds.length === 0) return
+    const jobResults = await Promise.all(jobIds.map((jobId) => client.getJob(jobId)))
+    if (apiV2ClientRef.current !== client) return
+    setBatchesById((current) => {
+      const existing = current[batchId]
+      if (!existing) return current
+      let updated = existing
+      for (const result of jobResults) {
+        if (result.ok) {
+          updated = mergeJobSnapshotIntoBatch(updated, result.data)
+        }
+      }
+      return updated === existing ? current : { ...current, [batchId]: updated }
+    })
+  }, [])
 
   // A probe result is only trusted for the client that produced it, so a reconnect never shows stale health.
   const currentProbe = apiV2Client !== null && apiV2Probe?.client === apiV2Client ? apiV2Probe : null
@@ -124,6 +206,11 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    // Clear previous session batches whenever the loopback client/token changes.
+    setBatchesById({})
+    setBatchOrder([])
+    setUpscaleActionError(null)
+    setPendingControlIds(new Set())
     if (!apiV2Client) return
     let active = true
     void probeApiV2(apiV2Client).then((probe) => {
@@ -133,6 +220,81 @@ export default function App() {
       active = false
     }
   }, [apiV2Client])
+
+  useEffect(() => {
+    if (!apiV2Client || batchIdsKey.length === 0) {
+      setStreamStatus({
+        state: apiV2EventsSubscriber ? 'idle' : 'unconfigured',
+        message: apiV2EventsSubscriber
+          ? 'Event stream client connected; waiting for an accepted batch.'
+          : 'API v2 event stream client pending integration (NIR-003).',
+      })
+      return
+    }
+
+    const activeBatchIds = batchIdsKey.split(',').filter(Boolean)
+
+    if (apiV2EventsSubscriber) {
+      const afterSeqByBatchId: Record<string, number> = {}
+      for (const batchId of activeBatchIds) {
+        afterSeqByBatchId[batchId] = batchesByIdRef.current[batchId]?.event_cursor ?? 0
+      }
+      setStreamStatus({
+        state: 'connecting',
+        message: `Subscribing to live events for ${activeBatchIds.length} batch${activeBatchIds.length === 1 ? '' : 'es'}…`,
+      })
+      const handle = apiV2EventsSubscriber.subscribeBatchEvents({
+        batchIds: activeBatchIds,
+        afterSeqByBatchId,
+        onEvent: (event) => {
+          setBatchesById((current) => applyApiV2EventToBatches(current, event))
+        },
+        onStateChange: (nextState, detail) => {
+          setStreamStatus({
+            state: nextState,
+            message: detail ?? (nextState === 'connected'
+              ? 'Receiving live API v2 batch and job events.'
+              : nextState === 'reconnecting'
+                ? 'Live API v2 event stream interrupted; reconnecting…'
+                : nextState === 'error'
+                  ? 'API v2 event stream reported an error.'
+                  : 'API v2 event stream closed.'),
+          })
+        },
+        onError: (error) => {
+          setUpscaleActionError(error)
+        },
+      })
+      return () => {
+        handle.close()
+      }
+    }
+
+    if (!hasActiveBatches) {
+      setStreamStatus({
+        state: 'idle',
+        message: 'Event stream client pending integration (NIR-003). No active jobs require snapshot refresh.',
+      })
+      return
+    }
+
+    setStreamStatus({
+      state: 'polling',
+      message: 'Event stream client pending integration (NIR-003); refreshing HTTP snapshots every 3s while work is active.',
+    })
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      for (const batchId of activeBatchIds) {
+        const entry = batchesByIdRef.current[batchId]
+        if (entry && batchHasActiveWork(entry)) {
+          void refreshBatchAndJobs(apiV2Client, batchId)
+        }
+      }
+    }, 3000)
+    return () => {
+      window.clearInterval(timer)
+    }
+  }, [apiV2Client, apiV2EventsSubscriber, batchIdsKey, hasActiveBatches, refreshBatchAndJobs])
 
   useEffect(() => {
     if (!activeJobId || !connection.connected) return
@@ -267,6 +429,7 @@ export default function App() {
 
     upscaleSubmittingRef.current = true
     setUpscaleSubmitError(null)
+    setUpscaleActionError(null)
     try {
       if (kind === 'batch') {
         const result = await apiV2Client.createBatch({
@@ -284,7 +447,15 @@ export default function App() {
           return
         }
         const { batch_id, state, accepted_count, rejected_count } = result.data
+        const createdView = createBatchViewFromCreateResponse(result.data, {
+          outputRoot: outputSettings.output_root,
+          tempRoot: outputSettings.temp_root,
+          mode: upscaleMode,
+        })
+        setBatchesById((current) => ({ ...current, [batch_id]: createdView }))
+        setBatchOrder((current) => (current.includes(batch_id) ? current : [batch_id, ...current]))
         setUpscaleIntakeMessage(`Batch ${batch_id} ${state}: ${accepted_count} accepted, ${rejected_count} rejected.`)
+        void refreshBatchAndJobs(apiV2Client, batch_id)
         return
       }
 
@@ -304,9 +475,85 @@ export default function App() {
         setUpscaleIntakeMessage(`Single job was not accepted: ${result.error.message}`)
         return
       }
-      setUpscaleIntakeMessage(`Job ${result.data.job_id} ${result.data.state}.`)
+      const { batch_id, job_id, state, event_cursor } = result.data
+      const placeholderBatch: BatchSummaryView = {
+        batch_id,
+        state,
+        accepted_count: 1,
+        rejected_count: 0,
+        event_cursor,
+        output_root: outputSettings.output_root,
+        temp_root: outputSettings.temp_root,
+        mode: upscaleMode,
+        items: [{
+          input: singleFile.path,
+          job_id,
+          state,
+          error: null,
+          output_root: outputSettings.output_root,
+          temp_root: outputSettings.temp_root,
+        }],
+      }
+      setBatchesById((current) => ({ ...current, [batch_id]: placeholderBatch }))
+      setBatchOrder((current) => (current.includes(batch_id) ? current : [batch_id, ...current]))
+      setUpscaleIntakeMessage(`Job ${job_id} ${state}.`)
+      void refreshBatchAndJobs(apiV2Client, batch_id)
     } finally {
       upscaleSubmittingRef.current = false
+    }
+  }
+
+  async function controlBatch(batchId: string, action: 'pause' | 'resume' | 'stop') {
+    if (!apiV2Client) return
+    setControlBusy(batchId, true)
+    setUpscaleActionError(null)
+    try {
+      const result = action === 'pause'
+        ? await apiV2Client.pauseBatch(batchId)
+        : action === 'resume'
+          ? await apiV2Client.resumeBatch(batchId)
+          : await apiV2Client.stopBatch(batchId)
+      if (!result.ok) {
+        setUpscaleActionError(result.error)
+        return
+      }
+      if (apiV2ClientRef.current !== apiV2Client) return
+      setBatchesById((current) => ({
+        ...current,
+        [batchId]: mergeBatchSnapshot(current[batchId], result.data),
+      }))
+      void refreshBatchAndJobs(apiV2Client, batchId)
+    } finally {
+      setControlBusy(batchId, false)
+    }
+  }
+
+  async function controlJob(jobId: string, action: 'pause' | 'resume' | 'stop') {
+    if (!apiV2Client) return
+    const ownerBatchId = batchOrder.find((id) => batchesByIdRef.current[id]?.items.some((item) => item.job_id === jobId))
+    setControlBusy(jobId, true)
+    setUpscaleActionError(null)
+    try {
+      const result = action === 'pause'
+        ? await apiV2Client.pauseJob(jobId)
+        : action === 'resume'
+          ? await apiV2Client.resumeJob(jobId)
+          : await apiV2Client.stopJob(jobId)
+      if (!result.ok) {
+        setUpscaleActionError(result.error)
+        return
+      }
+      if (apiV2ClientRef.current !== apiV2Client) return
+      const targetBatchId = result.data.batch_id ?? ownerBatchId
+      if (!targetBatchId) return
+      setBatchesById((current) => {
+        const existing = current[targetBatchId]
+        if (!existing) return current
+        return { ...current, [targetBatchId]: mergeJobSnapshotIntoBatch(existing, result.data) }
+      })
+      void refreshBatchAndJobs(apiV2Client, targetBatchId)
+    } finally {
+      setControlBusy(jobId, false)
     }
   }
 
@@ -446,6 +693,10 @@ export default function App() {
           backendAvailability={apiV2Readiness.backendAvailability}
           preflightChecks={upscalePreflightChecks}
           submitError={upscaleSubmitError}
+          actionError={upscaleActionError}
+          batches={batches}
+          streamStatus={streamStatus}
+          pendingControlIds={pendingControlIds}
           onAddFiles={() => void addUpscaleFiles()}
           onAddFolder={() => void addUpscaleFolder()}
           onAddManualPath={addDraftSource}
@@ -453,6 +704,14 @@ export default function App() {
           onRecursiveChange={setRecursiveSources}
           onSubmitBatch={() => void submitUpscale('batch')}
           onSubmitSingle={() => void submitUpscale('single')}
+          onRefreshBatch={apiV2Client ? (batchId) => void refreshBatchAndJobs(apiV2Client, batchId) : undefined}
+          onPauseBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'pause') : undefined}
+          onResumeBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'resume') : undefined}
+          onStopBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'stop') : undefined}
+          onPauseItem={apiV2Client ? (jobId) => void controlJob(jobId, 'pause') : undefined}
+          onResumeItem={apiV2Client ? (jobId) => void controlJob(jobId, 'resume') : undefined}
+          onStopItem={apiV2Client ? (jobId) => void controlJob(jobId, 'stop') : undefined}
+          onOpenOutputFile={onOpenOutputFile}
         />
 
         <section className="status-panel" aria-labelledby="status-title">
@@ -604,12 +863,12 @@ function buildApiV2Readiness(
 }
 
 function restorationSettingsCheck(mode: UpscaleMode): PreflightCheck | null {
-  if (mode !== 'restore_then_upscale') return null
+  if (mode === 'upscale_only') return null
   return {
     id: 'restoration-settings',
     label: 'Restoration settings',
     status: 'blocked',
-    detail: 'Restore + upscale requires a valid API v2 restoration_settings payload, which this UI does not collect yet. Submission is blocked until restoration settings are available; switch to Standalone upscaling (upscale_only) to submit without restoration.',
+    detail: `${mode === 'restore_only' ? 'Restore-only' : 'Restore + upscale'} requires a valid API v2 restoration_settings payload, which this UI does not collect yet. Submission is blocked until restoration settings are available; switch to Standalone upscaling (upscale_only) to submit without restoration.`,
   }
 }
 

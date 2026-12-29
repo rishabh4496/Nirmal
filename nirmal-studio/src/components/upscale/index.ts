@@ -4,8 +4,11 @@ export { OutputPreflightPanel } from './OutputPreflightPanel';
 export type { OutputPreflightPanelProps } from './OutputPreflightPanel';
 export { BatchQueuePanel } from './BatchQueuePanel';
 export type { BatchQueuePanelProps } from './BatchQueuePanel';
+export { V2ProgressBar, ITEM_STATE_DISPLAY, STAGE_DISPLAY } from './V2ProgressBar';
+export type { V2ProgressBarProps } from './V2ProgressBar';
 export {
   PRESET_FAMILY_MAP,
+  STAGE_ORDER,
   createDefaultOutputSettings,
   createDefaultUpscaleSettings,
 } from './types';
@@ -19,23 +22,69 @@ export type {
   DetailSynthesis,
   DevicePolicy,
   DraftSourceItem,
+  JobPartState,
+  JobPartView,
+  JobStageView,
   ModelDescriptorView,
+  ObservedEta,
+  ObservedThroughput,
   OutputCodec,
   OutputContainer,
   OutputQuality,
   OutputSettings,
+  OutputVerificationCheck,
+  OutputVerificationView,
   OverwritePolicy,
+  PartVerificationSummary,
+  PartialOutputView,
   PreflightCheck,
+  ProgressMeasurement,
   QualityPreset,
   SegmentationEnabled,
   SegmentationSettings,
   SourceEntry,
   StageKey,
+  StageRunState,
+  StoppedJobSummary,
+  StreamStatusView,
   TargetPolicy,
+  TelemetrySample,
   TemporalStability,
+  ThroughputUnit,
   UpscaleFamily,
   UpscaleMode,
+  UpscaleProfileView,
   UpscaleProgressSnapshot,
   UpscaleScale,
   UpscaleSettings,
+  VerificationVerdict,
 } from './types';
+export {
+  API_V2_STREAM_CONTRACT_NAME,
+  API_V2_STREAM_CONTRACT_VERSION,
+  parseApiV2EventEnvelope,
+} from './v2StreamContract';
+export type {
+  ApiV2BatchEventsSubscriptionParams,
+  ApiV2EventEnvelope,
+  ApiV2EventsSubscriber,
+  ApiV2StreamEventType,
+  ApiV2StreamSubscription,
+  ApiV2SubscriptionState,
+} from './v2StreamContract';
+export {
+  applyApiV2EventToBatches,
+  batchHasActiveWork,
+  computeItemProgress,
+  createBatchViewFromCreateResponse,
+  mergeBatchSnapshot,
+  mergeJobSnapshotIntoBatch,
+} from './v2QueueState';
+export {
+  resolveAndValidatePartPath,
+  validateLocalOutputFilePath,
+  validateVerifiedPartialOutput,
+  validateVerifiedPartOutput,
+  verifyLocalOutputBeforeOpen,
+} from './outputPathValidation';
+export type { OutputPathValidationResult } from './outputPathValidation';

@@ -1,4 +1,4 @@
-export type UpscaleMode = 'upscale_only' | 'restore_then_upscale';
+export type UpscaleMode = 'restore_only' | 'upscale_only' | 'restore_then_upscale';
 export type UpscaleFamily = 'fast' | 'temporal' | 'generative';
 export type QualityPreset = 'fast' | 'balanced' | 'detail';
 export type UpscaleScale =
@@ -74,14 +74,189 @@ export type BatchItemState =
   | 'failed'
   | 'cancelled';
 
+export type StageKey = 'scan' | 'restore' | 'verify' | 'upscale' | 'assemble' | 'output_verify';
+
+export const STAGE_ORDER: readonly StageKey[] = [
+  'scan',
+  'restore',
+  'verify',
+  'upscale',
+  'assemble',
+  'output_verify',
+] as const;
+
+export type StageRunState = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'skipped';
+
+export type JobStageView = {
+  stage: StageKey;
+  attempt: number;
+  state: StageRunState;
+  at?: string | null;
+  finished_at?: string | null;
+  reason?: string | null;
+  error?: ApiV2Error | null;
+};
+
+export type JobPartState = 'queued' | 'processing' | 'finalizing' | 'ready' | 'partial_ready' | 'failed';
+
+export type VerificationVerdict = 'pass' | 'borderline' | 'fail';
+
+export type PartVerificationSummary = {
+  verdict: VerificationVerdict;
+  playable?: boolean;
+  frame_count?: number | null;
+  first_pts?: number | null;
+  last_pts?: number | null;
+  time_base_num?: number | null;
+  time_base_den?: number | null;
+};
+
+export type JobPartView = {
+  part_id: string;
+  job_id: string;
+  part_index: number;
+  start_frame: number;
+  end_frame: number;
+  first_pts: number;
+  last_pts: number;
+  time_base_num: number;
+  time_base_den: number;
+  engine_context_start?: number;
+  engine_context_end?: number;
+  state: JobPartState;
+  output_relpath: string;
+  sha256: string | null;
+  frame_count: number | null;
+  verification_result: PartVerificationSummary | null;
+  failure_details: ApiV2Error | null;
+  current_frame?: number | null;
+  progress?: number | null;
+};
+
+export type PartialOutputView = {
+  output_path: string;
+  included_part_ids: string[];
+  start_frame: number | null;
+  end_frame: number | null;
+  first_pts: number | null;
+  last_pts: number | null;
+  time_base_num: number | null;
+  time_base_den: number | null;
+  frame_count: number | null;
+  verified: boolean;
+  verification_verdict: VerificationVerdict | null;
+  playable: boolean | null;
+  source: 'event' | 'snapshot';
+};
+
+export type StoppedJobSummary = {
+  ready_part_ids: string[];
+  partial_ready_part_ids: string[];
+  partial_output_path: string | null;
+  resume_eligible: boolean;
+  assembly_error: ApiV2Error | null;
+  last_committed_frame: number | null;
+  last_committed_pts: number | null;
+  draining: boolean;
+  /** Server-reported value from `job.stopped`; displayed only when backed by known frame totals. */
+  server_completed_percent: number | null;
+};
+
+export type UpscaleProfileView = {
+  model_id: string | null;
+  vram_bytes: number | null;
+  ram_bytes: number | null;
+  elapsed_seconds: number | null;
+  selected_device: string | null;
+  device_rationale: string | null;
+};
+
+export type OutputVerificationCheck = {
+  name: string;
+  verdict: VerificationVerdict;
+  measured: number | string | boolean | null;
+  expected?: number | string | boolean | null;
+  detail?: string | null;
+};
+
+export type OutputVerificationView = {
+  verdict: VerificationVerdict;
+  checks: OutputVerificationCheck[];
+};
+
+export type ThroughputUnit = 'frames/s' | 'windows/s';
+
+export type TelemetrySample = {
+  timestampMs: number;
+  value: number;
+  unit: 'frames' | 'windows';
+  stage: StageKey | null;
+  modelId: string | null;
+};
+
+export type ObservedThroughput = {
+  value: number;
+  unit: ThroughputUnit;
+  sampleCount: number;
+  spanSeconds: number;
+};
+
+export type ObservedEta = {
+  seconds: number;
+  sampleCount: number;
+  spanSeconds: number;
+  basis: 'windows' | 'frames';
+};
+
+export type ProgressMeasurement = {
+  /** Real fraction in [0, 1] when a backend numerator and positive denominator exist; otherwise null. */
+  ratio: number | null;
+  label: string;
+  ariaValueNow?: number;
+  ariaValueMax?: number;
+  ariaValueText: string;
+  scope: 'windows' | 'frames' | 'parts' | 'unavailable';
+};
+
+/** Only real backend telemetry belongs here. No client-side percentages are inferred. */
+export type UpscaleProgressSnapshot = {
+  job_id?: string | null;
+  model_id?: string | null;
+  current_frame?: number | null;
+  current_window?: number | null;
+  completed_windows?: number | null;
+  total_windows?: number | null;
+  effective_resolution?: string | null;
+  effective_device?: string | null;
+};
+
 export type BatchItemView = {
   input: string;
   job_id: string | null;
   state: BatchItemState;
   error: ApiV2Error | null;
-  stage?: string | null;
+  stage?: StageKey | null;
+  stages?: JobStageView[];
   output_path?: string | null;
+  output_path_verified?: boolean;
+  output_root?: string | null;
+  temp_root?: string | null;
+  requested_action?: string | null;
+  resume_eligible?: boolean;
+  progress?: UpscaleProgressSnapshot | null;
+  profile?: UpscaleProfileView | null;
+  output_verification?: OutputVerificationView | null;
+  parts?: JobPartView[];
+  ready_part_paths?: string[];
+  partial_output?: PartialOutputView | null;
+  stopped_summary?: StoppedJobSummary | null;
+  total_frames_planned?: number | null;
+  frame_samples?: TelemetrySample[];
+  window_samples?: TelemetrySample[];
+  observed_throughput?: ObservedThroughput | null;
+  observed_eta?: ObservedEta | null;
   note?: string | null;
+  updated_at?: string | null;
 };
 
 export type BatchSummaryView = {
@@ -90,6 +265,11 @@ export type BatchSummaryView = {
   accepted_count: number;
   rejected_count: number;
   settings_revision?: number | null;
+  event_cursor?: number;
+  output_root?: string | null;
+  temp_root?: string | null;
+  mode?: UpscaleMode | null;
+  created_at?: string | null;
   items: BatchItemView[];
 };
 
@@ -126,17 +306,9 @@ export type BackendAvailability = {
   statusMessage: string;
 };
 
-export type StageKey = 'scan' | 'restore' | 'verify' | 'upscale' | 'output_verify' | 'assemble';
-
-/** Only real backend telemetry belongs here. No client-side percentages are inferred. */
-export type UpscaleProgressSnapshot = {
-  job_id?: string | null;
-  model_id?: string | null;
-  current_frame?: number | null;
-  completed_windows?: number | null;
-  total_windows?: number | null;
-  effective_resolution?: string | null;
-  effective_device?: string | null;
+export type StreamStatusView = {
+  state: 'unconfigured' | 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'polling' | 'error' | 'closed';
+  message: string;
 };
 
 export const PRESET_FAMILY_MAP: Record<QualityPreset, UpscaleFamily> = {
