@@ -30,7 +30,11 @@ const PACKAGED_ENV_DENYLIST: &[&str] = &[
     "NIRMAL_WEIGHTS_ROOTS",
     "PYTHONPATH",
     "PYTHONHOME",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "CONDA_DEFAULT_ENV",
 ];
+const PACKAGED_ENV_PREFIX_DENYLIST: &[&str] = &["UV_", "PYTHON", "PIP_", "PY_PYTHON", "CONDA_"];
 const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize)]
@@ -890,7 +894,9 @@ fn read_capped_output(mut reader: impl Read) -> Vec<u8> {
 fn configure_packaged_environment(command: &mut Command) {
     command
         .env_clear()
-        .envs(sanitized_packaged_environment(env::vars_os()));
+        .envs(sanitized_packaged_environment(env::vars_os()))
+        .env("UV_NO_CONFIG", "1")
+        .env("PYTHONNOUSERSITE", "1");
 }
 
 fn sanitized_packaged_environment(
@@ -903,10 +909,11 @@ fn sanitized_packaged_environment(
 }
 
 fn is_packaged_environment_denied(name: &OsStr) -> bool {
-    let name = name.to_string_lossy();
-    PACKAGED_ENV_DENYLIST
-        .iter()
-        .any(|denied| name.eq_ignore_ascii_case(denied))
+    let name = name.to_string_lossy().to_ascii_uppercase();
+    PACKAGED_ENV_DENYLIST.iter().any(|denied| name == *denied)
+        || PACKAGED_ENV_PREFIX_DENYLIST
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 fn configure_hidden_process(command: &mut Command) {
@@ -1009,10 +1016,11 @@ impl Drop for WindowsJob {
 #[cfg(test)]
 mod tests {
     use super::{
-        health_request, is_packaged_environment_denied, is_supported_python_version,
-        packaged_core_payload_hash, parse_ready, project_root, resolve_core_directory,
-        run_command_with_timeout, sanitized_packaged_environment, sha256_file,
-        verify_packaged_payload, CoreRuntime, PACKAGED_ENV_DENYLIST, WINDOWS_CREATE_NO_WINDOW,
+        configure_packaged_environment, health_request, is_packaged_environment_denied,
+        is_supported_python_version, packaged_core_payload_hash, parse_ready, project_root,
+        resolve_core_directory, run_command_with_timeout, sanitized_packaged_environment,
+        sha256_file, verify_packaged_payload, CoreRuntime, PACKAGED_ENV_DENYLIST,
+        PACKAGED_ENV_PREFIX_DENYLIST, WINDOWS_CREATE_NO_WINDOW,
     };
     use std::ffi::{OsStr, OsString};
     use std::fs;
@@ -1120,6 +1128,25 @@ mod tests {
             ),
             (OsString::from("PYTHONPATH"), OsString::from("other-path")),
             (OsString::from("PYTHONHOME"), OsString::from("other-home")),
+            (
+                OsString::from("PYTHONUSERBASE"),
+                OsString::from("other-userbase"),
+            ),
+            (
+                OsString::from("UV_INDEX_URL"),
+                OsString::from("https://example.invalid/simple"),
+            ),
+            (OsString::from("UV_NO_CONFIG"), OsString::from("0")),
+            (
+                OsString::from("PIP_INDEX_URL"),
+                OsString::from("https://example.invalid/simple"),
+            ),
+            (OsString::from("VIRTUAL_ENV"), OsString::from("other-venv")),
+            (
+                OsString::from("CONDA_PREFIX"),
+                OsString::from("other-conda"),
+            ),
+            (OsString::from("PY_PYTHON"), OsString::from("3.15")),
         ];
         let result = sanitized_packaged_environment(inputs);
         assert_eq!(
@@ -1136,10 +1163,40 @@ mod tests {
             "NIRMAL_WEIGHTS_ROOTS",
             "PYTHONPATH",
             "PYTHONHOME",
+            "PYTHONUSERBASE",
+            "UV_INDEX_URL",
+            "UV_NO_CONFIG",
+            "PIP_INDEX_URL",
+            "VIRTUAL_ENV",
+            "CONDA_PREFIX",
+            "PY_PYTHON",
         ] {
             assert!(is_packaged_environment_denied(OsStr::new(name)), "{name}");
-            assert!(PACKAGED_ENV_DENYLIST.iter().any(|denied| denied == &name));
+            assert!(
+                PACKAGED_ENV_DENYLIST
+                    .iter()
+                    .any(|denied| denied.eq_ignore_ascii_case(name))
+                    || PACKAGED_ENV_PREFIX_DENYLIST
+                        .iter()
+                        .any(|prefix| name.to_ascii_uppercase().starts_with(prefix))
+            );
         }
+    }
+
+    #[test]
+    fn packaged_child_environment_disables_user_uv_and_python_configuration() {
+        let mut command = Command::new("not-launched");
+        configure_packaged_environment(&mut command);
+        let variables: Vec<_> = command
+            .get_envs()
+            .filter_map(|(name, value)| value.map(|value| (name, value)))
+            .collect();
+        assert!(variables.iter().any(|(name, value)| {
+            *name == OsStr::new("UV_NO_CONFIG") && *value == OsStr::new("1")
+        }));
+        assert!(variables.iter().any(|(name, value)| {
+            *name == OsStr::new("PYTHONNOUSERSITE") && *value == OsStr::new("1")
+        }));
     }
 
     #[test]
