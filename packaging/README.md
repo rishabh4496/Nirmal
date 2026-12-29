@@ -110,8 +110,8 @@ powershell -ExecutionPolicy Bypass -File packaging\build_windows_check.ps1 -Taur
   - `nirmal-studio\src-tauri\target\release\nirmal-studio.exe` (`9,155,072` bytes, SHA-256 `c37e8b2d5e8f6026339b7c58554849219fd00d75b648316182f62361c9fbe162`)
   - Built via `nirmal-studio\node_modules\.bin\tauri.cmd build --ci --no-sign --no-bundle`. This is a **shell-only** executable; it contains no Tauri packaged core resource and is not an installer.
 - **Portable core source payload ZIP (no CUDA, no weights, no Python runtime):**
-  - `packaging\out\portable\nirmal-core-portable-0.1.0.zip` (`396,972` bytes, deterministic SHA-256 `55bc1796887c3811723d436d4d1756fea35a653e11ba0099cac0015413e77806`)
-  - Staged `70` files (`62` package files; deprecated `smoke_core.py` excluded) with `/` separators and fixed `2026-01-01T00:00:00` ZIP entry timestamps; verified identical SHA-256 across two consecutive runs and passed `validate_windows_assets.ps1` in both `core-stage` and `release` modes.
+  - The last inspected file at `packaging\out\portable\nirmal-core-portable-0.1.0.zip` was `425,171` bytes, SHA-256 `9d448c2035a58b6f739c69fbf965a75f927f546a1a48b98e20c99ed86e3c8bbc`, with 77 ZIP entries (72 under `nirmal-core/`). It is stale relative to current `main` and must be regenerated. The earlier `396,972`-byte hash is no longer the observed file.
+  - The last installer-stage manifest had 81 files total (76 under `nirmal-core/`); it predates later `main` changes and is not the final payload.
 - **Isolated bootstrap checks:**
   - `setup_core.ps1 -Installer uv -NoEditable -RunSmoke` from repo into temp venv: `15 passed, 0 failed` (`torch` and `tensorrt` confirmed absent).
   - Extracted `nirmal-core-portable-0.1.0.zip` bootstrap + `smoke_core_bootstrap.py --expect-core-only`: `15 passed, 0 failed`.
@@ -121,11 +121,18 @@ powershell -ExecutionPolicy Bypass -File packaging\build_windows_check.ps1 -Taur
 
 ### Windows installer status
 
-**No `.msi` installer, NSIS setup `.exe`, or signed release package has been produced yet.**
+An unsigned Nirmal Studio `0.1.0` NSIS setup and MSI were built with the staged core payload and passed `validate_windows_assets.ps1` in release mode. The Tauri CLI fetched the missing NSIS/WiX bundlers because the build used `-AllowBundlerDownload`.
+
+- `nirmal-studio/src-tauri/target/release/bundle/nsis/Nirmal Studio_0.1.0_x64-setup.exe` — 2,596,914 bytes; SHA-256 `b2f454ba2bf2e7ff93485f0f12d5a1a0a8969b0ab1711c2b9dbcbccb97f5a9b6`.
+- `nirmal-studio/src-tauri/target/release/bundle/msi/Nirmal Studio_0.1.0_x64_en-US.msi` — 3,706,880 bytes; SHA-256 `a97c7405b9b845ce301ee07396ffa0fed9a42a659ac2994a1ee9ccb398ce20c2`.
+
+These are unsigned build artifacts, not a clean-machine install or published release. The staged-core bootstrap script passed separately; an actual installed bundle still needs first-run and uninstall validation.
+
+An independent MSI payload audit matched all 81 staged files to its manifest and found no model weights, media, CUDA DLLs, or credential-pattern matches in the extracted payload. The MSI is per-machine and needs elevation; NSIS is per-user. The MSI's packaged executable differed in three `.rdata` bytes from the post-bundle target executable. These installer files were built from an older source revision and are stale; do not distribute them.
 
 ## Release blockers
 
-1. **Bundler prerequisites not preinstalled:** Global `cargo-tauri` is absent (only local `@tauri-apps/cli` 2.13.1 is installed), and neither NSIS (`makensis.exe`) nor WiX Toolset (`candle.exe` / `wix.exe`) is preinstalled locally.
+1. **Bundler provenance:** Global `cargo-tauri` is absent. The local `@tauri-apps/cli` 2.13.1 produced both bundles after fetching NSIS and WiX; repeat builds need network access unless those tools are installed or cached.
 2. **No code-signing certificate configured:** Builds run with `--no-sign`; signed release distribution requires a Windows code-signing certificate and configured signing environment.
 3. **Packaged first-run bootstrap needs a clean-machine check:** the Windows Tauri resource mapping and isolated uv bootstrap are implemented and exercised against a staged payload, but an actual NSIS/MSI install and first launch have not been verified on a clean machine.
 4. **Python and uv are external prerequisites:** the installer carries source and pinned dependency metadata, not a Python interpreter or model weights. First-run environment creation needs uv on PATH, 64-bit Python 3.12 (installed or obtainable by uv), and access to dependency indexes or an appropriate uv cache/index mirror.
