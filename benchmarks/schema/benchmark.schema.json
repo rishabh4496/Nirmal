@@ -14,7 +14,41 @@
     "nonEmptyString": {
       "type": "string",
       "minLength": 1,
-      "pattern": "^(?!(?:[tT][bB][dD]|[tT][oO][dD][oO]|[pP][lL][aA][cC][eE][hH][oO][lL][dD][eE][rR]|[fF][aA][kK][eE]|[eE][xX][aA][mM][pP][lL][eE]|your_value|changeme|[uU][nN][kK][nN][oO][wW][nN]|[nN]/?[aA])$).+"
+      "pattern": "^(?![\\u0009-\\u000D\\u001C-\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$)(?![\\u0009-\\u000D\\u001C-\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*(?:[tT][bB][dD]|[tT][oO][dD][oO]|[pP][lL][aA][cC][eE][hH][oO][lL][dD][eE][rR]|[fF][aA][kK\\u212A][eE]|[eE][xX][aA][mM][pP][lL][eE]|[yY][oO][uU][rR]_[vV][aA][lL][uU][eE]|[cC][hH][aA][nN][gG][eE][mM][eE]|[uU][nN][kK\\u212A][nN][oO][wW][nN]|[nN]/?[aA])[\\u0009-\\u000D\\u001C-\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$)[\\s\\S]+$",
+      "$comment": "Matches benchmark_schema._require_nonempty_str: Python str.strip whitespace and casefolded placeholder values."
+    },
+    "settingsString": {
+      "type": "string",
+      "not": {
+        "pattern": "^[\\u0009-\\u000D\\u001C-\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*(?:[tT][bB][dD]|[tT][oO][dD][oO]|[pP][lL][aA][cC][eE][hH][oO][lL][dD][eE][rR]|[fF][aA][kK\\u212A][eE]|[eE][xX][aA][mM][pP][lL][eE]|[yY][oO][uU][rR]_[vV][aA][lL][uU][eE]|[cC][hH][aA][nN][gG][eE][mM][eE]|[uU][nN][kK\\u212A][nN][oO][wW][nN]|[nN]/?[aA])[\\u0009-\\u000D\\u001C-\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$"
+      },
+      "$comment": "Matches benchmark_schema._validate_json_value: Python str.strip whitespace and casefolded placeholder values (empty and whitespace-only strings are allowed in settings)."
+    },
+    "settingsValue": {
+      "anyOf": [
+        {
+          "type": [
+            "null",
+            "boolean",
+            "number"
+          ]
+        },
+        {
+          "$ref": "#/$defs/settingsString"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/settingsValue"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/settingsValue"
+          }
+        }
+      ]
     },
     "sha256": {
       "type": "string",
@@ -1157,7 +1191,10 @@
                 }
               },
               "settings": {
-                "type": "object"
+                "type": "object",
+                "additionalProperties": {
+                  "$ref": "#/$defs/settingsValue"
+                }
               },
               "timing": {
                 "$ref": "#/$defs/timing"
@@ -1346,6 +1383,235 @@
               "required": [
                 "status"
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "case_id": {
+                "enum": [
+                  "nirmal.stage1.scan.representative",
+                  "nirmal.stage1.scan.sparse-70-clean",
+                  "nirmal.stage1.scan.prior-demosaiced-rescue"
+                ]
+              }
+            },
+            "required": [
+              "case_id"
+            ]
+          },
+          "then": {
+            "properties": {
+              "stage": {
+                "const": "stage1_scan"
+              },
+              "application": {
+                "const": "nirmal"
+              },
+              "execution_state": {
+                "const": "gated"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "case_id": {
+                "const": "nirmal.stage1.scan.ts-zero-frames"
+              }
+            },
+            "required": [
+              "case_id"
+            ]
+          },
+          "then": {
+            "properties": {
+              "stage": {
+                "const": "stage1_scan"
+              },
+              "application": {
+                "const": "nirmal"
+              },
+              "execution_state": {
+                "const": "skipped"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "case_id": {
+                "const": "nirmal.stage2.restore.representative"
+              }
+            },
+            "required": [
+              "case_id"
+            ]
+          },
+          "then": {
+            "properties": {
+              "stage": {
+                "const": "stage2_restore"
+              },
+              "application": {
+                "const": "nirmal"
+              },
+              "execution_state": {
+                "const": "gated"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "case_id": {
+                "const": "nirmal.stage3.verify.representative"
+              }
+            },
+            "required": [
+              "case_id"
+            ]
+          },
+          "then": {
+            "properties": {
+              "stage": {
+                "const": "stage3_verify"
+              },
+              "application": {
+                "const": "nirmal"
+              },
+              "execution_state": {
+                "const": "gated"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "case_id": {
+                "const": "nirmal.stage4.assemble.representative"
+              }
+            },
+            "required": [
+              "case_id"
+            ]
+          },
+          "then": {
+            "properties": {
+              "stage": {
+                "const": "stage4_assemble"
+              },
+              "application": {
+                "const": "nirmal"
+              },
+              "execution_state": {
+                "const": "gated"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "case_id": {
+                "const": "nirmal.upscale.representative"
+              }
+            },
+            "required": [
+              "case_id"
+            ]
+          },
+          "then": {
+            "properties": {
+              "stage": {
+                "const": "upscale"
+              },
+              "application": {
+                "const": "nirmal"
+              },
+              "execution_state": {
+                "const": "gated"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "case_id": {
+                "const": "nirmal.end-to-end.representative"
+              }
+            },
+            "required": [
+              "case_id"
+            ]
+          },
+          "then": {
+            "properties": {
+              "stage": {
+                "const": "end_to_end"
+              },
+              "application": {
+                "const": "nirmal"
+              },
+              "execution_state": {
+                "const": "gated"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "case_id": {
+                "const": "kukkiri.end-to-end.representative"
+              }
+            },
+            "required": [
+              "case_id"
+            ]
+          },
+          "then": {
+            "properties": {
+              "stage": {
+                "const": "end_to_end"
+              },
+              "application": {
+                "const": "kukkiri"
+              },
+              "execution_state": {
+                "const": "gated"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "case_id": {
+                "const": "comparison.nirmal-vs-kukkiri.representative"
+              }
+            },
+            "required": [
+              "case_id"
+            ]
+          },
+          "then": {
+            "properties": {
+              "stage": {
+                "const": "end_to_end"
+              },
+              "application": {
+                "const": "comparison"
+              },
+              "execution_state": {
+                "const": "gated"
+              }
             }
           }
         },

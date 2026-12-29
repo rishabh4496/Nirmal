@@ -50,6 +50,6 @@ provenance contract exists.
 
 `--validate-only record.json` runs strict Python schema validation. `validate --verify-artifacts record.json` also checks that each artifact still exists and matches the recorded size and SHA-256. The JSON Schema is at `benchmarks/schema/benchmark.schema.json` and its structure is checked against the Python validator in unit tests.
 
-`compare --nirmal ... --kukkiri ...` produces a comparison only when both inputs are measured records for the same stage, identical input hashes, settings, and hardware. The case plan remains gated until real runs exist.
+`compare --nirmal ... --kukkiri ...` produces a comparison only when both inputs are measured records for the same stage, identical input hashes, settings, hardware (including RAM total and GPU probe details), and `frames.source_frames`. The case plan remains gated until real runs exist.
 
 `run_stage1_scan.py` remains the direct Stage 1 scanner entry point. Neither CLI chooses a fixed output or temp directory; provide locations outside source media and read-only model roots. Keep generated media, weights, result files, and temporary data outside the repository.

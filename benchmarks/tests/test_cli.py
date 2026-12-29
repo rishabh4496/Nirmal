@@ -489,7 +489,10 @@ def test_comparison_requires_matching_measured_records(
     ]) == 0
     markdown = capsys.readouterr().out
     assert "# Measured benchmark comparison" in markdown
-    assert "Both records are measured" in markdown
+    assert (
+        "Both records passed harness validation and use matching input hashes, "
+        "settings, hardware, and source frame counts."
+    ) in markdown
     assert "Fixture SHA-256" in markdown
 
     plan_path = tmp_path / "plan.json"
