@@ -534,7 +534,7 @@ class JobStore:
 
     @staticmethod
     def _v2_counts(manifest: list[dict[str, Any]]) -> dict[str, int]:
-        counts = {key: 0 for key in ("queued", "active", "completed", "failed", "cancelled", "rejected")}
+        counts = {key: 0 for key in ("queued", "active", "completed", "failed", "cancelled", "rejected", "skipped")}
         for item in manifest:
             state = str(item.get("state", "rejected"))
             if state == "paused":
@@ -573,7 +573,7 @@ class JobStore:
         expansion = {"recursive": bool(request.get("recursive", False)), "excluded": list(excluded or [])}
         prepared_items = [dict(item) for item in manifest]
         frozen_manifest = [
-            {key: item.get(key) for key in ("input", "size_bytes", "mtime_ns", "state", "job_id", "error")}
+            {key: item.get(key) for key in ("input", "size_bytes", "mtime_ns", "state", "job_id", "error", "reason")}
             for item in prepared_items
         ]
         counts = self._v2_counts(frozen_manifest)
@@ -599,6 +599,8 @@ class JobStore:
                     "input_identity": {"size_bytes": item.get("size_bytes"), "mtime_ns": item.get("mtime_ns")},
                     "probe": item.get("probe"),
                     "overwrite_existing": bool(item.get("overwrite_existing", False)),
+                    # "generate" or "preserve_existing" for subtitle modes; None otherwise.
+                    "subtitle_action": item.get("subtitle_action"),
                 }
                 output_path = str(item["output_path"])
                 plan = _segment_plan(item.get("probe"), segmentation)

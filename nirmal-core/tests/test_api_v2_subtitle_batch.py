@@ -3,7 +3,8 @@
 NIR-013 (the offline subtitle engine) is not present in this build. Tests that run
 without it prove fail-closed behavior. Tests that need an "available" engine stub
 ``engine_status`` only to exercise the route contract; they never run ASR and never
-claim the engine is ready.
+claim the engine is ready. Restoration and upscale readiness are stubbed the same way
+only where a test is about the subtitle contract, never to claim inference works.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import importlib.util
 import shutil
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +24,7 @@ import nirmal.api.app as api_app
 import nirmal.upscale as upscale_api
 from nirmal.api.app import create_app
 from nirmal.core import JobStore
+from nirmal.core.models_v2 import RestorationSettings
 
 TOKEN = "subtitle-batch-test-token"
 NIR_013_PRESENT = importlib.util.find_spec("nirmal.subtitles") is not None
@@ -72,6 +75,27 @@ def _write_clip(path: Path, tmp_path: Path, *, audio: bool, existing_subtitle: b
     subprocess.run([*args, *maps, *codecs, str(path)], check=True, capture_output=True, text=True, timeout=60)
 
 
+def _write_mov_text_clip(path: Path, tmp_path: Path, *, audio: bool) -> None:
+    """MP4 source whose existing subtitle track is mov_text, the only track MP4 can hold."""
+    subtitle = tmp_path / f"{path.stem}-mov.srt"
+    subtitle.write_text("1\n00:00:00,100 --> 00:00:00,500\nMov text track\n", encoding="utf-8")
+    args = [_ffmpeg(), "-hide_banner", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10:duration=1"]
+    maps = ["-map", "0:v:0"]
+    codecs = [
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+    ]
+    if audio:
+        args.extend(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1"])
+        maps.extend(["-map", "1:a:0"])
+        codecs.extend(["-c:a", "aac"])
+    args.extend(["-i", str(subtitle)])
+    maps.extend(["-map", f"{2 if audio else 1}:s:0"])
+    codecs.extend(["-c:s", "mov_text", "-metadata:s:s:0", "language=jpn"])
+    args.extend(["-vf", "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"])
+    subprocess.run([*args, *maps, *codecs, str(path)], check=True, capture_output=True, text=True, timeout=60)
+
+
 def _output(tmp_path: Path, name: str) -> dict:
     return {
         "output_root": str(tmp_path / name),
@@ -98,6 +122,36 @@ def _subtitle_body(source: Path, tmp_path: Path, *, subtitle: dict | None = None
     }
 
 
+def _combined_body(source: Path, tmp_path: Path, *, output_name: str = "combined-out", container: str = "auto") -> dict:
+    output = _output(tmp_path, output_name)
+    output["container"] = container
+    return {
+        "sources": [{"kind": "file", "path": str(source)}],
+        "recursive": False,
+        "on_error": "continue",
+        "mode": "restore_then_upscale_and_subtitle",
+        "profile_id": None,
+        "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+        "upscale": _upscale_settings(),
+        "subtitle": {"checkpoint": "medium", "device": "auto"},
+        "output": output,
+    }
+
+
+def _upscale_settings() -> dict:
+    return {
+        "family": "fast",
+        "model_id": "route-test-model",
+        "scale": {"kind": "target", "width": 192, "height": 128},
+        "temporal_stability": "off",
+        "detail_synthesis": "balanced",
+        "device_policy": "auto",
+        "device_ids": [],
+        "tile_size": None,
+        "tile_overlap": None,
+    }
+
+
 def _fake_engine_available(monkeypatch) -> None:
     """Route-contract fixture only: reports the engine as available. Runs no ASR."""
     monkeypatch.setattr(
@@ -105,6 +159,12 @@ def _fake_engine_available(monkeypatch) -> None:
         "_subtitle_engine_status",
         lambda _settings: SimpleNamespace(available=True, reason_code="ready"),
     )
+
+
+def _route_fixtures_for_combined(monkeypatch) -> None:
+    """Route-contract fixture: restoration and upscale readiness are stubbed so only the subtitle contract decides."""
+    monkeypatch.setattr(api_app, "_restoration_engine_reason", lambda _settings: None)
+    monkeypatch.setattr(api_app, "_validate_upscale_engine", lambda _settings, _provider: upscale_api)
 
 
 def _app(store: JobStore, *, port: int, executor=None, selectable: bool = True, **extra):
@@ -124,6 +184,15 @@ def _app(store: JobStore, *, port: int, executor=None, selectable: bool = True, 
 def _count(db_path: Path, table: str) -> int:
     with sqlite3.connect(db_path) as connection:
         return int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+
+def _combined_app(store: JobStore, executor: _RecordingExecutor, port: int):
+    return _app(
+        store,
+        port=port,
+        executor=executor,
+        engine_status_provider=lambda _model_id: SimpleNamespace(state="available", available=True, reason_code="ready"),
+    )
 
 
 @pytest.mark.skipif(NIR_013_PRESENT, reason="NIR-013 is installed; the absent-engine path is not applicable")
@@ -193,9 +262,9 @@ def test_engine_status_exception_fails_closed_without_leaking_detail(tmp_path: P
 
 
 def test_subtitle_only_batch_persists_frozen_settings_with_fixture_engine(tmp_path: Path, monkeypatch) -> None:
-    # Source already has a subtitle stream: output is MKV and generation would be skipped by the engine.
+    # Source without subtitle streams: subtitle_only generates one English track into MP4.
     source = tmp_path / "source.mkv"
-    _write_clip(source, tmp_path, audio=True, existing_subtitle=True)
+    _write_clip(source, tmp_path, audio=True)
     _fake_engine_available(monkeypatch)
     store = JobStore(tmp_path / "subtitle-api.sqlite3")
     executor = _RecordingExecutor()
@@ -215,11 +284,68 @@ def test_subtitle_only_batch_persists_frozen_settings_with_fixture_engine(tmp_pa
         assert batch["settings"]["mode"] == "subtitle_only"
         assert batch["settings"]["subtitle"] == {"checkpoint": "tiny", "device": "cpu"}
         assert job["request"]["subtitle"] == {"checkpoint": "tiny", "device": "cpu"}
+        assert job["request"]["subtitle_action"] == "generate"
         assert job["request"]["upscale"] is None
         assert job["request"]["restoration_settings"] is None
-        assert Path(job["output_path"]).name == "source.subtitled.mkv"
+        assert Path(job["output_path"]).name == "source.subtitled.mp4"
         assert executor.submitted[0][0] == item["job_id"]
         assert executor.submitted[0][1]["request"]["mode"] == "subtitle_only"
+
+
+def test_subtitle_only_source_with_existing_subtitles_is_an_explicit_skip(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "already-subtitled.mkv"
+    _write_clip(source, tmp_path, audio=True, existing_subtitle=True)
+    _fake_engine_available(monkeypatch)
+    store = JobStore(tmp_path / "skip.sqlite3")
+    executor = _RecordingExecutor()
+    app = _app(store, port=45135, executor=executor)
+    with TestClient(app, base_url="http://127.0.0.1:45135") as client:
+        response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_subtitle_body(source, tmp_path),
+        )
+    assert response.status_code == 202, response.text
+    payload = response.json()
+    item = payload["items"][0]
+    assert item["state"] == "skipped"
+    assert item["job_id"] is None
+    assert item["error"] is None
+    assert item["reason"] == "subtitle_stream_present"
+    assert payload["accepted_count"] == 0
+    assert payload["rejected_count"] == 0
+    assert payload["skipped_count"] == 1
+    # The batch is recorded as a no-op: no job, no hand-off, and no output file.
+    assert _count(store.db_path, "v2_batches") == 1
+    assert _count(store.db_path, "v2_jobs") == 0
+    assert executor.submitted == []
+    assert not (tmp_path / "out").exists()
+
+
+def test_subtitle_job_route_reports_existing_subtitles_as_skipped_without_a_job(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "single-subtitled.mkv"
+    _write_clip(source, tmp_path, audio=True, existing_subtitle=True)
+    _fake_engine_available(monkeypatch)
+    store = JobStore(tmp_path / "skip-job-route.sqlite3")
+    executor = _RecordingExecutor()
+    app = _app(store, port=45136, executor=executor)
+    body = {
+        "source": {"kind": "file", "path": str(source)},
+        "restoration_settings": None,
+        "upscale": None,
+        "subtitle": {"checkpoint": "tiny", "device": "cpu"},
+        "output": _output(tmp_path, "skip-job-out"),
+        "mode": "subtitle_only",
+    }
+    with TestClient(app, base_url="http://127.0.0.1:45136") as client:
+        response = client.post("/api/v2/jobs", headers={"Authorization": f"Bearer {TOKEN}"}, json=body)
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "subtitle_already_present"
+    assert error["details"] == {"reason_code": "subtitle_stream_present"}
+    assert _count(store.db_path, "v2_jobs") == 0
+    assert executor.submitted == []
+    assert not (tmp_path / "skip-job-out").exists()
 
 
 def test_subtitle_job_route_carries_subtitle_settings(tmp_path: Path, monkeypatch) -> None:
@@ -272,38 +398,11 @@ def test_combined_batch_persists_frozen_settings_with_fixture_engine(tmp_path: P
     _fake_engine_available(monkeypatch)
     # The shipped registry has no selectable inference model; this route fixture only
     # checks request persistence and executor hand-off. Real mux is in test_muxer_subtitles.py.
-    model_id = "route-test-model"
-    monkeypatch.setattr(api_app, "_validate_upscale_engine", lambda _settings, _provider: upscale_api)
-    upscale = {
-        "family": "fast",
-        "model_id": model_id,
-        "scale": {"kind": "target", "width": 192, "height": 128},
-        "temporal_stability": "off",
-        "detail_synthesis": "balanced",
-        "device_policy": "auto",
-        "device_ids": [],
-        "tile_size": None,
-        "tile_overlap": None,
-    }
+    _route_fixtures_for_combined(monkeypatch)
     store = JobStore(tmp_path / "combined-subtitle-api.sqlite3")
     executor = _RecordingExecutor()
-    app = _app(
-        store,
-        port=45129,
-        executor=executor,
-        engine_status_provider=lambda _model_id: SimpleNamespace(state="available", available=True, reason_code="ready"),
-    )
-    body = {
-        "sources": [{"kind": "file", "path": str(source)}],
-        "recursive": False,
-        "on_error": "continue",
-        "mode": "restore_then_upscale_and_subtitle",
-        "profile_id": None,
-        "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
-        "upscale": upscale,
-        "subtitle": {"checkpoint": "medium", "device": "auto"},
-        "output": _output(tmp_path, "combined-out"),
-    }
+    app = _combined_app(store, executor, port=45129)
+    body = _combined_body(source, tmp_path)
     with TestClient(app, base_url="http://127.0.0.1:45129") as client:
         response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=body)
         assert response.status_code == 202, response.text
@@ -314,7 +413,135 @@ def test_combined_batch_persists_frozen_settings_with_fixture_engine(tmp_path: P
         assert batch["settings"]["mode"] == "restore_then_upscale_and_subtitle"
         assert batch["settings"]["subtitle"] == {"checkpoint": "medium", "device": "auto"}
         assert job["request"]["restoration_settings"]["model_id"] == "kiyo-ltx-v1.2"
-        assert job["request"]["upscale"]["model_id"] == model_id
+        assert job["request"]["upscale"]["model_id"] == "route-test-model"
         assert job["request"]["subtitle"] == {"checkpoint": "medium", "device": "auto"}
+        assert job["request"]["subtitle_action"] == "generate"
         assert Path(job["output_path"]).name == "combined-source.restored-upscaled-subtitled.mp4"
         assert executor.submitted[0][1]["request"]["mode"] == "restore_then_upscale_and_subtitle"
+
+
+def test_combined_mode_fails_closed_when_restoration_engine_is_unavailable(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "no-restore.mkv"
+    _write_clip(source, tmp_path, audio=True)
+    _fake_engine_available(monkeypatch)
+    # No LTX worker interpreter and no weights root: the restoration engine is not available.
+    monkeypatch.delenv("NIRMAL_LTX_WORKER_PYTHON", raising=False)
+    monkeypatch.delenv("KUKKIRI_WEIGHTS_ROOT", raising=False)
+    monkeypatch.delenv("NIRMAL_WEIGHTS_ROOTS", raising=False)
+    store = JobStore(tmp_path / "no-restore.sqlite3")
+    executor = _RecordingExecutor()
+    # Upscale is deliberately not stubbed: the restoration gate must decide before it runs.
+    app = _app(store, port=45137, executor=executor)
+    with TestClient(app, base_url="http://127.0.0.1:45137") as client:
+        response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_combined_body(source, tmp_path, output_name="no-restore-out"),
+        )
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert error["code"] == "engine_not_available"
+    assert error["details"] == {"model_id": "kiyo-ltx-v1.2", "reason_code": "worker_disabled"}
+    assert executor.submitted == []
+    assert _count(store.db_path, "v2_batches") == 0
+    assert _count(store.db_path, "v2_jobs") == 0
+    assert not (tmp_path / "no-restore-out").exists()
+
+
+def test_restoration_readiness_reports_missing_weights_without_running_inference(tmp_path: Path, monkeypatch) -> None:
+    weights = tmp_path / "empty-weights"
+    weights.mkdir()
+    monkeypatch.setenv("NIRMAL_LTX_WORKER_PYTHON", sys.executable)
+    monkeypatch.setenv("NIRMAL_WEIGHTS_ROOTS", str(weights))
+    monkeypatch.delenv("KUKKIRI_WEIGHTS_ROOT", raising=False)
+    # Read-only readiness: the worker interpreter is configured, but the pinned weights are absent.
+    assert api_app._restoration_engine_reason(RestorationSettings()) == "weights_unavailable"
+
+
+def test_combined_mode_preserves_existing_mov_text_track_and_skips_generation(tmp_path: Path, monkeypatch) -> None:
+    # Silent source: skipping generation means no audio is required.
+    source = tmp_path / "combined-mov.mp4"
+    _write_mov_text_clip(source, tmp_path, audio=False)
+    _fake_engine_available(monkeypatch)
+    _route_fixtures_for_combined(monkeypatch)
+    store = JobStore(tmp_path / "combined-preserve.sqlite3")
+    executor = _RecordingExecutor()
+    app = _combined_app(store, executor, port=45138)
+    with TestClient(app, base_url="http://127.0.0.1:45138") as client:
+        response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=_combined_body(source, tmp_path))
+        assert response.status_code == 202, response.text
+        item = response.json()["items"][0]
+        assert item["state"] == "queued"
+        job = store.get_v2_job(item["job_id"])
+    assert job["request"]["subtitle_action"] == "preserve_existing"
+    # auto selects MP4 because mov_text is the MP4-safe track; no new subtitle is generated.
+    assert Path(job["output_path"]).name == "combined-mov.restored-upscaled-subtitled.mp4"
+
+
+def test_combined_mode_auto_keeps_srt_source_in_mkv(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "combined-srt.mkv"
+    _write_clip(source, tmp_path, audio=True, existing_subtitle=True)
+    _fake_engine_available(monkeypatch)
+    _route_fixtures_for_combined(monkeypatch)
+    store = JobStore(tmp_path / "combined-srt.sqlite3")
+    executor = _RecordingExecutor()
+    app = _combined_app(store, executor, port=45139)
+    with TestClient(app, base_url="http://127.0.0.1:45139") as client:
+        response = client.post("/api/v2/batches", headers={"Authorization": f"Bearer {TOKEN}"}, json=_combined_body(source, tmp_path))
+        assert response.status_code == 202, response.text
+        item = response.json()["items"][0]
+        assert item["state"] == "queued"
+        job = store.get_v2_job(item["job_id"])
+    assert job["request"]["subtitle_action"] == "preserve_existing"
+    assert Path(job["output_path"]).name == "combined-srt.restored-upscaled-subtitled.mkv"
+
+
+def test_combined_mode_rejects_existing_track_that_the_requested_container_cannot_hold(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "explicit-mp4.mkv"
+    _write_clip(source, tmp_path, audio=True, existing_subtitle=True)  # SubRip cannot be stream-copied into MP4
+    _fake_engine_available(monkeypatch)
+    _route_fixtures_for_combined(monkeypatch)
+    store = JobStore(tmp_path / "incompatible-batch.sqlite3")
+    executor = _RecordingExecutor()
+    app = _combined_app(store, executor, port=45140)
+    with TestClient(app, base_url="http://127.0.0.1:45140") as client:
+        response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_combined_body(source, tmp_path, output_name="incompatible-out", container="mp4"),
+        )
+    assert response.status_code == 202, response.text
+    payload = response.json()
+    item = payload["items"][0]
+    assert item["state"] == "rejected"
+    assert item["job_id"] is None
+    assert item["error"]["code"] == "subtitle_container_incompatible"
+    assert item["error"]["details"] == {"reason_code": "subtitle_container_incompatible", "codecs": ["subrip"], "container": "mp4"}
+    assert payload["accepted_count"] == 0
+    assert payload["rejected_count"] == 1
+    assert _count(store.db_path, "v2_jobs") == 0
+    assert executor.submitted == []
+
+
+def test_combined_job_route_turns_container_incompatibility_into_a_422(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "job-incompatible.mkv"
+    _write_clip(source, tmp_path, audio=True, existing_subtitle=True)
+    _fake_engine_available(monkeypatch)
+    _route_fixtures_for_combined(monkeypatch)
+    store = JobStore(tmp_path / "incompatible-job.sqlite3")
+    executor = _RecordingExecutor()
+    app = _combined_app(store, executor, port=45141)
+    body = {
+        "source": {"kind": "file", "path": str(source)},
+        "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+        "upscale": _upscale_settings(),
+        "subtitle": {"checkpoint": "medium", "device": "auto"},
+        "output": {**_output(tmp_path, "job-incompatible-out"), "container": "mp4"},
+        "mode": "restore_then_upscale_and_subtitle",
+    }
+    with TestClient(app, base_url="http://127.0.0.1:45141") as client:
+        response = client.post("/api/v2/jobs", headers={"Authorization": f"Bearer {TOKEN}"}, json=body)
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "subtitle_container_incompatible"
+    assert _count(store.db_path, "v2_jobs") == 0
+    assert executor.submitted == []
