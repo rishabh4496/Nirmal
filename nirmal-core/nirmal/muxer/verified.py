@@ -19,7 +19,7 @@ Limits of this gate:
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import re
 from pathlib import Path
@@ -102,6 +102,7 @@ def require_verified_assembly(
     verification: VerificationResult | Sequence[VerificationResult] | None,
     *,
     source_sha256: str,
+    expected_replacement_sha256: Mapping[int, str] | None = None,
 ) -> None:
     """Raise ``VerifiedAssemblyRejectedError`` unless ``verification`` authorizes ``replacements``.
 
@@ -128,6 +129,38 @@ def require_verified_assembly(
             "verification_coverage_mismatch",
             "verified absolute frame ranges do not exactly match replacement frame indices",
         )
+    if expected_replacement_sha256 is not None:
+        if not isinstance(expected_replacement_sha256, Mapping):
+            raise _reject("replacement_content_mismatch", "replacement frame digest checkpoint is malformed")
+        checkpoint_indices: list[int] = []
+        for frame_index, expected_digest in expected_replacement_sha256.items():
+            if (
+                isinstance(frame_index, bool)
+                or not isinstance(frame_index, int)
+                or frame_index < 0
+                or not isinstance(expected_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+            ):
+                raise _reject("replacement_content_mismatch", "replacement frame digest checkpoint is malformed")
+            checkpoint_indices.append(frame_index)
+        if sorted(checkpoint_indices) != list(indices) or len(checkpoint_indices) != len(set(checkpoint_indices)):
+            raise _reject(
+                "replacement_content_mismatch",
+                "replacement frame digest checkpoint does not exactly match verified frame coverage",
+            )
+        for frame_index, expected_digest in expected_replacement_sha256.items():
+            try:
+                actual_digest = replacements.frame_sha256(frame_index)
+            except Exception as exc:
+                raise _reject(
+                    "replacement_content_mismatch",
+                    f"replacement frame {frame_index} could not be validated against Stage 3",
+                ) from exc
+            if actual_digest != expected_digest:
+                raise _reject(
+                    "replacement_content_mismatch",
+                    f"replacement frame {frame_index} changed after Stage 3 verification",
+                )
 
 
 def assemble_verified_output(
@@ -138,6 +171,7 @@ def assemble_verified_output(
     *,
     source_sha256: str,
     config: FrameMuxConfig,
+    expected_replacement_sha256: Mapping[int, str] | None = None,
     cancel_event: threading.Event | None = None,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
@@ -148,7 +182,12 @@ def assemble_verified_output(
     to ``mux_video_with_replacements``, so ``config`` (overwrite, expected clean ranges,
     audio/subtitle/metadata options) and cancellation behave exactly as documented there.
     """
-    require_verified_assembly(replacements, verification, source_sha256=source_sha256)
+    require_verified_assembly(
+        replacements,
+        verification,
+        source_sha256=source_sha256,
+        expected_replacement_sha256=expected_replacement_sha256,
+    )
     source = Path(source_path).resolve(strict=True)
     digest = hashlib.sha256()
     with source.open("rb") as handle:

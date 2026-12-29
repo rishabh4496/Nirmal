@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -105,6 +106,27 @@ def _request(files: list[Path], output_root: Path, upscale: dict) -> dict:
         "profile_id": None,
         "restoration_settings": None,
         "upscale": upscale,
+        "output": {
+            "output_root": str(output_root),
+            "temp_root": None,
+            "container": "auto",
+            "codec": "h264",
+            "quality": "same_as_source",
+            "overwrite": "reject",
+            "color_policy": "sdr_bt709_only",
+        },
+    }
+
+
+def _restore_only_request(sources: list[dict], output_root: Path) -> dict:
+    return {
+        "sources": sources,
+        "recursive": False,
+        "on_error": "continue",
+        "mode": "restore_only",
+        "profile_id": None,
+        "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+        "upscale": None,
         "output": {
             "output_root": str(output_root),
             "temp_root": None,
@@ -314,6 +336,120 @@ def test_batch_is_not_accepted_without_a_connected_processing_worker(tmp_path):
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "workers_not_ready"
         assert store._require_connection().execute("SELECT COUNT(*) FROM v2_batches").fetchone()[0] == 0
+        assert store._require_connection().execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 0
+    store.close()
+
+
+def test_restore_only_job_with_omitted_ltx_fields_reaches_workers_not_ready(tmp_path):
+    source = tmp_path / "clean.mkv"
+    _write_clip(source, primaries=ColorPrimaries.BT709, transfer=ColorTrc.BT709, matrix=Colorspace.ITU709)
+    store = JobStore(tmp_path / "restore-only-worker.sqlite3")
+    app = create_app(store=store, session_token=TOKEN, bound_port=45127, session_id="session", on_shutdown=lambda: None)
+    with TestClient(app, base_url="http://127.0.0.1:45127") as client:
+        health = client.get("/api/v2/health", headers={"Authorization": f"Bearer {TOKEN}"})
+        assert health.json()["processing_workers_ready"] is False
+        response = client.post(
+            "/api/v2/jobs",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={
+                "source": {"kind": "file", "path": str(source)},
+                "mode": "restore_only",
+                "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+                "upscale": None,
+                "output": {
+                    "output_root": str(tmp_path / "out"),
+                    "temp_root": None,
+                    "container": "auto",
+                    "codec": "h264",
+                    "quality": "same_as_source",
+                    "overwrite": "reject",
+                    "color_policy": "sdr_bt709_only",
+                },
+            },
+        )
+        assert response.status_code == 503, response.text
+        assert response.json()["error"]["code"] == "workers_not_ready"
+        assert store._require_connection().execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 0
+    store.close()
+
+
+def test_v2_manifest_rejects_file_and_directory_sources_under_a_parent_symlink(tmp_path):
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked-parent"
+    try:
+        linked_parent.symlink_to(real_parent, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"directory symlinks are unavailable on this host: {exc}")
+    source = real_parent / "clean.mkv"
+    _write_clip(source, primaries=ColorPrimaries.BT709, transfer=ColorTrc.BT709, matrix=Colorspace.ITU709)
+
+    store = JobStore(tmp_path / "parent-symlink.sqlite3")
+    with _client(store) as client:
+        file_response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_restore_only_request([{"kind": "file", "path": str(linked_parent / source.name)}], tmp_path / "file-output"),
+        )
+        assert file_response.status_code == 202, file_response.text
+        file_body = file_response.json()
+        assert file_body["accepted_count"] == 0
+        assert file_body["rejected_count"] == 1
+        rejected = file_body["items"][0]
+        assert rejected["state"] == "rejected"
+        assert rejected["error"]["code"] == "validation_error"
+
+        directory_request = _restore_only_request([{"kind": "directory", "path": str(linked_parent)}], tmp_path / "directory-output")
+        directory_response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=directory_request,
+        )
+        assert directory_response.status_code == 422, directory_response.text
+        assert directory_response.json()["error"]["code"] == "validation_error"
+        assert store._require_connection().execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 0
+    store.close()
+
+
+def test_v2_manifest_rejects_file_and_directory_sources_under_a_parent_junction(tmp_path):
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    junction_parent = tmp_path / "junction-parent"
+    try:
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction_parent), str(real_parent)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        pytest.skip(str(exc))
+    except subprocess.CalledProcessError as exc:
+        pytest.skip(exc.stderr.strip() or exc.stdout.strip() or str(exc))
+    source = real_parent / "clean.mkv"
+    _write_clip(source, primaries=ColorPrimaries.BT709, transfer=ColorTrc.BT709, matrix=Colorspace.ITU709)
+
+    store = JobStore(tmp_path / "parent-junction.sqlite3")
+    with _client(store) as client:
+        file_response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=_restore_only_request([{"kind": "file", "path": str(junction_parent / source.name)}], tmp_path / "file-output"),
+        )
+        assert file_response.status_code == 202, file_response.text
+        file_body = file_response.json()
+        assert file_body["accepted_count"] == 0
+        assert file_body["rejected_count"] == 1
+        assert file_body["items"][0]["error"]["code"] == "validation_error"
+
+        directory_request = _restore_only_request([{"kind": "directory", "path": str(junction_parent)}], tmp_path / "directory-output")
+        directory_response = client.post(
+            "/api/v2/batches",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=directory_request,
+        )
+        assert directory_response.status_code == 422, directory_response.text
+        assert directory_response.json()["error"]["code"] == "validation_error"
         assert store._require_connection().execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 0
     store.close()
 

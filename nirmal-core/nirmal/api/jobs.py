@@ -98,6 +98,18 @@ def _restore_worker(settings: dict[str, Any]) -> LtxWorkerClient:
     )
 
 
+def _verification_detector(settings: dict[str, Any]) -> RfdetrResidualBlockDetector:
+    """Load the residual detector for every positive span kind Stage 3 supports."""
+    return RfdetrResidualBlockDetector.load_verified(
+        settings.get("weights_root"),
+        device=_resolve_scan_device(settings),
+        temp_dir=settings.get("temp_root") if isinstance(settings.get("temp_root"), str) else None,
+        threshold=0.25 if settings.get("sensitivity") == "high" else 0.35,
+        prior_demosaic_sensitivity=settings.get("prior_demosaic_sensitivity", "normal"),
+        include_kinds=("mosaic_ltx", "prior_demosaic_rescue"),
+    )
+
+
 def _restore_config(settings: dict[str, Any]) -> RestoreConfig:
     raw_lora_paths = settings.get("lora_paths")
     adapter_path = raw_lora_paths[0] if isinstance(raw_lora_paths, list) and len(raw_lora_paths) == 1 else None
@@ -118,6 +130,36 @@ def _span_status_counts(result: ManifestRestoreResult) -> dict[str, int]:
         key = span_result.status.value
         counts[key] = counts.get(key, 0) + 1
     return counts
+
+
+def _replacement_digests_from_checkpoint(value: Any) -> dict[int, str]:
+    """Validate and decode the durable Stage 3 replacement-content identity map."""
+    if not isinstance(value, dict):
+        raise ValueError("durable Stage 3 replacement content identity is missing")
+    decoded: dict[int, str] = {}
+    for raw_index, digest in value.items():
+        if not isinstance(raw_index, str) or not re.fullmatch(r"0|[1-9][0-9]*", raw_index):
+            raise ValueError("durable Stage 3 replacement frame index is malformed")
+        index = int(raw_index)
+        if index in decoded or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("durable Stage 3 replacement frame digest is malformed")
+        decoded[index] = digest
+    return decoded
+
+
+def _verified_replacement_indices(spans: Any) -> list[int]:
+    """Return the exact absolute frame coverage that verified spans require."""
+    return sorted(
+        index
+        for span in spans
+        if span.kind is not SpanKind.CLEAN_PASSTHROUGH and span.state is SpanState.VERIFIED
+        for index in range(span.start_frame, span.end_frame + 1)
+    )
+
+
+def _require_exact_replacement_coverage(expected: list[int], actual: list[int]) -> None:
+    if expected != actual:
+        raise ValueError("verified frame coverage does not match restored-frame artifacts")
 
 
 def _verification_result_from_json(value: Any) -> VerificationResult:
@@ -363,28 +405,21 @@ class ScanJobDispatcher:
             max_memory_frames=0,
             max_memory_bytes=0,
             spill_dir=work_dir,
+            # A resumed Stage 2 restore can re-emit frames whose original spill
+            # remains on disk; put() now replaces those atomically after success.
             allow_overwrite=True,
         )
         try:
-            import numpy as np
-
-            expected_bytes = info.width * info.height * 3
             for path in sorted(work_dir.iterdir()):
                 match = re.fullmatch(r"frame_([0-9]{8})\.rgb", path.name)
                 if match is None:
                     if path.name.startswith("frame_"):
                         raise ValueError("restored-frame storage contains a malformed frame entry")
                     continue
-                if path.is_symlink() or not path.is_file():
-                    raise ValueError("restored-frame storage contains a non-regular entry")
-                raw = path.read_bytes()
-                if len(raw) != expected_bytes:
-                    raise ValueError("restored-frame storage contains a frame with the wrong byte size")
                 frame_index = int(match.group(1))
-                frame = np.frombuffer(raw, dtype=np.uint8).reshape(expected_hw[0], expected_hw[1], 3).copy()
-                store.put(frame_index, frame)
+                store.index_existing_spill(frame_index)
         except Exception:
-            store.close()
+            store.close(preserve_spill_files=True)
             raise
         self._replacement_stores[snapshot.job_id] = store
         return store
@@ -946,14 +981,7 @@ class ScanJobDispatcher:
             if active_spans:
                 info = await asyncio.to_thread(probe_video_stream, source_path)
                 replacements = await asyncio.to_thread(self._replacement_store_for_job, snapshot)
-                detector = await asyncio.to_thread(
-                    RfdetrResidualBlockDetector.load_verified,
-                    settings.get("weights_root"),
-                    device=_resolve_scan_device(settings),
-                    temp_dir=settings.get("temp_root") if isinstance(settings.get("temp_root"), str) else None,
-                    threshold=0.25 if settings.get("sensitivity") == "high" else 0.35,
-                    prior_demosaic_sensitivity=settings.get("prior_demosaic_sensitivity", "normal"),
-                )
+                detector = await asyncio.to_thread(_verification_detector, settings)
                 raw_verification_settings = settings.get("verification", {})
                 verification_settings = VerificationSettings.model_validate(raw_verification_settings)
                 saved: list[dict[str, Any]] = []
@@ -1068,6 +1096,10 @@ class ScanJobDispatcher:
             if expected_indices != replacement_indices:
                 if active_spans or replacement_indices:
                     raise ValueError("verified frame coverage does not match restored-frame artifacts")
+            replacement_sha256_by_frame = {
+                str(index): replacements.frame_sha256(index)
+                for index in expected_indices
+            } if replacements is not None else {}
             payload = {
                 "checkpoint_version": 1,
                 "complete": True,
@@ -1075,6 +1107,7 @@ class ScanJobDispatcher:
                 "verified_span_count": len(verified),
                 "verified_frame_count": sum(result.frame_count for result in verified),
                 "source_sha256": source_digest,
+                "replacement_sha256_by_frame": replacement_sha256_by_frame,
                 "thresholds_calibrated": all(result.thresholds_calibrated for result in verified),
                 "results": [self._verification_json(result) for result in verified],
             }
@@ -1158,11 +1191,17 @@ class ScanJobDispatcher:
                 if needs_replacements
                 else None
             )
+            expected_replacement_indices = _verified_replacement_indices(manifest.spans)
+            replacement_indices = list(replacements.frame_indices) if replacements is not None else []
+            _require_exact_replacement_coverage(expected_replacement_indices, replacement_indices)
             output_path = snapshot.output_path
-            if replacements is not None and replacements.frame_indices:
+            if expected_replacement_indices:
                 from nirmal.muxer.verified import assemble_verified_output
 
                 results = tuple(_verification_result_from_json(item) for item in verify_checkpoint.get("results", []))
+                expected_replacement_sha256 = _replacement_digests_from_checkpoint(
+                    verify_checkpoint.get("replacement_sha256_by_frame")
+                )
                 codec_names = {"h264": "libx264", "hevc": "libx265", "av1": "libsvtav1"}
                 codec_options = {
                     "h264": (("preset", "medium"), ("crf", "16")),
@@ -1193,6 +1232,7 @@ class ScanJobDispatcher:
                     replacements,
                     results,
                     source_sha256=verify_checkpoint.get("source_sha256"),
+                    expected_replacement_sha256=expected_replacement_sha256,
                     config=config,
                     cancel_event=cancel_event,
                     progress_callback=lambda total, replaced: self._store.append_event(

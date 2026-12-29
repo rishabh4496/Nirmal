@@ -659,6 +659,18 @@ def _is_reparse_or_symlink(path: Path, metadata: os.stat_result | None = None) -
     return stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & 0x400)
 
 
+def _has_reparse_component(path: Path) -> bool:
+    """Return True when the path or any existing parent component is a symlink/reparse point."""
+    current = path
+    while True:
+        if _is_reparse_or_symlink(current):
+            return True
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+
+
 def _normalized_path_key(path: Path) -> str:
     try:
         value = str(path.resolve(strict=False))
@@ -856,7 +868,7 @@ def create_app(
                     root_stat = os.lstat(path)
                 except OSError:
                     raise _ApiFault(422, "validation_error", "Directory source must exist and be readable.", details={"field": f"sources.{index}.path"}) from None
-                if not stat.S_ISDIR(root_stat.st_mode) or _is_reparse_or_symlink(path, root_stat):
+                if not stat.S_ISDIR(root_stat.st_mode) or _is_reparse_or_symlink(path, root_stat) or _has_reparse_component(path.parent):
                     raise _ApiFault(422, "validation_error", "Directory source must be a regular local directory.", details={"field": f"sources.{index}.path"})
                 found, skipped = _expand_directory(path, body.recursive)
                 if not found:
@@ -893,7 +905,7 @@ def create_app(
                 rejected(path, "Duplicate input path.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
                 continue
             seen_inputs.add(key)
-            if _is_reparse_or_symlink(path, metadata):
+            if _is_reparse_or_symlink(path, metadata) or _has_reparse_component(path.parent):
                 rejected(path, "Input must not be a symlink or reparse point.", details={"field": f"sources.{source_index}.path"}, metadata=metadata)
                 continue
             if not stat.S_ISREG(metadata.st_mode):
@@ -1059,7 +1071,7 @@ def create_app(
             "on_error": "continue",
             "mode": body.mode,
             "profile_id": None,
-            "restoration_settings": body.restoration_settings.model_dump(mode="json") if body.restoration_settings else None,
+            "restoration_settings": body.restoration_settings.model_dump(mode="json", exclude_unset=True) if body.restoration_settings else None,
             "upscale": body.upscale.model_dump(mode="json") if body.upscale else None,
             "segmentation": body.segmentation.model_dump(mode="json") if body.segmentation else None,
             "output": body.output.model_dump(mode="json"),

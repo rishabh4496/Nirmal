@@ -293,13 +293,12 @@ class ReplacementFrameStore:
 
         owned = np.ascontiguousarray(arr, dtype=np.uint8).copy()
 
-        # Remove any existing entry on overwrite.
+        # Replace an existing memory entry immediately. Existing spill files stay
+        # indexed until a replacement has been accepted; spilled writes publish
+        # with os.replace, so the old bytes survive any failure before publish.
         if idx in self._memory:
             prev = self._memory.pop(idx)
             self._memory_bytes -= int(prev.nbytes)
-        if idx in self._spilled:
-            prev_spilled = self._spilled.pop(idx)
-            prev_spilled.path.unlink(missing_ok=True)
 
         if self._max_memory_frames == 0 or int(owned.nbytes) > self._max_memory_bytes:
             self._spill_frame_to_disk(idx, owned)
@@ -308,6 +307,69 @@ class ReplacementFrameStore:
         self._memory[idx] = owned
         self._memory_bytes += int(owned.nbytes)
         self._evict_if_needed()
+        # If the new value stayed in memory, its prior persisted value is now
+        # obsolete. If it was evicted, _spill_frame_to_disk atomically published
+        # the new bytes at the same deterministic path and refreshed the entry.
+        if idx in self._memory and idx in self._spilled:
+            previous = self._spilled.pop(idx)
+            previous.path.unlink(missing_ok=True)
+
+    def index_existing_spill(self, frame_index: int, *, expected_sha256: str | None = None) -> str:
+        """Index a previously persisted RGB spill without rewriting its bytes.
+
+        This is used when a job resumes after process restart. The deterministic
+        spill file is validated in place and registered directly; it is never
+        rewritten through :meth:`put`.
+        """
+        self._ensure_open()
+        idx = _validate_frame_index(frame_index)
+        if self._expected_frame_count is not None and idx >= self._expected_frame_count:
+            raise FrameMuxContractError(
+                f"replacement frame_index {idx} exceeds expected_frame_count {self._expected_frame_count}"
+            )
+        if idx in self._memory or idx in self._spilled:
+            raise FrameMuxContractError(f"duplicate replacement submitted for frame_index {idx}")
+        if self._spill_dir is None or self._expected_hw is None:
+            raise FrameMuxContractError("existing spill indexing requires spill_dir and expected_hw")
+
+        path = self._spill_dir / f"frame_{idx:08d}.rgb"
+        if path.is_symlink() or not path.is_file():
+            raise FrameMuxContractError(f"persisted replacement frame {idx} is not a regular spill file")
+        try:
+            if path.resolve(strict=True).parent != self._spill_dir:
+                raise FrameMuxContractError(f"persisted replacement frame {idx} escapes spill_dir")
+        except OSError as exc:
+            raise FrameMuxContractError(f"persisted replacement frame {idx} is unavailable") from exc
+        raw = path.read_bytes()
+        height, width = self._expected_hw
+        expected_length = height * width * 3
+        if len(raw) != expected_length:
+            raise FrameMuxContractError(
+                f"persisted replacement frame {idx} has {len(raw)} bytes; expected {expected_length}"
+            )
+        digest = hashlib.sha256(raw).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise FrameMuxContractError(f"persisted replacement frame {idx} sha256 does not match its checkpoint")
+        self._spilled[idx] = _SpilledFrame(
+            path=path,
+            shape=(height, width, 3),
+            byte_length=expected_length,
+            sha256=digest,
+        )
+        self.spilled_frame_count += 1
+        return digest
+
+    def frame_sha256(self, frame_index: int) -> str:
+        """Return the SHA-256 of one current replacement frame, validating spills."""
+        self._ensure_open()
+        idx = _validate_frame_index(frame_index)
+        if idx in self._memory:
+            return hashlib.sha256(self._memory[idx].tobytes(order="C")).hexdigest()
+        if idx in self._spilled:
+            entry = self._spilled[idx]
+            self._read_spilled(idx, entry)
+            return entry.sha256
+        raise KeyError(idx)
 
     def _read_spilled(self, frame_index: int, entry: _SpilledFrame) -> Any:
         _, np = _require_av_and_numpy()
@@ -359,17 +421,22 @@ class ReplacementFrameStore:
                 entry.path.unlink(missing_ok=True)
         raise KeyError(idx)
 
-    def close(self) -> None:
-        """Clear memory cache and remove owned spilled temporary files."""
+    def close(self, *, preserve_spill_files: bool = False) -> None:
+        """Clear memory cache and remove indexed spills unless preservation is requested.
+
+        ``preserve_spill_files`` is intended for failed recovery: indexed files
+        existed before this store was opened and must remain available for a retry.
+        """
         self._memory.clear()
         self._memory_bytes = 0
-        for entry in list(self._spilled.values()):
-            try:
-                entry.path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        if not preserve_spill_files:
+            for entry in list(self._spilled.values()):
+                try:
+                    entry.path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         self._spilled.clear()
-        if self._owns_spill_dir and self._spill_dir is not None and self._spill_dir.exists():
+        if not preserve_spill_files and self._owns_spill_dir and self._spill_dir is not None and self._spill_dir.exists():
             shutil.rmtree(self._spill_dir, ignore_errors=True)
         self._closed = True
 
