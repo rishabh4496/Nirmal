@@ -19,9 +19,13 @@ The model is `Systran/faster-whisper-small`, revision
 `536b0662742c02347bc0e980a01041f333bce120`, with the upstream model card's MIT
 license. The checkpoint is multilingual and reports support for 99 languages.
 The upstream repository at that immutable revision contains `README.md`,
-`config.json`, `model.bin`, `tokenizer.json`, and `vocabulary.txt`. SHA-256
-values in `engine.py` were checked against files served from that exact revision;
-the large `model.bin` hash is also published on its upstream file page.
+`config.json`, `model.bin`, `tokenizer.json`, and `vocabulary.txt` as the five
+checked checkpoint files, plus `.gitattributes` metadata. SHA-256 values in
+`engine.py` were checked against files served from that exact revision; the
+large `model.bin` hash is also published on its upstream file page. Readiness
+rejects additional files and directories, including an unpinned
+`preprocessor_config.json`, because faster-whisper may load that configuration.
+The upstream `.gitattributes` file is optional and is ignored by the runtime.
 
 Place those exact files under
 `nirmal-core/models/subtitles/faster-whisper-small/` and write the pinned commit
@@ -43,8 +47,14 @@ device selection to the pinned runtime.
 The `faster-whisper` wheel accepts `device`, `compute_type`, and
 `local_files_only` in `WhisperModel`; `transcribe` accepts `language` and
 `task="transcribe" | "translate"` and returns timed segments plus language
-metadata. `transcribe` segments are lazy, so generation consumes them before
-returning.
+metadata. Generation omits `language` and makes one `task="translate"` pass:
+the pinned API auto-detects the source language and returns it in `info`, while
+English speech remains English. Segments are lazy, so generation consumes them
+before returning. Run the focused tests with both the test and runtime extras:
+
+```powershell
+uv run --project nirmal-core --extra test --extra subtitle pytest nirmal-core/tests/test_subtitles_engine.py -q
+```
 
 Upstream evidence:
 

@@ -12,6 +12,7 @@ import importlib.metadata
 import math
 import os
 import stat
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Literal
@@ -46,6 +47,13 @@ _PINNED_FILE_SHA256: tuple[tuple[str, str], ...] = (
     ),
 )
 _VALID_DEVICES = frozenset({"auto", "cpu", "cuda"})
+_CHECKPOINT_HASH_CACHE_LIMIT = 512
+_CHECKPOINT_HASH_CACHE: dict[Path, tuple[tuple[Path, int, int, int | None, int, int], str]] = {}
+_CHECKPOINT_HASH_CACHE_LOCK = threading.Lock()
+_PINNED_CHECKPOINT_FILES = frozenset(filename for filename, _ in _PINNED_FILE_SHA256)
+_ALLOWED_CHECKPOINT_ENTRIES = _PINNED_CHECKPOINT_FILES | frozenset(
+    {"nirmal-revision.txt", ".gitattributes"}
+)
 
 local_model_root = Path(__file__).resolve().parents[2] / "models" / "subtitles"
 checkpoint = CHECKPOINT
@@ -96,6 +104,10 @@ class SubtitleEngineError(RuntimeError):
         self.reason_code = reason_code
 
 
+class _ArtifactChangedError(OSError):
+    """A checkpoint file changed while its digest was being calculated."""
+
+
 @dataclass(frozen=True)
 class _MediaStreams:
     audio_count: int
@@ -134,6 +146,53 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _file_identity(path: Path) -> tuple[Path, int, int, int | None, int, int]:
+    """Return metadata used to decide whether a cached file digest is reusable.
+
+    This detects changes visible through the resolved path, device/inode,
+    size, modification time, or (where supplied by the platform) change time.
+    It cannot detect a content change that deliberately preserves all of those
+    metadata values.
+    """
+    resolved = path.resolve(strict=True)
+    info = resolved.stat()
+    return (
+        resolved,
+        int(info.st_size),
+        int(info.st_mtime_ns),
+        int(info.st_ctime_ns) if hasattr(info, "st_ctime_ns") else None,
+        int(info.st_dev),
+        int(info.st_ino),
+    )
+
+
+def _cached_sha256(path: Path) -> str:
+    """Hash once per observable file identity, rechecking identity after reads."""
+    for _attempt in range(2):
+        identity = _file_identity(path)
+        resolved = identity[0]
+        with _CHECKPOINT_HASH_CACHE_LOCK:
+            cached = _CHECKPOINT_HASH_CACHE.get(resolved)
+            if cached is not None and cached[0] == identity:
+                return cached[1]
+
+            digest = _sha256(resolved)
+            try:
+                identity_after_hash = _file_identity(resolved)
+            except OSError:
+                _CHECKPOINT_HASH_CACHE.pop(resolved, None)
+                raise
+            if identity_after_hash == identity:
+                if len(_CHECKPOINT_HASH_CACHE) >= _CHECKPOINT_HASH_CACHE_LIMIT:
+                    _CHECKPOINT_HASH_CACHE.clear()
+                _CHECKPOINT_HASH_CACHE[resolved] = (identity, digest)
+                return digest
+
+            _CHECKPOINT_HASH_CACHE.pop(resolved, None)
+
+    raise _ArtifactChangedError(f"File changed while hashing: {path}")
+
+
 def _regular_file(path: Path) -> bool:
     try:
         return stat.S_ISREG(path.lstat().st_mode)
@@ -145,6 +204,22 @@ def _validate_local_checkpoint(model_path: Path) -> tuple[str, str] | None:
     """Return the first local artifact error, or ``None`` when all hashes match."""
     if not model_path.is_dir() or model_path.is_symlink():
         return "model_missing", f"Pinned checkpoint directory is missing: {model_path}"
+
+    try:
+        entries = {entry.name for entry in model_path.iterdir()}
+    except OSError as exc:
+        return "artifact_directory_unreadable", f"Could not inspect pinned checkpoint directory: {exc}"
+    unmanifested = sorted(entries - _ALLOWED_CHECKPOINT_ENTRIES)
+    if unmanifested:
+        return (
+            "unmanifested_artifact",
+            "Checkpoint contains unmanifested files or directories: " + ", ".join(unmanifested),
+        )
+    gitattributes = model_path / ".gitattributes"
+    if gitattributes.is_symlink() or (
+        gitattributes.exists() and not _regular_file(gitattributes)
+    ):
+        return "unmanifested_artifact", "Optional .gitattributes entry must be a regular file."
 
     marker = model_path / "nirmal-revision.txt"
     if not _regular_file(marker):
@@ -167,7 +242,9 @@ def _validate_local_checkpoint(model_path: Path) -> tuple[str, str] | None:
         if not _regular_file(artifact):
             return "artifact_missing", f"Pinned checkpoint file is missing or not a regular file: {filename}"
         try:
-            actual_hash = _sha256(artifact)
+            actual_hash = _cached_sha256(artifact)
+        except _ArtifactChangedError as exc:
+            return "artifact_changed", f"Pinned checkpoint file changed while validating {filename}: {exc}"
         except OSError as exc:
             return "artifact_unreadable", f"Could not read pinned checkpoint file {filename}: {exc}"
         if not hmac.compare_digest(actual_hash, expected_hash):
@@ -403,7 +480,11 @@ def generate_subtitles(
             compute_type="default",
             local_files_only=True,
         )
-        first_segments, info = model.transcribe(str(source_path), task="transcribe")
+        # The pinned runtime auto-detects the source language when language is
+        # omitted and returns it in TranscriptionInfo for either task. One
+        # translation pass also leaves English speech in English, avoiding a
+        # second decode/preprocess pass for non-English input.
+        segments, info = model.transcribe(str(source_path), task="translate")
         source_language = _normalize_language(getattr(info, "language", None))
         if source_language is None:
             raise SubtitleEngineError(
@@ -411,14 +492,6 @@ def generate_subtitles(
                 "faster-whisper did not return a source-language code.",
             )
         task = task_for_language(source_language)
-        if task == "translate":
-            segments, _ = model.transcribe(
-                str(source_path),
-                language=source_language,
-                task=task,
-            )
-        else:
-            segments = first_segments
 
         cues = (
             SubtitleCue(start=segment.start, end=segment.end, text=segment.text)

@@ -32,6 +32,12 @@ uv sync --project nirmal-core --extra test --extra detect --extra video --extra 
 uv run --project nirmal-core --extra test pytest nirmal-core/tests tests -q
 ```
 
+Run the focused subtitle engine tests with their optional runtime dependencies:
+
+```powershell
+uv run --project nirmal-core --extra test --extra subtitle pytest nirmal-core/tests/test_subtitles_engine.py -q
+```
+
 For Studio checks:
 
 ```powershell
