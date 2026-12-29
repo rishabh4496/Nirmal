@@ -245,6 +245,8 @@ def test_run_backend_checks_refuses_invalid_core_port_before_http(tmp_path, monk
     [
         ("type", "other.server.ready"),
         ("protocol_version", 1),
+        ("protocol_version", True),
+        ("protocol_version", 2.0),
         ("protocol_versions", [2]),
         ("session_id", "not-a-uuid"),
     ],
@@ -326,6 +328,52 @@ def test_backend_http_requires_v2_ready_protocol_version(protocol_version):
     assert "ready line protocol_version is not 2" in gate.failures
 
 
+@pytest.mark.parametrize("protocol_version", [True, 2.0])
+def test_backend_http_rejects_bool_or_float_protocol_versions(protocol_version):
+    ready = {
+        "type": "nirmal.server.ready", "protocol_version": 2,
+        "protocol_versions": [1, 2], "port": 41000,
+        "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c",
+    }
+    v1_health = {"state": "ready", "session_id": ready["session_id"], "protocol_version": 1}
+    v2_health = {
+        "protocol_version": protocol_version, "state": "ready",
+        "session_id": ready["session_id"], "http_ready": True,
+    }
+    gate = verify.evaluate_backend_http(
+        ready=ready, v1_status=200, v1_health=v1_health, v2_status=200, v2_health=v2_health,
+        unauth_status=401,
+        shutdown={"shutdown_http_status": 202, "exit_code": 0, "forced_kill": False,
+                  "children_before_shutdown": [], "children_alive_after_shutdown": [],
+                  "process_table_observable": True},
+    )
+    assert gate.status == verify.FAIL
+    assert any("v2 health does not match" in failure for failure in gate.failures)
+
+
+@pytest.mark.parametrize("protocol_version", [True, 1.0])
+def test_backend_http_rejects_bool_or_float_v1_protocol_versions(protocol_version):
+    ready = {
+        "type": "nirmal.server.ready", "protocol_version": 2,
+        "protocol_versions": [1, 2], "port": 41000,
+        "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c",
+    }
+    v1_health = {"state": "ready", "session_id": ready["session_id"], "protocol_version": protocol_version}
+    v2_health = {
+        "protocol_version": 2, "state": "ready",
+        "session_id": ready["session_id"], "http_ready": True,
+    }
+    gate = verify.evaluate_backend_http(
+        ready=ready, v1_status=200, v1_health=v1_health, v2_status=200, v2_health=v2_health,
+        unauth_status=401,
+        shutdown={"shutdown_http_status": 202, "exit_code": 0, "forced_kill": False,
+                  "children_before_shutdown": [], "children_alive_after_shutdown": [],
+                  "process_table_observable": True},
+    )
+    assert gate.status == verify.FAIL
+    assert any("v1 health does not match" in failure for failure in gate.failures)
+
+
 def test_core_process_startup_failure_persists_redacted_stderr(tmp_path, monkeypatch):
     stderr_log = tmp_path / "logs" / "core-stderr.log"
     secret = "tok-should-not-appear"
@@ -349,6 +397,17 @@ def test_core_process_startup_failure_persists_redacted_stderr(tmp_path, monkeyp
     persisted = stderr_log.read_text(encoding="utf-8")
     assert "boom token=[REDACTED]" in persisted
     assert secret not in persisted
+
+
+def test_stderr_tail_redacts_before_truncating_token():
+    core = verify.CoreProcess.__new__(verify.CoreProcess)
+    core._token = "session-secret-value-that-crosses-truncation"
+    core._stderr = ["x" * 595 + core._token + "tail"]
+
+    tail = core.stderr_tail()
+
+    assert core._token not in tail
+    assert "[REDACTED]" in tail
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows taskkill tree cleanup is required")
@@ -429,6 +488,77 @@ def test_kill_tree_refuses_a_descendant_pid_with_a_different_creation_identity()
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=10)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process-handle identity check is required")
+def test_kill_tree_does_not_infer_children_from_a_dead_reused_root_pid(monkeypatch):
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=0x08000000,
+    )
+    root = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=0x08000000,
+    )
+    try:
+        table = verify.process_table()
+        assert table is not None
+        unrelated_identity = next(identity for pid, _parent, identity in table if pid == unrelated.pid)
+        assert unrelated_identity is not None
+        root.terminate()
+        root.wait(timeout=10)
+        monkeypatch.setattr(
+            verify, "process_table",
+            lambda: [(unrelated.pid, root.pid, unrelated_identity)],
+        )
+        core = verify.CoreProcess.__new__(verify.CoreProcess)
+        core.proc = root
+        core._known_children = {}
+
+        core.kill_tree()
+
+        assert unrelated.poll() is None, "a dead or reused root PID must not identify new descendants"
+    finally:
+        for process in (unrelated, root):
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+
+
+def test_shutdown_does_not_count_a_reused_child_pid_as_the_same_process(tmp_path, monkeypatch):
+    tables = iter([
+        [(10, 1, 100), (20, 10, 200)],
+        [(20, 999, 201)],
+    ])
+    monkeypatch.setattr(verify, "process_table", lambda: next(tables))
+
+    class FakeProcess:
+        pid = 10
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    class FakeClient:
+        def request(self, method, path):
+            return 202, {"state": "shutting_down"}
+
+    core = verify.CoreProcess.__new__(verify.CoreProcess)
+    core.proc = FakeProcess()
+    core._threads = []
+    core._stderr_log = tmp_path / "core-stderr.log"
+    core._stderr = []
+    core._token = "token"
+
+    shutdown = core.shutdown(FakeClient())
+
+    assert shutdown["children_before_shutdown"] == [20]
+    assert shutdown["children_alive_after_shutdown"] == []
 
 
 def test_missing_ready_flag_is_omitted_fact_fail():

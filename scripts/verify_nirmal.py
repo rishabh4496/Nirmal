@@ -241,6 +241,10 @@ def _valid_port(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
 
 
+def _valid_protocol_version(value: Any, expected: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+
+
 def _ready_line_failures(value: Any) -> list[str]:
     """Validate the complete v2 startup envelope before using its bearer token."""
     if not isinstance(value, dict):
@@ -249,7 +253,7 @@ def _ready_line_failures(value: Any) -> list[str]:
     if value.get("type") != "nirmal.server.ready":
         failures.append("ready line type is invalid")
     protocol_version = value.get("protocol_version")
-    if isinstance(protocol_version, bool) or protocol_version != 2:
+    if not _valid_protocol_version(protocol_version, 2):
         failures.append("ready line protocol_version is not 2")
     protocol_versions = value.get("protocol_versions")
     if (
@@ -719,13 +723,23 @@ def _linux_process_starttime(pid: int) -> int | None:
         return None
 
 
-def _windows_process_identity(pid: int) -> int | None:
-    """Read the exact process creation FILETIME through a Windows process handle."""
+def _windows_process_info(pid: int) -> tuple[int, int] | None:
+    """Read exact creation identity and parent PID from the same process handle."""
     import ctypes
     from ctypes import wintypes
 
     class FileTime(ctypes.Structure):
         _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class ProcessBasicInformation(ctypes.Structure):
+        _fields_ = [
+            ("exit_status", wintypes.LONG),
+            ("peb_base_address", wintypes.LPVOID),
+            ("affinity_mask", ctypes.c_size_t),
+            ("base_priority", wintypes.LONG),
+            ("unique_process_id", wintypes.HANDLE),
+            ("inherited_from_unique_process_id", wintypes.HANDLE),
+        ]
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -737,6 +751,12 @@ def _windows_process_identity(pid: int) -> int | None:
     kernel32.GetProcessTimes.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE, wintypes.ULONG, ctypes.POINTER(ProcessBasicInformation),
+        wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
+    ]
+    ntdll.NtQueryInformationProcess.restype = wintypes.LONG
     handle = kernel32.OpenProcess(0x1000, False, pid)
     if not handle:
         return None
@@ -749,7 +769,15 @@ def _windows_process_identity(pid: int) -> int | None:
             handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
         ):
             return None
-        return (created.dwHighDateTime << 32) | created.dwLowDateTime
+        basic = ProcessBasicInformation()
+        returned_length = wintypes.ULONG()
+        status = ntdll.NtQueryInformationProcess(
+            handle, 0, ctypes.byref(basic), ctypes.sizeof(basic), ctypes.byref(returned_length),
+        )
+        if status != 0:
+            return None
+        identity = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        return identity, int(basic.inherited_from_unique_process_id or 0)
     finally:
         kernel32.CloseHandle(handle)
 
@@ -768,14 +796,19 @@ def process_table() -> list[tuple[int, int, int | None]] | None:
             data = json.loads(done.stdout) if done.stdout.strip() else []
             if isinstance(data, dict):
                 data = [data]
-            return [
-                (
-                    int(row["ProcessId"]),
-                    int(row["ParentProcessId"]),
-                    _windows_process_identity(int(row["ProcessId"])),
-                )
-                for row in data
-            ]
+            records = []
+            for row in data:
+                pid = int(row["ProcessId"])
+                snapshot_parent = int(row["ParentProcessId"])
+                process_info = _windows_process_info(pid)
+                if process_info is None:
+                    # Keep the snapshot relationship for leak detection, but without
+                    # an identity it will never be used to terminate this PID.
+                    records.append((pid, snapshot_parent, None))
+                    continue
+                identity, process_parent = process_info
+                records.append((pid, process_parent, identity))
+            return records
         done = _run(["ps", "-A", "-o", "pid=,ppid="], timeout=60)
         if done.returncode != 0:
             return None
@@ -982,15 +1015,21 @@ class CoreProcess:
 
     def kill_tree(self) -> None:
         known_descendants = dict(getattr(self, "_known_children", {}))
-        table = process_table()
-        if table is not None:
-            identities = {pid: identity for pid, _parent, identity in table}
-            known_descendants.update({
-                child_pid: identities.get(child_pid)
-                for child_pid in descendants_of(self.proc.pid, table)
-            })
         if self.proc.poll() is None:
-            self.proc.kill()
+            # Only infer descendants while the exact Popen root handle is still
+            # alive. After it exits, its PID can be reused and parent-PID matches
+            # cannot prove that a newly observed process belonged to this core.
+            table = process_table()
+            if table is not None:
+                identities = {pid: identity for pid, _parent, identity in table}
+                known_descendants.update({
+                    child_pid: identities.get(child_pid)
+                    for child_pid in descendants_of(self.proc.pid, table)
+                })
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
         # A graceful core exit can orphan a descendant before the later cleanup
         # call. Kill only process generations captured before shutdown and still
         # identified on the process handle used for termination.
@@ -1020,7 +1059,16 @@ class CoreProcess:
         table_after = process_table()
         alive_after = set()
         if table_after is not None and children_before:
-            alive_after = set(children_before) & {pid for pid, _parent, _identity in table_after}
+            identities_after = {pid: identity for pid, _parent, identity in table_after}
+            alive_after = {
+                pid for pid in children_before
+                if pid in identities_after
+                and (
+                    identities_before.get(pid) is None
+                    or identities_after[pid] is None
+                    or identities_before[pid] == identities_after[pid]
+                )
+            }
         return {
             "shutdown_http_status": status,
             "shutdown_response": body,
@@ -1032,10 +1080,11 @@ class CoreProcess:
         }
 
     def stderr_tail(self) -> str:
-        tail = _tail("".join(self._stderr))
-        if getattr(self, "_token", None) and self._token in tail:
-            tail = tail.replace(self._token, "[REDACTED]")
-        return tail
+        captured = "".join(self._stderr)
+        token = getattr(self, "_token", None)
+        if token:
+            captured = captured.replace(token, "[REDACTED]")
+        return _tail(captured)
 
 
 def submit_probe_payload(fixture: Path, output_root: Path) -> dict[str, Any]:
@@ -1085,14 +1134,22 @@ def evaluate_backend_http(
         failures.append(f"GET /api/v1/health returned {v1_status}")
     else:
         facts["v1_health"] = v1_health
-        if v1_health.get("state") != "ready" or v1_health.get("session_id") != session or v1_health.get("protocol_version") != 1:
+        if (
+            v1_health.get("state") != "ready"
+            or v1_health.get("session_id") != session
+            or not _valid_protocol_version(v1_health.get("protocol_version"), 1)
+        ):
             failures.append("v1 health does not match the ready line (state, session, or protocol)")
 
     if v2_status != 200 or not isinstance(v2_health, dict):
         failures.append(f"GET /api/v2/health returned {v2_status}")
     else:
         facts["v2_health"] = v2_health
-        if v2_health.get("protocol_version") != 2 or v2_health.get("state") != "ready" or v2_health.get("session_id") != session:
+        if (
+            not _valid_protocol_version(v2_health.get("protocol_version"), 2)
+            or v2_health.get("state") != "ready"
+            or v2_health.get("session_id") != session
+        ):
             failures.append("v2 health does not match the ready line (state, session, or protocol)")
         if v2_health.get("http_ready") is not True:
             failures.append("v2 health reports http_ready is not true")

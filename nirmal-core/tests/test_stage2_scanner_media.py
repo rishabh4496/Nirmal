@@ -202,6 +202,23 @@ def test_real_irregular_ffv1_mkv_timestamps_remain_flagged(
         assert "timestamp_discontinuity" in probe.fallback_reasons
 
 
+def test_real_uniform_off_rate_mkv_cadence_cumulative_drift_remains_vfr(tmp_path: Path) -> None:
+    path = tmp_path / "uniform-34ms-at-30fps.mkv"
+    _ffmpeg(
+        "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=30",
+        "-vf", "settb=1/1000,setpts=N*34",
+        "-fps_mode", "passthrough", "-enc_time_base:v", "1/1000",
+        "-frames:v", "300", "-c:v", "ffv1", "-an", str(path),
+    )
+
+    probe = probe_media(path)
+    pts = [stamp.pts for stamp in probe.frame_stamps]
+    assert len(pts) == 300
+    assert all(value is not None for value in pts)
+    assert probe.variable_frame_rate
+    assert probe.timeline_source == "pyav"
+
+
 def _blurred_target_scene() -> tuple[np.ndarray, np.ndarray, Box]:
     random = np.random.default_rng(44)
     sharp = random.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
