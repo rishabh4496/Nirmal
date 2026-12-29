@@ -471,7 +471,7 @@ wheels = [
 [[package]]
 name = "faster-whisper"
 version = "1.2.1"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/SYSTRAN/faster-whisper.git?rev=2ce7f9d7a9fbe315a5804a33bf7224d42e101174#2ce7f9d7a9fbe315a5804a33bf7224d42e101174" }
 dependencies = [
     { name = "av" },
     { name = "ctranslate2" },
@@ -479,9 +479,6 @@ dependencies = [
     { name = "onnxruntime" },
     { name = "tokenizers" },
     { name = "tqdm" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/05/99/49ee85903dee060d9f08297b4a342e5e0bcfca2f027a07b4ee0a38ab13f9/faster_whisper-1.2.1-py3-none-any.whl", hash = "sha256:79a66ad50688c0b794dd501dc340a736992a6342f7f95e5811be60b5224a26a7", size = 1118909, upload-time = "2025-10-31T11:35:47.794Z" },
 ]
 
 [[package]]
@@ -1048,6 +1045,7 @@ detect = [
     { name = "torchvision" },
 ]
 subtitle = [
+    { name = "av" },
     { name = "faster-whisper" },
 ]
 test = [
@@ -1069,10 +1067,11 @@ video = [
 
 [package.metadata]
 requires-dist = [
+    { name = "av", marker = "extra == 'subtitle'", specifier = "==19.1.0" },
     { name = "av", marker = "extra == 'upscale'", specifier = "==19.1.0" },
     { name = "av", marker = "extra == 'video'", specifier = "==19.1.0" },
     { name = "fastapi", specifier = "==0.170.0" },
-    { name = "faster-whisper", marker = "extra == 'subtitle'", specifier = "==1.2.1" },
+    { name = "faster-whisper", marker = "extra == 'subtitle'", git = "https://github.com/SYSTRAN/faster-whisper.git?rev=2ce7f9d7a9fbe315a5804a33bf7224d42e101174" },
     { name = "httpx", marker = "extra == 'test'", specifier = "==0.28.1" },
     { name = "numpy", marker = "extra == 'upscale'", specifier = "==2.5.5" },
     { name = "numpy", marker = "extra == 'video'", specifier = "==2.5.5" },

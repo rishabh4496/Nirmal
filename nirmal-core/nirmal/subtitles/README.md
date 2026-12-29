@@ -1,7 +1,7 @@
 # Subtitle engine
 
 `nirmal.subtitles.generate_subtitles(source, model_root, checkpoint, device)`
-uses the pinned `faster-whisper` 1.2.1 API. It detects speech language
+uses the pinned upstream `faster-whisper` API revision `2ce7f9d7a9fbe315a5804a33bf7224d42e101174` (version 1.2.1). It detects speech language
 automatically, transcribes English speech, translates non-English speech to
 English, and returns timed SRT text in `SubtitleJobResult.srt`. It returns
 `status="skipped_existing_subtitles"` before checking model readiness whenever
@@ -32,7 +32,10 @@ are included in this source tree.
 ## Runtime notes
 
 Install the optional dependencies with `uv sync --project nirmal-core --extra
-subtitle`. CPU uses CTranslate2's default compute type. An explicit `device="cuda"`
+subtitle`. The pinned source revision includes the upstream PyAV 19 fix: it
+passes `metadata_errors` to `av.open()` only on older PyAV versions. A focused
+regression test invokes faster-whisper's real audio decoder on a generated WAV
+without loading model weights. CPU uses CTranslate2's default compute type. An explicit `device="cuda"`
 fails closed when CTranslate2 cannot see a CUDA device; the adapter does not
 silently move an explicitly requested GPU job to CPU. `device="auto"` leaves
 device selection to the pinned runtime.
@@ -45,7 +48,8 @@ returning.
 
 Upstream evidence:
 
-- [faster-whisper 1.2.1 source](https://github.com/SYSTRAN/faster-whisper/tree/1.2.1)
+- [Pinned faster-whisper source revision](https://github.com/SYSTRAN/faster-whisper/commit/2ce7f9d7a9fbe315a5804a33bf7224d42e101174)
+- [Upstream PyAV 19 incompatibility report](https://github.com/SYSTRAN/faster-whisper/issues/1589)
 - [Pinned model card and file list](https://huggingface.co/Systran/faster-whisper-small/tree/536b0662742c02347bc0e980a01041f333bce120)
 - [Pinned `model.bin` SHA-256](https://huggingface.co/Systran/faster-whisper-small/blob/536b0662742c02347bc0e980a01041f333bce120/model.bin)
 - [CTranslate2 CUDA device count API](https://opennmt.net/CTranslate2/python/ctranslate2.get_cuda_device_count.html)

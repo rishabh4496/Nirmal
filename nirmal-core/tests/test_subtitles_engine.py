@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import wave
 from pathlib import Path
 
 import pytest
@@ -127,3 +128,22 @@ def test_generation_reports_audio_missing_without_attempting_model_load(
         generate_subtitles(source, model_root=tmp_path)
 
     assert error.value.reason_code == "audio_stream_missing"
+
+
+def test_faster_whisper_audio_decoder_accepts_pinned_pyav(tmp_path: Path) -> None:
+    """Exercise faster-whisper's real PyAV decode call without model weights."""
+    audio_module = pytest.importorskip("faster_whisper.audio")
+    import numpy as np
+
+    source = tmp_path / "decoder-smoke.wav"
+    samples = np.zeros(16_000, dtype=np.int16)
+    with wave.open(str(source), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(16_000)
+        output.writeframes(samples.tobytes())
+
+    decoded = audio_module.decode_audio(str(source), sampling_rate=16_000)
+
+    assert decoded.shape == (16_000,)
+    assert np.isfinite(decoded).all()

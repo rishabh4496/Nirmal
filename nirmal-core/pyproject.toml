@@ -26,6 +26,7 @@ dependencies = [
 # compatibility or inference result is claimed: versions were checked against the
 # package indexes and dependency-resolved only, never installed or run here.
 #
+# The pinned faster-whisper source revision includes its PyAV 19 compatibility fix.
 # torch and torchvision must come from the CUDA 13.0 index. With uv the index is
 # configured below; with pip add:
 #   --extra-index-url https://download.pytorch.org/whl/cu130
@@ -60,7 +61,8 @@ upscale = [
     "torchvision==0.29.0",
 ]
 subtitle = [
-    "faster-whisper==1.2.1",
+    "av==19.1.0",
+    "faster-whisper @ git+https://github.com/SYSTRAN/faster-whisper.git@2ce7f9d7a9fbe315a5804a33bf7224d42e101174",
 ]
 cuda-windows = [
     "tensorrt-cu13==11.5.0.63; sys_platform == 'win32'",
