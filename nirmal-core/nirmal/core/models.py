@@ -6,9 +6,17 @@ import re
 from datetime import datetime
 from enum import Enum
 from pathlib import Path, PureWindowsPath
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Annotated, Any, Literal, TypeAlias, cast
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 
 class StrictModel(BaseModel):
@@ -208,7 +216,7 @@ class JobSettings(StrictModel):
         return value
 
     @model_validator(mode="after")
-    def validate_cross_fields(self) -> "JobSettings":
+    def validate_cross_fields(self) -> JobSettings:
         explicit = self.model_fields_set
         ltx_keys = {"ltx_strength", "ltx_window_frames", "ltx_overlap_frames", "tail_reflect_pad_frames"}
         frame_models = {"kiyo-ltx-v1.2", "open-jasna-ltx"}
@@ -318,7 +326,7 @@ def _valid_utc_timestamp(value: str) -> str:
     if not _UTC_TIMESTAMP.fullmatch(value):
         raise ValueError("timestamp must be an RFC 3339 UTC string ending in Z")
     try:
-        datetime.fromisoformat(value[:-1] + "+00:00")
+        datetime.fromisoformat(value[:-1] + "+00:00")  # noqa: FURB162 — preserve the locked v1 timestamp parser.
     except ValueError as exc:
         raise ValueError("timestamp must be a valid RFC 3339 UTC date and time") from exc
     return value
@@ -381,10 +389,10 @@ class ManualRoi(StrictModel):
     @field_validator("roi_id")
     @classmethod
     def valid_roi_id(cls, value: str) -> str:
-        return _uuid4(value)
+        return cast(str, _uuid4(value))
 
     @model_validator(mode="after")
-    def ordered_frames(self) -> "ManualRoi":
+    def ordered_frames(self) -> ManualRoi:
         if self.start_frame > self.end_frame:
             raise ValueError("manual ROI frame bounds are inclusive and ordered")
         return self
@@ -396,7 +404,7 @@ class SpanPatch(StrictModel):
     manual_rois: list[ManualRoi] | None = None
 
     @model_validator(mode="after")
-    def has_patch(self) -> "SpanPatch":
+    def has_patch(self) -> SpanPatch:
         if "enabled" not in self.model_fields_set and "manual_rois" not in self.model_fields_set:
             raise ValueError("at least one of enabled or manual_rois is required")
         return self
@@ -410,7 +418,7 @@ class SpanROI(StrictModel):
     y1: Annotated[int, Field(strict=True, gt=0)]
 
     @model_validator(mode="after")
-    def ordered(self) -> "SpanROI":
+    def ordered(self) -> SpanROI:
         if self.x0 >= self.x1 or self.y0 >= self.y1:
             raise ValueError("ROI bounds must be ordered and non-empty")
         return self
@@ -455,10 +463,10 @@ class SpanRecord(StrictModel):
     @field_validator("span_id")
     @classmethod
     def valid_span_id(cls, value: str) -> str:
-        return _uuid4(value)
+        return cast(str, _uuid4(value))
 
     @model_validator(mode="after")
-    def valid_bounds(self) -> "SpanRecord":
+    def valid_bounds(self) -> SpanRecord:
         if self.start_frame > self.end_frame:
             raise ValueError("span frame bounds must be inclusive and ordered")
         if self.context_start_frame is not None and self.context_start_frame > self.start_frame:
@@ -486,7 +494,7 @@ class SpanManifest(StrictModel):
     @field_validator("job_id")
     @classmethod
     def valid_job_id(cls, value: str) -> str:
-        return _uuid4(value)
+        return cast(str, _uuid4(value))
 
 
 class ResolvedMedia(StrictModel):
@@ -498,6 +506,7 @@ class ResolvedMedia(StrictModel):
     fps_den: Annotated[int, Field(strict=True, gt=0)] | None = None
     time_base_num: Annotated[int, Field(strict=True, gt=0)] | None = None
     time_base_den: Annotated[int, Field(strict=True, gt=0)] | None = None
+    total_frames: Annotated[int, Field(strict=True, gt=0)] | None = None
     start_frame: Annotated[int, Field(strict=True, ge=0)] | None = None
     end_frame: Annotated[int, Field(strict=True, ge=0)] | None = None
 
@@ -522,7 +531,7 @@ class StageRunRecord(StrictModel):
     @field_validator("job_id")
     @classmethod
     def valid_job_id(cls, value: str) -> str:
-        return _uuid4(value)
+        return cast(str, _uuid4(value))
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -549,7 +558,7 @@ class JobSnapshot(StrictModel):
     @field_validator("job_id")
     @classmethod
     def valid_job_id(cls, value: str) -> str:
-        return _uuid4(value)
+        return cast(str, _uuid4(value))
 
     @field_validator("created_at", "updated_at")
     @classmethod
@@ -568,7 +577,7 @@ class EventEnvelope(StrictModel):
     @field_validator("job_id")
     @classmethod
     def valid_job_id(cls, value: str) -> str:
-        return _uuid4(value)
+        return cast(str, _uuid4(value))
 
     @field_validator("at")
     @classmethod

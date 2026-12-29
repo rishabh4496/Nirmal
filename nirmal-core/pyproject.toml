@@ -32,24 +32,46 @@ dependencies = [
 [project.optional-dependencies]
 detect = [
     "rfdetr==1.14.1",
+    "safetensors==0.8.0",
     "torch==2.14.0",
     "torchvision==0.29.0",
 ]
 video = [
     "av==19.1.0",
+    "numpy==2.5.5",
     "PyNvVideoCodec==3.0.0; sys_platform == 'win32' or sys_platform == 'linux'",
+]
+test = [
+    "httpx==0.28.1",
+    "pytest==9.2.0",
+]
+# Upscaler engine boundary (nirmal.upscale). Spandrel loads per-model PyTorch image
+# architectures; the registry still ships every model as unverified, so these
+# packages are needed only to run an engine whose weights were verified. Versions
+# were resolved with `uv lock` (lockfile consistency checked with --check) and
+# imported on 2026-12-29: spandrel 0.4.2, torch 2.14.0+cu130, torchvision 0.29.0+cu130.
+# torch.cuda.is_available() reported True on the RTX 4070 (driver CUDA 13.0). No CUDA
+# upscaler inference has been executed with these packages; that gate is open.
+upscale = [
+    "av==19.1.0",
+    "numpy==2.5.5",
+    "spandrel==0.4.2",
+    "torch==2.14.0",
+    "torchvision==0.29.0",
 ]
 cuda-windows = [
     "tensorrt-cu13==11.5.0.63; sys_platform == 'win32'",
     "triton-windows==3.9.0.post30; sys_platform == 'win32'",
 ]
 # Deliberately absent:
-# - LTX (pending provenance): do NOT install ltx-core / ltx-pipelines from PyPI.
-#   Those 1.0.0 uploads have no license or project URL and their owner account shows
-#   no link to Lightricks. LTX stays optional until it is pinned to a verified commit
-#   of the official repository, github.com/Lightricks/LTX-2, with the code license and
-#   the separate LTX-2.x Community model-weight license both reviewed for the user's
-#   setup. ltx-core also needs torchaudio, whose newest cu130 build is 2.11.0.
+# - LTX is not installed in this environment. Kukkiri's checked-in Windows build
+#   recipe pins the official Apache-2.0 Lightricks/LTX-2 source at
+#   f0f2f8607189c78a72420b2b63cb1975b5eca179 (ltx-core/ltx-pipelines 1.6.2) and
+#   installs those packages with --no-deps. Do not use the unrelated PyPI package
+#   metadata as provenance. Kukkiri's LTX-2.5-derived weights have a separate
+#   LTX-2.x Community License. A minimal real inference smoke used Kukkiri's existing
+#   isolated interpreter; Nirmal's own LTX worker and dependency profile are still
+#   unimplemented, so no LTX inference capability is advertised here.
 # - TensorRT is an optional NVIDIA runtime dependency with its own license terms;
 #   it is not bundled. Version 11.5.0.63 imports and creates a Builder on Windows.
 # - triton-windows 3.9.0.post30 imports on Windows/Python 3.12 with the pinned

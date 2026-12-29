@@ -1,0 +1,73 @@
+"""Self-contained Stage 2 span restoration module over the isolated LTX worker."""
+
+from .decode import (
+    DecodeRangeError,
+    VideoStreamInfo,
+    decode_frame_range,
+    iter_frame_range,
+    probe_video_stream,
+)
+from .roi import (
+    ResolvedSpanROIs,
+    build_feather_mask,
+    composite_crop_into_frame,
+    compute_window_crop_rect,
+    effective_roi_for_frame,
+    extract_crop_stack,
+    resolve_span_rois,
+    validate_rgb_frame,
+)
+from .stage import (
+    plan_temporal_windows,
+    restore_manifest,
+    restore_span,
+    seam_blend_weights,
+    validate_worker_result,
+)
+from .types import (
+    CropRect,
+    ManifestRestoreResult,
+    ManifestRestoreStatus,
+    RestoreCancelledError,
+    RestoreCheckpoint,
+    RestoreConfig,
+    RestoreContractError,
+    RestoreError,
+    RestoreSpanStatus,
+    RestoreUnavailableError,
+    SpanRestoreResult,
+    WindowPlan,
+)
+
+__all__ = [
+    "CropRect",
+    "DecodeRangeError",
+    "ManifestRestoreResult",
+    "ManifestRestoreStatus",
+    "ResolvedSpanROIs",
+    "RestoreCancelledError",
+    "RestoreCheckpoint",
+    "RestoreConfig",
+    "RestoreContractError",
+    "RestoreError",
+    "RestoreSpanStatus",
+    "RestoreUnavailableError",
+    "SpanRestoreResult",
+    "VideoStreamInfo",
+    "WindowPlan",
+    "build_feather_mask",
+    "composite_crop_into_frame",
+    "compute_window_crop_rect",
+    "decode_frame_range",
+    "effective_roi_for_frame",
+    "extract_crop_stack",
+    "iter_frame_range",
+    "plan_temporal_windows",
+    "probe_video_stream",
+    "resolve_span_rois",
+    "restore_manifest",
+    "restore_span",
+    "seam_blend_weights",
+    "validate_rgb_frame",
+    "validate_worker_result",
+]

@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+from nirmal.api.app import create_app
+from nirmal.core import JobStore
+from nirmal.core.models_v2 import BatchCreateRequest, JobCreateV2Request
+from pydantic import ValidationError
+
+TOKEN = "v2-test-session-token"
+
+
+def _restore_only_body() -> dict:
+    return {
+        "sources": [{"kind": "file", "path": "C:\\media\\clip.mkv"}],
+        "recursive": False,
+        "on_error": "continue",
+        "mode": "restore_only",
+        "profile_id": None,
+        "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+        "upscale": None,
+        "output": {
+            "output_root": "C:\\out",
+            "temp_root": None,
+            "container": "auto",
+            "codec": "h264",
+            "quality": "same_as_source",
+            "overwrite": "reject",
+            "color_policy": "sdr_bt709_only",
+        },
+    }
+
+
+def _upscale_settings() -> dict:
+    return {
+        "family": "fast",
+        "model_id": "fast-model",
+        "scale": {"kind": "factor", "value": 2.0},
+        "temporal_stability": "off",
+        "detail_synthesis": "balanced",
+        "device_policy": "auto",
+        "device_ids": [],
+        "tile_size": None,
+        "tile_overlap": None,
+    }
+
+
+def _parse_batch(data: dict) -> BatchCreateRequest:
+    return BatchCreateRequest.model_validate_json(json.dumps(data))
+
+
+def test_v2_mode_models_are_strict_for_all_three_modes():
+    restore = _restore_only_body()
+    assert _parse_batch(restore).mode == "restore_only"
+
+    upscale = _restore_only_body()
+    upscale.update(mode="upscale_only", restoration_settings=None, upscale=_upscale_settings())
+    assert _parse_batch(upscale).mode == "upscale_only"
+
+    combined = _restore_only_body()
+    combined.update(mode="restore_then_upscale", upscale=_upscale_settings())
+    assert _parse_batch(combined).mode == "restore_then_upscale"
+
+    missing_restoration = dict(restore, restoration_settings=None)
+    with pytest.raises(ValidationError, match="restore_only requires"):
+        _parse_batch(missing_restoration)
+    non_null_upscale = dict(restore, upscale=_upscale_settings())
+    with pytest.raises(ValidationError, match="restore_only requires"):
+        _parse_batch(non_null_upscale)
+    unknown_restoration = dict(restore, restoration_settings={"model_id": "kiyo-ltx-v1.2", "mystery": True})
+    with pytest.raises(ValidationError):
+        _parse_batch(unknown_restoration)
+
+
+def test_v2_upscale_scale_device_path_and_segmentation_validation():
+    body = _restore_only_body()
+    body.update(mode="upscale_only", restoration_settings=None, upscale=_upscale_settings())
+    unknown = dict(body, surprise=True)
+    with pytest.raises(ValidationError):
+        _parse_batch(unknown)
+    invalid_scale = dict(body)
+    invalid_scale["upscale"] = dict(body["upscale"], scale={"kind": "factor", "value": 3.0})
+    with pytest.raises(ValidationError):
+        _parse_batch(invalid_scale)
+    explicit_without_ids = dict(body)
+    explicit_without_ids["upscale"] = dict(body["upscale"], device_policy="explicit")
+    with pytest.raises(ValidationError, match="device_id"):
+        _parse_batch(explicit_without_ids)
+    relative_path = dict(body)
+    relative_path["sources"] = [{"kind": "file", "path": "media/clip.mkv"}]
+    with pytest.raises(ValidationError, match="absolute"):
+        _parse_batch(relative_path)
+    traversal = dict(body)
+    traversal["sources"] = [{"kind": "file", "path": "C:\\media\\..\\clip.mkv"}]
+    with pytest.raises(ValidationError, match="parent traversal"):
+        _parse_batch(traversal)
+    bad_segmentation = dict(body, segmentation={"enabled": "auto", "target_part_duration_seconds": 59})
+    with pytest.raises(ValidationError):
+        _parse_batch(bad_segmentation)
+
+
+def test_v2_http_validation_is_422_and_does_not_reach_engine(tmp_path):
+    store = JobStore(tmp_path / "api.sqlite3")
+    app = create_app(store=store, session_token=TOKEN, bound_port=45123, session_id="session", on_shutdown=lambda: None)
+    with TestClient(app, base_url="http://127.0.0.1:45123") as client:
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        response = client.post("/api/v2/batches", headers=headers, json=dict(_restore_only_body(), unexpected="no"))
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "validation_error"
+        assert response.json()["error"]["details"]["field"] == "unexpected"
+
+        response = client.post("/api/v2/batches", headers=headers, json=dict(_restore_only_body(), restoration_settings=None))
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "validation_error"
+
+        response = client.post("/api/v2/batches", headers=headers, json={**_restore_only_body(), "mode": "restore_then_upscale", "upscale": _upscale_settings()})
+        # Combined mode is structurally valid and reaches the explicit slice gate.
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "unsupported_mode"
+
+
+def test_single_job_request_requires_file_and_the_same_mode_settings():
+    data = {
+        "source": {"kind": "file", "path": "C:\\media\\clip.mkv"},
+        "restoration_settings": {"model_id": "kiyo-ltx-v1.2"},
+        "upscale": None,
+        "segmentation": {"enabled": "auto", "target_part_duration_seconds": 300, "hard_cut_snap_tolerance_seconds": 30, "keep_parts": True},
+        "output": _restore_only_body()["output"],
+        "mode": "restore_only",
+    }
+    assert JobCreateV2Request.model_validate_json(json.dumps(data)).mode == "restore_only"
+    with pytest.raises(ValidationError):
+        JobCreateV2Request.model_validate_json(json.dumps({**data, "source": {"kind": "directory", "path": "C:\\media"}}))

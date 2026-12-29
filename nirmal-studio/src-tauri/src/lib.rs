@@ -1,4 +1,8 @@
 use serde::Serialize;
+use tauri::{Manager, State};
+
+mod core_runtime;
+use core_runtime::{CoreConnection, CoreRuntime};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -10,26 +14,39 @@ struct ShellStatus {
     core_runtime_present: bool,
     core_process_connected: bool,
     processing_workers_ready: bool,
-    status_message: &'static str,
+    status_message: String,
 }
 
 #[tauri::command]
-fn get_shell_status() -> ShellStatus {
+fn get_shell_status(runtime: State<'_, CoreRuntime>) -> ShellStatus {
+    let connection = runtime.connection();
     ShellStatus {
         app_name: "Nirmal Studio",
         app_version: env!("CARGO_PKG_VERSION"),
-        stage: "stage-1-scaffold",
+        stage: "Stage 1 telemetry",
         protocol_version: 1,
-        core_runtime_present: true,
-        core_process_connected: false,
+        core_runtime_present: runtime.runtime_present(),
+        core_process_connected: connection.connected,
         processing_workers_ready: false,
-        status_message: "This is the Stage 1 desktop shell. The core runtime scaffold exists, but core process launch is not wired in this shell yet and processing workers are not implemented yet.",
+        status_message: connection.status_message,
     }
+}
+
+#[tauri::command]
+fn get_core_connection(runtime: State<'_, CoreRuntime>) -> CoreConnection {
+    runtime.connection()
 }
 
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![get_shell_status])
+        .setup(|app| {
+            app.manage(CoreRuntime::start());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_shell_status,
+            get_core_connection
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Nirmal Studio");
 }

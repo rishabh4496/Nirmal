@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import shutil
 import string
 import tempfile
-import ctypes
 from pathlib import Path, PureWindowsPath
 
 from .errors import PrerequisiteUnavailableError, ValidationFailure

@@ -83,7 +83,7 @@ Downloads are always explicit. `POST /models/{model_id}/download` returns `202` 
 
 ### 3.3 `POST /jobs`
 
-Creates a queued job and returns `202`.
+Creates a durable job, dispatches its Stage 1 verified RF-DETR scan, and returns `202` with the job ID and event cursor. The scan dispatcher is the only active processing stage in the current implementation; Stage 2 restoration, Stage 3 verification, and Stage 4 assembly are not run by this endpoint yet.
 
 ```json
 {
@@ -147,7 +147,7 @@ The settings object is strict and accepts only these values and constraints:
 | --- | --- |
 | `detector_id` | `rfdetr-seg-medium` for the initial registry. |
 | `model_id` | `kiyo-ltx-v1.2`, `open-jasna-ltx`, `seedvr2-3b`, `flashvsr-plus`, `ltx-2.5-ic-loras`, `kiyo-v4`, or a registered custom ID. |
-| `sensitivity`, `prior_demosaic_sensitivity` | `normal` or `high`. |
+| `sensitivity`, `prior_demosaic_sensitivity` | `normal` or `high`. Stage 1 maps detector sensitivity to confidence thresholds `0.35` (`normal`) and `0.25` (`high`). |
 | `minimum_area_percent` | Number in `0..100`; default `2.0`. |
 | `gap_bridge_frames`, `context_padding_frames` | Non-negative integers; defaults `18` and `12`. Padding is clamped at a hard cut when `respect_hard_cuts` is true. |
 | `respect_hard_cuts`, `protect_faces`, `restore_even_if_uncensored`, `full_frame`, `limit_1080p`, `keep_full_frame_rate`, `vr_video`, `export_patch` | Booleans. Defaults are `true`, `true`, `false`, `false`, `false`, `false`, `false`, and `false`, respectively. |
@@ -237,6 +237,8 @@ The first client frame must be:
 
 The server answers `{"type":"auth.ok","session_id":"uuid"}` or closes with policy code `1008`. After auth, the client may send `{"type":"subscribe","job_ids":["uuid"],"after_seq":123}`. The server replays durable events after that cursor, then streams live events. Reconnect uses the greatest observed `seq`; the UI de-duplicates by `(job_id, seq)`.
 
+If an authenticated subscription cannot be resolved, the server sends an unsequenced error frame before any job-specific event: `{"protocol_version":1,"type":"error","error":{"code":"not_found","message":"A subscribed job was not found.","retryable":false,"details":{}}}`. The client handles this envelope before applying job ID or sequence checks. Protocol v2 uses the same envelope with `protocol_version: 2`.
+
 Every event has this envelope:
 
 ```json
@@ -249,7 +251,7 @@ Locked event types:
 - `job.state`: state transition and reason.
 - `stage.changed`: stage number, stage name, and `running|paused|completed|failed|skipped` state.
 - `probe.completed`: source stream metadata and resolved frame/timebase range.
-- `scan.progress`: decoded frame, total when known, detector FPS, positive count, and skipped-frame count.
+- `scan.progress`: decoded frame and total source frames, phase-scoped progress, elapsed time, scanner throughput, detector FPS, phase ETA, positive count, skipped-frame count, and the last sampled frame. Measurements that cannot yet be known are `null`.
 - `span.updated`: span ID, inclusive frame bounds, kind, revision, ROI summary, and state.
 - `restore.progress`: span ID, window bounds, model ID, completed windows, and total windows.
 - `verification.result`: span ID, attempt, named metrics, pass/borderline/fail verdict, and retry decision.
@@ -260,13 +262,29 @@ Locked event types:
 
 Sequence numbers are strictly increasing per job and persisted. Telemetry may be coalesced; state, span, verification, and terminal events are never dropped. A reconnect older than retained event history receives a new `job.snapshot` and the current event cursor.
 
+`scan.progress.data` uses these fields:
+
+- `phase`: `coarse`, `fine`, or `complete`. `fine` is emitted only when the fine pass has samples.
+- `progress_scope`: `phase` for coarse/fine work, `stage` for the final completed scan. The percentage is never presented as whole-job progress.
+- `processed_samples`, `total_samples`, and `progress_percent`: counts and percentage for the active phase; `null` when that phase has no samples.
+- `elapsed_seconds`: measured scanner stage time, accumulated across pause/resume of the same stage attempt.
+- `samples_per_second`: measured wall-clock scanner throughput for the active phase. It is `null` before a rate can be measured and on the completion event.
+- `phase_eta_seconds`: an estimate for the active phase only, derived from its measured scanner throughput; it is `null` before a rate can be measured or when no work is present.
+- `decoded_frame` and `total_frames`: latest decoded source frame (nullable before decoding) and full source frame count.
+- `detector_fps`: detector calls per second of detector-call time for the active phase; `null` if no new detector work was measured or on completion.
+- `positive_count`: unique source frames with detector-positive results observed so far.
+- `skipped_frame_count`: `null` while detection/grouping is incomplete; at completion, the number of frames classified as clean passthrough.
+- `last_processed_frame`: latest sampled detector frame, or `null` before any sample is processed.
+
+`job.snapshot.data.progress` carries the most recent safe progress checkpoint so a reconnect can redraw the panel even if earlier progress events were pruned. It excludes local journal paths, source hashes, and detector identity details.
+
 ## 5. Durable job and span state
 
 SQLite is the source of truth. WAL mode is enabled. Every stage transition and verification result commits before publication.
 
 Minimum tables:
 
-- `jobs(job_id, created_at, updated_at, state, stage, request_json, resolved_media_json, output_path, error_json, event_seq)`
+- `jobs(job_id, created_at, updated_at, state, stage, request_json, resolved_media_json, progress_json, output_path, error_json, event_seq)`
 - `stage_runs(job_id, stage, attempt, state, started_at, finished_at, checkpoint_json, error_json)`
 - `spans(job_id, span_id, revision, start_frame, end_frame, kind, state, roi_json, metrics_json, retry_count, output_ref)`
 - `events(job_id, seq, at, type, payload_json)`

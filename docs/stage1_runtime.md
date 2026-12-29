@@ -4,6 +4,8 @@ Date: 2026-12-29
 Host: Windows 11 x64; workspace `F:\Nirmal`
 Status: passed (Stage 1 scaffold gates)
 
+> Historical note: the original Stage 1 scaffold record below predates the Stage 2 scanner branch. The current implementation status and measurements are recorded in the Stage 2 section at the end of this file and in [`benchmark_report.md`](benchmark_report.md).
+
 ## Python core
 
 The BM-1 core-runtime branch was reviewed and merged into `main` from commit
@@ -94,8 +96,11 @@ Installed and observed versions:
 - BM-2 and BM-3 runtime work is not included in this gate; Stage 2 starts with the
   scanner and muxer implementation, followed by the model engine and verification
   stages.
-- Keep the Kukkiri model import read-only. Its Kiyo LTX artifacts are present, but
-  the unverified weights license prevents an inference-ready verification claim.
+- Keep the Kukkiri model import read-only. The registry records the Kiyo LTX
+  weight license as LTX-2.x Community — Non-Commercial, based on the Kukkiri
+  documentation. That license finding does not verify an inference engine or make
+  the model runnable in Nirmal; its LTX packages remain excluded pending provenance
+  checks below.
 - Add automatic discovery of configured Kukkiri roots at startup. The current
   service accepts explicit roots and an import request; no default F: path is
   hard-coded or auto-discovered.
@@ -105,3 +110,30 @@ Installed and observed versions:
 
 The host reports one RTX 4070. No RTX 3060 is currently visible, so dual-GPU and
 6-GB profile checks remain unverified on this machine.
+
+## Stage 2 branch checkpoint — 2026-12-29
+
+The feature branch `t3/advance-stage-2-scanner-and-muxer` adds a real Stage 1
+continuous scanner and standalone timestamp-aware Stage 4 muxer primitives. The scanner loads Kukkiri's
+verified RF-DETR artifact read-only, probes media with PyAV/ffprobe, checkpoints
+scans in SQLite, and emits durable telemetry. A run on Kukkiri's synthetic mosaic
+sample detected one continuous 192-frame mosaic span. The measured scanner and
+minimal LTX smoke results are recorded in [`benchmark_report.md`](benchmark_report.md).
+
+Persisted v1 jobs still in `queued` state are resubmitted to the Stage 1
+dispatcher on core startup. Jobs interrupted after entering probe or scan are
+recovered as paused and can be resumed. Neither path advances a job beyond the
+scan stage.
+
+The isolated Nirmal LTX subprocess boundary now calls Kukkiri's real
+`LtxRestorer` in the separate `F:\kukkiri\python.exe` environment, and a real
+9-frame synthetic request passed through that boundary. Its API jobs are still
+not connected to scan manifests, ROI extraction/compositing, verification, or the
+muxer. Stage 3 verification orchestration and integrated upscaler inference remain
+open. The API exposes v1 and v2, but v2 processing reports
+`processing_workers_ready: false` and refuses new submissions instead of leaving
+them queued. Full Studio-to-core processing and release packaging remain open.
+
+The current feature branch also contains the v2 batch preflight and upscaler
+registry, but the advertised model checkpoints remain unverified and no upscaler
+inference has run. The Stage 2 branch is not merged to `main` in this checkpoint.

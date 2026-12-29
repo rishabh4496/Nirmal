@@ -1,0 +1,672 @@
+"""Host-side isolated LTX restoration worker boundary.
+
+Invokes a separately configured worker Python executable via ``subprocess.Popen``
+using a bounded temp request/result directory and Nirmal-owned cache/temp
+environment variables. Never imports ``torch``, ``numpy``, ``kukkiri``, or
+``ltx_core`` into the FastAPI host process.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from nirmal.core.paths import resolve_temp_root
+
+from .ltx_env import (
+    DEFAULT_FORBIDDEN_WRITE_ROOTS,
+    assert_writable_path_allowed,
+    build_worker_env,
+    check_ltx_weights_present,
+    resolve_kukkiri_weights_dir,
+)
+from .ltx_protocol import (
+    ColorOrder,
+    LtxBounds,
+    LtxWorkerError,
+    LtxWorkerErrorCode,
+    LtxWorkerRequest,
+    LtxWorkerResult,
+    LtxWorkerUnavailableError,
+    extract_buffer_info,
+    read_and_validate_tensor_file,
+    validate_frame_buffer,
+    validate_manifest_bytes,
+    write_tensor_file,
+)
+
+DEFAULT_ENTRY_SCRIPT = Path(__file__).resolve().with_name("ltx_subprocess_entry.py")
+_UNAVAILABLE_CODES = frozenset(
+    {
+        LtxWorkerErrorCode.DISABLED.value,
+        LtxWorkerErrorCode.INTERPRETER_UNAVAILABLE.value,
+        LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
+        LtxWorkerErrorCode.WEIGHTS_UNAVAILABLE.value,
+    }
+)
+
+
+def _finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
+
+
+@dataclass(frozen=True)
+class LtxWorkerConfig:
+    enabled: bool = False
+    python_executable: str | Path | None = None
+    weights_root: str | Path | None = None
+    weights_version: str = "ltx-v1.2"
+    cache_root: str | Path | None = None
+    temp_root: str | Path | None = None
+    device: str = "cuda"
+    compile: bool = False
+    timeout_seconds: float = 300.0
+    kill_grace_seconds: float = 5.0
+    forbidden_write_roots: tuple[str | Path, ...] = DEFAULT_FORBIDDEN_WRITE_ROOTS
+    bounds: LtxBounds = field(default_factory=LtxBounds)
+    entry_script: Path = DEFAULT_ENTRY_SCRIPT
+    extra_env: Mapping[str, str] | None = None
+
+    def __post_init__(self) -> None:
+        if not _finite_number(self.timeout_seconds) or self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be greater than zero")
+        if not _finite_number(self.kill_grace_seconds) or self.kill_grace_seconds < 0:
+            raise ValueError("kill_grace_seconds must be non-negative")
+
+
+@dataclass(frozen=True)
+class LtxAvailability:
+    available: bool
+    code: str | None = None
+    reason: str | None = None
+    weights_dir: str | None = None
+    missing_weights: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LtxRestorationResult:
+    request_id: str
+    data: bytes
+    shape: tuple[int, int, int, int]
+    dtype: str
+    color_order: ColorOrder
+    sha256: str
+    runtime: dict[str, Any] = field(default_factory=dict)
+
+
+class _BoundedPipeReader:
+    """Drains a subprocess pipe continuously while capping retained bytes."""
+
+    def __init__(self, stream: Any, max_bytes: int) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._chunks: list[bytes] = []
+        self._captured = 0
+        self.truncated = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            while True:
+                chunk = self._stream.read(4096)
+                if not chunk:
+                    break
+                remaining = self._max_bytes - self._captured
+                if remaining > 0:
+                    slice_bytes = chunk[:remaining]
+                    self._chunks.append(slice_bytes)
+                    self._captured += len(slice_bytes)
+                if len(chunk) > remaining:
+                    self.truncated = True
+        except OSError:
+            pass
+        finally:
+            try:
+                self._stream.close()
+            except OSError:
+                pass
+
+    def join(self, timeout: float = 2.0) -> str:
+        self._thread.join(timeout=timeout)
+        return b"".join(self._chunks).decode("utf-8", errors="replace").strip()
+
+
+def _terminate_process_tree(proc: subprocess.Popen[bytes], grace_seconds: float) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=max(1.0, grace_seconds),
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=max(0.2, grace_seconds))
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.terminate()
+        try:
+            proc.wait(timeout=grace_seconds)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.kill()
+    try:
+        proc.wait(timeout=2.0)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _cleanup_work_dir(work_dir: Path) -> str | None:
+    if not work_dir.exists():
+        return None
+    last_error: OSError | None = None
+    for attempt in range(5):
+        try:
+            shutil.rmtree(work_dir)
+            return None
+        except OSError as exc:
+            last_error = exc
+            time.sleep(0.05 * (attempt + 1))
+    return str(last_error) if last_error is not None else "unknown cleanup failure"
+
+
+def _tail(text: str, limit: int = 2048) -> str:
+    if len(text) <= limit:
+        return text
+    return text[-limit:]
+
+
+def _resolve_roots(config: LtxWorkerConfig) -> tuple[Path, Path]:
+    if config.cache_root is not None and config.temp_root is not None:
+        return Path(config.cache_root), Path(config.temp_root)
+    base = Path(resolve_temp_root())
+    cache_root = Path(config.cache_root) if config.cache_root is not None else base / "ltx-cache"
+    temp_root = Path(config.temp_root) if config.temp_root is not None else base / "ltx-requests"
+    return cache_root, temp_root
+
+
+class LtxWorkerClient:
+    """Executes isolated LTX restoration requests in a separate Python process."""
+
+    def __init__(self, config: LtxWorkerConfig) -> None:
+        self.config = config
+
+    def check_availability(self, *, adapter_path: str | Path | None = None) -> LtxAvailability:
+        cfg = self.config
+        if not cfg.enabled:
+            return LtxAvailability(
+                available=False,
+                code=LtxWorkerErrorCode.DISABLED.value,
+                reason="LTX worker is disabled in configuration.",
+            )
+        if cfg.python_executable is None or not str(cfg.python_executable).strip():
+            return LtxAvailability(
+                available=False,
+                code=LtxWorkerErrorCode.INTERPRETER_UNAVAILABLE.value,
+                reason="No isolated worker Python executable is configured.",
+            )
+        python_path = Path(cfg.python_executable)
+        if not python_path.is_absolute() or not python_path.is_file():
+            return LtxAvailability(
+                available=False,
+                code=LtxWorkerErrorCode.INTERPRETER_UNAVAILABLE.value,
+                reason=f"Configured worker Python executable does not exist: {python_path}",
+            )
+        if not cfg.entry_script.is_file():
+            return LtxAvailability(
+                available=False,
+                code=LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
+                reason=f"LTX worker entrypoint script is missing: {cfg.entry_script}",
+            )
+        if cfg.weights_root is None or not str(cfg.weights_root).strip():
+            return LtxAvailability(
+                available=False,
+                code=LtxWorkerErrorCode.WEIGHTS_UNAVAILABLE.value,
+                reason="No read-only weights_root is configured for the LTX worker.",
+            )
+        weights_root = Path(cfg.weights_root)
+        if not weights_root.is_absolute() or not weights_root.is_dir():
+            return LtxAvailability(
+                available=False,
+                code=LtxWorkerErrorCode.WEIGHTS_UNAVAILABLE.value,
+                reason=f"Configured read-only weights_root does not exist: {weights_root}",
+            )
+
+        weights_dir = resolve_kukkiri_weights_dir(weights_root, cfg.weights_version)
+        present, missing = check_ltx_weights_present(
+            weights_dir, cfg.weights_version, adapter_path=adapter_path
+        )
+        if not present:
+            return LtxAvailability(
+                available=False,
+                code=LtxWorkerErrorCode.WEIGHTS_UNAVAILABLE.value,
+                reason=f"Required LTX weights are missing under {weights_dir}.",
+                weights_dir=str(weights_dir),
+                missing_weights=tuple(missing),
+            )
+
+        cache_root, temp_root = _resolve_roots(cfg)
+        try:
+            assert_writable_path_allowed(
+                cache_root,
+                label="cache_root",
+                weights_root=weights_root,
+                forbidden_roots=cfg.forbidden_write_roots,
+            )
+            assert_writable_path_allowed(
+                temp_root,
+                label="temp_root",
+                weights_root=weights_root,
+                forbidden_roots=cfg.forbidden_write_roots,
+            )
+        except LtxWorkerError as exc:
+            return LtxAvailability(
+                available=False,
+                code=exc.code,
+                reason=exc.message,
+                weights_dir=str(weights_dir),
+            )
+
+        return LtxAvailability(available=True, weights_dir=str(weights_dir))
+
+    def restore(
+        self,
+        crops: Any,
+        *,
+        crops_shape: tuple[int, int, int, int] | None = None,
+        crops_dtype: str | None = None,
+        input_color_order: ColorOrder = "RGB",
+        lead: Any = None,
+        lead_shape: tuple[int, int, int, int] | None = None,
+        lead_dtype: str | None = None,
+        lead_color_order: ColorOrder | None = None,
+        output_color_order: ColorOrder = "RGB",
+        strength: float = 1.05,
+        adapter_path: str | Path | None = None,
+        resident_blocks: int | None = None,
+        map_blocks: bool = False,
+        low_memory: bool = False,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+        request_id: str | None = None,
+    ) -> LtxRestorationResult:
+        cfg = self.config
+        availability = self.check_availability(adapter_path=adapter_path)
+        if not availability.available:
+            if availability.code == LtxWorkerErrorCode.CACHE_PATH_FORBIDDEN.value:
+                raise LtxWorkerError(
+                    availability.reason or "Configured cache/temp path is forbidden",
+                    code=availability.code,
+                )
+            raise LtxWorkerUnavailableError(
+                availability.reason or "LTX worker is unavailable",
+                code=availability.code or LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
+                details={
+                    "weights_dir": availability.weights_dir,
+                    "missing_weights": list(availability.missing_weights),
+                },
+            )
+
+        effective_timeout = cfg.timeout_seconds if timeout_seconds is None else timeout_seconds
+        if not _finite_number(effective_timeout) or effective_timeout <= 0:
+            raise LtxWorkerError(
+                "timeout_seconds must be greater than zero",
+                code=LtxWorkerErrorCode.INVALID_REQUEST,
+            )
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise LtxWorkerError(
+                "LTX restoration request was cancelled before launch",
+                code=LtxWorkerErrorCode.CANCELLED,
+            )
+
+        resolved_adapter: str | None = None
+        if adapter_path is not None:
+            adapter = Path(adapter_path)
+            if not adapter.is_absolute() or not adapter.is_file():
+                raise LtxWorkerUnavailableError(
+                    f"Configured adapter file does not exist: {adapter}",
+                    code=LtxWorkerErrorCode.WEIGHTS_UNAVAILABLE,
+                )
+            resolved_adapter = str(adapter.resolve())
+
+        crops_bytes, resolved_crops_shape, resolved_crops_dtype = extract_buffer_info(
+            crops, shape=crops_shape, dtype=crops_dtype
+        )
+        validate_frame_buffer(
+            crops_bytes,
+            shape=resolved_crops_shape,
+            dtype=resolved_crops_dtype,
+            color_order=input_color_order,
+            bounds=cfg.bounds,
+            expected_dtype="uint8",
+            error_code=LtxWorkerErrorCode.INVALID_REQUEST,
+        )
+
+        lead_bytes: bytes | None = None
+        resolved_lead_shape: tuple[int, int, int, int] | None = None
+        resolved_lead_dtype: str | None = None
+        effective_lead_order: ColorOrder = input_color_order if lead_color_order is None else lead_color_order
+        if lead is not None:
+            lead_bytes, resolved_lead_shape, resolved_lead_dtype = extract_buffer_info(
+                lead, shape=lead_shape, dtype=lead_dtype
+            )
+            validate_frame_buffer(
+                lead_bytes,
+                shape=resolved_lead_shape,
+                dtype=resolved_lead_dtype,
+                color_order=effective_lead_order,
+                bounds=cfg.bounds,
+                expected_dtype="uint8",
+                error_code=LtxWorkerErrorCode.INVALID_REQUEST,
+            )
+            if resolved_lead_shape[1:] != resolved_crops_shape[1:]:
+                raise LtxWorkerError(
+                    f"lead spatial shape {resolved_lead_shape[1:]} does not match crops {resolved_crops_shape[1:]}",
+                    code=LtxWorkerErrorCode.INVALID_REQUEST,
+                )
+
+        if output_color_order not in ("RGB", "BGR"):
+            raise LtxWorkerError(
+                f"output_color_order must be 'RGB' or 'BGR', got {output_color_order!r}",
+                code=LtxWorkerErrorCode.INVALID_REQUEST,
+            )
+
+        req_id = request_id or uuid.uuid4().hex
+        weights_root = Path(cfg.weights_root).resolve()  # type: ignore[arg-type]
+        cache_root, temp_root = _resolve_roots(cfg)
+        assert_writable_path_allowed(
+            cache_root,
+            label="cache_root",
+            weights_root=weights_root,
+            forbidden_roots=cfg.forbidden_write_roots,
+        )
+        assert_writable_path_allowed(
+            temp_root,
+            label="temp_root",
+            weights_root=weights_root,
+            forbidden_roots=cfg.forbidden_write_roots,
+        )
+        temp_root.mkdir(parents=True, exist_ok=True)
+        work_dir = Path(tempfile.mkdtemp(prefix=f"ltx_{req_id[:8]}_", dir=str(temp_root)))
+
+        try:
+            env = build_worker_env(
+                work_dir=work_dir,
+                cache_root=cache_root,
+                weights_root=weights_root,
+                forbidden_roots=cfg.forbidden_write_roots,
+                extra_env=cfg.extra_env,
+            )
+
+            crops_desc = write_tensor_file(
+                work_dir,
+                "crops.bin",
+                crops_bytes,
+                shape=resolved_crops_shape,
+                dtype="uint8",
+                color_order=input_color_order,
+                bounds=cfg.bounds,
+            )
+            lead_desc = None
+            if lead_bytes is not None and resolved_lead_shape is not None:
+                lead_desc = write_tensor_file(
+                    work_dir,
+                    "lead.bin",
+                    lead_bytes,
+                    shape=resolved_lead_shape,
+                    dtype="uint8",
+                    color_order=effective_lead_order,
+                    bounds=cfg.bounds,
+                )
+
+            try:
+                request = LtxWorkerRequest(
+                    request_id=req_id,
+                    weights_root=str(weights_root),
+                    weights_version=cfg.weights_version,
+                    adapter_path=resolved_adapter,
+                    device=cfg.device,
+                    compile=cfg.compile,
+                    strength=strength,
+                    resident_blocks=resident_blocks,
+                    map_blocks=map_blocks,
+                    low_memory=low_memory,
+                    crops=crops_desc,
+                    lead=lead_desc,
+                    output_color_order=output_color_order,
+                    expected_output_shape=resolved_crops_shape,
+                    expected_output_dtype="uint8",
+                    max_tensor_bytes=cfg.bounds.max_tensor_bytes,
+                    max_manifest_bytes=cfg.bounds.max_manifest_bytes,
+                )
+            except ValidationError as exc:
+                raise LtxWorkerError(
+                    f"Invalid LTX worker request: {exc}",
+                    code=LtxWorkerErrorCode.INVALID_REQUEST,
+                ) from exc
+
+            request_bytes = json.dumps(
+                request.model_dump(mode="json"),
+                ensure_ascii=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if len(request_bytes) > cfg.bounds.max_manifest_bytes:
+                raise LtxWorkerError(
+                    f"Request manifest exceeds max_manifest_bytes ({len(request_bytes)})",
+                    code=LtxWorkerErrorCode.INVALID_REQUEST,
+                )
+            request_path = work_dir / "request.json"
+            request_path.write_bytes(request_bytes)
+
+            command = [
+                str(Path(cfg.python_executable)),  # type: ignore[arg-type]
+                str(cfg.entry_script),
+                "--request",
+                str(request_path),
+            ]
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(work_dir),
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "shell": False,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+
+            try:
+                proc = subprocess.Popen(command, **popen_kwargs)
+            except OSError as exc:
+                raise LtxWorkerUnavailableError(
+                    f"Failed to launch worker interpreter {cfg.python_executable}: {exc}",
+                    code=LtxWorkerErrorCode.INTERPRETER_UNAVAILABLE,
+                ) from exc
+
+            stdout_reader = _BoundedPipeReader(proc.stdout, cfg.bounds.max_output_capture_bytes)
+            stderr_reader = _BoundedPipeReader(proc.stderr, cfg.bounds.max_output_capture_bytes)
+            deadline = time.monotonic() + effective_timeout
+
+            try:
+                while proc.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        _terminate_process_tree(proc, cfg.kill_grace_seconds)
+                        stdout_tail = _tail(stdout_reader.join())
+                        stderr_tail = _tail(stderr_reader.join())
+                        raise LtxWorkerError(
+                            f"LTX worker request {req_id} was cancelled",
+                            code=LtxWorkerErrorCode.CANCELLED,
+                            details={
+                                "request_id": req_id,
+                                "stdout_tail": stdout_tail,
+                                "stderr_tail": stderr_tail,
+                            },
+                        )
+                    if time.monotonic() >= deadline:
+                        _terminate_process_tree(proc, cfg.kill_grace_seconds)
+                        stdout_tail = _tail(stdout_reader.join())
+                        stderr_tail = _tail(stderr_reader.join())
+                        raise LtxWorkerError(
+                            f"LTX worker request {req_id} timed out after {effective_timeout:.2f}s",
+                            code=LtxWorkerErrorCode.TIMEOUT,
+                            retryable=True,
+                            details={
+                                "request_id": req_id,
+                                "timeout_seconds": effective_timeout,
+                                "stdout_tail": stdout_tail,
+                                "stderr_tail": stderr_tail,
+                            },
+                        )
+                    time.sleep(0.05)
+            except BaseException:
+                if proc.poll() is None:
+                    _terminate_process_tree(proc, cfg.kill_grace_seconds)
+                stdout_reader.join(timeout=1.0)
+                stderr_reader.join(timeout=1.0)
+                raise
+
+            returncode = proc.wait()
+            stdout_tail = _tail(stdout_reader.join())
+            stderr_tail = _tail(stderr_reader.join())
+            result_path = work_dir / request.result_file
+
+            if not result_path.is_file():
+                raise LtxWorkerError(
+                    f"LTX worker exited with code {returncode} without writing a result manifest",
+                    code=LtxWorkerErrorCode.SUBPROCESS_FAILED,
+                    details={
+                        "request_id": req_id,
+                        "exit_code": returncode,
+                        "stdout_tail": stdout_tail,
+                        "stderr_tail": stderr_tail,
+                        "stdout_truncated": stdout_reader.truncated,
+                        "stderr_truncated": stderr_reader.truncated,
+                    },
+                )
+
+            raw_result = validate_manifest_bytes(
+                result_path,
+                max_bytes=cfg.bounds.max_manifest_bytes,
+                error_code=LtxWorkerErrorCode.PROTOCOL_ERROR,
+            )
+            try:
+                parsed_result = LtxWorkerResult.model_validate_json(raw_result)
+            except (UnicodeDecodeError, ValueError, ValidationError) as exc:
+                raise LtxWorkerError(
+                    f"LTX worker wrote an invalid result manifest: {exc}",
+                    code=LtxWorkerErrorCode.PROTOCOL_ERROR,
+                    details={
+                        "request_id": req_id,
+                        "exit_code": returncode,
+                        "stderr_tail": stderr_tail,
+                    },
+                ) from exc
+
+            if parsed_result.request_id != req_id:
+                raise LtxWorkerError(
+                    f"LTX worker result request_id mismatch: {parsed_result.request_id!r} != {req_id!r}",
+                    code=LtxWorkerErrorCode.PROTOCOL_ERROR,
+                )
+
+            if not parsed_result.ok:
+                code = parsed_result.error_code or LtxWorkerErrorCode.SUBPROCESS_FAILED.value
+                message = parsed_result.error_message or f"LTX worker failed with code {code}"
+                details = {
+                    "request_id": req_id,
+                    "exit_code": returncode,
+                    "runtime": parsed_result.runtime,
+                    "stderr_tail": stderr_tail,
+                }
+                if code in _UNAVAILABLE_CODES:
+                    raise LtxWorkerUnavailableError(message, code=code, details=details)
+                raise LtxWorkerError(message, code=code, details=details)
+
+            if returncode != 0:
+                raise LtxWorkerError(
+                    f"LTX worker reported ok=true but exited with non-zero code {returncode}",
+                    code=LtxWorkerErrorCode.PROTOCOL_ERROR,
+                    details={"request_id": req_id, "exit_code": returncode, "stderr_tail": stderr_tail},
+                )
+
+            assert parsed_result.output is not None
+            output_bytes = read_and_validate_tensor_file(
+                work_dir,
+                parsed_result.output,
+                expected_shape=resolved_crops_shape,
+                expected_dtype="uint8",
+                expected_color_order=output_color_order,
+                bounds=cfg.bounds,
+                error_code=LtxWorkerErrorCode.INVALID_RESPONSE,
+            )
+
+            return LtxRestorationResult(
+                request_id=req_id,
+                data=output_bytes,
+                shape=parsed_result.output.shape,
+                dtype=parsed_result.output.dtype,
+                color_order=parsed_result.output.color_order,
+                sha256=parsed_result.output.sha256,
+                runtime=parsed_result.runtime,
+            )
+        finally:
+            cleanup_error = _cleanup_work_dir(work_dir)
+            if cleanup_error is not None:
+                raise LtxWorkerError(
+                    "LTX worker request files could not be removed from temporary storage.",
+                    code=LtxWorkerErrorCode.CLEANUP_FAILED,
+                    details={"request_id": req_id},
+                )
+
+
+def run_ltx_restore(config: LtxWorkerConfig, crops: Any, **kwargs: Any) -> LtxRestorationResult:
+    """Convenience helper that executes a single request via ``LtxWorkerClient``."""
+    return LtxWorkerClient(config).restore(crops, **kwargs)

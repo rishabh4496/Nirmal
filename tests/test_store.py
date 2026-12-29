@@ -70,6 +70,14 @@ def test_store_initializes_wal_and_persists_queued_job(tmp_path):
         assert loaded.request["settings"]["temp_root"]
 
 
+def test_queued_job_ids_excludes_jobs_already_started(store, tmp_path):
+    queued = store.create_job(make_request(tmp_path, output_name="queued.mkv"))
+    started = store.create_job(make_request(tmp_path, output_name="started.mkv"))
+    store.transition_job(started.job_id, JobState.PROBING)
+
+    assert store.queued_job_ids() == [queued.job_id]
+
+
 def test_create_job_requires_local_input_and_both_roots(store, tmp_path):
     request = make_request(tmp_path)
     missing_root_settings = JobSettings()
