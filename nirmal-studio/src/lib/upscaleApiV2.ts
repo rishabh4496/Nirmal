@@ -1066,7 +1066,9 @@ export function isCanonicalUuidV4(value: unknown): value is string {
   return typeof value === 'string' && CANONICAL_UUID4_RE.test(value)
 }
 
-export function validateWsV2SubscribeTarget(options: WsV2SubscribeOptions): ApiV2Error | null {
+export function validateWsV2SubscribeTarget(
+  options: WsV2SubscriptionTarget & Partial<WsV2SubscriptionOptions>,
+): ApiV2Error | null {
   if (!isRecord(options)) {
     return validationError('subscription', 'Subscription options are required.')
   }
@@ -1103,6 +1105,11 @@ export function validateWsV2SubscribeTarget(options: WsV2SubscribeOptions): ApiV
       }
     }
   }
+  if (options.maxReconnectAttempts !== undefined && options.maxReconnectAttempts !== Number.POSITIVE_INFINITY) {
+    if (!isNonNegativeInteger(options.maxReconnectAttempts)) {
+      return validationError('maxReconnectAttempts', 'maxReconnectAttempts must be a non-negative safe integer or Infinity.')
+    }
+  }
   return null
 }
 
@@ -1136,6 +1143,12 @@ export function parseWsV2Event(payload: unknown): WsV2Event {
   }
   const eventType = payload.type as WsV2PersistedEventType
   const data = payload.data
+  if (data.batch_id !== undefined && data.batch_id !== base.batch_id) {
+    throw new Error('Event data.batch_id must match envelope batch_id.')
+  }
+  if (base.job_id !== null && data.job_id !== undefined && data.job_id !== base.job_id) {
+    throw new Error('Event data.job_id must match envelope job_id.')
+  }
 
   switch (eventType) {
     case 'batch.snapshot':
@@ -1373,8 +1386,11 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
         Number.isFinite(options.maxReconnectDelayMs) ? options.maxReconnectDelayMs! : DEFAULT_WS_RECONNECT_MAX_MS,
       )
       const maxReconnectAttempts = options.maxReconnectAttempts === undefined
+        || options.maxReconnectAttempts === Number.POSITIVE_INFINITY
         ? Number.POSITIVE_INFINITY
-        : Math.max(0, options.maxReconnectAttempts)
+        : Number.isFinite(options.maxReconnectAttempts)
+          ? Math.max(0, Math.floor(options.maxReconnectAttempts))
+          : 0
 
       if (options.afterSeqByBatch !== undefined) {
         for (const [batchId, cursor] of Object.entries(options.afterSeqByBatch)) {
@@ -1443,7 +1459,11 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
           }
         }
         if (unknownJobIds.length > 0) {
-          frames.push({ type: 'subscribe', job_ids: unknownJobIds, after_seq: initialAfterSeq })
+          let unknownAfterSeq = initialAfterSeq
+          for (const cursor of batchCursors.values()) {
+            if (cursor < unknownAfterSeq) unknownAfterSeq = cursor
+          }
+          frames.push({ type: 'subscribe', job_ids: unknownJobIds, after_seq: unknownAfterSeq })
         }
         return frames
       }
@@ -1465,6 +1485,7 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
         reconnectAttempts += 1
         retryDelayMs = Math.min(retryDelayMs * 2, maxReconnectDelayMs)
         emitStatus('reconnecting', message)
+        if (disposed || terminal) return
         clearReconnectTimer()
         reconnectTimer = globalThis.setTimeout(() => {
           reconnectTimer = null
@@ -1476,6 +1497,7 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
         if (disposed || terminal) return
         authenticated = false
         emitStatus(reconnectAttempts > 0 ? 'reconnecting' : 'connecting', 'Connecting to API v2 event stream…')
+        if (disposed || terminal) return
         let currentSocket: WsV2SocketLike
         try {
           currentSocket = new webSocketImpl(wsUrl)
@@ -1489,6 +1511,7 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
         const handleOpen = () => {
           if (disposed || terminal || socket !== currentSocket) return
           emitStatus('authenticating', 'Authenticating API v2 event stream…')
+          if (disposed || terminal || socket !== currentSocket) return
           const authFrame: WsV2AuthFrame = { type: 'auth', protocol_version: PROTOCOL_VERSION_V2, token }
           try {
             currentSocket.send(JSON.stringify(authFrame))
@@ -1527,6 +1550,7 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
               return
             }
             emitStatus('connected', 'Connected to API v2 event stream.')
+            if (disposed || terminal) return
             options.onAuthenticated?.(parsed.frame.session_id)
             return
           }
@@ -1542,15 +1566,17 @@ export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApi
           if (mode === 'batch' && !targetIdSet.has(event.batch_id)) {
             return
           }
+          if (mode === 'job' && event.job_id !== null && targetIdSet.has(event.job_id)) {
+            jobToBatch.set(event.job_id, event.batch_id)
+          }
           const previousCursor = batchCursors.get(event.batch_id) ?? initialAfterSeq
           if (event.batch_seq <= previousCursor) {
             return
           }
           batchCursors.set(event.batch_id, event.batch_seq)
           if (mode === 'job') {
-            if (event.job_id !== null && targetIdSet.has(event.job_id)) {
-              jobToBatch.set(event.job_id, event.batch_id)
-            } else if (!(includeBatchEventsForJobs && event.job_id === null)) {
+            const isSubscribedJob = event.job_id !== null && targetIdSet.has(event.job_id)
+            if (!isSubscribedJob && !(includeBatchEventsForJobs && event.job_id === null)) {
               return
             }
           }
@@ -1703,7 +1729,7 @@ function parseBatchSnapshotEventData(data: Record<string, unknown>): BatchSnapsh
   if (!isRecord(data.counts)) throw new Error('batch.snapshot.counts must be an object.')
   const counts: Record<string, number> = {}
   for (const [key, value] of Object.entries(data.counts)) {
-    if (!isNonNegativeInteger(value)) throw new Error(`batch.snapshot.counts.${key} must be a non-negative integer.`)
+    if (!isNonNegativeInteger(value)) throw new Error('batch.snapshot.counts values must be non-negative integers.')
     counts[key] = value
   }
   const manifest = data.manifest.map((item, index) => parseBatchManifestItem(item, `batch.snapshot.manifest[${index}]`))
@@ -2162,7 +2188,9 @@ function redactError(error: ApiV2Error, token: string): ApiV2Error {
 }
 
 function redactRecord(record: Record<string, unknown>, token: string): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(record).map(([key, value]) => [key, redactValue(value, token)]))
+  return Object.fromEntries(
+    Object.entries(record).map(([key, value]) => [redactText(key, token), redactValue(value, token)]),
+  )
 }
 
 function redactValue(value: unknown, token: string): unknown {

@@ -156,16 +156,23 @@ describe('API v2 WebSocket validation and parsing', () => {
     assert.equal(isCanonicalUuidV4('AAAAAAAA-1111-4111-8111-111111111111'), false)
     assert.equal(isCanonicalUuidV4('not-a-uuid'), false)
 
+    assert.equal(validateWsV2SubscribeTarget({ batchIds: [BATCH_A] }), null)
+    assert.equal(validateWsV2SubscribeTarget({ jobIds: [JOB_1], afterSeq: 0 }), null)
+    assert.equal(validateWsV2SubscribeTarget({ batchIds: [BATCH_A], maxReconnectAttempts: Number.POSITIVE_INFINITY }), null)
+    assert.equal(validateWsV2SubscribeTarget({ batchIds: [BATCH_A], maxReconnectAttempts: 0 }), null)
+    assert.equal(validateWsV2SubscribeTarget({ batchIds: [BATCH_A], maxReconnectAttempts: 3 }), null)
     assert.equal(validateWsV2SubscribeTarget({ batchIds: [BATCH_A], onEvent: () => {} }), null)
     assert.equal(validateWsV2SubscribeTarget({ jobIds: [JOB_1], afterSeq: 0, onEvent: () => {} }), null)
-    assert.ok(validateWsV2SubscribeTarget({ batchIds: [], onEvent: () => {} }))
-    assert.ok(validateWsV2SubscribeTarget({ batchIds: ['AAAAAAAA-1111-4111-8111-111111111111'], onEvent: () => {} }))
-    assert.ok(validateWsV2SubscribeTarget({ batchIds: [BATCH_A], afterSeq: -1, onEvent: () => {} }))
-    assert.ok(validateWsV2SubscribeTarget({ batchIds: [BATCH_A], afterSeq: 1.5, onEvent: () => {} }))
+    assert.ok(validateWsV2SubscribeTarget({ batchIds: [] }))
+    assert.ok(validateWsV2SubscribeTarget({ batchIds: ['AAAAAAAA-1111-4111-8111-111111111111'] }))
+    assert.ok(validateWsV2SubscribeTarget({ batchIds: [BATCH_A], afterSeq: -1 }))
+    assert.ok(validateWsV2SubscribeTarget({ batchIds: [BATCH_A], afterSeq: 1.5 }))
+    assert.ok(validateWsV2SubscribeTarget({ batchIds: [BATCH_A], maxReconnectAttempts: Number.NaN }))
+    assert.ok(validateWsV2SubscribeTarget({ batchIds: [BATCH_A], maxReconnectAttempts: Number.NEGATIVE_INFINITY }))
+    assert.ok(validateWsV2SubscribeTarget({ batchIds: [BATCH_A], maxReconnectAttempts: -1 }))
     assert.ok(validateWsV2SubscribeTarget({
       batchIds: [BATCH_A],
       afterSeqByBatch: { [BATCH_A]: -2 },
-      onEvent: () => {},
     }))
 
     const tooMany = Array.from({ length: WS_V2_MAX_SUBSCRIBE_IDS + 1 }, (_, index) => {
@@ -291,6 +298,30 @@ describe('API v2 WebSocket validation and parsing', () => {
       JSON.stringify(makeEnvelope('job.state', { job_id: JOB_1, state: 'unknown_state' })),
       JSON.stringify(makeEnvelope('job.stopping', { job_id: JOB_1, state: 'stopping', draining: 'yes', last_committed_frame: null, last_committed_pts: null })),
       JSON.stringify(makeEnvelope('output.partial_ready', { job_id: JOB_1, output_path: 'x', included_part_ids: 'bad' })),
+      JSON.stringify(makeEnvelope('batch.snapshot', {
+        batch_id: BATCH_A,
+        manifest: [],
+        counts: { [`leak-${TOKEN}`]: -1 },
+      }, { batch_seq: 1, job_id: null })),
+      JSON.stringify(makeEnvelope('batch.item', {
+        batch_id: BATCH_B,
+        input: 'F:\\media\\clip.mkv',
+        job_id: JOB_1,
+        state: 'queued',
+        error: null,
+      }, { batch_id: BATCH_A, batch_seq: 1, job_id: JOB_1 })),
+      JSON.stringify(makeEnvelope('job.state', { job_id: JOB_2, state: 'queued' }, { batch_id: BATCH_A, batch_seq: 1, job_id: JOB_1 })),
+      JSON.stringify(makeEnvelope('upscale.progress', {
+        job_id: JOB_2,
+        model_id: 'realesrgan-x2',
+        current_frame: 1,
+        completed_windows: 0,
+        total_windows: 1,
+        effective_resolution: null,
+        effective_device: null,
+      }, { batch_id: BATCH_A, batch_seq: 1, job_id: JOB_1 })),
+      JSON.stringify(makeEnvelope('job.snapshot', { job_id: JOB_1, batch_id: null, state: 'queued' }, { batch_id: BATCH_A, batch_seq: 1, job_id: JOB_1 })),
+      JSON.stringify(makeEnvelope('job.state', { job_id: null, state: 'queued' }, { batch_id: BATCH_A, batch_seq: 1, job_id: JOB_1 })),
     ]
 
     for (const input of invalidInputs) {
@@ -507,5 +538,220 @@ describe('createUpscaleApiV2Client.subscribeEvents', () => {
     assert.equal(errors[0]?.code, 'engine_not_available')
     sub.close()
     assert.equal(sub.getStatus(), 'closed')
+  })
+
+  it('uses lower-bound after_seq for unknown jobIds when afterSeqByBatch is lower than afterSeq', () => {
+    resetSockets()
+    const events: WsV2Event[] = []
+    const client = createUpscaleApiV2Client({
+      baseUrl: BASE_URL,
+      token: TOKEN,
+      webSocketImpl: FakeWebSocket,
+    })
+
+    const sub = client.subscribeEvents({
+      jobIds: [JOB_1],
+      afterSeq: 10,
+      afterSeqByBatch: { [BATCH_A]: 2 },
+      onEvent: (event) => events.push(event),
+    })
+
+    const socket = FakeWebSocket.instances[0]!
+    socket.emitOpen()
+    socket.emitMessage(JSON.stringify({ type: 'auth.ok', session_id: 'sess-1' }))
+
+    assert.deepEqual(socket.sent.slice(1).map((item) => JSON.parse(item)), [
+      { type: 'subscribe', job_ids: [JOB_1], after_seq: 2 },
+    ])
+
+    // Events 3..10 for BATCH_A are delivered because BATCH_A's cursor started at 2.
+    socket.emitMessage(JSON.stringify(makeEnvelope('job.state', { job_id: JOB_1, state: 'upscaling' }, { batch_id: BATCH_A, batch_seq: 3, job_id: JOB_1 })))
+    assert.equal(events.length, 1)
+    assert.deepEqual(sub.getCursors(), { [BATCH_A]: 3 })
+
+    sub.close()
+  })
+
+  it('learns jobToBatch from deduplicated events without regressing batch cursor', async () => {
+    resetSockets()
+    const events: WsV2Event[] = []
+    const client = createUpscaleApiV2Client({
+      baseUrl: BASE_URL,
+      token: TOKEN,
+      webSocketImpl: FakeWebSocket,
+    })
+
+    const sub = client.subscribeEvents({
+      jobIds: [JOB_1],
+      afterSeq: 0,
+      afterSeqByBatch: { [BATCH_A]: 5 },
+      initialReconnectDelayMs: 15,
+      maxReconnectDelayMs: 30,
+      onEvent: (event) => events.push(event),
+    })
+
+    const first = FakeWebSocket.instances[0]!
+    first.emitOpen()
+    first.emitMessage(JSON.stringify({ type: 'auth.ok', session_id: 'sess-1' }))
+    assert.deepEqual(JSON.parse(first.sent[1]!), {
+      type: 'subscribe',
+      job_ids: [JOB_1],
+      after_seq: 0,
+    })
+
+    // Deduplicated event (batch_seq 3 <= cursor 5) should not emit or lower cursor,
+    // yet must still teach JOB_1 -> BATCH_A for reconnect.
+    first.emitMessage(JSON.stringify(makeEnvelope('job.state', { job_id: JOB_1, state: 'queued' }, { batch_id: BATCH_A, batch_seq: 3, job_id: JOB_1 })))
+    assert.equal(events.length, 0)
+    assert.deepEqual(sub.getCursors(), { [BATCH_A]: 5 })
+
+    first.emitClose(1006, 'dropped')
+    await delay(40)
+    assert.equal(FakeWebSocket.instances.length, 2)
+    const second = FakeWebSocket.instances[1]!
+    second.emitOpen()
+    second.emitMessage(JSON.stringify({ type: 'auth.ok', session_id: 'sess-2' }))
+
+    assert.deepEqual(second.sent.slice(1).map((item) => JSON.parse(item)), [
+      { type: 'subscribe', batch_ids: [BATCH_A], after_seq: 5 },
+    ])
+
+    sub.close()
+  })
+
+  it('guards against close() called synchronously inside onStatus(reconnecting) and onStatus(connected)', async () => {
+    resetSockets()
+    let authCalled = false
+    const client = createUpscaleApiV2Client({
+      baseUrl: BASE_URL,
+      token: TOKEN,
+      webSocketImpl: FakeWebSocket,
+    })
+
+    // close() inside onStatus('connected') must skip onAuthenticated.
+    let sub1: ReturnType<typeof client.subscribeEvents> | undefined
+    sub1 = client.subscribeEvents({
+      batchIds: [BATCH_A],
+      onEvent: () => {},
+      onStatus: (status) => {
+        if (status === 'connected') sub1?.close()
+      },
+      onAuthenticated: () => {
+        authCalled = true
+      },
+    })
+    const socket1 = FakeWebSocket.instances[0]!
+    socket1.emitOpen()
+    socket1.emitMessage(JSON.stringify({ type: 'auth.ok', session_id: 'sess-1' }))
+    assert.equal(authCalled, false)
+    assert.equal(sub1.getStatus(), 'closed')
+
+    // close() inside onStatus('reconnecting') must not schedule a reconnect timer.
+    resetSockets()
+    let sub2: ReturnType<typeof client.subscribeEvents> | undefined
+    sub2 = client.subscribeEvents({
+      batchIds: [BATCH_A],
+      initialReconnectDelayMs: 15,
+      onEvent: () => {},
+      onStatus: (status) => {
+        if (status === 'reconnecting') sub2?.close()
+      },
+    })
+    const socket2 = FakeWebSocket.instances[0]!
+    socket2.emitOpen()
+    socket2.emitClose(1006, 'transient')
+    assert.equal(sub2.getStatus(), 'closed')
+    await delay(50)
+    assert.equal(FakeWebSocket.instances.length, 1)
+  })
+
+  it('rejects mismatched envelope/payload IDs in live stream without advancing cursors', () => {
+    resetSockets()
+    const events: WsV2Event[] = []
+    const invalids: WsV2InvalidEventInfo[] = []
+    const client = createUpscaleApiV2Client({
+      baseUrl: BASE_URL,
+      token: TOKEN,
+      webSocketImpl: FakeWebSocket,
+    })
+
+    const sub = client.subscribeEvents({
+      batchIds: [BATCH_A],
+      afterSeq: 0,
+      onEvent: (event) => events.push(event),
+      onInvalidEvent: (info) => invalids.push(info),
+    })
+
+    const socket = FakeWebSocket.instances[0]!
+    socket.emitOpen()
+    socket.emitMessage(JSON.stringify({ type: 'auth.ok', session_id: 'sess-1' }))
+
+    socket.emitMessage(JSON.stringify(makeEnvelope('batch.item', {
+      batch_id: BATCH_B,
+      input: 'F:\\media\\clip.mkv',
+      job_id: JOB_1,
+      state: 'queued',
+      error: null,
+    }, { batch_id: BATCH_A, batch_seq: 9, job_id: JOB_1 })))
+    socket.emitMessage(JSON.stringify(makeEnvelope('job.state', {
+      job_id: JOB_2,
+      state: 'upscaling',
+    }, { batch_id: BATCH_A, batch_seq: 10, job_id: JOB_1 })))
+
+    assert.equal(events.length, 0)
+    assert.equal(invalids.length, 2)
+    assert.deepEqual(sub.getCursors(), { [BATCH_A]: 0 })
+
+    sub.close()
+  })
+
+  it('redacts sensitive keys in server error details and rejects invalid maxReconnectAttempts', () => {
+    resetSockets()
+    const errors: ApiV2Error[] = []
+    const client = createUpscaleApiV2Client({
+      baseUrl: BASE_URL,
+      token: TOKEN,
+      webSocketImpl: FakeWebSocket,
+    })
+
+    const badSub = client.subscribeEvents({
+      batchIds: [BATCH_A],
+      maxReconnectAttempts: Number.NaN,
+      onEvent: () => {},
+      onError: (error) => errors.push(error),
+    })
+    assert.equal(FakeWebSocket.instances.length, 0)
+    assert.equal(badSub.getStatus(), 'failed')
+    assert.equal(errors[0]?.code, 'validation_error')
+
+    const badSubNegInf = client.subscribeEvents({
+      batchIds: [BATCH_A],
+      maxReconnectAttempts: Number.NEGATIVE_INFINITY,
+      onEvent: () => {},
+      onError: (error) => errors.push(error),
+    })
+    assert.equal(FakeWebSocket.instances.length, 0)
+    assert.equal(badSubNegInf.getStatus(), 'failed')
+    assert.equal(errors[1]?.code, 'validation_error')
+
+    const sub = client.subscribeEvents({
+      batchIds: [BATCH_A],
+      onEvent: () => {},
+      onError: (error) => errors.push(error),
+    })
+    const socket = FakeWebSocket.instances[0]!
+    socket.emitOpen()
+    socket.emitMessage(JSON.stringify({
+      protocol_version: 2,
+      type: 'error',
+      error: {
+        code: 'bad_request',
+        message: 'failed',
+        details: { [`key-${TOKEN}`]: `val-${TOKEN}` },
+      },
+    }))
+    assert.deepEqual(errors[2]?.details, { 'key-[redacted]': 'val-[redacted]' })
+
+    sub.close()
   })
 })
