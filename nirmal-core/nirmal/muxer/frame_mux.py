@@ -1,0 +1,1142 @@
+"""Bounded-memory single-pass PyAV video muxer for frame-indexed replacements.
+
+Consumes source video frames in presentation order and substitutes restored RGB
+frames supplied via a bounded ``ReplacementFrameStore`` whose ``frame_sink``
+method matches ``nirmal.restore.restore_span(..., frame_sink=...)`` directly.
+
+Truthfulness guarantees:
+- Re-encoding video to splice frame-level RGB replacements sets
+  ``video_reencoded=True`` and ``clean_passthrough_packet_copied=False``.
+- Untouched source frames are counted solely under ``passthrough_frame_count``,
+  never under ``replaced_frame_count``.
+- Audio and subtitle streams are stream-copied via ``add_stream_from_template``;
+  incompatible container/codec combinations, unsupported stream types, missing
+  timestamps, shape mismatches, out-of-range replacements, and clean-span
+  violations fail explicitly instead of dropping streams or claiming success.
+- Output is written to a sibling ``.partial`` file, verified against source
+  frame count, presentation timestamps, and copied stream counts/hashes, and
+  published atomically without overwriting existing outputs by default.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import tempfile
+import threading
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+from nirmal.core.errors import NirmalError, PrerequisiteUnavailableError
+
+
+class FrameMuxStatus(str, Enum):
+    """Truthful outcome status for bounded-memory frame-replacement muxing."""
+
+    COMPLETED = "completed"
+    UNAVAILABLE = "unavailable"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class FrameMuxError(NirmalError):
+    """Base error for bounded-memory frame-replacement muxing."""
+
+    code = "frame_mux_failed"
+
+
+class FrameMuxUnavailableError(PrerequisiteUnavailableError):
+    """Raised when required PyAV runtime, codec, or container format is unavailable."""
+
+    code = "frame_mux_unavailable"
+
+
+class FrameMuxContractError(FrameMuxError):
+    """Raised when inputs, replacements, streams, or output checks violate contracts."""
+
+    code = "frame_mux_contract_error"
+
+
+class FrameMuxCancelledError(FrameMuxError):
+    """Raised when cancellation is triggered at a safe packet or frame boundary."""
+
+    code = "frame_mux_cancelled"
+
+
+def _require_av_and_numpy() -> tuple[Any, Any]:
+    try:
+        import av
+    except ImportError as exc:
+        raise FrameMuxUnavailableError(
+            "PyAV is required for bounded-memory video muxing",
+            code="runtime_unavailable",
+        ) from exc
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise FrameMuxUnavailableError(
+            "numpy is required for bounded-memory video muxing",
+            code="runtime_unavailable",
+        ) from exc
+    return av, np
+
+
+def _is_cancelled(
+    cancel_event: threading.Event | None,
+    cancel_check: Callable[[], bool] | None,
+) -> bool:
+    if cancel_event is not None and cancel_event.is_set():
+        return True
+    if cancel_check is not None and bool(cancel_check()):
+        return True
+    return False
+
+
+def _validate_rgb_array(
+    np: Any,
+    frame_rgb: Any,
+    *,
+    expected_hw: tuple[int, int] | None = None,
+    label: str = "frame_rgb",
+) -> Any:
+    if not isinstance(frame_rgb, np.ndarray):
+        raise FrameMuxContractError(f"{label} must be a numpy.ndarray, got {type(frame_rgb).__name__}")
+    if frame_rgb.ndim != 3 or frame_rgb.shape[2] != 3:
+        raise FrameMuxContractError(f"{label} must have shape (H, W, 3), got {frame_rgb.shape}")
+    if frame_rgb.dtype != np.uint8:
+        raise FrameMuxContractError(f"{label} must have dtype uint8, got {frame_rgb.dtype}")
+    if frame_rgb.shape[0] <= 0 or frame_rgb.shape[1] <= 0:
+        raise FrameMuxContractError(f"{label} dimensions must be positive, got {frame_rgb.shape}")
+    if expected_hw is not None and (int(frame_rgb.shape[0]), int(frame_rgb.shape[1])) != expected_hw:
+        raise FrameMuxContractError(
+            f"{label} spatial shape {(int(frame_rgb.shape[0]), int(frame_rgb.shape[1]))} "
+            f"does not match expected {expected_hw}"
+        )
+    return frame_rgb
+
+
+def _validate_frame_index(frame_index: Any) -> int:
+    if isinstance(frame_index, bool) or not isinstance(frame_index, int) or frame_index < 0:
+        raise FrameMuxContractError(f"frame_index must be a non-negative integer, got {frame_index!r}")
+    return frame_index
+
+
+@dataclass(frozen=True, slots=True)
+class _SpilledFrame:
+    path: Path
+    shape: tuple[int, int, int]
+    byte_length: int
+    sha256: str
+
+
+class ReplacementFrameStore:
+    """Bounded-memory store for restored RGB24 frames keyed by 0-based frame index.
+
+    Implements ``frame_sink(frame_index, frame_rgb)`` directly so callers can
+    pass it to ``nirmal.restore.restore_span`` without holding an entire video
+    in host RAM. Frames exceeding ``max_memory_frames`` or ``max_memory_bytes``
+    spill atomically to raw ``uint8`` files under ``spill_dir`` (or an owned
+    temporary directory) with SHA-256 verification on readback.
+    """
+
+    def __init__(
+        self,
+        *,
+        expected_hw: tuple[int, int] | None = None,
+        expected_frame_count: int | None = None,
+        max_memory_frames: int = 16,
+        max_memory_bytes: int = 256 * 1024 * 1024,
+        spill_dir: str | Path | None = None,
+        allow_overwrite: bool = False,
+    ) -> None:
+        if expected_hw is not None:
+            eh, ew = expected_hw
+            if (
+                isinstance(eh, bool)
+                or isinstance(ew, bool)
+                or not isinstance(eh, int)
+                or not isinstance(ew, int)
+                or eh <= 0
+                or ew <= 0
+            ):
+                raise ValueError("expected_hw must be two positive integers (height, width)")
+        if expected_frame_count is not None and (
+            isinstance(expected_frame_count, bool)
+            or not isinstance(expected_frame_count, int)
+            or expected_frame_count < 0
+        ):
+            raise ValueError("expected_frame_count must be a non-negative integer")
+        if isinstance(max_memory_frames, bool) or not isinstance(max_memory_frames, int) or max_memory_frames < 0:
+            raise ValueError("max_memory_frames must be a non-negative integer")
+        if isinstance(max_memory_bytes, bool) or not isinstance(max_memory_bytes, int) or max_memory_bytes < 0:
+            raise ValueError("max_memory_bytes must be a non-negative integer")
+
+        self._expected_hw: tuple[int, int] | None = expected_hw
+        self._expected_frame_count = expected_frame_count
+        self._max_memory_frames = max_memory_frames
+        self._max_memory_bytes = max_memory_bytes
+        self._allow_overwrite = allow_overwrite
+
+        self._memory: OrderedDict[int, Any] = OrderedDict()
+        self._memory_bytes = 0
+        self._spilled: dict[int, _SpilledFrame] = {}
+        self._spill_dir: Path | None = Path(spill_dir).resolve() if spill_dir is not None else None
+        self._owns_spill_dir = False
+        self._closed = False
+        self.spilled_frame_count = 0
+
+    def __enter__(self) -> "ReplacementFrameStore":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    @property
+    def expected_hw(self) -> tuple[int, int] | None:
+        return self._expected_hw
+
+    @property
+    def memory_frame_count(self) -> int:
+        return len(self._memory)
+
+    @property
+    def memory_bytes(self) -> int:
+        return self._memory_bytes
+
+    @property
+    def spilled_active_count(self) -> int:
+        return len(self._spilled)
+
+    @property
+    def frame_indices(self) -> tuple[int, ...]:
+        return tuple(sorted(set(self._memory) | set(self._spilled)))
+
+    def __len__(self) -> int:
+        return len(self._memory) + len(self._spilled)
+
+    def __contains__(self, frame_index: object) -> bool:
+        return frame_index in self._memory or frame_index in self._spilled
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise FrameMuxContractError("ReplacementFrameStore is already closed")
+
+    def _ensure_spill_dir(self) -> Path:
+        if self._spill_dir is None:
+            self._spill_dir = Path(tempfile.mkdtemp(prefix="nirmal_mux_spill_")).resolve()
+            self._owns_spill_dir = True
+        else:
+            self._spill_dir.mkdir(parents=True, exist_ok=True)
+        return self._spill_dir
+
+    def _spill_frame_to_disk(self, frame_index: int, arr: Any) -> None:
+        directory = self._ensure_spill_dir()
+        filename = f"frame_{frame_index:08d}.rgb"
+        target = directory / filename
+        if target.is_symlink():
+            raise FrameMuxContractError(f"refusing symlinked spill target: {target.name}")
+        raw = arr.tobytes(order="C")
+        digest = hashlib.sha256(raw).hexdigest()
+        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_bytes(raw)
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        self._spilled[frame_index] = _SpilledFrame(
+            path=target,
+            shape=(int(arr.shape[0]), int(arr.shape[1]), int(arr.shape[2])),
+            byte_length=len(raw),
+            sha256=digest,
+        )
+        self.spilled_frame_count += 1
+
+    def _evict_if_needed(self) -> None:
+        while self._memory and (
+            len(self._memory) > self._max_memory_frames or self._memory_bytes > self._max_memory_bytes
+        ):
+            evict_idx, evict_arr = self._memory.popitem(last=False)
+            self._memory_bytes -= int(evict_arr.nbytes)
+            self._spill_frame_to_disk(evict_idx, evict_arr)
+
+    def frame_sink(self, frame_index: int, frame_rgb: Any) -> None:
+        """Accept one restored RGB24 ``uint8`` frame (matches ``restore_span``)."""
+        self.put(frame_index, frame_rgb)
+
+    def put(self, frame_index: int, frame_rgb: Any) -> None:
+        self._ensure_open()
+        _, np = _require_av_and_numpy()
+        idx = _validate_frame_index(frame_index)
+        if self._expected_frame_count is not None and idx >= self._expected_frame_count:
+            raise FrameMuxContractError(
+                f"replacement frame_index {idx} exceeds expected_frame_count {self._expected_frame_count}"
+            )
+        if (idx in self._memory or idx in self._spilled) and not self._allow_overwrite:
+            raise FrameMuxContractError(f"duplicate replacement submitted for frame_index {idx}")
+
+        arr = _validate_rgb_array(np, frame_rgb, expected_hw=self._expected_hw, label=f"replacement[{idx}]")
+        if self._expected_hw is None:
+            self._expected_hw = (int(arr.shape[0]), int(arr.shape[1]))
+
+        owned = np.ascontiguousarray(arr, dtype=np.uint8).copy()
+
+        # Remove any existing entry on overwrite.
+        if idx in self._memory:
+            prev = self._memory.pop(idx)
+            self._memory_bytes -= int(prev.nbytes)
+        if idx in self._spilled:
+            prev_spilled = self._spilled.pop(idx)
+            prev_spilled.path.unlink(missing_ok=True)
+
+        if self._max_memory_frames == 0 or int(owned.nbytes) > self._max_memory_bytes:
+            self._spill_frame_to_disk(idx, owned)
+            return
+
+        self._memory[idx] = owned
+        self._memory_bytes += int(owned.nbytes)
+        self._evict_if_needed()
+
+    def _read_spilled(self, frame_index: int, entry: _SpilledFrame) -> Any:
+        _, np = _require_av_and_numpy()
+        if entry.path.is_symlink():
+            raise FrameMuxContractError(f"refusing symlinked spill file for frame {frame_index}")
+        if not entry.path.is_file():
+            raise FrameMuxContractError(f"spilled replacement file missing for frame {frame_index}")
+        if self._spill_dir is not None:
+            base = self._spill_dir.resolve()
+            resolved = entry.path.resolve()
+            try:
+                inside = os.path.commonpath([os.path.normcase(str(base)), os.path.normcase(str(resolved))]) == os.path.normcase(str(base))
+            except ValueError:
+                inside = False
+            if not inside or resolved == base:
+                raise FrameMuxContractError(f"spilled replacement escapes spill_dir for frame {frame_index}")
+        raw = entry.path.read_bytes()
+        if len(raw) != entry.byte_length:
+            raise FrameMuxContractError(
+                f"spilled replacement size mismatch for frame {frame_index} ({len(raw)} != {entry.byte_length})"
+            )
+        if hashlib.sha256(raw).hexdigest() != entry.sha256:
+            raise FrameMuxContractError(f"spilled replacement sha256 mismatch for frame {frame_index}")
+        return np.frombuffer(raw, dtype=np.uint8).reshape(entry.shape).copy()
+
+    def get(self, frame_index: int) -> Any:
+        """Read one replacement frame without deleting it."""
+        self._ensure_open()
+        idx = _validate_frame_index(frame_index)
+        if idx in self._memory:
+            return self._memory[idx]
+        if idx in self._spilled:
+            return self._read_spilled(idx, self._spilled[idx])
+        raise KeyError(idx)
+
+    def pop(self, frame_index: int) -> Any:
+        """Read and release one replacement frame (deleting its spill file if spilled)."""
+        self._ensure_open()
+        idx = _validate_frame_index(frame_index)
+        if idx in self._memory:
+            arr = self._memory.pop(idx)
+            self._memory_bytes -= int(arr.nbytes)
+            return arr
+        if idx in self._spilled:
+            entry = self._spilled.pop(idx)
+            try:
+                return self._read_spilled(idx, entry)
+            finally:
+                entry.path.unlink(missing_ok=True)
+        raise KeyError(idx)
+
+    def close(self) -> None:
+        """Clear memory cache and remove owned spilled temporary files."""
+        self._memory.clear()
+        self._memory_bytes = 0
+        for entry in list(self._spilled.values()):
+            try:
+                entry.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._spilled.clear()
+        if self._owns_spill_dir and self._spill_dir is not None and self._spill_dir.exists():
+            shutil.rmtree(self._spill_dir, ignore_errors=True)
+        self._closed = True
+
+
+@dataclass(frozen=True, slots=True)
+class FrameMuxConfig:
+    """Configuration for single-pass PyAV frame-replacement muxing."""
+
+    video_codec: str = "libx264"
+    pix_fmt: str = "yuv420p"
+    codec_options: tuple[tuple[str, str], ...] = (("preset", "medium"), ("crf", "16"))
+    output_format: str | None = None
+    overwrite: bool = False
+    preserve_audio: bool = True
+    preserve_subtitles: bool = True
+    preserve_metadata: bool = True
+    fail_on_unsupported_streams: bool = True
+    allow_multiple_video_streams: bool = False
+    allow_unconsumed_replacements: bool = False
+    consume_replacements: bool = False
+    expected_clean_ranges: tuple[tuple[int, int], ...] = ()
+    video_stream_index: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.video_codec, str) or not self.video_codec.strip():
+            raise ValueError("video_codec must be a non-empty string")
+        if not isinstance(self.pix_fmt, str) or not self.pix_fmt.strip():
+            raise ValueError("pix_fmt must be a non-empty string")
+        for start, end in self.expected_clean_ranges:
+            if (
+                isinstance(start, bool)
+                or isinstance(end, bool)
+                or not isinstance(start, int)
+                or not isinstance(end, int)
+                or start < 0
+                or end < start
+            ):
+                raise ValueError(f"invalid clean passthrough range ({start}, {end})")
+
+
+@dataclass(frozen=True, slots=True)
+class FrameMuxResult:
+    """Truthful outcome summary for bounded-memory frame-replacement muxing."""
+
+    status: FrameMuxStatus
+    output_path: str | None
+    source_path: str
+    total_video_frames: int
+    replaced_frame_count: int
+    passthrough_frame_count: int
+    video_reencoded: bool
+    clean_passthrough_packet_copied: bool
+    source_video_codec: str | None
+    output_video_codec: str | None
+    audio_streams_copied: int
+    subtitle_streams_copied: int
+    metadata_preserved: bool
+    timeline_verified: bool
+    error_code: str | None = None
+    error_message: str | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return self.status is FrameMuxStatus.COMPLETED
+
+
+def _partial_sibling(output_path: Path) -> Path:
+    return output_path.with_name(f".{output_path.stem}.nirmal-{uuid.uuid4().hex}.partial{output_path.suffix}")
+
+
+def _publish_output(partial_path: Path, output_path: Path, *, overwrite: bool) -> None:
+    if overwrite:
+        os.replace(partial_path, output_path)
+        return
+    try:
+        os.link(partial_path, output_path)
+    except FileExistsError as exc:
+        raise FrameMuxContractError(
+            f"output path already exists: {output_path}",
+            code="output_exists",
+        ) from exc
+    except OSError as exc:
+        raise FrameMuxError(
+            f"completed output could not be published atomically ({type(exc).__name__})",
+            code="publish_failed",
+        ) from exc
+    partial_path.unlink(missing_ok=True)
+
+
+def _filtered_metadata(raw: Any) -> dict[str, str]:
+    if not raw:
+        return {}
+    return {
+        str(k): str(v)
+        for k, v in dict(raw).items()
+        if str(k).casefold() != "encoder"
+    }
+
+
+def _copy_color_properties(src_cctx: Any, dst_cctx: Any) -> None:
+    for attr in ("color_primaries", "color_trc", "colorspace", "color_range"):
+        val = getattr(src_cctx, attr, None)
+        if val is not None and int(val) > 0:
+            try:
+                setattr(dst_cctx, attr, val)
+            except (TypeError, ValueError):
+                pass
+    sar = getattr(src_cctx, "sample_aspect_ratio", None)
+    if sar is not None and sar.numerator > 0 and sar.denominator > 0:
+        try:
+            dst_cctx.sample_aspect_ratio = sar
+        except (TypeError, ValueError):
+            pass
+
+
+def _stream_time_base_fraction(tb: Any) -> Fraction | None:
+    if tb is None or tb.denominator == 0:
+        return None
+    return Fraction(int(tb.numerator), int(tb.denominator))
+
+
+def _check_clean_ranges(
+    replacement_indices: Sequence[int],
+    clean_ranges: tuple[tuple[int, int], ...],
+) -> None:
+    if not clean_ranges or not replacement_indices:
+        return
+    for idx in replacement_indices:
+        for start, end in clean_ranges:
+            if start <= idx <= end:
+                raise FrameMuxContractError(
+                    f"replacement frame {idx} violates clean passthrough range [{start}, {end}]",
+                    code="clean_passthrough_violation",
+                )
+
+
+def _verify_muxed_output(
+    av: Any,
+    output_path: Path,
+    *,
+    expected_video_times: list[Fraction],
+    expected_video_width: int,
+    expected_video_height: int,
+    expected_video_tb: Fraction,
+    expected_audio_packets: list[int],
+    expected_audio_codecs: list[str | None],
+    expected_subtitle_packets: list[int],
+    expected_subtitle_codecs: list[str | None],
+    expected_subtitle_hashes: list[str],
+    expected_container_metadata: dict[str, str],
+) -> tuple[bool, bool, list[str]]:
+    problems: list[str] = []
+    metadata_ok = True
+    try:
+        with av.open(str(output_path), mode="r") as vc:
+            if expected_container_metadata:
+                out_meta_lower = {str(k).casefold(): str(v) for k, v in dict(vc.metadata).items()}
+                for key, value in expected_container_metadata.items():
+                    if out_meta_lower.get(key.casefold()) != value:
+                        metadata_ok = False
+                        break
+
+            v_streams = list(vc.streams.video)
+            if len(v_streams) != 1:
+                return False, metadata_ok, [f"expected 1 output video stream, found {len(v_streams)}"]
+            out_vs = v_streams[0]
+            out_w = int(out_vs.cctx.width or 0)
+            out_h = int(out_vs.cctx.height or 0)
+            if out_w != expected_video_width or out_h != expected_video_height:
+                problems.append(
+                    f"output dimensions ({out_w}x{out_h}) != source ({expected_video_width}x{expected_video_height})"
+                )
+
+            a_streams = list(vc.streams.audio)
+            s_streams = list(vc.streams.subtitles)
+            if len(a_streams) != len(expected_audio_packets):
+                problems.append(
+                    f"output audio stream count {len(a_streams)} != expected {len(expected_audio_packets)}"
+                )
+            if len(s_streams) != len(expected_subtitle_packets):
+                problems.append(
+                    f"output subtitle stream count {len(s_streams)} != expected {len(expected_subtitle_packets)}"
+                )
+
+            out_tb = _stream_time_base_fraction(out_vs.time_base) or expected_video_tb
+            tolerance = max(expected_video_tb, out_tb)
+
+            out_audio_counts = [0] * len(a_streams)
+            out_subtitle_counts = [0] * len(s_streams)
+            out_subtitle_hashers = [hashlib.sha256() for _ in s_streams]
+            audio_ord = {s.index: i for i, s in enumerate(a_streams)}
+            sub_ord = {s.index: i for i, s in enumerate(s_streams)}
+            out_video_times: list[Fraction] = []
+
+            for i, s in enumerate(a_streams):
+                if i < len(expected_audio_codecs) and expected_audio_codecs[i] is not None:
+                    if s.codec_context.name != expected_audio_codecs[i]:
+                        problems.append(
+                            f"output audio[{i}] codec {s.codec_context.name!r} != expected {expected_audio_codecs[i]!r}"
+                        )
+            for i, s in enumerate(s_streams):
+                if i < len(expected_subtitle_codecs) and expected_subtitle_codecs[i] is not None:
+                    if s.codec_context.name != expected_subtitle_codecs[i]:
+                        problems.append(
+                            f"output subtitle[{i}] codec {s.codec_context.name!r} != expected {expected_subtitle_codecs[i]!r}"
+                        )
+
+            demux_streams = [out_vs, *a_streams, *s_streams]
+            for pkt in vc.demux(demux_streams):
+                s_idx = pkt.stream.index
+                if s_idx == out_vs.index:
+                    for frame in pkt.decode():
+                        if frame.pts is None:
+                            problems.append(f"output video frame {len(out_video_times)} is missing PTS")
+                            continue
+                        f_tb = _stream_time_base_fraction(frame.time_base) or out_tb
+                        out_video_times.append(int(frame.pts) * f_tb)
+                elif s_idx in audio_ord:
+                    if pkt.dts is None and pkt.pts is None:
+                        continue
+                    out_audio_counts[audio_ord[s_idx]] += 1
+                elif s_idx in sub_ord:
+                    if pkt.dts is None and pkt.pts is None:
+                        continue
+                    ord_i = sub_ord[s_idx]
+                    out_subtitle_counts[ord_i] += 1
+                    out_subtitle_hashers[ord_i].update(bytes(pkt))
+
+            if len(out_video_times) != len(expected_video_times):
+                problems.append(
+                    f"output video frame count {len(out_video_times)} != source {len(expected_video_times)}"
+                )
+            else:
+                for idx, (src_t, out_t) in enumerate(zip(expected_video_times, out_video_times)):
+                    if abs(out_t - src_t) > tolerance:
+                        problems.append(
+                            f"output video frame {idx} timestamp drift {float(out_t - src_t):.6f}s exceeds tolerance"
+                        )
+                        break
+
+            for i, expected_cnt in enumerate(expected_audio_packets):
+                if i < len(out_audio_counts) and out_audio_counts[i] != expected_cnt:
+                    problems.append(
+                        f"output audio[{i}] packet count {out_audio_counts[i]} != source {expected_cnt}"
+                    )
+            for i, (expected_cnt, expected_hash) in enumerate(zip(expected_subtitle_packets, expected_subtitle_hashes)):
+                if i < len(out_subtitle_counts):
+                    if out_subtitle_counts[i] != expected_cnt:
+                        problems.append(
+                            f"output subtitle[{i}] packet count {out_subtitle_counts[i]} != source {expected_cnt}"
+                        )
+                    elif out_subtitle_hashers[i].hexdigest() != expected_hash:
+                        problems.append(f"output subtitle[{i}] packet payload hash differs from source")
+    except Exception as exc:
+        problems.append(f"verification failed ({type(exc).__name__}): {exc}")
+        return False, metadata_ok, problems
+
+    return len(problems) == 0, metadata_ok, problems
+
+
+def mux_video_with_replacements(
+    *,
+    source_path: str | Path,
+    output_path: str | Path,
+    replacements: ReplacementFrameStore,
+    config: FrameMuxConfig = FrameMuxConfig(),
+    cancel_event: threading.Event | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
+) -> FrameMuxResult:
+    """Mux ``source_path`` into ``output_path`` replacing only supplied frame indices.
+
+    Runs a single bounded-memory PyAV pass:
+    - Video frames are decoded in presentation order, replaced only where
+      ``frame_index in replacements``, and encoded preserving exact source PTS
+      and time_base.
+    - Audio and subtitle streams are stream-copied directly when enabled and
+      supported by the target container; unsupported codecs or stream types fail
+      explicitly.
+    - ``.partial`` output is verified before atomic publication and always
+      removed on error or cancellation.
+    """
+    source = Path(source_path).resolve(strict=False)
+    output = Path(output_path).absolute()
+
+    def _result(
+        status: FrameMuxStatus,
+        *,
+        total: int = 0,
+        replaced: int = 0,
+        passthrough: int = 0,
+        src_codec: str | None = None,
+        out_codec: str | None = None,
+        audio_copied: int = 0,
+        subtitle_copied: int = 0,
+        metadata_preserved: bool = False,
+        timeline_verified: bool = False,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        details: dict[str, Any] | None = None,
+        video_reencoded: bool = False,
+    ) -> FrameMuxResult:
+        return FrameMuxResult(
+            status=status,
+            output_path=str(output) if status is FrameMuxStatus.COMPLETED else None,
+            source_path=str(source),
+            total_video_frames=total,
+            replaced_frame_count=replaced,
+            passthrough_frame_count=passthrough,
+            video_reencoded=video_reencoded,
+            clean_passthrough_packet_copied=False,
+            source_video_codec=src_codec,
+            output_video_codec=out_codec,
+            audio_streams_copied=audio_copied,
+            subtitle_streams_copied=subtitle_copied,
+            metadata_preserved=metadata_preserved,
+            timeline_verified=timeline_verified,
+            error_code=error_code,
+            error_message=error_message,
+            details=dict(details or {}),
+        )
+
+    if _is_cancelled(cancel_event, cancel_check):
+        return _result(
+            FrameMuxStatus.CANCELLED,
+            error_code="frame_mux_cancelled",
+            error_message="Muxing cancelled before opening source media.",
+        )
+
+    try:
+        av, np = _require_av_and_numpy()
+    except FrameMuxUnavailableError as exc:
+        return _result(FrameMuxStatus.UNAVAILABLE, error_code=exc.code, error_message=exc.message)
+
+    if not source.is_file():
+        return _result(
+            FrameMuxStatus.FAILED,
+            error_code="source_not_found",
+            error_message=f"Source video file does not exist: {source}",
+        )
+    if os.path.normcase(str(source)) == os.path.normcase(str(output.resolve(strict=False))):
+        return _result(
+            FrameMuxStatus.FAILED,
+            error_code="in_place_overwrite_forbidden",
+            error_message="output_path must differ from source_path",
+        )
+    if output.exists() and not config.overwrite:
+        return _result(
+            FrameMuxStatus.FAILED,
+            error_code="output_exists",
+            error_message=f"Output file already exists and overwrite is False: {output}",
+        )
+    if config.video_codec not in av.codecs_available:
+        return _result(
+            FrameMuxStatus.UNAVAILABLE,
+            error_code="encoder_unavailable",
+            error_message=f"Requested video encoder {config.video_codec!r} is not available in PyAV.",
+        )
+    if config.output_format is not None and config.output_format not in av.formats_available:
+        return _result(
+            FrameMuxStatus.UNAVAILABLE,
+            error_code="format_unavailable",
+            error_message=f"Requested output format {config.output_format!r} is not available in PyAV.",
+        )
+
+    replacement_indices = replacements.frame_indices
+    try:
+        _check_clean_ranges(replacement_indices, config.expected_clean_ranges)
+    except FrameMuxContractError as exc:
+        return _result(FrameMuxStatus.FAILED, error_code=exc.code, error_message=exc.message)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = _partial_sibling(output)
+
+    total_frames = 0
+    replaced_count = 0
+    passthrough_count = 0
+    src_video_codec: str | None = None
+    audio_copied = 0
+    subtitle_copied = 0
+    consumed_indices: set[int] = set()
+    video_reencoded = False
+
+    try:
+        with av.open(str(source), mode="r") as ic:
+            video_streams = list(ic.streams.video)
+            if not video_streams:
+                return _result(
+                    FrameMuxStatus.FAILED,
+                    error_code="no_video_stream",
+                    error_message=f"Source container has no video stream: {source}",
+                )
+            if len(video_streams) > 1 and not config.allow_multiple_video_streams:
+                return _result(
+                    FrameMuxStatus.FAILED,
+                    error_code="multiple_video_streams_unsupported",
+                    error_message=f"Source contains {len(video_streams)} video streams; only single-video muxing is enabled.",
+                )
+            if config.video_stream_index is None:
+                in_vs = video_streams[0]
+            else:
+                in_vs = next((s for s in video_streams if s.index == config.video_stream_index), None)
+                if in_vs is None:
+                    return _result(
+                        FrameMuxStatus.FAILED,
+                        error_code="video_stream_not_found",
+                        error_message=f"Video stream index {config.video_stream_index} not found in source.",
+                    )
+
+            src_video_codec = in_vs.codec_context.name
+            width = int(in_vs.cctx.width or 0)
+            height = int(in_vs.cctx.height or 0)
+            if width <= 0 or height <= 0:
+                return _result(
+                    FrameMuxStatus.FAILED,
+                    src_codec=src_video_codec,
+                    error_code="invalid_source_dimensions",
+                    error_message=f"Source video has invalid dimensions ({width}x{height}).",
+                )
+            if config.pix_fmt == "yuv420p" and (width % 2 != 0 or height % 2 != 0):
+                return _result(
+                    FrameMuxStatus.FAILED,
+                    src_codec=src_video_codec,
+                    error_code="unsupported_dimensions",
+                    error_message=f"Pixel format {config.pix_fmt!r} requires even dimensions, got {width}x{height}.",
+                )
+            if replacements.expected_hw is not None and replacements.expected_hw != (height, width):
+                return _result(
+                    FrameMuxStatus.FAILED,
+                    src_codec=src_video_codec,
+                    error_code="replacement_shape_mismatch",
+                    error_message=(
+                        f"Replacement store dimensions {replacements.expected_hw} do not match "
+                        f"source video dimensions ({height}, {width})."
+                    ),
+                )
+
+            src_tb = _stream_time_base_fraction(in_vs.time_base)
+            if src_tb is None:
+                return _result(
+                    FrameMuxStatus.FAILED,
+                    src_codec=src_video_codec,
+                    error_code="missing_time_base",
+                    error_message="Source video stream has no valid time_base.",
+                )
+
+            audio_streams = list(ic.streams.audio) if config.preserve_audio else []
+            subtitle_streams = list(ic.streams.subtitles) if config.preserve_subtitles else []
+
+            handled_indexes = {in_vs.index} | {s.index for s in audio_streams} | {s.index for s in subtitle_streams}
+            if config.fail_on_unsupported_streams:
+                unhandled = [
+                    (s.index, s.type)
+                    for s in ic.streams
+                    if s.index not in handled_indexes
+                    and not (s.type == "audio" and not config.preserve_audio)
+                    and not (s.type == "subtitle" and not config.preserve_subtitles)
+                ]
+                if unhandled:
+                    return _result(
+                        FrameMuxStatus.FAILED,
+                        src_codec=src_video_codec,
+                        error_code="unsupported_stream_type",
+                        error_message=f"Source contains unsupported streams that cannot be preserved safely: {unhandled}",
+                    )
+
+            rate_obj = in_vs.average_rate or in_vs.guessed_rate
+            if rate_obj is not None and rate_obj.numerator > 0 and rate_obj.denominator > 0:
+                enc_rate = Fraction(int(rate_obj.numerator), int(rate_obj.denominator))
+            else:
+                enc_rate = Fraction(30, 1)
+
+            container_meta = _filtered_metadata(ic.metadata) if config.preserve_metadata else {}
+            open_kwargs: dict[str, Any] = {"mode": "w"}
+            if config.output_format is not None:
+                open_kwargs["format"] = config.output_format
+
+            expected_video_times: list[Fraction] = []
+            expected_audio_packets = [0] * len(audio_streams)
+            expected_audio_codecs = [s.codec_context.name for s in audio_streams]
+            expected_subtitle_packets = [0] * len(subtitle_streams)
+            expected_subtitle_codecs = [s.codec_context.name for s in subtitle_streams]
+            subtitle_hashers = [hashlib.sha256() for _ in subtitle_streams]
+            audio_ord = {s.index: i for i, s in enumerate(audio_streams)}
+            sub_ord = {s.index: i for i, s in enumerate(subtitle_streams)}
+
+            with av.open(str(partial), **open_kwargs) as oc:
+                if container_meta:
+                    oc.metadata.update(container_meta)
+
+                out_vs = oc.add_stream(config.video_codec, rate=enc_rate)
+                out_vs.cctx.width = width
+                out_vs.cctx.height = height
+                out_vs.cctx.pix_fmt = config.pix_fmt
+                out_vs.cctx.time_base = src_tb
+                out_vs.cctx.options = {k: v for k, v in config.codec_options}
+                _copy_color_properties(in_vs.cctx, out_vs.cctx)
+                if config.preserve_metadata:
+                    v_meta = _filtered_metadata(in_vs.metadata)
+                    if v_meta:
+                        out_vs.metadata.update(v_meta)
+
+                stream_map: dict[int, Any] = {}
+                try:
+                    for s in audio_streams:
+                        out_s = oc.add_stream_from_template(s)
+                        if config.preserve_metadata:
+                            s_meta = _filtered_metadata(s.metadata)
+                            if s_meta:
+                                out_s.metadata.update(s_meta)
+                        stream_map[s.index] = out_s
+                        audio_copied += 1
+                    for s in subtitle_streams:
+                        out_s = oc.add_stream_from_template(s)
+                        if config.preserve_metadata:
+                            s_meta = _filtered_metadata(s.metadata)
+                            if s_meta:
+                                out_s.metadata.update(s_meta)
+                        stream_map[s.index] = out_s
+                        subtitle_copied += 1
+                except (ValueError, av.error.FFmpegError) as exc:
+                    return _result(
+                        FrameMuxStatus.UNAVAILABLE,
+                        src_codec=src_video_codec,
+                        out_codec=config.video_codec,
+                        error_code="codec_container_unsupported",
+                        error_message=f"Output container does not support stream-copying source track: {exc}",
+                    )
+
+                video_reencoded = True
+                demux_streams = [in_vs, *audio_streams, *subtitle_streams]
+
+                for pkt in ic.demux(demux_streams):
+                    if _is_cancelled(cancel_event, cancel_check):
+                        return _result(
+                            FrameMuxStatus.CANCELLED,
+                            total=total_frames,
+                            replaced=replaced_count,
+                            passthrough=passthrough_count,
+                            src_codec=src_video_codec,
+                            out_codec=config.video_codec,
+                            audio_copied=audio_copied,
+                            subtitle_copied=subtitle_copied,
+                            video_reencoded=video_reencoded,
+                            error_code="frame_mux_cancelled",
+                            error_message="Muxing cancelled at packet boundary.",
+                        )
+
+                    s_idx = pkt.stream.index
+                    if s_idx == in_vs.index:
+                        for src_frame in pkt.decode():
+                            if _is_cancelled(cancel_event, cancel_check):
+                                return _result(
+                                    FrameMuxStatus.CANCELLED,
+                                    total=total_frames,
+                                    replaced=replaced_count,
+                                    passthrough=passthrough_count,
+                                    src_codec=src_video_codec,
+                                    out_codec=config.video_codec,
+                                    audio_copied=audio_copied,
+                                    subtitle_copied=subtitle_copied,
+                                    video_reencoded=video_reencoded,
+                                    error_code="frame_mux_cancelled",
+                                    error_message="Muxing cancelled at video frame boundary.",
+                                )
+                            if src_frame.pts is None:
+                                return _result(
+                                    FrameMuxStatus.FAILED,
+                                    total=total_frames,
+                                    replaced=replaced_count,
+                                    passthrough=passthrough_count,
+                                    src_codec=src_video_codec,
+                                    out_codec=config.video_codec,
+                                    video_reencoded=video_reencoded,
+                                    error_code="missing_frame_timestamp",
+                                    error_message=f"Source video frame {total_frames} is missing PTS.",
+                                )
+
+                            frame_tb = _stream_time_base_fraction(src_frame.time_base) or src_tb
+                            src_pts = int(src_frame.pts)
+                            expected_video_times.append(src_pts * frame_tb)
+
+                            frame_idx = total_frames
+                            if frame_idx in replacements:
+                                arr = (
+                                    replacements.pop(frame_idx)
+                                    if config.consume_replacements
+                                    else replacements.get(frame_idx)
+                                )
+                                _validate_rgb_array(
+                                    np,
+                                    arr,
+                                    expected_hw=(height, width),
+                                    label=f"replacement[{frame_idx}]",
+                                )
+                                out_frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+                                if config.pix_fmt != "rgb24":
+                                    out_frame = out_frame.reformat(format=config.pix_fmt)
+                                replaced_count += 1
+                                consumed_indices.add(frame_idx)
+                            else:
+                                if src_frame.format is not None and src_frame.format.name == config.pix_fmt:
+                                    out_frame = src_frame
+                                else:
+                                    out_frame = src_frame.reformat(format=config.pix_fmt)
+                                passthrough_count += 1
+
+                            out_frame.pts = src_pts
+                            out_frame.time_base = frame_tb
+                            out_frame.pict_type = av.video.frame.PictureType.NONE
+                            for out_pkt in out_vs.encode(out_frame):
+                                oc.mux(out_pkt)
+
+                            total_frames += 1
+                            if progress_callback is not None:
+                                progress_callback(total_frames, replaced_count)
+                    elif s_idx in audio_ord:
+                        if pkt.dts is None and pkt.pts is None:
+                            continue
+                        expected_audio_packets[audio_ord[s_idx]] += 1
+                        pkt.stream = stream_map[s_idx]
+                        oc.mux(pkt)
+                    elif s_idx in sub_ord:
+                        if pkt.dts is None and pkt.pts is None:
+                            continue
+                        ord_i = sub_ord[s_idx]
+                        expected_subtitle_packets[ord_i] += 1
+                        subtitle_hashers[ord_i].update(bytes(pkt))
+                        pkt.stream = stream_map[s_idx]
+                        oc.mux(pkt)
+
+                # Flush delayed video encoder packets.
+                for out_pkt in out_vs.encode():
+                    oc.mux(out_pkt)
+
+        if total_frames == 0:
+            return _result(
+                FrameMuxStatus.FAILED,
+                src_codec=src_video_codec,
+                out_codec=config.video_codec,
+                video_reencoded=video_reencoded,
+                error_code="empty_source_video",
+                error_message="Source video stream decoded zero frames.",
+            )
+
+        out_of_range = sorted(idx for idx in replacement_indices if idx >= total_frames)
+        if out_of_range:
+            return _result(
+                FrameMuxStatus.FAILED,
+                total=total_frames,
+                replaced=replaced_count,
+                passthrough=passthrough_count,
+                src_codec=src_video_codec,
+                out_codec=config.video_codec,
+                video_reencoded=video_reencoded,
+                error_code="replacement_out_of_range",
+                error_message=(
+                    f"Replacement frame indices exceed decoded source frame count ({total_frames}): "
+                    f"{out_of_range[:8]}"
+                ),
+                details={"out_of_range_indices": out_of_range},
+            )
+
+        unconsumed = sorted(idx for idx in replacement_indices if idx not in consumed_indices)
+        if unconsumed and not config.allow_unconsumed_replacements:
+            return _result(
+                FrameMuxStatus.FAILED,
+                total=total_frames,
+                replaced=replaced_count,
+                passthrough=passthrough_count,
+                src_codec=src_video_codec,
+                out_codec=config.video_codec,
+                video_reencoded=video_reencoded,
+                error_code="unconsumed_replacements",
+                error_message=f"Some replacement frames were never consumed: {unconsumed[:8]}",
+                details={"unconsumed_indices": unconsumed},
+            )
+
+        verified_ok, metadata_ok, problems = _verify_muxed_output(
+            av,
+            partial,
+            expected_video_times=expected_video_times,
+            expected_video_width=width,
+            expected_video_height=height,
+            expected_video_tb=src_tb,
+            expected_audio_packets=expected_audio_packets,
+            expected_audio_codecs=expected_audio_codecs,
+            expected_subtitle_packets=expected_subtitle_packets,
+            expected_subtitle_codecs=expected_subtitle_codecs,
+            expected_subtitle_hashes=[h.hexdigest() for h in subtitle_hashers],
+            expected_container_metadata=container_meta,
+        )
+        if not verified_ok:
+            return _result(
+                FrameMuxStatus.FAILED,
+                total=total_frames,
+                replaced=replaced_count,
+                passthrough=passthrough_count,
+                src_codec=src_video_codec,
+                out_codec=config.video_codec,
+                audio_copied=audio_copied,
+                subtitle_copied=subtitle_copied,
+                metadata_preserved=metadata_ok if config.preserve_metadata else False,
+                timeline_verified=False,
+                video_reencoded=video_reencoded,
+                error_code="output_verification_failed",
+                error_message="Muxed output failed timeline/stream verification: " + "; ".join(problems),
+                details={"problems": problems},
+            )
+
+        _publish_output(partial, output, overwrite=config.overwrite)
+        return _result(
+            FrameMuxStatus.COMPLETED,
+            total=total_frames,
+            replaced=replaced_count,
+            passthrough=passthrough_count,
+            src_codec=src_video_codec,
+            out_codec=config.video_codec,
+            audio_copied=audio_copied,
+            subtitle_copied=subtitle_copied,
+            metadata_preserved=(metadata_ok if config.preserve_metadata else False),
+            timeline_verified=True,
+            video_reencoded=video_reencoded,
+        )
+    except FrameMuxCancelledError as exc:
+        return _result(
+            FrameMuxStatus.CANCELLED,
+            total=total_frames,
+            replaced=replaced_count,
+            passthrough=passthrough_count,
+            src_codec=src_video_codec,
+            out_codec=config.video_codec,
+            video_reencoded=video_reencoded,
+            error_code=exc.code,
+            error_message=exc.message,
+        )
+    except FrameMuxUnavailableError as exc:
+        return _result(
+            FrameMuxStatus.UNAVAILABLE,
+            total=total_frames,
+            replaced=replaced_count,
+            passthrough=passthrough_count,
+            src_codec=src_video_codec,
+            out_codec=config.video_codec,
+            video_reencoded=video_reencoded,
+            error_code=exc.code,
+            error_message=exc.message,
+        )
+    except FrameMuxError as exc:
+        return _result(
+            FrameMuxStatus.FAILED,
+            total=total_frames,
+            replaced=replaced_count,
+            passthrough=passthrough_count,
+            src_codec=src_video_codec,
+            out_codec=config.video_codec,
+            video_reencoded=video_reencoded,
+            error_code=exc.code,
+            error_message=exc.message,
+        )
+    except Exception as exc:
+        return _result(
+            FrameMuxStatus.FAILED,
+            total=total_frames,
+            replaced=replaced_count,
+            passthrough=passthrough_count,
+            src_codec=src_video_codec,
+            out_codec=config.video_codec,
+            video_reencoded=video_reencoded,
+            error_code="frame_mux_failed",
+            error_message=f"Muxing failed ({type(exc).__name__}): {exc}",
+        )
+    finally:
+        partial.unlink(missing_ok=True)
