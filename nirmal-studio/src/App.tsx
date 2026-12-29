@@ -67,6 +67,7 @@ import {
 import { FxSurface3D, StudioVisualFxContext, type StudioVisualFxState } from './components/FxSurface3D'
 import { MaterialRippleButton } from './components/MaterialRippleButton'
 import { StudioTimelinePreview } from './components/StudioTimelinePreview'
+import { QuickProcessingDeck } from './components/QuickProcessingDeck'
 import { ModelHubPanel } from './components/ModelHubPanel'
 import { AdvancedSettingsStudio } from './components/AdvancedSettingsStudio'
 import {
@@ -1144,6 +1145,13 @@ export default function App({
                           suspendWebgl={suspendWebgl}
                         />
                       </Suspense>
+
+                      <QuickProcessingDeck
+                        onLaunchWorkflow={(selection) => {
+                          setUpscaleMode(selection.mode)
+                          setActiveTab('queue')
+                        }}
+                      />
 
                       <StudioTimelinePreview
                         sourcePath={inputPath}
