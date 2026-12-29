@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+import threading
 import wave
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -241,15 +242,105 @@ def test_checkpoint_hash_cache_stays_within_its_limit(
             assert engine._cached_sha256(path) == hashlib.sha256(path.read_bytes()).hexdigest()
 
         assert len(engine._CHECKPOINT_HASH_CACHE) <= 2
+        retained_path = paths[-1]
+        retained_stat = retained_path.stat()
+        retained_path.write_bytes(b"replacement artifact 2")
+        os.utime(
+            retained_path,
+            ns=(retained_stat.st_atime_ns, retained_stat.st_mtime_ns + 1_000_000_000),
+        )
+        assert engine._cached_sha256(retained_path) == hashlib.sha256(retained_path.read_bytes()).hexdigest()
+        assert len(engine._CHECKPOINT_HASH_CACHE) == 2
+        assert retained_path.absolute() in engine._CHECKPOINT_HASH_CACHE
     finally:
         engine._CHECKPOINT_HASH_CACHE.clear()
+
+
+def test_checkpoint_hash_cache_invalidates_on_atomic_same_size_replacement(
+    tmp_path: Path,
+) -> None:
+    original = tmp_path / "artifact.bin"
+    replacement = tmp_path / "replacement.bin"
+    original.write_bytes(b"first-content")
+    expected_first = hashlib.sha256(original.read_bytes()).hexdigest()
+    assert engine._cached_sha256(original) == expected_first
+    original_identity = engine._file_identity(original)
+
+    replacement.write_bytes(b"other-content")
+    original_stat = original.stat()
+    os.utime(replacement, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    os.replace(replacement, original)
+    replacement_identity = engine._file_identity(original)
+    if replacement_identity == original_identity:
+        pytest.skip("filesystem does not expose a distinct file identity after atomic replace")
+
+    expected_replacement = hashlib.sha256(original.read_bytes()).hexdigest()
+    assert engine._cached_sha256(original) == expected_replacement
+    assert expected_replacement != expected_first
+
+
+def test_hashing_one_checkpoint_does_not_block_an_unrelated_cache_hit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cached_path = tmp_path / "cached.bin"
+    slow_path = tmp_path / "slow.bin"
+    cached_path.write_bytes(b"cached")
+    slow_path.write_bytes(b"slow")
+    expected_cached_hash = hashlib.sha256(cached_path.read_bytes()).hexdigest()
+    engine._CHECKPOINT_HASH_CACHE.clear()
+    assert engine._cached_sha256(cached_path) == expected_cached_hash
+
+    entered_hash = threading.Event()
+    release_hash = threading.Event()
+    cache_hit_finished = threading.Event()
+    original_sha256 = engine._sha256
+    errors: list[BaseException] = []
+
+    def blocking_sha256(path: Path) -> str:
+        if path.absolute() == slow_path.absolute():
+            entered_hash.set()
+            if not release_hash.wait(timeout=5):
+                raise TimeoutError("test did not release blocked checkpoint hash")
+        return original_sha256(path)
+
+    def hash_slow_path() -> None:
+        try:
+            engine._cached_sha256(slow_path)
+        except BaseException as exc:  # surfaced on the test thread below
+            errors.append(exc)
+
+    def use_cached_path() -> None:
+        try:
+            assert engine._cached_sha256(cached_path) == expected_cached_hash
+        except BaseException as exc:  # surfaced on the test thread below
+            errors.append(exc)
+        finally:
+            cache_hit_finished.set()
+
+    monkeypatch.setattr(engine, "_sha256", blocking_sha256)
+    slow_thread = threading.Thread(target=hash_slow_path)
+    hit_thread = threading.Thread(target=use_cached_path)
+    try:
+        slow_thread.start()
+        assert entered_hash.wait(timeout=2)
+        hit_thread.start()
+        assert cache_hit_finished.wait(timeout=2), "unrelated cache hit waited behind full-file hashing"
+    finally:
+        release_hash.set()
+        slow_thread.join(timeout=3)
+        hit_thread.join(timeout=3)
+        engine._CHECKPOINT_HASH_CACHE.clear()
+    assert not slow_thread.is_alive()
+    assert not hit_thread.is_alive()
+    assert not errors
 
 
 @pytest.mark.parametrize(
     ("detected_language", "translated"),
     [("fr-FR", True), ("en-US", False)],
 )
-def test_generation_uses_one_auto_detecting_translation_pass(
+def test_generation_decodes_once_and_uses_language_specific_task(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     detected_language: str,
@@ -264,27 +355,49 @@ def test_generation_uses_one_auto_detecting_translation_pass(
         lambda **_kwargs: SimpleNamespace(available=True, model_path=tmp_path, device="cpu"),
     )
 
-    calls: list[tuple[str, dict[str, object]]] = []
+    decoded_audio = object()
+    decode_calls: list[str] = []
+    detection_calls: list[object] = []
+    transcribe_calls: list[tuple[object, dict[str, object]]] = []
+
+    def decode_audio(path: str) -> object:
+        decode_calls.append(path)
+        return decoded_audio
+
     class SpyWhisperModel:
         def __init__(self, _model_path: str, **_kwargs: object) -> None:
             pass
 
-        def transcribe(self, audio: str, **kwargs: object):
-            calls.append((audio, kwargs))
+        def detect_language(self, *, audio: object):
+            detection_calls.append(audio)
+            return detected_language, 0.97, [(detected_language, 0.97)]
+
+        def transcribe(self, audio: object, **kwargs: object):
+            transcribe_calls.append((audio, kwargs))
             return iter(()), SimpleNamespace(
                 language=detected_language,
-                language_probability=0.97,
+                language_probability=1.0,
             )
 
     fake_runtime = ModuleType("faster_whisper")
+    fake_runtime.__path__ = []  # type: ignore[attr-defined]
     fake_runtime.WhisperModel = SpyWhisperModel
+    fake_audio = ModuleType("faster_whisper.audio")
+    fake_audio.decode_audio = decode_audio
     monkeypatch.setitem(sys.modules, "faster_whisper", fake_runtime)
+    monkeypatch.setitem(sys.modules, "faster_whisper.audio", fake_audio)
 
     result = generate_subtitles(source, model_root=tmp_path, device="cpu")
 
-    assert calls == [(str(source.resolve()), {"task": "translate"})]
+    assert decode_calls == [str(source.resolve())]
+    assert detection_calls == [decoded_audio]
+    expected_task = "transcribe" if detected_language.lower().startswith("en") else "translate"
+    assert transcribe_calls == [
+        (decoded_audio, {"language": detected_language.lower(), "task": expected_task})
+    ]
     assert result.source_language == detected_language.lower()
     assert result.language_probability == 0.97
+    assert result.translated_to_english is (expected_task == "translate")
     assert result.translated_to_english is translated
     assert result.srt == ""
 

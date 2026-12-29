@@ -140,24 +140,40 @@ def _unavailable(
 
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise OSError(f"Pinned checkpoint artifact is not a regular file: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or not _same_open_file(before, opened):
+            raise _ArtifactChangedError(f"File changed while opening: {path}")
+        with os.fdopen(descriptor, "rb", closefd=True) as stream:
+            descriptor = -1
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+            after = os.fstat(stream.fileno())
+        try:
+            path_after = path.lstat()
+        except OSError as exc:
+            raise _ArtifactChangedError(f"File changed while hashing: {path}") from exc
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or not stat.S_ISREG(path_after.st_mode)
+            or not _same_open_file(opened, after)
+            or not _same_open_file(after, path_after)
+        ):
+            raise _ArtifactChangedError(f"File changed while hashing: {path}")
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
     return digest.hexdigest()
 
 
-def _file_identity(path: Path) -> tuple[Path, int, int, int | None, int, int]:
-    """Return metadata used to decide whether a cached file digest is reusable.
-
-    This detects changes visible through the resolved path, device/inode,
-    size, modification time, or (where supplied by the platform) change time.
-    It cannot detect a content change that deliberately preserves all of those
-    metadata values.
-    """
-    resolved = path.resolve(strict=True)
-    info = resolved.stat()
+def _stat_identity(path: Path, info: os.stat_result) -> tuple[Path, int, int, int | None, int, int]:
     return (
-        resolved,
+        path.absolute(),
         int(info.st_size),
         int(info.st_mtime_ns),
         int(info.st_ctime_ns) if hasattr(info, "st_ctime_ns") else None,
@@ -166,29 +182,67 @@ def _file_identity(path: Path) -> tuple[Path, int, int, int | None, int, int]:
     )
 
 
+def _same_open_file(left: os.stat_result, right: os.stat_result) -> bool:
+    """Compare descriptor/path identity without Windows ctime's API mismatch."""
+    return (
+        stat.S_ISREG(left.st_mode)
+        and stat.S_ISREG(right.st_mode)
+        and int(left.st_size) == int(right.st_size)
+        and int(left.st_mtime_ns) == int(right.st_mtime_ns)
+        and int(left.st_dev) == int(right.st_dev)
+        and int(left.st_ino) == int(right.st_ino)
+    )
+
+
+def _file_identity(path: Path) -> tuple[Path, int, int, int | None, int, int]:
+    """Return metadata used to decide whether a cached file digest is reusable.
+
+    This detects changes visible through the path's file identity, device/inode,
+    size, modification time, or (where supplied by the platform) change time.
+    It cannot detect a content change that deliberately preserves all of those
+    metadata values.
+    """
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"Pinned checkpoint artifact is not a regular file: {path.name}")
+    return _stat_identity(path, info)
+
+
 def _cached_sha256(path: Path) -> str:
     """Hash once per observable file identity, rechecking identity after reads."""
     for _attempt in range(2):
         identity = _file_identity(path)
-        resolved = identity[0]
+        cache_key = identity[0]
         with _CHECKPOINT_HASH_CACHE_LOCK:
-            cached = _CHECKPOINT_HASH_CACHE.get(resolved)
+            cached = _CHECKPOINT_HASH_CACHE.get(cache_key)
             if cached is not None and cached[0] == identity:
                 return cached[1]
 
-            digest = _sha256(resolved)
-            try:
-                identity_after_hash = _file_identity(resolved)
-            except OSError:
-                _CHECKPOINT_HASH_CACHE.pop(resolved, None)
-                raise
-            if identity_after_hash == identity:
-                if len(_CHECKPOINT_HASH_CACHE) >= _CHECKPOINT_HASH_CACHE_LIMIT:
-                    _CHECKPOINT_HASH_CACHE.clear()
-                _CHECKPOINT_HASH_CACHE[resolved] = (identity, digest)
-                return digest
+        try:
+            digest = _sha256(path)
+            identity_after_hash = _file_identity(path)
+        except _ArtifactChangedError:
+            with _CHECKPOINT_HASH_CACHE_LOCK:
+                _CHECKPOINT_HASH_CACHE.pop(cache_key, None)
+            continue
+        except OSError:
+            with _CHECKPOINT_HASH_CACHE_LOCK:
+                _CHECKPOINT_HASH_CACHE.pop(cache_key, None)
+            raise
+        if identity_after_hash == identity:
+            with _CHECKPOINT_HASH_CACHE_LOCK:
+                cached = _CHECKPOINT_HASH_CACHE.get(cache_key)
+                if cached is not None and cached[0] == identity:
+                    return cached[1]
+                if _CHECKPOINT_HASH_CACHE_LIMIT > 0:
+                    if cache_key not in _CHECKPOINT_HASH_CACHE:
+                        while len(_CHECKPOINT_HASH_CACHE) >= _CHECKPOINT_HASH_CACHE_LIMIT:
+                            _CHECKPOINT_HASH_CACHE.pop(next(iter(_CHECKPOINT_HASH_CACHE)))
+                    _CHECKPOINT_HASH_CACHE[cache_key] = (identity, digest)
+            return digest
 
-            _CHECKPOINT_HASH_CACHE.pop(resolved, None)
+        with _CHECKPOINT_HASH_CACHE_LOCK:
+            _CHECKPOINT_HASH_CACHE.pop(cache_key, None)
 
     raise _ArtifactChangedError(f"File changed while hashing: {path}")
 
@@ -216,9 +270,7 @@ def _validate_local_checkpoint(model_path: Path) -> tuple[str, str] | None:
             "Checkpoint contains unmanifested files or directories: " + ", ".join(unmanifested),
         )
     gitattributes = model_path / ".gitattributes"
-    if gitattributes.is_symlink() or (
-        gitattributes.exists() and not _regular_file(gitattributes)
-    ):
+    if os.path.lexists(gitattributes) and not _regular_file(gitattributes):
         return "unmanifested_artifact", "Optional .gitattributes entry must be a regular file."
 
     marker = model_path / "nirmal-revision.txt"
@@ -467,6 +519,7 @@ def generate_subtitles(
 
     try:
         from faster_whisper import WhisperModel
+        from faster_whisper.audio import decode_audio
     except (ImportError, OSError) as exc:
         raise SubtitleEngineError(
             "runtime_import_failed",
@@ -480,18 +533,24 @@ def generate_subtitles(
             compute_type="default",
             local_files_only=True,
         )
-        # The pinned runtime auto-detects the source language when language is
-        # omitted and returns it in TranscriptionInfo for either task. One
-        # translation pass also leaves English speech in English, avoiding a
-        # second decode/preprocess pass for non-English input.
-        segments, info = model.transcribe(str(source_path), task="translate")
-        source_language = _normalize_language(getattr(info, "language", None))
+        # Decode once, detect language from those samples, then choose the
+        # correct Whisper task. Passing the language explicitly prevents a
+        # second detection pass inside transcribe; retain the first detector's
+        # confidence because faster-whisper reports 1.0 for explicit language.
+        audio = decode_audio(str(source_path))
+        detected_language, language_probability, _language_probabilities = model.detect_language(audio=audio)
+        source_language = _normalize_language(detected_language)
         if source_language is None:
             raise SubtitleEngineError(
                 "language_detection_failed",
                 "faster-whisper did not return a source-language code.",
             )
         task = task_for_language(source_language)
+        segments, _info = model.transcribe(
+            audio,
+            language=source_language,
+            task=task,
+        )
 
         cues = (
             SubtitleCue(start=segment.start, end=segment.end, text=segment.text)
@@ -501,7 +560,7 @@ def generate_subtitles(
             status="generated",
             srt=format_srt(cues),
             source_language=source_language,
-            language_probability=getattr(info, "language_probability", None),
+            language_probability=language_probability,
             translated_to_english=task == "translate",
         )
     except SubtitleEngineError:
