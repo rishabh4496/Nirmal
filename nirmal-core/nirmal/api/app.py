@@ -1416,7 +1416,6 @@ def create_app(
         if not secrets.compare_digest(presented, session_token.encode("utf-8")):
             await websocket.close(code=1008)
             return
-        await websocket.send_json({"type": "auth.ok", "session_id": session_id})
         cursors: dict[str, int] = {}
 
         async def drain(batch_id: str) -> None:
@@ -1427,6 +1426,7 @@ def create_app(
                 cursors[batch_id] = int(event["batch_seq"])
 
         try:
+            await websocket.send_json({"type": "auth.ok", "session_id": session_id})
             while True:
                 try:
                     incoming = await asyncio.wait_for(websocket.receive_json(), timeout=0.25)
@@ -1482,10 +1482,14 @@ def create_app(
                         return
                     cursors[batch_id] = max(cursors.get(batch_id, after_seq), after_seq)
                     await drain(batch_id)
+        except WebSocketDisconnect:
+            # The peer dropped while an auth.ok or event frame was being sent.
+            # There is no transport left to report on, so end the endpoint quietly.
+            pass
         finally:
             try:
                 await websocket.close()
-            except RuntimeError:
+            except (RuntimeError, WebSocketDisconnect):
                 pass
 
     @app.websocket("/api/v1/events")
