@@ -7,9 +7,10 @@
  *   inspection, or processing workers ready without an explicit backend probe.
  * - Never emit unaccepted wire keys inside `request.subtitle`; NIR-014 defines
  *   `SubtitleSettings` with `extra="forbid"` containing only `checkpoint` and `device`.
- * - `restore_only_and_subtitle` and `upscale_only_and_subtitle` match the NIR-015
- *   API extension wire names, but remain blocked in this build until the
- *   connected backend API v2 contract supports and probes them.
+ * - `restore_only_and_subtitle` and `upscale_only_and_subtitle` exist in later
+ *   NIR-014/NIR-015 backend drafts (`50e0e06` / `5df8b76`), but remain gated and
+ *   blocked in this build until the connected backend API v2 exposes readiness
+ *   and executor support for them.
  */
 
 import type { ModelDescriptorV2 } from '../../lib/upscaleApiV2.ts';
@@ -34,7 +35,12 @@ export const SUBTITLE_MODES: readonly SubtitleMode[] = [
   'restore_then_upscale_and_subtitle',
 ] as const;
 
-/** Subtitle modes defined in the NIR-014 API v2 draft (`models_v2.py` at 2a33999). */
+/**
+ * Subtitle modes in the earlier NIR-014 API v2 baseline (`models_v2.py` at 2a33999).
+ * Later backend drafts (`50e0e06` / `5df8b76`) also define `restore_only_and_subtitle`
+ * and `upscale_only_and_subtitle`, which stay gated here until connected API readiness
+ * and executor support exist.
+ */
 export const NIR014_CONTRACT_SUBTITLE_MODES: readonly SubtitleMode[] = [
   'subtitle_only',
   'restore_then_upscale_and_subtitle',
@@ -341,7 +347,7 @@ export function subtitleReadinessChecks(
               id: 'subtitle-skip-policy',
               label: 'Existing subtitle skip policy',
               status: 'blocked',
-              detail: `${MODE_LABELS[mode]} (${mode}) is not supported by the current backend contract, so backend skip/preserve handling cannot be verified.`,
+              detail: `The connected API v2 backend does not report readiness or executor support for ${MODE_LABELS[mode]} (${mode}), so backend skip/preserve handling cannot be verified.`,
             }
           : {
               id: 'subtitle-skip-policy',
@@ -361,7 +367,7 @@ export function subtitleReadinessChecks(
         id: 'subtitle-mode-support',
         label: 'Subtitle workflow mode support',
         status: 'blocked',
-        detail: `${MODE_LABELS[mode]} (${mode}) is not defined in the current API v2 backend contract or NIR-014 draft. Submission is blocked until the backend adds this mode.`,
+        detail: `${MODE_LABELS[mode]} (${mode}) is gated in this build until the connected API v2 backend exposes readiness and executor support for this combined mode. Submission stays blocked.`,
       },
       {
         id: 'subtitle-engine-readiness',

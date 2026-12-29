@@ -582,6 +582,16 @@
   line-height: 1.45;
 }
 
+.nirmal-subtitle-checkpoint-invalid {
+  display: grid;
+  justify-items: start;
+  gap: 7px;
+}
+
+.nirmal-subtitle-checkpoint-reset {
+  justify-self: start;
+}
+
 .nirmal-queue-settings-summary {
   margin-top: 12px;
 }

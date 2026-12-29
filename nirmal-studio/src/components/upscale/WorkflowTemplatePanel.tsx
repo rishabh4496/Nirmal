@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'react'
 import { createDefaultSubtitleWorkflowSettings } from './types'
 import type { OutputSettings, SubtitleWorkflowSettings, UpscaleMode, UpscaleSettings } from './types'
-import { describeWorkflowTemplate, isValidSubtitleCheckpoint, isValidSubtitleDevice } from './subtitleWorkflow'
+import {
+  NIR013_PINNED_CHECKPOINT,
+  describeWorkflowTemplate,
+  isValidSubtitleCheckpoint,
+  isValidSubtitleDevice,
+} from './subtitleWorkflow'
 import './upscale.css'
 
 const STORAGE_KEY = 'nirmal.workflow-templates.v1'
@@ -45,7 +50,13 @@ function cloneTemplateValue<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
 }
 
-function parseTemplate(value: unknown): WorkflowTemplate | null {
+export type StoredWorkflowTemplatesResult = {
+  templates: WorkflowTemplate[]
+  droppedCount: number
+  droppedLegacyCheckpoints: string[]
+}
+
+export function parseWorkflowTemplate(value: unknown): WorkflowTemplate | null {
   if (!isRecord(value) || !isRecord(value.upscale) || !isRecord(value.output)) return null
   if (typeof value.id !== 'string' || value.id.length === 0 || value.id.length > 128) return null
   if (typeof value.name !== 'string' || value.name.trim().length === 0 || value.name.length > 64) return null
@@ -117,16 +128,58 @@ function parseTemplate(value: unknown): WorkflowTemplate | null {
   }
 }
 
-function readTemplates(): WorkflowTemplate[] {
+export function parseStoredWorkflowTemplates(raw: string | null): StoredWorkflowTemplatesResult {
+  if (raw === null) {
+    return { templates: [], droppedCount: 0, droppedLegacyCheckpoints: [] }
+  }
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY)
-    if (raw === null) return []
     const parsed: unknown = JSON.parse(raw)
-    return Array.isArray(parsed)
-      ? parsed.map(parseTemplate).filter((template): template is WorkflowTemplate => template !== null)
-      : []
+    if (!Array.isArray(parsed)) {
+      return { templates: [], droppedCount: 0, droppedLegacyCheckpoints: [] }
+    }
+    const templates: WorkflowTemplate[] = []
+    const droppedLegacyCheckpoints = new Set<string>()
+    let droppedCount = 0
+    for (const entry of parsed) {
+      const template = parseWorkflowTemplate(entry)
+      if (template !== null) {
+        templates.push(template)
+        continue
+      }
+      droppedCount += 1
+      if (isRecord(entry) && isRecord(entry.subtitle)) {
+        const checkpoint = entry.subtitle.checkpoint
+        if (typeof checkpoint === 'string' && checkpoint.length > 0 && !isValidSubtitleCheckpoint(checkpoint)) {
+          droppedLegacyCheckpoints.add(checkpoint)
+        }
+      }
+    }
+    return {
+      templates,
+      droppedCount,
+      droppedLegacyCheckpoints: [...droppedLegacyCheckpoints],
+    }
   } catch {
-    return []
+    return { templates: [], droppedCount: 0, droppedLegacyCheckpoints: [] }
+  }
+}
+
+export function formatDroppedTemplatesNotice(result: StoredWorkflowTemplatesResult): string {
+  if (result.droppedCount <= 0) return ''
+  const subject = result.droppedCount === 1
+    ? '1 saved template was ignored because it no longer matches'
+    : `${result.droppedCount} saved templates were ignored because they no longer match`
+  const checkpointNote = result.droppedLegacyCheckpoints.length > 0
+    ? ` (unsupported legacy checkpoint${result.droppedLegacyCheckpoints.length === 1 ? '' : 's'}: ${result.droppedLegacyCheckpoints.join(', ')}; only ${NIR013_PINNED_CHECKPOINT} is supported)`
+    : ''
+  return `${subject} the current schema${checkpointNote}.`
+}
+
+function readTemplates(): StoredWorkflowTemplatesResult {
+  try {
+    return parseStoredWorkflowTemplates(window.localStorage.getItem(STORAGE_KEY))
+  } catch {
+    return { templates: [], droppedCount: 0, droppedLegacyCheckpoints: [] }
   }
 }
 
@@ -148,7 +201,14 @@ export function WorkflowTemplatePanel({ mode, upscale, subtitle, output, onApply
   const [name, setName] = useState('')
   const [notice, setNotice] = useState('')
 
-  useEffect(() => setTemplates(readTemplates()), [])
+  useEffect(() => {
+    const result = readTemplates()
+    setTemplates(result.templates)
+    const droppedNotice = formatDroppedTemplatesNotice(result)
+    if (droppedNotice) {
+      setNotice(droppedNotice)
+    }
+  }, [])
 
   const save = () => {
     const cleanName = name.trim()

@@ -1916,7 +1916,7 @@ function validateModeSettings(
   }
 
   if (UNSUPPORTED_SUBTITLE_MODES.includes(mode)) {
-    errors.push(validationError('mode', `${mode} is not yet supported by the API v2 / NIR-014 backend contract.`))
+    errors.push(validationError('mode', `${mode} is gated in this build until the connected API v2 backend exposes readiness and executor support.`))
     if (allowProfileId && profileId !== null) {
       errors.push(validationError('profile_id', `${mode} requires profile_id to be null.`))
     }
