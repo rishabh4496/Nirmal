@@ -1,5 +1,5 @@
 import { MotionConfig, motion } from 'framer-motion'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
 import {
   ProcessingTelemetryPanel,
@@ -66,6 +66,7 @@ import {
 } from './lib/upscalePicker'
 
 const StudioEmblem = lazy(() => import('./components/StudioEmblem'))
+const PipelineVisualizer3D = lazy(() => import('./components/PipelineVisualizer3D'))
 const LoraModulesPanel = lazy(() => import('./components/LoraModulesPanel').then((module) => ({ default: module.LoraModulesPanel })))
 const BatchQueuePanel = lazy(() => import('./components/upscale/BatchQueuePanel').then((module) => ({ default: module.BatchQueuePanel })))
 const ExecutionPlanPanel = lazy(() => import('./components/upscale/ExecutionPlanPanel').then((module) => ({ default: module.ExecutionPlanPanel })))
@@ -73,6 +74,33 @@ const OutputPreflightPanel = lazy(() => import('./components/upscale/OutputPrefl
 const PresetModePanel = lazy(() => import('./components/upscale/PresetModePanel').then((module) => ({ default: module.PresetModePanel })))
 const SubtitleWorkflowPanel = lazy(() => import('./components/upscale/SubtitleWorkflowPanel').then((module) => ({ default: module.SubtitleWorkflowPanel })))
 const WorkflowTemplatePanel = lazy(() => import('./components/upscale/WorkflowTemplatePanel').then((module) => ({ default: module.WorkflowTemplatePanel })))
+
+export type StudioTabId = 'overview' | 'scan' | 'workflow' | 'queue' | 'adapters' | 'system'
+
+export interface StudioTabDescriptor {
+  id: StudioTabId
+  label: string
+  description: string
+}
+
+export const STUDIO_TABS: readonly StudioTabDescriptor[] = [
+  { id: 'overview', label: 'Overview', description: '3D pipeline view and live Stage 1 telemetry' },
+  { id: 'scan', label: 'Scan', description: 'Launch Stage 1 detector scan and watch progress' },
+  { id: 'workflow', label: 'Workflow', description: 'Mode, quality, templates, subtitles, and preflight plan' },
+  { id: 'queue', label: 'Queue', description: 'Draft sources, batch submissions, and live job controls' },
+  { id: 'adapters', label: 'Adapters', description: 'Optional LoRA adapter readiness and verification' },
+  { id: 'system', label: 'System', description: 'Desktop shell and core runtime connection status' },
+] as const
+
+export function resolveNextTabId(current: StudioTabId, key: string): StudioTabId | null {
+  const index = STUDIO_TABS.findIndex((tab) => tab.id === current)
+  if (index < 0) return null
+  if (key === 'ArrowRight') return STUDIO_TABS[(index + 1) % STUDIO_TABS.length]!.id
+  if (key === 'ArrowLeft') return STUDIO_TABS[(index - 1 + STUDIO_TABS.length) % STUDIO_TABS.length]!.id
+  if (key === 'Home') return STUDIO_TABS[0]!.id
+  if (key === 'End') return STUDIO_TABS[STUDIO_TABS.length - 1]!.id
+  return null
+}
 
 const initialStatus: ShellStatus = {
   appName: 'Nirmal Studio',
@@ -124,12 +152,17 @@ export interface AppProps {
   apiV2EventsSubscriber?: ApiV2EventsSubscriber | null
   /** Optional validated desktop file opener invoked only after pre-open path verification. */
   onOpenOutputFile?: (validatedPath: string) => void | Promise<void>
+  /** Optional initial active workspace tab. */
+  initialTab?: StudioTabId
 }
 
 export default function App({
   apiV2EventsSubscriber = null,
   onOpenOutputFile,
+  initialTab = 'overview',
 }: AppProps = {}) {
+  const [activeTab, setActiveTab] = useState<StudioTabId>(initialTab)
+  const tabRefs = useRef<Partial<Record<StudioTabId, HTMLButtonElement | null>>>({})
   const [status, setStatus] = useState(initialStatus)
   const [connection, setConnection] = useState<CoreConnection>(disconnectedCore)
   const [inputPath, setInputPath] = useState('')
@@ -706,16 +739,34 @@ export default function App({
     }
   }
 
+  const handleTabKeyDown = useCallback((current: StudioTabId, event: KeyboardEvent<HTMLButtonElement>) => {
+    const next = resolveNextTabId(current, event.key)
+    if (!next) return
+    event.preventDefault()
+    setActiveTab(next)
+    tabRefs.current[next]?.focus()
+  }, [])
+
+  const queueBadgeCount = batches.length > 0 ? batches.length : draftSources.length
+
   return (
     <MotionConfig reducedMotion="user">
       <motion.main
         className="studio-frame"
-        initial={{ opacity: 0, y: 22, rotateX: 1.2 }}
-        animate={{ opacity: 1, y: 0, rotateX: 0 }}
-        transition={{ type: 'spring', stiffness: 82, damping: 20, mass: 0.85 }}
+        initial={{ opacity: 0, y: 16 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ type: 'spring', stiffness: 90, damping: 22, mass: 0.85 }}
       >
         <header className="topbar">
-          <a className="brand" href="#overview" aria-label="Nirmal Studio home">
+          <a
+            className="brand"
+            href="#overview"
+            aria-label="Nirmal Studio home"
+            onClick={(event) => {
+              event.preventDefault()
+              setActiveTab('overview')
+            }}
+          >
             <span className="brand-mark" aria-hidden="true">N</span>
             <span>{status.appName}</span>
           </a>
@@ -725,7 +776,7 @@ export default function App({
           </div>
         </header>
 
-        <section className="hero" id="overview" aria-labelledby="hero-title">
+        <section className="hero studio-hero-compact" id="overview" aria-labelledby="hero-title">
           <div className="hero-copy">
             <p className="eyebrow">Local video restoration · desktop shell</p>
             <h1 id="hero-title">Precision restoration. Frame by frame.</h1>
@@ -737,212 +788,377 @@ export default function App({
                 <i aria-hidden="true" />{connection.connected ? 'Local core connected' : 'Waiting for local core'}
               </span>
               <span className="hero-signal"><i aria-hidden="true" />Measured scan telemetry</span>
-              <span className="hero-signal"><i aria-hidden="true" />Batch workspace</span>
+              <span className="hero-signal">
+                <i aria-hidden="true" />{apiV2Readiness.connectionLabel}
+              </span>
             </div>
           </div>
-          <div className="emblem-panel" aria-label="Decorative wireframe emblem">
+          <div className="emblem-panel studio-emblem-compact" aria-label="Decorative wireframe emblem">
             <Suspense fallback={<div className="emblem-fallback" aria-hidden="true" />}>
               <StudioEmblem paused={jobStatus === 'running' || hasActiveBatches} />
             </Suspense>
-            <span className="emblem-caption">NIRMAL / RESTORATION ENGINE</span>
+            <span className="emblem-caption">NIRMAL / ENGINE</span>
           </div>
         </section>
 
-        <section className="scan-launch panel" aria-labelledby="scan-launch-title">
-          <div className="panel-heading">
-            <div>
-              <p className="eyebrow">Stage 1 · real model inference</p>
-              <h2 id="scan-launch-title">Start a video scan</h2>
-            </div>
-            <StatusValue ready={connection.connected}>
-              {connection.connected ? 'Core connected' : 'Core unavailable'}
-            </StatusValue>
+        <nav className="studio-tabs-nav" aria-label="Studio workspace navigation">
+          <div className="studio-tablist" role="tablist" aria-label="Studio workspace sections">
+            {STUDIO_TABS.map((tab) => {
+              const isSelected = activeTab === tab.id
+              const showLiveDot = tab.id === 'scan' && jobStatus === 'running'
+              const showQueueBadge = tab.id === 'queue' && queueBadgeCount > 0
+              return (
+                <button
+                  key={tab.id}
+                  ref={(element) => {
+                    tabRefs.current[tab.id] = element
+                  }}
+                  type="button"
+                  role="tab"
+                  id={`studio-tab-${tab.id}`}
+                  className={`studio-tab${isSelected ? ' studio-tab-active' : ''}`}
+                  aria-selected={isSelected}
+                  aria-controls={`studio-panel-${tab.id}`}
+                  tabIndex={isSelected ? 0 : -1}
+                  title={tab.description}
+                  onClick={() => setActiveTab(tab.id)}
+                  onKeyDown={(event) => handleTabKeyDown(tab.id, event)}
+                >
+                  <span>{tab.label}</span>
+                  {showLiveDot && <span className="studio-tab-dot" aria-label="Scan running" />}
+                  {showQueueBadge && (
+                    <span
+                      className="studio-tab-badge"
+                      aria-label={batches.length > 0 ? `${batches.length} batches` : `${draftSources.length} draft sources`}
+                    >
+                      {queueBadgeCount}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
           </div>
-          <form className="scan-form" onSubmit={(event) => void startScan(event)}>
-            <label className="scan-field">
-              <span>Source video path</span>
-              <input
-                autoComplete="off"
-                value={inputPath}
-                onChange={(event) => setInputPath(event.currentTarget.value)}
-                placeholder="F:\\Videos\\source.mkv"
-                required
-              />
-            </label>
-            <label className="scan-field">
-              <span>Output file path (later stage)</span>
-              <input
-                autoComplete="off"
-                value={outputPath}
-                onChange={(event) => setOutputPath(event.currentTarget.value)}
-                placeholder="F:\\Videos\\source-restored.mkv"
-                required
-              />
-              <small>Stage 1 scans and saves its manifest. It does not create this video yet.</small>
-            </label>
-            <label className="scan-field scan-field-wide">
-              <span>Verified detector weights folder</span>
-              <input
-                autoComplete="off"
-                value={weightsRoot}
-                onChange={(event) => setWeightsRoot(event.currentTarget.value)}
-                placeholder="F:\\path\\to\\kukkiri\\models"
-                required
-              />
-            </label>
-            <div className="scan-form-actions">
-              <button className="scan-start-button" type="submit" disabled={!connection.connected || submitting}>
-                {submitting ? 'Starting scan…' : 'Start real scan'}
-              </button>
-              <span className={`scan-job-state scan-job-state-${jobStatus}`}>
-                {jobStatus === 'stage-complete' ? 'Stage 1 complete' : jobStatus}
-              </span>
-              <span className="scan-job-id">{activeJobId ? `Job ${activeJobId}` : 'Whole-video selection'}</span>
-            </div>
-          </form>
-          <p className="scan-status-message" role="status">{message}</p>
-        </section>
+        </nav>
 
-        <ProcessingTelemetryPanel telemetry={telemetry} />
+        <div
+          id="studio-panel-overview"
+          role="tabpanel"
+          aria-labelledby="studio-tab-overview"
+          tabIndex={0}
+          className="studio-tabpanel"
+          hidden={activeTab !== 'overview'}
+        >
+          {activeTab === 'overview' && (
+            <div className="studio-panel-stack">
+              <Suspense fallback={<section className="pipeline-viz-panel panel-loading" role="status">Loading 3D pipeline visualizer…</section>}>
+                <PipelineVisualizer3D
+                  mode={upscaleMode}
+                  telemetry={telemetry}
+                  jobStatus={jobStatus}
+                  batches={batches}
+                  coreConnected={connection.connected}
+                  processingWorkersReady={status.processingWorkersReady}
+                  capabilities={capabilitiesProbe}
+                />
+              </Suspense>
 
-        <Suspense fallback={<section className="lora-panel panel-loading" role="status">Loading adapter workspace…</section>}>
-          <LoraModulesPanel connection={connection} />
-        </Suspense>
+              <ProcessingTelemetryPanel telemetry={telemetry} />
 
-        <section className="nirmal-upscale-panel" aria-labelledby="upscale-unavailable-title">
-          <header className="nirmal-upscale-panel-head">
-            <div>
-              <p className="nirmal-upscale-eyebrow">LATER PIPELINE STAGE</p>
-              <h2 id="upscale-unavailable-title">Upscale workflow</h2>
-            </div>
-            <span className="nirmal-upscale-connection">{apiV2Readiness.connectionLabel}</span>
-          </header>
-          <p className="nirmal-upscale-muted" role="status">
-            {apiV2Readiness.summary} Settings and source intake are local drafts. Media probing is still unavailable.
-          </p>
-          {restorationBlocker && (
-            <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="status">
-              <span><strong>{restorationBlocker.label}:</strong> {restorationBlocker.detail}</span>
+              <div className="studio-quick-actions" aria-label="Quick workspace jumps">
+                <button type="button" className="studio-quick-action" onClick={() => setActiveTab('scan')}>
+                  <strong>Stage 1 scan</strong>
+                  <span>{connection.connected ? 'Core connected · open launcher' : 'Core unavailable · inspect form'}</span>
+                </button>
+                <button type="button" className="studio-quick-action" onClick={() => setActiveTab('workflow')}>
+                  <strong>Workflow settings</strong>
+                  <span>{upscaleMode.replaceAll('_', ' ')} · {apiV2Readiness.connectionLabel}</span>
+                </button>
+                <button type="button" className="studio-quick-action" onClick={() => setActiveTab('queue')}>
+                  <strong>Batch queue</strong>
+                  <span>{batches.length} batches · {draftSources.length} draft sources</span>
+                </button>
+              </div>
             </div>
           )}
-        </section>
+        </div>
 
-        <Suspense fallback={<section className="nirmal-upscale-panel panel-loading" role="status">Loading workflow panels…</section>}>
-          <PresetModePanel
-            mode={upscaleMode}
-            settings={upscaleSettings}
-            models={modelsProbe.kind === 'loaded' ? modelsProbe.models : null}
-            onModeChange={setUpscaleMode}
-            onSettingsChange={setUpscaleSettings}
-          />
+        <div
+          id="studio-panel-scan"
+          role="tabpanel"
+          aria-labelledby="studio-tab-scan"
+          tabIndex={0}
+          className="studio-tabpanel"
+          hidden={activeTab !== 'scan'}
+        >
+          {activeTab === 'scan' && (
+            <div className="studio-panel-stack">
+              <section className="scan-launch panel" aria-labelledby="scan-launch-title">
+                <div className="panel-heading">
+                  <div>
+                    <p className="eyebrow">Stage 1 · real model inference</p>
+                    <h2 id="scan-launch-title">Start a video scan</h2>
+                  </div>
+                  <StatusValue ready={connection.connected}>
+                    {connection.connected ? 'Core connected' : 'Core unavailable'}
+                  </StatusValue>
+                </div>
+                <form className="scan-form" onSubmit={(event) => void startScan(event)}>
+                  <label className="scan-field">
+                    <span>Source video path</span>
+                    <input
+                      autoComplete="off"
+                      value={inputPath}
+                      onChange={(event) => setInputPath(event.currentTarget.value)}
+                      placeholder="F:\\Videos\\source.mkv"
+                      required
+                    />
+                  </label>
+                  <label className="scan-field">
+                    <span>Output file path (later stage)</span>
+                    <input
+                      autoComplete="off"
+                      value={outputPath}
+                      onChange={(event) => setOutputPath(event.currentTarget.value)}
+                      placeholder="F:\\Videos\\source-restored.mkv"
+                      required
+                    />
+                    <small>Stage 1 scans and saves its manifest. It does not create this video yet.</small>
+                  </label>
+                  <label className="scan-field scan-field-wide">
+                    <span>Verified detector weights folder</span>
+                    <input
+                      autoComplete="off"
+                      value={weightsRoot}
+                      onChange={(event) => setWeightsRoot(event.currentTarget.value)}
+                      placeholder="F:\\path\\to\\kukkiri\\models"
+                      required
+                    />
+                  </label>
+                  <div className="scan-form-actions">
+                    <button className="scan-start-button" type="submit" disabled={!connection.connected || submitting}>
+                      {submitting ? 'Starting scan…' : 'Start real scan'}
+                    </button>
+                    <span className={`scan-job-state scan-job-state-${jobStatus}`}>
+                      {jobStatus === 'stage-complete' ? 'Stage 1 complete' : jobStatus}
+                    </span>
+                    <span className="scan-job-id">{activeJobId ? `Job ${activeJobId}` : 'Whole-video selection'}</span>
+                  </div>
+                </form>
+                <p className="scan-status-message" role="status">{message}</p>
+              </section>
 
-          <WorkflowTemplatePanel
-            mode={upscaleMode}
-            upscale={upscaleSettings}
-            subtitle={subtitleWorkflow}
-            output={outputSettings}
-            onApply={(template) => {
-              setUpscaleMode(template.mode)
-              setUpscaleSettings(template.upscale)
-              setSubtitleWorkflow(template.subtitle)
-              setOutputSettings(template.output)
-            }}
-          />
-
-          <SubtitleWorkflowPanel
-            mode={upscaleMode}
-            settings={subtitleWorkflow}
-            outputContainer={outputSettings.container}
-            readinessChecks={upscalePreflightChecks}
-            onSettingsChange={setSubtitleWorkflow}
-            onOutputContainerChange={(container) => setOutputSettings((current) => ({ ...current, container }))}
-          />
-
-          <ExecutionPlanPanel
-            mode={upscaleMode}
-            upscale={upscaleSettings}
-            subtitle={subtitleWorkflow}
-            output={outputSettings}
-            sourceCount={draftSources.length}
-            recursive={recursiveSources}
-            capabilities={capabilitiesProbe}
-          />
-
-          <OutputPreflightPanel
-            settings={outputSettings}
-            preflightChecks={upscalePreflightChecks}
-            availableVideoEncoders={capabilitiesProbe.state === 'loaded'
-              ? capabilitiesProbe.value.media_tools.ffmpeg_features.video_encoders
-              : null}
-            onSettingsChange={setOutputSettings}
-            onBrowseOutputRoot={() => void browseOutputDirectory('output_root')}
-            onBrowseTempRoot={() => void browseOutputDirectory('temp_root')}
-          />
-
-          {upscaleIntakeMessage && <p className="scan-status-message" role="status">{upscaleIntakeMessage}</p>}
-
-          <BatchQueuePanel
-            mode={upscaleMode}
-            subtitleWorkflow={subtitleWorkflow}
-            outputContainer={outputSettings.container}
-            draftSources={draftSources}
-            recursive={recursiveSources}
-            backendAvailability={apiV2Readiness.backendAvailability}
-            preflightChecks={upscalePreflightChecks}
-            submitError={upscaleSubmitError}
-            actionError={upscaleActionError}
-            batches={batches}
-            streamStatus={streamStatus}
-            pendingControlIds={pendingControlIds}
-            onAddFiles={() => void addUpscaleFiles()}
-            onAddFolder={() => void addUpscaleFolder()}
-            onAddManualPath={addDraftSource}
-            onRemoveSource={(id) => setDraftSources((current) => current.filter((source) => source.id !== id))}
-            onRecursiveChange={setRecursiveSources}
-            onSubmitBatch={() => void submitUpscale('batch')}
-            onSubmitSingle={() => void submitUpscale('single')}
-            onRefreshBatch={apiV2Client ? (batchId) => void refreshBatchAndJobs(apiV2Client, batchId) : undefined}
-            onPauseBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'pause') : undefined}
-            onResumeBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'resume') : undefined}
-            onStopBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'stop') : undefined}
-            onPauseItem={apiV2Client ? (jobId) => void controlJob(jobId, 'pause') : undefined}
-            onResumeItem={apiV2Client ? (jobId) => void controlJob(jobId, 'resume') : undefined}
-            onStopItem={apiV2Client ? (jobId) => void controlJob(jobId, 'stop') : undefined}
-            onOpenOutputFile={onOpenOutputFile}
-          />
-        </Suspense>
-
-        <section className="status-panel" aria-labelledby="status-title">
-          <div className="panel-heading">
-            <div>
-              <p className="eyebrow">Current system state</p>
-              <h2 id="status-title">Runtime connection</h2>
+              <ProcessingTelemetryPanel telemetry={telemetry} />
             </div>
-            <span className="protocol-label">Protocol {status.protocolVersion}</span>
-          </div>
+          )}
+        </div>
 
-          <dl className="status-list">
-            <div className="status-row">
-              <dt>Core runtime</dt>
-              <dd><StatusValue ready={status.coreRuntimePresent}>{status.coreRuntimePresent ? 'Present' : 'Not detected'}</StatusValue></dd>
-            </div>
-            <div className="status-row">
-              <dt>Core process</dt>
-              <dd><StatusValue ready={status.coreProcessConnected}>{status.coreProcessConnected ? 'Connected' : 'Not connected'}</StatusValue></dd>
-            </div>
-            <div className="status-row">
-              <dt>Full processing workers</dt>
-              <dd><StatusValue ready={status.processingWorkersReady}>{status.processingWorkersReady ? 'Ready' : 'Later pipeline stages unavailable'}</StatusValue></dd>
-            </div>
-          </dl>
+        <div
+          id="studio-panel-workflow"
+          role="tabpanel"
+          aria-labelledby="studio-tab-workflow"
+          tabIndex={0}
+          className="studio-tabpanel"
+          hidden={activeTab !== 'workflow'}
+        >
+          {activeTab === 'workflow' && (
+            <div className="studio-panel-stack">
+              <section className="nirmal-upscale-panel" aria-labelledby="upscale-unavailable-title">
+                <header className="nirmal-upscale-panel-head">
+                  <div>
+                    <p className="nirmal-upscale-eyebrow">LATER PIPELINE STAGE</p>
+                    <h2 id="upscale-unavailable-title">Upscale workflow</h2>
+                  </div>
+                  <span className="nirmal-upscale-connection">{apiV2Readiness.connectionLabel}</span>
+                </header>
+                <p className="nirmal-upscale-muted" role="status">
+                  {apiV2Readiness.summary} Settings and source intake are local drafts. Media probing is still unavailable.
+                </p>
+                {restorationBlocker && (
+                  <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="status">
+                    <span><strong>{restorationBlocker.label}:</strong> {restorationBlocker.detail}</span>
+                  </div>
+                )}
+              </section>
 
-          <p className="status-message">{status.statusMessage}</p>
-        </section>
+              <Suspense fallback={<section className="nirmal-upscale-panel panel-loading" role="status">Loading workflow panels…</section>}>
+                <div className="workspace-grid">
+                  <div className="workspace-grid-col">
+                    <PresetModePanel
+                      mode={upscaleMode}
+                      settings={upscaleSettings}
+                      models={modelsProbe.kind === 'loaded' ? modelsProbe.models : null}
+                      onModeChange={setUpscaleMode}
+                      onSettingsChange={setUpscaleSettings}
+                    />
+
+                    <SubtitleWorkflowPanel
+                      mode={upscaleMode}
+                      settings={subtitleWorkflow}
+                      outputContainer={outputSettings.container}
+                      readinessChecks={upscalePreflightChecks}
+                      onSettingsChange={setSubtitleWorkflow}
+                      onOutputContainerChange={(container) => setOutputSettings((current) => ({ ...current, container }))}
+                    />
+                  </div>
+
+                  <div className="workspace-grid-col">
+                    <WorkflowTemplatePanel
+                      mode={upscaleMode}
+                      upscale={upscaleSettings}
+                      subtitle={subtitleWorkflow}
+                      output={outputSettings}
+                      onApply={(template) => {
+                        setUpscaleMode(template.mode)
+                        setUpscaleSettings(template.upscale)
+                        setSubtitleWorkflow(template.subtitle)
+                        setOutputSettings(template.output)
+                      }}
+                    />
+
+                    <ExecutionPlanPanel
+                      mode={upscaleMode}
+                      upscale={upscaleSettings}
+                      subtitle={subtitleWorkflow}
+                      output={outputSettings}
+                      sourceCount={draftSources.length}
+                      recursive={recursiveSources}
+                      capabilities={capabilitiesProbe}
+                    />
+
+                    <OutputPreflightPanel
+                      settings={outputSettings}
+                      preflightChecks={upscalePreflightChecks}
+                      availableVideoEncoders={capabilitiesProbe.state === 'loaded'
+                        ? capabilitiesProbe.value.media_tools.ffmpeg_features.video_encoders
+                        : null}
+                      onSettingsChange={setOutputSettings}
+                      onBrowseOutputRoot={() => void browseOutputDirectory('output_root')}
+                      onBrowseTempRoot={() => void browseOutputDirectory('temp_root')}
+                    />
+                  </div>
+                </div>
+
+                {upscaleIntakeMessage && <p className="scan-status-message" role="status">{upscaleIntakeMessage}</p>}
+              </Suspense>
+            </div>
+          )}
+        </div>
+
+        <div
+          id="studio-panel-queue"
+          role="tabpanel"
+          aria-labelledby="studio-tab-queue"
+          tabIndex={0}
+          className="studio-tabpanel"
+          hidden={activeTab !== 'queue'}
+        >
+          {activeTab === 'queue' && (
+            <div className="studio-panel-stack">
+              <div className="studio-queue-summary-strip" role="status">
+                <span><strong>Mode:</strong> {upscaleMode.replaceAll('_', ' ')}</span>
+                <span><strong>Readiness:</strong> {apiV2Readiness.connectionLabel}</span>
+                <span><strong>Drafts:</strong> {draftSources.length}</span>
+                <span><strong>Batches:</strong> {batches.length}</span>
+              </div>
+
+              {upscaleIntakeMessage && <p className="scan-status-message" role="status">{upscaleIntakeMessage}</p>}
+
+              <Suspense fallback={<section className="nirmal-upscale-panel panel-loading" role="status">Loading batch queue…</section>}>
+                <BatchQueuePanel
+                  mode={upscaleMode}
+                  subtitleWorkflow={subtitleWorkflow}
+                  outputContainer={outputSettings.container}
+                  draftSources={draftSources}
+                  recursive={recursiveSources}
+                  backendAvailability={apiV2Readiness.backendAvailability}
+                  preflightChecks={upscalePreflightChecks}
+                  submitError={upscaleSubmitError}
+                  actionError={upscaleActionError}
+                  batches={batches}
+                  streamStatus={streamStatus}
+                  pendingControlIds={pendingControlIds}
+                  onAddFiles={() => void addUpscaleFiles()}
+                  onAddFolder={() => void addUpscaleFolder()}
+                  onAddManualPath={addDraftSource}
+                  onRemoveSource={(id) => setDraftSources((current) => current.filter((source) => source.id !== id))}
+                  onRecursiveChange={setRecursiveSources}
+                  onSubmitBatch={() => void submitUpscale('batch')}
+                  onSubmitSingle={() => void submitUpscale('single')}
+                  onRefreshBatch={apiV2Client ? (batchId) => void refreshBatchAndJobs(apiV2Client, batchId) : undefined}
+                  onPauseBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'pause') : undefined}
+                  onResumeBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'resume') : undefined}
+                  onStopBatch={apiV2Client ? (batchId) => void controlBatch(batchId, 'stop') : undefined}
+                  onPauseItem={apiV2Client ? (jobId) => void controlJob(jobId, 'pause') : undefined}
+                  onResumeItem={apiV2Client ? (jobId) => void controlJob(jobId, 'resume') : undefined}
+                  onStopItem={apiV2Client ? (jobId) => void controlJob(jobId, 'stop') : undefined}
+                  onOpenOutputFile={onOpenOutputFile}
+                />
+              </Suspense>
+            </div>
+          )}
+        </div>
+
+        <div
+          id="studio-panel-adapters"
+          role="tabpanel"
+          aria-labelledby="studio-tab-adapters"
+          tabIndex={0}
+          className="studio-tabpanel"
+          hidden={activeTab !== 'adapters'}
+        >
+          {activeTab === 'adapters' && (
+            <div className="studio-panel-stack">
+              <Suspense fallback={<section className="lora-panel panel-loading" role="status">Loading adapter workspace…</section>}>
+                <LoraModulesPanel connection={connection} />
+              </Suspense>
+            </div>
+          )}
+        </div>
+
+        <div
+          id="studio-panel-system"
+          role="tabpanel"
+          aria-labelledby="studio-tab-system"
+          tabIndex={0}
+          className="studio-tabpanel"
+          hidden={activeTab !== 'system'}
+        >
+          {activeTab === 'system' && (
+            <div className="studio-panel-stack">
+              <section className="status-panel" aria-labelledby="status-title">
+                <div className="panel-heading">
+                  <div>
+                    <p className="eyebrow">Current system state</p>
+                    <h2 id="status-title">Runtime connection</h2>
+                  </div>
+                  <span className="protocol-label">Protocol {status.protocolVersion}</span>
+                </div>
+
+                <dl className="status-list">
+                  <div className="status-row">
+                    <dt>Core runtime</dt>
+                    <dd><StatusValue ready={status.coreRuntimePresent}>{status.coreRuntimePresent ? 'Present' : 'Not detected'}</StatusValue></dd>
+                  </div>
+                  <div className="status-row">
+                    <dt>Core process</dt>
+                    <dd><StatusValue ready={status.coreProcessConnected}>{status.coreProcessConnected ? 'Connected' : 'Not connected'}</StatusValue></dd>
+                  </div>
+                  <div className="status-row">
+                    <dt>Full processing workers</dt>
+                    <dd><StatusValue ready={status.processingWorkersReady}>{status.processingWorkersReady ? 'Ready' : 'Later pipeline stages unavailable'}</StatusValue></dd>
+                  </div>
+                </dl>
+
+                <p className="status-message">{status.statusMessage}</p>
+              </section>
+            </div>
+          )}
+        </div>
 
         <footer className="stage-note">
           <span className="note-marker" aria-hidden="true">01</span>
           <p>
-            This panel reports live Stage 1 scan events only. Generative restoration, verification, and final muxing remain separate pipeline work.
+            This workspace reports live Stage 1 scan events and verified API v2 snapshots only. Generative restoration, verification, and final muxing remain separate pipeline work.
           </p>
         </footer>
       </motion.main>
