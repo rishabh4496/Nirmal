@@ -29,6 +29,7 @@ from .resources import (
     PressureAssessment,
     VramBudget,
     _validate_max_ram_load_percent,
+    _validate_non_negative_int,
     assess_resource_pressure,
     compute_vram_budget,
     probe_host_memory,
@@ -76,6 +77,15 @@ class InsufficientVramError(DispatchError):
 
 class ResourcePressureTimeoutError(DispatchError):
     """Raised when RAM/VRAM pressure persists beyond the backpressure timeout."""
+
+
+class _PressureProbeError(Exception):
+    """Internal wrapper carrying waited backpressure seconds on probe failure."""
+
+    def __init__(self, cause: Exception, backpressure_seconds: float) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.backpressure_seconds = backpressure_seconds
 
 
 @dataclass(frozen=True)
@@ -155,7 +165,7 @@ class _DeviceSlot:
     budget: VramBudget
     weight: float
     queue: deque[_QueuedTask]
-    assigned_load: float = 0.0
+    assigned_tasks: int = 0
     tasks_completed: int = 0
     tasks_stolen: int = 0
     tasks_failed: int = 0
@@ -165,6 +175,10 @@ class _DeviceSlot:
     backpressure_seconds: float = 0.0
     peak_required_vram_bytes: int = 0
     total_runtime_seconds: float = 0.0
+
+    @property
+    def assigned_load(self) -> float:
+        return self.assigned_tasks / self.weight
 
 
 TaskHandler = Callable[[GpuDevice, GpuTask, threading.Event], Any]
@@ -211,6 +225,10 @@ class GpuDispatcher:
             min_value=0.0,
             allow_equal=True,
         )
+        validated_min_free_ram_bytes = _validate_non_negative_int(
+            min_free_ram_bytes,
+            "min_free_ram_bytes",
+        )
         validated_max_ram_load_percent = _validate_max_ram_load_percent(max_ram_load_percent)
 
         eligible_devices: list[GpuDevice] = []
@@ -234,7 +252,7 @@ class GpuDispatcher:
         self._handler = handler
         self._cap_ratio = cap_ratio
         self._reserve_bytes = reserve_bytes
-        self._min_free_ram_bytes = min_free_ram_bytes
+        self._min_free_ram_bytes = validated_min_free_ram_bytes
         self._max_ram_load_percent = validated_max_ram_load_percent
         self._enable_work_stealing = bool(enable_work_stealing) and len(eligible_devices) > 1
         self._pressure_probe = pressure_probe
@@ -295,22 +313,25 @@ class GpuDispatcher:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.shutdown(wait=True, cancel_queued=(exc_type is not None))
 
+    def _start_locked(self) -> None:
+        if self._started:
+            return
+        if self._stopping:
+            raise DispatchError("Cannot start a dispatcher that is already shutting down.")
+        self._started = True
+        for slot in self._slots:
+            thread = threading.Thread(
+                target=self._worker_loop,
+                args=(slot,),
+                name=f"nirmal-gpu-{slot.device.index}",
+                daemon=True,
+            )
+            self._threads.append(thread)
+            thread.start()
+
     def start(self) -> None:
         with self._lock:
-            if self._started:
-                return
-            if self._stopping:
-                raise DispatchError("Cannot start a dispatcher that is already shutting down.")
-            self._started = True
-            for slot in self._slots:
-                thread = threading.Thread(
-                    target=self._worker_loop,
-                    args=(slot,),
-                    name=f"nirmal-gpu-{slot.device.index}",
-                    daemon=True,
-                )
-                self._threads.append(thread)
-                thread.start()
+            self._start_locked()
 
     def submit(self, task: GpuTask) -> str:
         """Assign ``task`` to the best eligible GPU queue."""
@@ -321,7 +342,7 @@ class GpuDispatcher:
                 raise ValueError(f"Duplicate task_id: {task.task_id}")
             target = self._select_slot_locked(task)
             target.queue.append(_QueuedTask(task=task, owner_uuid=target.device.uuid))
-            target.assigned_load += 1.0 / target.weight
+            target.assigned_tasks += 1
             self._queued_count += 1
             self._seen_task_ids.add(task.task_id)
             self._cond.notify_all()
@@ -334,6 +355,12 @@ class GpuDispatcher:
         shutdown_timeout: float = 10.0,
     ) -> DispatchResult:
         """Submit a batch of tasks, drain them, shut down cleanly, and return stats."""
+        validated_timeout = _validate_finite_float(
+            shutdown_timeout,
+            "shutdown_timeout",
+            min_value=0.0,
+            allow_equal=True,
+        )
         # Pre-validate all tasks before enqueueing or launching worker threads so
         # invalid batches never leave partial work queued.
         with self._lock:
@@ -348,22 +375,28 @@ class GpuDispatcher:
             for task in tasks:
                 target = self._select_slot_locked(task)
                 target.queue.append(_QueuedTask(task=task, owner_uuid=target.device.uuid))
-                target.assigned_load += 1.0 / target.weight
+                target.assigned_tasks += 1
                 self._queued_count += 1
                 self._seen_task_ids.add(task.task_id)
+            self._start_locked()
             if tasks:
                 self._cond.notify_all()
-        self.start()
-        return self.drain(timeout=shutdown_timeout)
+        return self.drain(timeout=validated_timeout)
 
     def drain(self, *, timeout: float = 10.0) -> DispatchResult:
         """Close submissions, wait for queued and in-flight work, and join workers."""
+        validated_timeout = _validate_finite_float(
+            timeout,
+            "timeout",
+            min_value=0.0,
+            allow_equal=True,
+        )
         with self._lock:
             if not self._started and self._queued_count > 0:
                 raise DispatchError("Cannot drain queued tasks before dispatcher.start() is called.")
             self._closing = True
             self._cond.notify_all()
-        return self._join_workers(timeout=timeout)
+        return self._join_workers(timeout=validated_timeout)
 
     def cancel(self) -> int:
         """Signal cooperative cancellation and drop queued (unstarted) tasks."""
@@ -375,7 +408,7 @@ class GpuDispatcher:
             for slot in self._slots:
                 while slot.queue:
                     item = slot.queue.popleft()
-                    slot.assigned_load = max(0.0, slot.assigned_load - (1.0 / slot.weight))
+                    slot.assigned_tasks = max(0, slot.assigned_tasks - 1)
                     self._queued_count -= 1
                     slot.tasks_cancelled += 1
                     cancelled += 1
@@ -391,6 +424,12 @@ class GpuDispatcher:
 
     def shutdown(self, *, wait: bool = True, timeout: float = 10.0, cancel_queued: bool = True) -> DispatchResult:
         """Stop the dispatcher cleanly without deadlocking."""
+        validated_timeout = _validate_finite_float(
+            timeout,
+            "timeout",
+            min_value=0.0,
+            allow_equal=True,
+        )
         if cancel_queued:
             self.cancel()
         else:
@@ -403,7 +442,7 @@ class GpuDispatcher:
                 self._cond.notify_all()
         if not wait:
             return self._snapshot_result(all_workers_stopped=all(not t.is_alive() for t in self._threads))
-        return self._join_workers(timeout=timeout)
+        return self._join_workers(timeout=validated_timeout)
 
     def stats(self) -> tuple[DeviceDispatchStats, ...]:
         with self._lock:
@@ -469,8 +508,8 @@ class GpuDispatcher:
                 candidate = peer.queue[idx]
                 if self._can_slot_run(slot, candidate):
                     del peer.queue[idx]
-                    peer.assigned_load = max(0.0, peer.assigned_load - (1.0 / peer.weight))
-                    slot.assigned_load += 1.0 / slot.weight
+                    peer.assigned_tasks = max(0, peer.assigned_tasks - 1)
+                    slot.assigned_tasks += 1
                     self._queued_count -= 1
                     return candidate, candidate.owner_uuid
         return None
@@ -500,7 +539,11 @@ class GpuDispatcher:
         waited = False
         last_reason: str | None = None
         while not self._cancel_event.is_set():
-            assessment = self._evaluate_pressure(slot, task)
+            try:
+                assessment = self._evaluate_pressure(slot, task)
+            except Exception as exc:
+                elapsed = time.monotonic() - started if waited else 0.0
+                raise _PressureProbeError(exc, elapsed) from exc
             if not assessment.under_pressure:
                 elapsed = time.monotonic() - started if waited else 0.0
                 return True, elapsed, None
@@ -559,6 +602,19 @@ class GpuDispatcher:
                 else:
                     try:
                         proceed, bp_seconds, bp_reason = self._wait_out_backpressure(slot, item.task)
+                    except _PressureProbeError as exc:
+                        bp_seconds = exc.backpressure_seconds
+                        cause = exc.cause
+                        status_kind = "failed"
+                        result = TaskResult(
+                            task_id=item.task.task_id,
+                            status="failed",
+                            device_uuid=slot.device.uuid,
+                            cuda_ordinal=slot.device.cuda_ordinal,
+                            stolen_from_uuid=stolen_from,
+                            error=f"Pressure probe {type(cause).__name__}: {cause}",
+                            backpressure_seconds=bp_seconds,
+                        )
                     except Exception as exc:
                         status_kind = "failed"
                         result = TaskResult(
@@ -626,7 +682,7 @@ class GpuDispatcher:
             finally:
                 with self._lock:
                     self._in_flight -= 1
-                    slot.assigned_load = max(0.0, slot.assigned_load - (1.0 / slot.weight))
+                    slot.assigned_tasks = max(0, slot.assigned_tasks - 1)
                     slot.total_runtime_seconds += runtime_seconds
                     if bp_seconds > 0:
                         slot.backpressure_waits += 1
@@ -645,7 +701,13 @@ class GpuDispatcher:
                     self._cond.notify_all()
 
     def _join_workers(self, *, timeout: float) -> DispatchResult:
-        deadline = time.monotonic() + max(0.0, timeout)
+        validated_timeout = _validate_finite_float(
+            timeout,
+            "timeout",
+            min_value=0.0,
+            allow_equal=True,
+        )
+        deadline = time.monotonic() + validated_timeout
         for thread in self._threads:
             remaining = max(0.0, deadline - time.monotonic())
             thread.join(timeout=remaining)

@@ -66,13 +66,20 @@ class InsufficientDiskSpaceError(RuntimeError):
 
 
 def _normalize_windows_drive(raw: str) -> str:
-    drive = PureWindowsPath(raw).drive
+    candidate = raw.strip()
+    if candidate.startswith("\\\\?\\"):
+        rest = candidate[4:]
+        if rest[:4].upper() == "UNC\\":
+            candidate = "\\\\" + rest[4:]
+        elif len(rest) >= 2 and rest[0].upper() in string.ascii_uppercase and rest[1] == ":":
+            candidate = rest
+    drive = PureWindowsPath(candidate).drive
     if drive:
         cleaned = drive.rstrip("\\/").upper()
         if len(cleaned) == 2 and cleaned[1] == ":":
             return cleaned
         return cleaned
-    stripped = raw.strip().rstrip("\\/").upper()
+    stripped = candidate.rstrip("\\/").upper()
     if len(stripped) == 1 and stripped in string.ascii_uppercase:
         return f"{stripped}:"
     return stripped

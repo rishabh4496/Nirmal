@@ -11,6 +11,7 @@ from collections import namedtuple
 import ctypes
 import math
 import os
+from pathlib import Path
 import subprocess
 import threading
 import time
@@ -617,24 +618,142 @@ def test_unit_dispatcher_assigned_load_transfers_on_steal_and_resets_to_zero() -
     with dispatcher._lock:
         own_picked = dispatcher._pop_next_locked(slot_small)
         assert own_picked is not None and own_picked[0].task.task_id == "t2"
-        slot_small.assigned_load = max(0.0, slot_small.assigned_load - (1.0 / slot_small.weight))
+        slot_small.assigned_tasks = max(0, slot_small.assigned_tasks - 1)
         picked = dispatcher._pop_next_locked(slot_small)
     assert picked is not None
     item, owner = picked
     assert item.task.task_id == "t3"
     assert owner == "GPU-4070"
+    assert slot_big.assigned_tasks == 1
+    assert slot_small.assigned_tasks == 1
     assert slot_big.assigned_load == pytest.approx(1.0 / slot_big.weight)
     assert slot_small.assigned_load == pytest.approx(1.0 / slot_small.weight)
 
-    # Put t3 back and verify full execution drains assigned_load back to 0.0 on both slots.
+    # Put t3 back and verify full execution drains assigned_tasks and assigned_load to exact 0.0.
     with dispatcher._lock:
         slot_small.queue.append(item)
         dispatcher._queued_count += 1
     dispatcher.start()
     res = dispatcher.drain(timeout=5.0)
     assert res.all_workers_stopped is True
-    assert slot_big.assigned_load == pytest.approx(0.0)
-    assert slot_small.assigned_load == pytest.approx(0.0)
+    assert slot_big.assigned_tasks == 0
+    assert slot_small.assigned_tasks == 0
+    assert slot_big.assigned_load == 0.0
+    assert slot_small.assigned_load == 0.0
+
+
+def test_unit_dispatcher_assigned_load_no_ieee754_drift() -> None:
+    # 12 GiB * 0.90 / 1 GiB weight is non-power-of-two, so repeated +/- 1/weight floats drift.
+    g0 = _gpu(0, "GPU-4070", total_mib=12282, free_mib=9907, cuda_ordinal=0)
+    dispatcher = GpuDispatcher(
+        [g0],
+        lambda d, t, c: "ok",
+        host_memory_provider=lambda: _healthy_ram(),
+    )
+    slot = dispatcher._slots[0]
+    for i in range(50):
+        dispatcher.submit(GpuTask(f"drift-{i}"))
+    assert slot.assigned_tasks == 50
+    assert dispatcher.cancel() == 50
+    assert slot.assigned_tasks == 0
+    assert slot.assigned_load == 0.0
+
+
+def test_unit_dispatcher_retry_probe_exception_preserves_backpressure_wait() -> None:
+    g0 = _gpu(0, "GPU-4070", cuda_ordinal=0)
+    calls = {"count": 0}
+
+    def fail_on_retry_probe(device: GpuDevice, task: GpuTask) -> PressureAssessment:
+        calls["count"] += 1
+        if task.task_id == "retry-boom":
+            if calls["count"] == 1:
+                return PressureAssessment(
+                    under_pressure=True,
+                    reasons=("transient RAM spike",),
+                    host_memory=None,
+                    vram_free_bytes=device.vram_free_bytes,
+                    vram_usable_bytes=None,
+                )
+            raise RuntimeError("retry poll boom")
+        raise RuntimeError("first poll boom")
+
+    dispatcher = GpuDispatcher(
+        [g0],
+        lambda d, t, c: "never",
+        pressure_probe=fail_on_retry_probe,
+        backpressure_poll_seconds=0.02,
+        backpressure_timeout_seconds=1.0,
+    )
+    res_retry = dispatcher.run_batch([GpuTask("retry-boom")])
+    assert res_retry.results["retry-boom"].status == "failed"
+    assert res_retry.results["retry-boom"].error == "Pressure probe RuntimeError: retry poll boom"
+    assert res_retry.results["retry-boom"].backpressure_seconds > 0.0
+    assert res_retry.device_stats[0].backpressure_waits == 1
+    assert res_retry.device_stats[0].backpressure_seconds == pytest.approx(
+        res_retry.results["retry-boom"].backpressure_seconds
+    )
+
+    # First-poll exception (never waited) must leave wait count/time at 0.
+    res_first = GpuDispatcher(
+        [g0],
+        lambda d, t, c: "never",
+        pressure_probe=fail_on_retry_probe,
+        backpressure_poll_seconds=0.02,
+        backpressure_timeout_seconds=1.0,
+    ).run_batch([GpuTask("first-boom")])
+    assert res_first.results["first-boom"].status == "failed"
+    assert res_first.results["first-boom"].backpressure_seconds == 0.0
+    assert res_first.device_stats[0].backpressure_waits == 0
+    assert res_first.device_stats[0].backpressure_seconds == 0.0
+
+
+@pytest.mark.parametrize("bad_ram", [-1, True, False, 1.5, "1024"])
+def test_unit_dispatcher_rejects_invalid_min_free_ram_bytes(bad_ram) -> None:
+    g0 = _gpu(0, "GPU-4070", cuda_ordinal=0)
+    with pytest.raises(ValueError, match="min_free_ram_bytes"):
+        GpuDispatcher([g0], lambda d, t, c: "ok", min_free_ram_bytes=bad_ram)
+
+
+@pytest.mark.parametrize("bad_timeout", [-0.1, float("nan"), float("inf"), float("-inf"), True])
+def test_unit_dispatcher_rejects_invalid_timeouts(bad_timeout: float) -> None:
+    g0 = _gpu(0, "GPU-4070", cuda_ordinal=0)
+    dispatcher = GpuDispatcher([g0], lambda d, t, c: "ok", host_memory_provider=lambda: _healthy_ram())
+
+    with pytest.raises(ValueError, match="shutdown_timeout"):
+        dispatcher.run_batch([GpuTask("t1")], shutdown_timeout=bad_timeout)
+    assert dispatcher._queued_count == 0
+    assert dispatcher._started is False
+
+    with pytest.raises(ValueError, match="timeout"):
+        dispatcher.drain(timeout=bad_timeout)
+    assert dispatcher._closing is False
+
+    with pytest.raises(ValueError, match="timeout"):
+        dispatcher.shutdown(timeout=bad_timeout)
+    assert dispatcher._stopping is False
+
+    with pytest.raises(ValueError, match="timeout"):
+        dispatcher._join_workers(timeout=bad_timeout)
+
+
+def test_unit_dispatcher_run_batch_starts_under_lock(monkeypatch) -> None:
+    g0 = _gpu(0, "GPU-4070", cuda_ordinal=0)
+    dispatcher = GpuDispatcher([g0], lambda d, t, c: "ok", host_memory_provider=lambda: _healthy_ram())
+    lock_held_during_start: list[bool] = []
+    original_start_locked = dispatcher._start_locked
+
+    def spy_start_locked() -> None:
+        # Lock is non-reentrant; acquire(blocking=False) returns False iff currently held.
+        acquired = dispatcher._lock.acquire(blocking=False)
+        if acquired:
+            dispatcher._lock.release()
+        lock_held_during_start.append(not acquired)
+        original_start_locked()
+
+    monkeypatch.setattr(dispatcher, "_start_locked", spy_start_locked)
+    res = dispatcher.run_batch([GpuTask("locked-start")])
+    assert res.results["locked-start"].status == "completed"
+    assert lock_held_during_start == [True]
 
 
 @pytest.mark.parametrize(
@@ -808,6 +927,27 @@ def test_unit_storage_relative_path_unc_normalization_tiebreak_and_zero_mask(mon
     assert storage_mod._normalize_windows_drive(r"\\server\share\dir") == r"\\SERVER\SHARE"
     assert storage_mod._normalize_windows_drive("d:\\data") == "D:"
     assert storage_mod._normalize_windows_drive("e") == "E:"
+    assert storage_mod._normalize_windows_drive(r"\\?\C:\foo") == "C:"
+    assert storage_mod._normalize_windows_drive(r"\\?\d:\bar\baz") == "D:"
+    assert storage_mod._normalize_windows_drive(r"\\?\UNC\server\share\dir") == r"\\SERVER\SHARE"
+
+    # Existing nested directory/mount-point ancestor must be passed verbatim as probe_target.
+    nested_mount = tmp_path / "mount_point"
+    nested_mount.mkdir()
+    missing_child = nested_mount / "nonexistent" / "scratch"
+    seen_targets: list[Path] = []
+
+    def recording_usage(p):
+        seen_targets.append(Path(p))
+        return _DiskUsage(total=100 * GiB, used=50 * GiB, free=50 * GiB)
+
+    nested_report = check_path_free_space(
+        missing_child,
+        min_free_bytes=1024,
+        disk_usage_fn=recording_usage,
+    )
+    assert nested_report.eligible is True
+    assert seen_targets == [nested_mount.resolve()]
 
     # Equal free bytes: earliest drive letter (D:) must beat later letter (Z:).
     volumes = ("C:", [("Z:", "Z:\\", 3), ("D:", "D:\\", 3)])
@@ -838,6 +978,15 @@ def test_unit_storage_relative_path_unc_normalization_tiebreak_and_zero_mask(mon
         )
         assert unc_report.drive == r"\\SERVER\SHARE"
         assert unc_report.is_system_drive is False
+
+        # Extended-length Windows path under SystemDrive must match is_system_drive=True.
+        ext_report = check_path_free_space(
+            rf"\\?\{sys_drive}\nirmal_ext_check",
+            min_free_bytes=1024,
+            disk_usage_fn=lambda p: _DiskUsage(total=100 * GiB, used=50 * GiB, free=50 * GiB),
+        )
+        assert ext_report.drive == sys_drive
+        assert ext_report.is_system_drive is True
 
         # GetLogicalDrives returning 0 raises OSError (wrapped as InsufficientDiskSpaceError).
         class FakeKernel32:
