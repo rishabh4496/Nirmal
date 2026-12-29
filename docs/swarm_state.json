@@ -1,7 +1,7 @@
 {
     "schema_version":  1,
     "project":  "Nirmal",
-    "updated_at":  "2026-12-29T16:08:45Z",
+    "updated_at":  "2026-12-29T16:20:46Z",
     "active_agents":  [
                           {
                               "agent_id":  "root",
@@ -9,7 +9,7 @@
                               "reasoning_effort":  "xhigh",
                               "branch":  "main",
                               "status":  "active",
-                              "last_checkpoint_sha":  "b34051f",
+                              "last_checkpoint_sha":  "d2accbf",
                               "failover_active":  false
                           },
                           {
@@ -18,8 +18,8 @@
                               "reasoning_effort":  "xhigh",
                               "branch":  "t3/nir-017-v2-lifecycle-and-rfc-remediation",
                               "role":  "v2 lifecycle and RFC remediation",
-                              "status":  "active",
-                              "last_checkpoint_sha":  "9eb9269",
+                              "status":  "merged",
+                              "last_checkpoint_sha":  "7b26b1a",
                               "failover_active":  false,
                               "task_id":  "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3A84512d49-dcb7-4f24-80d5-6c5113b919c7",
                               "child_thread_id":  "thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3A84512d49-dcb7-4f24-80d5-6c5113b919c7"
@@ -28,10 +28,10 @@
                               "agent_id":  "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ac5fd27fd-833a-4d46-b756-a4778c9e0ba8",
                               "model":  "codex_2/gpt-6-luna",
                               "reasoning_effort":  "xhigh",
-                              "branch":  "T3-managed isolated worktree",
+                              "branch":  "t3/nir-007-immutable-packaged-core",
                               "role":  "immutable packaged core bootstrap fix",
-                              "status":  "active",
-                              "last_checkpoint_sha":  "fcdfdfa",
+                              "status":  "merged",
+                              "last_checkpoint_sha":  "d2accbf",
                               "failover_active":  false,
                               "task_id":  "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ac5fd27fd-833a-4d46-b756-a4778c9e0ba8",
                               "child_thread_id":  "thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ac5fd27fd-833a-4d46-b756-a4778c9e0ba8"
@@ -72,6 +72,6 @@
                       }
                   ],
     "quota_visibility":  "T3 exposes delegated run status and terminal errors; remaining-token counters are unavailable.",
-    "current_stage":  "v2 lifecycle and packaged runtime remediation",
+    "current_stage":  "runtime fixes verified; unsigned package outputs rebuilt; clean install and production inference remain",
     "stage_status":  "in_progress"
 }

@@ -110,8 +110,8 @@ powershell -ExecutionPolicy Bypass -File packaging\build_windows_check.ps1 -Taur
   - `nirmal-studio\src-tauri\target\release\nirmal-studio.exe` (`9,155,072` bytes, SHA-256 `c37e8b2d5e8f6026339b7c58554849219fd00d75b648316182f62361c9fbe162`)
   - Built via `nirmal-studio\node_modules\.bin\tauri.cmd build --ci --no-sign --no-bundle`. This is a **shell-only** executable; it contains no Tauri packaged core resource and is not an installer.
 - **Portable core source payload ZIP (no CUDA, no weights, no Python runtime):**
-  - The last inspected file at `packaging\out\portable\nirmal-core-portable-0.1.0.zip` was `425,171` bytes, SHA-256 `9d448c2035a58b6f739c69fbf965a75f927f546a1a48b98e20c99ed86e3c8bbc`, with 77 ZIP entries (72 under `nirmal-core/`). It is stale relative to current `main` and must be regenerated. The earlier `396,972`-byte hash is no longer the observed file.
-  - The last installer-stage manifest had 81 files total (76 under `nirmal-core/`); it predates later `main` changes and is not the final payload.
+  - Current file: `packaging\out\portable\nirmal-core-portable-0.1.0.zip`, `477,512` bytes, SHA-256 `9af8dbdee8125284aa68578cb9776731e3d50f795d793bc80da3771a524e363b`, with 81 ZIP entries (76 under `nirmal-core/`). It was rebuilt from current main on 2026-12-29.
+  - Current installer-stage manifest has 81 files total (73 staged package source files); `core_payload_sha256` is `1841a55d371214ef20caa5234424e5da2c32f84b3823aac932381daddf7b83b4`.
 - **Isolated bootstrap checks:**
   - `setup_core.ps1 -Installer uv -NoEditable -RunSmoke` from repo into temp venv: `15 passed, 0 failed` (`torch` and `tensorrt` confirmed absent).
   - Extracted `nirmal-core-portable-0.1.0.zip` bootstrap + `smoke_core_bootstrap.py --expect-core-only`: `15 passed, 0 failed`.
@@ -121,14 +121,14 @@ powershell -ExecutionPolicy Bypass -File packaging\build_windows_check.ps1 -Taur
 
 ### Windows installer status
 
-An unsigned Nirmal Studio `0.1.0` NSIS setup and MSI were built with the staged core payload and passed `validate_windows_assets.ps1` in release mode. The Tauri CLI fetched the missing NSIS/WiX bundlers because the build used `-AllowBundlerDownload`.
+Current unsigned Nirmal Studio `0.1.0` NSIS setup and MSI were rebuilt from main with the staged core payload and passed `validate_windows_assets.ps1` in release mode. The Tauri CLI fetched the missing NSIS/WiX bundlers because the build used `-AllowBundlerDownload`.
 
-- `nirmal-studio/src-tauri/target/release/bundle/nsis/Nirmal Studio_0.1.0_x64-setup.exe` — 2,596,914 bytes; SHA-256 `b2f454ba2bf2e7ff93485f0f12d5a1a0a8969b0ab1711c2b9dbcbccb97f5a9b6`.
-- `nirmal-studio/src-tauri/target/release/bundle/msi/Nirmal Studio_0.1.0_x64_en-US.msi` — 3,706,880 bytes; SHA-256 `a97c7405b9b845ce301ee07396ffa0fed9a42a659ac2994a1ee9ccb398ce20c2`.
+- `nirmal-studio/src-tauri/target/release/bundle/nsis/Nirmal Studio_0.1.0_x64-setup.exe` — 2,605,436 bytes; SHA-256 `f69f12b08b2bc4d5ce6d1daaa316e87245a1002c42decf00b31ba22a7629ca7e`.
+- `nirmal-studio/src-tauri/target/release/bundle/msi/Nirmal Studio_0.1.0_x64_en-US.msi` — 3,715,072 bytes; SHA-256 `1da9d8e15bc5f66d2405818b5652dfca6a9ba09d81a48eb5d86f0100b8b8df67`.
 
-These are unsigned build artifacts, not a clean-machine install or published release. The staged-core bootstrap script passed separately; an actual installed bundle still needs first-run and uninstall validation.
+These are unsigned build artifacts, not a clean-machine install or published release. The staged-core bootstrap script passed with write access denied to its source payload; an actual installed bundle still needs first-run and uninstall validation. No private GitHub release was published.
 
-An independent MSI payload audit matched all 81 staged files to its manifest and found no model weights, media, CUDA DLLs, or credential-pattern matches in the extracted payload. The MSI is per-machine and needs elevation; NSIS is per-user. The MSI's packaged executable differed in three `.rdata` bytes from the post-bundle target executable. These installer files were built from an older source revision and are stale; do not distribute them.
+The earlier MSI payload audit matched all 81 staged files to its manifest and found no model weights, media, CUDA DLLs, or credential-pattern matches in the extracted payload. The MSI is per-machine and needs elevation; NSIS is per-user. The current installer build passed release asset validation, but installed launch and uninstall behavior have not been verified.
 
 ## Release blockers
 
