@@ -19,8 +19,9 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -61,8 +62,8 @@ _UNAVAILABLE_CODES = frozenset(
 )
 _RUNTIME_READY_SENTINEL = "NIRMAL_LTX_RUNTIME_READY"
 _RUNTIME_PROBE_CACHE_LOCK = threading.Lock()
-_RUNTIME_PROBE_SERIAL_LOCK = threading.Lock()
-_RUNTIME_PROBE_CACHE: dict[str, tuple[float, tuple[str | None, str | None]]] = {}
+_RUNTIME_PROBE_CACHE: OrderedDict[str, tuple[float, tuple[str | None, str | None]]] = OrderedDict()
+_RUNTIME_PROBE_KEY_LOCKS: dict[str, threading.Lock] = {}
 
 
 def _finite_number(value: object) -> bool:
@@ -129,6 +130,7 @@ class _BoundedPipeReader:
         self._max_bytes = max_bytes
         self._chunks: list[bytes] = []
         self._captured = 0
+        self._tail = bytearray()
         self.truncated = False
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -139,6 +141,9 @@ class _BoundedPipeReader:
                 chunk = self._stream.read(4096)
                 if not chunk:
                     break
+                self._tail.extend(chunk)
+                if len(self._tail) > 4096:
+                    del self._tail[: len(self._tail) - 4096]
                 remaining = self._max_bytes - self._captured
                 if remaining > 0:
                     slice_bytes = chunk[:remaining]
@@ -157,6 +162,13 @@ class _BoundedPipeReader:
     def join(self, timeout: float = 2.0) -> str:
         self._thread.join(timeout=timeout)
         return b"".join(self._chunks).decode("utf-8", errors="replace").strip()
+
+    def tail(self) -> str:
+        return bytes(self._tail).decode("utf-8", errors="replace").strip()
+
+    @property
+    def finished(self) -> bool:
+        return not self._thread.is_alive()
 
 
 def _terminate_process_tree(proc: subprocess.Popen[bytes], grace_seconds: float) -> None:
@@ -240,16 +252,34 @@ def _runtime_probe_cache_key(config: LtxWorkerConfig) -> str:
     """Hash the effective interpreter and import environment without retaining secrets."""
     try:
         script = config.entry_script.stat()
-        script_identity = (str(config.entry_script), script.st_mtime_ns, script.st_size)
+        with config.entry_script.open("rb") as handle:
+            script_digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        script_identity = (str(config.entry_script), script.st_mtime_ns, script.st_size, script_digest)
     except OSError:
-        script_identity = (str(config.entry_script), None, None)
+        script_identity = (str(config.entry_script), None, None, None)
+    try:
+        interpreter = Path(config.python_executable).stat() if config.python_executable is not None else None
+        interpreter_identity = (
+            str(config.python_executable),
+            interpreter.st_mtime_ns if interpreter is not None else None,
+            interpreter.st_size if interpreter is not None else None,
+        )
+    except OSError:
+        interpreter_identity = (str(config.python_executable), None, None)
     host_environment = hashlib.sha256(
         repr(tuple(sorted(os.environ.items()))).encode("utf-8", errors="replace")
     ).hexdigest()
     material = (
-        str(config.python_executable),
+        interpreter_identity,
         script_identity,
         str(config.weights_root),
+        str(config.cache_root),
+        str(config.temp_root),
+        config.weights_version,
+        config.runtime_probe_timeout_seconds,
+        config.kill_grace_seconds,
+        tuple(str(root) for root in config.forbidden_write_roots),
+        tuple((item.name, getattr(config.bounds, item.name)) for item in fields(config.bounds)),
         tuple(sorted((str(key), str(value)) for key, value in (config.extra_env or {}).items())),
         host_environment,
     )
@@ -265,6 +295,7 @@ def _cached_runtime_probe(key: str, now: float) -> tuple[str | None, str | None]
         if expires_at <= now:
             _RUNTIME_PROBE_CACHE.pop(key, None)
             return None
+        _RUNTIME_PROBE_CACHE.move_to_end(key)
         return result
 
 
@@ -274,11 +305,33 @@ def _store_runtime_probe(key: str, result: tuple[str | None, str | None], now: f
     ttl = 60.0 if result[0] is None else 2.0
     with _RUNTIME_PROBE_CACHE_LOCK:
         _RUNTIME_PROBE_CACHE[key] = (now + ttl, result)
+        _RUNTIME_PROBE_CACHE.move_to_end(key)
         expired = [cache_key for cache_key, (expiry, _) in _RUNTIME_PROBE_CACHE.items() if expiry <= now]
         for cache_key in expired:
             _RUNTIME_PROBE_CACHE.pop(cache_key, None)
         while len(_RUNTIME_PROBE_CACHE) > 128:
-            _RUNTIME_PROBE_CACHE.pop(next(iter(_RUNTIME_PROBE_CACHE)))
+            expired_key = next(iter(_RUNTIME_PROBE_CACHE))
+            _RUNTIME_PROBE_CACHE.pop(expired_key)
+        for stale_key in tuple(_RUNTIME_PROBE_KEY_LOCKS):
+            if stale_key not in _RUNTIME_PROBE_CACHE and not _RUNTIME_PROBE_KEY_LOCKS[stale_key].locked():
+                _RUNTIME_PROBE_KEY_LOCKS.pop(stale_key, None)
+        while len(_RUNTIME_PROBE_KEY_LOCKS) > 128:
+            removable = next(
+                (cache_key for cache_key, lock in _RUNTIME_PROBE_KEY_LOCKS.items() if not lock.locked()),
+                None,
+            )
+            if removable is None:
+                break
+            _RUNTIME_PROBE_KEY_LOCKS.pop(removable, None)
+
+
+def _runtime_probe_key_lock(key: str) -> threading.Lock:
+    with _RUNTIME_PROBE_CACHE_LOCK:
+        lock = _RUNTIME_PROBE_KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _RUNTIME_PROBE_KEY_LOCKS[key] = lock
+        return lock
 
 
 class LtxWorkerClient:
@@ -403,7 +456,7 @@ class LtxWorkerClient:
             if cached is not None:
                 return cached
 
-            with _RUNTIME_PROBE_SERIAL_LOCK:
+            with _runtime_probe_key_lock(key):
                 cached = _cached_runtime_probe(key, time.monotonic())
                 if cached is not None:
                     return cached
@@ -418,6 +471,7 @@ class LtxWorkerClient:
         proc: subprocess.Popen[bytes] | None = None
         stdout_reader: _BoundedPipeReader | None = None
         stderr_reader: _BoundedPipeReader | None = None
+        readers_joined = False
         result: tuple[str | None, str | None] = (
             LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
             "The configured worker runtime check did not complete.",
@@ -475,18 +529,46 @@ class LtxWorkerClient:
                             break
                         time.sleep(0.05)
 
-                    returncode = proc.wait()
+                    try:
+                        returncode = proc.wait(timeout=max(1.0, cfg.kill_grace_seconds + 0.5))
+                    except subprocess.TimeoutExpired:
+                        _terminate_process_tree(proc, cfg.kill_grace_seconds)
+                        try:
+                            returncode = proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                            try:
+                                returncode = proc.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                returncode = None
                     stdout = stdout_reader.join()
                     stderr = stderr_reader.join()
+                    readers_joined = True
                     if timed_out:
                         result = (
                             LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
                             f"LTX runtime import check timed out after {cfg.runtime_probe_timeout_seconds:.2f} seconds.",
                         )
-                    elif returncode == 0 and _RUNTIME_READY_SENTINEL in stdout.splitlines():
+                    elif not stdout_reader.finished or not stderr_reader.finished:
+                        result = (
+                            LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
+                            "LTX runtime import check left an output pipe open after the worker exited.",
+                        )
+                    elif returncode == 0 and (
+                        _RUNTIME_READY_SENTINEL in stdout.splitlines()
+                        or _RUNTIME_READY_SENTINEL in stdout_reader.tail().splitlines()
+                    ):
                         result = (None, None)
+                    elif returncode is None:
+                        result = (
+                            LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
+                            "LTX runtime import check could not be stopped after its bounded wait.",
+                        )
                     else:
-                        detail = _tail(stderr or stdout, 1024)
+                        detail = _tail(stderr or stderr_reader.tail() or stdout or stdout_reader.tail(), 1024)
                         if returncode == 0:
                             detail = "The runtime check exited successfully without its readiness marker."
                         result = (
@@ -497,22 +579,28 @@ class LtxWorkerClient:
             result = (exc.code, exc.message)
         except OSError as exc:
             result = (
-                LtxWorkerErrorCode.INTERPRETER_UNAVAILABLE.value,
+                (
+                    LtxWorkerErrorCode.CACHE_PATH_FORBIDDEN.value
+                    if probe_work_dir is None
+                    else LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value
+                ),
                 f"Failed to prepare the configured worker runtime check: {exc}",
             )
         finally:
             if proc is not None and proc.poll() is None:
                 _terminate_process_tree(proc, cfg.kill_grace_seconds)
-            if stdout_reader is not None:
-                stdout_reader.join(timeout=1.0)
-            if stderr_reader is not None:
-                stderr_reader.join(timeout=1.0)
+            if not readers_joined:
+                if stdout_reader is not None:
+                    stdout_reader.join(timeout=1.0)
+                if stderr_reader is not None:
+                    stderr_reader.join(timeout=1.0)
             if probe_work_dir is not None:
                 cleanup_error = _cleanup_work_dir(probe_work_dir)
                 if cleanup_error:
+                    message = "Temporary runtime-probe cleanup failed; check the configured temp root."
                     result = (
-                        LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value,
-                        "Temporary runtime-probe cleanup failed; check the configured temp root.",
+                        LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value if result[0] is None else result[0],
+                        f"{result[1]}. {message}" if result[1] else message,
                     )
         return result
 
