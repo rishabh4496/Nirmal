@@ -1176,6 +1176,22 @@ def mux_video_with_replacements(
 
         if pre_publish_check is not None:
             pre_publish_check()
+        if _is_cancelled(cancel_event, cancel_check):
+            # The source-identity callback may hash a large file. A stop/pause
+            # received while that check runs must still win before publication.
+            return _result(
+                FrameMuxStatus.CANCELLED,
+                total=total_frames,
+                replaced=replaced_count,
+                passthrough=passthrough_count,
+                src_codec=src_video_codec,
+                out_codec=config.video_codec,
+                audio_copied=audio_copied,
+                subtitle_copied=subtitle_copied,
+                error_code="frame_mux_cancelled",
+                error_message="Muxing cancelled before output publication.",
+                video_reencoded=video_reencoded,
+            )
         _publish_output(partial, output, overwrite=config.overwrite)
         return _result(
             FrameMuxStatus.COMPLETED,

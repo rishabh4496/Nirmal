@@ -5,7 +5,8 @@ Stage 3 ``VerificationResult`` values only when every result and metric passed, 
 result names the same source SHA-256, and the exact union of verified absolute frame
 ranges matches the replacement store. Rejected verification calls fail before opening
 the source or creating an output. Accepted calls verify the source hash before muxing
-and again immediately before atomic publication.
+and again immediately before atomic publication while holding the source stable
+against writes, replacement, and deletion on Windows.
 
 Limits of this gate:
 - Stage 3 thresholds are uncalibrated (``thresholds_calibrated`` is False on every
@@ -19,17 +20,22 @@ Limits of this gate:
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import threading
+from contextlib import contextmanager
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Iterator
 
 from nirmal.verifier import CheckStatus, VerificationResult, VerificationStatus
 
 from .frame_mux import (
     FrameMuxConfig,
+    FrameMuxCancelledError,
     FrameMuxContractError,
     FrameMuxResult,
+    FrameMuxStatus,
     ReplacementFrameStore,
     mux_video_with_replacements,
 )
@@ -53,12 +59,95 @@ def _reject(code: str, message: str) -> VerifiedAssemblyRejectedError:
     return VerifiedAssemblyRejectedError(message, code=code)
 
 
-def _file_sha256(path: Path) -> str:
+def _file_sha256(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if cancel_check is not None and cancel_check():
+                raise FrameMuxCancelledError("Muxing cancelled while checking source identity")
             digest.update(chunk)
     return digest.hexdigest()
+
+
+@contextmanager
+def _hold_source_stable(source: Path) -> Iterator[None]:
+    """Prevent source replacement or writes while Stage 4 hashes and demuxes it.
+
+    Windows is the production target. A read handle that shares only reads makes
+    Windows reject new write/delete handles until mux publication completes. POSIX
+    uses an advisory shared lock for local development and tests.
+    """
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        )
+        create_file.restype = wintypes.HANDLE
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle.restype = wintypes.BOOL
+
+        handle = create_file(
+            str(source),
+            0x80000000,  # GENERIC_READ
+            0x00000001,  # FILE_SHARE_READ: deny new writes and deletes
+            None,
+            3,  # OPEN_EXISTING
+            0x00000080,  # FILE_ATTRIBUTE_NORMAL
+            None,
+        )
+        invalid_handle = wintypes.HANDLE(-1).value
+        if handle == invalid_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            close_handle(handle)
+        return
+
+    if os.name == "posix":
+        import fcntl
+
+        with source.open("rb") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return
+
+    raise _reject("source_lock_unavailable", "source stability cannot be guaranteed on this platform")
+
+
+def _cancelled_result(source: Path, config: FrameMuxConfig) -> FrameMuxResult:
+    return FrameMuxResult(
+        status=FrameMuxStatus.CANCELLED,
+        output_path=None,
+        source_path=str(source),
+        total_video_frames=0,
+        replaced_frame_count=0,
+        passthrough_frame_count=0,
+        video_reencoded=True,
+        clean_passthrough_packet_copied=False,
+        source_video_codec=None,
+        output_video_codec=config.video_codec,
+        audio_streams_copied=0,
+        subtitle_streams_copied=0,
+        metadata_preserved=False,
+        timeline_verified=False,
+        error_code="frame_mux_cancelled",
+        error_message="Muxing cancelled while checking source identity.",
+    )
 
 
 def _require_passed(verification: object) -> tuple[VerificationResult, ...]:
@@ -187,8 +276,9 @@ def assemble_verified_output(
     """Mux verified replacement frames into ``output_path``; refuse unless Stage 3 PASSed.
 
     The gate runs first and performs no I/O. Muxing uses the supplied config and writes
-    to a private sibling output. The source identity is rechecked after the muxer has
-    consumed it; only then is the staged result atomically published to ``output_path``.
+    to a private sibling output. On Windows, a read-only shared handle that denies
+    writes/deletes is held from the initial hash through publication, and the source
+    identity is rechecked after muxing before the staged result can be published.
     """
     require_verified_assembly(
         replacements,
@@ -197,26 +287,43 @@ def assemble_verified_output(
         expected_replacement_sha256=expected_replacement_sha256,
     )
     source = Path(source_path).resolve(strict=True)
-    if _file_sha256(source) != source_sha256:
-        raise _reject("verification_source_mismatch", "source file changed after Stage 3 verification")
 
-    def require_source_identity_at_publication() -> None:
-        if _file_sha256(source) != source_sha256:
-            raise _reject(
-                "verification_source_mismatch",
-                "source file changed during Stage 4 assembly",
+    def is_cancelled() -> bool:
+        return (cancel_event is not None and cancel_event.is_set()) or (
+            cancel_check is not None and bool(cancel_check())
+        )
+
+    try:
+        with _hold_source_stable(source):
+            if _file_sha256(source, cancel_check=is_cancelled) != source_sha256:
+                raise _reject("verification_source_mismatch", "source file changed after Stage 3 verification")
+
+            def require_source_identity_at_publication() -> None:
+                if _file_sha256(source, cancel_check=is_cancelled) != source_sha256:
+                    raise _reject(
+                        "verification_source_mismatch",
+                        "source file changed during Stage 4 assembly",
+                    )
+
+            result = mux_video_with_replacements(
+                # Use the resolved path that was identity-checked. Re-resolving
+                # the user's original symlink here would allow a retarget race.
+                source_path=source,
+                output_path=output_path,
+                replacements=replacements,
+                config=config,
+                cancel_event=cancel_event,
+                cancel_check=cancel_check,
+                progress_callback=progress_callback,
+                pre_publish_check=require_source_identity_at_publication,
             )
-
-    result = mux_video_with_replacements(
-        source_path=source_path,
-        output_path=output_path,
-        replacements=replacements,
-        config=config,
-        cancel_event=cancel_event,
-        cancel_check=cancel_check,
-        progress_callback=progress_callback,
-        pre_publish_check=require_source_identity_at_publication,
-    )
+    except FrameMuxCancelledError:
+        return _cancelled_result(source, config)
+    except OSError as exc:
+        raise _reject(
+            "verification_source_mismatch",
+            f"source file could not be held stable for Stage 4 assembly ({type(exc).__name__})",
+        ) from exc
     if isinstance(result, FrameMuxResult) and result.error_code == "verification_source_mismatch":
         raise _reject(
             "verification_source_mismatch",

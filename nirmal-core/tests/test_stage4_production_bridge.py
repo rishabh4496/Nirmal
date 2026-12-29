@@ -124,6 +124,51 @@ def test_source_change_during_mux_blocks_stage4_publication(
     assert observed_configs[0].expected_clean_ranges == ((2, 4),)
 
 
+def test_gate_passes_resolved_source_path_to_mux(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "real-source.mkv"
+    target.write_bytes(b"verified source bytes")
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    alias = nested / ".." / target.name
+
+    observed: list[Path] = []
+
+    def record_source(**kwargs: object) -> FrameMuxResult:
+        observed.append(Path(kwargs["source_path"]))
+        return FrameMuxResult(
+            status=FrameMuxStatus.COMPLETED,
+            output_path=str(kwargs["output_path"]),
+            source_path=str(kwargs["source_path"]),
+            total_video_frames=2,
+            replaced_frame_count=2,
+            passthrough_frame_count=0,
+            video_reencoded=True,
+            clean_passthrough_packet_copied=False,
+            source_video_codec="h264",
+            output_video_codec="h264",
+            audio_streams_copied=0,
+            subtitle_streams_copied=0,
+            metadata_preserved=True,
+            timeline_verified=True,
+        )
+
+    monkeypatch.setattr(gate, "mux_video_with_replacements", record_source)
+    source_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    gate.assemble_verified_output(
+        alias,
+        tmp_path / "out.mkv",
+        _IndexedStore(),
+        _passing_verification(source_digest),
+        source_sha256=source_digest,
+        config=FrameMuxConfig(),
+    )
+
+    assert observed == [target.resolve()]
+
+
 def test_muxer_runs_pre_publish_check_before_atomic_publication(tmp_path: Path) -> None:
     av = pytest.importorskip("av")
     np = pytest.importorskip("numpy")
