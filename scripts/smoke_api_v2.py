@@ -323,6 +323,68 @@ def seed_v2_batch(
     }
 
 
+def _is_process_running(process: Any, errors: list[Exception]) -> bool:
+    try:
+        return process.poll() is None
+    except Exception as exc:
+        errors.append(exc)
+        return True
+
+
+def _terminate_process(process: Any, errors: list[Exception]) -> None:
+    terminate_error: Exception | None = None
+    try:
+        process.terminate()
+    except OSError as exc:
+        terminate_error = exc
+    except Exception as exc:
+        terminate_error = exc
+        errors.append(exc)
+
+    need_kill = terminate_error is not None
+    if not need_kill:
+        try:
+            process.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            need_kill = True
+        except Exception as exc:
+            errors.append(exc)
+            need_kill = True
+
+    if not need_kill:
+        return
+
+    try:
+        process.kill()
+    except OSError as kill_exc:
+        if _is_process_running(process, errors):
+            if terminate_error is not None and terminate_error not in errors:
+                errors.append(terminate_error)
+            errors.append(kill_exc)
+        return
+    except Exception as kill_exc:
+        if terminate_error is not None and terminate_error not in errors:
+            errors.append(terminate_error)
+        errors.append(kill_exc)
+        return
+
+    try:
+        process.wait(timeout=5)
+    except Exception as wait_exc:
+        if terminate_error is not None and terminate_error not in errors:
+            errors.append(terminate_error)
+        errors.append(wait_exc)
+
+
+def _raise_cleanup_errors(errors: list[Exception]) -> None:
+    if not errors:
+        return
+    if len(errors) == 1:
+        raise errors[0]
+    raise ExceptionGroup("server cleanup failed", errors)
+
+
 class V2Server:
     """A real ``python -m nirmal.api.server --protocol-version 2`` process."""
 
@@ -408,7 +470,7 @@ class V2Server:
         except BaseException:
             try:
                 self.stop(graceful=False)
-            except BaseException:
+            except Exception:
                 # Cleanup must not replace the startup failure that caused it.
                 pass
             raise
@@ -449,48 +511,37 @@ class V2Server:
 
     def _finish(self) -> None:
         process = self.process
+        errors: list[Exception] = []
+        interrupted = False
         try:
-            if process is not None:
-                try:
-                    running = process.poll() is None
-                except Exception:
-                    running = True
-                if running:
-                    try:
-                        process.terminate()
-                    except Exception:
-                        try:
-                            process.kill()
-                        except Exception:
-                            pass
-                    try:
-                        process.wait(timeout=5)
-                    except Exception:
-                        try:
-                            process.kill()
-                        except Exception:
-                            pass
-                        try:
-                            process.wait(timeout=5)
-                        except Exception:
-                            pass
+            if process is not None and _is_process_running(process, errors):
+                _terminate_process(process, errors)
+        except BaseException:
+            interrupted = True
+            raise
         finally:
-            for reader in self._readers:
+            readers = self._readers
+            self._readers = []
+            for reader in readers:
                 # join() raises RuntimeError for a Thread whose start() failed.
                 if reader.ident is None:
                     continue
                 try:
                     reader.join(timeout=2)
-                except Exception:
-                    pass
-            self._readers = []
+                except Exception as exc:
+                    if not interrupted:
+                        errors.append(exc)
             if process is not None:
                 for stream in (process.stdout, process.stderr):
                     if stream is not None:
                         try:
                             stream.close()
-                        except Exception:
+                        except OSError:
                             pass
+                        except Exception as exc:
+                            if not interrupted:
+                                errors.append(exc)
+        _raise_cleanup_errors(errors)
 
     def shutdown(self) -> tuple[int | None, int | None, float]:
         started = time.monotonic()
@@ -518,12 +569,11 @@ class V2Server:
 
     def stop(self, *, graceful: bool = True) -> None:
         process = self.process
+        errors: list[Exception] = []
+        interrupted = False
         try:
-            running = process is not None and process.poll() is None
-        except Exception:
-            running = True
-        try:
-            if process is not None and running and graceful:
+            if process is not None and _is_process_running(process, errors) and graceful:
+                post_failed = False
                 try:
                     httpx.post(
                         f"{self.base_url}/api/v1/shutdown",
@@ -531,14 +581,31 @@ class V2Server:
                         timeout=3,
                         trust_env=False,
                     )
-                except Exception:
+                except httpx.HTTPError:
                     pass
-                try:
-                    process.wait(timeout=8)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    post_failed = True
+                    errors.append(exc)
+                if not post_failed:
+                    try:
+                        process.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    except Exception as exc:
+                        errors.append(exc)
+        except BaseException:
+            interrupted = True
+            raise
         finally:
-            self._finish()
+            try:
+                self._finish()
+            except ExceptionGroup as group:
+                if not interrupted:
+                    errors.extend(group.exceptions)
+            except Exception as exc:
+                if not interrupted:
+                    errors.append(exc)
+        _raise_cleanup_errors(errors)
 
 
 @contextmanager
