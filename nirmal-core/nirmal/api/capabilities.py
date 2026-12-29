@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+from dataclasses import dataclass
 import importlib.util
 import platform
 import shutil
@@ -14,12 +15,54 @@ from typing import Any
 
 PROBE_TIMEOUT_SECONDS = 1.5
 CACHE_SECONDS = 5.0
-OPTIONAL_BACKENDS = {
-    "torch": "torch",
-    "tensorrt": "tensorrt",
-    "PyNvVideoCodec": "PyNvVideoCodec",
-    "rfdetr": "rfdetr",
-    "ltx": "ltx_core",
+
+
+@dataclass(frozen=True)
+class BackendSpec:
+    module: str | None
+    supported_systems: tuple[str, ...] | None = None
+    label: str | None = None
+    sdk_managed: bool = False
+
+
+OPTIONAL_BACKEND_SPECS: dict[str, BackendSpec] = {
+    "torch": BackendSpec(module="torch", label="PyTorch"),
+    "tensorrt": BackendSpec(
+        module="tensorrt",
+        supported_systems=("Windows", "Linux"),
+        label="TensorRT",
+    ),
+    "tensorrt_rtx": BackendSpec(
+        module="tensorrt_rtx",
+        supported_systems=("Windows", "Linux"),
+        label="TensorRT-RTX",
+    ),
+    "PyNvVideoCodec": BackendSpec(
+        module="PyNvVideoCodec",
+        supported_systems=("Windows", "Linux"),
+        label="PyNvVideoCodec",
+    ),
+    "rfdetr": BackendSpec(module="rfdetr", label="RF-DETR"),
+    "ltx": BackendSpec(module="ltx_core", label="LTX"),
+    "openvino": BackendSpec(module="openvino", label="OpenVINO"),
+    "nncf": BackendSpec(module="nncf", label="NNCF"),
+    "optimum": BackendSpec(module="optimum", label="Optimum"),
+    "modelopt": BackendSpec(
+        module="modelopt",
+        supported_systems=("Windows", "Linux"),
+        label="NVIDIA Model Optimizer",
+    ),
+    "rtx_video_sdk": BackendSpec(
+        module=None,
+        supported_systems=("Windows",),
+        label="RTX Video SDK",
+        sdk_managed=True,
+    ),
+}
+
+# Python-probed top-level modules only; SDK-managed backends without a first-party module are excluded.
+OPTIONAL_BACKENDS: dict[str, str] = {
+    name: spec.module for name, spec in OPTIONAL_BACKEND_SPECS.items() if spec.module is not None
 }
 
 
@@ -127,21 +170,102 @@ def _tool_version(name: str) -> dict[str, Any]:
     }
 
 
-def _optional_backend(module: str) -> dict[str, Any]:
+def _optional_backend(
+    module: str | None,
+    *,
+    supported_systems: tuple[str, ...] | None = None,
+    label: str | None = None,
+    sdk_managed: bool = False,
+    system: str | None = None,
+) -> dict[str, Any]:
+    """Report read-only optional backend presence without importing or initializing it."""
+    current_system = platform.system() if system is None else system
+    display_name = label or module or "backend"
+
+    if supported_systems is not None and current_system not in supported_systems:
+        host_label = current_system or "unknown"
+        targets = ", ".join(supported_systems)
+        if sdk_managed and module is None:
+            reason = (
+                f"{display_name} is SDK-managed with no first-party Python module "
+                f"and only targets {targets} (host: {host_label})."
+            )
+        else:
+            reason = f"{display_name} is only supported on {targets} (host: {host_label})."
+        return {
+            "available": False,
+            "state": "unsupported_platform",
+            "installed": None,
+            "verified": False,
+            "module": module,
+            "probe_method": "platform_check",
+            "platform_supported": False,
+            "reason": reason,
+        }
+
+    if module is None:
+        return {
+            "available": False,
+            "state": "unprobed",
+            "installed": None,
+            "verified": False,
+            "module": None,
+            "probe_method": "sdk_managed" if sdk_managed else "none",
+            "platform_supported": True,
+            "reason": (
+                f"{display_name} is SDK-managed and has no first-party Python module; "
+                "it is not probed or verified by this build."
+                if sdk_managed
+                else f"{display_name} has no configured Python module probe."
+            ),
+        }
+
+    # Only top-level module names are safe with find_spec; dotted names would import parents.
+    if "." in module:
+        return {
+            "available": False,
+            "state": "unprobed",
+            "installed": None,
+            "verified": False,
+            "module": module,
+            "probe_method": "none",
+            "platform_supported": True,
+            "reason": f"{display_name} probe skipped because dotted module lookup may import parent packages.",
+        }
+
     try:
         installed = importlib.util.find_spec(module) is not None
-    except (ImportError, ValueError, AttributeError):
+    except (ImportError, ValueError, AttributeError, OSError):
         installed = False
+
     if installed:
         return {
             "available": False,
             "state": "installed, not verified",
-            "reason": "The package is present, but this build does not import or verify optional inference backends.",
+            "installed": True,
+            "verified": False,
+            "module": module,
+            "probe_method": "find_spec",
+            "platform_supported": True,
+            "reason": (
+                f"The {display_name} package ({module}) is present, "
+                "but this build does not import or verify optional inference backends."
+            ),
         }
-    return {"available": False, "state": "unavailable", "reason": "The package is not installed."}
+    return {
+        "available": False,
+        "state": "unavailable",
+        "installed": False,
+        "verified": False,
+        "module": module,
+        "probe_method": "find_spec",
+        "platform_supported": True,
+        "reason": f"The {display_name} package ({module}) is not installed.",
+    }
 
 
 def probe_capabilities() -> dict[str, Any]:
+    current_system = platform.system()
     ffmpeg = _tool_version("ffmpeg")
     ffprobe = _tool_version("ffprobe")
     gpus, gpu_probe = _gpu_probe()
@@ -163,7 +287,16 @@ def probe_capabilities() -> dict[str, Any]:
         "gpu_probe": gpu_probe,
         "gpus": gpus,
         "media_tools": {"ffmpeg": ffmpeg, "ffprobe": ffprobe, "ffmpeg_features": ffmpeg_features},
-        "optional_backends": {name: _optional_backend(module) for name, module in OPTIONAL_BACKENDS.items()},
+        "optional_backends": {
+            name: _optional_backend(
+                spec.module,
+                supported_systems=spec.supported_systems,
+                label=spec.label,
+                sdk_managed=spec.sdk_managed,
+                system=current_system,
+            )
+            for name, spec in OPTIONAL_BACKEND_SPECS.items()
+        },
         "pipeline": {
             "available": False,
             "reason": "No stage worker is implemented in this build; accepted jobs remain queued.",
