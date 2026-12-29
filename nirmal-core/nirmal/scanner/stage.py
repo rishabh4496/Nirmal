@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 import uuid
@@ -24,6 +25,7 @@ from nirmal.core.models import (
 from nirmal.core.store import JobStore
 
 from .detector import RfdetrDetector
+from .grouping import _scene_bounds
 from .manifest import save_manifest, sha256_file
 from .probe import MediaProbeError, probe_media
 from .scan import ScanResult, scan_video
@@ -136,6 +138,35 @@ def _selection_bounds(selection: object, probe: MediaProbe) -> tuple[int, int]:
     return start_frame, max(start_frame, min(probe.frame_count - 1, end_exclusive - 1))
 
 
+def _outside_clean_spans(
+    label: str, start: int, end: int, boundaries: tuple[int, ...]
+) -> list[ScanSpan]:
+    """Return inclusive clean passthrough spans for ``[start, end]`` split at hard cuts.
+
+    ``boundaries`` is the sorted shot-start/end sequence from ``_scene_bounds``. Each
+    returned span lies inside one shot, carries that shot's ``shot_id``, and uses its
+    own bounds as context, so context cannot cross a hard cut.
+    """
+    spans: list[ScanSpan] = []
+    cursor = start
+    while cursor <= end:
+        shot = bisect.bisect_right(boundaries, cursor) - 1
+        segment_end = min(end, boundaries[shot + 1] - 1)
+        spans.append(ScanSpan(
+            span_id=f"selection-clean-{label}-{cursor}-{segment_end}",
+            start_frame=cursor,
+            end_frame=segment_end,
+            kind="clean_passthrough",
+            state="detected",
+            shot_id=shot,
+            confidence=0.0,
+            context_start_frame=cursor,
+            context_end_frame=segment_end,
+        ))
+        cursor = segment_end + 1
+    return spans
+
+
 def _selected_result(result: ScanResult, start_frame: int, end_frame: int) -> ScanResult:
     """Limit persisted spans to the requested range, keeping outside frames clean."""
     source = result.manifest
@@ -161,30 +192,14 @@ def _selected_result(result: ScanResult, start_frame: int, end_frame: int) -> Sc
             context_end_frame=max(context_end, clipped_end),
             retry_count=item.retry_count,
         ))
+    # Outside-selection frames are clean passthrough. Split them at hard cuts, as
+    # group_positive_spans does, so no synthetic span crosses a shot barrier and each
+    # span carries the shot_id of the frames it covers.
+    boundaries = _scene_bounds(source.frame_count, result.hard_cut_frames)
     if start_frame > 0:
-        spans.append(ScanSpan(
-            span_id=f"selection-clean-prefix-0-{start_frame - 1}",
-            start_frame=0,
-            end_frame=start_frame - 1,
-            kind="clean_passthrough",
-            state="detected",
-            shot_id=0,
-            confidence=0.0,
-            context_start_frame=0,
-            context_end_frame=start_frame - 1,
-        ))
+        spans.extend(_outside_clean_spans("prefix", 0, start_frame - 1, boundaries))
     if end_frame < source.frame_count - 1:
-        spans.append(ScanSpan(
-            span_id=f"selection-clean-suffix-{end_frame + 1}-{source.frame_count - 1}",
-            start_frame=end_frame + 1,
-            end_frame=source.frame_count - 1,
-            kind="clean_passthrough",
-            state="detected",
-            shot_id=0,
-            confidence=0.0,
-            context_start_frame=end_frame + 1,
-            context_end_frame=source.frame_count - 1,
-        ))
+        spans.extend(_outside_clean_spans("suffix", end_frame + 1, source.frame_count - 1, boundaries))
     selected_manifest = replace(source, spans=tuple(sorted(
         spans, key=lambda span: (span.start_frame, span.end_frame, span.kind, span.span_id)
     )))
