@@ -32,15 +32,15 @@ This file tracks implementation and verification work. A task is `DONE` only aft
 
 | Slot | Provider | Model | Task ID | Child thread ID | Status | Updated |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | pending | pending | — | — | EMPTY | 2026-12-29 |
-| 2 | pending | pending | — | — | EMPTY | 2026-12-29 |
-| 3 | pending | pending | — | — | EMPTY | 2026-12-29 |
-| 4 | pending | pending | — | — | EMPTY | 2026-12-29 |
-| 5 | pending | pending | — | — | EMPTY | 2026-12-29 |
-| 6 | pending | pending | — | — | EMPTY | 2026-12-29 |
-| 7 | pending | pending | — | — | EMPTY | 2026-12-29 |
-| 8 | pending | pending | — | — | EMPTY | 2026-12-29 |
-| 9 | pending | pending | — | — | EMPTY | 2026-12-29 |
+| 1 | claudeAgent | claude-haiku-5-5 (high) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A631ccb90-745f-4b6c-a0fc-b5afb30e263b` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A631ccb90-745f-4b6c-a0fc-b5afb30e263b` | RUNNING (NIR-005) | 2026-12-29T13:44:17+05:30 |
+| 2 | claudeAgent | claude-haiku-5-5 (high) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Ad9f47b2e-b06a-42ec-988c-452fffcee35a` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Ad9f47b2e-b06a-42ec-988c-452fffcee35a` | RUNNING (NIR-006) | 2026-12-29T13:44:37+05:30 |
+| 3 | codex_2 | gpt-6-luna (xhigh) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A12dde8e9-f763-41b0-af21-1340841a218b` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A12dde8e9-f763-41b0-af21-1340841a218b` | RUNNING (NIR-001) | 2026-12-29T13:45:03+05:30 |
+| 4 | codex | gpt-6-luna (xhigh) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Aeddcbf69-88ad-4bbe-ad8d-59a37a702761` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Aeddcbf69-88ad-4bbe-ad8d-59a37a702761` | RUNNING (NIR-002) | 2026-12-29T13:45:24+05:30 |
+| 5 | antigravity | gemini-helium (high) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Adf089069-a346-4504-82cc-b82737181560` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Adf089069-a346-4504-82cc-b82737181560` | RUNNING (NIR-003) | 2026-12-29T13:45:46+05:30 |
+| 6 | antigravity | gemini-helium (high) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Abf1be961-0309-42c6-8953-0f4c13e8bd90` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Abf1be961-0309-42c6-8953-0f4c13e8bd90` | RUNNING (NIR-004) | 2026-12-29T13:46:12+05:30 |
+| 7 | antigravity | gemini-helium (high) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A713c9cbb-0256-495f-bcad-cf26c1dbbe3a` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A713c9cbb-0256-495f-bcad-cf26c1dbbe3a` | RUNNING (NIR-007) | 2026-12-29T13:46:32+05:30 |
+| 8 | opencode | opencode/deepseek-v4.1-flash-free (high) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Ad1b6cfca-d881-46fd-88d5-bef8c4c4035f` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3Ad1b6cfca-d881-46fd-88d5-bef8c4c4035f` | RUNNING (NIR-008) | 2026-12-29T13:46:50+05:30 |
+| 9 | opencode | opencode/deepseek-v4.1-flash-free (high) | `node:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A7c98b164-0e3a-4684-bd51-8e2430706702` | `thread:delegated-task:command%3Amcp%3A1726b8f6-cfcf-476b-93bd-c52dcb09d431%3Adelegate-task%3A7c98b164-0e3a-4684-bd51-8e2430706702` | RUNNING (NIR-009) | 2026-12-29T13:47:17+05:30 |
 
 ## Blockers and external evidence
 
