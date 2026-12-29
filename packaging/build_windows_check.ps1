@@ -142,7 +142,10 @@ try {
     if ($TauriMode -eq 'binary-only') {
         $tauriArgs += '--no-bundle'
     } else {
-        $tauriArgs += @('--bundles', ($bundleList -join ','))
+        $tauriArgs += @(
+            '--bundles', ($bundleList -join ','),
+            '--config', 'src-tauri/tauri.windows.packaged.conf.json'
+        )
     }
 
     Write-Output ("Running: {0} {1}" -f $tauriCmd, ($tauriArgs -join ' '))

@@ -32,7 +32,9 @@ param(
 
     [switch]$VerifyOnly,
 
-    [switch]$RunSmoke
+    [switch]$RunSmoke,
+
+    [switch]$RepairBrokenVenv
 )
 
 Set-StrictMode -Version 2.0
@@ -94,6 +96,9 @@ function Test-Python312 {
             return $null
         }
     }
+    catch {
+        return $null
+    }
     finally {
         $ErrorActionPreference = $prevPref
     }
@@ -117,16 +122,35 @@ function Test-Python312 {
     return $version
 }
 
+function Remove-BrokenVenv {
+    if (-not $RepairBrokenVenv -or $VerifyOnly) {
+        throw "Existing virtual environment Python is incomplete or incompatible: $python"
+    }
+    if ([System.IO.Path]::GetFileName($venvPath) -ne '.venv') {
+        throw "Refusing to repair an existing environment that is not named .venv: $venvPath"
+    }
+    if (Test-Path -LiteralPath $venvPath) {
+        $venvItem = Get-Item -LiteralPath $venvPath -Force
+        if (-not $venvItem.PSIsContainer -or (($venvItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Refusing to repair a file or reparse-point virtual environment: $venvPath"
+        }
+        Remove-Item -LiteralPath $venvPath -Recurse -Force
+    }
+}
+
 function Ensure-Python312Venv {
     if (Test-Path -LiteralPath $python -PathType Leaf) {
         $existing = Test-Python312 -ExePath $python
         if ($null -eq $existing) {
-            throw "Existing virtual environment Python failed to run: $python"
+            Remove-BrokenVenv
+        } elseif ($existing.StartsWith('UNSUPPORTED:')) {
+            Remove-BrokenVenv
+        } else {
+            return $existing
         }
-        if ($existing.StartsWith('UNSUPPORTED:')) {
-            throw "Existing virtual environment at '$venvPath' uses Python $($existing.Substring(12)), but Nirmal requires Python 3.12."
-        }
-        return $existing
+    } elseif ((Test-Path -LiteralPath $venvPath) -and $RepairBrokenVenv -and -not $VerifyOnly) {
+        # An interrupted venv creation can leave Scripts/ or pyvenv.cfg without python.exe.
+        Remove-BrokenVenv
     }
 
     if ($VerifyOnly) {

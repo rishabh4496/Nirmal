@@ -1,18 +1,35 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
+const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MAX_CAPTURED_OUTPUT: usize = 64 * 1024;
+const PACKAGED_ENV_DENYLIST: &[&str] = &[
+    "NIRMAL_CORE_DIR",
+    "NIRMAL_CORE_PYTHON",
+    "NIRMAL_LTX_WORKER_PYTHON",
+    "KUKKIRI_ROOT",
+    "KUKKIRI_MODELS_ROOT",
+    "KUKKIRI_WEIGHTS",
+    "KUKKIRI_WEIGHTS_ROOT",
+    "NIRMAL_WEIGHTS_ROOTS",
+    "PYTHONPATH",
+    "PYTHONHOME",
+];
+const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,6 +143,9 @@ fn start_session(
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
     let mut command = Command::new(&runtime.python);
+    if runtime.packaged {
+        configure_packaged_environment(&mut command);
+    }
     command
         .args([
             "-m",
@@ -144,18 +164,7 @@ fn start_session(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if runtime.packaged {
-        // A packaged installation always uses its private app-data environment.
-        // Do not let developer overrides redirect it into another application tree.
-        command
-            .env_remove("NIRMAL_CORE_DIR")
-            .env_remove("NIRMAL_CORE_PYTHON");
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    configure_hidden_process(&mut command);
 
     let mut child = command.spawn().map_err(|_| {
         "The Nirmal core could not start. Check the configured Python 3.12 environment and dependencies.".to_owned()
@@ -351,13 +360,15 @@ fn packaged_runtime_location(
     ));
     let venv = runtime_root.join(".venv");
     let python = venv.join("Scripts").join("python.exe");
-    if !python.is_file() {
+    let python_ready =
+        python.is_file() && probe_python_isolated(&python, &runtime_root, true).is_ok();
+    if !python_ready {
         bootstrap_packaged_core(payload_dir, &runtime_root, &venv)?;
     }
     if !python.is_file() {
         return Err("The isolated Python 3.12 environment was not created. Install 64-bit Python 3.12 and uv, then restart Nirmal Studio.".to_owned());
     }
-    probe_python(&python, &runtime_root).map_err(|_| {
+    probe_python_isolated(&python, &runtime_root, true).map_err(|_| {
         "The isolated Nirmal Core runtime is incomplete or incompatible. Repair the runtime by removing Nirmal Studio's core-runtime app-data folder and restarting with uv available.".to_owned()
     })?;
 
@@ -382,9 +393,18 @@ fn bootstrap_packaged_core(
         "Nirmal Studio could not create its private core-runtime app-data folder.".to_owned()
     })?;
 
-    let uv = Command::new("uv").arg("--version").output().map_err(|_| {
+    let mut uv_command = Command::new("uv");
+    uv_command.arg("--version");
+    configure_packaged_environment(&mut uv_command);
+    let uv = run_command_with_timeout(&mut uv_command, SUBPROCESS_TIMEOUT).map_err(|_| {
         "Nirmal Studio needs uv on PATH to install the Python core's locked dependencies. Install uv and restart Nirmal Studio.".to_owned()
     })?;
+    if uv.timed_out {
+        return Err(
+            "uv did not respond within 15 seconds. Repair uv, then restart Nirmal Studio."
+                .to_owned(),
+        );
+    }
     if !uv.status.success() {
         return Err(
             "uv is installed but could not start. Repair uv, then restart Nirmal Studio."
@@ -392,7 +412,9 @@ fn bootstrap_packaged_core(
         );
     }
 
-    let result = Command::new("powershell.exe")
+    let mut setup = Command::new("powershell.exe");
+    configure_packaged_environment(&mut setup);
+    setup
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -404,12 +426,15 @@ fn bootstrap_packaged_core(
         .arg(setup_script)
         .args(["-Installer", "uv", "-NoEditable", "-VenvDir"])
         .arg(venv)
+        .arg("-RepairBrokenVenv")
         .env("UV_CACHE_DIR", runtime_root.join("uv-cache"))
-        .env("UV_PYTHON_INSTALL_DIR", runtime_root.join("uv-python"))
-        .output()
-        .map_err(|_| {
+        .env("UV_PYTHON_INSTALL_DIR", runtime_root.join("uv-python"));
+    let result = run_command_with_timeout(&mut setup, BOOTSTRAP_TIMEOUT).map_err(|_| {
             "Nirmal Studio could not start Windows PowerShell to prepare its isolated Python core runtime.".to_owned()
         })?;
+    if result.timed_out {
+        return Err("Nirmal Studio core setup exceeded 10 minutes. Check network access, then restart Studio to retry.".to_owned());
+    }
     if !result.status.success() {
         let output = format!(
             "{}\n{}",
@@ -564,14 +589,31 @@ fn python_executable(project_root: &Path, core_root: &Path) -> Result<PathBuf, S
 }
 
 fn probe_python(executable: &Path, core_root: &Path) -> Result<(), String> {
-    let version_output = Command::new(executable)
+    probe_python_isolated(executable, core_root, false)
+}
+
+fn probe_python_isolated(
+    executable: &Path,
+    core_root: &Path,
+    packaged: bool,
+) -> Result<(), String> {
+    let mut version_command = Command::new(executable);
+    version_command
         .current_dir(core_root)
         .args([
             "-c",
             "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')",
-        ])
-        .output()
+        ]);
+    if packaged {
+        configure_packaged_environment(&mut version_command);
+    }
+    let version_output = run_command_with_timeout(&mut version_command, SUBPROCESS_TIMEOUT)
         .map_err(|_| "The configured Python executable could not be started.".to_owned())?;
+    if version_output.timed_out {
+        return Err(
+            "The configured Python executable did not respond to its version check.".to_owned(),
+        );
+    }
     if !version_output.status.success() {
         return Err("The configured Python executable failed its version check.".to_owned());
     }
@@ -580,19 +622,155 @@ fn probe_python(executable: &Path, core_root: &Path) -> Result<(), String> {
         return Err("Nirmal requires Python 3.12 for the verified local runtime.".to_owned());
     }
 
-    let import_output = Command::new(executable)
+    let mut import_command = Command::new(executable);
+    import_command
         .current_dir(core_root)
-        .args(["-c", "import nirmal.api.server; import nirmal.api.app"])
-        .output()
-        .map_err(|_| {
+        .args(["-c", "import nirmal.api.server; import nirmal.api.app"]);
+    if packaged {
+        configure_packaged_environment(&mut import_command);
+    }
+    let import_output =
+        run_command_with_timeout(&mut import_command, SUBPROCESS_TIMEOUT).map_err(|_| {
             "The configured Python could not import the nirmal-core service.".to_owned()
         })?;
+    if import_output.timed_out {
+        return Err(
+            "The Python 3.12 environment did not respond to its service import check.".to_owned(),
+        );
+    }
     if !import_output.status.success() {
         return Err(
             "The Python 3.12 environment is missing nirmal-core service dependencies.".to_owned(),
         );
     }
     Ok(())
+}
+
+struct TimedCommandOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+}
+
+fn run_command_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<TimedCommandOutput> {
+    configure_hidden_process(command);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+
+    #[cfg(windows)]
+    let mut job = Some(match WindowsJob::assign(&child) {
+        Ok(job) => job,
+        Err(()) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(
+                "could not attach subprocess to cleanup job",
+            ));
+        }
+    });
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("subprocess stdout was not captured"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("subprocess stderr was not captured"))?;
+    let stdout_reader = thread::spawn(move || read_capped_output(stdout));
+    let stderr_reader = thread::spawn(move || read_capped_output(stderr));
+
+    let started = Instant::now();
+    let (status, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status, false),
+            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                let status = child.wait()?;
+                break (status, true);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                #[cfg(windows)]
+                drop(job.take());
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(error);
+            }
+        }
+    };
+    // Kill any descendants that kept a captured pipe open after the direct child exited.
+    #[cfg(windows)]
+    drop(job.take());
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+
+    Ok(TimedCommandOutput {
+        status,
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+fn read_capped_output(mut reader: impl Read) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => return captured,
+            Ok(read) => {
+                if read >= MAX_CAPTURED_OUTPUT {
+                    captured.clear();
+                    captured.extend_from_slice(&buffer[read - MAX_CAPTURED_OUTPUT..read]);
+                } else {
+                    captured.extend_from_slice(&buffer[..read]);
+                    let excess = captured.len().saturating_sub(MAX_CAPTURED_OUTPUT);
+                    if excess > 0 {
+                        captured.drain(..excess);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn configure_packaged_environment(command: &mut Command) {
+    command
+        .env_clear()
+        .envs(sanitized_packaged_environment(env::vars_os()));
+}
+
+fn sanitized_packaged_environment(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    variables
+        .into_iter()
+        .filter(|(name, _)| !is_packaged_environment_denied(name))
+        .collect()
+}
+
+fn is_packaged_environment_denied(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    PACKAGED_ENV_DENYLIST
+        .iter()
+        .any(|denied| name.eq_ignore_ascii_case(denied))
+}
+
+fn configure_hidden_process(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 fn parse_python_version(output: &str) -> Option<(u32, u32, u32)> {
@@ -685,10 +863,14 @@ impl Drop for WindowsJob {
 #[cfg(test)]
 mod tests {
     use super::{
-        health_request, is_supported_python_version, parse_ready, project_root,
-        resolve_core_directory, CoreRuntime,
+        health_request, is_packaged_environment_denied, is_supported_python_version, parse_ready,
+        project_root, resolve_core_directory, run_command_with_timeout,
+        sanitized_packaged_environment, CoreRuntime, PACKAGED_ENV_DENYLIST,
+        WINDOWS_CREATE_NO_WINDOW,
     };
+    use std::ffi::{OsStr, OsString};
     use std::net::TcpStream;
+    use std::process::Command;
     use std::thread;
     use std::time::Duration;
 
@@ -716,6 +898,73 @@ mod tests {
         assert!(!is_supported_python_version("3.14.0\n"));
         assert!(!is_supported_python_version("3.15.0\n"));
         assert!(!is_supported_python_version("Python 3.12.10\n"));
+    }
+
+    #[test]
+    fn packaged_child_environment_drops_worker_weights_and_python_overrides() {
+        let inputs = [
+            (OsString::from("PATH"), OsString::from("safe-path")),
+            (
+                OsString::from("nirmal_ltx_worker_python"),
+                OsString::from("other-python"),
+            ),
+            (
+                OsString::from("KUKKIRI_WEIGHTS_ROOT"),
+                OsString::from("other-weights"),
+            ),
+            (
+                OsString::from("NIRMAL_WEIGHTS_ROOTS"),
+                OsString::from("other-roots"),
+            ),
+            (OsString::from("PYTHONPATH"), OsString::from("other-path")),
+            (OsString::from("PYTHONHOME"), OsString::from("other-home")),
+        ];
+        let result = sanitized_packaged_environment(inputs);
+        assert_eq!(
+            result,
+            vec![(OsString::from("PATH"), OsString::from("safe-path"))]
+        );
+        for name in [
+            "NIRMAL_LTX_WORKER_PYTHON",
+            "KUKKIRI_WEIGHTS",
+            "KUKKIRI_WEIGHTS_ROOT",
+            "KUKKIRI_MODELS_ROOT",
+            "KUKKIRI_ROOT",
+            "NIRMAL_WEIGHTS_ROOTS",
+            "PYTHONPATH",
+            "PYTHONHOME",
+        ] {
+            assert!(is_packaged_environment_denied(OsStr::new(name)), "{name}");
+            assert!(PACKAGED_ENV_DENYLIST.iter().any(|denied| denied == &name));
+        }
+    }
+
+    #[test]
+    fn windows_hidden_process_flag_is_create_no_window() {
+        assert_eq!(WINDOWS_CREATE_NO_WINDOW, 0x0800_0000);
+    }
+
+    #[test]
+    fn timed_subprocess_returns_after_its_deadline() {
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut command = Command::new(exe);
+        command.args([
+            "--exact",
+            "core_runtime::tests::timeout_child_process",
+            "--nocapture",
+        ]);
+        command.env("NIRMAL_TIMEOUT_CHILD", "1");
+        let result = run_command_with_timeout(&mut command, Duration::from_millis(100))
+            .expect("timeout subprocess launches");
+        assert!(result.timed_out);
+        assert!(!result.status.success());
+    }
+
+    #[test]
+    fn timeout_child_process() {
+        if std::env::var_os("NIRMAL_TIMEOUT_CHILD").is_some() {
+            thread::sleep(Duration::from_secs(5));
+        }
     }
 
     #[test]

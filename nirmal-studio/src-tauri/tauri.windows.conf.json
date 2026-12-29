@@ -8,9 +8,6 @@
       "nsis",
       "msi"
     ],
-    "resources": {
-      "../../packaging/out/nirmal-core-stage/": "nirmal-core-runtime/"
-    },
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper",
