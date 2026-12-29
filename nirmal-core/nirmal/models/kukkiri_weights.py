@@ -5,13 +5,10 @@ explicit arguments, the ``KUKKIRI_WEIGHTS_ROOT`` and ``NIRMAL_WEIGHTS_ROOTS`` en
 variables, or a ``documented_root`` the caller passes explicitly. No location is assumed by
 default. Symlinks and Windows reparse points (junctions included) are rejected for every raw
 component of a root and for every inventoried entry. Each directory is re-checked after it is
-listed and before and after each file is hashed, so a link swapped in before or during a listing
-or a hash is rejected and its entries are discarded.
-
-This narrows the path-safety guarantee. It covers redirections that are present when a check
-runs. It does NOT exclude a concurrent local actor who swaps a directory for a link and reverts it
-between two checks. Closing that window on Windows needs handle-based final-path verification,
-which this module does not implement. Each file is inventoried once even when roots overlap.
+listed and before and after each file is hashed. On Windows, a directory handle stays open while
+the directory is enumerated and its children are scanned; its share mode blocks rename, deletion,
+and write access that could install a reparse point between path checks. Other platforms retain
+the before/after identity checks. Each file is inventoried once even when roots overlap.
 
 Each recognized weight file is hashed locally with SHA-256 and compared against the SHA-256
 values pinned in ``registry.py``. A match is labelled ``hash_matched_registry_pin`` only when
@@ -27,7 +24,8 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -311,6 +309,122 @@ def _directory_problem(path: str, identity: tuple[int, int]) -> str | None:
     return None
 
 
+@contextmanager
+def _hold_directory(path: str, identity: tuple[int, int]) -> Iterator[str | None]:
+    """Pin a Windows directory against replacement or reparse mutation while it is scanned."""
+    if os.name != "nt":
+        yield None
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    class _ByHandleFileInformation(ctypes.Structure):
+        _fields_ = [
+            ("attributes", wintypes.DWORD),
+            ("creation_time", wintypes.FILETIME),
+            ("last_access_time", wintypes.FILETIME),
+            ("last_write_time", wintypes.FILETIME),
+            ("volume_serial", wintypes.DWORD),
+            ("file_size_high", wintypes.DWORD),
+            ("file_size_low", wintypes.DWORD),
+            ("number_of_links", wintypes.DWORD),
+            ("file_index_high", wintypes.DWORD),
+            ("file_index_low", wintypes.DWORD),
+        ]
+
+    class _FileIdInfo(ctypes.Structure):
+        _fields_ = [("volume_serial", ctypes.c_ulonglong), ("file_id", ctypes.c_ubyte * 16)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+    get_information = kernel32.GetFileInformationByHandle
+    get_information.argtypes = (wintypes.HANDLE, ctypes.POINTER(_ByHandleFileInformation))
+    get_information.restype = wintypes.BOOL
+    get_id_information = kernel32.GetFileInformationByHandleEx
+    get_id_information.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.POINTER(_FileIdInfo),
+        wintypes.DWORD,
+    )
+    get_id_information.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+
+    # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES. FILE_SHARE_READ permits scandir while denying
+    # new write or delete access until enumeration and child traversal finish.
+    handle = create_file(
+        path,
+        0x0001 | 0x0080,
+        0x0001,
+        None,
+        3,  # OPEN_EXISTING
+        0x02000000 | 0x00200000,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        None,
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        yield "unreadable_directory"
+        return
+
+    fd: int | None = None
+    try:
+        attributes = _ByHandleFileInformation()
+        if not get_information(handle, ctypes.byref(attributes)):
+            yield "unreadable_directory"
+            return
+        if attributes.attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            yield "reparse_point"
+            return
+
+        file_id = _FileIdInfo()
+        if not get_id_information(handle, 18, ctypes.byref(file_id), ctypes.sizeof(file_id)):
+            # Some filesystems lack FileIdInfo. Accept the legacy handle identity only when
+            # Python's fstat on this same handle reports the same identity as the prior path stat.
+            try:
+                import msvcrt
+
+                fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                handle_stat = os.fstat(fd)
+            except (OSError, OverflowError, ValueError):
+                yield "unreadable_directory"
+                return
+            file_identity = (
+                attributes.volume_serial,
+                (attributes.file_index_high << 32) | attributes.file_index_low,
+            )
+            python_handle_identity = (handle_stat.st_dev, handle_stat.st_ino)
+            if file_identity != python_handle_identity or python_handle_identity != identity:
+                yield "changed_during_scan"
+                return
+        else:
+            file_identity = (file_id.volume_serial, int.from_bytes(bytes(file_id.file_id), "little"))
+            if file_identity != identity:
+                yield "changed_during_scan"
+                return
+
+        if not attributes.attributes & 0x10:
+            yield "changed_during_scan"
+            return
+        yield None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        else:
+            close_handle(handle)
+
+
 def _scan_root(
     root: str,
     root_identity: tuple[int, int],
@@ -320,91 +434,97 @@ def _scan_root(
     rejected: list[RejectedEntry],
     seen_files: set[tuple[int, int]],
 ) -> None:
-    stack: list[tuple[str, tuple[str, ...], tuple[int, int]]] = [(root, (), root_identity)]
-    while stack:
-        directory, parts, identity = stack.pop()
+    def scan_directory(directory: str, parts: tuple[str, ...], identity: tuple[int, int]) -> None:
         dir_rel = "/".join(parts) or "."
-        problem = _directory_problem(directory, identity)
-        if problem is not None:
-            rejected.append(RejectedEntry(root, dir_rel, problem))
-            continue
-        try:
-            with os.scandir(directory) as iterator:
-                entries = sorted(iterator, key=lambda entry: entry.name)
-        except OSError:
-            rejected.append(RejectedEntry(root, dir_rel, "unreadable_directory"))
-            continue
-        # Re-check after listing: a link swapped in before or during the listing is caught here, and
-        # the entries it produced are discarded without being examined.
-        problem = _directory_problem(directory, identity)
-        if problem is not None:
-            rejected.append(RejectedEntry(root, dir_rel, problem))
-            continue
+        with _hold_directory(directory, identity) as lease_problem:
+            problem = lease_problem or _directory_problem(directory, identity)
+            if problem is not None:
+                rejected.append(RejectedEntry(root, dir_rel, problem))
+                return
+            try:
+                with os.scandir(directory) as iterator:
+                    entries = sorted(iterator, key=lambda entry: entry.name)
+            except OSError:
+                rejected.append(RejectedEntry(root, dir_rel, "unreadable_directory"))
+                return
+            # The Windows handle blocks a swap during listing. Keep the identity check on every
+            # platform to discard entries if a change was visible around enumeration.
+            problem = _directory_problem(directory, identity)
+            if problem is not None:
+                rejected.append(RejectedEntry(root, dir_rel, problem))
+                return
 
-        for entry in entries:
-            rel_parts = (*parts, entry.name)
-            rel = "/".join(rel_parts)
-            path = os.path.join(directory, entry.name)
-            try:
-                st = os.lstat(path)
-            except OSError:
-                rejected.append(RejectedEntry(root, rel, "unreadable_entry"))
-                continue
-            if _is_link_like(st):
-                rejected.append(RejectedEntry(root, rel, "reparse_point"))
-                continue
-            if not _is_within(root, path):
-                rejected.append(RejectedEntry(root, rel, "path_escape"))
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                if len(rel_parts) < max_depth:
-                    stack.append((path, rel_parts, (st.st_dev, st.st_ino)))
-                else:
-                    rejected.append(RejectedEntry(root, rel, "max_depth_exceeded"))
-                continue
-            if os.path.splitext(entry.name)[1].casefold() not in RECOGNIZED_SUFFIXES:
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                rejected.append(RejectedEntry(root, rel, "not_a_regular_file"))
-                continue
-            # st_ino 0 means the filesystem gives no file identity, so it cannot prove two paths are one file.
-            file_key = (st.st_dev, st.st_ino)
-            if st.st_ino and file_key in seen_files:
-                rejected.append(RejectedEntry(root, rel, "already_inventoried"))
-                continue
-            # The parent must still be the directory that was listed, both before the file is opened and
-            # after it is read. A swap in either window would otherwise hash a file outside the root.
-            guard = _directory_problem(directory, identity)
-            if guard is not None:
-                rejected.append(RejectedEntry(root, rel, guard))
-                continue
-            try:
-                digest = _sha256_stable(path, st)
-            except _ChangedDuringScan:
-                rejected.append(RejectedEntry(root, rel, "changed_during_scan"))
-                continue
-            except OSError:
-                rejected.append(RejectedEntry(root, rel, "unreadable_file"))
-                continue
-            guard = _directory_problem(directory, identity)
-            if guard is not None:
-                rejected.append(RejectedEntry(root, rel, guard))
-                continue
-            if st.st_ino:
-                seen_files.add(file_key)
-            verdict = classify_candidate(digest, st.st_size, pins)
-            candidates.append(
-                WeightCandidate(
-                    root=root,
-                    relative_path=rel,
-                    size_bytes=st.st_size,
-                    sha256=digest,
-                    verification_state=verdict.state,
-                    reasons=verdict.reasons,
-                    license=verdict.license,
-                    pinned=verdict.pinned,
+            children: list[tuple[str, tuple[str, ...], tuple[int, int]]] = []
+            for entry in entries:
+                rel_parts = (*parts, entry.name)
+                rel = "/".join(rel_parts)
+                path = os.path.join(directory, entry.name)
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    rejected.append(RejectedEntry(root, rel, "unreadable_entry"))
+                    continue
+                if _is_link_like(st):
+                    rejected.append(RejectedEntry(root, rel, "reparse_point"))
+                    continue
+                if not _is_within(root, path):
+                    rejected.append(RejectedEntry(root, rel, "path_escape"))
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    if len(rel_parts) < max_depth:
+                        children.append((path, rel_parts, (st.st_dev, st.st_ino)))
+                    else:
+                        rejected.append(RejectedEntry(root, rel, "max_depth_exceeded"))
+                    continue
+                if os.path.splitext(entry.name)[1].casefold() not in RECOGNIZED_SUFFIXES:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    rejected.append(RejectedEntry(root, rel, "not_a_regular_file"))
+                    continue
+                # st_ino 0 means the filesystem gives no file identity, so it cannot prove two paths are one file.
+                file_key = (st.st_dev, st.st_ino)
+                if st.st_ino and file_key in seen_files:
+                    rejected.append(RejectedEntry(root, rel, "already_inventoried"))
+                    continue
+                # The parent remains pinned on Windows while the file is opened and read.
+                guard = _directory_problem(directory, identity)
+                if guard is not None:
+                    rejected.append(RejectedEntry(root, rel, guard))
+                    continue
+                try:
+                    digest = _sha256_stable(path, st)
+                except _ChangedDuringScan:
+                    rejected.append(RejectedEntry(root, rel, "changed_during_scan"))
+                    continue
+                except OSError:
+                    rejected.append(RejectedEntry(root, rel, "unreadable_file"))
+                    continue
+                guard = _directory_problem(directory, identity)
+                if guard is not None:
+                    rejected.append(RejectedEntry(root, rel, guard))
+                    continue
+                if st.st_ino:
+                    seen_files.add(file_key)
+                verdict = classify_candidate(digest, st.st_size, pins)
+                candidates.append(
+                    WeightCandidate(
+                        root=root,
+                        relative_path=rel,
+                        size_bytes=st.st_size,
+                        sha256=digest,
+                        verification_state=verdict.state,
+                        reasons=verdict.reasons,
+                        license=verdict.license,
+                        pinned=verdict.pinned,
+                    )
                 )
-            )
+
+            # Keep ancestor leases open while scanning descendants, so their path-based operations
+            # cannot be redirected by replacing an ancestor directory.
+            for child, child_parts, child_identity in reversed(children):
+                scan_directory(child, child_parts, child_identity)
+
+    scan_directory(root, (), root_identity)
 
 
 def _sha256_stable(path: str, before: os.stat_result) -> str:

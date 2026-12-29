@@ -508,19 +508,219 @@ def test_directory_swapped_for_a_link_before_listing_is_not_enumerated(tmp_path,
     real_scandir = os.scandir
     sub_key = os.path.normcase(str(sub))
     swapped: list[bool] = []
+    blocked: list[bool] = []
 
     def swap_then_list(path="."):
         if not swapped and os.path.normcase(os.fspath(path)) == sub_key:
+            try:
+                os.rename(sub, root / "sub-original")
+            except OSError:
+                blocked.append(True)
+                return real_scandir(path)
             swapped.append(True)
-            os.rename(sub, root / "sub-original")
             _make_link(sub, outside)
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", swap_then_list)
     report = discover_weights([root], environ={}, documented_root=None, pins=())
-    assert swapped == [True]  # the swap really happened before the listing
-    assert report.candidates == ()
-    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("sub", "reparse_point")]
+    if sys.platform == "win32":
+        assert blocked == [True]
+        assert swapped == []
+        assert [candidate.relative_path for candidate in report.candidates] == ["sub/inside.safetensors"]
+    else:
+        assert swapped == [True]  # the swap really happened before the listing
+        assert report.candidates == ()
+        assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [("sub", "reparse_point")]
+
+
+def test_directory_swapped_and_restored_during_listing_does_not_leak_outside_name(tmp_path, monkeypatch):
+    """A junction visible only during scandir must not put an outside name in the report."""
+    if sys.platform != "win32":
+        pytest.skip("the transient junction race is Windows-specific")
+
+    root = tmp_path / "models"
+    sub = root / "sub"
+    _write(sub / "inside.safetensors", b"local")
+    outside = tmp_path / "outside"
+    _write(outside / "outside-only.safetensors", b"outside")
+
+    real_scandir = os.scandir
+    sub_key = os.path.normcase(str(sub))
+    attempted: list[bool] = []
+    blocked: list[bool] = []
+    swapped: list[bool] = []
+
+    def swap_and_restore_during_scandir(path="."):
+        if not attempted and os.path.normcase(os.fspath(path)) == sub_key:
+            attempted.append(True)
+            original = root / "sub-original"
+            try:
+                os.rename(sub, original)
+            except OSError:
+                blocked.append(True)
+                return real_scandir(path)
+
+            try:
+                _make_junction(sub, outside)
+                iterator = real_scandir(path)
+            finally:
+                if os.path.lexists(sub):
+                    os.rmdir(sub)
+                os.rename(original, sub)
+            swapped.append(True)
+            return iterator
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", swap_and_restore_during_scandir)
+    report = discover_weights([root], environ={}, documented_root=None, pins=())
+
+    assert attempted == [True]
+    assert [entry.relative_path for entry in report.rejected] == []
+    assert blocked == [True]
+    assert swapped == []
+    assert [candidate.relative_path for candidate in report.candidates] == ["sub/inside.safetensors"]
+
+
+def test_windows_directory_lease_blocks_write_handle_for_in_place_reparse_mutation(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("the directory handle lease is Windows-specific")
+
+    import ctypes
+    from ctypes import wintypes
+
+    leaf = tmp_path / "empty-leaf"
+    leaf.mkdir()
+    st = os.stat(leaf, follow_symlinks=False)
+    identity = (st.st_dev, st.st_ino)
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+
+    with kukkiri_weights._hold_directory(str(leaf), identity) as problem:
+        assert problem is None
+        ctypes.set_last_error(0)
+        write_handle = create_file(
+            str(leaf),
+            0x40000000,  # GENERIC_WRITE, required for FSCTL_SET_REPARSE_POINT
+            0x0001 | 0x0002 | 0x0004,
+            None,
+            3,  # OPEN_EXISTING
+            0x02000000 | 0x00200000,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+            None,
+        )
+        error = ctypes.get_last_error()
+        invalid_handle = wintypes.HANDLE(-1).value
+        if write_handle != invalid_handle:
+            close_handle(write_handle)
+        assert write_handle == invalid_handle
+        assert error == 32  # ERROR_SHARING_VIOLATION
+
+
+def test_windows_legacy_directory_identity_fallback_uses_same_handle_fstat(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("the legacy handle identity fallback is Windows-specific")
+
+    import ctypes
+    from ctypes import wintypes
+
+    leaf = tmp_path / "empty-leaf"
+    leaf.mkdir()
+    st = os.stat(leaf, follow_symlinks=False)
+    expected_identity = (st.st_dev, st.st_ino)
+
+    class _LegacyInfo(ctypes.Structure):
+        _fields_ = [
+            ("attributes", wintypes.DWORD),
+            ("creation_time", wintypes.FILETIME),
+            ("last_access_time", wintypes.FILETIME),
+            ("last_write_time", wintypes.FILETIME),
+            ("volume_serial", wintypes.DWORD),
+            ("file_size_high", wintypes.DWORD),
+            ("file_size_low", wintypes.DWORD),
+            ("number_of_links", wintypes.DWORD),
+            ("file_index_high", wintypes.DWORD),
+            ("file_index_low", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+    get_information = kernel32.GetFileInformationByHandle
+    get_information.argtypes = (wintypes.HANDLE, ctypes.POINTER(_LegacyInfo))
+    get_information.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+
+    handle = create_file(
+        str(leaf),
+        0x0080,  # FILE_READ_ATTRIBUTES
+        0x0001 | 0x0002 | 0x0004,
+        None,
+        3,
+        0x02000000 | 0x00200000,
+        None,
+    )
+    assert handle != wintypes.HANDLE(-1).value
+    try:
+        legacy = _LegacyInfo()
+        assert get_information(handle, ctypes.byref(legacy))
+        legacy_identity = (
+            legacy.volume_serial,
+            (legacy.file_index_high << 32) | legacy.file_index_low,
+        )
+    finally:
+        close_handle(handle)
+
+    expected_problem = None if legacy_identity == expected_identity else "changed_during_scan"
+    real_fstat = os.fstat
+    fstat_calls: list[int] = []
+
+    def tracked_fstat(fd):
+        fstat_calls.append(fd)
+        return real_fstat(fd)
+
+    class _FailFileIdInfo:
+        argtypes = None
+        restype = None
+
+        def __call__(self, *_args):
+            return 0
+
+    class _Kernel32Proxy:
+        GetFileInformationByHandleEx = _FailFileIdInfo()
+
+        def __getattr__(self, name):
+            return getattr(kernel32, name)
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: _Kernel32Proxy())
+    monkeypatch.setattr(os, "fstat", tracked_fstat)
+
+    with kukkiri_weights._hold_directory(str(leaf), expected_identity) as problem:
+        assert problem == expected_problem
+    assert len(fstat_calls) == 1
 
 
 def test_directory_swapped_for_a_link_during_hashing_does_not_inventory_outside_file(tmp_path, monkeypatch):
@@ -531,21 +731,31 @@ def test_directory_swapped_for_a_link_during_hashing_does_not_inventory_outside_
     _write(outside / "inside.safetensors", b"abc")
     real_hash = kukkiri_weights._sha256_stable
     swapped: list[bool] = []
+    blocked: list[bool] = []
 
     def swap_then_hash(path, before):
         if not swapped:
+            try:
+                os.rename(sub, root / "sub-original")
+            except OSError:
+                blocked.append(True)
+                return real_hash(path, before)
             swapped.append(True)
-            os.rename(sub, root / "sub-original")
             _make_link(sub, outside)
         return real_hash(path, before)
 
     monkeypatch.setattr(kukkiri_weights, "_sha256_stable", swap_then_hash)
     report = discover_weights([root], environ={}, documented_root=None, pins=())
-    assert swapped == [True]
-    assert report.candidates == ()
-    assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [
-        ("sub/inside.safetensors", "changed_during_scan"),
-    ]
+    if sys.platform == "win32":
+        assert blocked == [True]
+        assert swapped == []
+        assert [candidate.relative_path for candidate in report.candidates] == ["sub/inside.safetensors"]
+    else:
+        assert swapped == [True]
+        assert report.candidates == ()
+        assert [(entry.relative_path, entry.reason) for entry in report.rejected] == [
+            ("sub/inside.safetensors", "changed_during_scan"),
+        ]
 
 
 def test_embedded_nul_root_is_reported_rejected_not_raised(tmp_path):
