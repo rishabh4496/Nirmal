@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -213,7 +215,11 @@ def test_run_backend_checks_refuses_invalid_core_port_before_http(tmp_path, monk
 
     class FakeCore:
         def __init__(self, core_python, data_dir, token, stderr_log):
-            self.ready = {"type": "nirmal.server.ready", "protocol_versions": [1, 2], "port": ready_port}
+            self.ready = {
+                "type": "nirmal.server.ready", "protocol_version": 2,
+                "protocol_versions": [1, 2], "port": ready_port,
+                "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c",
+            }
             self.port = port
             self.weights_env_present = []
 
@@ -228,14 +234,63 @@ def test_run_backend_checks_refuses_invalid_core_port_before_http(tmp_path, monk
     backend, processing, extra = verify.run_backend_checks(Path(sys.executable), tmp_path, tmp_path / "fx.mp4")
     assert killed == [True]
     assert backend.status == verify.FAIL
-    assert "invalid core ready port" in backend.failures
+    expected_failure = "core port does not match ready line" if verify._valid_port(port) and verify._valid_port(ready_port) else "ready line port is invalid"
+    assert expected_failure in backend.failures
     assert processing.status == verify.NOT_RUN
     assert extra["core_stderr_file"].endswith("core-stderr.log")
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("type", "other.server.ready"),
+        ("protocol_version", 1),
+        ("protocol_versions", [2]),
+        ("session_id", "not-a-uuid"),
+    ],
+)
+def test_run_backend_checks_refuses_invalid_ready_envelope_before_http(tmp_path, monkeypatch, field, value):
+    killed = []
+    ready = {
+        "type": "nirmal.server.ready", "protocol_version": 2,
+        "protocol_versions": [1, 2], "port": 41000,
+        "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c",
+    }
+    ready[field] = value
+
+    class FakeCore:
+        def __init__(self, core_python, data_dir, token, stderr_log):
+            self.ready = ready
+            self.port = 41000
+            self.weights_env_present = []
+
+        def kill_tree(self):
+            killed.append(True)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("BackendClient must not send an authenticated request for an invalid ready line")
+
+    monkeypatch.setattr(verify, "CoreProcess", FakeCore)
+    monkeypatch.setattr(verify, "BackendClient", fail_if_called)
+    backend, processing, _ = verify.run_backend_checks(Path(sys.executable), tmp_path, tmp_path / "fx.mp4")
+    assert killed == [True]
+    assert backend.status == verify.FAIL
+    assert any("ready line" in failure for failure in backend.failures)
+    assert processing.status == verify.NOT_RUN
+
+
+@pytest.mark.parametrize("versions", [[True, 2], [1, False], [1, 2.0], (1, 2)])
+def test_ready_envelope_rejects_non_integer_protocol_version_entries(versions):
+    ready = {
+        "type": "nirmal.server.ready", "protocol_version": 2, "protocol_versions": versions,
+        "port": 41000, "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c",
+    }
+    assert "ready line protocol_versions is not [1, 2]" in verify._ready_line_failures(ready)
+
+
 def test_backend_http_rejects_boolean_ready_port():
     gate = verify.evaluate_backend_http(
-        ready={"type": "nirmal.server.ready", "protocol_versions": [1, 2], "port": True,
+        ready={"type": "nirmal.server.ready", "protocol_version": 2, "protocol_versions": [1, 2], "port": True,
                "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c"},
         v1_status=200, v1_health={"state": "ready", "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c", "protocol_version": 1},
         v2_status=200, v2_health={"protocol_version": 2, "state": "ready", "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c", "http_ready": True},
@@ -245,7 +300,30 @@ def test_backend_http_rejects_boolean_ready_port():
                   "process_table_observable": True},
     )
     assert gate.status == verify.FAIL
-    assert "ready line is malformed" in gate.failures
+    assert "ready line port is invalid" in gate.failures
+
+
+@pytest.mark.parametrize("protocol_version", [None, 1])
+def test_backend_http_requires_v2_ready_protocol_version(protocol_version):
+    ready = {
+        "type": "nirmal.server.ready", "protocol_versions": [1, 2], "port": 41000,
+        "session_id": "66592305-9e47-4e48-b3d1-0a48e467748c",
+    }
+    if protocol_version is not None:
+        ready["protocol_version"] = protocol_version
+    gate = verify.evaluate_backend_http(
+        ready=ready,
+        v1_status=200,
+        v1_health={"state": "ready", "session_id": ready["session_id"], "protocol_version": 1},
+        v2_status=200,
+        v2_health={"protocol_version": 2, "state": "ready", "session_id": ready["session_id"], "http_ready": True},
+        unauth_status=401,
+        shutdown={"shutdown_http_status": 202, "exit_code": 0, "forced_kill": False,
+                  "children_before_shutdown": [], "children_alive_after_shutdown": [],
+                  "process_table_observable": True},
+    )
+    assert gate.status == verify.FAIL
+    assert "ready line protocol_version is not 2" in gate.failures
 
 
 def test_core_process_startup_failure_persists_redacted_stderr(tmp_path, monkeypatch):
@@ -268,7 +346,89 @@ def test_core_process_startup_failure_persists_redacted_stderr(tmp_path, monkeyp
     assert "boom token=[REDACTED]" in msg
     assert secret not in msg
     assert stderr_log.is_file()
-    assert "boom token=" in stderr_log.read_text(encoding="utf-8")
+    persisted = stderr_log.read_text(encoding="utf-8")
+    assert "boom token=[REDACTED]" in persisted
+    assert secret not in persisted
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows taskkill tree cleanup is required")
+def test_kill_tree_reaps_descendants_when_parent_already_exited(tmp_path):
+    child_pid_file = tmp_path / "orphan-child.pid"
+    child_code = "import time; time.sleep(120)"
+    parent_code = (
+        "import pathlib, subprocess, sys; "
+        "child = subprocess.Popen([sys.executable, '-c', " + repr(child_code) + "], "
+        "creationflags=0x08000000); "
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8'); "
+        "import time; time.sleep(120)"
+    )
+    parent = subprocess.Popen(
+        [sys.executable, "-c", parent_code, str(child_pid_file)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=0x08000000,
+    )
+    child_pid = None
+    try:
+        deadline = time.monotonic() + 10
+        while not child_pid_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child_pid_file.is_file(), "parent did not publish child PID"
+        child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+        table = verify.process_table()
+        assert table is not None and child_pid in {pid for pid, _parent, _identity in table}
+        child_identity = next(identity for pid, _parent, identity in table if pid == child_pid)
+        assert child_identity is not None
+
+        core = verify.CoreProcess.__new__(verify.CoreProcess)
+        core.proc = parent
+        core._known_children = {child_pid: child_identity}
+        parent.terminate()
+        parent.wait(timeout=10)
+        core.kill_tree()
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            after = verify.process_table()
+            if after is not None and child_pid not in {pid for pid, _parent, _identity in after}:
+                break
+            time.sleep(0.05)
+        assert after is not None
+        assert child_pid not in {pid for pid, _parent, _identity in after}, "orphan child survived CoreProcess.kill_tree"
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=10)
+        if child_pid is not None:
+            verify._terminate_process_if_identity_matches(child_pid, locals().get("child_identity"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process-handle identity check is required")
+def test_kill_tree_refuses_a_descendant_pid_with_a_different_creation_identity():
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=0x08000000,
+    )
+    parent = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=0x08000000,
+    )
+    try:
+        table = verify.process_table()
+        assert table is not None
+        actual_identity = next(identity for pid, _parent, identity in table if pid == child.pid)
+        assert actual_identity is not None
+        core = verify.CoreProcess.__new__(verify.CoreProcess)
+        core.proc = parent
+        core._known_children = {child.pid: actual_identity + 1}
+        core.kill_tree()
+        assert child.poll() is None, "a mismatched process generation must not be terminated"
+    finally:
+        for process in (child, parent):
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
 
 
 def test_missing_ready_flag_is_omitted_fact_fail():
@@ -346,6 +506,22 @@ def test_av_start_offset_beyond_tolerance_fails():
 def test_small_av_start_offset_within_tolerance_passes():
     failures = verify.check_media_facts(_facts(video={"start_time_seconds": 0.021}), require_audio=True)
     assert failures == []
+
+
+@pytest.mark.parametrize("bad_start", [None, True, "not-a-time"])
+def test_media_gate_requires_a_valid_video_start_time(bad_start):
+    failures = verify.check_media_facts(_facts(video={"start_time_seconds": bad_start}), require_audio=False)
+    assert "omitted or invalid fact: ffprobe video.start_time_seconds" in failures
+
+
+@pytest.mark.parametrize("bad_start", [None, True, "not-a-time"])
+def test_media_gate_requires_audio_start_time_when_audio_is_required(bad_start):
+    failures = verify.check_media_facts(_facts(audio={"start_time_seconds": bad_start}), require_audio=True)
+    assert "omitted or invalid fact: ffprobe audio.start_time_seconds" in failures
+
+
+def test_media_gate_does_not_require_optional_audio_start_time():
+    assert verify.check_media_facts(_facts(audio={"start_time_seconds": None}), require_audio=False) == []
 
 
 def test_omitted_ffprobe_color_tag_fails():
@@ -441,6 +617,19 @@ def test_passthrough_codec_and_start_time_mismatches_fail():
     a_failures = verify.check_passthrough(reference, bad_audio)
     assert any("passthrough audio codec_name opus != source aac" in f for f in a_failures)
     assert any("passthrough audio start_time_seconds 0.25 != source 0.0" in f for f in a_failures)
+
+
+@pytest.mark.parametrize(
+    ("side", "stream"),
+    [("source", "video"), ("source", "audio"), ("output", "video"), ("output", "audio")],
+)
+def test_passthrough_omitted_stream_start_time_fails(side, stream):
+    reference = _facts()
+    output = _facts()
+    target = reference if side == "source" else output
+    target["ffprobe"][stream]["start_time_seconds"] = None
+    failures = verify.check_passthrough(reference, output)
+    assert any(f"missing or invalid passthrough {side} {stream} start_time_seconds" in failure for failure in failures)
 
 
 def test_omitted_fps_and_scanner_video_facts_fail():

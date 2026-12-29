@@ -241,6 +241,36 @@ def _valid_port(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
 
 
+def _ready_line_failures(value: Any) -> list[str]:
+    """Validate the complete v2 startup envelope before using its bearer token."""
+    if not isinstance(value, dict):
+        return ["ready line is not a JSON object"]
+    failures: list[str] = []
+    if value.get("type") != "nirmal.server.ready":
+        failures.append("ready line type is invalid")
+    protocol_version = value.get("protocol_version")
+    if isinstance(protocol_version, bool) or protocol_version != 2:
+        failures.append("ready line protocol_version is not 2")
+    protocol_versions = value.get("protocol_versions")
+    if (
+        not isinstance(protocol_versions, list)
+        or len(protocol_versions) != 2
+        or any(not isinstance(version, int) or isinstance(version, bool) for version in protocol_versions)
+        or protocol_versions != [1, 2]
+    ):
+        failures.append("ready line protocol_versions is not [1, 2]")
+    if not _valid_port(value.get("port")):
+        failures.append("ready line port is invalid")
+    session_id = value.get("session_id")
+    try:
+        parsed = uuid.UUID(session_id) if isinstance(session_id, str) else None
+    except (ValueError, AttributeError, TypeError):
+        parsed = None
+    if parsed is None or str(parsed) != session_id:
+        failures.append("ready line session_id is not a canonical UUID")
+    return failures
+
+
 def _int(value: Any) -> int | None:
     try:
         return int(value)
@@ -283,9 +313,13 @@ def _file_sha256(path: Path) -> str:
 
 def _close(a: float | None, b: float | None, tolerance: float) -> bool | None:
     """True/False when both values exist; None when either is omitted (already reported)."""
-    if a is None or b is None:
+    if isinstance(a, bool) or isinstance(b, bool):
         return None
-    return abs(a - b) <= tolerance
+    left = _float(a)
+    right = _float(b)
+    if left is None or right is None:
+        return None
+    return abs(left - right) <= tolerance
 
 
 # ---------------------------------------------------------------- media: fixture and tools
@@ -478,6 +512,9 @@ def check_media_facts(
     for key in VIDEO_REQUIRED:
         if fv.get(key) is None:
             failures.append(f"omitted fact: ffprobe video.{key}")
+    video_start = fv.get("start_time_seconds")
+    if isinstance(video_start, bool) or _float(video_start) is None:
+        failures.append("omitted or invalid fact: ffprobe video.start_time_seconds")
     for key, value in (("pyav.frame_count", pyav.get("frame_count")),
                        ("pyav.duration_seconds", pyav.get("duration_seconds")),
                        ("scanner.frame_count", scan.get("frame_count")),
@@ -530,6 +567,9 @@ def check_media_facts(
         for key in AUDIO_REQUIRED:
             if fa.get(key) is None:
                 failures.append(f"omitted fact: ffprobe audio.{key}")
+        audio_start = fa.get("start_time_seconds")
+        if require_audio and (isinstance(audio_start, bool) or _float(audio_start) is None):
+            failures.append("omitted or invalid fact: ffprobe audio.start_time_seconds")
         if sa is None:
             failures.append("omitted fact: core scanner audio stream")
         else:
@@ -606,6 +646,16 @@ def check_passthrough(reference: Mapping[str, Any], output: Mapping[str, Any]) -
     if rv is None or ra is None or ov is None or oa is None:
         failures.append("passthrough output or source is missing a video or audio stream")
         return failures
+    start_times: dict[str, float | None] = {}
+    for label, stream in (
+        ("source video", rv), ("source audio", ra),
+        ("output video", ov), ("output audio", oa),
+    ):
+        value = stream.get("start_time_seconds")
+        measured = None if isinstance(value, bool) else _float(value)
+        start_times[label] = measured
+        if measured is None:
+            failures.append(f"missing or invalid passthrough {label} start_time_seconds")
     if ov.get("frame_count") != rv.get("frame_count"):
         failures.append(f"passthrough frame count {ov.get('frame_count')} != source {rv.get('frame_count')}")
     if _close(ov.get("duration_seconds"), rv.get("duration_seconds"), DURATION_TOLERANCE_SECONDS) is False:
@@ -615,7 +665,11 @@ def check_passthrough(reference: Mapping[str, Any], output: Mapping[str, Any]) -
     for key in ("codec_name", "width", "height", "pix_fmt", "avg_frame_rate") + COLOR_TAGS:
         if ov.get(key) != rv.get(key):
             failures.append(f"passthrough {key} {ov.get(key)} != source {rv.get(key)}")
-    if _close(ov.get("start_time_seconds"), rv.get("start_time_seconds"), DURATION_TOLERANCE_SECONDS) is False:
+    output_video_start = start_times["output video"]
+    source_video_start = start_times["source video"]
+    if output_video_start is not None and source_video_start is not None and _close(
+        output_video_start, source_video_start, DURATION_TOLERANCE_SECONDS,
+    ) is False:
         failures.append(
             f"passthrough video start_time_seconds {ov.get('start_time_seconds')} != source {rv.get('start_time_seconds')}"
         )
@@ -624,7 +678,11 @@ def check_passthrough(reference: Mapping[str, Any], output: Mapping[str, Any]) -
     for key in ("codec_name", "sample_rate", "channels"):
         if oa.get(key) != ra.get(key):
             failures.append(f"passthrough audio {key} {oa.get(key)} != source {ra.get(key)}")
-    if _close(oa.get("start_time_seconds"), ra.get("start_time_seconds"), DURATION_TOLERANCE_SECONDS) is False:
+    output_audio_start = start_times["output audio"]
+    source_audio_start = start_times["source audio"]
+    if output_audio_start is not None and source_audio_start is not None and _close(
+        output_audio_start, source_audio_start, DURATION_TOLERANCE_SECONDS,
+    ) is False:
         failures.append(
             f"passthrough audio start_time_seconds {oa.get('start_time_seconds')} != source {ra.get('start_time_seconds')}"
         )
@@ -648,8 +706,53 @@ def media_gate(name: str, facts: Mapping[str, Any], failures: list[str], ok_deta
 
 # ---------------------------------------------------------------- backend: process and HTTP
 
-def process_table() -> list[tuple[int, int]] | None:
-    """(pid, parent pid) for every process, or None when the table cannot be observed."""
+def _linux_process_starttime(pid: int) -> int | None:
+    """Linux process-generation identifier (start ticks), or None if it exited."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        fields = stat[stat.rfind(")") + 2 :].split()
+        return int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _windows_process_identity(pid: int) -> int | None:
+    """Read the exact process creation FILETIME through a Windows process handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    class FileTime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(FileTime), ctypes.POINTER(FileTime),
+        ctypes.POINTER(FileTime), ctypes.POINTER(FileTime),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        created = FileTime()
+        exited = FileTime()
+        kernel = FileTime()
+        user = FileTime()
+        if not kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
+        ):
+            return None
+        return (created.dwHighDateTime << 32) | created.dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def process_table() -> list[tuple[int, int, int | None]] | None:
+    """(pid, parent pid, process creation identity) records, or None if unavailable."""
     try:
         if os.name == "nt":
             done = _run(
@@ -662,18 +765,31 @@ def process_table() -> list[tuple[int, int]] | None:
             data = json.loads(done.stdout) if done.stdout.strip() else []
             if isinstance(data, dict):
                 data = [data]
-            return [(int(row["ProcessId"]), int(row["ParentProcessId"])) for row in data]
+            return [
+                (
+                    int(row["ProcessId"]),
+                    int(row["ParentProcessId"]),
+                    _windows_process_identity(int(row["ProcessId"])),
+                )
+                for row in data
+            ]
         done = _run(["ps", "-A", "-o", "pid=,ppid="], timeout=60)
         if done.returncode != 0:
             return None
-        return [(int(parts[0]), int(parts[1])) for parts in (line.split() for line in done.stdout.splitlines()) if len(parts) >= 2]
+        records = []
+        for line in done.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                pid = int(parts[0])
+                records.append((pid, int(parts[1]), _linux_process_starttime(pid)))
+        return records
     except (ToolError, ValueError, KeyError, TypeError, json.JSONDecodeError):
         return None
 
 
-def descendants_of(pid: int, table: Sequence[tuple[int, int]]) -> set[int]:
+def descendants_of(pid: int, table: Sequence[tuple[int, int, int | None]]) -> set[int]:
     children: dict[int, list[int]] = defaultdict(list)
-    for child, parent in table:
+    for child, parent, _identity in table:
         children[parent].append(child)
     found: set[int] = set()
     stack = [pid]
@@ -683,6 +799,74 @@ def descendants_of(pid: int, table: Sequence[tuple[int, int]]) -> set[int]:
                 found.add(child)
                 stack.append(child)
     return found
+
+
+def _terminate_process_if_identity_matches(pid: int, expected_identity: int | None) -> bool:
+    """Terminate one descendant through an identity-checked OS process handle.
+
+    PID-only taskkill is unsafe because a child can exit and its PID can be reused
+    before cleanup. Windows compares the creation FILETIME on the same handle used
+    for TerminateProcess; Linux uses a pidfd after checking /proc start ticks.
+    """
+    if expected_identity is None:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class FileTime(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(FileTime), ctypes.POINTER(FileTime),
+            ctypes.POINTER(FileTime), ctypes.POINTER(FileTime),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x0001 | 0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            created = FileTime()
+            exited = FileTime()
+            kernel = FileTime()
+            user = FileTime()
+            if not kernel32.GetProcessTimes(
+                handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
+            ):
+                return False
+            actual_identity = (created.dwHighDateTime << 32) | created.dwLowDateTime
+            if actual_identity != expected_identity:
+                return False
+            return bool(kernel32.TerminateProcess(handle, 1))
+        finally:
+            kernel32.CloseHandle(handle)
+
+    if sys.platform.startswith("linux") and hasattr(os, "pidfd_open"):
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError:
+            return False
+        try:
+            if _linux_process_starttime(pid) != expected_identity:
+                return False
+            import signal
+
+            if not hasattr(signal, "pidfd_send_signal"):
+                return False
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(pidfd)
+    return False
 
 
 class BackendClient:
@@ -758,15 +942,19 @@ class CoreProcess:
             raise self._startup_error("core server ready line is not JSON") from exc
         if not isinstance(ready, dict):
             raise self._startup_error("core server ready line is not a JSON object")
-        raw_port = ready.get("port")
-        if not _valid_port(raw_port):
-            raise self._startup_error("core server ready line port is invalid")
+        ready_failures = _ready_line_failures(ready)
+        if ready_failures:
+            raise self._startup_error("; ".join(ready_failures))
+        raw_port = ready["port"]
         self.ready: dict[str, Any] = ready
         self.port: int = raw_port
 
     def _persist_stderr(self) -> None:
         self._stderr_log.parent.mkdir(parents=True, exist_ok=True)
-        self._stderr_log.write_text("".join(self._stderr), encoding="utf-8", errors="replace")
+        captured = "".join(self._stderr)
+        if self._token:
+            captured = captured.replace(self._token, "[REDACTED]")
+        self._stderr_log.write_text(captured, encoding="utf-8", errors="replace")
 
     def _startup_error(self, message: str) -> ToolError:
         self.kill_tree()
@@ -790,15 +978,21 @@ class CoreProcess:
                 self._ready.set()
 
     def kill_tree(self) -> None:
-        if self.proc.poll() is not None:
-            return
-        if os.name == "nt":
-            try:
-                _run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"], timeout=60)
-            except ToolError:
-                pass
+        known_descendants = dict(getattr(self, "_known_children", {}))
+        table = process_table()
+        if table is not None:
+            identities = {pid: identity for pid, _parent, identity in table}
+            known_descendants.update({
+                child_pid: identities.get(child_pid)
+                for child_pid in descendants_of(self.proc.pid, table)
+            })
         if self.proc.poll() is None:
             self.proc.kill()
+        # A graceful core exit can orphan a descendant before the later cleanup
+        # call. Kill only process generations captured before shutdown and still
+        # identified on the process handle used for termination.
+        for child_pid, identity in sorted(known_descendants.items(), reverse=True):
+            _terminate_process_if_identity_matches(child_pid, identity)
         try:
             self.proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
@@ -807,6 +1001,8 @@ class CoreProcess:
     def shutdown(self, client: BackendClient) -> dict[str, Any]:
         table_before = process_table()
         children_before = sorted(descendants_of(self.proc.pid, table_before)) if table_before is not None else None
+        identities_before = {pid: identity for pid, _parent, identity in table_before or ()}
+        self._known_children = {pid: identities_before.get(pid) for pid in children_before or ()}
         status, body = client.request("POST", "/api/v1/shutdown")
         forced = False
         try:
@@ -821,7 +1017,7 @@ class CoreProcess:
         table_after = process_table()
         alive_after = set()
         if table_after is not None and children_before:
-            alive_after = set(children_before) & {pid for pid, _ in table_after}
+            alive_after = set(children_before) & {pid for pid, _parent, _identity in table_after}
         return {
             "shutdown_http_status": status,
             "shutdown_response": body,
@@ -879,14 +1075,8 @@ def evaluate_backend_http(
 ) -> Gate:
     failures: list[str] = []
     facts: dict[str, Any] = {"ready_line": dict(ready) if isinstance(ready, dict) else None}
+    failures.extend(_ready_line_failures(ready))
     session = ready.get("session_id") if isinstance(ready, dict) else None
-    if not (isinstance(ready, dict) and ready.get("type") == "nirmal.server.ready"
-            and ready.get("protocol_versions") == [1, 2] and _valid_port(ready.get("port"))):
-        failures.append("ready line is malformed")
-    try:
-        uuid.UUID(str(session))
-    except ValueError:
-        failures.append("ready line session_id is not a UUID")
 
     if v1_status != 200 or not isinstance(v1_health, dict):
         failures.append(f"GET /api/v1/health returned {v1_status}")
@@ -1048,17 +1238,20 @@ def run_backend_checks(core_python: Path, out_dir: Path, fixture: Path) -> tuple
             Gate("processing_readiness", NOT_RUN, "not evaluated: the core did not start", {}, []),
             {"core_stderr_file": str(stderr_log)},
         )
-    if not isinstance(core.ready, dict) or not _valid_port(core.port) or core.ready.get("port") != core.port:
+    ready_failures = _ready_line_failures(getattr(core, "ready", None))
+    core_port = getattr(core, "port", None)
+    if ready_failures or not _valid_port(core_port) or core.ready.get("port") != core_port:
         core.kill_tree()
+        failures = ready_failures or ["core port does not match ready line"]
         return (
             Gate(
                 "backend_http",
                 FAIL,
-                "core server ready line port is invalid; refusing to send authenticated requests",
+                "core server ready line failed validation; refusing to send authenticated requests",
                 {"ready_line": dict(core.ready) if isinstance(core.ready, dict) else None},
-                ["invalid core ready port"],
+                failures,
             ),
-            Gate("processing_readiness", NOT_RUN, "not evaluated: core ready line port is invalid", {}, []),
+            Gate("processing_readiness", NOT_RUN, "not evaluated: core ready line is invalid", {}, []),
             {"core_stderr_file": str(stderr_log)},
         )
     client = BackendClient(core.port, token)
