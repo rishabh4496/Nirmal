@@ -27,6 +27,9 @@ dependencies = [
 # package indexes and dependency-resolved only, never installed or run here.
 #
 # The pinned faster-whisper source revision includes its PyAV 19 compatibility fix.
+# Do not substitute the PyPI faster-whisper 1.2.1 release: it passes
+# metadata_errors to av.open(), which PyAV 19 removed. The engine's readiness
+# check requires the pinned git commit, and av is pinned to 19.1.0 to match it.
 # torch and torchvision must come from the CUDA 13.0 index. With uv the index is
 # configured below; with pip add:
 #   --extra-index-url https://download.pytorch.org/whl/cu130

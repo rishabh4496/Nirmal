@@ -23,7 +23,7 @@ The following are declared in optional extras in `nirmal-core/pyproject.toml` fo
 
 - `detect`: `rfdetr==1.14.1`, `torch==2.14.0`, and `torchvision==0.29.0`.
 - `video`: `av==19.1.0` and `PyNvVideoCodec==3.0.0`.
-- `subtitle`: the MIT-licensed `faster-whisper` source at commit `2ce7f9d7a9fbe315a5804a33bf7224d42e101174`, plus `av==19.1.0` (BSD-3-Clause). The pinned source revision contains the upstream PyAV 19 compatibility fix.
+- `subtitle`: `faster-whisper` from git commit `2ce7f9d7a9fbe315a5804a33bf7224d42e101174` (version string `1.2.1`; MIT, `LICENSE` at that commit, "Copyright (c) 2023 SYSTRAN"), `av==19.1.0` (PyAV, BSD-3-Clause, `LICENSE.txt` shipped in the wheel), and `ctranslate2==4.9.5` (MIT; the wheel ships no license file or license metadata, so the upstream `LICENSE` in the `OpenNMT/CTranslate2` repository, "Copyright 2018- SYSTRAN", is the reference). The pinned source revision gates `metadata_errors` to PyAV versions below 19. The PyPI `faster-whisper==1.2.1` release passes it unconditionally and fails with `av==19.1.0`, so it is not an acceptable substitute. Other transitive packages of this extra (for example `onnxruntime`, `tokenizers`, `huggingface-hub`) are not reviewed in this notice.
 - `upscale`: `av==19.1.0`, `numpy==2.5.5`, `spandrel==0.4.2`, `torch==2.14.0`, and `torchvision==0.29.0`.
 - `cuda-windows`: `tensorrt-cu13==11.5.0.63` and `triton-windows==3.9.0.post30`.
 
@@ -34,7 +34,7 @@ The following are declared in optional extras in `nirmal-core/pyproject.toml` fo
 Model-weight files are not included in this repository. The following license records are based on the checked-out Kukkiri v0.19.8 source and its declared release artifact table. They are separate from local file integrity: inference is available only after every required artifact's size and SHA-256 are checked.
 
 - `kiyo-ltx-v1.2` is `ltx-community-non-commercial` (`LTX-2.x Community — Non-Commercial`), documented by `reference/kukkiri/docs/weights.md` and `docs/kiyo-ltx.md`, with the model license and Hugging Face notice linked there.
-- `faster-whisper-small` is the MIT-licensed `Systran/faster-whisper-small` checkpoint at revision `536b0662742c02347bc0e980a01041f333bce120`; its manifest and file hashes are recorded in `nirmal-core/nirmal/subtitles/README.md`.
+- `faster-whisper-small` is the `Systran/faster-whisper-small` checkpoint at revision `536b0662742c02347bc0e980a01041f333bce120`. Its model card at that revision declares `license: mit` (fetched 2026-12-29 from `huggingface.co/Systran/faster-whisper-small/raw/536b0662742c02347bc0e980a01041f333bce120/README.md`). Its manifest and file hashes are recorded in `nirmal-core/nirmal/subtitles/README.md`. Model weights are not included in this repository.
 - `kiyo-v4` and Kukkiri's fine-tuned `rfdetr-seg-medium` artifact are `gpl-3.0-only` (`GPL-3.0`) under `reference/kukkiri/docs/weights.md`; the NVIDIA exception in `reference/kukkiri/LICENSE-EXCEPTION.md` explicitly covers Kukkiri-owned model weights. The upstream RF-DETR library is Apache-2.0, as separately recorded in Kukkiri's `NOTICE.md`; that library license does not replace the terms for Kukkiri's fine-tuned artifact.
 - `open-jasna-ltx`, `seedvr2-3b`, `flashvsr-plus`, and `ltx-2.5-ic-loras` have no registry license id and status `unknown`.
 
