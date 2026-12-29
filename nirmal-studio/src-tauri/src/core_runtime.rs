@@ -328,11 +328,11 @@ fn packaged_runtime_location(
         "Nirmal Studio could not locate its private application data directory for the isolated core runtime.".to_owned()
     })?;
     let manifest_path = payload_dir.join("stage-manifest.json");
-    let manifest: Value = serde_json::from_slice(
-        &fs::read(&manifest_path)
-            .map_err(|_| "The packaged core stage manifest could not be read.".to_owned())?,
-    )
-    .map_err(|_| "The packaged core stage manifest is invalid.".to_owned())?;
+    let manifest_bytes = fs::read(&manifest_path)
+        .map_err(|_| "The packaged core stage manifest could not be read.".to_owned())?;
+    let manifest_hash = sha256_hex(Sha256::digest(&manifest_bytes).iter().copied());
+    let manifest: Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|_| "The packaged core stage manifest is invalid.".to_owned())?;
     if manifest.get("schema_version").and_then(Value::as_u64) != Some(2) {
         return Err("The packaged core stage manifest version is not supported. Repair or reinstall Nirmal Studio.".to_owned());
     }
@@ -381,7 +381,14 @@ fn packaged_runtime_location(
     let python_ready =
         python.is_file() && probe_python_isolated(&python, &runtime_root, true).is_ok();
     if !python_ready {
-        bootstrap_packaged_core(payload_dir, &runtime_root, &venv)?;
+        bootstrap_packaged_core(
+            payload_dir,
+            &runtime_root,
+            &venv,
+            lock_hash,
+            payload_hash,
+            &manifest_hash,
+        )?;
     }
     if !python.is_file() {
         return Err("The isolated Python 3.12 environment was not created. Install 64-bit Python 3.12 and uv, then restart Nirmal Studio.".to_owned());
@@ -426,7 +433,12 @@ fn verify_packaged_payload(
 
 fn packaged_core_payload_hash(payload_dir: &Path) -> Result<String, String> {
     let core_root = payload_dir.join("nirmal-core");
-    let core_metadata = fs::symlink_metadata(&core_root).map_err(|_| {
+    let setup_script = payload_dir.join("scripts").join("setup_core.ps1");
+    packaged_core_payload_hash_for(&core_root, &setup_script)
+}
+
+fn packaged_core_payload_hash_for(core_root: &Path, setup_script: &Path) -> Result<String, String> {
+    let core_metadata = fs::symlink_metadata(core_root).map_err(|_| {
         "The packaged Nirmal Core source directory could not be read. Repair or reinstall Nirmal Studio."
             .to_owned()
     })?;
@@ -437,10 +449,9 @@ fn packaged_core_payload_hash(payload_dir: &Path) -> Result<String, String> {
         );
     }
     let mut files = Vec::new();
-    collect_core_payload_files(payload_dir, &core_root, &mut files)?;
+    collect_core_payload_files(core_root, core_root, &mut files)?;
 
-    let setup_script = payload_dir.join("scripts").join("setup_core.ps1");
-    let setup_metadata = fs::symlink_metadata(&setup_script).map_err(|_| {
+    let setup_metadata = fs::symlink_metadata(setup_script).map_err(|_| {
         "The packaged Nirmal Core bootstrap script could not be read. Repair or reinstall Nirmal Studio."
             .to_owned()
     })?;
@@ -450,7 +461,10 @@ fn packaged_core_payload_hash(payload_dir: &Path) -> Result<String, String> {
                 .to_owned(),
         );
     }
-    files.push(("scripts/setup_core.ps1".to_owned(), setup_script));
+    files.push((
+        "scripts/setup_core.ps1".to_owned(),
+        setup_script.to_path_buf(),
+    ));
     files.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
 
     let mut manifest_material = Sha256::new();
@@ -468,7 +482,7 @@ fn packaged_core_payload_hash(payload_dir: &Path) -> Result<String, String> {
 }
 
 fn collect_core_payload_files(
-    payload_dir: &Path,
+    core_root: &Path,
     directory: &Path,
     files: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
@@ -493,17 +507,17 @@ fn collect_core_payload_files(
             );
         }
         if file_type.is_dir() {
-            collect_core_payload_files(payload_dir, &path, files)?;
+            collect_core_payload_files(core_root, &path, files)?;
         } else if file_type.is_file() {
             let relative_path = path
-                .strip_prefix(payload_dir)
+                .strip_prefix(core_root)
                 .map_err(|_| {
                     "A file in the packaged Nirmal Core source payload has an invalid path. Repair or reinstall Nirmal Studio."
                         .to_owned()
                 })?
                 .to_string_lossy()
                 .replace('\\', "/");
-            files.push((relative_path, path));
+            files.push((format!("nirmal-core/{relative_path}"), path));
         } else {
             return Err(
                 "The packaged Nirmal Core source payload contains an unsupported filesystem entry. Repair or reinstall Nirmal Studio."
@@ -543,14 +557,50 @@ fn bootstrap_packaged_core(
     payload_dir: &Path,
     runtime_root: &Path,
     venv: &Path,
+    expected_lock_hash: &str,
+    expected_payload_hash: &str,
+    expected_manifest_hash: &str,
 ) -> Result<(), String> {
-    let setup_script = payload_dir.join("scripts").join("setup_core.ps1");
-    if !setup_script.is_file() {
-        return Err("The packaged Nirmal Core bootstrap script is missing. Repair or reinstall Nirmal Studio.".to_owned());
-    }
     fs::create_dir_all(runtime_root).map_err(|_| {
         "Nirmal Studio could not create its private core-runtime app-data folder.".to_owned()
     })?;
+    let runtime_metadata = fs::symlink_metadata(runtime_root).map_err(|_| {
+        "Nirmal Studio could not inspect its private core-runtime app-data folder.".to_owned()
+    })?;
+    if !runtime_metadata.is_dir() || runtime_metadata.file_type().is_symlink() {
+        return Err(
+            "The private core-runtime app-data path is not a regular directory.".to_owned(),
+        );
+    }
+
+    let staged_core = payload_dir.join("nirmal-core");
+    let build_core = runtime_root.join("build").join("nirmal-core");
+    copy_staged_core_to_build(&staged_core, &build_core)?;
+    let copied_payload_hash = packaged_core_payload_hash_for(
+        &build_core,
+        &payload_dir.join("scripts").join("setup_core.ps1"),
+    )?;
+    if !copied_payload_hash.eq_ignore_ascii_case(expected_payload_hash) {
+        return Err(
+            "The private Nirmal Core build copy failed its SHA-256 integrity check. Repair or reinstall Nirmal Studio."
+                .to_owned(),
+        );
+    }
+
+    // Recheck the immutable source after copying and before uv can execute build
+    // hooks. This also detects a manifest or staged-file change during the copy.
+    verify_packaged_payload(payload_dir, expected_lock_hash, expected_payload_hash)?;
+    let current_manifest_hash =
+        sha256_file(&payload_dir.join("stage-manifest.json")).map_err(|_| {
+            "The packaged core stage manifest could not be read. Repair or reinstall Nirmal Studio."
+                .to_owned()
+        })?;
+    if !current_manifest_hash.eq_ignore_ascii_case(expected_manifest_hash) {
+        return Err(
+            "The packaged core stage manifest changed during bootstrap. Repair or reinstall Nirmal Studio."
+                .to_owned(),
+        );
+    }
 
     let mut uv_command = Command::new("uv");
     uv_command.arg("--version");
@@ -571,47 +621,194 @@ fn bootstrap_packaged_core(
         );
     }
 
-    let mut setup = Command::new("powershell.exe");
-    configure_packaged_environment(&mut setup);
-    setup
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
-        .arg(setup_script)
-        .args(["-Installer", "uv", "-NoEditable", "-VenvDir"])
-        .arg(venv)
-        .arg("-BuildDir")
-        .arg(runtime_root.join("build"))
-        .arg("-RepairBrokenVenv")
+    let mut venv_command = packaged_uv_command(runtime_root, venv, &build_core);
+    venv_command
+        .args(["venv", "--python", "3.12", "--clear"])
+        .arg(venv);
+    run_packaged_uv_step(
+        &mut venv_command,
+        "Nirmal Studio could not create its isolated Python 3.12 environment with uv. Install Python 3.12 x64 or allow uv to obtain it, then restart the app.",
+    )?;
+
+    let mut sync_command = packaged_uv_command(runtime_root, venv, &build_core);
+    sync_command.args(["sync", "--locked", "--no-editable", "--no-dev"]);
+    run_packaged_uv_step(
+        &mut sync_command,
+        "Nirmal Studio could not install the locked Python core dependencies. Check network access and restart; the Kukkiri and Pinokio environments are not used.",
+    )?;
+
+    let python = venv.join("Scripts").join("python.exe");
+    probe_python_isolated(&python, runtime_root, true).map_err(|_| {
+        "The isolated Python 3.12 environment failed its Nirmal Core import check. Repair the runtime and restart Nirmal Studio.".to_owned()
+    })?;
+
+    verify_packaged_payload(payload_dir, expected_lock_hash, expected_payload_hash)?;
+    let current_manifest_hash =
+        sha256_file(&payload_dir.join("stage-manifest.json")).map_err(|_| {
+            "The packaged core stage manifest could not be read. Repair or reinstall Nirmal Studio."
+                .to_owned()
+        })?;
+    if !current_manifest_hash.eq_ignore_ascii_case(expected_manifest_hash) {
+        return Err(
+            "The packaged core stage manifest changed during bootstrap. Repair or reinstall Nirmal Studio."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn packaged_uv_command(runtime_root: &Path, venv: &Path, build_core: &Path) -> Command {
+    let mut command = Command::new("uv");
+    configure_packaged_environment(&mut command);
+    command
+        .current_dir(build_core)
+        .env("UV_PROJECT_ENVIRONMENT", venv)
         .env("UV_CACHE_DIR", runtime_root.join("uv-cache"))
         .env("UV_PYTHON_INSTALL_DIR", runtime_root.join("uv-python"));
-    let result = run_command_with_timeout(&mut setup, BOOTSTRAP_TIMEOUT).map_err(|_| {
-            "Nirmal Studio could not start Windows PowerShell to prepare its isolated Python core runtime.".to_owned()
-        })?;
+    command
+}
+
+#[cfg(windows)]
+fn run_packaged_uv_step(command: &mut Command, failure_message: &str) -> Result<(), String> {
+    let result = run_command_with_timeout(command, BOOTSTRAP_TIMEOUT).map_err(|_| {
+        "Nirmal Studio could not start uv to prepare its isolated Python core runtime.".to_owned()
+    })?;
     if result.timed_out {
-        return Err("Nirmal Studio core setup exceeded 10 minutes. Check network access, then restart Studio to retry.".to_owned());
+        return Err(
+            "Nirmal Studio core setup exceeded 10 minutes. Check network access, then restart Studio to retry."
+                .to_owned(),
+        );
     }
     if !result.status.success() {
-        let output = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
+        return Err(failure_message.to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn copy_staged_core_to_build(source: &Path, destination: &Path) -> Result<(), String> {
+    let source_metadata = fs::symlink_metadata(source).map_err(|_| {
+        "The packaged Nirmal Core source directory could not be inspected. Repair or reinstall Nirmal Studio."
+            .to_owned()
+    })?;
+    if !source_metadata.is_dir() || source_metadata.file_type().is_symlink() {
+        return Err(
+            "The packaged Nirmal Core source directory is not a regular directory. Repair or reinstall Nirmal Studio."
+                .to_owned(),
         );
-        if output.contains("Python 3.12 was not found")
-            || output.contains("unexpected Python version")
-            || output.contains("64-bit Python required")
-        {
-            return Err("Nirmal Studio could not find a usable 64-bit Python 3.12 runtime. Install Python 3.12 x64 or allow uv to obtain it, then restart Nirmal Studio.".to_owned());
+    }
+
+    let destination_parent = destination.parent().ok_or_else(|| {
+        "Nirmal Studio could not resolve its private core build directory.".to_owned()
+    })?;
+    match fs::symlink_metadata(destination_parent) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(
+                "The private Nirmal Core build parent is not a regular directory.".to_owned(),
+            )
         }
-        if output.contains("uv sync failed") {
-            return Err("Nirmal Studio could not install the locked Python core dependencies. Check network access and restart; the Kukkiri and Pinokio environments are not used.".to_owned());
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(destination_parent).map_err(|_| {
+                "Nirmal Studio could not create its private core build directory.".to_owned()
+            })?;
         }
-        return Err("Nirmal Studio could not prepare its isolated Python core runtime with uv. Check that Python 3.12 x64 and uv are available, then restart the app.".to_owned());
+        Err(_) => {
+            return Err(
+                "Nirmal Studio could not inspect its private core build directory.".to_owned(),
+            )
+        }
+    }
+    if let Ok(metadata) = fs::symlink_metadata(destination) {
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(
+                "The private Nirmal Core build path is not a regular directory.".to_owned(),
+            );
+        }
+        reject_symlinks_recursively(destination)?;
+        fs::remove_dir_all(destination).map_err(|_| {
+            "Nirmal Studio could not replace its previous private core build copy.".to_owned()
+        })?;
+    }
+    copy_core_directory_contents(source, destination)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn copy_core_directory_contents(source: &Path, destination: &Path) -> Result<(), String> {
+    let source_metadata = fs::symlink_metadata(source).map_err(|_| {
+        "A file in the packaged Nirmal Core source payload could not be inspected.".to_owned()
+    })?;
+    if source_metadata.file_type().is_symlink() {
+        return Err(
+            "The packaged Nirmal Core source payload contains a symbolic link. Repair or reinstall Nirmal Studio."
+                .to_owned(),
+        );
+    }
+    if source_metadata.is_dir() {
+        fs::create_dir(destination).map_err(|_| {
+            "Nirmal Studio could not create a directory in its private core build copy.".to_owned()
+        })?;
+        let entries = fs::read_dir(source).map_err(|_| {
+            "The packaged Nirmal Core source directory could not be read.".to_owned()
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|_| {
+                "The packaged Nirmal Core source directory could not be read.".to_owned()
+            })?;
+            let source_entry = entry.path();
+            let destination_entry = destination.join(entry.file_name());
+            copy_core_directory_contents(&source_entry, &destination_entry)?;
+        }
+    } else if source_metadata.is_file() {
+        fs::copy(source, destination).map_err(|_| {
+            "Nirmal Studio could not copy a file into its private core build copy.".to_owned()
+        })?;
+        let mut permissions = fs::metadata(destination)
+            .map_err(|_| "The private core build copy could not be inspected.".to_owned())?
+            .permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            fs::set_permissions(destination, permissions).map_err(|_| {
+                "Nirmal Studio could not make its private core build copy writable.".to_owned()
+            })?;
+        }
+    } else {
+        return Err(
+            "The packaged Nirmal Core source payload contains an unsupported filesystem entry. Repair or reinstall Nirmal Studio."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn reject_symlinks_recursively(directory: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(directory).map_err(|_| {
+        "The previous private Nirmal Core build copy could not be inspected.".to_owned()
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|_| {
+            "The previous private Nirmal Core build copy could not be inspected.".to_owned()
+        })?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|_| {
+            "The previous private Nirmal Core build copy could not be inspected.".to_owned()
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(
+                "The previous private Nirmal Core build copy contains a symbolic link.".to_owned(),
+            );
+        }
+        if metadata.is_dir() {
+            reject_symlinks_recursively(&path)?;
+        } else if !metadata.is_file() {
+            return Err(
+                "The previous private Nirmal Core build copy contains an unsupported filesystem entry."
+                    .to_owned(),
+            );
+        }
     }
     Ok(())
 }
@@ -1128,6 +1325,8 @@ mod tests {
         sha256_file, verify_packaged_payload, CoreRuntime, PACKAGED_ENV_DENYLIST,
         PACKAGED_ENV_PREFIX_DENYLIST, WINDOWS_CREATE_NO_WINDOW,
     };
+    #[cfg(windows)]
+    use super::{copy_staged_core_to_build, packaged_uv_command};
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::net::TcpStream;
@@ -1308,6 +1507,104 @@ mod tests {
     #[test]
     fn windows_hidden_process_flag_is_create_no_window() {
         assert_eq!(WINDOWS_CREATE_NO_WINDOW, 0x0800_0000);
+    }
+
+    #[test]
+    fn packaged_launcher_sources_contain_no_hidden_powershell_bootstrap_strings() {
+        let runtime_source = include_str!("core_runtime.rs");
+        let picker_source = include_str!("upscale_picker.rs");
+        let blocked_executable = concat!("power", "shell.exe");
+        let blocked_policy = concat!("Execution", "Policy");
+        for source in [runtime_source, picker_source] {
+            assert!(!source.contains(blocked_executable));
+            assert!(!source.contains(blocked_policy));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_core_copy_leaves_read_only_staged_files_unchanged() {
+        let stage = TestStage::new();
+        let source = stage.0.join("staged/nirmal-core");
+        let destination = stage.0.join("runtime/build/nirmal-core");
+        fs::create_dir_all(source.join("nirmal/api")).expect("create staged core tree");
+        fs::create_dir_all(destination.parent().expect("build destination parent"))
+            .expect("create private build parent");
+        let staged_file = source.join("nirmal/api/server.py");
+        fs::write(&staged_file, b"immutable source fixture\n").expect("write staged file");
+        let mut staged_permissions = fs::metadata(&staged_file)
+            .expect("inspect staged file")
+            .permissions();
+        staged_permissions.set_readonly(true);
+        fs::set_permissions(&staged_file, staged_permissions).expect("mark staged file read-only");
+
+        copy_staged_core_to_build(&source, &destination).expect("copy staged core natively");
+
+        let copied_file = destination.join("nirmal/api/server.py");
+        assert_eq!(
+            fs::read(&staged_file).expect("read staged file"),
+            b"immutable source fixture\n"
+        );
+        assert!(
+            fs::metadata(&staged_file)
+                .expect("inspect staged file after copy")
+                .permissions()
+                .readonly(),
+            "native copy changed the staged file's read-only flag"
+        );
+        assert_eq!(
+            fs::read(&copied_file).expect("read copied file"),
+            b"immutable source fixture\n"
+        );
+        assert!(
+            !fs::metadata(&copied_file)
+                .expect("inspect copied file")
+                .permissions()
+                .readonly(),
+            "private build copy should be writable even when the stage is read-only"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn packaged_uv_command_has_isolated_runtime_paths() {
+        let stage = TestStage::new();
+        let runtime_root = stage.0.join("runtime");
+        let venv = runtime_root.join(".venv");
+        let build_core = runtime_root.join("build/nirmal-core");
+        let command = packaged_uv_command(&runtime_root, &venv, &build_core);
+        let args: Vec<_> = command.get_args().collect();
+        let variables: Vec<_> = command
+            .get_envs()
+            .filter_map(|(name, value)| value.map(|value| (name, value)))
+            .collect();
+        let uv_cache = runtime_root.join("uv-cache");
+        let uv_python = runtime_root.join("uv-python");
+        assert!(args.is_empty());
+        assert_eq!(command.get_current_dir(), Some(build_core.as_path()));
+        for (name, expected) in [
+            ("UV_PROJECT_ENVIRONMENT", venv.as_os_str()),
+            ("UV_CACHE_DIR", uv_cache.as_os_str()),
+            ("UV_PYTHON_INSTALL_DIR", uv_python.as_os_str()),
+        ] {
+            assert!(
+                variables.iter().any(|(actual_name, value)| {
+                    *actual_name == OsStr::new(name) && *value == expected
+                }),
+                "missing isolated uv environment variable {name}"
+            );
+        }
+        assert!(variables.iter().any(|(name, value)| {
+            *name == OsStr::new("UV_NO_CONFIG") && *value == OsStr::new("1")
+        }));
+    }
+
+    #[test]
+    fn packaged_uv_bootstrap_uses_job_managed_timeout_cleanup() {
+        let source = include_str!("core_runtime.rs");
+        assert!(source.contains("run_command_with_timeout(command, BOOTSTRAP_TIMEOUT)"));
+        assert!(source.contains("spawn_in_windows_job(command, WINDOWS_CREATE_NO_WINDOW)"));
+        assert!(source.contains("TerminateJobObject(self.0, 1)"));
     }
 
     #[test]
