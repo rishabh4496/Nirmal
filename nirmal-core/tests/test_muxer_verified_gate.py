@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import os
 import shutil
 import subprocess
 import threading
@@ -450,6 +451,47 @@ def test_cancel_before_start_returns_cancelled_without_output(tmp_path: Path) ->
     result = _gate_run(tmp_path, indices=[2, 3], verification=_passing(2, 2), cancel_event=cancel_event)
 
     assert result.status is FrameMuxStatus.CANCELLED
+    assert result.video_reencoded is False
+    assert result.total_video_frames == 0
+    assert not (tmp_path / "out.mkv").exists()
+
+
+def test_pre_cancel_skips_source_hashing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _av()
+    cancel_event = threading.Event()
+    cancel_event.set()
+
+    def unexpected_hash(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("a pre-cancelled assembly must not read/hash the source")
+
+    monkeypatch.setattr(gate, "_file_sha256", unexpected_hash)
+    result = _gate_run(
+        tmp_path,
+        indices=[2, 3],
+        verification=_passing(2, 2),
+        cancel_event=cancel_event,
+    )
+
+    assert result.status is FrameMuxStatus.CANCELLED
+    assert result.video_reencoded is False
+    assert result.total_video_frames == 0
+    assert not (tmp_path / "out.mkv").exists()
+
+
+def test_unavailable_source_is_reported_as_typed_gate_error(tmp_path: Path) -> None:
+    missing_digest = hashlib.sha256(b"missing").hexdigest()
+    with _store([2, 3]) as store:
+        with pytest.raises(VerifiedAssemblyRejectedError) as exc_info:
+            assemble_verified_output(
+                tmp_path / "missing.mkv",
+                tmp_path / "out.mkv",
+                store,
+                dataclasses.replace(_passing(2, 2), source_sha256=missing_digest),
+                source_sha256=missing_digest,
+                config=FrameMuxConfig(codec_options=FAST_CODEC),
+            )
+
+    assert exc_info.value.code == "verification_source_unavailable"
     assert not (tmp_path / "out.mkv").exists()
 
 
@@ -517,3 +559,124 @@ def test_audio_and_subtitle_options_are_passed_through(
     assert result.subtitle_streams_copied == expected_subtitles
     assert result.video_reencoded is True
     assert result.clean_passthrough_packet_copied is False
+
+
+def test_cancel_arriving_during_source_identity_check_prevents_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _av()
+    cancel_event = threading.Event()
+    original_hash = gate._file_sha256
+    calls = 0
+
+    def hash_then_cancel(path: Path, *, cancel_check=None) -> str:
+        nonlocal calls
+        calls += 1
+        digest = original_hash(path, cancel_check=cancel_check)
+        if calls == 2:
+            cancel_event.set()
+        return digest
+
+    monkeypatch.setattr(gate, "_file_sha256", hash_then_cancel)
+    result = _gate_run(
+        tmp_path,
+        indices=[2, 3],
+        verification=_passing(2, 2),
+        cancel_event=cancel_event,
+    )
+
+    assert calls == 2
+    assert result.status is FrameMuxStatus.CANCELLED
+    assert not (tmp_path / "out.mkv").exists()
+    assert not list(tmp_path.glob(".*.partial.mkv"))
+
+
+def test_failed_source_recheck_preserves_existing_overwrite_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _av()
+    output = tmp_path / "out.mkv"
+    output.write_bytes(b"existing output must survive")
+    original_hash = gate._file_sha256
+    calls = 0
+
+    def mismatch_second_hash(path: Path, *, cancel_check=None) -> str:
+        nonlocal calls
+        calls += 1
+        digest = original_hash(path, cancel_check=cancel_check)
+        return "0" * 64 if calls == 2 else digest
+
+    monkeypatch.setattr(gate, "_file_sha256", mismatch_second_hash)
+    with pytest.raises(VerifiedAssemblyRejectedError, match="changed during Stage 4"):
+        _gate_run(
+            tmp_path,
+            indices=[2, 3],
+            verification=_passing(2, 2),
+            output=output,
+            config=FrameMuxConfig(codec_options=FAST_CODEC, overwrite=True),
+        )
+
+    assert calls == 2
+    assert output.read_bytes() == b"existing output must survive"
+    assert not list(tmp_path.glob(".*.partial.mkv"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows share flags provide the production source lock")
+def test_real_mux_holds_source_against_writes_until_publish(tmp_path: Path) -> None:
+    _av()
+    source = tmp_path / "source.mkv"
+    _write_source(source)
+    original_bytes = source.read_bytes()
+    source_digest = hashlib.sha256(original_bytes).hexdigest()
+    output = tmp_path / "out.mkv"
+    blocked_write_attempts: list[bool] = []
+
+    def try_mutating_source(total: int, _replaced: int) -> None:
+        if total != 1:
+            return
+        with pytest.raises(PermissionError):
+            source.write_bytes(b"unverified replacement bytes")
+        blocked_write_attempts.append(True)
+
+    with _store([2, 3]) as store:
+        result = assemble_verified_output(
+            source,
+            output,
+            store,
+            dataclasses.replace(_passing(2, 2), source_sha256=source_digest),
+            source_sha256=source_digest,
+            config=FrameMuxConfig(codec_options=FAST_CODEC),
+            progress_callback=try_mutating_source,
+        )
+
+    assert blocked_write_attempts == [True]
+    assert result.status is FrameMuxStatus.COMPLETED
+    assert source.read_bytes() == original_bytes
+    assert output.exists()
+    assert len(_decoded_means(output)) == 6
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows share flags provide the production source lock")
+def test_preexisting_writer_causes_source_lock_to_fail_closed(tmp_path: Path) -> None:
+    _av()
+    source = tmp_path / "source.mkv"
+    _write_source(source)
+    source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    output = tmp_path / "out.mkv"
+
+    with source.open("r+b"):
+        with _store([2, 3]) as store:
+            with pytest.raises(VerifiedAssemblyRejectedError) as exc_info:
+                assemble_verified_output(
+                    source,
+                    output,
+                    store,
+                    dataclasses.replace(_passing(2, 2), source_sha256=source_digest),
+                    source_sha256=source_digest,
+                    config=FrameMuxConfig(codec_options=FAST_CODEC),
+                )
+
+    assert exc_info.value.code == "verification_source_unavailable"
+    assert not output.exists()
