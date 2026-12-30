@@ -11,20 +11,34 @@ export type SubtitleMode =
   | 'restore_only_and_subtitle'
   | 'upscale_only_and_subtitle'
   | 'restore_then_upscale_and_subtitle';
-export type SubtitleCheckpoint = 'faster-whisper-small';
+export const SUPPORTED_SUBTITLE_CHECKPOINTS = [
+  'faster-whisper-tiny',
+  'faster-whisper-base',
+  'faster-whisper-small',
+  'faster-whisper-medium',
+  'faster-whisper-large-v3-turbo',
+] as const;
+export type SubtitleCheckpoint = typeof SUPPORTED_SUBTITLE_CHECKPOINTS[number];
 export type SubtitleDevice = 'auto' | 'cuda' | 'cpu';
-export type SubtitleSourceLanguage = 'auto';
+export type SubtitleSourceLanguage = string;
 export type SubtitleOutputLanguage = 'en';
 export type SubtitleSettings = {
   checkpoint: SubtitleCheckpoint;
   device: SubtitleDevice;
+  vad_filter?: boolean;
+  source_language?: string;
+  task?: 'transcribe' | 'translate';
+  sidecar_srt?: boolean;
 };
 export type SubtitleWorkflowSettings = {
-  source_language: SubtitleSourceLanguage;
+  source_language?: SubtitleSourceLanguage;
   output_language: SubtitleOutputLanguage;
   skip_if_subtitles_exist: boolean;
   checkpoint: SubtitleCheckpoint;
   device: SubtitleDevice;
+  vad_filter?: boolean;
+  task?: 'transcribe' | 'translate';
+  sidecar_srt?: boolean;
 };
 export type UpscaleFamily = 'fast' | 'temporal' | 'generative';
 export type QualityPreset = 'fast' | 'balanced' | 'detail';
@@ -64,6 +78,7 @@ export type UpscaleSettings = {
   tile_size: number | null;
   tile_overlap: number | null;
   segmentation: SegmentationSettings;
+  precision?: 'auto' | 'fp16' | 'fp32';
 };
 
 export type OutputSettings = {
@@ -74,6 +89,7 @@ export type OutputSettings = {
   quality: OutputQuality;
   overwrite: OverwritePolicy;
   color_policy: ColorPolicy;
+  encoder_preference?: 'auto' | 'nvenc' | 'cpu';
 };
 
 export type ApiV2Error = {
@@ -365,12 +381,12 @@ export const PRESET_FAMILY_MAP: Record<QualityPreset, UpscaleFamily> = {
 
 export function createDefaultUpscaleSettings(): UpscaleSettings {
   return {
-    family: 'temporal',
-    model_id: 'auto',
+    family: 'fast',
+    model_id: 'fast.span',
     quality_preset: 'balanced',
-    scale: { kind: 'factor', value: 2.0 },
+    scale: { kind: 'factor', value: 4.0 },
     target_policy: 'preserve_aspect',
-    temporal_stability: 'native',
+    temporal_stability: 'off',
     detail_synthesis: 'balanced',
     device_policy: 'auto',
     device_ids: [],
@@ -382,6 +398,7 @@ export function createDefaultUpscaleSettings(): UpscaleSettings {
       hard_cut_snap_tolerance_seconds: 30,
       keep_parts: true,
     },
+    precision: 'auto',
   };
 }
 
@@ -411,5 +428,6 @@ export function createDefaultOutputSettings(): OutputSettings {
     quality: 'same_as_source',
     overwrite: 'reject',
     color_policy: 'sdr_bt709_only',
+    encoder_preference: 'auto',
   };
 }

@@ -157,6 +157,9 @@ export function buildPreviewFrameBody(request: PreviewFrameRequest): Record<stri
     restoration_model_id: restorationModelId,
     upscale_model_id: upscaleModelId,
     max_preview_edge: 1280,
+    ...(request.upscale.enabled && [1.5, 2.0, 4.0].includes(request.upscale.scaleFactor)
+      ? { scale_factor: request.upscale.scaleFactor }
+      : {}),
   }
 }
 

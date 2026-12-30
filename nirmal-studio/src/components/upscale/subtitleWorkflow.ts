@@ -5,8 +5,7 @@
  * Truthfulness rules:
  * - Never mark subtitle generation, language detection, existing-subtitle
  *   inspection, or processing workers ready without an explicit backend probe.
- * - Never emit unaccepted wire keys inside `request.subtitle`; NIR-014 defines
- *   `SubtitleSettings` with `extra="forbid"` containing only `checkpoint` and `device`.
+ * - Emit only wire keys explicitly supported by the API v2 subtitle settings.
  * - Every API v2 mode is requestable only after live health, pipeline, model,
  *   and subtitle readiness checks prove the components required by that mode.
  */
@@ -17,6 +16,7 @@ import {
   type ModelDescriptorV2,
   type RestorationSettingsSubset,
 } from '../../lib/upscaleApiV2.ts';
+import { SUPPORTED_SUBTITLE_CHECKPOINTS } from './types.ts';
 import type {
   BackendAvailability,
   OutputContainer,
@@ -113,7 +113,7 @@ export interface BatchQueueModeSummary {
   includesSubtitles: boolean;
   includesRestoration: boolean;
   includesUpscale: boolean;
-  sourceLanguage: 'auto' | null;
+  sourceLanguage: string | null;
   outputLanguage: 'en' | null;
   skipIfSubtitlesExist: boolean | null;
   outputContainer: OutputContainer;
@@ -130,6 +130,7 @@ export interface ModeRequestDraft {
   queueSettings: BatchQueueModeSummary;
 }
 
+// Keep the current selector default stable; validation and wire serialization accept all pinned IDs.
 export const SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = [NIR013_PINNED_CHECKPOINT] as const;
 const SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu'];
 
@@ -160,18 +161,24 @@ export function modeNeedsUpscale(mode: UpscaleMode): boolean {
 }
 
 export function isValidSubtitleCheckpoint(value: unknown): value is SubtitleCheckpoint {
-  return typeof value === 'string' && (SUBTITLE_CHECKPOINTS as readonly string[]).includes(value);
+  return typeof value === 'string' && (SUPPORTED_SUBTITLE_CHECKPOINTS as readonly string[]).includes(value);
 }
 
 export function isValidSubtitleDevice(value: unknown): value is SubtitleDevice {
   return typeof value === 'string' && (SUBTITLE_DEVICES as readonly string[]).includes(value);
 }
 
-/** Extract only the wire fields accepted by NIR-014 `SubtitleSettings`. */
+/** Extract only the supported wire fields from the subtitle workflow draft. */
 export function toSubtitleWireSettings(settings: SubtitleWorkflowSettings): SubtitleSettings {
   return {
     checkpoint: settings.checkpoint,
     device: settings.device,
+    ...(settings.vad_filter === undefined ? {} : { vad_filter: settings.vad_filter }),
+    ...(settings.source_language === undefined || settings.source_language === 'auto'
+      ? {}
+      : { source_language: settings.source_language }),
+    ...(settings.task === undefined ? {} : { task: settings.task }),
+    ...(settings.sidecar_srt === undefined ? {} : { sidecar_srt: settings.sidecar_srt }),
   };
 }
 
@@ -227,7 +234,7 @@ export function buildBatchQueueModeSummary(
     includesSubtitles,
     includesRestoration: modeNeedsRestoration(mode),
     includesUpscale: modeNeedsUpscale(mode),
-    sourceLanguage: includesSubtitles ? subtitleWorkflow.source_language : null,
+    sourceLanguage: includesSubtitles ? subtitleWorkflow.source_language ?? 'auto' : null,
     outputLanguage: includesSubtitles ? subtitleWorkflow.output_language : null,
     skipIfSubtitlesExist: includesSubtitles ? subtitleWorkflow.skip_if_subtitles_exist : null,
     outputContainer,
@@ -313,9 +320,14 @@ function modelCheck(models: ModelsProbe, settings: UpscaleSettings): PreflightCh
   if (models.kind === 'failed') {
     return { ...base, status: 'blocked', detail: `Model registry unavailable: ${models.message}` };
   }
-  // The client rejects model_id "auto" at submission, so a concrete selectable model must be chosen.
   if (settings.model_id === 'auto') {
-    return { ...base, status: 'blocked', detail: 'Choose a specific model. "auto" is not accepted for submission.' };
+    if (settings.family !== 'fast') {
+      return { ...base, status: 'blocked', detail: 'Automatic model selection is limited to the fast family.' };
+    }
+    const model = models.models.find((candidate) => candidate.family === 'fast' && candidate.selectable);
+    return model
+      ? { ...base, status: 'ready', detail: `auto resolves to selectable fast model ${model.display_name || model.model_id}.` }
+      : { ...base, status: 'blocked', detail: 'No selectable fast.* model is ready for automatic model selection.' };
   }
   const model = models.models.find((candidate) => candidate.model_id === settings.model_id);
   if (!model) {
@@ -329,6 +341,47 @@ function modelCheck(models: ModelsProbe, settings: UpscaleSettings): PreflightCh
     return { ...base, status: 'blocked', detail: `${name} is not selectable (verification: ${model.verification_state}).` };
   }
   return { ...base, status: 'ready', detail: `${name} is selectable.` };
+}
+
+function restorationModelCheck(
+  settings: RestorationSettingsSubset,
+  mode: UpscaleMode,
+  capabilities: CapabilitiesProbe | undefined,
+): PreflightCheck {
+  const base = { id: 'restoration-model-selection', label: 'Selected restoration model' };
+  if (!capabilities || capabilities.state === 'pending') {
+    return { ...base, status: 'pending', detail: `Waiting for live readiness for ${settings.model_id}.` };
+  }
+  if (capabilities.state === 'failed') {
+    return { ...base, status: 'blocked', detail: `Readiness for ${settings.model_id} is unavailable: ${capabilities.message}` };
+  }
+  const readyRestorationModels = capabilities.value.pipeline.modes?.[mode]?.restoration_models_ready;
+  if (readyRestorationModels !== undefined) {
+    return readyRestorationModels.includes(settings.model_id)
+      ? { ...base, status: 'ready', detail: `${settings.model_id} is listed as ready for ${mode}.` }
+      : { ...base, status: 'blocked', detail: `${settings.model_id} is not listed among the restoration models ready for ${mode}.` };
+  }
+  const components = capabilities.value.pipeline.components;
+  const component = components[settings.model_id]
+    ?? components.restore
+    ?? components.restoration
+    ?? components.demosaic;
+  if (component) {
+    const reason = component.reason ? ` ${component.reason}` : '';
+    const reasonCode = component.reason_code ? ` (${component.reason_code})` : '';
+    return {
+      ...base,
+      status: 'blocked',
+      detail: component.ready && component.v2_bound
+        ? `The restore component is ready, but the core did not identify ${settings.model_id} as ready for ${mode}.`
+        : `${settings.model_id} is not ready or not bound to the API v2 executor${reasonCode}.${reason}`.trim(),
+    };
+  }
+  return {
+    ...base,
+    status: 'blocked',
+    detail: `${settings.model_id} readiness is unverified because the core did not report model-specific restoration readiness for ${mode}.`,
+  };
 }
 
 export function subtitleReadinessChecks(
@@ -417,7 +470,7 @@ export function subtitleReadinessChecks(
   const checkpointSupported = isValidSubtitleCheckpoint(subtitleWorkflow.checkpoint);
   if (!checkpointSupported) {
     engineStatus = 'blocked';
-    engineDetail = `Unsupported checkpoint ${String(subtitleWorkflow.checkpoint)} (backend rejects non-${NIR013_PINNED_CHECKPOINT} values as unknown_checkpoint).`;
+    engineDetail = `Unsupported checkpoint ${String(subtitleWorkflow.checkpoint)} (unknown_checkpoint; supported checkpoints: ${SUPPORTED_SUBTITLE_CHECKPOINTS.join(', ')}).`;
   }
   const sourceCheck: PreflightCheck = health.kind === 'valid'
     ? {
@@ -515,10 +568,12 @@ export function buildApiV2Readiness(
     device: 'auto',
   },
   capabilities?: CapabilitiesProbe,
+  restorationSettings: RestorationSettingsSubset = DEFAULT_RESTORATION_SETTINGS_V2,
 ): ApiV2Readiness {
   const route = routeCheck(health);
   const pipelineCheck = pipelineReadinessCheck(capabilities);
-  const restoration = restorationSettingsCheck(mode, DEFAULT_RESTORATION_SETTINGS_V2);
+  const restoration = restorationSettingsCheck(mode, restorationSettings);
+  const restorationModel = modeNeedsRestoration(mode) ? restorationModelCheck(restorationSettings, mode, capabilities) : null;
   const needsUpscaleModel = modeNeedsUpscale(mode);
   const subtitleChecks = isSubtitleMode(mode)
     ? subtitleReadinessChecks(mode, health, subtitleWorkflow, capabilities)
@@ -529,6 +584,7 @@ export function buildApiV2Readiness(
     pipelineCheck,
     ...(needsUpscaleModel ? [modelCheck(models, settings)] : []),
     ...(restoration ? [restoration] : []),
+    ...(restorationModel ? [restorationModel] : []),
     ...subtitleChecks,
   ];
   const ready = checks.every((check) => check.status === 'ready');

@@ -20,11 +20,22 @@ export type UpscaleMode =
   | 'upscale_only_and_subtitle'
   | 'restore_then_upscale_and_subtitle'
 export const SUBTITLE_CHECKPOINT = 'faster-whisper-small' as const
-export type SubtitleCheckpoint = typeof SUBTITLE_CHECKPOINT
+export const SUPPORTED_SUBTITLE_CHECKPOINTS = [
+  'faster-whisper-tiny',
+  'faster-whisper-base',
+  'faster-whisper-small',
+  'faster-whisper-medium',
+  'faster-whisper-large-v3-turbo',
+] as const
+export type SubtitleCheckpoint = typeof SUPPORTED_SUBTITLE_CHECKPOINTS[number]
 export type SubtitleDevice = 'auto' | 'cuda' | 'cpu'
 export interface SubtitleSettings {
   checkpoint: SubtitleCheckpoint
   device: SubtitleDevice
+  vad_filter?: boolean
+  source_language?: string
+  task?: 'transcribe' | 'translate'
+  sidecar_srt?: boolean
 }
 export type UpscaleFamily = 'fast' | 'temporal' | 'generative'
 export type QualityPreset = 'fast' | 'balanced' | 'detail'
@@ -74,6 +85,7 @@ export interface UpscaleSettings {
   tile_size: number | null
   tile_overlap: number | null
   segmentation: SegmentationSettings
+  precision?: 'auto' | 'fp16' | 'fp32'
 }
 
 export interface SerializedUpscaleSettings extends Omit<UpscaleSettings, 'segmentation'> {
@@ -88,6 +100,7 @@ export interface OutputSettings {
   quality: OutputQuality
   overwrite: OverwritePolicy
   color_policy: ColorPolicy
+  encoder_preference?: 'auto' | 'nvenc' | 'cpu'
 }
 
 /** Restoration-only subset accepted by the v2 request models. */
@@ -103,10 +116,10 @@ export interface RestorationSettingsSubset {
   protect_faces: boolean
   restore_even_if_uncensored: boolean
   rescue_mode: 'auto_guided' | 'direct_diffusion' | 'two_stage'
-  ltx_strength: number | null
-  ltx_window_frames: number | null
-  ltx_overlap_frames: number | null
-  tail_reflect_pad_frames: number | null
+  ltx_strength?: number | null
+  ltx_window_frames?: number | null
+  ltx_overlap_frames?: number | null
+  tail_reflect_pad_frames?: number | null
   full_frame: boolean
   lora_paths: string[]
   quantization: 'auto' | 'fp8' | 'int8' | 'nf4' | 'none'
@@ -121,6 +134,7 @@ export interface RestorationSettingsSubset {
   gpu_memory_cap_percent: number
   ram_cap_bytes: number | null
   gpu_time_cap_seconds: number | null
+  non_commercial_accepted?: boolean
 }
 
 /** Conservative API v2 defaults matching nirmal-core models_v2.RestorationSettings. */
@@ -376,12 +390,19 @@ export interface PipelineComponentCapabilityV2 {
   reason: string | null
 }
 
+export interface PipelineModeCapabilityV2 {
+  available: boolean
+  blocking_components: string[]
+  restoration_models_ready?: string[]
+}
+
 export interface PipelineCapabilityV2 {
   available: boolean
   reason_code: string | null
   reason: string | null
   components: Record<string, PipelineComponentCapabilityV2>
   blocking_components: string[]
+  modes?: Record<string, PipelineModeCapabilityV2>
 }
 
 export interface CapabilitiesV2Response {
@@ -791,7 +812,7 @@ const VALID_MODES: readonly UpscaleMode[] = [
   'upscale_only_and_subtitle',
   'restore_then_upscale_and_subtitle',
 ]
-const VALID_SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = [SUBTITLE_CHECKPOINT]
+const VALID_SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = SUPPORTED_SUBTITLE_CHECKPOINTS
 const VALID_SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu']
 const VALID_BATCH_ITEM_STATES: readonly BatchItemState[] = [
   'queued',
@@ -855,9 +876,7 @@ export function validateUpscaleSettings(settings: UpscaleSettings): ApiV2Error[]
   if (!VALID_FAMILIES.includes(settings.family)) errors.push(validationError('family', 'family is not supported.'))
   if (typeof settings.model_id !== 'string' || settings.model_id.trim() === '') {
     errors.push(validationError('model_id', 'model_id must be a non-empty string.'))
-  } else if (settings.model_id === 'auto') {
-    errors.push(validationError('model_id', 'model_id "auto" requires explicit selection from selectable models.'))
-  } else if (!MODEL_ID_RE.test(settings.model_id)) {
+  } else if (settings.model_id !== 'auto' && !MODEL_ID_RE.test(settings.model_id)) {
     errors.push(validationError('model_id', 'model_id must be a registered-style lowercase identifier.'))
   }
   if (!VALID_PRESETS.includes(settings.quality_preset)) errors.push(validationError('quality_preset', 'quality_preset is not supported.'))
@@ -873,6 +892,9 @@ export function validateUpscaleSettings(settings: UpscaleSettings): ApiV2Error[]
   if (!VALID_TARGET_POLICIES.includes(settings.target_policy)) errors.push(validationError('target_policy', 'target_policy is not supported.'))
   if (!VALID_TEMPORAL.includes(settings.temporal_stability)) errors.push(validationError('temporal_stability', 'temporal_stability is not supported.'))
   if (!VALID_DETAIL.includes(settings.detail_synthesis)) errors.push(validationError('detail_synthesis', 'detail_synthesis is not supported.'))
+  if (settings.precision !== undefined && !['auto', 'fp16', 'fp32'].includes(settings.precision)) {
+    errors.push(validationError('precision', 'precision must be auto, fp16, or fp32.'))
+  }
   errors.push(...validateDevicePolicy(settings.device_policy, settings.device_ids, ''))
   if (!bothNullOrPositiveIntegers(settings.tile_size, settings.tile_overlap)) {
     errors.push(validationError('tile_size', 'tile_size and tile_overlap must both be null or both positive integers.'))
@@ -892,6 +914,9 @@ export function validateOutputSettings(settings: OutputSettings): ApiV2Error[] {
   if (!VALID_QUALITIES.includes(settings.quality)) errors.push(validationError('output.quality', 'quality is not supported.'))
   if (!VALID_OVERWRITE.includes(settings.overwrite)) errors.push(validationError('output.overwrite', 'overwrite is not supported.'))
   if (settings.color_policy !== 'sdr_bt709_only') errors.push(validationError('output.color_policy', 'color_policy must be sdr_bt709_only.'))
+  if (settings.encoder_preference !== undefined && !['auto', 'nvenc', 'cpu'].includes(settings.encoder_preference)) {
+    errors.push(validationError('output.encoder_preference', 'encoder_preference must be auto, nvenc, or cpu.'))
+  }
   return errors
 }
 
@@ -968,6 +993,7 @@ export function serializeUpscaleSettings(settings: UpscaleSettings): SerializedU
     tile_size: settings.tile_size,
     tile_overlap: settings.tile_overlap,
     segmentation: serializeSegmentationSettings(settings.segmentation),
+    ...(settings.precision === undefined ? {} : { precision: settings.precision }),
   }
 }
 
@@ -980,6 +1006,7 @@ export function serializeOutputSettings(settings: OutputSettings): OutputSetting
     quality: settings.quality,
     overwrite: settings.overwrite,
     color_policy: settings.color_policy,
+    ...(settings.encoder_preference === undefined ? {} : { encoder_preference: settings.encoder_preference }),
   }
 }
 
@@ -996,10 +1023,10 @@ export function serializeRestorationSettings(settings: RestorationSettingsSubset
     protect_faces: settings.protect_faces,
     restore_even_if_uncensored: settings.restore_even_if_uncensored,
     rescue_mode: settings.rescue_mode,
-    ltx_strength: settings.ltx_strength,
-    ltx_window_frames: settings.ltx_window_frames,
-    ltx_overlap_frames: settings.ltx_overlap_frames,
-    tail_reflect_pad_frames: settings.tail_reflect_pad_frames,
+    ...(settings.ltx_strength == null ? {} : { ltx_strength: settings.ltx_strength }),
+    ...(settings.ltx_window_frames == null ? {} : { ltx_window_frames: settings.ltx_window_frames }),
+    ...(settings.ltx_overlap_frames == null ? {} : { ltx_overlap_frames: settings.ltx_overlap_frames }),
+    ...(settings.tail_reflect_pad_frames == null ? {} : { tail_reflect_pad_frames: settings.tail_reflect_pad_frames }),
     full_frame: settings.full_frame,
     lora_paths: [...settings.lora_paths],
     quantization: settings.quantization,
@@ -1014,6 +1041,7 @@ export function serializeRestorationSettings(settings: RestorationSettingsSubset
     gpu_memory_cap_percent: settings.gpu_memory_cap_percent,
     ram_cap_bytes: settings.ram_cap_bytes,
     gpu_time_cap_seconds: settings.gpu_time_cap_seconds,
+    ...(settings.non_commercial_accepted === undefined ? {} : { non_commercial_accepted: settings.non_commercial_accepted }),
   }
 }
 
@@ -1021,6 +1049,10 @@ export function serializeSubtitleSettings(settings: SubtitleSettings): SubtitleS
   return {
     checkpoint: settings.checkpoint,
     device: settings.device,
+    ...(settings.vad_filter === undefined ? {} : { vad_filter: settings.vad_filter }),
+    ...(settings.source_language === undefined ? {} : { source_language: settings.source_language }),
+    ...(settings.task === undefined ? {} : { task: settings.task }),
+    ...(settings.sidecar_srt === undefined ? {} : { sidecar_srt: settings.sidecar_srt }),
   }
 }
 
@@ -1211,6 +1243,28 @@ export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Res
     const blockingComponents = rawPipeline.blocking_components === undefined
       ? []
       : parseStrings(rawPipeline.blocking_components, 'capabilities.pipeline.blocking_components')
+    let modes: Record<string, PipelineModeCapabilityV2> | undefined
+    if (rawPipeline.modes !== undefined) {
+      if (!isRecord(rawPipeline.modes)) throw new Error('capabilities.pipeline.modes must be an object when provided.')
+      modes = {}
+      for (const [name, rawMode] of Object.entries(rawPipeline.modes)) {
+        const field = `capabilities.pipeline.modes.${name}`
+        if (!isRecord(rawMode) || typeof rawMode.available !== 'boolean') {
+          throw new Error(`${field} must include an available boolean.`)
+        }
+        const modeBlocking = rawMode.blocking_components === undefined
+          ? []
+          : parseStrings(rawMode.blocking_components, `${field}.blocking_components`)
+        const restorationModelsReady = rawMode.restoration_models_ready === undefined
+          ? undefined
+          : parseStrings(rawMode.restoration_models_ready, `${field}.restoration_models_ready`)
+        modes[name] = {
+          available: rawMode.available,
+          blocking_components: modeBlocking,
+          ...(restorationModelsReady === undefined ? {} : { restoration_models_ready: restorationModelsReady }),
+        }
+      }
+    }
     const pipelineAvailabilityUnreported = rawPipeline.available === undefined
     pipeline = {
       available: pipelineAvailable,
@@ -1218,6 +1272,7 @@ export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Res
       reason: (rawPipeline.reason ?? (pipelineAvailabilityUnreported ? 'Capabilities response did not include pipeline.available.' : null)) as string | null,
       components,
       blocking_components: blockingComponents,
+      ...(modes === undefined ? {} : { modes }),
     }
   }
   return {
@@ -1990,16 +2045,30 @@ function validateSubtitleSettings(settings: SubtitleSettings | null, required: b
   }
   if (!isRecord(settings)) return [validationError('subtitle', 'subtitle must be an object or null.')]
   const errors: ApiV2Error[] = []
+  const allowedKeys = new Set(['checkpoint', 'device', 'vad_filter', 'source_language', 'task', 'sidecar_srt'])
   for (const key of Object.keys(settings)) {
-    if (key !== 'checkpoint' && key !== 'device') {
+    if (!allowedKeys.has(key)) {
       errors.push(validationError(`subtitle.${key}`, 'field is not accepted by NIR-014 SubtitleSettings.'))
     }
   }
   if (!VALID_SUBTITLE_CHECKPOINTS.includes(settings.checkpoint)) {
-    errors.push(validationError('subtitle.checkpoint', `checkpoint must be ${SUBTITLE_CHECKPOINT} (other checkpoints are rejected by the backend as unknown_checkpoint).`))
+    errors.push(validationError('subtitle.checkpoint', `checkpoint must be one of ${VALID_SUBTITLE_CHECKPOINTS.join(', ')} (unknown checkpoints are rejected as unknown_checkpoint).`))
   }
   if (!VALID_SUBTITLE_DEVICES.includes(settings.device)) {
     errors.push(validationError('subtitle.device', 'device must be auto, cuda, or cpu.'))
+  }
+  if (settings.vad_filter !== undefined && typeof settings.vad_filter !== 'boolean') {
+    errors.push(validationError('subtitle.vad_filter', 'vad_filter must be a boolean when provided.'))
+  }
+  if (settings.source_language !== undefined
+    && (typeof settings.source_language !== 'string' || settings.source_language.trim().length === 0)) {
+    errors.push(validationError('subtitle.source_language', 'source_language must be a non-empty string when provided.'))
+  }
+  if (settings.task !== undefined && settings.task !== 'transcribe' && settings.task !== 'translate') {
+    errors.push(validationError('subtitle.task', 'task must be transcribe or translate when provided.'))
+  }
+  if (settings.sidecar_srt !== undefined && typeof settings.sidecar_srt !== 'boolean') {
+    errors.push(validationError('subtitle.sidecar_srt', 'sidecar_srt must be a boolean when provided.'))
   }
   return errors
 }
@@ -2013,7 +2082,7 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
     'restore_even_if_uncensored', 'rescue_mode', 'ltx_strength', 'ltx_window_frames',
     'ltx_overlap_frames', 'tail_reflect_pad_frames', 'full_frame', 'lora_paths', 'quantization',
     'tea_cache', 'verification', 'device_policy', 'device_ids', 'gpu_memory_cap_percent',
-    'ram_cap_bytes', 'gpu_time_cap_seconds',
+    'ram_cap_bytes', 'gpu_time_cap_seconds', 'non_commercial_accepted',
   ])
   for (const key of Object.keys(settings)) {
     if (!allowedKeys.has(key)) errors.push(validationError(`restoration_settings.${key}`, 'field is not accepted by API v2 RestorationSettings.'))
@@ -2046,16 +2115,19 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
   if (!['auto_guided', 'direct_diffusion', 'two_stage'].includes(settings.rescue_mode)) {
     errors.push(validationError('restoration_settings.rescue_mode', 'rescue_mode is not supported.'))
   }
-  if (settings.ltx_strength !== null && !finiteNumber(settings.ltx_strength, 0.5, 1.4)) {
+  if (settings.ltx_strength !== null && settings.ltx_strength !== undefined && !finiteNumber(settings.ltx_strength, 0.5, 1.4)) {
     errors.push(validationError('restoration_settings.ltx_strength', 'ltx_strength must be null or a finite number from 0.5 to 1.4.'))
   }
   for (const field of ['ltx_window_frames', 'ltx_overlap_frames'] as const) {
-    if (settings[field] !== null && !integer(settings[field], 1, null)) {
+    if (settings[field] !== null && settings[field] !== undefined && !integer(settings[field], 1, null)) {
       errors.push(validationError(`restoration_settings.${field}`, `${field} must be null or a positive integer.`))
     }
   }
-  if (settings.tail_reflect_pad_frames !== null && !integer(settings.tail_reflect_pad_frames, 0, null)) {
+  if (settings.tail_reflect_pad_frames !== null && settings.tail_reflect_pad_frames !== undefined && !integer(settings.tail_reflect_pad_frames, 0, null)) {
     errors.push(validationError('restoration_settings.tail_reflect_pad_frames', 'tail_reflect_pad_frames must be null or a non-negative integer.'))
+  }
+  if (settings.non_commercial_accepted !== undefined && typeof settings.non_commercial_accepted !== 'boolean') {
+    errors.push(validationError('restoration_settings.non_commercial_accepted', 'non_commercial_accepted must be a boolean when provided.'))
   }
   if (!Array.isArray(settings.lora_paths) || settings.lora_paths.some((path) => typeof path !== 'string')) {
     errors.push(validationError('restoration_settings.lora_paths', 'lora_paths must be an array of strings.'))

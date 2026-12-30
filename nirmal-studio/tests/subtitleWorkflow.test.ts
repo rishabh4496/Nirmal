@@ -99,9 +99,16 @@ const PIPELINE_READY_CAPABILITIES = {
       reason_code: null,
       reason: null,
       components: {
+        restore: { implemented: true, v2_bound: true, ready: true, reason_code: null, reason: null },
         subtitles: { implemented: true, v2_bound: true, ready: true, reason_code: null, reason: null },
       },
       blocking_components: [],
+      modes: {
+        restore_only: { available: true, blocking_components: [], restoration_models_ready: ['kiyo-ltx-v1.2', 'kiyo-v4'] },
+        restore_then_upscale: { available: true, blocking_components: [], restoration_models_ready: ['kiyo-ltx-v1.2', 'kiyo-v4'] },
+        restore_only_and_subtitle: { available: true, blocking_components: [], restoration_models_ready: ['kiyo-ltx-v1.2', 'kiyo-v4'] },
+        restore_then_upscale_and_subtitle: { available: true, blocking_components: [], restoration_models_ready: ['kiyo-ltx-v1.2', 'kiyo-v4'] },
+      },
     },
   },
 }

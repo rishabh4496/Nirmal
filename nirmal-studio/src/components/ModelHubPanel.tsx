@@ -53,7 +53,7 @@ export interface HubModelEntry {
   ready: boolean
   requires_hf_token: boolean
   size_label: string
-  vram_badge: '6 GB Safe' | '12 GB FP8'
+  vram_badge: '6 GB Safe' | '12 GB FP8' | '12 GB+ · Experimental'
   sha256_badge: string
   local_path: string | null
   download_supported: boolean
@@ -65,6 +65,7 @@ export interface HubModelEntry {
   description: string
   reason_code?: string | null
   reason?: string | null
+  experimental_badge?: string | null
 }
 
 const VALID_CATEGORIES = new Set<Exclude<ModelCategory, 'all'>>([
@@ -202,17 +203,21 @@ export function normalizeHubItem(
     typeof incoming.display_name === 'string' && incoming.display_name.trim()
       ? incoming.display_name
       : existing?.display_name ?? incoming.model_id
-  const licenseLabel =
-    typeof incoming.license_label === 'string' && incoming.license_label.trim()
-      ? incoming.license_label
-      : existing?.license_label ?? 'Unverified'
+  const licenseId = incoming.license_id !== undefined ? incoming.license_id : (existing?.license_id ?? null)
+  const requiresHfToken = typeof incoming.requires_hf_token === 'boolean'
+    ? incoming.requires_hf_token
+    : (existing?.requires_hf_token ?? false)
+  const incomingLicenseLabel = typeof incoming.license_label === 'string' && incoming.license_label.trim()
+    ? incoming.license_label
+    : existing?.license_label ?? 'Unverified'
+  const licenseLabel = getClearLicenseBadge(incoming.model_id, licenseId, requiresHfToken, incomingLicenseLabel)
   const sizeLabel =
     typeof incoming.size_label === 'string' && incoming.size_label.trim()
       ? incoming.size_label
       : existing?.size_label ??
         (typeof incoming.size_bytes === 'number' && incoming.size_bytes > 0
           ? formatByteSize(incoming.size_bytes)
-          : 'Verified Artifact')
+        : 'Size not reported')
   const sha256Badge =
     typeof incoming.sha256_badge === 'string' && incoming.sha256_badge.trim()
       ? incoming.sha256_badge
@@ -225,8 +230,7 @@ export function normalizeHubItem(
     model_id: incoming.model_id,
     display_name: displayName,
     category,
-    license_id:
-      incoming.license_id !== undefined ? incoming.license_id : (existing?.license_id ?? null),
+    license_id: licenseId,
     license_label: licenseLabel,
     license_status:
       typeof incoming.license_status === 'string' && incoming.license_status.trim()
@@ -237,10 +241,7 @@ export function normalizeHubItem(
     verified:
       typeof incoming.verified === 'boolean' ? incoming.verified : (existing?.verified ?? false),
     ready: typeof incoming.ready === 'boolean' ? incoming.ready : (existing?.ready ?? false),
-    requires_hf_token:
-      typeof incoming.requires_hf_token === 'boolean'
-        ? incoming.requires_hf_token
-        : (existing?.requires_hf_token ?? false),
+    requires_hf_token: requiresHfToken,
     size_label: sizeLabel,
     vram_badge: incoming.vram_badge ?? existing?.vram_badge ?? '6 GB Safe',
     sha256_badge: sha256Badge,
@@ -268,7 +269,21 @@ export function normalizeHubItem(
       incoming.reason !== undefined
         ? incoming.reason
         : (download.reason ?? existing?.reason ?? null),
+    experimental_badge: existing?.experimental_badge ?? null,
   }
+}
+
+function getClearLicenseBadge(
+  modelId: string,
+  licenseId: string | null,
+  requiresHfToken: boolean,
+  fallback: string,
+): string {
+  if (requiresHfToken || modelId === 'ltx-2.5-ic-loras') return 'Gated HF'
+  if (modelId === 'kiyo-ltx-v1.2' || modelId === 'open-jasna-ltx') return 'Non-Commercial §2.2'
+  if (licenseId?.toUpperCase().startsWith('GPL-3.0')) return 'GPL-3.0'
+  if (licenseId && /^(MIT|APACHE-2\.0|BSD-|CC-BY-)/i.test(licenseId)) return '100% Free OSS'
+  return fallback
 }
 
 export function getModelStatusBadge(
@@ -300,6 +315,13 @@ export interface CustomLoraItem {
   sha256: string | null
 }
 
+export function notifyActiveLoraChange(
+  loraPath: string | null,
+  onActiveLoraChange?: (path: string | null) => void,
+): void {
+  onActiveLoraChange?.(loraPath)
+}
+
 export const MODEL_HUB_CATEGORIES: ReadonlyArray<{ id: ModelCategory; label: string }> = [
   { id: 'all', label: 'All' },
   { id: 'restoration', label: 'De-Mosaic / LTX' },
@@ -315,11 +337,11 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     display_name: 'Kiyo LTX v1.2 (Default Generative)',
     category: 'restoration',
     license_id: 'LTX-2.x-Community',
-    license_label: 'LTX-2.x Community — Non-Commercial',
+    license_label: 'Non-Commercial §2.2',
     license_status: 'verified',
-    installed: true,
-    verified: true,
-    ready: true,
+    installed: false,
+    verified: false,
+    ready: false,
     requires_hf_token: false,
     size_label: '~17.0 GB (Auto-import from Kukkiri)',
     vram_badge: '12 GB FP8',
@@ -335,11 +357,11 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     display_name: 'RF-DETR Seg Medium v2',
     category: 'detector',
     license_id: 'GPL-3.0-only',
-    license_label: 'GPL-3.0-only + NVIDIA Exception / Apache-2.0 base',
+    license_label: 'GPL-3.0',
     license_status: 'verified',
-    installed: true,
-    verified: true,
-    ready: true,
+    installed: false,
+    verified: false,
+    ready: false,
     requires_hf_token: false,
     size_label: '141 MB + FP16 ONNX/TRT',
     vram_badge: '6 GB Safe',
@@ -355,11 +377,11 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     display_name: 'Real-ESRGAN x4plus (Safetensors)',
     category: 'upscale',
     license_id: 'BSD-3-Clause',
-    license_label: 'BSD-3-Clause',
+    license_label: '100% Free OSS',
     license_status: 'verified',
-    installed: true,
-    verified: true,
-    ready: true,
+    installed: false,
+    verified: false,
+    ready: false,
     requires_hf_token: false,
     size_label: '63.8 MB',
     vram_badge: '6 GB Safe',
@@ -375,11 +397,11 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     display_name: '4xNomosUni SPAN (Ultra-Fast)',
     category: 'upscale',
     license_id: 'CC-BY-4.0',
-    license_label: 'CC-BY-4.0 / Apache-2.0',
+    license_label: '100% Free OSS',
     license_status: 'verified',
-    installed: true,
-    verified: true,
-    ready: true,
+    installed: false,
+    verified: false,
+    ready: false,
     requires_hf_token: false,
     size_label: '4.3 MB',
     vram_badge: '6 GB Safe',
@@ -395,11 +417,11 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     display_name: '4x WebPhoto RealPLKSR',
     category: 'upscale',
     license_id: 'Apache-2.0',
-    license_label: 'Apache-2.0',
+    license_label: '100% Free OSS',
     license_status: 'verified',
-    installed: true,
-    verified: true,
-    ready: true,
+    installed: false,
+    verified: false,
+    ready: false,
     requires_hf_token: false,
     size_label: '28.2 MB',
     vram_badge: '6 GB Safe',
@@ -415,11 +437,11 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     display_name: 'Faster-Whisper Small (English + Translation)',
     category: 'subtitle',
     license_id: 'MIT',
-    license_label: 'MIT',
+    license_label: '100% Free OSS',
     license_status: 'verified',
-    installed: true,
-    verified: true,
-    ready: true,
+    installed: false,
+    verified: false,
+    ready: false,
     requires_hf_token: false,
     size_label: '461 MB',
     vram_badge: '6 GB Safe',
@@ -435,7 +457,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     display_name: 'Open-Jasna LTX / PH-SR Studio',
     category: 'restoration',
     license_id: 'LTX-2.x-Community',
-    license_label: 'LTX-2.x Community — Non-Commercial',
+    license_label: 'Non-Commercial §2.2',
     license_status: 'verified',
     installed: false,
     verified: false,
@@ -455,7 +477,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     display_name: 'SeedVR2-3B (One-Step Diffusion Rescue)',
     category: 'restoration',
     license_id: 'Apache-2.0',
-    license_label: 'Apache-2.0',
+    license_label: '100% Free OSS',
     license_status: 'verified',
     installed: false,
     verified: false,
@@ -468,34 +490,36 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     download_supported: true,
     download_state: 'idle',
     download_percent: 0,
-    description: 'Single-step adversarial diffusion video restoration using Windows pure-PyTorch normalization (zero Linux apex).',
+    description: 'Experimental. The local diffusion runtime is missing; this restoration model is not ready to run.',
+    experimental_badge: 'Experimental · Missing Diffusion Runtime',
   },
   {
     model_id: 'flashvsr-plus',
     display_name: 'FlashVSR+ (Streaming Diffusion VSR)',
     category: 'upscale',
     license_id: 'Apache-2.0',
-    license_label: 'Apache-2.0',
+    license_label: '100% Free OSS',
     license_status: 'verified',
     installed: false,
     verified: false,
     ready: false,
     requires_hf_token: false,
     size_label: '~7.3 GB',
-    vram_badge: '6 GB Safe',
+    vram_badge: '12 GB+ · Experimental',
     sha256_badge: 'SHA-256 7862b921…ec8b',
     local_path: null,
     download_supported: true,
     download_state: 'idle',
     download_percent: 0,
-    description: 'Windows-safe PyTorch SDPA (--hardware-profile generic) streaming VSR with mod-128 tiling and --decode-every 8.',
+    description: 'Experimental. The local diffusion runtime is missing; Windows-safe PyTorch SDPA support is not ready to run.',
+    experimental_badge: 'Experimental · Missing Diffusion Runtime',
   },
   {
     model_id: 'ltx-2.5-ic-loras',
     display_name: 'Official Lightricks LTX-2.5 IC-LoRAs',
     category: 'lora',
     license_id: 'LTX-2.x-Community',
-    license_label: 'LTX-2.x Community — Gated HF Token',
+    license_label: 'Gated HF',
     license_status: 'verified',
     installed: false,
     verified: false,
@@ -515,11 +539,11 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     display_name: 'Kiyo v4 (BasicVSR++ TensorRT Fast)',
     category: 'restoration',
     license_id: 'GPL-3.0-only',
-    license_label: 'GPL-3.0-only + NVIDIA Exception / Apache-2.0',
+    license_label: 'GPL-3.0',
     license_status: 'verified',
-    installed: true,
-    verified: true,
-    ready: true,
+    installed: false,
+    verified: false,
+    ready: false,
     requires_hf_token: false,
     size_label: '39 MB',
     vram_badge: '6 GB Safe',
@@ -1052,6 +1076,18 @@ export interface ModelHubPanelProps {
   coreConnected: boolean
   initialCategory?: ModelCategory
   initialSearch?: string
+  activeLoraPath?: string | null
+  onActiveLoraChange?: (loraPath: string | null) => void
+}
+
+const LTX_LICENSE_ACCEPTANCE_STORAGE_KEY = 'nirmal.modelHub.licenseAcceptance.kiyo-ltx-v1.2'
+
+function readLocalLtxLicenseAcceptance(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(LTX_LICENSE_ACCEPTANCE_STORAGE_KEY) === 'accepted'
+  } catch {
+    return false
+  }
 }
 
 export function ModelHubPanel({
@@ -1060,6 +1096,8 @@ export function ModelHubPanel({
   coreConnected,
   initialCategory = 'all',
   initialSearch = '',
+  activeLoraPath,
+  onActiveLoraChange,
 }: ModelHubPanelProps) {
   const [category, setCategory] = useState<ModelCategory>(initialCategory)
   const [searchQuery, setSearchQuery] = useState(initialSearch)
@@ -1070,16 +1108,21 @@ export function ModelHubPanel({
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [busyModelId, setBusyModelId] = useState<string | null>(null)
+  const [ltxNonCommercialAccepted, setLtxNonCommercialAccepted] = useState(readLocalLtxLicenseAcceptance)
+  const [licenseAcceptanceBusy, setLicenseAcceptanceBusy] = useState(false)
   const modelsRef = useRef<HubModelEntry[]>(models)
   modelsRef.current = models
   const abortControllersRef = useRef<Record<string, AbortController>>({})
   const [loraPathInput, setLoraPathInput] = useState('')
+  const [selectedLoraPath, setSelectedLoraPath] = useState<string | null>(activeLoraPath ?? null)
+  const selectedLoraPathRef = useRef<string | null>(selectedLoraPath)
+  selectedLoraPathRef.current = selectedLoraPath
   const [customLoras, setCustomLoras] = useState<CustomLoraItem[]>([
     {
       name: 'ltx-v1.2-lora.safetensors (Default 128-Rank)',
       path: 'F:\\kukkiri\\models\\ltx-v1.2\\ltx-v1.2-lora.safetensors',
       weight: 1.05,
-      enabled: true,
+      enabled: activeLoraPath === 'F:\\kukkiri\\models\\ltx-v1.2\\ltx-v1.2-lora.safetensors',
       sha256: '78a98c2f09f7069ada663d5105ec0a8a6b6896d002cf65026b3e723efa3c23b4',
     },
   ])
@@ -1103,6 +1146,68 @@ export function ModelHubPanel({
         : null,
     [sessionToken],
   )
+
+  const selectActiveLora = useCallback((path: string | null) => {
+    selectedLoraPathRef.current = path
+    setSelectedLoraPath(path)
+    setCustomLoras((prev) => prev.map((item) => ({ ...item, enabled: path !== null && item.path === path })))
+    notifyActiveLoraChange(path, onActiveLoraChange)
+  }, [onActiveLoraChange])
+
+  useEffect(() => {
+    if (activeLoraPath === undefined) return
+    selectedLoraPathRef.current = activeLoraPath
+    setSelectedLoraPath(activeLoraPath)
+    setCustomLoras((prev) => {
+      if (activeLoraPath === null) return prev.map((item) => ({ ...item, enabled: false }))
+      const existing = prev.some((item) => item.path === activeLoraPath)
+      const synchronized = prev.map((item) => ({ ...item, enabled: item.path === activeLoraPath }))
+      if (existing) return synchronized
+      const name = activeLoraPath.split(/[\\/]/).pop() || activeLoraPath
+      return [...synchronized, { name, path: activeLoraPath, weight: 1, enabled: true, sha256: null }]
+    })
+  }, [activeLoraPath])
+
+  const handleLtxLicenseAcceptanceChange = useCallback(async (accepted: boolean) => {
+    if (coreConnected && coreBaseUrl && authHeaders) {
+      setLicenseAcceptanceBusy(true)
+      try {
+        const response = await fetch(`${coreBaseUrl}/api/v1/models/license-acceptance`, {
+          method: 'PUT',
+          headers: authHeaders,
+          body: JSON.stringify({
+            model_id: 'kiyo-ltx-v1.2',
+            license_id: 'LTX-2.x-Community',
+            accepted,
+          }),
+        })
+        if (!response.ok) {
+          setStatusMessage(`Core did not record the Non-Commercial §2.2 acknowledgement (HTTP ${response.status}).`)
+          return
+        }
+      } catch {
+        setStatusMessage('Core could not record the Non-Commercial §2.2 acknowledgement.')
+        return
+      } finally {
+        setLicenseAcceptanceBusy(false)
+      }
+    }
+    setLtxNonCommercialAccepted(accepted)
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(LTX_LICENSE_ACCEPTANCE_STORAGE_KEY, accepted ? 'accepted' : 'declined')
+      }
+    } catch {
+      // The checkbox remains useful for this session when local storage is unavailable.
+    }
+    setStatusMessage(accepted
+      ? (coreConnected && coreBaseUrl && authHeaders
+          ? 'Non-Commercial §2.2 acknowledgement recorded with Nirmal Core and saved on this device.'
+          : 'Non-Commercial §2.2 acknowledgement saved on this device; core synchronization is pending.')
+      : (coreConnected && coreBaseUrl && authHeaders
+          ? 'Non-Commercial §2.2 acknowledgement cleared on this device and Nirmal Core.'
+          : 'Non-Commercial §2.2 acknowledgement cleared on this device.'))
+  }, [authHeaders, coreBaseUrl, coreConnected])
 
   const refreshHub = useCallback(async (options?: { announce?: boolean }) => {
     if (!coreConnected || !coreBaseUrl || !authHeaders) {
@@ -1167,7 +1272,7 @@ export function ModelHubPanel({
         if (Array.isArray(loraPayload.loras) && loraPayload.loras.length > 0) {
           setCustomLoras((prev) => {
             const existingByPath = new Map(prev.map((item) => [item.path.toLowerCase(), item]))
-            return loraPayload.loras!
+            const incoming = loraPayload.loras!
               .filter(
                 (item): item is RawLoraItem & { path: string } =>
                   typeof item.path === 'string' && item.path.length > 0,
@@ -1185,6 +1290,12 @@ export function ModelHubPanel({
                   sha256: item.sha256 ?? prior?.sha256 ?? null,
                 }
               })
+            const selected = selectedLoraPathRef.current
+            if (selected && !incoming.some((item) => item.path === selected)) {
+              const selectedPrior = prev.find((item) => item.path === selected)
+              if (selectedPrior) incoming.push(selectedPrior)
+            }
+            return incoming.map((item) => ({ ...item, enabled: selected !== null && item.path === selected }))
           })
         }
       }
@@ -1477,6 +1588,7 @@ export function ModelHubPanel({
               sha256: data.lora?.sha256 ?? data.sha256 ?? null,
             },
           ])
+          selectActiveLora(trimmed)
           setLoraPathInput('')
           setStatusMessage(`Registered custom LoRA ${name} with SHA-256 verification.`)
           return
@@ -1489,9 +1601,10 @@ export function ModelHubPanel({
       ...prev,
       { name, path: trimmed, weight: 1.0, enabled: true, sha256: null },
     ])
+    selectActiveLora(trimmed)
     setLoraPathInput('')
-    setStatusMessage(`Added ${name} to active custom LoRA stack.`)
-  }, [authHeaders, coreBaseUrl, coreConnected, loraPathInput])
+    setStatusMessage(`Added ${name} as the active custom LoRA.`)
+  }, [authHeaders, coreBaseUrl, coreConnected, loraPathInput, selectActiveLora])
 
   const moveLora = useCallback((idx: number, direction: -1 | 1) => {
     setCustomLoras((prev) => {
@@ -1506,8 +1619,10 @@ export function ModelHubPanel({
   }, [])
 
   const removeLora = useCallback((idx: number) => {
+    const removedPath = customLoras[idx]?.path
     setCustomLoras((prev) => prev.filter((_, i) => i !== idx))
-  }, [])
+    if (removedPath && removedPath === selectedLoraPath) selectActiveLora(null)
+  }, [customLoras, selectActiveLora, selectedLoraPath])
 
   const categoryCounts = useMemo(() => {
     const counts: Record<ModelCategory, number> = {
@@ -1685,8 +1800,27 @@ export function ModelHubPanel({
                   <span className="m3-tonal-pill m3-tonal-neutral">{model.sha256_badge}</span>
                 </div>
 
+                {model.experimental_badge ? (
+                  <p className="m3-model-reason" role="note">{model.experimental_badge}</p>
+                ) : null}
+
                 <h4 className="nle-model-title">{model.display_name}</h4>
                 <p className="nle-model-desc">{model.description}</p>
+
+                {model.model_id === 'kiyo-ltx-v1.2' ? (
+                  <div className="m3-model-reason" aria-label="Kiyo LTX Non-Commercial license">
+                    <p>This model is restricted to non-commercial use under §2.2.</p>
+                    <label className="nle-check-inline">
+                      <input
+                        type="checkbox"
+                        checked={ltxNonCommercialAccepted}
+                        disabled={licenseAcceptanceBusy}
+                        onChange={(event) => void handleLtxLicenseAcceptanceChange(event.target.checked)}
+                      />
+                      <span>I accept the Non-Commercial §2.2 terms for this model.</span>
+                    </label>
+                  </div>
+                ) : null}
 
                 {!model.ready && (model.reason || model.reason_code) ? (
                   <p className="m3-model-reason">
@@ -1767,17 +1901,18 @@ export function ModelHubPanel({
         </div>
       )}
 
-      {/* Custom .safetensors LoRA Stacker */}
+      {/* Single active .safetensors LoRA selector */}
       <FxSurface3D accent="magenta" intensity="subtle" className="nle-lora-stack-card">
         <div className="nle-card-header">
           <div>
-            <p className="nle-eyebrow">Custom LoRA Stacking</p>
-            <h4>LTX-2.5 LoRA Adapter Stack (.safetensors)</h4>
+            <p className="nle-eyebrow">Active LoRA</p>
+            <h4>LTX-2.5 LoRA Adapter (.safetensors)</h4>
           </div>
           <span className="m3-tonal-pill m3-tonal-primary">
-            {customLoras.filter((l) => l.enabled).length} / {customLoras.length} Active
+            {selectedLoraPath ? '1' : '0'} / {customLoras.length} Active
           </span>
         </div>
+        <p className="nle-muted-text">Only one LoRA can be active. Multi-LoRA stacking is not supported; selecting another clears the current selection.</p>
         <div className="nle-inline-form">
           <input
             type="text"
@@ -1802,11 +1937,7 @@ export function ModelHubPanel({
                 <input
                   type="checkbox"
                   checked={lora.enabled}
-                  onChange={() =>
-                    setCustomLoras((prev) =>
-                      prev.map((item, i) => (i === idx ? { ...item, enabled: !item.enabled } : item)),
-                    )
-                  }
+                  onChange={() => selectActiveLora(lora.enabled ? null : lora.path)}
                 />
                 <span>
                   <strong>{lora.name}</strong>

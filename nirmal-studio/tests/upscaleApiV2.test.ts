@@ -14,6 +14,7 @@ import {
   parseWsV2ServerFrame,
   serializeCreateBatchRequest,
   serializeCreateJobRequest,
+  serializeRestorationSettings,
   validateCreateBatchRequest,
   validateCreateJobRequest,
   validateWsV2SubscribeTarget,
@@ -218,11 +219,11 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
     }
   })
 
-  it('rejects invented extra keys in subtitle wire payload and strips them during serialization', () => {
+  it('rejects workflow-only keys and forwards supported explicit subtitle options', () => {
     const dirtySubtitle = {
       checkpoint: 'faster-whisper-small',
       device: 'auto',
-      source_language: 'auto',
+      source_language: 'ja',
       output_language: 'en',
       skip_if_subtitles_exist: true,
     } as unknown as SubtitleSettings
@@ -239,11 +240,14 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
     }
     const fields = validateCreateBatchRequest(request).map((err) => err.details?.field)
     assert.deepEqual(fields, [
-      'subtitle.source_language',
       'subtitle.output_language',
       'subtitle.skip_if_subtitles_exist',
     ])
-    assert.deepEqual(serializeCreateBatchRequest(request).subtitle, { checkpoint: 'faster-whisper-small', device: 'auto' })
+    assert.deepEqual(serializeCreateBatchRequest(request).subtitle, {
+      checkpoint: 'faster-whisper-small',
+      device: 'auto',
+      source_language: 'ja',
+    })
     assert.deepEqual(serializeCreateJobRequest({
       source: { kind: 'file', path: 'C:\\media\\clip.mkv' },
       mode: 'subtitle_only',
@@ -251,7 +255,7 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       upscale: null,
       subtitle: dirtySubtitle,
       output: SAMPLE_OUTPUT,
-    }).subtitle, { checkpoint: 'faster-whisper-small', device: 'auto' })
+    }).subtitle, { checkpoint: 'faster-whisper-small', device: 'auto', source_language: 'ja' })
   })
 
   it('rejects invented restoration fields while preserving the strict v2 settings shape', () => {
@@ -338,7 +342,10 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
         output: SAMPLE_OUTPUT,
       }
       assert.deepEqual(validateCreateBatchRequest(batch), [], entry.mode + ' batch should match models_v2.py')
-      assert.deepEqual(serializeCreateBatchRequest(batch).restoration_settings, restoration)
+      assert.deepEqual(
+        serializeCreateBatchRequest(batch).restoration_settings,
+        restoration === null ? null : serializeRestorationSettings(restoration),
+      )
       const batchResult = await client.createBatch(batch)
       assert.equal(batchResult.ok, true, entry.mode + ' batch should reach and parse the API')
 
@@ -352,7 +359,10 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       }
       assert.deepEqual(validateCreateJobRequest(job), [], entry.mode + ' job should match models_v2.py')
       const serializedJob = serializeCreateJobRequest(job)
-      assert.deepEqual(serializedJob.restoration_settings, restoration)
+      assert.deepEqual(
+        serializedJob.restoration_settings,
+        restoration === null ? null : serializeRestorationSettings(restoration),
+      )
       const jobResult = await client.createJob(job)
       assert.equal(jobResult.ok, true, entry.mode + ' job should reach and parse the API')
     }
