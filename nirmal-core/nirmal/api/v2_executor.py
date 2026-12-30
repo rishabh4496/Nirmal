@@ -27,6 +27,7 @@ import contextlib
 import gc
 import hashlib
 import importlib
+import inspect
 import json
 import logging
 import math
@@ -99,6 +100,19 @@ _DEFAULT_TILE_OVERLAP = 32
 _REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
+def _call_with_supported_kwargs(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Pass only options supported by a locally installed track binding."""
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        supported = kwargs
+    else:
+        supported = {name: value for name, value in kwargs.items() if name in parameters}
+    return function(*args, **supported)
+
+
 class _ExecutionError(RuntimeError):
     """Typed, non-crashing stage failure persisted as an error envelope."""
 
@@ -153,10 +167,26 @@ def _default_load_verification_detector(settings: dict[str, Any], weights_root: 
     )
 
 
-def _default_create_upscaler(model_id: str, weights_root: str | None, geometry: Any) -> Any:
+def _default_create_upscaler(
+    model_id: str,
+    weights_root: str | None,
+    geometry: Any,
+    *,
+    device_policy: str = "auto",
+    device_ids: list[str] | None = None,
+    precision: str = "auto",
+) -> Any:
     from nirmal.upscale.spandrel_adapter import create_spandrel_adapter
 
-    return create_spandrel_adapter(model_id, weights_root, geometry)
+    return _call_with_supported_kwargs(
+        create_spandrel_adapter,
+        model_id,
+        weights_root,
+        geometry,
+        device_policy=device_policy,
+        device_ids=list(device_ids or []),
+        precision=precision,
+    )
 
 
 def _lazy(module: str, name: str) -> Callable[..., Any]:
@@ -182,7 +212,7 @@ class V2StageBindings:
     load_detector: Callable[[str, str, str | None], Any] = _default_load_detector
     load_verification_detector: Callable[[dict[str, Any], str, str, str | None], Any] = _default_load_verification_detector
     create_restore_worker: Callable[..., Any] | None = None
-    create_upscaler: Callable[[str, str | None, Any], Any] = _default_create_upscaler
+    create_upscaler: Callable[..., Any] = _default_create_upscaler
     generate_subtitles: Callable[..., Any] = generate_subtitles
     scan_video: Callable[..., Any] = field(default_factory=lambda: _lazy("nirmal.scanner", "scan_video"))
     restore_manifest: Callable[..., Any] = field(default_factory=lambda: _lazy("nirmal.restore", "restore_manifest"))
@@ -515,23 +545,32 @@ class _FrameUpscaler:
 
     def __init__(
         self,
-        create: Callable[[str, str | None, Any], Any],
+        create: Callable[..., Any],
         model_id: str,
         weights_root: str | None,
         geometry: Any,
         tile_size: int | None,
         tile_overlap: int | None,
+        *,
+        device_policy: str = "auto",
+        device_ids: list[str] | None = None,
+        precision: str = "auto",
     ) -> None:
         self._create = create
         self._model_id = model_id
         self._weights_root = weights_root
         self._geometry = geometry
+        self._create_options = {
+            "device_policy": device_policy,
+            "device_ids": list(device_ids or []),
+            "precision": precision,
+        }
         self._adapter: Any = None
         self.tile: int | None = None
         self.overlap = 0
         self.crop_hw: tuple[int, int] | None = None
         if tile_size is None:
-            self._adapter = create(model_id, weights_root, geometry)
+            self._adapter = self._create_adapter(geometry)
         else:
             self._init_tiled(int(tile_size), int(tile_overlap or 0))
         capabilities = self._adapter.capabilities()
@@ -552,8 +591,17 @@ class _FrameUpscaler:
         crop_h = min(height, tile + 2 * overlap)
         crop_w = min(width, tile + 2 * overlap)
         tile_geometry = replace(self._geometry, width=crop_w, height=crop_h, frame_count=None)
-        self._adapter = self._create(self._model_id, self._weights_root, tile_geometry)
+        self._adapter = self._create_adapter(tile_geometry)
         self.tile, self.overlap, self.crop_hw = tile, overlap, (crop_h, crop_w)
+
+    def _create_adapter(self, geometry: Any) -> Any:
+        return _call_with_supported_kwargs(
+            self._create,
+            self._model_id,
+            self._weights_root,
+            geometry,
+            **self._create_options,
+        )
 
     def close(self) -> None:
         self._adapter = None
@@ -963,6 +1011,9 @@ class ProductionV2Executor:
     async def _run_subtitle_only(self, job_id: str, snapshot: dict[str, Any], stop_event: threading.Event) -> None:
         candidate: Path | None = None
         subtitle_path: Path | None = None
+        sidecar_output: Path | None = None
+        gpu_owner = f"v2-subtitle:{job_id}"
+        gpu_held = False
         try:
             started = await asyncio.to_thread(self._store.begin_v2_subtitle_execution, job_id)
             if not started:
@@ -976,14 +1027,28 @@ class ProductionV2Executor:
                 return
 
             subtitle = request["subtitle"]
+            overwrite = (request.get("output") or {}).get("overwrite") == "replace"
+            if subtitle.get("sidecar_srt"):
+                sidecar_output = output.with_suffix(".srt")
+                if sidecar_output.exists() and not overwrite:
+                    raise _SubtitleExecutionError("output_collision", "The requested SRT sidecar already exists.")
+            if subtitle.get("device", "auto") in {"auto", "cuda"} and self._gpu_gate is not None:
+                gpu_held = await self._acquire_gpu(job_id, gpu_owner, stop_event)
+                if not gpu_held:
+                    return
             model_root = self._runtime.subtitle_model_root()
             try:
                 result = await asyncio.to_thread(
+                    _call_with_supported_kwargs,
                     self._bindings.generate_subtitles,
                     source,
                     **({"model_root": model_root} if model_root else {}),
                     checkpoint=subtitle["checkpoint"],
                     device=subtitle["device"],
+                    vad_filter=subtitle.get("vad_filter", False),
+                    source_language=subtitle.get("source_language", "auto"),
+                    task=subtitle.get("task", "auto"),
+                    sidecar_srt=subtitle.get("sidecar_srt", False),
                 )
             except SubtitleEngineError as exc:
                 raise _SubtitleExecutionError(exc.reason_code, "Local subtitle generation failed.") from exc
@@ -994,7 +1059,7 @@ class ProductionV2Executor:
                 return
 
             output.parent.mkdir(parents=True, exist_ok=True)
-            subtitle_path = self._write_srt(output.parent, output.stem, result.srt)
+            subtitle_path = self._write_srt(output.parent, f".{output.stem}.nirmal-{uuid.uuid4().hex}", result.srt)
             candidate = output.with_name(f".{output.stem}.nirmal-{uuid.uuid4().hex}.candidate{output.suffix}")
             try:
                 mux_result = await asyncio.to_thread(
@@ -1025,7 +1090,13 @@ class ProductionV2Executor:
                     publish=lambda: self._publish_candidate(
                         candidate,
                         output,
-                        overwrite=(request.get("output") or {}).get("overwrite") == "replace",
+                        overwrite=overwrite,
+                    ) if sidecar_output is None else self._publish_candidate_with_sidecar(
+                        candidate,
+                        output,
+                        subtitle_path,
+                        sidecar_output,
+                        overwrite=overwrite,
                     ),
                 )
                 if outcome == "completed":
@@ -1041,6 +1112,9 @@ class ProductionV2Executor:
         except Exception:  # noqa: BLE001 - persist a truthful failed job for unexpected stage errors
             await asyncio.to_thread(self._store.fail_v2_subtitle_execution, job_id, "subtitle_execution_failed")
         finally:
+            if gpu_held and self._gpu_gate is not None:
+                self._gpu_gate.release(gpu_owner)
+            await asyncio.to_thread(_release_cuda_memory)
             with contextlib.suppress(OSError):
                 if candidate is not None:
                     candidate.unlink(missing_ok=True)
@@ -1246,9 +1320,14 @@ class ProductionV2Executor:
             expected_geometry = (source_info.width, source_info.height)
         self._release_restore(restore)
         subtitle_result: dict[str, Any] | None = None
+        sidecar_candidate: Path | None = None
         if subtitle_mode:
             ctx.control.check("assemble", force=True)
             subtitle_result = self._apply_subtitles(ctx, video_destination, final_candidate)
+            raw_sidecar = subtitle_result.pop("_sidecar_srt_candidate", None)
+            if isinstance(raw_sidecar, str):
+                sidecar_candidate = Path(raw_sidecar)
+                ctx.candidates.append(sidecar_candidate)
         self._verify_input_identity(ctx.source, ctx.request.get("input_identity"))
         self._store.complete_v2_stage(ctx.job_id, "assemble", {"candidate_ready": True, "subtitles": subtitle_result})
         ctx.telemetry.finish_stage("assemble", source_info.frame_count)
@@ -1263,6 +1342,9 @@ class ProductionV2Executor:
                 stage="output_verify",
             )
         overwrite = (ctx.request.get("output") or {}).get("overwrite") == "replace"
+        sidecar_output = ctx.output.with_suffix(".srt") if sidecar_candidate is not None else None
+        if sidecar_output is not None and sidecar_output.exists() and not overwrite:
+            raise _ExecutionError("output_collision", "The requested SRT sidecar already exists.", stage="assemble")
         metrics = {
             **ctx.metrics,
             "telemetry": {
@@ -1275,11 +1357,21 @@ class ProductionV2Executor:
             outcome = self._store.commit_v2_output(
                 ctx.job_id,
                 verification=verification,
-                publish=lambda: self._publish_candidate(final_candidate, ctx.output, overwrite=overwrite),
+                publish=lambda: self._publish_candidate(final_candidate, ctx.output, overwrite=overwrite)
+                if sidecar_candidate is None or sidecar_output is None
+                else self._publish_candidate_with_sidecar(
+                    final_candidate,
+                    ctx.output,
+                    sidecar_candidate,
+                    sidecar_output,
+                    overwrite=overwrite,
+                ),
                 metrics=metrics,
             )
             if outcome == "completed":
                 ctx.candidates.remove(final_candidate)
+                if sidecar_candidate is not None:
+                    ctx.candidates.remove(sidecar_candidate)
                 return
             if outcome == "pause":
                 ctx.control.boundary("output_verify")
@@ -1320,6 +1412,17 @@ class ProductionV2Executor:
         settings = dict(ctx.request["restoration_settings"])
         model_id = settings.get("model_id", "kiyo-ltx-v1.2")
         uses_kiyo_v4 = model_id == "kiyo-v4"
+        if (
+            model_id == "kiyo-ltx-v1.2"
+            and settings.get("non_commercial_accepted") is not True
+            and not self._runtime.manifest.non_commercial_accepted()
+        ):
+            raise _ExecutionError(
+                "non_commercial_acceptance_required",
+                "Kiyo LTX v1.2 requires acceptance of its non-commercial license terms before use.",
+                stage="scan",
+                remediation="Accept the Kiyo LTX v1.2 non-commercial terms in the Model Hub, then submit the job again.",
+            )
         status = self._runtime.restoration_status(settings)
         if not status.ready or status.weights_root is None or (not uses_kiyo_v4 and status.python_executable is None):
             if uses_kiyo_v4:
@@ -1446,15 +1549,23 @@ class ProductionV2Executor:
         strength = settings.get("ltx_strength")
         window_frames = settings.get("ltx_window_frames")
         overlap_frames = settings.get("ltx_overlap_frames")
-        config = RestoreConfig(
-            strength=float(strength) if isinstance(strength, (int, float)) and not isinstance(strength, bool) else 1.05,
-            window_frames=window_frames if isinstance(window_frames, int) and not isinstance(window_frames, bool) else 96,
-            seam_overlap_frames=overlap_frames if isinstance(overlap_frames, int) and not isinstance(overlap_frames, bool) else 12,
-            crop_align_multiple=32,
-            adapter_path=lora_paths[0] if len(lora_paths) == 1 else None,
-        )
+        current_strength = float(strength) if isinstance(strength, (int, float)) and not isinstance(strength, bool) else 1.05
+        current_rescue_mode = str(settings.get("rescue_mode", "auto_guided"))
+        config_options: dict[str, Any] = {
+            "strength": current_strength,
+            "window_frames": window_frames if isinstance(window_frames, int) and not isinstance(window_frames, bool) else 96,
+            "seam_overlap_frames": overlap_frames if isinstance(overlap_frames, int) and not isinstance(overlap_frames, bool) else 12,
+            "crop_align_multiple": 32,
+            "adapter_path": lora_paths[0] if len(lora_paths) == 1 else None,
+            "rescue_mode": current_rescue_mode,
+            "tail_reflect_pad_frames": settings.get("tail_reflect_pad_frames"),
+        }
+        try:
+            config_parameters = inspect.signature(RestoreConfig).parameters
+        except (TypeError, ValueError):
+            config_parameters = {}
+        config = RestoreConfig(**{name: value for name, value in config_options.items() if name in config_parameters})
         worker = self._create_restore_worker(settings, status, device)
-        replacements = ReplacementFrameStore(expected_hw=(height, width), spill_dir=ctx.workdir / "replacements", max_memory_frames=16)
         cancel_event = threading.Event()
 
         def cancel_check() -> bool:
@@ -1463,7 +1574,11 @@ class ProductionV2Executor:
                 return True
             return False
 
+        replacements: Any = None
+
         def on_checkpoint(checkpoint: Any) -> None:
+            if replacements is None:
+                return
             ctx.telemetry.reconstructed_frames = len(replacements.frame_indices)
             ctx.telemetry.report(
                 "restore",
@@ -1473,53 +1588,114 @@ class ProductionV2Executor:
             )
             ctx.control.check("restore")
 
-        try:
-            restored = self._bindings.restore_manifest(
-                manifest=core_manifest,
-                source_path=ctx.source,
-                worker=worker,
-                config=config,
-                frame_sink=replacements.frame_sink,
-                cancel_event=cancel_event,
-                cancel_check=cancel_check,
-                checkpoint_callback=on_checkpoint,
-            )
-        except BaseException:
-            replacements.close()
-            raise
-        if restored.status == "cancelled" or stop():
-            replacements.close()
-            raise _StopRequested()
-        if restored.status != "completed":
-            replacements.close()
-            raise _ExecutionError(
-                restored.error_code or "restore_failed",
-                "The restoration stage did not produce a complete result.",
-                stage="restore",
-                recoverable=restored.status == "unavailable",
-            )
-        counts: dict[str, int] = {}
-        for span_result in restored.span_results:
-            counts[span_result.status.value] = counts.get(span_result.status.value, 0) + 1
-        ctx.telemetry.reconstructed_frames = len(replacements.frame_indices)
-        self._store.complete_v2_stage(ctx.job_id, "restore", {
-            "span_status_counts": counts,
-            "total_inference_calls": restored.total_inference_calls,
-            "replacement_frame_count": len(replacements.frame_indices),
-            "lora_adapter": Path(config.adapter_path).name if config.adapter_path else None,
-        })
-        ctx.telemetry.report("restore", len(replacements.frame_indices), reconstructed, force=True)
-        ctx.telemetry.finish_stage("restore", len(replacements.frame_indices))
-        _release_cuda_memory()
+        from nirmal.core.models import VerificationSettings
+        from nirmal.verifier import VerificationStatus
+        from nirmal.verifier.stage import plan_verification_escalation
 
-        # Stage 3: verify
+        verification_settings = VerificationSettings.model_validate(settings.get("verification") or {})
+        tail_reflect_pad_frames = settings.get("tail_reflect_pad_frames")
+        restored: Any = None
         try:
-            return self._run_verification(ctx, settings, status.weights_root, device, records, replacements, source_sha, width, height, manifest)
+            for attempt in range(verification_settings.max_retries + 1):
+                ctx.control.boundary("restore")
+                if replacements is not None:
+                    replacements.close()
+                replacements = ReplacementFrameStore(
+                    expected_hw=(height, width),
+                    spill_dir=ctx.workdir / "replacements" / f"attempt-{attempt}",
+                    max_memory_frames=16,
+                )
+                active_config_options: dict[str, Any] = {"strength": current_strength}
+                if "rescue_mode" in config_parameters:
+                    active_config_options["rescue_mode"] = current_rescue_mode
+                if "tail_reflect_pad_frames" in config_parameters:
+                    active_config_options["tail_reflect_pad_frames"] = tail_reflect_pad_frames
+                active_config = replace(config, **active_config_options)
+                restore_kwargs: dict[str, Any] = {
+                    "manifest": core_manifest,
+                    "source_path": ctx.source,
+                    "worker": worker,
+                    "config": active_config,
+                    "frame_sink": replacements.frame_sink,
+                    "cancel_event": cancel_event,
+                    "cancel_check": cancel_check,
+                    "checkpoint_callback": on_checkpoint,
+                    "rescue_mode": current_rescue_mode,
+                    "tail_reflect_pad_frames": tail_reflect_pad_frames,
+                }
+                try:
+                    restored = _call_with_supported_kwargs(self._bindings.restore_manifest, **restore_kwargs)
+                except BaseException:
+                    replacements.close()
+                    raise
+                if restored.status == "cancelled" or stop():
+                    replacements.close()
+                    raise _StopRequested()
+                if restored.status != "completed":
+                    replacements.close()
+                    raise _ExecutionError(
+                        restored.error_code or "restore_failed",
+                        "The restoration stage did not produce a complete result.",
+                        stage="restore",
+                        recoverable=restored.status == "unavailable",
+                    )
+                ctx.telemetry.reconstructed_frames = len(replacements.frame_indices)
+                _release_cuda_memory()
+                verified = self._run_verification(
+                    ctx,
+                    settings,
+                    status.weights_root,
+                    device,
+                    records,
+                    replacements,
+                    source_sha,
+                    width,
+                    height,
+                    manifest,
+                    retry_index=attempt,
+                )
+                failed_result = next((item for item in verified.results if item.status is not VerificationStatus.PASS), None)
+                if failed_result is None:
+                    counts: dict[str, int] = {}
+                    for span_result in restored.span_results:
+                        counts[span_result.status.value] = counts.get(span_result.status.value, 0) + 1
+                    self._store.complete_v2_stage(ctx.job_id, "restore", {
+                        "span_status_counts": counts,
+                        "total_inference_calls": restored.total_inference_calls,
+                        "replacement_frame_count": len(replacements.frame_indices),
+                        "lora_adapter": Path(active_config.adapter_path).name if active_config.adapter_path else None,
+                        "verification_retries": attempt,
+                        "final_strength": current_strength,
+                        "final_rescue_mode": current_rescue_mode,
+                    })
+                    ctx.telemetry.report("restore", len(replacements.frame_indices), reconstructed, force=True)
+                    ctx.telemetry.finish_stage("restore", len(replacements.frame_indices))
+                    ctx.metrics["restore"]["verification_retries"] = attempt
+                    ctx.metrics["restore"]["final_strength"] = current_strength
+                    ctx.metrics["restore"]["final_rescue_mode"] = current_rescue_mode
+                    return verified
+                plan = plan_verification_escalation(
+                    failed_result,
+                    current_strength=current_strength,
+                    current_rescue_mode=current_rescue_mode,
+                )
+                if plan.flagged or attempt >= verification_settings.max_retries:
+                    replacements.close()
+                    raise _ExecutionError(
+                        "verification_failed",
+                        f"Stage 3 verification returned {failed_result.status.value} after {attempt} retries.",
+                        stage="verify",
+                        remediation="Review the span in the editor or adjust restoration settings and retry.",
+                    )
+                current_strength = plan.next_strength
+                current_rescue_mode = plan.next_rescue_mode or current_rescue_mode
+            raise _ExecutionError("verification_failed", "Stage 3 verification did not pass.", stage="verify")
         except BaseException:
-            replacements.close()
+            if replacements is not None:
+                replacements.close()
             raise
 
-    def _run_verification(self, ctx, settings, weights_root, device, records, replacements, source_sha, width, height, manifest) -> _RestoreOutcome:  # type: ignore[no-untyped-def]
+    def _run_verification(self, ctx, settings, weights_root, device, records, replacements, source_sha, width, height, manifest, *, retry_index: int = 0) -> _RestoreOutcome:  # type: ignore[no-untyped-def]
         from nirmal.core.models import SpanKind, SpanROI, VerificationSettings
         from nirmal.restore import compute_window_crop_rect, effective_roi_for_frame, iter_frame_range, resolve_span_rois
         from nirmal.verifier import VerificationStatus
@@ -1559,45 +1735,40 @@ class ProductionV2Executor:
                     "rois": tuple(rois),
                     "start_frame": span.start_frame,
                     "source_sha256": source_sha,
-                    "retries_used": span.retry_count,
+                    "retries_used": retry_index,
                     "settings": verification_settings,
                     "span_kind": str(getattr(span.kind, "value", span.kind)),
+                    "calibrated": False,
                 }
-                try:
-                    result = self._bindings.verify_frame_pairs(
-                        source_frames(),
-                        restored_frames(),
-                        **verify_kwargs,
-                    )
-                except TypeError:
-                    verify_kwargs.pop("span_kind", None)
-                    result = self._bindings.verify_frame_pairs(
-                        source_frames(),
-                        restored_frames(),
-                        **verify_kwargs,
-                    )
+                result = _call_with_supported_kwargs(
+                    self._bindings.verify_frame_pairs,
+                    source_frames(),
+                    restored_frames(),
+                    **verify_kwargs,
+                )
                 results.append(result)
                 verified_frames += result.frame_count
-                ctx.telemetry.report("verify", verified_frames, total_frames, extra={"span_status": result.status.value, "thresholds_calibrated": result.thresholds_calibrated})
+                ctx.telemetry.report("verify", verified_frames, total_frames, extra={
+                    "span_status": result.status.value,
+                    "thresholds_calibrated": result.thresholds_calibrated,
+                    "retry_index": retry_index,
+                })
                 if result.status is not VerificationStatus.PASS:
-                    raise _ExecutionError(
-                        "verification_failed",
-                        f"Stage 3 verification returned {result.status.value} for a restored span.",
-                        stage="verify",
-                        remediation="Review the span in the editor or adjust restoration settings and retry.",
-                    )
+                    break
         finally:
             del detector
             _release_cuda_memory()
-        expected = sorted(index for result in results for index in range(result.start_frame, result.end_frame + 1))
-        if expected != list(replacements.frame_indices):
-            raise _ExecutionError("verification_coverage_mismatch", "Verified frame coverage does not match restored frames.", stage="verify")
-        digests = {index: replacements.frame_sha256(index) for index in expected}
         clean = tuple(
             (span.start_frame, span.end_frame)
             for span in manifest.spans
             if str(getattr(span.kind, "value", span.kind)) == SpanKind.CLEAN_PASSTHROUGH.value
         )
+        if any(result.status is not VerificationStatus.PASS for result in results):
+            return _RestoreOutcome(replacements, tuple(results), source_sha, {}, clean)
+        expected = sorted(index for result in results for index in range(result.start_frame, result.end_frame + 1))
+        if expected != list(replacements.frame_indices):
+            raise _ExecutionError("verification_coverage_mismatch", "Verified frame coverage does not match restored frames.", stage="verify")
+        digests = {index: replacements.frame_sha256(index) for index in expected}
         self._store.complete_v2_stage(ctx.job_id, "verify", {
             "verified_span_count": len(results),
             "verified_frame_count": verified_frames,
@@ -1671,6 +1842,32 @@ class ProductionV2Executor:
             if result.status is FrameMuxStatus.CANCELLED:
                 raise _StopRequested()
             raise _ExecutionError(result.error_code or "frame_mux_failed", "Verified frame assembly failed.", stage=stage)
+        if not intermediate_output:
+            encoder_args = self._encoder_args(ctx, stage=stage)
+            if any(value.endswith("_nvenc") for value in encoder_args):
+                encoded = destination.with_name(f".{destination.stem}.nirmal-{uuid.uuid4().hex}.encoded{destination.suffix}")
+                command = [
+                    _tool("ffmpeg"), "-hide_banner", "-nostdin", "-xerror", "-n", "-copyts",
+                    "-i", str(destination), "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
+                    "-map_metadata", "0", "-map_chapters", "0",
+                    *encoder_args,
+                    *self._color_args(source_info),
+                    "-c:a", "copy", "-c:s", "copy", "-progress", "pipe:1", "-nostats", str(encoded),
+                ]
+                try:
+                    self._run_ffmpeg_with_encoder_fallback(
+                        ctx,
+                        command,
+                        encoder_args=encoder_args,
+                        stage=stage,
+                        total_frames=source_info.frame_count,
+                        label="restored output encode",
+                    )
+                    os.replace(encoded, destination)
+                    ctx.metrics["assembly_encoder"] = {"encoder": encoder_args[1], "nvenc_fallback": False}
+                finally:
+                    with contextlib.suppress(OSError):
+                        encoded.unlink(missing_ok=True)
         ctx.metrics["assembly" if not intermediate_output else "restored_intermediate"] = {
             "total_video_frames": result.total_video_frames,
             "replaced_frame_count": result.replaced_frame_count,
@@ -1718,7 +1915,17 @@ class ProductionV2Executor:
             time_base_den=info.time_base.denominator,
         )
         try:
-            upscaler = _FrameUpscaler(self._bindings.create_upscaler, model_id, status.weights_root, geometry, settings.get("tile_size"), settings.get("tile_overlap"))
+            upscaler = _FrameUpscaler(
+                self._bindings.create_upscaler,
+                model_id,
+                status.weights_root,
+                geometry,
+                settings.get("tile_size"),
+                settings.get("tile_overlap"),
+                device_policy=str(settings.get("device_policy", "auto")),
+                device_ids=list(settings.get("device_ids") or []),
+                precision=str(settings.get("precision", "auto")),
+            )
         except _ExecutionError:
             raise
         except Exception as exc:
@@ -1931,14 +2138,15 @@ class ProductionV2Executor:
             command += ["-i", str(upscaled.part_paths[0])]
         else:
             listing = ctx.workdir / "parts.txt"
-            listing.write_text("".join("file '" + str(path).replace("'", "'\\''") + "'\n" for path in upscaled.part_paths), encoding="utf-8")
+            listing.write_text("".join(self._concat_file_line(path) for path in upscaled.part_paths), encoding="utf-8", newline="")
             offset = Fraction(upscaled.first_pts) * upscaled.time_base
             command += ["-itsoffset", f"{float(offset):.9f}", "-f", "concat", "-safe", "0", "-i", str(listing)]
         command += ["-i", str(ctx.source), "-map", "0:v:0", "-map", "1:a?"]
         if include_subtitles and source_info.subtitle_codecs:
             command += ["-map", "1:s?"]
         command += ["-map_metadata", "1", "-map_chapters", "1"]
-        command += self._encoder_args(ctx, stage="assemble")
+        encoder_args = self._encoder_args(ctx, stage="assemble")
+        command += encoder_args
         command += self._color_args(source_info)
         command += ["-c:a", "copy"]
         if include_subtitles and source_info.subtitle_codecs:
@@ -1946,7 +2154,14 @@ class ProductionV2Executor:
         if container == "mp4":
             command += ["-movflags", "+faststart"]
         command += ["-progress", "pipe:1", "-nostats", str(destination)]
-        self._run_ffmpeg(ctx, command, stage="assemble", total_frames=upscaled.frame_count, label="final mux")
+        self._run_ffmpeg_with_encoder_fallback(
+            ctx,
+            command,
+            encoder_args=encoder_args,
+            stage="assemble",
+            total_frames=upscaled.frame_count,
+            label="final mux",
+        )
 
     def _remux_source(self, ctx: _JobContext, source_info: _MediaInfo, destination: Path, *, include_subtitles: bool) -> None:
         """skip_bypass: no mosaic spans were detected, so the source video is stream-copied losslessly."""
@@ -1965,16 +2180,59 @@ class ProductionV2Executor:
         ctx.metrics["assembly"] = {"strategy": "skip_bypass_stream_copy", "video_reencoded": False}
 
     @staticmethod
-    def _encoder_args(ctx: _JobContext, *, stage: str) -> list[str]:
+    def _encoder_args(ctx: _JobContext, *, stage: str, force_cpu: bool = False) -> list[str]:
         output_settings = ctx.request.get("output") or {}
         codec_id = str(output_settings.get("codec", "h264"))
         if codec_id not in _CODEC:
             raise _ExecutionError("codec_unsupported", "The requested output codec is unsupported.", stage=stage)
         encoder, crf_by_quality, extra = _CODEC[codec_id]
-        if encoder not in _ffmpeg_encoders():
-            raise _ExecutionError("encoder_unavailable", f"FFmpeg on this machine has no {encoder} encoder.", stage=stage, remediation="Install an FFmpeg build with the requested encoder.")
         crf = crf_by_quality.get(str(output_settings.get("quality", "same_as_source")), crf_by_quality["same_as_source"])
+        nvenc_encoder = {"h264": "h264_nvenc", "hevc": "hevc_nvenc", "av1": "av1_nvenc"}[codec_id]
+        preference = str(output_settings.get("encoder_preference", "auto"))
+        encoders = _ffmpeg_encoders()
+        if not force_cpu and preference in {"auto", "nvenc"} and nvenc_encoder in encoders:
+            nvenc_extra = ["-preset", "p4", "-rc", "vbr", "-cq", crf]
+            if codec_id == "hevc":
+                nvenc_extra += ["-tag:v", "hvc1"]
+            return ["-c:v", nvenc_encoder, *nvenc_extra, "-pix_fmt", "yuv420p"]
+        if encoder not in encoders:
+            raise _ExecutionError("encoder_unavailable", f"FFmpeg on this machine has no {encoder} encoder.", stage=stage, remediation="Install an FFmpeg build with the requested encoder.")
         return ["-c:v", encoder, *extra, "-crf", crf, "-pix_fmt", "yuv420p"]
+
+    def _run_ffmpeg_with_encoder_fallback(
+        self,
+        ctx: _JobContext,
+        command: list[str],
+        *,
+        encoder_args: list[str],
+        stage: str,
+        total_frames: int,
+        label: str,
+    ) -> None:
+        try:
+            self._run_ffmpeg(ctx, command, stage=stage, total_frames=total_frames, label=label)
+        except _ExecutionError:
+            if not any(value.endswith("_nvenc") for value in encoder_args):
+                raise
+            try:
+                start = next(
+                    index
+                    for index in range(len(command) - len(encoder_args) + 1)
+                    if command[index : index + len(encoder_args)] == encoder_args
+                )
+            except StopIteration:
+                raise _ExecutionError("encoder_fallback_failed", "The NVENC command could not be converted to CPU encoding.", stage=stage) from None
+            output = Path(command[-1])
+            with contextlib.suppress(OSError):
+                output.unlink(missing_ok=True)
+            cpu_args = self._encoder_args(ctx, stage=stage, force_cpu=True)
+            fallback = command[:start] + cpu_args + command[start + len(encoder_args) :]
+            self._run_ffmpeg(ctx, fallback, stage=stage, total_frames=total_frames, label=f"{label} (CPU fallback)")
+            ctx.metrics["assembly_encoder"] = {"encoder": cpu_args[1], "nvenc_fallback": True}
+
+    @staticmethod
+    def _concat_file_line(path: Path) -> str:
+        return "file '" + path.as_posix().replace("'", "'\\''") + "'\n"
 
     @staticmethod
     def _color_args(source_info: _MediaInfo) -> list[str]:
@@ -2045,11 +2303,16 @@ class ProductionV2Executor:
             subtitle = ctx.request["subtitle"]
             model_root = self._runtime.subtitle_model_root()
             try:
-                generated = self._bindings.generate_subtitles(
+                generated = _call_with_supported_kwargs(
+                    self._bindings.generate_subtitles,
                     ctx.source,
                     **({"model_root": model_root} if model_root else {}),
                     checkpoint=subtitle["checkpoint"],
                     device=subtitle["device"],
+                    vad_filter=subtitle.get("vad_filter", False),
+                    source_language=subtitle.get("source_language", "auto"),
+                    task=subtitle.get("task", "auto"),
+                    sidecar_srt=subtitle.get("sidecar_srt", False),
                 )
             except SubtitleEngineError as exc:
                 raise _ExecutionError(exc.reason_code if isinstance(exc.reason_code, str) else "subtitle_generation_failed", "Local subtitle generation failed.", stage="assemble") from exc
@@ -2060,7 +2323,11 @@ class ProductionV2Executor:
             srt = ctx.workdir / "generated.srt"
             srt.write_text(generated.srt, encoding="utf-8", newline="")
             result = mux_generated_english_subtitles(video_path=video, subtitle_path=srt, output_path=destination, overwrite=False)
-            return {"action": "generate", "generated_subtitle_codec": result.generated_subtitle_codec, "source_subtitle_streams_preserved": result.source_subtitle_streams_preserved}
+            summary = {"action": "generate", "generated_subtitle_codec": result.generated_subtitle_codec, "source_subtitle_streams_preserved": result.source_subtitle_streams_preserved}
+            if subtitle.get("sidecar_srt"):
+                sidecar = self._write_srt(ctx.output.parent, f".{ctx.output.stem}.nirmal-{uuid.uuid4().hex}", generated.srt)
+                summary["_sidecar_srt_candidate"] = str(sidecar)
+            return summary
         except SubtitleMuxError as exc:
             raise _ExecutionError("subtitle_mux_failed", "The subtitle track could not be muxed.", stage="assemble") from exc
 
@@ -2205,6 +2472,39 @@ class ProductionV2Executor:
         except FileExistsError as exc:
             raise _ExecutionError("output_collision", "The requested output path already exists.", stage="output_verify") from exc
         candidate.unlink(missing_ok=True)
+
+    @classmethod
+    def _publish_candidate_with_sidecar(
+        cls,
+        candidate: Path,
+        output: Path,
+        sidecar_candidate: Path,
+        sidecar_output: Path,
+        *,
+        overwrite: bool,
+    ) -> None:
+        """Publish an SRT sidecar and verified video as one recoverable operation."""
+        backup: Path | None = None
+        sidecar_published = False
+        if overwrite and sidecar_output.exists():
+            backup = sidecar_output.with_name(f".{sidecar_output.name}.nirmal-backup-{uuid.uuid4().hex}")
+            os.replace(sidecar_output, backup)
+        try:
+            cls._publish_candidate(sidecar_candidate, sidecar_output, overwrite=overwrite)
+            sidecar_published = True
+            cls._publish_candidate(candidate, output, overwrite=overwrite)
+        except BaseException:
+            if sidecar_published:
+                with contextlib.suppress(OSError):
+                    sidecar_output.unlink(missing_ok=True)
+            if backup is not None and backup.exists():
+                with contextlib.suppress(OSError):
+                    os.replace(backup, sidecar_output)
+            raise
+        else:
+            if backup is not None:
+                with contextlib.suppress(OSError):
+                    backup.unlink(missing_ok=True)
 
 
 __all__ = ["ProductionV2Executor", "V2StageBindings"]

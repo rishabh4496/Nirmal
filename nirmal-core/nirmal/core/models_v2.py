@@ -128,6 +128,7 @@ class UpscaleSettings(StrictV2Model):
     detail_synthesis: Literal["conservative", "balanced", "high"]
     device_policy: Literal["auto", "explicit"]
     device_ids: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(default_factory=list)
+    precision: Literal["auto", "fp16", "fp32"] = Field(default="auto", exclude_if=lambda value: value == "auto")
     tile_size: Annotated[int, Field(strict=True, gt=0)] | None = None
     tile_overlap: Annotated[int, Field(strict=True, gt=0)] | None = None
     segmentation: SegmentationSettings = Field(default_factory=SegmentationSettings)
@@ -156,6 +157,7 @@ class RestorationSettings(StrictV2Model):
     """Restoration-only subset; output paths and final encoding stay in v2 output."""
     detector_id: Literal["rfdetr-seg-medium"] = "rfdetr-seg-medium"
     model_id: str = "kiyo-ltx-v1.2"
+    non_commercial_accepted: bool = Field(default=False, exclude_if=lambda value: value is False)
     sensitivity: Sensitivity = Sensitivity.NORMAL
     prior_demosaic_sensitivity: Sensitivity = Sensitivity.NORMAL
     minimum_area_percent: Annotated[float, Field(strict=True, ge=0.0, le=100.0, allow_inf_nan=False)] = 2.0
@@ -189,7 +191,7 @@ class RestorationSettings(StrictV2Model):
         try:
             values = self.model_dump(mode="json")
             for name in ("ltx_strength", "ltx_window_frames", "ltx_overlap_frames", "tail_reflect_pad_frames"):
-                if values[name] is None and name not in self.model_fields_set:
+                if values[name] is None:
                     values.pop(name)
             JobSettings.model_validate_json(json.dumps(values))
         except ValidationError as exc:
@@ -206,8 +208,18 @@ class SubtitleSettings(StrictV2Model):
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
-    checkpoint: Literal["faster-whisper-small"] = SUBTITLE_CHECKPOINT
+    checkpoint: Literal[
+        "faster-whisper-tiny",
+        "faster-whisper-base",
+        "faster-whisper-small",
+        "faster-whisper-medium",
+        "faster-whisper-large-v3-turbo",
+    ] = SUBTITLE_CHECKPOINT
     device: Literal["auto", "cuda", "cpu"] = "auto"
+    vad_filter: bool = Field(default=False, exclude_if=lambda value: value is False)
+    source_language: str = Field(default="auto", exclude_if=lambda value: value == "auto")
+    task: Literal["auto", "transcribe", "translate"] = Field(default="auto", exclude_if=lambda value: value == "auto")
+    sidecar_srt: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
 def mode_validation_field(
@@ -295,7 +307,15 @@ def validate_upscale_against_model(settings: UpscaleSettings, model: Any) -> Non
     if settings.family != model.family:
         raise ValueError("family does not match the selected model")
     if isinstance(settings.scale, FactorScale) and settings.scale.value not in model.supported_scales:
-        raise ValueError("scale.value is not supported by the selected model")
+        supported = tuple(float(value) for value in getattr(model, "supported_scales", ()))
+        fast_4x_resample = (
+            settings.family == "fast"
+            and getattr(model, "family", None) == "fast"
+            and 4.0 in supported
+            and settings.scale.value in {1.5, 2.0}
+        )
+        if not fast_4x_resample:
+            raise ValueError("scale.value is not supported by the selected model")
     if settings.temporal_stability not in model.temporal_stability_modes:
         raise ValueError("temporal_stability is not supported by the selected model")
     if not model.detail_levels:
@@ -322,6 +342,7 @@ class OutputSettings(StrictV2Model):
     container: Literal["auto", "mp4", "mkv"] = "auto"
     codec: Literal["h264", "hevc", "av1"]
     quality: Quality
+    encoder_preference: Literal["auto", "nvenc", "cpu"] = Field(default="auto", exclude_if=lambda value: value == "auto")
     overwrite: Literal["reject", "replace"] = "reject"
     color_policy: Literal["sdr_bt709_only"]
 

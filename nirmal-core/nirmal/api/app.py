@@ -697,6 +697,26 @@ def _validate_upscale_engine(settings: UpscaleSettings, provider: Callable[[str]
     return package
 
 
+def _resolve_auto_upscale(settings: UpscaleSettings, provider: Callable[[str], Any] | None) -> UpscaleSettings:
+    """Resolve the stable v2 `auto` choice to the first ready fast model."""
+    if settings.model_id != "auto":
+        return settings
+    package = _load_upscale_api()
+    for model_id in ("fast.span", "fast.realplksr", "fast.realesrgan-x4plus"):
+        model = package.get_model(model_id)
+        if model is None or getattr(model, "family", None) != "fast":
+            continue
+        status = provider(model_id) if provider is not None else _upscale_engine_status(package, model_id)
+        if _status_state(status) == "available" and bool(getattr(status, "available", False)):
+            return settings.model_copy(update={"model_id": model_id})
+    raise _ApiFault(
+        409,
+        "engine_not_available",
+        "No verified fast upscaler is ready for the automatic selection.",
+        details={"model_id": "auto", "reason_code": "fast_upscale_unavailable"},
+    )
+
+
 def _restoration_engine_reason(settings: RestorationSettings) -> str | None:
     """``None`` when the isolated LTX restoration worker is configured and its weights are present.
 
@@ -1270,17 +1290,8 @@ def create_app(
                 f"{body.mode} is not implemented in this slice.",
                 details={"field": "mode"},
             )
-        if body.mode == "restore_only_and_subtitle" and body.restoration_settings is not None:
-            # Subtitle modes that include restoration must not be accepted unless
-            # the selected restoration worker reports ready now.
-            restoration_reason_code = await asyncio.to_thread(restoration_reason, body.restoration_settings)
-            if restoration_reason_code is not None:
-                raise _ApiFault(
-                    409,
-                    "engine_not_available",
-                    "The selected engine is not available.",
-                    details={"model_id": body.restoration_settings.model_id, "reason_code": restoration_reason_code},
-                )
+        if body.upscale is not None and body.upscale.model_id == "auto":
+            body = body.model_copy(update={"upscale": _resolve_auto_upscale(body.upscale, engine_status_provider)})
         if body.upscale is not None:
             package = _validate_upscale_engine(body.upscale, engine_status_provider)
         elif body.mode == "subtitle_only":
@@ -1322,11 +1333,22 @@ def create_app(
                 retryable=True,
             )
         if (
-            production_executor_bound
-            and body.mode in RESTORATION_MODES
-            and body.mode != "restore_only_and_subtitle"
+            body.mode in RESTORATION_MODES
+            and (production_executor_bound or body.mode == "restore_only_and_subtitle")
             and body.restoration_settings is not None
         ):
+            if (
+                production_executor_bound
+                and body.restoration_settings.model_id == "kiyo-ltx-v1.2"
+                and not body.restoration_settings.non_commercial_accepted
+                and not model_hub.manifest.non_commercial_accepted()
+            ):
+                raise _ApiFault(
+                    409,
+                    "non_commercial_acceptance_required",
+                    "Kiyo LTX v1.2 requires acceptance of its non-commercial license terms before use.",
+                    details={"model_id": "kiyo-ltx-v1.2", "reason_code": "non_commercial_acceptance_required"},
+                )
             # The production executor runs restoration on this machine's local
             # stack, so a restoration mode is only accepted when that stack is ready.
             restoration_reason_code = await asyncio.to_thread(restoration_reason, body.restoration_settings)

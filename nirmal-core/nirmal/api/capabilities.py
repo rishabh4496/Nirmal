@@ -12,6 +12,15 @@ import subprocess
 import time
 from typing import Any
 
+
+SUBTITLE_CHECKPOINTS = [
+    "faster-whisper-tiny",
+    "faster-whisper-base",
+    "faster-whisper-small",
+    "faster-whisper-medium",
+    "faster-whisper-large-v3-turbo",
+]
+
 PROBE_TIMEOUT_SECONDS = 1.5
 CACHE_SECONDS = 5.0
 
@@ -300,6 +309,8 @@ def probe_capabilities(runtime: Any | None = None, *, executor_bound: bool = Tru
         "gpu_probe": gpu_probe,
         "gpus": gpus,
         "media_tools": {"ffmpeg": ffmpeg, "ffprobe": ffprobe, "ffmpeg_features": ffmpeg_features},
+        "nvenc_available": bool(ffmpeg_features["nvenc_encoders"]),
+        "subtitle_checkpoints": list(SUBTITLE_CHECKPOINTS),
         "optional_backends": {
             name: _optional_backend(
                 spec.module,

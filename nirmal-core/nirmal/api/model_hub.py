@@ -19,6 +19,7 @@ import contextlib
 import hashlib
 import hmac
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -50,6 +51,13 @@ RESTORATION_MODEL_ID = "kiyo-ltx-v1.2"
 KIYO_V4_MODEL_ID = "kiyo-v4"
 RESTORATION_WEIGHTS_VERSION = "ltx-v1.2"
 SUBTITLE_CHECKPOINT = "faster-whisper-small"
+SUBTITLE_CHECKPOINTS = (
+    "faster-whisper-tiny",
+    "faster-whisper-base",
+    "faster-whisper-small",
+    "faster-whisper-medium",
+    "faster-whisper-large-v3-turbo",
+)
 CATEGORIES = ("restoration", "detector", "upscale", "subtitle", "lora")
 DOWNLOAD_STATES = ("idle", "downloading", "verifying", "completed", "failed", "cancelled")
 _REASON_CODE = re.compile(r"[a-z0-9_.-]{1,80}")
@@ -243,7 +251,13 @@ class LocalModelManifest:
     def __init__(self, path: Path | None) -> None:
         self._path = path
         self._lock = threading.RLock()
-        self._data: dict[str, Any] = {"version": 1, "adopted_roots": [], "ltx_worker_python": None, "loras": []}
+        self._data: dict[str, Any] = {
+            "version": 1,
+            "adopted_roots": [],
+            "ltx_worker_python": None,
+            "loras": [],
+            "non_commercial_accepted": False,
+        }
         self._load()
 
     @property
@@ -270,6 +284,7 @@ class LocalModelManifest:
             "adopted_roots": roots,
             "ltx_worker_python": python if isinstance(python, str) else None,
             "loras": loras,
+            "non_commercial_accepted": raw.get("non_commercial_accepted") is True,
         }
 
     def _save(self) -> None:
@@ -294,6 +309,18 @@ class LocalModelManifest:
     def ltx_worker_python(self) -> str | None:
         with self._lock:
             return self._data["ltx_worker_python"]
+
+    def non_commercial_accepted(self) -> bool:
+        with self._lock:
+            return self._data["non_commercial_accepted"] is True
+
+    def set_non_commercial_accepted(self, accepted: bool) -> bool:
+        if not isinstance(accepted, bool):
+            raise ValueError("non_commercial_accepted must be a boolean")
+        with self._lock:
+            self._data["non_commercial_accepted"] = accepted
+            self._save()
+            return accepted
 
     def adopt(self, root: Path, interpreter: Path | None) -> None:
         with self._lock:
@@ -1350,7 +1377,7 @@ class ModelHub:
         items: list[dict[str, Any]] = []
         items.extend(self._registry_items(stored_artifacts))
         items.extend(self._upscale_items())
-        items.append(self._subtitle_item())
+        items.extend(self._subtitle_items())
         for lora in self.list_loras():
             items.append({
                 "model_id": lora["lora_id"] or f"unregistered:{lora['name']}",
@@ -1458,6 +1485,23 @@ class ModelHub:
                 "download_supported": bool(target and target.supported),
                 "download_state": self.downloads.state(model.model_id),
                 "reason": reason,
+                "reason_code": "diffusion_runtime_not_installed" if model.model_id in {"flashvsr-plus", "seedvr2-3b"} else reason,
+                "experimental": model.model_id in {"flashvsr-plus", "seedvr2-3b"},
+                "runnable_default": bool(ready) and model.model_id not in {
+                    "open-jasna-ltx",
+                    "ltx-2.5-ic-loras",
+                    "flashvsr-plus",
+                    "seedvr2-3b",
+                },
+                "license_tier": "non_commercial_opt_in" if model.model_id == RESTORATION_MODEL_ID else None,
+                "vram_tier": (
+                    "TIER_12GB_RTX4070"
+                    if model.model_id == "flashvsr-plus"
+                    else None
+                    if model.model_id == "seedvr2-3b"
+                    else None
+                ),
+                "minimum_vram_gb": 12 if model.model_id == "flashvsr-plus" else 24 if model.model_id == "seedvr2-3b" else None,
             })
         return result
 
@@ -1490,35 +1534,62 @@ class ModelHub:
             })
         return result
 
-    def _subtitle_item(self) -> dict[str, Any]:
-        status = self.runtime.subtitle_status()
+    def _subtitle_items(self) -> list[dict[str, Any]]:
         license_id = None
         with contextlib.suppress(ImportError):
             license_id = getattr(importlib.import_module("nirmal.subtitles.engine"), "MODEL_LICENSE", None)
-        local = Path(status.model_root) / SUBTITLE_CHECKPOINT if status.model_root else None
-        installed = bool(local and (local / "model.bin").is_file())
-        size = None
-        if installed and local is not None:
-            with contextlib.suppress(OSError):
-                size = sum(path.stat().st_size for path in local.iterdir() if path.is_file())
-        return {
-            "model_id": SUBTITLE_CHECKPOINT,
-            "display_name": "faster-whisper small",
-            "category": "subtitle",
-            "license_id": license_id,
-            "license_label": license_id,
-            "license_status": "declared_upstream" if license_id else "unknown",
-            "installed": installed,
-            # Checkpoint bytes are verified before package/device readiness is checked.
-            "verified": status.available or (status.reason_code is not None and status.reason_code not in _SUBTITLE_ARTIFACT_REASONS),
-            "ready": status.available,
-            "requires_hf_token": False,
-            "local_path": str(local) if installed and local is not None else None,
-            "size_bytes": size,
-            "download_supported": True,
-            "download_state": self.downloads.state(SUBTITLE_CHECKPOINT),
-            "reason": status.reason_code,
+        display_names = {
+            "faster-whisper-tiny": "faster-whisper tiny",
+            "faster-whisper-base": "faster-whisper base",
+            "faster-whisper-small": "faster-whisper small",
+            "faster-whisper-medium": "faster-whisper medium",
+            "faster-whisper-large-v3-turbo": "faster-whisper large v3 turbo",
         }
+        items: list[dict[str, Any]] = []
+        for checkpoint in SUBTITLE_CHECKPOINTS:
+            try:
+                parameters = inspect.signature(self.runtime.subtitle_status).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            if "checkpoint" in parameters or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+            ):
+                status = self.runtime.subtitle_status(checkpoint=checkpoint)
+            elif checkpoint == SUBTITLE_CHECKPOINT:
+                status = self.runtime.subtitle_status()
+            else:
+                status = SubtitleStatus(False, "unknown_checkpoint", None)
+            local = Path(status.model_root) / checkpoint if status.model_root else None
+            installed = bool(local and (local / "model.bin").is_file())
+            size = None
+            if installed and local is not None:
+                with contextlib.suppress(OSError):
+                    size = sum(path.stat().st_size for path in local.iterdir() if path.is_file())
+            items.append({
+                "model_id": checkpoint,
+                "display_name": display_names[checkpoint],
+                "category": "subtitle",
+                "license_id": license_id or "MIT",
+                "license_label": license_id or "MIT",
+                "license_status": "declared_upstream",
+                "installed": installed,
+                # A checkpoint's presence is distinct from the current runtime's support.
+                "verified": status.available or (status.reason_code is not None and status.reason_code not in _SUBTITLE_ARTIFACT_REASONS),
+                "ready": status.available,
+                "requires_hf_token": False,
+                "local_path": str(local) if installed and local is not None else None,
+                "size_bytes": size,
+                "download_supported": checkpoint == SUBTITLE_CHECKPOINT,
+                "download_state": self.downloads.state(checkpoint),
+                "reason": status.reason_code,
+                "reason_code": status.reason_code,
+                "runnable_default": checkpoint == SUBTITLE_CHECKPOINT and status.available,
+                "experimental": False,
+            })
+        return items
+
+    def _subtitle_item(self) -> dict[str, Any]:
+        return next(item for item in self._subtitle_items() if item["model_id"] == SUBTITLE_CHECKPOINT)
 
 
 # ---------------------------------------------------------------------------
@@ -1537,6 +1608,10 @@ class KukkiriImportBody(_StrictBody):
 class LoraRegisterBody(_StrictBody):
     path: str = Field(min_length=1, max_length=4096)
     name: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class LicenseAcceptanceBody(_StrictBody):
+    non_commercial_accepted: bool
 
 
 async def _optional_json(request: Request, model: type[BaseModel]) -> Any:
@@ -1565,6 +1640,7 @@ def create_model_hub_router(*, hub: ModelHub, list_stored_artifacts: Callable[[]
         return {
             "categories": list(CATEGORIES),
             "items": items,
+            "non_commercial_accepted": hub.manifest.non_commercial_accepted(),
             "roots": {
                 "restoration": [str(root) for root in hub.runtime.restoration_roots()],
                 "upscale": [str(root) for root in hub.runtime.upscale_roots()],
@@ -1572,6 +1648,12 @@ def create_model_hub_router(*, hub: ModelHub, list_stored_artifacts: Callable[[]
                 "autodiscovery": autodiscovery_enabled(hub.runtime.env),
             },
         }
+
+    @router.put("/api/v1/models/license-acceptance")
+    async def update_license_acceptance(request: Request) -> dict[str, bool]:
+        body = await _optional_json(request, LicenseAcceptanceBody)
+        accepted = await asyncio.to_thread(hub.manifest.set_non_commercial_accepted, body.non_commercial_accepted)
+        return {"non_commercial_accepted": accepted}
 
     @router.post("/api/v1/models/import-kukkiri")
     async def import_kukkiri(request: Request) -> dict[str, Any]:
