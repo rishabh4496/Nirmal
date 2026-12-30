@@ -124,7 +124,7 @@ export function PresetModePanel({
       </div>
 
       {showRestorationControls && (
-        <div className="nirmal-upscale-grid" aria-label="Standalone demosaic and restoration engine settings">
+        <div className="nirmal-upscale-grid" role="group" aria-label="Standalone demosaic and restoration engine settings">
           <label className="nirmal-upscale-field" htmlFor="nirmal-restoration-model">
             <span>Demosaic / restoration model</span>
             <select

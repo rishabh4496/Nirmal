@@ -1411,10 +1411,11 @@ export default function App({
                         </div>
 
                         <form className="scan-form" onSubmit={(event) => void startScan(event)}>
-                          <label className="scan-field">
-                            <span>Source video path</span>
+                          <div className="scan-field">
+                            <label htmlFor="scan-source-path">Source video path</label>
                             <div className="scan-input-row">
                               <input
+                                id="scan-source-path"
                                 autoComplete="off"
                                 value={inputPath}
                                 onChange={(event) => setInputPath(event.currentTarget.value)}
@@ -1424,16 +1425,18 @@ export default function App({
                               <button
                                 type="button"
                                 className="m3-btn-tonal m3-input-browse-btn"
+                                aria-label="Browse source video file"
                                 onClick={() => void addUpscaleFiles(true)}
                               >
                                 Browse…
                               </button>
                             </div>
-                          </label>
-                          <label className="scan-field">
-                            <span>Output file path (later stage)</span>
+                          </div>
+                          <div className="scan-field">
+                            <label htmlFor="scan-output-path">Output file path (later stage)</label>
                             <div className="scan-input-row">
                               <input
+                                id="scan-output-path"
                                 autoComplete="off"
                                 value={outputPath}
                                 onChange={(event) => setOutputPath(event.currentTarget.value)}
@@ -1443,17 +1446,19 @@ export default function App({
                               <button
                                 type="button"
                                 className="m3-btn-tonal m3-input-browse-btn"
+                                aria-label="Choose output folder"
                                 onClick={() => void browseScanOutputFolder()}
                               >
                                 Folder…
                               </button>
                             </div>
                             <small>Stage 1 scans and saves its manifest. It does not create this video yet.</small>
-                          </label>
-                          <label className="scan-field scan-field-wide">
-                            <span>Verified detector weights folder</span>
+                          </div>
+                          <div className="scan-field scan-field-wide">
+                            <label htmlFor="scan-weights-root">Verified detector weights folder</label>
                             <div className="scan-input-row">
                               <input
+                                id="scan-weights-root"
                                 autoComplete="off"
                                 value={weightsRoot}
                                 onChange={(event) => setWeightsRoot(event.currentTarget.value)}
@@ -1463,12 +1468,13 @@ export default function App({
                               <button
                                 type="button"
                                 className="m3-btn-tonal m3-input-browse-btn"
+                                aria-label="Browse verified detector weights folder"
                                 onClick={() => void browseScanWeightsFolder()}
                               >
                                 Browse…
                               </button>
                             </div>
-                          </label>
+                          </div>
                           <div className="scan-form-actions">
                             <button className="scan-start-button" type="submit" disabled={!connection.connected || submitting}>
                               {submitting ? 'Starting scan…' : 'Start real scan'}

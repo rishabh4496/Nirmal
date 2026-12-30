@@ -104,6 +104,10 @@ export function MediaDropzone({
   const [manualPath, setManualPath] = useState('')
   const [dropNotice, setDropNotice] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const onAddPathsRef = useRef(onAddPaths)
+  useEffect(() => {
+    onAddPathsRef.current = onAddPaths
+  }, [onAddPaths])
   const desktopShell = typeof window !== 'undefined' && isTauri()
 
   // Native Tauri drag-and-drop gives full local Windows file paths when users drag from Explorer.
@@ -115,7 +119,7 @@ export function MediaDropzone({
     void import('@tauri-apps/api/webview')
       .then(async ({ getCurrentWebview }) => {
         if (!active) return
-        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+        const dispose = await getCurrentWebview().onDragDropEvent((event) => {
           if (!active) return
           const payload = event.payload
           if (payload.type === 'enter' || payload.type === 'over') {
@@ -126,11 +130,16 @@ export function MediaDropzone({
             setDragging(false)
             const droppedPaths = payload.paths.filter((p) => p.trim().length > 0)
             if (droppedPaths.length > 0) {
-              onAddPaths(droppedPaths, 'file')
+              onAddPathsRef.current(droppedPaths, 'file')
               setDropNotice(`Added ${droppedPaths.length} dropped ${droppedPaths.length === 1 ? 'item' : 'items'} from Explorer.`)
             }
           }
         })
+        if (!active) {
+          dispose()
+        } else {
+          unlisten = dispose
+        }
       })
       .catch(() => {
         // Fallback to native file picker buttons if webview drag-drop API is unavailable.
@@ -138,9 +147,12 @@ export function MediaDropzone({
 
     return () => {
       active = false
-      if (unlisten) unlisten()
+      if (unlisten) {
+        unlisten()
+        unlisten = null
+      }
     }
-  }, [desktopShell, onAddPaths])
+  }, [desktopShell])
 
   const handleBrowseClick = useCallback(() => {
     if (desktopShell) {
@@ -240,6 +252,7 @@ export function MediaDropzone({
       <input
         ref={fileInputRef}
         type="file"
+        tabIndex={-1}
         className="visually-hidden"
         accept="video/*,.mkv,.mp4,.mov,.avi,.ts,.m2ts,.mts,.webm,.wmv,.flv,.m4v"
         multiple={variant !== 'scan'}

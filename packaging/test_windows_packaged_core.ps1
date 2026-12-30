@@ -123,7 +123,7 @@ try {
         if ($null -ne $pyCmd) { $pyExe = $pyCmd.Source }
     }
     if (Test-Path -LiteralPath $pyExe -PathType Leaf) {
-        $parityScript = "import hashlib, json, pathlib, sys; root=pathlib.Path(sys.argv[1]); m=json.loads((root/'stage-manifest.json').read_text(encoding='utf-8-sig')); core=root/'nirmal-core'; files=sorted([p for p in core.rglob('*') if p.is_file()], key=lambda p: p.relative_to(core).as_posix()); h=hashlib.sha256(); [h.update((p.relative_to(core).as_posix() + ':' + hashlib.sha256(p.read_bytes()).hexdigest() + '\n').encode('utf-8')) for p in files]; actual=h.hexdigest(); expected=m['core_payload_sha256'].lower(); assert actual==expected, f'Rust/Python ordinal hash mismatch: expected={expected} actual={actual}'"
+        $parityScript = "import hashlib, json, pathlib, sys; root=pathlib.Path(sys.argv[1]); m=json.loads((root/'stage-manifest.json').read_text(encoding='utf-8-sig')); core=root/'nirmal-core'; files=[p for p in core.rglob('*') if p.is_file()] + [root/'scripts'/'setup_core.ps1']; entries=sorted((p.relative_to(root).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()) for p in files); payload=('\n'.join(f'{digest}  {rel}' for rel, digest in entries) + '\n').encode('utf-8'); actual=hashlib.sha256(payload).hexdigest(); expected=m['core_payload_sha256'].lower(); assert actual==expected, f'Rust/Python ordinal hash mismatch: expected={expected} actual={actual}'"
         & $pyExe -c $parityScript $stageDir
         if ($LASTEXITCODE -ne 0) {
             throw "Cross-language ordinal SHA-256 parity check failed (exit code $LASTEXITCODE)."

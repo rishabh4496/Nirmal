@@ -82,7 +82,7 @@ html[data-nirmal-theme="paper"] {
   --nle-border-strong: rgba(2, 132, 199, 0.48);
   --nle-ink: #0f172a;
   --nle-ink-soft: #42526e;
-  --nle-cyan: #0284c7;
+  --nle-cyan: #0369a1;
   --nle-violet: #4f46e5;
   --nle-emerald: #059669;
   --nle-amber: #d97706;
@@ -1989,7 +1989,7 @@ html[data-nirmal-theme="paper"] body::before {
 }
 
 .m3-topbar-upload-btn {
-  background: linear-gradient(135deg, #4f46e5 0%, #06b6d4 100%) !important;
+  background: linear-gradient(135deg, #4338ca 0%, #0369a1 100%) !important;
   border-color: rgba(56, 189, 248, 0.65) !important;
   color: #ffffff !important;
   font-weight: 700 !important;
@@ -2069,7 +2069,7 @@ html[data-nirmal-theme="paper"] body::before {
 .m3-dropzone-shell .m3-btn-primary,
 .m3-studio-frame .m3-upload-primary-btn {
   border: 1px solid rgba(56, 189, 248, 0.56) !important;
-  background: linear-gradient(135deg, #4f46e5 0%, #0284c7 58%, #06b6d4 100%) !important;
+  background: linear-gradient(135deg, #4338ca 0%, #0369a1 58%, #0e7490 100%) !important;
   color: #ffffff !important;
   box-shadow: 0 8px 22px rgba(79, 70, 229, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.24) !important;
 }
@@ -2644,14 +2644,14 @@ html[data-nirmal-theme="paper"] .m3-studio-frame .hero-signal-live {
   color: var(--nle-ink) !important;
 }
 
-/* Vibrant Indigo-Cyan Primary Buttons across Scan, Workflow & Queue */
+/* Vibrant Indigo-Cyan Primary Buttons across Scan, Workflow & Queue (WCAG AA contrast) */
 .m3-studio-frame .scan-start-button,
 .m3-studio-frame .nirmal-upscale-button.nirmal-upscale-button-primary {
   min-height: 42px !important;
   padding: 0 20px !important;
   border-radius: 999px !important;
   border: 1px solid rgba(56, 189, 248, 0.54) !important;
-  background: linear-gradient(135deg, #4f46e5 0%, #0284c7 58%, #06b6d4 100%) !important;
+  background: linear-gradient(135deg, #4338ca 0%, #0369a1 58%, #0e7490 100%) !important;
   color: #ffffff !important;
   font-size: 0.86rem !important;
   font-weight: 700 !important;
@@ -2811,22 +2811,40 @@ html[data-nirmal-theme="paper"] .m3-studio-frame .nirmal-upscale-error-text {
   color: var(--nle-ink);
 }
 
-/* Lite / GPU Saver Zero-GPU Flatness for new v1.1.1 surfaces */
-html[data-nirmal-lite="on"] .m3-dropzone-shell,
-html[data-nirmal-gpu-saver="active"] .m3-dropzone-shell,
-html[data-nirmal-lite="on"] .m3-context-strip,
-html[data-nirmal-gpu-saver="active"] .m3-context-strip {
+/* Lite / GPU Saver Zero-GPU Flatness for all v1.1.1 surfaces, icons & hover states */
+html[data-nirmal-lite="on"] .m3-studio-frame .m3-dropzone-shell,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .m3-dropzone-shell,
+html[data-nirmal-lite="on"] .m3-studio-frame .m3-context-strip,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .m3-context-strip,
+html[data-nirmal-lite="on"] .m3-studio-frame .m3-dropzone-icon-wrap,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .m3-dropzone-icon-wrap {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   background: var(--nle-bg-panel-solid) !important;
   box-shadow: none !important;
   transform: none !important;
+  filter: none !important;
 }
 
-html[data-nirmal-lite="on"] .m3-btn-primary,
-html[data-nirmal-gpu-saver="active"] .m3-btn-primary,
-html[data-nirmal-lite="on"] .m3-topbar-upload-btn,
-html[data-nirmal-gpu-saver="active"] .m3-topbar-upload-btn {
+html[data-nirmal-lite="on"] .m3-studio-frame .m3-btn-primary,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .m3-btn-primary,
+html[data-nirmal-lite="on"] .m3-studio-frame .m3-btn-primary:hover,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .m3-btn-primary:hover,
+html[data-nirmal-lite="on"] .m3-studio-frame .m3-btn-tonal:hover,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .m3-btn-tonal:hover,
+html[data-nirmal-lite="on"] .m3-studio-frame .m3-topbar-upload-btn,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .m3-topbar-upload-btn,
+html[data-nirmal-lite="on"] .m3-studio-frame .m3-topbar-upload-btn:hover,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .m3-topbar-upload-btn:hover,
+html[data-nirmal-lite="on"] .m3-studio-frame .scan-start-button,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .scan-start-button,
+html[data-nirmal-lite="on"] .m3-studio-frame .scan-start-button:hover,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .scan-start-button:hover,
+html[data-nirmal-lite="on"] .m3-studio-frame .nirmal-upscale-button.nirmal-upscale-button-primary,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .nirmal-upscale-button.nirmal-upscale-button-primary,
+html[data-nirmal-lite="on"] .m3-studio-frame .nirmal-upscale-button.nirmal-upscale-button-primary:hover,
+html[data-nirmal-gpu-saver="active"] .m3-studio-frame .nirmal-upscale-button.nirmal-upscale-button-primary:hover {
   box-shadow: none !important;
   transform: none !important;
+  filter: none !important;
 }
