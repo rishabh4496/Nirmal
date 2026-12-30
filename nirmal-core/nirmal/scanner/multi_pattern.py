@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -46,6 +45,24 @@ class BlurCandidate:
     def __post_init__(self) -> None:
         if not math.isfinite(self.confidence) or not 0.0 <= self.confidence <= 1.0:
             raise ValueError("blur confidence must be in [0, 1]")
+
+
+@dataclass(frozen=True, slots=True)
+class YuNetDetection:
+    """YuNet face proposal with its five decoded facial landmarks."""
+
+    box: Box
+    score: float
+    landmarks: tuple[tuple[float, float], ...]
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.score) or not 0.0 <= self.score <= 1.0:
+            raise ValueError("score must be finite and in [0, 1]")
+        if len(self.landmarks) != 5 or any(
+            len(point) != 2 or not all(math.isfinite(value) for value in point)
+            for point in self.landmarks
+        ):
+            raise ValueError("landmarks must contain five finite x/y points")
 
 
 def _rgb_array(image_rgb: Any) -> np.ndarray:
@@ -281,6 +298,66 @@ def detect_mosaic_blocks(
     return _dedupe_mosaics(candidates)[:32]
 
 
+def _expand_box_to_local_mosaic_edges(
+    image_rgb: Any,
+    box: Box,
+    *,
+    margin: int = 96,
+) -> Box:
+    """Tighten a tracked box to nearby repeated mosaic block boundaries.
+
+    Only the local crop is analyzed. A candidate must overlap the tracked box,
+    which prevents a separate lattice in the surrounding background from
+    pulling the box outward.
+    """
+    if type(margin) is not int or margin < 0:
+        raise ValueError("margin must be a non-negative integer")
+    image = _rgb_array(image_rgb)
+    height, width = image.shape[:2]
+    tracked = box.clamped(width, height)
+    x0 = max(0, int(math.floor(tracked.x0)) - margin)
+    y0 = max(0, int(math.floor(tracked.y0)) - margin)
+    x1 = min(width, int(math.ceil(tracked.x1)) + margin)
+    y1 = min(height, int(math.ceil(tracked.y1)) + margin)
+    crop = image[y0:y1, x0:x1]
+    if crop.shape[0] < 48 or crop.shape[1] < 48:
+        return tracked
+
+    candidates = detect_mosaic_blocks(
+        crop,
+        min_block=12,
+        max_block=42,
+        min_area_percent=0.15,
+    )
+    overlapping: list[tuple[float, float, MosaicCandidate]] = []
+    for candidate in candidates:
+        candidate_box = Box(
+            candidate.box.x0 + x0,
+            candidate.box.y0 + y0,
+            candidate.box.x1 + x0,
+            candidate.box.y1 + y0,
+        )
+        overlap = _overlap_fraction(tracked, candidate_box)
+        if overlap <= 0.04:
+            continue
+        center_distance = math.hypot(
+            0.5 * (tracked.x0 + tracked.x1 - candidate_box.x0 - candidate_box.x1),
+            0.5 * (tracked.y0 + tracked.y1 - candidate_box.y0 - candidate_box.y1),
+        )
+        overlapping.append((overlap, -center_distance, candidate))
+    if not overlapping:
+        return tracked
+
+    _, _, selected = max(overlapping, key=lambda item: (item[0], item[1], item[2].confidence))
+    expanded = Box(
+        min(tracked.x0, selected.box.x0 + x0),
+        min(tracked.y0, selected.box.y0 + y0),
+        max(tracked.x1, selected.box.x1 + x0),
+        max(tracked.y1, selected.box.y1 + y0),
+    )
+    return expanded.clamped(width, height)
+
+
 def _uniform(array: np.ndarray, size: int) -> np.ndarray:
     if _ndi is not None:
         return _ndi.uniform_filter(array, size=size, mode="reflect")
@@ -480,7 +557,9 @@ class YuNetFaceRouter:
         ys = np.minimum((np.arange(target_h) * source_h / target_h).astype(int), source_h - 1)
         xs = np.minimum((np.arange(target_w) * source_w / target_w).astype(int), source_w - 1)
         resized = image[ys[:, None], xs[None, :], :][:, :, ::-1]  # YuNet's training input is BGR.
-        tensor = resized - np.asarray((104.0, 117.0, 123.0), dtype=np.float32)
+        # FaceDetectorYN feeds the model raw BGR intensities through
+        # blobFromImage's default scale=1 and mean=(0, 0, 0).
+        tensor = resized
         if layout_nchw:
             tensor = np.transpose(tensor, (2, 0, 1))
         tensor = tensor[None, ...].astype(np.float32, copy=False)
@@ -497,37 +576,128 @@ class YuNetFaceRouter:
             return value
         return np.empty((0, 0, channels), dtype=np.float32)
 
-    def _decode_outputs(self, outputs: Sequence[np.ndarray], names: Sequence[str], scale_x: float, scale_y: float, width: int, height: int) -> list[tuple[Box, float]]:
-        proposals: list[tuple[Box, float]] = []
-        name_values = {name.casefold(): np.asarray(value) for name, value in zip(names, outputs)}
-        for name, cls_value in name_values.items():
-            match = re.search(r"(?:cls|class)[^0-9]*(8|16|32)", name)
-            if not match:
-                continue
-            stride = int(match.group(1))
-            stem = name[:match.start()] + "obj" + name[match.end():]
-            obj_name = next((key for key in name_values if key == stem or ("obj" in key and str(stride) in key)), None)
-            bbox_name = next((key for key in name_values if "bbox" in key and str(stride) in key), None)
-            if obj_name is None or bbox_name is None:
-                continue
-            cls_map = self._as_nhwc(cls_value, 1)[..., 0]
-            obj_map = self._as_nhwc(name_values[obj_name], 1)[..., 0]
-            bbox_map = self._as_nhwc(name_values[bbox_name], 4)
-            if cls_map.size == 0 or obj_map.shape != cls_map.shape or bbox_map.shape[:2] != cls_map.shape:
-                continue
-            cls_scores = cls_map if float(np.nanmin(cls_map)) >= 0 and float(np.nanmax(cls_map)) <= 1 else _sigmoid(cls_map)
-            obj_scores = obj_map if float(np.nanmin(obj_map)) >= 0 and float(np.nanmax(obj_map)) <= 1 else _sigmoid(obj_map)
-            scores = cls_scores * obj_scores
-            for row, col in np.argwhere(scores >= self.score_threshold):
-                dx, dy, dw, dh = (float(value) for value in bbox_map[row, col, :4])
-                cx, cy = (col + dx) * stride, (row + dy) * stride
-                box_w, box_h = math.exp(min(8.0, dw)) * stride, math.exp(min(8.0, dh)) * stride
-                x0, y0 = max(0.0, (cx - box_w / 2) * scale_x), max(0.0, (cy - box_h / 2) * scale_y)
-                x1, y1 = min(float(width), (cx + box_w / 2) * scale_x), min(float(height), (cy + box_h / 2) * scale_y)
-                if x1 > x0 and y1 > y0:
-                    proposals.append((Box(x0, y0, x1, y1), float(scores[row, col])))
+    @staticmethod
+    def _flat_channels(output: np.ndarray, channels: int) -> np.ndarray:
+        """Normalize YuNet's NCHW, NHWC, and flattened [1, N, C] heads."""
+        value = np.asarray(output)
+        if value.ndim == 4:
+            if value.shape[1] == channels:
+                value = np.transpose(value, (0, 2, 3, 1))
+            if value.shape[0] == 1:
+                value = value[0]
+        elif value.ndim == 3 and value.shape[0] == channels and value.shape[-1] != channels:
+            value = np.transpose(value, (1, 2, 0))
+        elif value.ndim == 3 and value.shape[0] == 1 and value.shape[-1] == channels:
+            value = value[0]
+        if channels == 1 and value.ndim == 2:
+            return value.reshape(-1, 1)
+        if channels == 1 and value.ndim == 1:
+            return value.reshape(-1, 1)
+        if value.ndim >= 2 and value.shape[-1] == channels:
+            return value.reshape(-1, channels)
+        return np.empty((0, channels), dtype=np.float32)
 
+    def _decode_outputs_with_landmarks(
+        self,
+        outputs: Sequence[np.ndarray],
+        names: Sequence[str],
+        scale_x: float,
+        scale_y: float,
+        width: int,
+        height: int,
+        *,
+        score_threshold: float,
+    ) -> list[YuNetDetection]:
+        name_values = {name.casefold(): np.asarray(value) for name, value in zip(names, outputs)}
+        proposals: list[YuNetDetection] = []
+        for stride in (8, 16, 32):
+            cls_value = name_values.get(f"cls_{stride}")
+            obj_value = name_values.get(f"obj_{stride}")
+            bbox_value = name_values.get(f"bbox_{stride}")
+            kps_value = name_values.get(f"kps_{stride}")
+            if any(value is None for value in (cls_value, obj_value, bbox_value, kps_value)):
+                continue
+
+            cls_map = self._flat_channels(cls_value, 1)[:, 0]
+            obj_map = self._flat_channels(obj_value, 1)[:, 0]
+            bbox_map = self._flat_channels(bbox_value, 4)
+            kps_map = self._flat_channels(kps_value, 10)
+            expected_count = (640 // stride) * (640 // stride)
+            if any(value.shape[0] != expected_count for value in (cls_map, obj_map, bbox_map, kps_map)):
+                continue
+
+            scores = np.sqrt(
+                np.clip(cls_map, 0.0, 1.0) * np.clip(obj_map, 0.0, 1.0)
+            )
+            cols = 640 // stride
+            for flat_index in np.flatnonzero(np.isfinite(scores) & (scores >= score_threshold)):
+                dx, dy, dw, dh = (float(value) for value in bbox_map[flat_index])
+                keypoint_values = kps_map[flat_index]
+                if not all(math.isfinite(value) for value in (dx, dy, dw, dh, *keypoint_values)):
+                    continue
+                row, col = divmod(int(flat_index), cols)
+                cx = (col + dx) * stride
+                cy = (row + dy) * stride
+                box_w = math.exp(float(np.clip(dw, -80.0, 80.0))) * stride
+                box_h = math.exp(float(np.clip(dh, -80.0, 80.0))) * stride
+                x0 = max(0.0, (cx - box_w / 2.0) * scale_x)
+                y0 = max(0.0, (cy - box_h / 2.0) * scale_y)
+                x1 = min(float(width), (cx + box_w / 2.0) * scale_x)
+                y1 = min(float(height), (cy + box_h / 2.0) * scale_y)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                landmarks = tuple(
+                    (
+                        (col + float(keypoint_values[index * 2])) * stride * scale_x,
+                        (row + float(keypoint_values[index * 2 + 1])) * stride * scale_y,
+                    )
+                    for index in range(5)
+                )
+                proposals.append(
+                    YuNetDetection(Box(x0, y0, x1, y1), float(scores[flat_index]), landmarks)
+                )
+
+        # OpenCV Zoo wrappers may expose the already-postprocessed Nx15 matrix.
         if not proposals and len(outputs) == 1:
+            raw = np.asarray(outputs[0])
+            if raw.ndim == 3 and raw.shape[0] == 1:
+                raw = raw[0]
+            if raw.ndim == 2 and raw.shape[1] >= 15:
+                for row in raw:
+                    score = float(row[14])
+                    raw_x0, raw_y0, raw_w, raw_h = (float(value) for value in row[:4])
+                    if not math.isfinite(score) or score < score_threshold or raw_w <= 0 or raw_h <= 0:
+                        continue
+                    x0, y0 = max(0.0, raw_x0 * scale_x), max(0.0, raw_y0 * scale_y)
+                    x1 = min(float(width), (raw_x0 + raw_w) * scale_x)
+                    y1 = min(float(height), (raw_y0 + raw_h) * scale_y)
+                    points = tuple(
+                        (float(row[4 + index * 2]) * scale_x, float(row[5 + index * 2]) * scale_y)
+                        for index in range(5)
+                    )
+                    if x1 > x0 and y1 > y0 and all(math.isfinite(v) for point in points for v in point):
+                        proposals.append(YuNetDetection(Box(x0, y0, x1, y1), score, points))
+
+        if not proposals:
+            return []
+        keep = _nms([item.box for item in proposals], [item.score for item in proposals], threshold=0.30)
+        return [proposals[index] for index in keep]
+
+    def _decode_outputs(self, outputs: Sequence[np.ndarray], names: Sequence[str], scale_x: float, scale_y: float, width: int, height: int) -> list[tuple[Box, float]]:
+        decoded = self._decode_outputs_with_landmarks(
+            outputs,
+            names,
+            scale_x,
+            scale_y,
+            width,
+            height,
+            score_threshold=self.score_threshold,
+        )
+        if decoded:
+            return [(item.box, item.score) for item in decoded]
+
+        proposals: list[tuple[Box, float]] = []
+        if len(outputs) == 1:
             raw = np.asarray(outputs[0])
             if raw.ndim == 3 and raw.shape[-1] >= 5:
                 for row in raw.reshape(-1, raw.shape[-1]):
@@ -577,6 +747,38 @@ class YuNetFaceRouter:
             if portrait_position or upper_body_position:
                 result.append(clipped)
         return result
+
+    def detect_faces_with_landmarks(
+        self,
+        image_rgb: Any,
+        *,
+        score_threshold: float = 0.60,
+    ) -> tuple[YuNetDetection, ...]:
+        """Return YuNet boxes and five landmarks using OpenCV's 2023mar decode."""
+        if not math.isfinite(score_threshold) or not 0.0 <= score_threshold <= 1.0:
+            raise ValueError("score_threshold must be in [0, 1]")
+        image = _rgb_array(image_rgb)
+        height, width = image.shape[:2]
+        if self._session is None or self._input_name is None:
+            return ()
+        try:
+            tensor, scale_x, scale_y = self._input_tensor(image)
+            outputs = self._session.run(None, {self._input_name: tensor})
+            names = [value.name for value in self._session.get_outputs()]
+            return tuple(
+                self._decode_outputs_with_landmarks(
+                    outputs,
+                    names,
+                    scale_x,
+                    scale_y,
+                    width,
+                    height,
+                    score_threshold=score_threshold,
+                )
+            )
+        except Exception:
+            # Optional face proposals fail closed, matching detect_faces().
+            return ()
 
     def detect_faces(self, image_rgb: Any, *, candidate_boxes: Sequence[Box] = ()) -> tuple[Box, ...]:
         image = _rgb_array(image_rgb)
@@ -725,6 +927,44 @@ def _smoothed_box(previous: Box, current: Box, alpha: float = 0.38) -> Box:
     if values[2] <= values[0] or values[3] <= values[1]:
         return current
     return Box(*values)
+
+
+def _interpolate_detections(
+    left_detections: Sequence[Detection],
+    right_detections: Sequence[Detection],
+    frame_index: int,
+    amount: float,
+) -> tuple[Detection, ...]:
+    """Match same-kind detections by nearest center and interpolate their boxes."""
+    unmatched_right = set(range(len(right_detections)))
+    output: list[Detection] = []
+    for left in sorted(left_detections, key=lambda item: (item.kind, item.box.x0, item.box.y0)):
+        left_cx = 0.5 * (left.box.x0 + left.box.x1)
+        left_cy = 0.5 * (left.box.y0 + left.box.y1)
+        options: list[tuple[float, int]] = []
+        for right_index in unmatched_right:
+            right = right_detections[right_index]
+            if right.kind != left.kind:
+                continue
+            right_cx = 0.5 * (right.box.x0 + right.box.x1)
+            right_cy = 0.5 * (right.box.y0 + right.box.y1)
+            norm = max(1.0, (left.box.x1 - left.box.x0 + right.box.x1 - right.box.x0) * 0.5,
+                       (left.box.y1 - left.box.y0 + right.box.y1 - right.box.y0) * 0.5)
+            options.append((math.hypot(left_cx - right_cx, left_cy - right_cy) / norm, right_index))
+        if not options:
+            continue
+        _, right_index = min(options)
+        unmatched_right.remove(right_index)
+        right = right_detections[right_index]
+        box = Box(
+            left.box.x0 * (1.0 - amount) + right.box.x0 * amount,
+            left.box.y0 * (1.0 - amount) + right.box.y0 * amount,
+            left.box.x1 * (1.0 - amount) + right.box.x1 * amount,
+            left.box.y1 * (1.0 - amount) + right.box.y1 * amount,
+        )
+        score = float(np.clip(left.score * (1.0 - amount) + right.score * amount, 0.0, 1.0))
+        output.append(Detection(frame_index, left.kind, score, box))
+    return tuple(sorted(output, key=lambda item: (item.kind, item.box.x0, item.box.y0, -item.score)))
 
 
 class MultiPatternScanner:
@@ -906,6 +1146,7 @@ class MultiPatternScanner:
         *,
         threshold: float = 0.35,
         sample_stride: int = 1,
+        refine_local_stride1: bool = True,
         hard_cut_mad_threshold: float = 26.0,
         cancel_check: Any | None = None,
         progress_callback: Any | None = None,
@@ -922,7 +1163,10 @@ class MultiPatternScanner:
         width = height = 0
         frame_count = 0
         prev_thumb: np.ndarray | None = None
-        last_dets: tuple[Detection, ...] = ()
+        previous_anchor_frame: int | None = None
+        previous_anchor_dets: tuple[Detection, ...] = ()
+        earlier_anchor_frame: int | None = None
+        earlier_anchor_dets: tuple[Detection, ...] = ()
 
         with av.open(str(path), mode="r") as container:
             stream = next((s for s in container.streams if s.type == "video"), None)
@@ -942,19 +1186,64 @@ class MultiPatternScanner:
                         is_cut = True
                         hard_cuts.append(idx)
                         self.reset_tracks()
-                        last_dets = ()
+                        earlier_anchor_frame = None
+                        earlier_anchor_dets = ()
+                        previous_anchor_frame = None
+                        previous_anchor_dets = ()
                 prev_thumb = thumb
 
                 if idx % sample_stride == 0 or is_cut:
-                    dets = self.detect(idx, rgb, threshold=threshold)
-                    last_dets = dets
+                    sampled_dets = self.detect(idx, rgb, threshold=threshold)
+                    if refine_local_stride1:
+                        sampled_dets = tuple(
+                            Detection(
+                                idx,
+                                detection.kind,
+                                detection.score,
+                                _expand_box_to_local_mosaic_edges(rgb, detection.box),
+                            )
+                            if detection.kind in ("face_mosaic", "mosaic_ltx")
+                            else detection
+                            for detection in sampled_dets
+                        )
+                    if previous_anchor_frame is not None and idx > previous_anchor_frame + 1:
+                        span = idx - previous_anchor_frame
+                        for intermediate in range(previous_anchor_frame + 1, idx):
+                            amount = (intermediate - previous_anchor_frame) / float(span)
+                            interpolated = _interpolate_detections(
+                                previous_anchor_dets,
+                                sampled_dets,
+                                intermediate,
+                                amount,
+                            )
+                            if interpolated:
+                                regions[intermediate] = interpolated
+                            else:
+                                regions.pop(intermediate, None)
+                    earlier_anchor_frame, earlier_anchor_dets = previous_anchor_frame, previous_anchor_dets
+                    previous_anchor_frame, previous_anchor_dets = idx, sampled_dets
+                    dets = sampled_dets
                 else:
-                    dets = tuple(
-                        Detection(idx, d.kind, d.score, d.box)
-                        for d in last_dets
-                    )
+                    if previous_anchor_frame is None:
+                        dets = ()
+                    elif earlier_anchor_frame is not None and idx > previous_anchor_frame:
+                        elapsed = previous_anchor_frame - earlier_anchor_frame
+                        amount = (idx - earlier_anchor_frame) / float(elapsed)
+                        dets = _interpolate_detections(
+                            earlier_anchor_dets,
+                            previous_anchor_dets,
+                            idx,
+                            amount,
+                        )
+                    else:
+                        dets = tuple(
+                            Detection(idx, d.kind, d.score, d.box)
+                            for d in previous_anchor_dets
+                        )
                 if dets:
                     regions[idx] = dets
+                else:
+                    regions.pop(idx, None)
                 frame_count += 1
                 if progress_callback is not None and frame_count % 24 == 0:
                     progress_callback({"stage": "scan", "completed": frame_count, "total": frame_count})
@@ -1004,6 +1293,33 @@ def _consolidate_shot_tracks(
         has_face_anchor = len(face_centers) >= max(2, int(0.25 * (s_end - s_start)))
         anchor_cx = float(np.median(face_centers)) if has_face_anchor else None
         anchor_fw = float(np.median(face_widths)) if has_face_anchor else None
+        single_subject = False
+        selected_face_ids: dict[int, int] = {}
+        if has_face_anchor and anchor_cx is not None and anchor_fw is not None:
+            subject_tolerance = max(96.0, anchor_fw * 0.75)
+            face_frames = 0
+            near_anchor_frames = 0
+            for fi in shot_frames:
+                faces = [d for d in regions.get(fi, ()) if d.kind == "face_mosaic"]
+                if not faces:
+                    continue
+                face_frames += 1
+                near = [
+                    d for d in faces
+                    if abs(0.5 * (d.box.x0 + d.box.x1) - anchor_cx) <= subject_tolerance
+                ]
+                if near:
+                    near_anchor_frames += 1
+                    selected = min(
+                        near,
+                        key=lambda d: (
+                            abs(0.5 * (d.box.x0 + d.box.x1) - anchor_cx),
+                            -d.score,
+                            -d.box.area,
+                        ),
+                    )
+                    selected_face_ids[fi] = id(selected)
+            single_subject = near_anchor_frames >= max(2, math.ceil(face_frames * 0.65))
 
         # Step 1: filter isolated outlier detections far outside the subject column
         shot_by_kind: dict[str, dict[int, list[Detection]]] = {}
@@ -1012,7 +1328,20 @@ def _consolidate_shot_tracks(
                 if has_face_anchor and anchor_cx is not None and anchor_fw is not None:
                     dcx = 0.5 * (d.box.x0 + d.box.x1)
                     max_dist = max(220.0, anchor_fw * 1.35)
-                    if d.kind in ("localized_blur", "mosaic_ltx", "face_mosaic") and abs(dcx - anchor_cx) > max_dist:
+                    if d.kind == "localized_blur":
+                        max_width = max(320.0, anchor_fw * 2.6)
+                        max_edge_distance = max(240.0, anchor_fw * 1.45)
+                        edge_distance = max(anchor_cx - d.box.x0, d.box.x1 - anchor_cx)
+                        if d.box.x1 - d.box.x0 > max_width or edge_distance > max_edge_distance:
+                            continue
+                    if d.kind in ("localized_blur", "mosaic_ltx") and abs(dcx - anchor_cx) > max_dist:
+                        continue
+                    if d.kind == "face_mosaic" and single_subject:
+                        if abs(dcx - anchor_cx) > max(96.0, anchor_fw * 0.75):
+                            continue
+                        if selected_face_ids.get(fi) != id(d):
+                            continue
+                    elif d.kind == "face_mosaic" and abs(dcx - anchor_cx) > max_dist:
                         continue
                 shot_by_kind.setdefault(d.kind, {}).setdefault(fi, []).append(d)
 

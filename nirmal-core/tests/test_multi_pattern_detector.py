@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
 
 import numpy as np
+import pytest
 from scipy.ndimage import gaussian_filter
 
 from nirmal.scanner.detector import DetectorArtifact, RfdetrDetector
@@ -10,6 +13,7 @@ from nirmal.scanner.grouping import group_positive_spans
 from nirmal.scanner.multi_pattern import (
     MultiPatternScanner,
     YuNetFaceRouter,
+    _expand_box_to_local_mosaic_edges,
     detect_localized_blur,
     detect_mosaic_blocks,
 )
@@ -84,6 +88,20 @@ def test_detects_square_16_by_16_body_mosaic() -> None:
     assert any(abs(candidate.block_w - 16) <= 1 and abs(candidate.block_h - 16) <= 1 for candidate in candidates)
 
 
+def test_expand_box_to_local_mosaic_edges_covers_33_by_19_overhang() -> None:
+    target = (96, 72, 195, 129)
+    image = _pixelate_region(_lattice_texture(240, 320, seed=48), target, 33, 19)
+    partial = Box(96, 72, 160, 129)
+
+    expanded = _expand_box_to_local_mosaic_edges(image, partial)
+
+    assert expanded.x0 <= target[0] + 4
+    assert expanded.x1 >= target[2] - 4
+    assert expanded.y0 <= target[1] + 4
+    assert expanded.y1 >= target[3] - 4
+    assert expanded.x1 < target[2] + 24
+
+
 def test_detects_large_localized_gaussian_blur_rectangle() -> None:
     image = _texture(384, 512, seed=97)
     target = (160, 104, 352, 280)
@@ -112,6 +130,122 @@ def test_face_geometry_router_classifies_small_upper_portrait_mosaic() -> None:
     detections = scanner.detect(0, image)
 
     assert any(item.kind == "face_mosaic" and _overlap(item.box, target) >= 0.5 for item in detections)
+
+
+def test_yunet_landmark_decoder_uses_flattened_heads_raw_bgr_and_nms() -> None:
+    names = [
+        "cls_8", "cls_16", "cls_32",
+        "obj_8", "obj_16", "obj_32",
+        "bbox_8", "bbox_16", "bbox_32",
+        "kps_8", "kps_16", "kps_32",
+    ]
+    outputs: list[np.ndarray] = []
+    heads: dict[str, np.ndarray] = {}
+    for stride in (8, 16, 32):
+        count = (640 // stride) ** 2
+        heads[f"cls_{stride}"] = np.zeros((1, count, 1), dtype=np.float32)
+        heads[f"obj_{stride}"] = np.zeros((1, count, 1), dtype=np.float32)
+        heads[f"bbox_{stride}"] = np.zeros((1, count, 4), dtype=np.float32)
+        heads[f"kps_{stride}"] = np.zeros((1, count, 10), dtype=np.float32)
+
+    # Two overlapping proposals at different strides exercise the 0.30 NMS.
+    index8 = 40 * 80 + 40
+    heads["cls_8"][0, index8, 0] = 0.81
+    heads["obj_8"][0, index8, 0] = 0.64
+    heads["bbox_8"][0, index8] = (0.5, 0.5, np.log(10.0), np.log(12.0))
+    heads["kps_8"][0, index8] = (
+        3.5, 4.0,
+        5.0, 4.0,
+        4.5, 5.5,
+        3.8, 7.0,
+        5.2, 7.0,
+    )
+    index16 = 20 * 40 + 20
+    heads["cls_16"][0, index16, 0] = 0.72
+    heads["obj_16"][0, index16, 0] = 0.72
+    heads["bbox_16"][0, index16] = (0.25, 0.25, np.log(5.0), np.log(6.0))
+    heads["kps_16"][0, index16] = heads["kps_8"][0, index8]
+    outputs = [heads[name] for name in names]
+
+    router = YuNetFaceRouter(Path("missing-yunet.onnx"))
+    router._input_shape = (1, 3, 640, 640)
+    detections = router._decode_outputs_with_landmarks(
+        outputs,
+        names,
+        1.0,
+        0.5,
+        640,
+        320,
+        score_threshold=0.60,
+    )
+    image = np.zeros((320, 640, 3), dtype=np.uint8)
+    image[..., 0] = 10
+    image[..., 1] = 20
+    image[..., 2] = 30
+    input_tensor, scale_x, scale_y = router._input_tensor(image)
+
+    assert len(detections) == 1
+    detection = detections[0]
+    assert detection.score == pytest.approx(np.sqrt(0.81 * 0.64), abs=1e-6)
+    assert len(detection.landmarks) == 5
+    assert (
+        detection.box.x0,
+        detection.box.y0,
+        detection.box.x1,
+        detection.box.y1,
+    ) == pytest.approx((284.0, 138.0, 364.0, 186.0), abs=1e-5)
+    assert all(
+        detection.box.x0 - 20 <= x <= detection.box.x1 + 20
+        and detection.box.y0 - 20 <= y <= detection.box.y1 + 20
+        for x, y in detection.landmarks
+    )
+    assert tuple(input_tensor[0, :, 100, 100]) == (30.0, 20.0, 10.0)
+    assert (scale_x, scale_y) == (1.0, 0.5)
+
+
+def test_yunet_landmarks_from_local_checkpoint_when_available() -> None:
+    router = YuNetFaceRouter()
+    if not router.available:
+        pytest.skip("local face_detection_yunet_2023mar.onnx checkpoint is unavailable")
+
+    image_module = pytest.importorskip("PIL.Image")
+    draw_module = pytest.importorskip("PIL.ImageDraw")
+    filter_module = pytest.importorskip("PIL.ImageFilter")
+    scale = 3
+    canvas = image_module.new("RGB", (640 * scale, 640 * scale), (135, 170, 205))
+    draw = draw_module.Draw(canvas)
+
+    def ellipse(box: tuple[int, int, int, int], fill: tuple[int, int, int]) -> None:
+        draw.ellipse(tuple(value * scale for value in box), fill=fill)
+
+    def polygon(points: tuple[tuple[int, int], ...], fill: tuple[int, int, int]) -> None:
+        draw.polygon([(x * scale, y * scale) for x, y in points], fill=fill)
+
+    polygon(((225, 250), (205, 145), (260, 82), (352, 74), (425, 132), (421, 285)), (42, 31, 27))
+    ellipse((242, 95, 400, 290), (180, 125, 95))
+    ellipse((226, 174, 251, 214), (180, 125, 95))
+    ellipse((391, 174, 416, 214), (180, 125, 95))
+    polygon(((285, 300), (355, 300), (378, 366), (260, 366)), (176, 114, 92))
+    ellipse((273, 160, 315, 185), (245, 235, 220))
+    ellipse((338, 160, 380, 185), (245, 235, 220))
+    ellipse((291, 163, 308, 183), (45, 42, 38))
+    ellipse((349, 163, 366, 183), (45, 42, 38))
+    draw.line(((284 * scale, 155 * scale), (317 * scale, 151 * scale)), fill=(45, 30, 28), width=15)
+    draw.line(((337 * scale, 151 * scale), (379 * scale, 155 * scale)), fill=(45, 30, 28), width=15)
+    polygon(((324, 177), (310, 232), (339, 235)), (145, 87, 70))
+    draw.arc((289 * scale, 226 * scale, 370 * scale, 271 * scale), 5, 175, fill=(93, 37, 39), width=18)
+    frame = canvas.resize((640, 640), image_module.Resampling.LANCZOS).filter(filter_module.GaussianBlur(0.5))
+
+    detections = router.detect_faces_with_landmarks(np.asarray(frame, dtype=np.uint8))
+
+    assert detections
+    assert all(len(detection.landmarks) == 5 for detection in detections)
+    assert all(
+        detection.box.x0 - 24 <= x <= detection.box.x1 + 24
+        and detection.box.y0 - 24 <= y <= detection.box.y1 + 24
+        for detection in detections
+        for x, y in detection.landmarks
+    )
 
 
 def test_rfdetr_mosaic_overlapping_a_face_is_routed_only_to_face_kind() -> None:
@@ -234,3 +368,92 @@ def test_consolidate_shot_tracks_bridges_short_gaps_and_prunes_far_outliers_with
     assert not any(d.kind == "localized_blur" for d in consolidated[1])
     # Hard cut respected: frames 6 and 7 NOT bridged from shot 0
     assert 6 not in consolidated and 7 not in consolidated
+
+
+def test_consolidate_prunes_wide_stray_blur_and_single_subject_face_outlier() -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    main_face = Box(560, 60, 720, 220)
+    torso_blur = Box(480, 300, 800, 620)
+    wide_stray = Box(789, 385, 1276, 716)
+    regions = {
+        0: (Detection(0, "face_mosaic", 0.9, main_face),),
+        1: (
+            Detection(1, "face_mosaic", 0.9, main_face),
+            Detection(1, "face_mosaic", 0.7, Box(900, 60, 1060, 220)),
+            Detection(1, "localized_blur", 0.8, torso_blur),
+            Detection(1, "localized_blur", 0.7, wide_stray),
+        ),
+        2: (Detection(2, "face_mosaic", 0.9, main_face),),
+        3: (Detection(3, "face_mosaic", 0.9, main_face),),
+        4: (Detection(4, "face_mosaic", 0.9, main_face),),
+    }
+
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=5,
+        width=1280,
+        height=720,
+        hard_cut_frames=(),
+    )
+
+    frame_one_faces = [d for d in consolidated[1] if d.kind == "face_mosaic"]
+    frame_one_blurs = [d for d in consolidated[1] if d.kind == "localized_blur"]
+    assert len(frame_one_faces) == 1
+    assert frame_one_faces[0].box == main_face
+    assert frame_one_blurs == [Detection(1, "localized_blur", 0.8, torso_blur)]
+
+
+def test_scan_video_interpolates_between_sampled_anchor_boxes(monkeypatch) -> None:
+    class Frame:
+        def __init__(self, image: np.ndarray) -> None:
+            self.image = image
+
+        def to_ndarray(self, *, format: str) -> np.ndarray:
+            assert format == "rgb24"
+            return self.image
+
+    class Stream:
+        type = "video"
+        index = 0
+
+    class Container:
+        streams = (Stream(),)
+
+        def __init__(self, frames: list[Frame]) -> None:
+            self.frames = frames
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def decode(self, *, streams: int):
+            assert streams == 0
+            return iter(self.frames)
+
+    images = [np.full((80, 120, 3), 100, dtype=np.uint8) for _ in range(5)]
+    fake_av = types.ModuleType("av")
+    fake_av.open = lambda *_args, **_kwargs: Container([Frame(image) for image in images])
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+
+    scanner = MultiPatternScanner(face_router=YuNetFaceRouter(Path("missing-yunet.onnx")))
+
+    def detect(frame_index: int, _image: np.ndarray, *, threshold: float):
+        assert threshold == pytest.approx(0.35)
+        x0 = 10.0 if frame_index == 0 else 50.0
+        return (Detection(frame_index, "mosaic_ltx", 0.9, Box(x0, 20, x0 + 20, 40)),)
+
+    scanner.detect = detect  # type: ignore[method-assign]
+    result = scanner.scan_video(
+        "unused.mp4",
+        sample_stride=4,
+        refine_local_stride1=False,
+        hard_cut_mad_threshold=1000.0,
+    )
+
+    expected = Box(30, 20, 50, 40)
+    intermediate = next(d for d in result.regions[2] if d.kind == "mosaic_ltx")
+    assert intermediate.box == expected
+    assert _overlap(intermediate.box, (30, 20, 50, 40)) == pytest.approx(1.0)
