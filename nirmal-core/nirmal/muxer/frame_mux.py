@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from nirmal.core.errors import NirmalError, PrerequisiteUnavailableError
 
@@ -443,7 +443,7 @@ class ReplacementFrameStore:
 
 @dataclass(frozen=True, slots=True)
 class FrameMuxConfig:
-    """Configuration for single-pass PyAV frame-replacement muxing."""
+    """Configuration for frame replacement with optional closed-GOP splicing."""
 
     video_codec: str = "libx264"
     pix_fmt: str = "yuv420p"
@@ -459,12 +459,15 @@ class FrameMuxConfig:
     consume_replacements: bool = False
     expected_clean_ranges: tuple[tuple[int, int], ...] = ()
     video_stream_index: int | None = None
+    splice_mode: Literal["auto", "smart_gop", "full_reencode"] = "full_reencode"
 
     def __post_init__(self) -> None:
         if not isinstance(self.video_codec, str) or not self.video_codec.strip():
             raise ValueError("video_codec must be a non-empty string")
         if not isinstance(self.pix_fmt, str) or not self.pix_fmt.strip():
             raise ValueError("pix_fmt must be a non-empty string")
+        if not isinstance(self.splice_mode, str) or self.splice_mode not in {"auto", "smart_gop", "full_reencode"}:
+            raise ValueError("splice_mode must be 'auto', 'smart_gop', or 'full_reencode'")
         for start, end in self.expected_clean_ranges:
             if (
                 isinstance(start, bool)
@@ -498,6 +501,9 @@ class FrameMuxResult:
     error_code: str | None = None
     error_message: str | None = None
     details: dict[str, Any] = field(default_factory=dict)
+    packet_copied_frame_count: int = 0
+    reencoded_frame_count: int = 0
+    fallback_reasons: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -711,10 +717,12 @@ def mux_video_with_replacements(
 ) -> FrameMuxResult:
     """Mux ``source_path`` into ``output_path`` replacing only supplied frame indices.
 
-    Runs a single bounded-memory PyAV pass:
+    Runs the configured bounded-memory mux path:
     - Video frames are decoded in presentation order, replaced only where
       ``frame_index in replacements``, and encoded preserving exact source PTS
       and time_base.
+    - Smart splice modes copy complete clean closed GOP packets and encode only
+      complete dirty GOPs; unsupported sources fall back only in ``auto`` mode.
     - Audio and subtitle streams are stream-copied directly when enabled and
       supported by the target container; unsupported codecs or stream types fail
       explicitly.
@@ -724,6 +732,7 @@ def mux_video_with_replacements(
     """
     source = Path(source_path).resolve(strict=False)
     output = Path(output_path).absolute()
+    fallback_reasons: tuple[str, ...] = ()
 
     def _result(
         status: FrameMuxStatus,
@@ -760,6 +769,9 @@ def mux_video_with_replacements(
             error_code=error_code,
             error_message=error_message,
             details=dict(details or {}),
+            packet_copied_frame_count=0,
+            reencoded_frame_count=total if status is FrameMuxStatus.COMPLETED and video_reencoded else 0,
+            fallback_reasons=fallback_reasons,
         )
 
     if _is_cancelled(cancel_event, cancel_check):
@@ -817,6 +829,36 @@ def mux_video_with_replacements(
         _check_clean_ranges(replacement_indices, config.expected_clean_ranges)
     except FrameMuxContractError as exc:
         return _result(FrameMuxStatus.FAILED, error_code=exc.code, error_message=exc.message)
+
+    if config.splice_mode != "full_reencode":
+        from nirmal.muxer.smart_splice import execute_smart_gop_splice
+
+        smart_result, smart_reasons = execute_smart_gop_splice(
+            source_path=source,
+            output_path=output,
+            replacements=replacements,
+            config=config,
+            cancel_event=cancel_event,
+            cancel_check=cancel_check,
+            progress_callback=progress_callback,
+            pre_publish_check=pre_publish_check,
+        )
+        if smart_result is not None:
+            return smart_result
+        fallback_reasons = tuple(smart_reasons)
+        if "frame_mux_cancelled" in fallback_reasons:
+            return _result(
+                FrameMuxStatus.CANCELLED,
+                error_code="frame_mux_cancelled",
+                error_message="Muxing cancelled during smart splice.",
+            )
+        if config.splice_mode == "smart_gop":
+            return _result(
+                FrameMuxStatus.FAILED,
+                error_code="smart_splice_ineligible",
+                error_message="Closed-GOP smart splicing was not eligible or failed verification.",
+                details={"fallback_reasons": list(fallback_reasons)},
+            )
 
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = _partial_sibling(output)
