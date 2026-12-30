@@ -327,6 +327,17 @@ def test_grouping_keeps_all_positive_kinds_as_separate_spans() -> None:
     assert {span.kind for span in spans} == {item.kind for item in detections}
 
 
+def test_interpolate_detections_clamps_degenerate_tail_extrapolation() -> None:
+    from nirmal.scanner.multi_pattern import _interpolate_detections
+
+    left = (Detection(0, "face_mosaic", 0.9, Box(100, 100, 300, 300)),)
+    right = (Detection(6, "face_mosaic", 0.9, Box(180, 180, 200, 200)),)
+    # Shrinking box extrapolated with amount=2.0 would invert x1 <= x0 without clamp.
+    dets = _interpolate_detections(left, right, frame_index=12, amount=2.0)
+    assert len(dets) == 1
+    assert dets[0].box == right[0].box
+
+
 def test_detect_subject_torso_blur_recovers_torso_blur_below_face() -> None:
     from nirmal.scanner.multi_pattern import detect_subject_torso_blur
 

@@ -956,12 +956,15 @@ def _interpolate_detections(
         _, right_index = min(options)
         unmatched_right.remove(right_index)
         right = right_detections[right_index]
-        box = Box(
-            left.box.x0 * (1.0 - amount) + right.box.x0 * amount,
-            left.box.y0 * (1.0 - amount) + right.box.y0 * amount,
-            left.box.x1 * (1.0 - amount) + right.box.x1 * amount,
-            left.box.y1 * (1.0 - amount) + right.box.y1 * amount,
-        )
+        x0 = left.box.x0 * (1.0 - amount) + right.box.x0 * amount
+        y0 = left.box.y0 * (1.0 - amount) + right.box.y0 * amount
+        x1 = left.box.x1 * (1.0 - amount) + right.box.x1 * amount
+        y1 = left.box.y1 * (1.0 - amount) + right.box.y1 * amount
+        if x1 <= x0 + 1.0 or y1 <= y0 + 1.0 or x0 < 0.0 or y0 < 0.0:
+            # Clamp degenerate tail extrapolations (amount > 1.0) safely to the latest anchor box.
+            box = right.box
+        else:
+            box = Box(x0, y0, x1, y1)
         score = float(np.clip(left.score * (1.0 - amount) + right.score * amount, 0.0, 1.0))
         output.append(Detection(frame_index, left.kind, score, box))
     return tuple(sorted(output, key=lambda item: (item.kind, item.box.x0, item.box.y0, -item.score)))
