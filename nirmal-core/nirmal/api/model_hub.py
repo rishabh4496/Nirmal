@@ -375,8 +375,10 @@ class LocalRuntime:
 
     def upscale_roots(self) -> list[Path]:
         env = self.env
+        explicit_upscale = bool(env.get("NIRMAL_UPSCALE_MODEL_ROOT", "").strip())
+        explicit_weights = bool(env.get("NIRMAL_WEIGHTS_ROOTS", "").strip())
         roots = [*_env_paths(env, "NIRMAL_UPSCALE_MODEL_ROOT"), *self.configured_weight_roots(), *self.manifest.adopted_roots()]
-        if autodiscovery_enabled(env):
+        if autodiscovery_enabled(env) and not explicit_upscale and not explicit_weights:
             roots.append(self.models_root / "upscale")
         return [root for root in _unique_dirs(roots) if _is_dir(root)]
 

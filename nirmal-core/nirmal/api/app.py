@@ -626,9 +626,11 @@ def _weight_root_candidates() -> list[str]:
 
 def _upscale_root_candidates() -> list[Path]:
     """Read-only upscaler roots: explicit upscale root, shared weight roots, then ``<core>/models/upscale``."""
+    explicit_upscale = bool(os.environ.get("NIRMAL_UPSCALE_MODEL_ROOT", "").strip())
+    explicit_weights = bool(os.environ.get("NIRMAL_WEIGHTS_ROOTS", "").strip())
     roots = [Path(part) for part in os.environ.get("NIRMAL_UPSCALE_MODEL_ROOT", "").split(os.pathsep) if part]
     roots.extend(Path(root) for root in _weight_root_candidates())
-    if autodiscovery_enabled():
+    if autodiscovery_enabled() and not explicit_upscale and not explicit_weights:
         roots.append(DEFAULT_MODELS_ROOT / "upscale")
     unique: dict[str, Path] = {}
     for root in roots:

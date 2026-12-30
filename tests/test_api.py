@@ -68,7 +68,7 @@ def test_health_authentication_host_and_error_envelope(api):
         "protocol_version": 1,
         "session_id": health.json()["session_id"],
         "state": "ready",
-        "core_version": "0.1.0",
+        "core_version": "1.0.0",
     }
 
     unknown = client.get("/api/v1/no-such-route", headers=auth())
@@ -180,6 +180,9 @@ def test_model_and_capability_routes_report_stage1_without_claiming_workers(api)
 
     capabilities = client.get("/api/v1/capabilities", headers=auth())
     assert capabilities.status_code == 200
-    assert capabilities.json()["pipeline"]["available"] is False
-    assert "Stage 1 detector scans run through the v1 job API" in capabilities.json()["pipeline"]["reason"]
-    assert "v2 processing submissions are rejected" in capabilities.json()["pipeline"]["reason"]
+    pipeline = capabilities.json()["pipeline"]
+    assert pipeline["available"] is False
+    assert pipeline["reason_code"] == "v2_video_workers_unavailable"
+    assert "No verified video model is ready" in pipeline["reason"]
+    assert pipeline["modes"]["restore_only"]["available"] is False
+    assert pipeline["modes"]["upscale_only"]["available"] is False

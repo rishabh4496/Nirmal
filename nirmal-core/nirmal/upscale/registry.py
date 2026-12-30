@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
+import json
 import os
 import re
 import stat
+import struct
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeGuard
@@ -474,6 +478,194 @@ def load_verified_model(model_id: str, weights_root: Path | None = None) -> Engi
         )
 
 
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE: dict[tuple[object, ...], EngineStatus] = {}
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
+
+
+def _validate_safetensors_and_hash(artifact_path: Path) -> tuple[str, int, bool]:
+    """Stream-hash one safetensors file and validate its JSON header without GPU allocation."""
+    digest = hashlib.sha256()
+    byte_count = 0
+    header_len: int | None = None
+    header_buf = bytearray()
+    header_valid = True
+    with artifact_path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+            if header_len is None:
+                need = 8 - len(header_buf)
+                header_buf.extend(chunk[:need])
+                if len(header_buf) == 8:
+                    header_len = struct.unpack("<Q", bytes(header_buf))[0]
+                    header_buf.clear()
+                    if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+                        header_valid = False
+                    else:
+                        remainder = chunk[need:]
+                        header_buf.extend(remainder[:header_len])
+            elif header_valid and len(header_buf) < header_len:
+                header_buf.extend(chunk[: header_len - len(header_buf)])
+            byte_count += len(chunk)
+    if header_len is None or not header_valid or len(header_buf) < header_len:
+        header_valid = False
+    else:
+        try:
+            parsed = json.loads(bytes(header_buf).decode("utf-8"))
+            if not isinstance(parsed, dict) or not parsed:
+                header_valid = False
+        except (UnicodeDecodeError, ValueError):
+            header_valid = False
+    return digest.hexdigest(), byte_count, header_valid
+
+
 def engine_status(model_id: str, weights_root: Path | None = None) -> EngineStatus:
-    """Check model identity, provenance, artifact bytes, and Spandrel loadability."""
-    return load_verified_model(model_id, weights_root).status
+    """Check model identity, provenance, artifact bytes, and Spandrel runtime readiness.
+
+    Unlike ``load_verified_model``, this probe never allocates CUDA memory or copies
+    the full checkpoint to a temp snapshot, and caches verified results keyed by
+    resolved path, size, mtime_ns, and pinned spec metadata.
+    """
+    spec = get_model(model_id)
+    if spec is None:
+        return EngineStatus(model_id, "unknown_model", "unknown_model", "Model id is not registered.")
+
+    required_fields = (
+        "source_repository",
+        "pinned_revision",
+        "artifact_filename",
+        "expected_bytes",
+        "sha256",
+        "code_license",
+        "checkpoint_license",
+    )
+    missing_fields = [
+        field
+        for field in required_fields
+        if getattr(spec, field) is None
+        or (isinstance(getattr(spec, field), str) and not getattr(spec, field).strip())
+    ]
+    if missing_fields:
+        reason = "Verified artifact metadata is incomplete; missing: " + ", ".join(missing_fields) + "."
+        return EngineStatus(model_id, "unverified", "unverified", reason)
+
+    assert spec.artifact_filename is not None
+    assert spec.expected_bytes is not None
+    assert spec.sha256 is not None
+    filename = Path(*spec.artifact_filename.split("/"))
+    if (
+        not _is_safe_artifact_filename(spec.artifact_filename)
+        or type(spec.expected_bytes) is not int
+        or spec.expected_bytes <= 0
+        or re.fullmatch(r"[0-9a-fA-F]{64}", spec.sha256) is None
+    ):
+        return EngineStatus(
+            model_id,
+            "unverified",
+            "unverified",
+            "Artifact metadata must include a safe relative filename, positive byte count, and 64-digit SHA-256.",
+        )
+
+    artifact_path = weights_root / filename if weights_root is not None else None
+    if artifact_path is None or not artifact_path.is_file():
+        return EngineStatus(
+            model_id,
+            "missing",
+            "missing",
+            "The pinned model artifact is not present in the configured weights root.",
+        )
+
+    if artifact_path.suffix.casefold() != ".safetensors" or filename.suffix.casefold() != ".safetensors":
+        return EngineStatus(
+            model_id,
+            "format_failed",
+            "format_failed",
+            "Only .safetensors artifacts are accepted by this loader.",
+        )
+
+    try:
+        file_stat = artifact_path.stat()
+    except OSError as exc:
+        return EngineStatus(model_id, "missing", "missing", f"The model artifact cannot be read: {exc}")
+
+    if file_stat.st_size != spec.expected_bytes:
+        return EngineStatus(
+            model_id,
+            "size_failed",
+            "size_failed",
+            "The model artifact byte count does not match the registry pin.",
+        )
+
+    if spec.family != FAST or spec.temporal_context != 0:
+        return EngineStatus(
+            model_id,
+            "invalid_weights",
+            "invalid_weights",
+            "The Spandrel image loader supports fast-family single-frame models only.",
+        )
+
+    try:
+        runtime_ready = (
+            importlib.util.find_spec("torch") is not None
+            and importlib.util.find_spec("spandrel") is not None
+        )
+    except (ImportError, ValueError, AttributeError, OSError):
+        runtime_ready = False
+
+    cache_key = (
+        model_id,
+        os.path.normcase(str(artifact_path.resolve(strict=False))),
+        file_stat.st_size,
+        file_stat.st_mtime_ns,
+        spec.sha256.lower(),
+        spec.expected_bytes,
+        spec.pinned_revision,
+        spec.code_license,
+        spec.checkpoint_license,
+        runtime_ready,
+    )
+    with _STATUS_CACHE_LOCK:
+        cached = _STATUS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        digest, byte_count, header_valid = _validate_safetensors_and_hash(artifact_path)
+    except OSError as exc:
+        return EngineStatus(model_id, "missing", "missing", f"The model artifact cannot be read: {exc}")
+
+    if byte_count != spec.expected_bytes:
+        return EngineStatus(
+            model_id,
+            "size_failed",
+            "size_failed",
+            "The model artifact byte count does not match the registry pin.",
+        )
+    if digest.lower() != spec.sha256.lower():
+        return EngineStatus(
+            model_id,
+            "hash_failed",
+            "hash_failed",
+            "The model artifact SHA-256 does not match the registry pin.",
+        )
+    if not runtime_ready:
+        return EngineStatus(
+            model_id,
+            "dependency_missing",
+            "dependency_missing",
+            "The Spandrel/PyTorch loader dependency is unavailable.",
+        )
+    if not header_valid:
+        return EngineStatus(
+            model_id,
+            "invalid_weights",
+            "invalid_weights",
+            "The pinned model artifact does not contain a valid safetensors header.",
+        )
+
+    status = EngineStatus(model_id, "available", "available", "Artifact and image-model descriptor verified.")
+    with _STATUS_CACHE_LOCK:
+        if len(_STATUS_CACHE) > 256:
+            _STATUS_CACHE.clear()
+        _STATUS_CACHE[cache_key] = status
+    return status

@@ -624,15 +624,23 @@ export function ModelHubPanel({
     try {
       const response = await fetch(`${coreBaseUrl}/api/v1/models/hub`, { headers: authHeaders })
       if (response.ok) {
-        const payload = (await response.json()) as { models?: Partial<HubModelEntry>[] }
-        if (Array.isArray(payload.models) && payload.models.length > 0) {
+        const payload = (await response.json()) as {
+          items?: Partial<HubModelEntry>[]
+          models?: Partial<HubModelEntry>[]
+        }
+        const incomingModels = Array.isArray(payload.items)
+          ? payload.items
+          : Array.isArray(payload.models)
+            ? payload.models
+            : []
+        if (incomingModels.length > 0) {
           setModels((prev) => {
             const byId = new Map(prev.map((m) => [m.model_id, m]))
             const merged = new Map<string, HubModelEntry>()
             for (const base of prev) {
               merged.set(base.model_id, base)
             }
-            for (const incoming of payload.models!) {
+            for (const incoming of incomingModels) {
               if (!incoming.model_id) continue
               const existing = byId.get(incoming.model_id)
               merged.set(incoming.model_id, {
