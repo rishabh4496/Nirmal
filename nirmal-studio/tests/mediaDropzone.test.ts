@@ -387,15 +387,16 @@ describe('Studio App upload surfaces per tab', () => {
     })
   })
 
-  it('initialTab overview renders the overview dropzone with upload and folder controls', async () => {
+  it('initialTab overview renders the Pro Studio drop canvas with browse and folder controls', async () => {
     await withStudioServer(async (server) => {
       const appMod = await server.ssrLoadModule('/src/App.tsx')
       const App = appMod.default
       const html = renderToStaticMarkup(createElement(App))
-      assert.match(html, /class="m3-dropzone-shell m3-dropzone-overview"/)
-      assert.match(html, /<h3>Drop video files to start restoring<\/h3>/)
-      assert.match(buttonAttrs(html, 'Upload videos'), /m3-upload-primary-btn/)
-      assert.match(buttonAttrs(html, 'Add folder'), /class="m3-btn-tonal"/)
+      assert.match(html, /class="pro-studio-workspace"/)
+      assert.match(html, /<h2>Drop a video to preview<\/h2>/)
+      assert.match(buttonAttrs(html, 'Browse Video'), /class="pro-btn-primary"/)
+      assert.match(buttonAttrs(html, 'Add Folder'), /class="pro-btn-tonal"/)
+      assert.match(buttonAttrs(html, 'Paste Path'), /class="pro-btn-ghost"/)
     })
   })
 })

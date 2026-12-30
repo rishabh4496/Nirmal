@@ -425,7 +425,7 @@ describe('previewClient', () => {
     upscale: { enabled: false, modelId: 'fast.span', family: 'fast', preset: 'fast', scaleFactor: 4 },
   }
 
-  it('probes through POST with the token only in the X-Nirmal-Token header', async () => {
+  it('probes through POST with the token only in the Authorization Bearer header', async () => {
     const { calls, fetchImpl } = mockFetch(() => json(200, probeBody))
     const result = await probeVideoPreview(CONNECTED, 'F:\\Videos\\clip.mkv', { fetchImpl })
     assert.equal(result.ok, true)
@@ -440,14 +440,13 @@ describe('previewClient', () => {
     assert.equal(call.url, 'http://127.0.0.1:52817/api/v1/preview/probe')
     assert.equal(call.init.method, 'POST')
     const headers = call.init.headers as Record<string, string>
-    assert.equal(headers[PREVIEW_TOKEN_HEADER], TOKEN)
-    assert.equal(headers.Authorization, undefined)
+    assert.equal(headers[PREVIEW_TOKEN_HEADER], `Bearer ${TOKEN}`)
     assert.equal(call.url.includes(TOKEN), false, 'token never appears in the URL')
     assert.deepEqual(JSON.parse(String(call.init.body)), { path: 'F:\\Videos\\clip.mkv' })
   })
 
-  it('sends the snake_case frame body with the render flag and enabled stages', async () => {
-    const { calls, fetchImpl } = mockFetch(() => json(200, { frame_index: 42, original_data_url: PNG_DATA_URL, rendered_data_url: PNG_DATA_URL, render_ms: 183.4, active_model_id: 'kiyo-v4' }))
+  it('sends the snake_case frame body matching nirmal-core preview.py', async () => {
+    const { calls, fetchImpl } = mockFetch(() => json(200, { frame_index: 42, original_data_url: PNG_DATA_URL, rendered_data_url: PNG_DATA_URL, render_ms: 183.4, model_used: 'kiyo-v4' }))
     const result = await renderPreviewFrame(CONNECTED, frameRequest, { fetchImpl })
     assert.equal(result.ok, true)
     if (result.ok) {
@@ -462,9 +461,9 @@ describe('previewClient', () => {
     const body = JSON.parse(String(call.init.body)) as Record<string, unknown>
     assert.deepEqual(body, buildPreviewFrameBody(frameRequest))
     assert.equal(body.frame_index, 42)
-    assert.equal(body.render, true)
-    assert.deepEqual(body.demosaic, { enabled: true, model_id: 'kiyo-v4', rescue_mode: 'auto_guided', sensitivity: 'normal', quantization: 'auto' })
-    assert.deepEqual(body.upscale, { enabled: false, model_id: 'fast.span', family: 'fast', quality_preset: 'fast', scale_factor: 4 })
+    assert.equal(body.render_mode, 'demosaic')
+    assert.equal(body.restoration_model_id, 'kiyo-v4')
+    assert.equal(body.upscale_model_id, 'fast.span')
   })
 
   it('returns only the original frame when render is false', async () => {

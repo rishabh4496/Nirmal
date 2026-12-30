@@ -57,7 +57,7 @@ if ($LASTEXITCODE -ne 0) {
     --extra-index-url 'https://download.pytorch.org/whl/cu130' `
     'torch==2.14.0+cu130' `
     'torchvision==0.29.0+cu130' `
-    'torchaudio==2.14.0+cu130'
+    'torchaudio==2.11.0+cu130'
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to install the CUDA 13.0 PyTorch wheel (exit $LASTEXITCODE)."
 }

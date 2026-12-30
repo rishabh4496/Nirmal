@@ -9,7 +9,7 @@ import type { CoreConnection } from './coreClient'
 import type { QualityPreset, UpscaleFamily } from '../components/upscale/types'
 import type { Quantization, RescueMode, Sensitivity } from './studioProfiles'
 
-export const PREVIEW_TOKEN_HEADER = 'X-Nirmal-Token'
+export const PREVIEW_TOKEN_HEADER = 'Authorization'
 export const PREVIEW_PROBE_PATH = '/api/v1/preview/probe'
 export const PREVIEW_FRAME_PATH = '/api/v1/preview/frame'
 export const PREVIEW_UNLOAD_PATH = '/api/v1/preview/unload'
@@ -127,30 +127,36 @@ export async function unloadPreviewModels(
 ): Promise<PreviewResult<{ released: boolean }>> {
   const response = await postPreviewRoute(connection, PREVIEW_UNLOAD_PATH, {}, options.timeoutMs ?? TIMEOUT_MS.unload, options)
   if (!response.ok) return response
-  const released = isRecord(response.value) && response.value.released === true
+  const released = isRecord(response.value) && (
+    response.value.released === true
+    || response.value.cuda_cache_cleared === true
+    || typeof response.value.unloaded_models === 'number'
+  )
   return { ok: true, value: { released } }
 }
 
-/** Snake-case wire body for POST /api/v1/preview/frame. Exported for contract tests. */
+/** Snake-case wire body for POST /api/v1/preview/frame matching nirmal-core preview.py. */
 export function buildPreviewFrameBody(request: PreviewFrameRequest): Record<string, unknown> {
+  let renderMode: 'original' | 'demosaic' | 'upscale' | 'demosaic_and_upscale' = 'original'
+  if (request.render) {
+    if (request.demosaic.enabled && request.upscale.enabled) {
+      renderMode = 'demosaic_and_upscale'
+    } else if (request.demosaic.enabled) {
+      renderMode = 'demosaic'
+    } else if (request.upscale.enabled) {
+      renderMode = 'upscale'
+    }
+  }
+  const restorationModelId = request.demosaic.modelId === 'kiyo-ltx-v1.2' ? 'kiyo-ltx-v1.2' : 'kiyo-v4'
+  const allowedUpscalers = new Set(['auto', 'fast.span', 'fast.realplksr', 'fast.realesrgan-x4plus'])
+  const upscaleModelId = allowedUpscalers.has(request.upscale.modelId) ? request.upscale.modelId : 'auto'
   return {
     path: request.path,
     frame_index: request.frameIndex,
-    render: request.render,
-    demosaic: {
-      enabled: request.demosaic.enabled,
-      model_id: request.demosaic.modelId,
-      rescue_mode: request.demosaic.rescueMode,
-      sensitivity: request.demosaic.sensitivity,
-      quantization: request.demosaic.quantization,
-    },
-    upscale: {
-      enabled: request.upscale.enabled,
-      model_id: request.upscale.modelId,
-      family: request.upscale.family,
-      quality_preset: request.upscale.preset,
-      scale_factor: request.upscale.scaleFactor,
-    },
+    render_mode: renderMode,
+    restoration_model_id: restorationModelId,
+    upscale_model_id: upscaleModelId,
+    max_preview_edge: 1280,
   }
 }
 
@@ -174,7 +180,7 @@ export function parseFrameResponse(payload: unknown): PreviewResult<PreviewFrame
   const original = payload.original_data_url
   const renderedDataUrl = payload.rendered_data_url ?? null
   const renderMs = payload.render_ms ?? null
-  const activeModelId = payload.active_model_id ?? null
+  const activeModelId = payload.model_used ?? payload.active_model_id ?? null
   if (!isNonNegativeInteger(frameIndex)) return invalidResponse()
   if (!isImageDataUrl(original)) return invalidResponse()
   if (!isNullableImageDataUrl(renderedDataUrl)) return invalidResponse()
@@ -245,7 +251,7 @@ async function postPreviewRoute(
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
-        [PREVIEW_TOKEN_HEADER]: target.token,
+        [PREVIEW_TOKEN_HEADER]: `Bearer ${target.token}`,
       },
       body: JSON.stringify(body),
       signal: controller.signal,

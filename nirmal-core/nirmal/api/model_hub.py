@@ -422,7 +422,12 @@ class LocalRuntime:
         return roots
 
     def restoration_roots(self) -> list[Path]:
-        roots = [*self.configured_weight_roots(), *self.manifest.adopted_roots()]
+        configured = self.configured_weight_roots()
+        roots: list[Path] = []
+        for root in configured:
+            roots.append(root)
+            roots.append(root / "restoration")
+        roots.extend(self.manifest.adopted_roots())
         roots.extend(_env_paths(self.env, "NIRMAL_RESTORATION_MODEL_ROOT"))
         if autodiscovery_enabled(self.env):
             roots.append(self.models_root / "restoration")
@@ -435,9 +440,12 @@ class LocalRuntime:
     def upscale_roots(self) -> list[Path]:
         env = self.env
         explicit_upscale = bool(env.get("NIRMAL_UPSCALE_MODEL_ROOT", "").strip())
-        explicit_weights = bool(env.get("NIRMAL_WEIGHTS_ROOTS", "").strip())
-        roots = [*_env_paths(env, "NIRMAL_UPSCALE_MODEL_ROOT"), *self.configured_weight_roots(), *self.manifest.adopted_roots()]
-        if autodiscovery_enabled(env) and not explicit_upscale and not explicit_weights:
+        roots: list[Path] = [*_env_paths(env, "NIRMAL_UPSCALE_MODEL_ROOT")]
+        for root in self.configured_weight_roots():
+            roots.append(root)
+            roots.append(root / "upscale")
+        roots.extend(self.manifest.adopted_roots())
+        if autodiscovery_enabled(env) and not explicit_upscale:
             roots.append(self.models_root / "upscale")
         return [root for root in _unique_dirs(roots) if _is_dir(root)]
 
@@ -447,13 +455,21 @@ class LocalRuntime:
 
     def lora_roots(self) -> list[Path]:
         roots: list[Path] = []
+        for root in self.configured_weight_roots():
+            roots.append(root / "lora")
         if autodiscovery_enabled(self.env):
             roots.append(self.models_root / "lora")
         return [root for root in _unique_dirs(roots) if _is_dir(root)]
 
     def subtitle_model_root(self) -> Path | None:
         configured = self.env.get("NIRMAL_SUBTITLE_MODEL_ROOT")
-        return Path(configured) if configured else None
+        if configured:
+            return Path(configured)
+        for root in self.configured_weight_roots():
+            sub_dir = root / "subtitles"
+            if _is_dir(sub_dir):
+                return sub_dir
+        return None
 
     def ltx_python(self) -> str | None:
         configured = self.env.get("NIRMAL_LTX_WORKER_PYTHON")

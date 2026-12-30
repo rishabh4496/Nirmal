@@ -625,7 +625,13 @@ def _run_request(request_path: Path) -> int:
                 import torch
 
                 if torch.cuda.is_available():
-                    total_vram_gb = torch.cuda.get_device_properties(0).total_memory / float(1024**3)
+                    device_index = 0
+                    if ":" in device:
+                        try:
+                            device_index = int(device.split(":", 1)[1])
+                        except ValueError:
+                            device_index = 0
+                    total_vram_gb = torch.cuda.get_device_properties(device_index).total_memory / float(1024**3)
                     if total_vram_gb < 31.0:
                         resident_blocks = max(0, min(48, int(3 * (total_vram_gb - 16.0))))
                     if total_vram_gb < 8.5 and not low_memory:

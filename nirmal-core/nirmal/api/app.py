@@ -1022,7 +1022,14 @@ def _build_v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dic
         else:
             container = body.output.container
             if container == "auto":
-                container = "mkv" if subtitle_count > 0 else "mp4"
+                if subtitle_count > 0:
+                    try:
+                        existing_codecs = _existing_subtitle_codecs(path)
+                        container = resolve_subtitle_container("auto", existing_codecs) or "mkv"
+                    except (ValueError, OSError):
+                        container = "mkv"
+                else:
+                    container = "mp4"
         extension = ".mkv" if container == "mkv" else ".mp4"
         output_label = {
             "restore_only": "restored",

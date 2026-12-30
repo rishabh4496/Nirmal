@@ -669,12 +669,12 @@ class KiyoV4WorkerClient:
                 chunk_weights = np.ones((end - start,), dtype=np.float32)
                 if start > 0 and overlap > 0:
                     count = min(overlap, len(chunk_weights))
-                    chunk_weights[:count] = np.linspace(0.05, 1.0, count, dtype=np.float32)
+                    ramp_in = np.array([0.5], dtype=np.float32) if count == 1 else np.linspace(0.05, 1.0, count, dtype=np.float32)
+                    chunk_weights[:count] = ramp_in
                 if end < len(model_bgr) and overlap > 0:
                     count = min(overlap, len(chunk_weights))
-                    chunk_weights[-count:] = np.minimum(
-                        chunk_weights[-count:], np.linspace(1.0, 0.05, count, dtype=np.float32)
-                    )
+                    ramp_out = np.array([0.5], dtype=np.float32) if count == 1 else np.linspace(1.0, 0.05, count, dtype=np.float32)
+                    chunk_weights[-count:] = np.minimum(chunk_weights[-count:], ramp_out)
                 accumulated[start:end] += restored_chunk * chunk_weights[:, None, None, None]
                 weights[start:end] += chunk_weights[:, None, None, None]
                 del tensor, restored_tensor, restored_chunk, source_chunk, chunk
