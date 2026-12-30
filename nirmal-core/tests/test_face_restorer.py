@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from threading import RLock
 
@@ -190,6 +191,57 @@ def test_aligned_restore_uses_per_call_fidelity_and_blend_opacity() -> None:
     client.close()
 
 
+def test_aligned_restore_can_request_fp16_without_changing_cpu_model_behavior() -> None:
+    torch = pytest.importorskip("torch")
+
+    class Model(_IdentityModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.autocast_states: list[bool] = []
+
+        def __call__(self, image: object, **kwargs: float) -> object:
+            self.autocast_states.append(torch.is_autocast_enabled("cuda"))
+            return super().__call__(image, **kwargs)
+
+    model = Model()
+    client = _client_with_model(FaceRestoreConfig(device="cpu"), model)
+    face = np.full((32, 32, 3), 121, dtype=np.uint8)
+
+    result = client.restore_aligned_face(face, use_fp16=True)
+
+    assert result.dtype == np.uint8 and result.shape == face.shape
+    assert model.autocast_states == [False]
+    client.close()
+
+
+def test_aligned_restore_retries_fp32_after_nonfinite_fp16_output() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available.")
+
+    class NanUnderAutocastModel:
+        def __init__(self) -> None:
+            self.autocast_states: list[bool] = []
+
+        def __call__(self, image: object, **kwargs: float) -> object:
+            enabled = torch.is_autocast_enabled("cuda")
+            self.autocast_states.append(enabled)
+            if enabled:
+                return torch.full_like(image, float("nan"))
+            return image
+
+    model = NanUnderAutocastModel()
+    client = _client_with_model(FaceRestoreConfig(device="cuda"), model)
+    face = np.full((32, 32, 3), 121, dtype=np.uint8)
+
+    result = client.restore_aligned_face(face, use_fp16=True)
+
+    assert np.isfinite(result).all()
+    assert np.array_equal(result, face)
+    assert model.autocast_states == [True, False]
+    client.close()
+
+
 def test_aligned_restore_rejects_invalid_per_call_parameters() -> None:
     pytest.importorskip("torch")
     client = _client_with_model(FaceRestoreConfig(device="cpu"), _IdentityModel())
@@ -272,3 +324,37 @@ def test_real_spandrel_face_checkpoint_smoke_when_present() -> None:
         assert restored.shape == source.shape
         assert restored.dtype == np.uint8
         assert np.isfinite(restored).all()
+
+
+def test_real_codeformer_fp16_parity_and_timing_when_cuda_is_available() -> None:
+    checkpoint_dir = _real_checkpoint_dir()
+    if checkpoint_dir is None or not (checkpoint_dir / "codeformer.pth").is_file():
+        pytest.skip("The local CodeFormer checkpoint is not present.")
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("spandrel")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available.")
+    source = np.full((512, 512, 3), 112, dtype=np.uint8)
+    source[96:416, 126:386] = np.linspace(35, 205, 260, dtype=np.uint8)[None, :, None]
+    with FaceRestorerClient(
+        FaceRestoreConfig(backend="codeformer", device="cuda"), checkpoint_dir=checkpoint_dir
+    ) as client:
+        fp32 = client.restore_aligned_face(source, use_fp16=False)
+        fp16 = client.restore_aligned_face(source, use_fp16=True)
+        assert fp16.shape == fp32.shape == source.shape
+        assert fp16.dtype == fp32.dtype == np.uint8
+        assert np.isfinite(fp16).all()
+        assert np.abs(fp16.astype(np.float32) - fp32).mean() < 1.5
+
+        def measure(use_fp16: bool) -> float:
+            client.restore_aligned_face(source, use_fp16=use_fp16)
+            torch.cuda.synchronize()
+            started = time.perf_counter()
+            for _ in range(3):
+                client.restore_aligned_face(source, use_fp16=use_fp16)
+            torch.cuda.synchronize()
+            return (time.perf_counter() - started) * 1000.0 / 3.0
+
+        fp32_ms = measure(False)
+        fp16_ms = measure(True)
+    print(f"PASS2_TIMING_MS_PER_FRAME CodeFormer_FP32={fp32_ms:.3f} CodeFormer_FP16={fp16_ms:.3f}")

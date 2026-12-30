@@ -473,6 +473,7 @@ class FaceRestorerClient:
         crop_rgb: np.ndarray,
         *,
         fidelity_weight: float | None = None,
+        use_fp16: bool = False,
     ) -> np.ndarray:
         self._ensure_open()
         image = np.asarray(crop_rgb, dtype=np.float32)
@@ -497,8 +498,13 @@ class FaceRestorerClient:
                 raise ValueError("fidelity_weight must be finite and in [0, 1].")
             if self._backend is not None:
                 model_kwargs = self._fidelity_kwargs(self._model, self._backend, fidelity_weight)
+        use_fp16 = use_fp16 and str(tensor.device).startswith("cuda") and torch.cuda.is_available()
         with torch.inference_mode():
-            output = self._model(tensor, **model_kwargs)
+            if use_fp16:
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    output = self._model(tensor, **model_kwargs)
+            else:
+                output = self._model(tensor, **model_kwargs)
         if isinstance(output, (tuple, list)):
             if not output:
                 raise ValueError("The face model returned an empty output sequence.")
@@ -506,6 +512,16 @@ class FaceRestorerClient:
         if not isinstance(output, torch.Tensor) or output.ndim != 4 or tuple(output.shape) != (1, 3, 512, 512):
             shape = getattr(output, "shape", None)
             raise ValueError(f"The face model returned shape {shape}; expected (1, 3, 512, 512).")
+        if use_fp16 and not bool(torch.isfinite(output).all()):
+            with torch.inference_mode():
+                output = self._model(tensor, **model_kwargs)
+            if isinstance(output, (tuple, list)):
+                if not output:
+                    raise ValueError("The face model returned an empty output sequence.")
+                output = output[0]
+            if not isinstance(output, torch.Tensor) or output.ndim != 4 or tuple(output.shape) != (1, 3, 512, 512):
+                shape = getattr(output, "shape", None)
+                raise ValueError(f"The face model returned shape {shape}; expected (1, 3, 512, 512).")
         if not bool(torch.isfinite(output).all()):
             raise ValueError("The face model returned NaN or Inf values.")
         out_cpu = output[0].detach().to(device="cpu", dtype=torch.float32)
@@ -527,6 +543,7 @@ class FaceRestorerClient:
         *,
         fidelity_weight: float | None = None,
         blend_opacity: float = 1.0,
+        use_fp16: bool = True,
     ) -> np.ndarray:
         """Restore an already aligned face, preserving its size and blending gently.
 
@@ -543,7 +560,7 @@ class FaceRestorerClient:
         with self._lock:
             self._ensure_open()
             model_face = self._resize_rgb(face, 512, 512)
-            restored = self._run_model(model_face, fidelity_weight=fidelity_weight)
+            restored = self._run_model(model_face, fidelity_weight=fidelity_weight, use_fp16=use_fp16)
             native = self._resize_rgb(restored, face.shape[0], face.shape[1])
             if blend_opacity < 1.0:
                 native = (

@@ -151,6 +151,62 @@ def _matrix3(transform: np.ndarray) -> np.ndarray:
     return result
 
 
+def _default_onnx_providers(device: str = "auto") -> tuple[str, ...]:
+    """Prefer ORT CUDA only when both the provider and the PyTorch runtime are ready."""
+    if device not in {"auto", "cpu", "cuda"}:
+        raise ValueError("device must be 'auto', 'cpu', or 'cuda'.")
+    if device == "cpu":
+        return ("CPUExecutionProvider",)
+    try:
+        import onnxruntime as ort
+        import torch
+
+        if "CUDAExecutionProvider" in ort.get_available_providers() and torch.cuda.is_available():
+            return ("CUDAExecutionProvider", "CPUExecutionProvider")
+    except Exception:
+        pass
+    return ("CPUExecutionProvider",)
+
+
+def _ensure_ort_cuda_dlls() -> None:
+    """Load PyTorch's CUDA DLLs before ORT tries to initialize its CUDA provider."""
+    try:
+        import torch  # noqa: F401
+        return
+    except Exception:
+        pass
+    try:
+        import onnxruntime as ort
+
+        preload = getattr(ort, "preload_dlls", None)
+        if callable(preload):
+            preload(cuda=True, cudnn=True)
+    except Exception:
+        # ORT may already have loaded CUDA libraries or be a CPU-only build.
+        pass
+
+
+def _release_cuda_allocations() -> None:
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+def _session_providers(session: object, requested: Sequence[str] | None = None) -> tuple[str, ...]:
+    get_providers = getattr(session, "get_providers", None)
+    if callable(get_providers):
+        try:
+            return tuple(str(provider) for provider in get_providers())
+        except Exception:
+            pass
+    return tuple(requested or ())
+
+
 def _affine_warp(
     image: np.ndarray,
     source_to_destination: np.ndarray,
@@ -158,6 +214,7 @@ def _affine_warp(
     *,
     order: int,
     cval: float,
+    device: str = "auto",
 ) -> np.ndarray:
     source = np.asarray(image)
     if source.ndim not in (2, 3):
@@ -167,8 +224,63 @@ def _affine_warp(
         raise ValueError("Warp output dimensions must be positive.")
     if order not in (0, 1, 2, 3, 4, 5):
         raise ValueError("Interpolation order must be between 0 and 5.")
+    if device not in {"auto", "cpu", "cuda"}:
+        raise ValueError("device must be 'auto', 'cpu', or 'cuda'.")
     inverse = np.linalg.inv(_matrix3(source_to_destination))
     xy_matrix, xy_offset = inverse[:2, :2], inverse[:2, 2]
+    if device != "cpu" and order in (1, 3):
+        try:
+            import torch
+            import torch.nn.functional as functional
+
+            if torch.cuda.is_available():
+                source_height, source_width = source.shape[:2]
+                source_channels = source[..., None] if source.ndim == 2 else source
+                tensor = torch.as_tensor(
+                    np.ascontiguousarray(source_channels.transpose(2, 0, 1)[None]),
+                    dtype=torch.float32,
+                    device="cuda",
+                )
+                out_y, out_x = torch.meshgrid(
+                    torch.arange(height, dtype=torch.float32, device="cuda"),
+                    torch.arange(width, dtype=torch.float32, device="cuda"),
+                    indexing="ij",
+                )
+                source_x = inverse[0, 0] * out_x + inverse[0, 1] * out_y + inverse[0, 2]
+                source_y = inverse[1, 0] * out_x + inverse[1, 1] * out_y + inverse[1, 2]
+                # grid_sample's align_corners mapping sends source pixel centers 0 and W-1 to -1 and +1.
+                grid_x = 2.0 * source_x / (source_width - 1) - 1.0 if source_width > 1 else torch.zeros_like(source_x)
+                grid_y = 2.0 * source_y / (source_height - 1) - 1.0 if source_height > 1 else torch.zeros_like(source_y)
+                grid = torch.stack((grid_x, grid_y), dim=-1)[None]
+                if cval != 0.0:
+                    # Subtract and restore cval so zero padding represents the requested constant.
+                    tensor = tensor - float(cval)
+                mode = "bilinear" if order == 1 else "bicubic"
+                sampled = functional.grid_sample(
+                    tensor,
+                    grid,
+                    mode=mode,
+                    padding_mode="zeros",
+                    align_corners=True,
+                )
+                sampled = sampled + float(cval)
+                inside = (
+                    (source_x >= 0.0)
+                    & (source_x <= source_width - 1)
+                    & (source_y >= 0.0)
+                    & (source_y <= source_height - 1)
+                )
+                sampled = torch.where(inside[None, None], sampled, float(cval))
+                result = sampled[0].permute(1, 2, 0).cpu().numpy()
+                if source.ndim == 2:
+                    result = result[..., 0]
+                if np.issubdtype(source.dtype, np.integer):
+                    limits = np.iinfo(source.dtype)
+                    return np.clip(np.rint(result), limits.min, limits.max).astype(source.dtype)
+                return result.astype(source.dtype, copy=False)
+        except (ImportError, RuntimeError):
+            # CUDA can disappear between availability checks and kernel launch; SciPy remains the fallback.
+            pass
     # scipy.ndimage addresses arrays in (y, x) order; transforms are (x, y).
     matrix_yx = xy_matrix[[1, 0]][:, [1, 0]]
     offset_yx = xy_offset[[1, 0]]
@@ -234,6 +346,7 @@ def warp_face_5pt(
     order: int = 3,
     cval: float = 0.0,
     return_transform: bool = False,
+    device: str = "auto",
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Align an image's five landmarks to a canonical template.
 
@@ -246,7 +359,7 @@ def warp_face_5pt(
         raise ValueError("image must be a non-empty HxW or HxWxC array.")
     target, shape = _template_for_size(template, output_size)
     transform = estimate_similarity_transform(landmarks_5pt, target)
-    crop = _affine_warp(source, transform, shape, order=order, cval=cval)
+    crop = _affine_warp(source, transform, shape, order=order, cval=cval, device=device)
     return (crop, transform) if return_transform else crop
 
 
@@ -257,6 +370,7 @@ def inverse_warp_face_5pt(
     *,
     order: int = 3,
     cval: float = 0.0,
+    device: str = "auto",
 ) -> np.ndarray:
     """Warp an aligned crop back to frame coordinates using its forward affine."""
     if len(frame_shape) < 2:
@@ -267,6 +381,7 @@ def inverse_warp_face_5pt(
         (int(frame_shape[0]), int(frame_shape[1])),
         order=order,
         cval=cval,
+        device=device,
     )
 
 
@@ -452,13 +567,26 @@ def resolve_face_model_path(
     raise FileNotFoundError(f"Could not find {filename}; searched: {searched or 'no local model roots'}")
 
 
-def _make_onnx_session(path: str | Path, providers: Sequence[str]) -> object:
+def _make_onnx_session(
+    path: str | Path,
+    providers: Sequence[str] | None = None,
+    *,
+    device: str = "auto",
+) -> object:
     import onnxruntime as ort
 
     model_path = Path(path)
     if not model_path.is_file():
         raise FileNotFoundError(f"ONNX model does not exist: {model_path}")
-    return ort.InferenceSession(str(model_path), providers=list(providers))
+    selected = tuple(providers) if providers is not None else _default_onnx_providers(device)
+    if "CUDAExecutionProvider" in selected:
+        _ensure_ort_cuda_dlls()
+    try:
+        return ort.InferenceSession(str(model_path), providers=list(selected))
+    except Exception:
+        if "CUDAExecutionProvider" not in selected:
+            raise
+        return ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
 
 
 def _input_numpy_dtype(value_info: object) -> np.dtype:
@@ -519,7 +647,7 @@ def _spatial_size(shape: Sequence[object], layout: str, default: tuple[int, int]
 
 
 class YuNet5PtDetector:
-    """CPU YuNet detector using OpenCV YuNet's named stride-head decode."""
+    """YuNet detector using the model's named stride-head decode."""
 
     def __init__(
         self,
@@ -530,6 +658,8 @@ class YuNet5PtDetector:
         nms_threshold: float = 0.30,
         top_k: int = 5000,
         session: object | None = None,
+        providers: Sequence[str] | None = None,
+        device: str = "auto",
     ) -> None:
         if not 0.0 <= score_threshold <= 1.0:
             raise ValueError("score_threshold must be in [0, 1].")
@@ -541,7 +671,8 @@ class YuNet5PtDetector:
             resolved = resolve_face_model_path(
                 "face_detection_yunet_2023mar.onnx", model_path=model_path, model_dir=model_dir
             )
-            self._session = _make_onnx_session(resolved, ("CPUExecutionProvider",))
+            self._session = _make_onnx_session(resolved, providers, device=device)
+        self._active_providers = _session_providers(self._session, providers)
         inputs = self._session.get_inputs()
         if not inputs:
             raise ValueError("YuNet ONNX model has no input tensor.")
@@ -552,6 +683,10 @@ class YuNet5PtDetector:
         if not self._output_names:
             raise ValueError("YuNet ONNX model has no output tensors.")
         self._closed = False
+
+    @property
+    def active_providers(self) -> tuple[str, ...]:
+        return self._active_providers
 
     def detect_all(self, image: np.ndarray, *, color_order: Literal["BGR", "RGB"] = "BGR") -> list[DetectedFace]:
         """Return detections; the default input contract is uint8 BGR in 0..255."""
@@ -606,44 +741,12 @@ class YuNet5PtDetector:
         faces = self.detect_all(image, color_order=color_order)
         return max(faces, key=lambda face: (face.score, face.face_size_px), default=None)
 
-    def refine(
-        self,
-        frames_rgb: Sequence[np.ndarray],
-        regions: Sequence[object] | None = None,
-        *,
-        hard_cut_frames: Sequence[int] = (),
-        cancel_check: object | None = None,
-        reference_face_path: str | Path | None = None,
-    ) -> list[np.ndarray]:
-        """Adapter matching MultiSpecialistOrchestrator's face_identity_refiner hook."""
-        del regions
-        if len(frames_rgb) == 0:
-            return []
-        if self.swapper is not None and self.anchor is None:
-            # Sample every 4th frame during anchor discovery so 577-frame videos anchor in ~2s
-            stride = max(1, len(frames_rgb) // 150)
-            sample = [np.asarray(frames_rgb[i]) for i in range(0, len(frames_rgb), stride)]
-            self.select_anchor(sample, reference_face_path=reference_face_path)
-        hard_cuts = {int(index) for index in hard_cut_frames}
-        out: list[np.ndarray] = []
-        for index in range(len(frames_rgb)):
-            if callable(cancel_check) and cancel_check():
-                raise RuntimeError("FaceIdentityLocker cancelled during refine()")
-            out.append(
-                self.process_frame(
-                    np.asarray(frames_rgb[index]),
-                    frame_index=index,
-                    hard_cut=index in hard_cuts,
-                )
-            )
-        return out
-
     def close(self) -> None:
         if self._closed:
             return
         self._session = None
         self._closed = True
-        gc.collect()
+        _release_cuda_allocations()
 
     def __enter__(self) -> YuNet5PtDetector:
         if self._closed:
@@ -664,12 +767,14 @@ class ArcFaceEmbedder:
         model_dir: str | Path | None = None,
         input_color_order: Literal["RGB", "BGR"] = "RGB",
         session: object | None = None,
-        providers: Sequence[str] = ("CPUExecutionProvider",),
+        providers: Sequence[str] | None = None,
+        device: str = "auto",
     ) -> None:
         self._session = session
         if self._session is None:
             resolved = resolve_face_model_path("arcface_w600k_r50.onnx", model_path=model_path, model_dir=model_dir)
-            self._session = _make_onnx_session(resolved, providers)
+            self._session = _make_onnx_session(resolved, providers, device=device)
+        self._active_providers = _session_providers(self._session, providers)
         inputs = self._session.get_inputs()
         if len(inputs) != 1:
             raise ValueError("ArcFace embedding model must have exactly one image input.")
@@ -685,6 +790,10 @@ class ArcFaceEmbedder:
             raise ValueError("input_color_order must be 'RGB' or 'BGR'.")
         self.input_color_order = input_color_order
         self._closed = False
+
+    @property
+    def active_providers(self) -> tuple[str, ...]:
+        return self._active_providers
 
     def embed(self, face_rgb: np.ndarray, *, already_aligned: bool = False) -> np.ndarray:
         if self._closed or self._session is None:
@@ -715,43 +824,11 @@ class ArcFaceEmbedder:
             raise ValueError("ArcFace returned a zero or non-finite embedding.")
         return embedding / norm
 
-    def refine(
-        self,
-        frames_rgb: Sequence[np.ndarray],
-        regions: Sequence[object] | None = None,
-        *,
-        hard_cut_frames: Sequence[int] = (),
-        cancel_check: object | None = None,
-        reference_face_path: str | Path | None = None,
-    ) -> list[np.ndarray]:
-        """Adapter matching MultiSpecialistOrchestrator's face_identity_refiner hook."""
-        del regions
-        if len(frames_rgb) == 0:
-            return []
-        if self.swapper is not None and self.anchor is None:
-            # Sample every 4th frame during anchor discovery so 577-frame videos anchor in ~2s
-            stride = max(1, len(frames_rgb) // 150)
-            sample = [np.asarray(frames_rgb[i]) for i in range(0, len(frames_rgb), stride)]
-            self.select_anchor(sample, reference_face_path=reference_face_path)
-        hard_cuts = {int(index) for index in hard_cut_frames}
-        out: list[np.ndarray] = []
-        for index in range(len(frames_rgb)):
-            if callable(cancel_check) and cancel_check():
-                raise RuntimeError("FaceIdentityLocker cancelled during refine()")
-            out.append(
-                self.process_frame(
-                    np.asarray(frames_rgb[index]),
-                    frame_index=index,
-                    hard_cut=index in hard_cuts,
-                )
-            )
-        return out
-
     def close(self) -> None:
         if not self._closed:
             self._session = None
             self._closed = True
-            gc.collect()
+            _release_cuda_allocations()
 
     def __enter__(self) -> ArcFaceEmbedder:
         if self._closed:
@@ -780,10 +857,12 @@ class OnnxFaceSwapper:
         input_range: Literal["auto", "0_1", "minus1_1", "0_255"] = "auto",
         output_range: Literal["auto", "0_1", "minus1_1", "0_255"] = "auto",
         session: object | None = None,
-        providers: Sequence[str] = ("CPUExecutionProvider",),
+        providers: Sequence[str] | None = None,
+        device: str = "auto",
     ) -> None:
         self.model_path = Path(model_path)
-        self._session = session if session is not None else _make_onnx_session(self.model_path, providers)
+        self._session = session if session is not None else _make_onnx_session(self.model_path, providers, device=device)
+        self._active_providers = _session_providers(self._session, providers)
         self._inputs = list(self._session.get_inputs())
         self._outputs = list(self._session.get_outputs())
         if len(self._inputs) < 2:
@@ -822,6 +901,10 @@ class OnnxFaceSwapper:
         self.input_range = inferred_range if input_range == "auto" else input_range
         self.output_range = output_range
         self._closed = False
+
+    @property
+    def active_providers(self) -> tuple[str, ...]:
+        return self._active_providers
 
     def _find_image_output(self) -> object:
         candidates = [value for value in self._outputs if len(value.shape) == 4]
@@ -943,43 +1026,11 @@ class OnnxFaceSwapper:
         swapped, _ = self.swap_with_mask(target_face_rgb, source_embedding)
         return swapped
 
-    def refine(
-        self,
-        frames_rgb: Sequence[np.ndarray],
-        regions: Sequence[object] | None = None,
-        *,
-        hard_cut_frames: Sequence[int] = (),
-        cancel_check: object | None = None,
-        reference_face_path: str | Path | None = None,
-    ) -> list[np.ndarray]:
-        """Adapter matching MultiSpecialistOrchestrator's face_identity_refiner hook."""
-        del regions
-        if len(frames_rgb) == 0:
-            return []
-        if self.swapper is not None and self.anchor is None:
-            # Sample every 4th frame during anchor discovery so 577-frame videos anchor in ~2s
-            stride = max(1, len(frames_rgb) // 150)
-            sample = [np.asarray(frames_rgb[i]) for i in range(0, len(frames_rgb), stride)]
-            self.select_anchor(sample, reference_face_path=reference_face_path)
-        hard_cuts = {int(index) for index in hard_cut_frames}
-        out: list[np.ndarray] = []
-        for index in range(len(frames_rgb)):
-            if callable(cancel_check) and cancel_check():
-                raise RuntimeError("FaceIdentityLocker cancelled during refine()")
-            out.append(
-                self.process_frame(
-                    np.asarray(frames_rgb[index]),
-                    frame_index=index,
-                    hard_cut=index in hard_cuts,
-                )
-            )
-        return out
-
     def close(self) -> None:
         if not self._closed:
             self._session = None
             self._closed = True
-            gc.collect()
+            _release_cuda_allocations()
 
     def __enter__(self) -> OnnxFaceSwapper:
         if self._closed:
@@ -1001,7 +1052,8 @@ class XSegOcclusionMasker:
         erosion_px: int = 2,
         smoothing_sigma: float = 1.0,
         session: object | None = None,
-        providers: Sequence[str] = ("CPUExecutionProvider",),
+        providers: Sequence[str] | None = None,
+        device: str = "auto",
     ) -> None:
         if erosion_px < 0 or erosion_px > 8:
             raise ValueError("erosion_px must be between 0 and 8.")
@@ -1010,7 +1062,8 @@ class XSegOcclusionMasker:
         self._session = session
         if self._session is None:
             resolved = resolve_face_model_path("xseg_3.onnx", model_path=model_path, model_dir=model_dir)
-            self._session = _make_onnx_session(resolved, providers)
+            self._session = _make_onnx_session(resolved, providers, device=device)
+        self._active_providers = _session_providers(self._session, providers)
         inputs = self._session.get_inputs()
         outputs = self._session.get_outputs()
         if len(inputs) != 1 or not outputs:
@@ -1027,6 +1080,10 @@ class XSegOcclusionMasker:
         self._erosion_px = erosion_px
         self._smoothing_sigma = smoothing_sigma
         self._closed = False
+
+    @property
+    def active_providers(self) -> tuple[str, ...]:
+        return self._active_providers
 
     def mask(self, face_rgb: np.ndarray) -> np.ndarray:
         if self._closed or self._session is None:
@@ -1055,43 +1112,11 @@ class XSegOcclusionMasker:
             mask = ndimage.minimum_filter(mask, size=size, mode="constant", cval=0.0)
         return np.clip(mask, 0.0, 1.0).astype(np.float32)
 
-    def refine(
-        self,
-        frames_rgb: Sequence[np.ndarray],
-        regions: Sequence[object] | None = None,
-        *,
-        hard_cut_frames: Sequence[int] = (),
-        cancel_check: object | None = None,
-        reference_face_path: str | Path | None = None,
-    ) -> list[np.ndarray]:
-        """Adapter matching MultiSpecialistOrchestrator's face_identity_refiner hook."""
-        del regions
-        if len(frames_rgb) == 0:
-            return []
-        if self.swapper is not None and self.anchor is None:
-            # Sample every 4th frame during anchor discovery so 577-frame videos anchor in ~2s
-            stride = max(1, len(frames_rgb) // 150)
-            sample = [np.asarray(frames_rgb[i]) for i in range(0, len(frames_rgb), stride)]
-            self.select_anchor(sample, reference_face_path=reference_face_path)
-        hard_cuts = {int(index) for index in hard_cut_frames}
-        out: list[np.ndarray] = []
-        for index in range(len(frames_rgb)):
-            if callable(cancel_check) and cancel_check():
-                raise RuntimeError("FaceIdentityLocker cancelled during refine()")
-            out.append(
-                self.process_frame(
-                    np.asarray(frames_rgb[index]),
-                    frame_index=index,
-                    hard_cut=index in hard_cuts,
-                )
-            )
-        return out
-
     def close(self) -> None:
         if not self._closed:
             self._session = None
             self._closed = True
-            gc.collect()
+            _release_cuda_allocations()
 
     def __enter__(self) -> XSegOcclusionMasker:
         if self._closed:
@@ -1453,6 +1478,21 @@ class FaceIdentityLocker:
             self._owned.append(resource)
         return resource
 
+    @property
+    def diagnostics(self) -> dict[str, dict[str, tuple[str, ...]]]:
+        """Expose the providers actually selected by loaded ONNX model sessions."""
+        providers = {
+            name: tuple(getattr(model, "active_providers"))
+            for name, model in (
+                ("detector", self.detector),
+                ("embedder", self.embedder),
+                ("swapper", self.swapper),
+                ("occlusion_masker", self.occlusion_masker),
+            )
+            if model is not None and hasattr(model, "active_providers")
+        }
+        return {"active_providers": providers}
+
     def set_anchor(self, anchor: IdentityAnchor) -> None:
         if self._closed:
             raise RuntimeError("The face identity locker is closed.")
@@ -1708,14 +1748,7 @@ class FaceIdentityLocker:
                     pass
         self._owned.clear()
         self._closed = True
-        torch = sys.modules.get("torch")
-        if torch is not None:
-            try:
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
-        gc.collect()
+        _release_cuda_allocations()
 
     def __enter__(self) -> FaceIdentityLocker:
         if self._closed:
