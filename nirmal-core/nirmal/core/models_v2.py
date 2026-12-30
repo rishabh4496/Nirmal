@@ -41,12 +41,16 @@ _V2_MODE = Literal[
     "restore_only_and_subtitle",
     "upscale_only_and_subtitle",
     "restore_then_upscale_and_subtitle",
+    "convert_only",
+    "convert_and_subtitle",
 ]
+CONVERT_MODES = frozenset({"convert_only", "convert_and_subtitle"})
 SUBTITLE_MODES = frozenset({
     "subtitle_only",
     "restore_only_and_subtitle",
     "upscale_only_and_subtitle",
     "restore_then_upscale_and_subtitle",
+    "convert_and_subtitle",
 })
 COMBINED_SUBTITLE_MODES = frozenset({
     "restore_only_and_subtitle",
@@ -67,7 +71,7 @@ UPSCALE_MODES = frozenset({
     "upscale_only_and_subtitle",
     "restore_then_upscale_and_subtitle",
 })
-ALL_V2_MODES = VIDEO_REQUIRED_MODES | SUBTITLE_MODES
+ALL_V2_MODES = VIDEO_REQUIRED_MODES | SUBTITLE_MODES | CONVERT_MODES
 # Every v2 mode now has a production executor binding. Per-mode admission is
 # decided by live runtime readiness (verified weights, worker runtimes), never
 # by a static slice gate, so this set is intentionally empty.
@@ -76,6 +80,8 @@ UNSUPPORTED_V2_MODES: frozenset[str] = frozenset()
 # and muxing; ``output_verify`` is the final verified publication gate.
 V2_MODE_STAGES: dict[str, tuple[str, ...]] = {
     "subtitle_only": ("assemble", "output_verify"),
+    "convert_only": ("assemble", "output_verify"),
+    "convert_and_subtitle": ("assemble", "output_verify"),
     "restore_only": ("scan", "restore", "verify", "assemble", "output_verify"),
     "upscale_only": ("upscale", "assemble", "output_verify"),
     "restore_only_and_subtitle": ("scan", "restore", "verify", "assemble", "output_verify"),
@@ -222,12 +228,57 @@ class SubtitleSettings(StrictV2Model):
     sidecar_srt: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
+ConvertPreset = Literal[
+    "cinema_projector",
+    "max_compress_5x",
+    "universal_tv_mobile",
+    "rtx_turbo_gpu",
+    "custom",
+]
+
+
+class ConvertSettings(StrictV2Model):
+    """Perceptual video conversion & compression settings frozen with the job."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    preset: ConvertPreset = "cinema_projector"
+    codec: Literal["av1", "hevc", "h264"] = "av1"
+    bit_depth: Literal[8, 10] = 10
+    rate_mode: Literal["target_vmaf", "target_size", "crf"] = "target_vmaf"
+    target_vmaf: Annotated[float, Field(ge=80.0, le=99.5)] = 95.0
+    target_size_mb: Annotated[float, Field(gt=0.0, le=1_000_000.0)] | None = None
+    target_size_percent: Annotated[float, Field(ge=5.0, le=95.0)] | None = None
+    crf: Annotated[int, Field(strict=True, ge=8, le=55)] | None = None
+    min_vmaf_floor: Annotated[float, Field(ge=75.0, le=99.0)] = 93.0
+    encoder_preference: Literal["auto", "nvenc", "cpu"] = "auto"
+    audio_mode: Literal["copy", "aac_192k", "opus_128k"] = "aac_192k"
+    deband: bool = False
+    denoise: Literal["off", "light_hqdn3d", "vulkan_nlmeans"] = "off"
+    film_grain: Annotated[int, Field(strict=True, ge=0, le=50)] = 0
+    sharpen: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    faststart: bool = True
+
+    @model_validator(mode="after")
+    def valid_convert_shape(self) -> ConvertSettings:
+        if self.bit_depth == 10 and self.codec == "h264":
+            raise ValueError("10-bit output requires av1 or hevc; h264 uses 8-bit High profile")
+        if self.film_grain > 0 and self.codec != "av1":
+            raise ValueError("film_grain synthesis is only supported for av1")
+        if self.rate_mode == "target_size" and self.target_size_mb is None and self.target_size_percent is None:
+            raise ValueError("target_size mode requires target_size_mb or target_size_percent")
+        if self.rate_mode == "crf" and self.crf is None:
+            raise ValueError("crf is required when rate_mode is crf")
+        return self
+
+
 def mode_validation_field(
     mode: Any,
     *,
     restoration_settings: Any,
     upscale: Any,
     subtitle: Any,
+    convert: Any = None,
     profile_id: Any = None,
 ) -> str | None:
     """Return the offending wire field for a mode/settings shape mismatch."""
@@ -237,6 +288,8 @@ def mode_validation_field(
         return "profile_id"
     if mode not in SUBTITLE_MODES and subtitle is not None:
         return "subtitle"
+    if mode == "subtitle_only" and convert is not None:
+        return "convert"
     expected: dict[str, dict[str, bool]] = {
         "restore_only": {"restoration_settings": True, "upscale": False},
         "upscale_only": {"restoration_settings": False, "upscale": True},
@@ -245,6 +298,8 @@ def mode_validation_field(
         "restore_only_and_subtitle": {"restoration_settings": True, "upscale": False, "subtitle": True},
         "upscale_only_and_subtitle": {"restoration_settings": False, "upscale": True, "subtitle": True},
         "restore_then_upscale_and_subtitle": {"restoration_settings": True, "upscale": True, "subtitle": True},
+        "convert_only": {"restoration_settings": False, "upscale": False, "convert": True},
+        "convert_and_subtitle": {"restoration_settings": False, "upscale": False, "subtitle": True, "convert": True},
     }
     rules = expected.get(mode)
     if rules is None:
@@ -253,6 +308,7 @@ def mode_validation_field(
         "restoration_settings": restoration_settings,
         "upscale": upscale,
         "subtitle": subtitle,
+        "convert": convert,
     }
     for name, required in rules.items():
         if required and values[name] is None:
@@ -269,6 +325,7 @@ def _validate_mode_shape(
     restoration_settings: Any,
     upscale: Any,
     subtitle: Any,
+    convert: Any = None,
     profile_id: str | None = None,
 ) -> None:
     """Shared mode/settings matrix for batch and single-job v2 requests."""
@@ -283,9 +340,17 @@ def _validate_mode_shape(
     if mode == "restore_then_upscale" and (restoration_settings is None or upscale is None):
         raise ValueError("restore_then_upscale requires restoration_settings and upscale settings")
     if mode == "subtitle_only" and (
-        restoration_settings is not None or upscale is not None or subtitle is None
+        restoration_settings is not None or upscale is not None or subtitle is None or convert is not None
     ):
-        raise ValueError("subtitle_only requires subtitle settings and null restoration_settings/upscale")
+        raise ValueError("subtitle_only requires subtitle settings and null restoration_settings/upscale/convert")
+    if mode == "convert_only" and (
+        restoration_settings is not None or upscale is not None or subtitle is not None or convert is None
+    ):
+        raise ValueError("convert_only requires convert settings and null restoration_settings/upscale/subtitle")
+    if mode == "convert_and_subtitle" and (
+        restoration_settings is not None or upscale is not None or subtitle is None or convert is None
+    ):
+        raise ValueError("convert_and_subtitle requires convert and subtitle settings and null restoration_settings/upscale")
     if mode == "restore_only_and_subtitle" and (
         restoration_settings is None or upscale is not None or subtitle is None
     ):
@@ -345,7 +410,7 @@ class OutputSettings(StrictV2Model):
     encoder_preference: Literal["auto", "nvenc", "cpu"] = Field(default="auto", exclude_if=lambda value: value == "auto")
     splice_mode: Literal["auto", "smart_gop", "full_reencode"] = Field(default="auto", exclude_if=lambda value: value == "auto")
     overwrite: Literal["reject", "replace"] = "reject"
-    color_policy: Literal["sdr_bt709_only"]
+    color_policy: Literal["sdr_bt709_only", "preserve_source"]
 
     @field_validator("output_root")
     @classmethod
@@ -364,9 +429,10 @@ class BatchCreateRequest(StrictV2Model):
     on_error: Literal["continue"] = "continue"
     mode: _V2_MODE
     profile_id: str | None = None
-    restoration_settings: RestorationSettings | None
-    upscale: UpscaleSettings | None
+    restoration_settings: RestorationSettings | None = None
+    upscale: UpscaleSettings | None = None
     subtitle: SubtitleSettings | None = None
+    convert: ConvertSettings | None = Field(default=None, exclude_if=lambda value: value is None)
     segmentation: SegmentationSettings | None = None
     output: OutputSettings
 
@@ -377,6 +443,7 @@ class BatchCreateRequest(StrictV2Model):
             restoration_settings=self.restoration_settings,
             upscale=self.upscale,
             subtitle=self.subtitle,
+            convert=self.convert,
             profile_id=self.profile_id,
         )
         if self.segmentation is not None and self.upscale is not None and self.segmentation != self.upscale.segmentation:
@@ -386,9 +453,10 @@ class BatchCreateRequest(StrictV2Model):
 
 class JobCreateV2Request(StrictV2Model):
     source: BatchSource
-    restoration_settings: RestorationSettings | None
-    upscale: UpscaleSettings | None
+    restoration_settings: RestorationSettings | None = None
+    upscale: UpscaleSettings | None = None
     subtitle: SubtitleSettings | None = None
+    convert: ConvertSettings | None = Field(default=None, exclude_if=lambda value: value is None)
     segmentation: SegmentationSettings | None = None
     output: OutputSettings
     mode: _V2_MODE
@@ -402,6 +470,7 @@ class JobCreateV2Request(StrictV2Model):
             restoration_settings=self.restoration_settings,
             upscale=self.upscale,
             subtitle=self.subtitle,
+            convert=self.convert,
         )
         if self.segmentation is not None and self.upscale is not None and self.segmentation != self.upscale.segmentation:
             raise ValueError("top-level and upscale segmentation settings must match")
