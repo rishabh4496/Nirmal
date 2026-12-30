@@ -1,0 +1,333 @@
+/**
+ * Typed client for the local core's instant per-frame preview routes.
+ *
+ * Fail-closed: without a connected core with a valid port and session token, no request is sent.
+ * The session token only travels in the X-Nirmal-Token header. It never appears in a URL, and any
+ * server text echoed into an error message is redacted before it is returned.
+ */
+import type { CoreConnection } from './coreClient'
+import type { QualityPreset, UpscaleFamily } from '../components/upscale/types'
+import type { Quantization, RescueMode, Sensitivity } from './studioProfiles'
+
+export const PREVIEW_TOKEN_HEADER = 'X-Nirmal-Token'
+export const PREVIEW_PROBE_PATH = '/api/v1/preview/probe'
+export const PREVIEW_FRAME_PATH = '/api/v1/preview/frame'
+export const PREVIEW_UNLOAD_PATH = '/api/v1/preview/unload'
+
+const TIMEOUT_MS = { probe: 20_000, frame: 45_000, unload: 10_000 } as const
+const MAX_MESSAGE_LENGTH = 300
+const DATA_URL_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/
+const NOT_READY_CODES = new Set(['model_not_ready', 'gpu_not_ready', 'not_ready'])
+
+export type PreviewErrorCode =
+  | 'disconnected'
+  | 'unreachable'
+  | 'cancelled'
+  | 'unauthorized'
+  | 'not_ready'
+  | 'rejected'
+  | 'invalid_response'
+
+export type PreviewResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; code: PreviewErrorCode; message: string; retryable: boolean }
+
+export interface PreviewVideoInfo {
+  width: number
+  height: number
+  fps: number
+  frameCount: number
+  durationSeconds: number
+  codec: string
+}
+
+export interface PreviewDemosaicParams {
+  enabled: boolean
+  modelId: string
+  rescueMode: RescueMode
+  sensitivity: Sensitivity
+  quantization: Quantization
+}
+
+export interface PreviewUpscaleParams {
+  enabled: boolean
+  modelId: string
+  family: UpscaleFamily
+  preset: QualityPreset
+  scaleFactor: number
+}
+
+export interface PreviewFrameRequest {
+  path: string
+  frameIndex: number
+  /** false decodes and returns only the original frame; true also runs the enabled GPU stages. */
+  render: boolean
+  demosaic: PreviewDemosaicParams
+  upscale: PreviewUpscaleParams
+}
+
+export interface PreviewFrameResult {
+  frameIndex: number
+  originalDataUrl: string
+  renderedDataUrl: string | null
+  renderMs: number | null
+  activeModelId: string | null
+}
+
+export interface PreviewRequestOptions {
+  signal?: AbortSignal
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+}
+
+export async function probeVideoPreview(
+  connection: CoreConnection,
+  path: string,
+  options: PreviewRequestOptions = {},
+): Promise<PreviewResult<PreviewVideoInfo>> {
+  if (path.trim().length === 0) {
+    return failure('rejected', 'No video path to probe.', false)
+  }
+  const response = await postPreviewRoute(
+    connection,
+    PREVIEW_PROBE_PATH,
+    { path },
+    options.timeoutMs ?? TIMEOUT_MS.probe,
+    options,
+  )
+  if (!response.ok) return response
+  return parseProbeResponse(response.value)
+}
+
+export async function renderPreviewFrame(
+  connection: CoreConnection,
+  request: PreviewFrameRequest,
+  options: PreviewRequestOptions = {},
+): Promise<PreviewResult<PreviewFrameResult>> {
+  if (request.path.trim().length === 0) {
+    return failure('rejected', 'No video path to preview.', false)
+  }
+  if (!Number.isSafeInteger(request.frameIndex) || request.frameIndex < 0) {
+    return failure('rejected', 'Preview frame index must be a non-negative integer.', false)
+  }
+  const response = await postPreviewRoute(
+    connection,
+    PREVIEW_FRAME_PATH,
+    buildPreviewFrameBody(request),
+    options.timeoutMs ?? TIMEOUT_MS.frame,
+    options,
+  )
+  if (!response.ok) return response
+  return parseFrameResponse(response.value)
+}
+
+export async function unloadPreviewModels(
+  connection: CoreConnection,
+  options: PreviewRequestOptions = {},
+): Promise<PreviewResult<{ released: boolean }>> {
+  const response = await postPreviewRoute(connection, PREVIEW_UNLOAD_PATH, {}, options.timeoutMs ?? TIMEOUT_MS.unload, options)
+  if (!response.ok) return response
+  const released = isRecord(response.value) && response.value.released === true
+  return { ok: true, value: { released } }
+}
+
+/** Snake-case wire body for POST /api/v1/preview/frame. Exported for contract tests. */
+export function buildPreviewFrameBody(request: PreviewFrameRequest): Record<string, unknown> {
+  return {
+    path: request.path,
+    frame_index: request.frameIndex,
+    render: request.render,
+    demosaic: {
+      enabled: request.demosaic.enabled,
+      model_id: request.demosaic.modelId,
+      rescue_mode: request.demosaic.rescueMode,
+      sensitivity: request.demosaic.sensitivity,
+      quantization: request.demosaic.quantization,
+    },
+    upscale: {
+      enabled: request.upscale.enabled,
+      model_id: request.upscale.modelId,
+      family: request.upscale.family,
+      quality_preset: request.upscale.preset,
+      scale_factor: request.upscale.scaleFactor,
+    },
+  }
+}
+
+export function parseProbeResponse(payload: unknown): PreviewResult<PreviewVideoInfo> {
+  if (!isRecord(payload)) return invalidResponse()
+  const { width, height, fps, frame_count: frameCount, duration_seconds: duration, codec } = payload
+  if (!isPositiveInteger(width) || !isPositiveInteger(height)) return invalidResponse()
+  if (typeof fps !== 'number' || !Number.isFinite(fps) || fps <= 0) return invalidResponse()
+  if (!isPositiveInteger(frameCount)) return invalidResponse()
+  if (typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) return invalidResponse()
+  if (typeof codec !== 'string' || codec.length === 0 || codec.length > 32) return invalidResponse()
+  return {
+    ok: true,
+    value: { width, height, fps, frameCount, durationSeconds: duration, codec },
+  }
+}
+
+export function parseFrameResponse(payload: unknown): PreviewResult<PreviewFrameResult> {
+  if (!isRecord(payload)) return invalidResponse()
+  const frameIndex = payload.frame_index
+  const original = payload.original_data_url
+  const renderedDataUrl = payload.rendered_data_url ?? null
+  const renderMs = payload.render_ms ?? null
+  const activeModelId = payload.active_model_id ?? null
+  if (!isNonNegativeInteger(frameIndex)) return invalidResponse()
+  if (!isImageDataUrl(original)) return invalidResponse()
+  if (!isNullableImageDataUrl(renderedDataUrl)) return invalidResponse()
+  if (!isNullableNonNegativeNumber(renderMs)) return invalidResponse()
+  if (!isNullableString(activeModelId)) return invalidResponse()
+  return {
+    ok: true,
+    value: {
+      frameIndex,
+      originalDataUrl: original,
+      renderedDataUrl,
+      renderMs,
+      activeModelId,
+    },
+  }
+}
+
+/** Removes the session token and any bearer credential from text before it reaches the UI. */
+export function redactPreviewText(text: string, token: string | null): string {
+  let redacted = token && token.length > 0 ? text.split(token).join('[redacted]') : text
+  redacted = redacted.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+  redacted = redacted.trim()
+  return redacted.length > MAX_MESSAGE_LENGTH ? `${redacted.slice(0, MAX_MESSAGE_LENGTH)}…` : redacted
+}
+
+interface ConnectionTarget {
+  baseUrl: string
+  token: string
+}
+
+function resolveTarget(connection: CoreConnection): ConnectionTarget | null {
+  if (!connection.connected) return null
+  const { port, sessionToken } = connection
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) return null
+  if (typeof sessionToken !== 'string' || sessionToken.length === 0) return null
+  return { baseUrl: `http://127.0.0.1:${port}`, token: sessionToken }
+}
+
+async function postPreviewRoute(
+  connection: CoreConnection,
+  route: string,
+  body: Record<string, unknown>,
+  timeoutMs: number,
+  options: PreviewRequestOptions,
+): Promise<PreviewResult<unknown>> {
+  const target = resolveTarget(connection)
+  if (!target) {
+    return failure('disconnected', 'The desktop core is not connected.', false)
+  }
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch
+  if (typeof fetchImpl !== 'function') {
+    return failure('unreachable', 'This environment cannot reach the Nirmal core preview service.', false)
+  }
+
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  const forwardAbort = () => controller.abort()
+  if (options.signal?.aborted) controller.abort()
+  options.signal?.addEventListener('abort', forwardAbort, { once: true })
+
+  try {
+    const response = await fetchImpl(`${target.baseUrl}${route}`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        [PREVIEW_TOKEN_HEADER]: target.token,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    const payload = await readJson(response)
+    if (!response.ok) {
+      return mapHttpFailure(response.status, payload, target.token)
+    }
+    return { ok: true, value: payload }
+  } catch {
+    if (options.signal?.aborted && !timedOut) {
+      return failure('cancelled', 'Preview request was cancelled.', true)
+    }
+    if (timedOut) {
+      return failure('unreachable', 'The core preview request timed out.', true)
+    }
+    return failure('unreachable', 'Could not reach the Nirmal core preview service.', true)
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', forwardAbort)
+  }
+}
+
+function mapHttpFailure(status: number, payload: unknown, token: string): PreviewResult<never> {
+  const envelope = isRecord(payload) && isRecord(payload.error) ? payload.error : payload
+  const serverCode = isRecord(envelope) && typeof envelope.code === 'string' ? envelope.code : null
+  const serverMessage = isRecord(envelope) && typeof envelope.message === 'string'
+    ? redactPreviewText(envelope.message, token)
+    : null
+  if (status === 401 || status === 403) {
+    return failure('unauthorized', 'The core rejected the preview session. Reconnect the desktop core.', false)
+  }
+  if (status === 404) {
+    return failure('rejected', 'This core build does not provide the instant preview endpoint yet.', false)
+  }
+  if (status === 503 || (serverCode !== null && NOT_READY_CODES.has(serverCode))) {
+    return failure('not_ready', serverMessage || 'A GPU model is still loading. Try again shortly.', true)
+  }
+  const retryable = isRecord(envelope) && envelope.retryable === true
+  return failure('rejected', serverMessage || `Preview request failed (${status}).`, retryable)
+}
+
+async function readJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json()
+  } catch {
+    return undefined
+  }
+}
+
+function failure(code: PreviewErrorCode, message: string, retryable: boolean): { ok: false; code: PreviewErrorCode; message: string; retryable: boolean } {
+  return { ok: false, code, message, retryable }
+}
+
+function invalidResponse(): PreviewResult<never> {
+  return failure('invalid_response', 'The core returned an unreadable preview response.', false)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+function isImageDataUrl(value: unknown): value is string {
+  return typeof value === 'string' && value.length < 64_000_000 && DATA_URL_PATTERN.test(value)
+}
+
+function isNullableImageDataUrl(value: unknown): value is string | null {
+  return value === null || isImageDataUrl(value)
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isNullableNonNegativeNumber(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0)
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string'
+}
