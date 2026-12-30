@@ -490,6 +490,7 @@ def _chunk_plan(
     total_vram_bytes: int | None,
     gpu_memory_cap_percent: int | None = None,
     vram_cap_bytes: int | None = None,
+    low_memory: bool = False,
 ) -> tuple[int, int]:
     if gpu_memory_cap_percent is not None and (
         type(gpu_memory_cap_percent) is not int or not 1 <= gpu_memory_cap_percent <= 100
@@ -509,24 +510,95 @@ def _chunk_plan(
             else vram_cap_bytes
         )
 
-    area = height * width
-    if area <= 256 * 256:
-        chunk = 16
-    elif area <= 384 * 384:
-        chunk = 8
-    elif area <= 512 * 512:
-        chunk = 4
-    elif area <= 768 * 768:
-        chunk = 2
+    if (height, width) != (256, 256):
+        # Preserve the legacy planner for direct callers; Kiyo inference uses the fixed canvas below.
+        area = height * width
+        if area <= 256 * 256:
+            chunk = 16
+        elif area <= 384 * 384:
+            chunk = 8
+        elif area <= 512 * 512:
+            chunk = 4
+        elif area <= 768 * 768:
+            chunk = 2
+        else:
+            chunk = 1
+        if device.startswith("cuda") and effective_vram_bytes is not None and effective_vram_bytes < 8 * 1024**3:
+            if area > 256 * 256:
+                chunk = max(1, chunk // 2)
+        elif device == "cpu":
+            chunk = min(chunk, 8)
+        overlap = min(4, max(1, chunk // 4)) if frame_count > chunk and chunk > 1 else 0
+        return chunk, overlap
+
+    six_gib = 6 * 1024**3
+    eight_gib = 8 * 1024**3
+    if effective_vram_bytes is not None and effective_vram_bytes < six_gib:
+        chunk = max(1, 48 * effective_vram_bytes // six_gib)
+        target_overlap = min(8, chunk // 6)
+    elif low_memory or device == "cpu" or (effective_vram_bytes is not None and effective_vram_bytes < eight_gib):
+        chunk, target_overlap = 48, 8
     else:
-        chunk = 1
-    if device.startswith("cuda") and effective_vram_bytes is not None and effective_vram_bytes < 8 * 1024**3:
-        if area > 256 * 256:
-            chunk = max(1, chunk // 2)
-    elif device == "cpu":
-        chunk = min(chunk, 8)
-    overlap = min(4, max(1, chunk // 4)) if frame_count > chunk and chunk > 1 else 0
+        chunk, target_overlap = 96, 12
+    overlap = min(target_overlap, chunk - 1) if frame_count > chunk and chunk > 1 else 0
     return chunk, overlap
+
+
+def _fit_to_canvas(np: Any, torch: Any, frames: Any) -> tuple[Any, tuple[int, int, int, int, int, int]]:
+    """Resize NHWC frames into a centered 256px canvas using edge replication."""
+    _, src_h, src_w, _ = frames.shape
+    scale = min(256.0 / src_h, 256.0 / src_w)
+    fit_h = max(1, min(256, int(round(src_h * scale))))
+    fit_w = max(1, min(256, int(round(src_w * scale))))
+    top = (256 - fit_h) // 2
+    left = (256 - fit_w) // 2
+
+    if (fit_h, fit_w) == (src_h, src_w):
+        resized = frames
+    else:
+        tensor = torch.from_numpy(np.ascontiguousarray(frames)).permute(0, 3, 1, 2).float()
+        resized = torch.nn.functional.interpolate(
+            tensor,
+            size=(fit_h, fit_w),
+            mode="bicubic",
+            align_corners=False,
+            antialias=True,
+        ).clamp(0, 255).round().byte().permute(0, 2, 3, 1).cpu().numpy()
+
+    bottom = 256 - fit_h - top
+    right = 256 - fit_w - left
+    canvas = np.pad(
+        resized,
+        ((0, 0), (top, bottom), (left, right), (0, 0)),
+        mode="edge",
+    )
+    return np.ascontiguousarray(canvas), (fit_h, fit_w, top, left, src_h, src_w)
+
+
+def _unfit_from_canvas(torch: Any, frames: Any, geometry: tuple[int, int, int, int, int, int]) -> Any:
+    fit_h, fit_w, top, left, src_h, src_w = geometry
+    frames = frames[..., top : top + fit_h, left : left + fit_w]
+    if (fit_h, fit_w) != (src_h, src_w):
+        frames = torch.nn.functional.interpolate(
+            frames,
+            size=(src_h, src_w),
+            mode="bicubic",
+            align_corners=False,
+            antialias=True,
+        )
+    return frames
+
+
+def _overlap_ramp(np: Any, count: int, *, entering: bool) -> Any:
+    if count <= 1:
+        return np.array([0.5], dtype=np.float32)
+    ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, count, dtype=np.float32))
+    return ramp if entering else ramp[::-1].copy()
+
+
+def _blend_restored_chunk(np: Any, source: Any, restored: Any, strength: float) -> Any:
+    weight = min(1.0, max(0.0, float(strength)))
+    return np.clip(source + (restored - source) * weight, 0.0, 255.0)
 
 
 class KiyoV4WorkerClient:
@@ -593,7 +665,7 @@ class KiyoV4WorkerClient:
         vram_cap_bytes: int | None = None,
         **_: Any,
     ) -> Any:
-        del resident_blocks, map_blocks, low_memory
+        del resident_blocks, map_blocks, lead, lead_shape, lead_dtype, lead_color_order
         from nirmal.engines.ltx_worker import LtxRestorationResult, LtxWorkerError, LtxWorkerErrorCode
 
         started = time.monotonic()
@@ -611,14 +683,6 @@ class KiyoV4WorkerClient:
                 raise LtxWorkerError("Kiyo v4 restoration was cancelled before inference", code=LtxWorkerErrorCode.CANCELLED)
             np = __import__("numpy")
             crops_arr = _stack_from_input(np, crops, crops_shape, crops_dtype, "crops")
-            lead_arr = None
-            effective_lead_order = input_color_order if lead_color_order is None else lead_color_order
-            if lead is not None:
-                if effective_lead_order not in ("RGB", "BGR"):
-                    raise ValueError("lead_color_order must be RGB or BGR")
-                lead_arr = _stack_from_input(np, lead, lead_shape, lead_dtype, "lead")
-                if lead_arr.shape[1:] != crops_arr.shape[1:]:
-                    raise ValueError("lead spatial geometry must match crops")
             path = self.weights_path or kiyo_v4_weights_path(self.weights_root)
             if path is None:
                 raise KiyoV4Error("No Kiyo v4 weights root is configured.")
@@ -642,38 +706,29 @@ class KiyoV4WorkerClient:
             model = model.to(device=device, dtype=precision).eval()
             del state
 
-            original = crops_arr if input_color_order == "RGB" else crops_arr[..., ::-1]
-            if lead_arr is not None:
-                lead_rgb = lead_arr if effective_lead_order == "RGB" else lead_arr[..., ::-1]
-                original = np.concatenate((lead_rgb, original), axis=0)
-            original = np.ascontiguousarray(original, dtype=np.uint8)
-            lead_count = 0 if lead_arr is None else int(lead_arr.shape[0])
-
+            # BasicVSR++ and SPyNet consume RGB; lead frames belong to LTX window context only.
+            original = np.ascontiguousarray(
+                crops_arr if input_color_order == "RGB" else crops_arr[..., ::-1],
+                dtype=np.uint8,
+            )
             _, src_h, src_w, _ = original.shape
-            padded_h = max(256, ((src_h + 3) // 4) * 4)
-            padded_w = max(256, ((src_w + 3) // 4) * 4)
-            pad_h, pad_w = padded_h - src_h, padded_w - src_w
-            if pad_h or pad_w:
-                pad_mode = "reflect" if src_h > 1 and src_w > 1 else "edge"
-                model_rgb = np.pad(original, ((0, 0), (0, pad_h), (0, pad_w), (0, 0)), mode=pad_mode)
-            else:
-                model_rgb = original
-            model_bgr = np.ascontiguousarray(model_rgb[..., ::-1])
+            model_rgb, canvas_geometry = _fit_to_canvas(np, torch, original)
 
             total_vram_bytes = None
             if device.type == "cuda":
                 total_vram_bytes = int(torch.cuda.get_device_properties(device).total_memory)
             chunk_frames, overlap = _chunk_plan(
-                len(model_bgr),
-                padded_h,
-                padded_w,
+                len(model_rgb),
+                256,
+                256,
                 str(device),
                 total_vram_bytes,
                 gpu_memory_cap_percent=gpu_memory_cap_percent,
                 vram_cap_bytes=vram_cap_bytes,
+                low_memory=low_memory,
             )
             if self.chunk_frames is not None:
-                requested_chunk = max(1, min(16, int(self.chunk_frames)))
+                requested_chunk = max(1, min(96, int(self.chunk_frames)))
                 if gpu_memory_cap_percent is not None or vram_cap_bytes is not None:
                     chunk_frames = min(requested_chunk, chunk_frames)
                 else:
@@ -682,45 +737,45 @@ class KiyoV4WorkerClient:
                 overlap = max(0, min(chunk_frames - 1, int(self.overlap_frames)))
             stride = max(1, chunk_frames - overlap)
             starts = [0]
-            while starts[-1] + chunk_frames < len(model_bgr):
+            while starts[-1] + chunk_frames < len(model_rgb):
                 starts.append(starts[-1] + stride)
 
-            accumulated = np.zeros(model_bgr.shape, dtype=np.float32)
-            weights = np.zeros((len(model_bgr), 1, 1, 1), dtype=np.float32)
-            for index, start in enumerate(starts):
+            accumulated = np.zeros(original.shape, dtype=np.float32)
+            weights = np.zeros((len(original), 1, 1, 1), dtype=np.float32)
+            for start in starts:
                 if cancel_event is not None and cancel_event.is_set():
                     raise LtxWorkerError("Kiyo v4 restoration was cancelled", code=LtxWorkerErrorCode.CANCELLED)
                 if timeout_seconds is not None and time.monotonic() - started > timeout_seconds:
                     raise LtxWorkerError("Kiyo v4 restoration timed out", code=LtxWorkerErrorCode.TIMEOUT)
-                end = min(len(model_bgr), start + chunk_frames)
-                chunk = np.ascontiguousarray(model_bgr[start:end])
+                end = min(len(model_rgb), start + chunk_frames)
+                chunk = np.ascontiguousarray(model_rgb[start:end])
                 tensor = torch.from_numpy(chunk).to(device=device, dtype=precision)
                 tensor = tensor.permute(0, 3, 1, 2).unsqueeze(0).div_(255.0).contiguous()
                 with torch.inference_mode():
                     restored_tensor = model(tensor)
-                if tuple(restored_tensor.shape) != (1, end - start, 3, padded_h, padded_w):
+                if tuple(restored_tensor.shape) != (1, end - start, 3, 256, 256):
                     raise KiyoV4Error(f"BasicVSR++ returned unexpected shape {tuple(restored_tensor.shape)}")
                 restored_chunk = (
-                    restored_tensor[0].float().clamp(0.0, 1.0).permute(0, 2, 3, 1).cpu().numpy() * 255.0
+                    _unfit_from_canvas(torch, restored_tensor[0].float().clamp(0.0, 1.0), canvas_geometry)
+                    .permute(0, 2, 3, 1)
+                    .cpu()
+                    .numpy()
+                    * 255.0
                 )
-                source_chunk = chunk.astype(np.float32)
-                restored_chunk = source_chunk + (restored_chunk - source_chunk) * float(strength)
-                restored_chunk = np.clip(restored_chunk, 0.0, 255.0)
+                source_chunk = original[start:end].astype(np.float32)
+                restored_chunk = _blend_restored_chunk(np, source_chunk, restored_chunk, strength)
                 chunk_weights = np.ones((end - start,), dtype=np.float32)
                 if start > 0 and overlap > 0:
                     count = min(overlap, len(chunk_weights))
-                    ramp_in = np.array([0.5], dtype=np.float32) if count == 1 else np.linspace(0.05, 1.0, count, dtype=np.float32)
-                    chunk_weights[:count] = ramp_in
-                if end < len(model_bgr) and overlap > 0:
+                    chunk_weights[:count] = _overlap_ramp(np, count, entering=True)
+                if end < len(model_rgb) and overlap > 0:
                     count = min(overlap, len(chunk_weights))
-                    ramp_out = np.array([0.5], dtype=np.float32) if count == 1 else np.linspace(1.0, 0.05, count, dtype=np.float32)
-                    chunk_weights[-count:] = np.minimum(chunk_weights[-count:], ramp_out)
+                    chunk_weights[-count:] = _overlap_ramp(np, count, entering=False)
                 accumulated[start:end] += restored_chunk * chunk_weights[:, None, None, None]
                 weights[start:end] += chunk_weights[:, None, None, None]
                 del tensor, restored_tensor, restored_chunk, source_chunk, chunk
 
-            restored_bgr = np.clip(accumulated / np.maximum(weights, 1e-6), 0.0, 255.0).round().astype(np.uint8)
-            restored_rgb = np.ascontiguousarray(restored_bgr[lead_count:, :src_h, :src_w, ::-1])
+            restored_rgb = np.clip(accumulated / np.maximum(weights, 1e-6), 0.0, 255.0).round().astype(np.uint8)
             if output_color_order == "BGR":
                 restored_rgb = np.ascontiguousarray(restored_rgb[..., ::-1])
             output_bytes = restored_rgb.tobytes()

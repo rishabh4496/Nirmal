@@ -414,7 +414,7 @@ def restore_span(
     worker: LtxWorkerClient,
     frame_width: int,
     frame_height: int,
-    config: RestoreConfig = RestoreConfig(),
+    config: RestoreConfig = RestoreConfig(feather_px=16),
     video_stream_index: int | None = None,
     frame_sink: Callable[[int, Any], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -932,15 +932,18 @@ def restore_span(
                             frame_height=frame_height,
                             feather_px=config.feather_px,
                         )
-                        elevated_strength = min(1.40, max(float(config.strength), float(rescue_strength)))
-                        reanchor = apply_guided_reanchor_grid(
-                            crop_stack,
-                            roi_masks_for_rescue,
-                            block_size=rescue_block_size,
-                            strength=elevated_strength,
-                        )
-                        worker_input_stack = reanchor.anchored_crops
-                        call_strength = reanchor.effective_strength
+                        from nirmal.engines.kiyo_v4_engine import KiyoV4WorkerClient
+
+                        if not isinstance(worker, KiyoV4WorkerClient):
+                            elevated_strength = min(1.40, max(float(config.strength), float(rescue_strength)))
+                            reanchor = apply_guided_reanchor_grid(
+                                crop_stack,
+                                roi_masks_for_rescue,
+                                block_size=rescue_block_size,
+                                strength=elevated_strength,
+                            )
+                            worker_input_stack = reanchor.anchored_crops
+                            call_strength = reanchor.effective_strength
 
                     applied_tail_pad = 0
                     if not window.has_child and effective_tail_pad > 0:
@@ -1163,7 +1166,7 @@ def restore_manifest(
     worker: LtxWorkerClient,
     frame_width: int | None = None,
     frame_height: int | None = None,
-    config: RestoreConfig = RestoreConfig(),
+    config: RestoreConfig = RestoreConfig(feather_px=16),
     video_stream_index: int | None = None,
     frame_sink: Callable[[int, Any], None] | None = None,
     cancel_event: threading.Event | None = None,

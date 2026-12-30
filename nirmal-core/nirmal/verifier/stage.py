@@ -501,6 +501,7 @@ def run_verification_escalation_loop(
     source_sha256: str | None = None,
     initial_strength: float = 1.05,
     initial_rescue_mode: str | None = None,
+    span_kind: str | None = None,
     settings: VerificationSettings | None = None,
     strength_step: float = CALIBRATED_STRENGTH_STEP,
     max_strength: float = CALIBRATED_MAX_STRENGTH,
@@ -532,6 +533,7 @@ def run_verification_escalation_loop(
             retries_used=retry_idx,
             settings=effective_settings,
             calibrated=True,
+            span_kind=span_kind,
         )
         escalation = plan_verification_escalation(
             verification,
@@ -677,7 +679,12 @@ def _lower_check(value: float | None, threshold: float, unavailable_reason: str 
         return MetricCheck(CheckStatus.UNAVAILABLE, None, threshold, unavailable_reason or "metric unavailable")
     if value >= threshold:
         return MetricCheck(CheckStatus.PASS, value, threshold)
-    if value >= threshold * _SHARPNESS_BORDERLINE_FACTOR:
+    borderline_floor = (
+        threshold - abs(threshold) * (1.0 - _SHARPNESS_BORDERLINE_FACTOR)
+        if threshold < 0
+        else threshold * _SHARPNESS_BORDERLINE_FACTOR
+    )
+    if value >= borderline_floor:
         return MetricCheck(CheckStatus.BORDERLINE, value, threshold, "within the calibrated borderline band")
     return MetricCheck(CheckStatus.FAIL, value, threshold, "below the calibrated threshold")
 

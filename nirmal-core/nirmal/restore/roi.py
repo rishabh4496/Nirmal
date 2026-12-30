@@ -391,7 +391,7 @@ def build_feather_mask(
     *,
     frame_width: int,
     frame_height: int,
-    feather_px: int = 8,
+    feather_px: int = 16,
     polygons: Sequence[PolygonShape] = (),
 ) -> Any:
     """Build a deterministic float32 raised-cosine feather mask of shape ``(H_crop, W_crop, 1)``.
