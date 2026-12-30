@@ -9,8 +9,8 @@ Modes and their real stage bindings:
 * ``upscale_only`` (+ ``_and_subtitle``): verified Spandrel ``.safetensors``
   model over PyAV decode -> lossless-quality verified parts -> FFmpeg final mux
   with source audio stream-copied and source color tags.
-* ``restore_then_upscale`` (+ ``_and_subtitle``): verified restoration into a
-  high-quality intermediate, then the upscaler over that intermediate.
+* ``restore_then_upscale`` (+ ``_and_subtitle``): verified restoration RGB24
+  frames and decoded clean source frames feed the upscaler directly.
 
 Every job ends in an output-verification gate (decoded frame count, duration,
 A/V offset, bit-exact audio packets, color tags, geometry, subtitle streams);
@@ -41,8 +41,8 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator
-from dataclasses import dataclass, field, replace
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -281,6 +281,114 @@ def _sha256_file(path: Path, stop: Callable[[], bool] | None = None) -> str:
     return digest.hexdigest()
 
 
+def _replacement_digest_fingerprint(replacement_sha256: Mapping[int, str]) -> str:
+    from nirmal.core.checkpoints import identity_fingerprint
+
+    return identity_fingerprint({"replacement_sha256": [[index, digest] for index, digest in sorted(replacement_sha256.items())]})
+
+
+def _normalized_packet_payload_sha256(
+    payload: bytes,
+    codec_name: str = "h264",
+    *,
+    is_annexb: bool = False,
+    nal_length_size: int = 4,
+) -> str:
+    """Hash NAL units without depending on Annex B or length-prefix framing."""
+    try:
+        normalizer = getattr(importlib.import_module("nirmal.muxer.smart_splice"), "normalize_packet_payload_sha256")
+    except (ImportError, AttributeError):
+        normalizer = None
+    if normalizer is not None:
+        try:
+            return str(normalizer(codec_name, payload, is_annexb=is_annexb, nal_length_size=nal_length_size))
+        except TypeError:
+            pass
+
+    units: list[bytes] = []
+    cursor = 0
+    while cursor < len(payload):
+        if payload[cursor:cursor + 4] == b"\x00\x00\x00\x01":
+            prefix = 4
+        elif payload[cursor:cursor + 3] == b"\x00\x00\x01":
+            prefix = 3
+        else:
+            break
+        start = cursor + prefix
+        next_four = payload.find(b"\x00\x00\x00\x01", start)
+        next_three = payload.find(b"\x00\x00\x01", start)
+        candidates = [index for index in (next_four, next_three) if index >= 0]
+        end = min(candidates) if candidates else len(payload)
+        unit = payload[start:end].rstrip(b"\x00")
+        if not unit:
+            units = []
+            break
+        units.append(unit)
+        cursor = end
+
+    if not units:
+        for length_size in (4, 2, 1):
+            cursor = 0
+            candidate_units: list[bytes] = []
+            while cursor + length_size <= len(payload):
+                length = int.from_bytes(payload[cursor:cursor + length_size], "big")
+                cursor += length_size
+                if length <= 0 or cursor + length > len(payload):
+                    candidate_units = []
+                    break
+                candidate_units.append(payload[cursor:cursor + length])
+                cursor += length
+            if candidate_units and cursor == len(payload):
+                units = candidate_units
+                break
+    if not units:
+        units = [payload]
+
+    digest = hashlib.sha256()
+    for unit in units:
+        digest.update(len(unit).to_bytes(4, "big"))
+        digest.update(unit)
+    return digest.hexdigest()
+
+
+def _clean_gop_packet_digests(path: Path, info: _MediaInfo, ranges: tuple[tuple[int, int], ...]) -> tuple[tuple[str, ...], ...]:
+    import av
+
+    frame_times = {Fraction(pts) * info.time_base: index for index, pts in enumerate(info.frame_pts)}
+    grouped: list[list[tuple[int, str]]] = [[] for _ in ranges]
+    with av.open(str(path), mode="r") as container:
+        stream = container.streams.video[0]
+        codec_name = str(stream.codec_context.name or "h264")
+        extradata = bytes(stream.codec_context.extradata or b"")
+        for packet in container.demux(stream):
+            if packet.size <= 0 or packet.pts is None:
+                continue
+            time_base = Fraction(packet.time_base or stream.time_base)
+            frame_index = frame_times.get(Fraction(int(packet.pts)) * time_base)
+            if frame_index is None:
+                continue
+            for range_index, (start, end) in enumerate(ranges):
+                if start <= frame_index <= end:
+                    payload = bytes(packet)
+                    is_annexb = payload.startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01"))
+                    nal_length_size = 4
+                    if not is_annexb and codec_name.casefold() in {"h264", "avc"} and len(extradata) > 4 and extradata[0] == 1:
+                        nal_length_size = (extradata[4] & 3) + 1
+                    elif not is_annexb and codec_name.casefold() in {"hevc", "h265"} and len(extradata) > 21 and extradata[0] == 1:
+                        nal_length_size = (extradata[21] & 3) + 1
+                    grouped[range_index].append((
+                        frame_index,
+                        _normalized_packet_payload_sha256(
+                            payload,
+                            codec_name,
+                            is_annexb=is_annexb,
+                            nal_length_size=nal_length_size,
+                        ),
+                    ))
+                    break
+    return tuple(tuple(value for _index, value in sorted(items, key=lambda item: item[0])) for items in grouped)
+
+
 def _tool(name: str) -> str:
     executable = shutil.which(name)
     if executable is None:
@@ -365,7 +473,7 @@ def _decoded_pts(path: Path, stop: Callable[[], bool] | None = None) -> tuple[li
         if not container.streams.video:
             raise _ExecutionError("no_video_stream", "The media file has no video stream.")
         stream = container.streams.video[0]
-        stream.thread_type = "AUTO"
+        stream.cctx.thread_type = "AUTO"
         time_base = stream.time_base
         rate = stream.average_rate or stream.guessed_rate
         if time_base is None or rate is None or rate.numerator <= 0:
@@ -857,6 +965,10 @@ class _RestoreOutcome:
     clean_ranges: tuple[tuple[int, int], ...] = ()
 
     @property
+    def verifications(self) -> tuple[Any, ...]:
+        return self.results
+
+    @property
     def has_replacements(self) -> bool:
         return self.replacements is not None and bool(self.replacements.frame_indices)
 
@@ -1289,19 +1401,50 @@ class ProductionV2Executor:
             "subtitle_streams": len(source_info.subtitle_codecs),
         }
         restore = _RestoreOutcome()
-        upscale_input = ctx.source
-        if "scan" in ctx.stages:
-            restore = self._run_restoration(ctx, source_info)
+        try:
+            if "scan" in ctx.stages:
+                restore = self._run_restoration(ctx, source_info)
+            self._execute_pipeline_after_restoration(ctx, source_info, restore)
+        finally:
+            self._release_restore(restore)
+
+    def _execute_pipeline_after_restoration(self, ctx: _JobContext, source_info: _MediaInfo, restore: _RestoreOutcome) -> None:
         upscaled: _UpscaleOutcome | None = None
         if "upscale" in ctx.stages:
             ctx.control.boundary("upscale")
-            if restore.has_replacements:
-                intermediate = ctx.workdir / "restored-intermediate.mp4"
-                self._assemble_restored(ctx, source_info, restore, intermediate, intermediate_output=True, stage="upscale")
-                self._release_restore(restore)
-                upscale_input = intermediate
-            upscaled = self._run_upscale(ctx, upscale_input, source_info)
-            self._release_restore(restore)
+            if restore.has_replacements and ctx.mode in {"restore_then_upscale", "restore_then_upscale_and_subtitle"}:
+                from nirmal.muxer.verified import _hold_source_stable, require_verified_assembly
+
+                require_verified_assembly(
+                    restore.replacements,
+                    restore.verifications,
+                    source_sha256=restore.source_sha256,
+                    expected_replacement_sha256=restore.replacement_sha256,
+                )
+                replacement_indices = restore.replacements.frame_indices
+                if any(start <= frame_index <= end for frame_index in replacement_indices for start, end in restore.clean_ranges):
+                    raise _ExecutionError(
+                        "clean_passthrough_violation",
+                        "A restored frame overlaps a clean passthrough range.",
+                        stage="upscale",
+                    )
+                with _hold_source_stable(ctx.source):
+                    if _sha256_file(ctx.source, ctx.control.stop_requested) != restore.source_sha256:
+                        raise _ExecutionError(
+                            "verification_source_mismatch",
+                            "The source changed after Stage 3 verification.",
+                            stage="upscale",
+                        )
+                    upscaled = self._run_upscale(
+                        ctx,
+                        ctx.source,
+                        source_info,
+                        restore_replacements=restore.replacements,
+                        restore_replacement_sha256=restore.replacement_sha256,
+                        source_sha256=restore.source_sha256,
+                    )
+            else:
+                upscaled = self._run_upscale(ctx, ctx.source, source_info)
 
         ctx.control.boundary("assemble")
         subtitle_mode = ctx.mode in SUBTITLE_MODES
@@ -1309,16 +1452,19 @@ class ProductionV2Executor:
         ctx.output.parent.mkdir(parents=True, exist_ok=True)
         ctx.candidates.append(final_candidate)
         video_destination = ctx.workdir / f"video{ctx.output.suffix}" if subtitle_mode else final_candidate
+        assembly_result: dict[str, Any] | None = None
+        smart_splice_details: Mapping[str, Any] | None = None
         if upscaled is not None:
             self._final_mux_upscaled(ctx, upscaled, source_info, video_destination, include_subtitles=not subtitle_mode)
             expected_geometry = (upscaled.width, upscaled.height)
         elif restore.has_replacements:
-            self._assemble_restored(ctx, source_info, restore, video_destination, intermediate_output=False, stage="assemble")
+            assembly_result = self._assemble_restored(ctx, source_info, restore, video_destination, intermediate_output=False, stage="assemble")
+            details = assembly_result.get("smart_splice")
+            smart_splice_details = details if isinstance(details, Mapping) else None
             expected_geometry = (source_info.width, source_info.height)
         else:
             self._remux_source(ctx, source_info, video_destination, include_subtitles=not subtitle_mode)
             expected_geometry = (source_info.width, source_info.height)
-        self._release_restore(restore)
         subtitle_result: dict[str, Any] | None = None
         sidecar_candidate: Path | None = None
         if subtitle_mode:
@@ -1329,11 +1475,22 @@ class ProductionV2Executor:
                 sidecar_candidate = Path(raw_sidecar)
                 ctx.candidates.append(sidecar_candidate)
         self._verify_input_identity(ctx.source, ctx.request.get("input_identity"))
-        self._store.complete_v2_stage(ctx.job_id, "assemble", {"candidate_ready": True, "subtitles": subtitle_result})
+        self._store.complete_v2_stage(ctx.job_id, "assemble", {
+            "candidate_ready": True,
+            "subtitles": subtitle_result,
+            "assembly": assembly_result or ctx.metrics.get("assembly"),
+        })
         ctx.telemetry.finish_stage("assemble", source_info.frame_count)
 
         ctx.control.boundary("output_verify")
-        verification = self._verify_output(ctx, final_candidate, source_info, expected_geometry, subtitle_result)
+        verification = self._verify_output(
+            ctx,
+            final_candidate,
+            source_info,
+            expected_geometry,
+            subtitle_result,
+            smart_splice_details=smart_splice_details,
+        )
         if verification["verdict"] != "pass":
             failed = [check["name"] for check in verification["checks"] if check["verdict"] != "pass"]
             raise _ExecutionError(
@@ -1796,12 +1953,12 @@ class ProductionV2Executor:
         *,
         intermediate_output: bool,
         stage: str,
-    ) -> None:
+    ) -> dict[str, Any]:
         from nirmal.muxer.frame_mux import FrameMuxConfig, FrameMuxStatus
 
         output_settings = ctx.request.get("output") or {}
         if intermediate_output:
-            config = FrameMuxConfig(
+            config_values = dict(
                 video_codec="libx264",
                 pix_fmt="yuv444p",
                 codec_options=(("preset", "fast"), ("crf", "8")),
@@ -1814,7 +1971,7 @@ class ProductionV2Executor:
             quality = str(output_settings.get("quality", "same_as_source"))
             if codec_id not in _FRAME_MUX_CODEC:
                 raise _ExecutionError("codec_unsupported", "The requested output codec is unsupported.", stage=stage)
-            config = FrameMuxConfig(
+            config_values = dict(
                 video_codec=_FRAME_MUX_CODEC[codec_id],
                 codec_options=_FRAME_MUX_OPTIONS[codec_id].get(quality, _FRAME_MUX_OPTIONS[codec_id]["same_as_source"]),
                 preserve_audio=True,
@@ -1822,6 +1979,9 @@ class ProductionV2Executor:
                 preserve_metadata=True,
                 expected_clean_ranges=restore.clean_ranges,
             )
+            if any(item.name == "splice_mode" for item in dataclass_fields(FrameMuxConfig)):
+                config_values["splice_mode"] = output_settings.get("splice_mode", "auto")
+        config = FrameMuxConfig(**config_values)
         total = source_info.frame_count
 
         def progress(done: int, replaced: int) -> None:
@@ -1842,7 +2002,7 @@ class ProductionV2Executor:
             if result.status is FrameMuxStatus.CANCELLED:
                 raise _StopRequested()
             raise _ExecutionError(result.error_code or "frame_mux_failed", "Verified frame assembly failed.", stage=stage)
-        if not intermediate_output:
+        if not intermediate_output and not bool(getattr(result, "clean_passthrough_packet_copied", False)):
             encoder_args = self._encoder_args(ctx, stage=stage)
             if any(value.endswith("_nvenc") for value in encoder_args):
                 encoded = destination.with_name(f".{destination.stem}.nirmal-{uuid.uuid4().hex}.encoded{destination.suffix}")
@@ -1868,17 +2028,37 @@ class ProductionV2Executor:
                 finally:
                     with contextlib.suppress(OSError):
                         encoded.unlink(missing_ok=True)
-        ctx.metrics["assembly" if not intermediate_output else "restored_intermediate"] = {
+        details = getattr(result, "details", {})
+        smart_splice = details.get("smart_splice") if isinstance(details, Mapping) else None
+        if isinstance(smart_splice, Mapping):
+            smart_splice = {**smart_splice, "clean_passthrough_packet_copied": bool(getattr(result, "clean_passthrough_packet_copied", False))}
+        assembly = {
             "total_video_frames": result.total_video_frames,
             "replaced_frame_count": result.replaced_frame_count,
             "passthrough_frame_count": result.passthrough_frame_count,
             "audio_streams_copied": result.audio_streams_copied,
             "timeline_verified": result.timeline_verified,
+            "clean_passthrough_packet_copied": bool(getattr(result, "clean_passthrough_packet_copied", False)),
+            "packet_copied_frame_count": int(getattr(result, "packet_copied_frame_count", 0)),
+            "reencoded_frame_count": int(getattr(result, "reencoded_frame_count", result.replaced_frame_count)),
+            "fallback_reasons": tuple(getattr(result, "fallback_reasons", ())),
+            "smart_splice": smart_splice,
         }
+        ctx.metrics["assembly" if not intermediate_output else "restored_intermediate"] = assembly
+        return assembly
 
     # -- upscale ---------------------------------------------------------------
 
-    def _run_upscale(self, ctx: _JobContext, input_path: Path, source_info: _MediaInfo) -> _UpscaleOutcome:
+    def _run_upscale(
+        self,
+        ctx: _JobContext,
+        input_path: Path,
+        source_info: _MediaInfo,
+        *,
+        restore_replacements: Any = None,
+        restore_replacement_sha256: Mapping[int, str] | None = None,
+        source_sha256: str | None = None,
+    ) -> _UpscaleOutcome:
         import av
         from av.video.reformatter import Colorspace
 
@@ -1934,7 +2114,7 @@ class ProductionV2Executor:
             raise _ExecutionError(code, "The verified upscale model could not be loaded.", stage="upscale") from exc
         try:
             plan = _scale_plan(settings["scale"], str(settings.get("target_policy", "preserve_aspect")), info.width, info.height, upscaler.scale)
-            input_sha = _sha256_file(input_path, stop)
+            input_sha = source_sha256 if source_sha256 is not None else _sha256_file(input_path, stop)
             identity = {
                 "version": 1,
                 "input_sha256": input_sha,
@@ -1946,6 +2126,8 @@ class ProductionV2Executor:
                 "encoder": _PART_ENCODER_OPTIONS,
                 "time_base": [info.time_base.numerator, info.time_base.denominator],
             }
+            if restore_replacements is not None:
+                identity["replacement_sha256_fingerprint"] = _replacement_digest_fingerprint(restore_replacement_sha256 or {})
             fingerprint = identity_fingerprint(identity)
             ranges = self._part_ranges(ctx.request, info)
             root = self._parts_root(ctx.request, ctx.output)
@@ -1963,7 +2145,7 @@ class ProductionV2Executor:
             ctx.control.boundary("upscale")
             with av.open(str(input_path), mode="r") as container:
                 stream = container.streams.video[0]
-                stream.thread_type = "AUTO"
+                stream.cctx.thread_type = "AUTO"
                 try:
                     for frame_index, frame in enumerate(container.decode(stream)):
                         if frame_index >= total or int(frame.pts) != info.frame_pts[frame_index]:
@@ -1975,6 +2157,7 @@ class ProductionV2Executor:
                             if frame_index == end:
                                 part_paths.append(root / prepared["part"]["output_relpath"])
                                 part_ids.append(prepared["part"]["part_id"])
+                                self._reclaim_spilled_restore_replacements(restore_replacements, start, end)
                                 part_index += 1
                             continue
                         if encoder is None:
@@ -1982,7 +2165,10 @@ class ProductionV2Executor:
                             current_part = self._start_part(ctx, part_index, start, end, info, prepared)
                             temp_path = parts_dir / f".part-{part_index:04d}.{uuid.uuid4().hex}.tmp.mp4"
                             encoder = _PartEncoder(temp_path, plan.output_width, plan.output_height, info.fps, info.time_base, source_info.color_tags)
-                        rgb = frame.reformat(format="rgb24", src_colorspace=Colorspace.ITU709, dst_colorspace=Colorspace.ITU709).to_ndarray()
+                        if restore_replacements is not None and frame_index in restore_replacements:
+                            rgb = restore_replacements.get(frame_index)
+                        else:
+                            rgb = frame.reformat(format="rgb24", src_colorspace=Colorspace.ITU709, dst_colorspace=Colorspace.ITU709).to_ndarray()
                         native = upscaler.upscale(rgb, FrameIdentity(frame_index, int(frame.pts), info.time_base.numerator, info.time_base.denominator))
                         encoder.encode(_apply_scale_plan(native, plan), int(frame.pts))
                         done += 1
@@ -2005,6 +2191,11 @@ class ProductionV2Executor:
                         if frame_index == end:
                             assert current_part is not None
                             final = self._finish_part(ctx, encoder, current_part, root, info, fingerprint, identity)
+                            self._reclaim_spilled_restore_replacements(
+                                restore_replacements,
+                                current_part["start_frame"],
+                                current_part["end_frame"],
+                            )
                             encoder = None
                             part_paths.append(final)
                             part_ids.append(current_part["part_id"])
@@ -2042,6 +2233,16 @@ class ProductionV2Executor:
             )
         finally:
             upscaler.close()
+
+    @staticmethod
+    def _reclaim_spilled_restore_replacements(replacements: Any, start_frame: int, end_frame: int) -> None:
+        spilled = getattr(replacements, "_spilled", None)
+        if not isinstance(spilled, dict):
+            return
+        for frame_index, entry in tuple(spilled.items()):
+            if start_frame <= frame_index <= end_frame:
+                entry.path.unlink(missing_ok=True)
+                del spilled[frame_index]
 
     @staticmethod
     def _part_ranges(request: dict[str, Any], info: _MediaInfo) -> list[tuple[int, int]]:
@@ -2340,6 +2541,7 @@ class ProductionV2Executor:
         source_info: _MediaInfo,
         geometry: tuple[int, int],
         subtitle_result: dict[str, Any] | None,
+        smart_splice_details: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         stop = ctx.control.stop_requested
         checks: list[dict[str, Any]] = []
@@ -2432,6 +2634,39 @@ class ProductionV2Executor:
         if subtitle_result is not None:
             expected_subtitles = len(source_info.subtitle_codecs) + (1 if subtitle_result.get("generated_subtitle_codec") else 0)
             check("subtitle_stream_count", len(output_info.subtitle_codecs) == expected_subtitles, len(output_info.subtitle_codecs), expected_subtitles)
+        if smart_splice_details and smart_splice_details.get("clean_passthrough_packet_copied"):
+            clean_ranges: list[tuple[int, int]] = []
+            try:
+                for value in smart_splice_details.get("clean_gop_ranges", ()):
+                    if isinstance(value, Mapping):
+                        start = value.get("start_frame", value.get("start"))
+                        end = value.get("end_frame", value.get("end"))
+                    else:
+                        start, end = value
+                    if (
+                        isinstance(start, bool)
+                        or isinstance(end, bool)
+                        or not isinstance(start, int)
+                        or not isinstance(end, int)
+                        or start < 0
+                        or end < start
+                    ):
+                        raise ValueError("clean GOP range is malformed")
+                    clean_ranges.append((start, end))
+                if not clean_ranges:
+                    raise ValueError("packet-copy details do not include clean GOP ranges")
+                source_packets = _clean_gop_packet_digests(source_info.path, source_info, tuple(clean_ranges))
+                output_packets = _clean_gop_packet_digests(candidate, output_info, tuple(clean_ranges))
+                passed = source_packets == output_packets and all(source_packets)
+                check(
+                    "clean_gop_packets_preserved",
+                    passed,
+                    source_packets == output_packets,
+                    True,
+                    "Every packet payload in each copied clean GOP must remain identical after final muxing.",
+                )
+            except Exception as exc:  # noqa: BLE001 - malformed details or unreadable packet streams fail closed
+                check("clean_gop_packets_preserved", False, type(exc).__name__, True, str(exc))
         verdict = "pass" if all(item["verdict"] == "pass" for item in checks) else "fail"
         ctx.telemetry.report("output_verify", output_info.frame_count, source_info.frame_count, force=True, extra={"operation": "decode_verify"})
         return {

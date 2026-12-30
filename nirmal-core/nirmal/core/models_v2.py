@@ -343,6 +343,7 @@ class OutputSettings(StrictV2Model):
     codec: Literal["h264", "hevc", "av1"]
     quality: Quality
     encoder_preference: Literal["auto", "nvenc", "cpu"] = Field(default="auto", exclude_if=lambda value: value == "auto")
+    splice_mode: Literal["auto", "smart_gop", "full_reencode"] = Field(default="auto", exclude_if=lambda value: value == "auto")
     overwrite: Literal["reject", "replace"] = "reject"
     color_policy: Literal["sdr_bt709_only"]
 
