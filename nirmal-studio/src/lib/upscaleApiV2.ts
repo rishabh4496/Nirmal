@@ -123,6 +123,39 @@ export interface RestorationSettingsSubset {
   gpu_time_cap_seconds: number | null
 }
 
+/** Conservative API v2 defaults matching nirmal-core models_v2.RestorationSettings. */
+export const DEFAULT_RESTORATION_SETTINGS_V2: RestorationSettingsSubset = {
+  detector_id: 'rfdetr-seg-medium',
+  model_id: 'kiyo-ltx-v1.2',
+  sensitivity: 'normal',
+  prior_demosaic_sensitivity: 'normal',
+  minimum_area_percent: 2.0,
+  gap_bridge_frames: 18,
+  context_padding_frames: 12,
+  respect_hard_cuts: true,
+  protect_faces: true,
+  restore_even_if_uncensored: false,
+  rescue_mode: 'auto_guided',
+  ltx_strength: null,
+  ltx_window_frames: null,
+  ltx_overlap_frames: null,
+  tail_reflect_pad_frames: null,
+  full_frame: false,
+  lora_paths: [],
+  quantization: 'auto',
+  tea_cache: { mode: 'auto', threshold: null },
+  verification: {
+    residual_block_threshold: 0.15,
+    minimum_sharpness_gain: 0.1,
+    max_retries: 2,
+  },
+  device_policy: 'auto',
+  device_ids: [],
+  gpu_memory_cap_percent: 90,
+  ram_cap_bytes: null,
+  gpu_time_cap_seconds: null,
+}
+
 export interface CreateBatchRequest {
   sources: UpscaleSource[]
   recursive: boolean
@@ -295,6 +328,8 @@ export interface HealthV2Response {
   state: string
   http_ready: boolean
   processing_workers_ready: boolean
+  /** Omitted by older API v2 servers; omission never implies subtitle readiness. */
+  subtitle_ready?: boolean
   available_engine_count: number
   core_version: string
 }
@@ -370,6 +405,8 @@ export interface CapabilitiesV2Response {
       verified: boolean
     }
   }
+  /** Optional explicit subtitle runtime signal from newer API v2 servers. */
+  subtitle_ready?: boolean
   pipeline: PipelineCapabilityV2
 }
 
@@ -754,14 +791,6 @@ const VALID_MODES: readonly UpscaleMode[] = [
   'upscale_only_and_subtitle',
   'restore_then_upscale_and_subtitle',
 ]
-const NIR014_SUBTITLE_MODES: readonly UpscaleMode[] = [
-  'subtitle_only',
-  'restore_then_upscale_and_subtitle',
-]
-const UNSUPPORTED_SUBTITLE_MODES: readonly UpscaleMode[] = [
-  'restore_only_and_subtitle',
-  'upscale_only_and_subtitle',
-]
 const VALID_SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = [SUBTITLE_CHECKPOINT]
 const VALID_SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu']
 const VALID_BATCH_ITEM_STATES: readonly BatchItemState[] = [
@@ -1041,12 +1070,16 @@ export function parseHealthV2Response(payload: unknown): HealthV2Response {
   if (typeof payload.processing_workers_ready !== 'boolean') throw new Error('health.processing_workers_ready must be a boolean.')
   if (!isNonNegativeInteger(payload.available_engine_count)) throw new Error('health.available_engine_count must be a non-negative integer.')
   if (!isNonEmptyString(payload.core_version)) throw new Error('health.core_version must be a non-empty string.')
+  if (payload.subtitle_ready !== undefined && typeof payload.subtitle_ready !== 'boolean') {
+    throw new Error('health.subtitle_ready must be a boolean when provided.')
+  }
   return {
     protocol_version: PROTOCOL_VERSION_V2,
     session_id: payload.session_id,
     state: payload.state,
     http_ready: payload.http_ready,
     processing_workers_ready: payload.processing_workers_ready,
+    ...(payload.subtitle_ready === undefined ? {} : { subtitle_ready: payload.subtitle_ready }),
     available_engine_count: payload.available_engine_count,
     core_version: payload.core_version,
   }
@@ -1055,6 +1088,9 @@ export function parseHealthV2Response(payload: unknown): HealthV2Response {
 export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Response {
   if (!isRecord(payload)) throw new Error('Expected JSON object from /api/v2/capabilities.')
   if (payload.protocol_version !== PROTOCOL_VERSION_V2) throw new Error('capabilities.protocol_version must be 2.')
+  if (payload.subtitle_ready !== undefined && typeof payload.subtitle_ready !== 'boolean') {
+    throw new Error('capabilities.subtitle_ready must be a boolean when provided.')
+  }
   if (!isRecord(payload.host) || !isNonEmptyString(payload.host.platform) || !isNonEmptyString(payload.host.python)) {
     throw new Error('capabilities.host must include platform and python strings.')
   }
@@ -1116,52 +1152,74 @@ export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Res
     }
     return [...value] as string[]
   }
-  if (!isRecord(payload.pipeline) || typeof payload.pipeline.available !== 'boolean') {
-    throw new Error('capabilities.pipeline.available must be a boolean.')
-  }
-  if (payload.pipeline.reason !== null && typeof payload.pipeline.reason !== 'string') {
-    throw new Error('capabilities.pipeline.reason must be a string or null.')
-  }
-  if (payload.pipeline.reason_code !== undefined
-    && payload.pipeline.reason_code !== null
-    && typeof payload.pipeline.reason_code !== 'string') {
-    throw new Error('capabilities.pipeline.reason_code must be a string or null.')
-  }
-  const components: Record<string, PipelineComponentCapabilityV2> = {}
-  if (payload.pipeline.components !== undefined) {
-    if (!isRecord(payload.pipeline.components)) {
-      throw new Error('capabilities.pipeline.components must be an object.')
+  const rawPipeline = payload.pipeline
+  let pipeline: PipelineCapabilityV2
+  if (rawPipeline === undefined) {
+    // Older v2 servers may omit pipeline readiness. Normalize omission to an
+    // explicit unavailable result so consumers stay backward-compatible and fail closed.
+    pipeline = {
+      available: false,
+      reason_code: 'pipeline_readiness_unreported',
+      reason: 'This API v2 server did not report pipeline readiness.',
+      components: {},
+      blocking_components: [],
     }
-    for (const [name, rawComponent] of Object.entries(payload.pipeline.components)) {
-      const field = `capabilities.pipeline.components.${name}`
-      if (!isRecord(rawComponent)) throw new Error(`${field} must be an object.`)
-      if (typeof rawComponent.implemented !== 'boolean'
-        || typeof rawComponent.v2_bound !== 'boolean'
-        || typeof rawComponent.ready !== 'boolean') {
-        throw new Error(`${field} must include implemented, v2_bound, and ready booleans.`)
+  } else {
+    if (!isRecord(rawPipeline)) throw new Error('capabilities.pipeline must be an object when provided.')
+    const pipelineAvailable = rawPipeline.available === undefined ? false : rawPipeline.available
+    if (typeof pipelineAvailable !== 'boolean') throw new Error('capabilities.pipeline.available must be a boolean when provided.')
+    if (rawPipeline.reason !== undefined && rawPipeline.reason !== null && typeof rawPipeline.reason !== 'string') {
+      throw new Error('capabilities.pipeline.reason must be a string or null.')
+    }
+    if (rawPipeline.reason_code !== undefined
+      && rawPipeline.reason_code !== null
+      && typeof rawPipeline.reason_code !== 'string') {
+      throw new Error('capabilities.pipeline.reason_code must be a string or null.')
+    }
+    const components: Record<string, PipelineComponentCapabilityV2> = {}
+    if (rawPipeline.components !== undefined) {
+      if (!isRecord(rawPipeline.components)) {
+        throw new Error('capabilities.pipeline.components must be an object.')
       }
-      if (rawComponent.reason_code !== undefined
-        && rawComponent.reason_code !== null
-        && typeof rawComponent.reason_code !== 'string') {
-        throw new Error(`${field}.reason_code must be a string or null.`)
-      }
-      if (rawComponent.reason !== undefined
-        && rawComponent.reason !== null
-        && typeof rawComponent.reason !== 'string') {
-        throw new Error(`${field}.reason must be a string or null.`)
-      }
-      components[name] = {
-        implemented: rawComponent.implemented,
-        v2_bound: rawComponent.v2_bound,
-        ready: rawComponent.ready,
-        reason_code: (rawComponent.reason_code ?? null) as string | null,
-        reason: (rawComponent.reason ?? null) as string | null,
+      for (const [name, rawComponent] of Object.entries(rawPipeline.components)) {
+        const field = `capabilities.pipeline.components.${name}`
+        if (!isRecord(rawComponent)) throw new Error(`${field} must be an object.`)
+        if (typeof rawComponent.implemented !== 'boolean'
+          || typeof rawComponent.v2_bound !== 'boolean'
+          || typeof rawComponent.ready !== 'boolean') {
+          throw new Error(`${field} must include implemented, v2_bound, and ready booleans.`)
+        }
+        if (rawComponent.reason_code !== undefined
+          && rawComponent.reason_code !== null
+          && typeof rawComponent.reason_code !== 'string') {
+          throw new Error(`${field}.reason_code must be a string or null.`)
+        }
+        if (rawComponent.reason !== undefined
+          && rawComponent.reason !== null
+          && typeof rawComponent.reason !== 'string') {
+          throw new Error(`${field}.reason must be a string or null.`)
+        }
+        components[name] = {
+          implemented: rawComponent.implemented,
+          v2_bound: rawComponent.v2_bound,
+          ready: rawComponent.ready,
+          reason_code: (rawComponent.reason_code ?? null) as string | null,
+          reason: (rawComponent.reason ?? null) as string | null,
+        }
       }
     }
+    const blockingComponents = rawPipeline.blocking_components === undefined
+      ? []
+      : parseStrings(rawPipeline.blocking_components, 'capabilities.pipeline.blocking_components')
+    const pipelineAvailabilityUnreported = rawPipeline.available === undefined
+    pipeline = {
+      available: pipelineAvailable,
+      reason_code: (rawPipeline.reason_code ?? (pipelineAvailabilityUnreported ? 'pipeline_readiness_unreported' : null)) as string | null,
+      reason: (rawPipeline.reason ?? (pipelineAvailabilityUnreported ? 'Capabilities response did not include pipeline.available.' : null)) as string | null,
+      components,
+      blocking_components: blockingComponents,
+    }
   }
-  const blockingComponents = payload.pipeline.blocking_components === undefined
-    ? []
-    : parseStrings(payload.pipeline.blocking_components, 'capabilities.pipeline.blocking_components')
   return {
     protocol_version: PROTOCOL_VERSION_V2,
     host: { platform: payload.host.platform, python: payload.host.python },
@@ -1177,13 +1235,8 @@ export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Res
         verified: features.verified,
       },
     },
-    pipeline: {
-      available: payload.pipeline.available,
-      reason_code: (payload.pipeline.reason_code ?? null) as string | null,
-      reason: payload.pipeline.reason as string | null,
-      components,
-      blocking_components: blockingComponents,
-    },
+    ...(payload.subtitle_ready === undefined ? {} : { subtitle_ready: payload.subtitle_ready }),
+    pipeline,
   }
 }
 
@@ -1954,11 +2007,100 @@ function validateSubtitleSettings(settings: SubtitleSettings | null, required: b
 function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2Error[] {
   if (!isRecord(settings)) return [validationError('restoration_settings', 'restoration_settings must be an object.')]
   const errors = validateDevicePolicy(settings.device_policy, settings.device_ids, 'restoration_settings')
+  const allowedKeys = new Set([
+    'detector_id', 'model_id', 'sensitivity', 'prior_demosaic_sensitivity', 'minimum_area_percent',
+    'gap_bridge_frames', 'context_padding_frames', 'respect_hard_cuts', 'protect_faces',
+    'restore_even_if_uncensored', 'rescue_mode', 'ltx_strength', 'ltx_window_frames',
+    'ltx_overlap_frames', 'tail_reflect_pad_frames', 'full_frame', 'lora_paths', 'quantization',
+    'tea_cache', 'verification', 'device_policy', 'device_ids', 'gpu_memory_cap_percent',
+    'ram_cap_bytes', 'gpu_time_cap_seconds',
+  ])
+  for (const key of Object.keys(settings)) {
+    if (!allowedKeys.has(key)) errors.push(validationError(`restoration_settings.${key}`, 'field is not accepted by API v2 RestorationSettings.'))
+  }
   if (settings.detector_id !== 'rfdetr-seg-medium') {
     errors.push(validationError('restoration_settings.detector_id', 'detector_id must be rfdetr-seg-medium.'))
   }
   if (typeof settings.model_id !== 'string' || !MODEL_ID_RE.test(settings.model_id)) {
     errors.push(validationError('restoration_settings.model_id', 'restoration_settings.model_id must be a registered-style lowercase identifier.'))
+  }
+  if (!['normal', 'high'].includes(settings.sensitivity)) errors.push(validationError('restoration_settings.sensitivity', 'sensitivity must be normal or high.'))
+  if (!['normal', 'high'].includes(settings.prior_demosaic_sensitivity)) {
+    errors.push(validationError('restoration_settings.prior_demosaic_sensitivity', 'prior_demosaic_sensitivity must be normal or high.'))
+  }
+  const finiteNumber = (value: unknown, minimum: number, maximum: number | null): boolean => (
+    typeof value === 'number' && Number.isFinite(value) && value >= minimum && (maximum === null || value <= maximum)
+  )
+  const integer = (value: unknown, minimum: number, maximum: number | null): boolean => (
+    Number.isInteger(value) && typeof value === 'number' && value >= minimum && (maximum === null || value <= maximum)
+  )
+  if (!finiteNumber(settings.minimum_area_percent, 0, 100)) {
+    errors.push(validationError('restoration_settings.minimum_area_percent', 'minimum_area_percent must be a finite number from 0 to 100.'))
+  }
+  for (const field of ['gap_bridge_frames', 'context_padding_frames'] as const) {
+    if (!integer(settings[field], 0, null)) errors.push(validationError(`restoration_settings.${field}`, `${field} must be a non-negative integer.`))
+  }
+  for (const field of ['respect_hard_cuts', 'protect_faces', 'restore_even_if_uncensored', 'full_frame'] as const) {
+    if (typeof settings[field] !== 'boolean') errors.push(validationError(`restoration_settings.${field}`, `${field} must be a boolean.`))
+  }
+  if (!['auto_guided', 'direct_diffusion', 'two_stage'].includes(settings.rescue_mode)) {
+    errors.push(validationError('restoration_settings.rescue_mode', 'rescue_mode is not supported.'))
+  }
+  if (settings.ltx_strength !== null && !finiteNumber(settings.ltx_strength, 0.5, 1.4)) {
+    errors.push(validationError('restoration_settings.ltx_strength', 'ltx_strength must be null or a finite number from 0.5 to 1.4.'))
+  }
+  for (const field of ['ltx_window_frames', 'ltx_overlap_frames'] as const) {
+    if (settings[field] !== null && !integer(settings[field], 1, null)) {
+      errors.push(validationError(`restoration_settings.${field}`, `${field} must be null or a positive integer.`))
+    }
+  }
+  if (settings.tail_reflect_pad_frames !== null && !integer(settings.tail_reflect_pad_frames, 0, null)) {
+    errors.push(validationError('restoration_settings.tail_reflect_pad_frames', 'tail_reflect_pad_frames must be null or a non-negative integer.'))
+  }
+  if (!Array.isArray(settings.lora_paths) || settings.lora_paths.some((path) => typeof path !== 'string')) {
+    errors.push(validationError('restoration_settings.lora_paths', 'lora_paths must be an array of strings.'))
+  }
+  if (!['auto', 'fp8', 'int8', 'nf4', 'none'].includes(settings.quantization)) {
+    errors.push(validationError('restoration_settings.quantization', 'quantization is not supported.'))
+  }
+  if (!isRecord(settings.tea_cache)) {
+    errors.push(validationError('restoration_settings.tea_cache', 'tea_cache must be an object.'))
+  } else {
+    for (const key of Object.keys(settings.tea_cache)) {
+      if (key !== 'mode' && key !== 'threshold') errors.push(validationError(`restoration_settings.tea_cache.${key}`, 'field is not accepted by TeaCache.'))
+    }
+    if (!['auto', 'enabled', 'disabled'].includes(settings.tea_cache.mode)) {
+      errors.push(validationError('restoration_settings.tea_cache.mode', 'tea_cache.mode is not supported.'))
+    }
+    if (settings.tea_cache.threshold !== null && !finiteNumber(settings.tea_cache.threshold, 0, 1)) {
+      errors.push(validationError('restoration_settings.tea_cache.threshold', 'tea_cache.threshold must be null or a finite number from 0 to 1.'))
+    }
+  }
+  if (!isRecord(settings.verification)) {
+    errors.push(validationError('restoration_settings.verification', 'verification must be an object.'))
+  } else {
+    for (const key of Object.keys(settings.verification)) {
+      if (!['residual_block_threshold', 'minimum_sharpness_gain', 'max_retries'].includes(key)) {
+        errors.push(validationError(`restoration_settings.verification.${key}`, 'field is not accepted by VerificationSettings.'))
+      }
+    }
+    if (!finiteNumber(settings.verification.residual_block_threshold, 0, 1)) {
+      errors.push(validationError('restoration_settings.verification.residual_block_threshold', 'residual_block_threshold must be a finite number from 0 to 1.'))
+    }
+    if (!finiteNumber(settings.verification.minimum_sharpness_gain, 0, null)) {
+      errors.push(validationError('restoration_settings.verification.minimum_sharpness_gain', 'minimum_sharpness_gain must be a finite non-negative number.'))
+    }
+    if (!integer(settings.verification.max_retries, 0, 2)) {
+      errors.push(validationError('restoration_settings.verification.max_retries', 'max_retries must be an integer from 0 to 2.'))
+    }
+  }
+  if (!integer(settings.gpu_memory_cap_percent, 1, 90)) {
+    errors.push(validationError('restoration_settings.gpu_memory_cap_percent', 'gpu_memory_cap_percent must be an integer from 1 to 90.'))
+  }
+  for (const field of ['ram_cap_bytes', 'gpu_time_cap_seconds'] as const) {
+    if (settings[field] !== null && !integer(settings[field], 1, null)) {
+      errors.push(validationError(`restoration_settings.${field}`, `${field} must be null or a positive integer.`))
+    }
   }
   return errors
 }
@@ -1977,90 +2119,37 @@ function validateModeSettings(
     errors.push(validationError('profile_id', 'profile_id must be a non-empty string or null.'))
   }
 
-  if (UNSUPPORTED_SUBTITLE_MODES.includes(mode)) {
-    errors.push(validationError('mode', `${mode} is gated in this build until the connected API v2 backend exposes readiness and executor support.`))
-    if (allowProfileId && profileId !== null) {
-      errors.push(validationError('profile_id', `${mode} requires profile_id to be null.`))
-    }
-    if (mode === 'restore_only_and_subtitle') {
-      if (restorationSettings === null) {
-        errors.push(validationError('restoration_settings', 'restore_only_and_subtitle requires restoration_settings.'))
-      } else {
-        errors.push(...validateRestorationSettings(restorationSettings))
-      }
-      if (upscale !== null) errors.push(validationError('upscale', 'restore_only_and_subtitle requires upscale to be null.'))
-    } else {
-      if (restorationSettings !== null) {
-        errors.push(validationError('restoration_settings', 'upscale_only_and_subtitle requires restoration_settings to be null.'))
-      }
-      if (upscale === null) {
-        errors.push(validationError('upscale', 'upscale_only_and_subtitle requires upscale settings.'))
-      } else {
-        errors.push(...validateUpscaleSettings(upscale))
-      }
-    }
-    errors.push(...validateSubtitleSettings(subtitle, true))
-    return errors
-  }
+  const modeRequiresRestoration = mode === 'restore_only'
+    || mode === 'restore_then_upscale'
+    || mode === 'restore_only_and_subtitle'
+    || mode === 'restore_then_upscale_and_subtitle'
+  const modeRequiresUpscale = mode === 'upscale_only'
+    || mode === 'restore_then_upscale'
+    || mode === 'upscale_only_and_subtitle'
+    || mode === 'restore_then_upscale_and_subtitle'
+  const modeRequiresSubtitle = mode === 'subtitle_only'
+    || mode === 'restore_only_and_subtitle'
+    || mode === 'upscale_only_and_subtitle'
+    || mode === 'restore_then_upscale_and_subtitle'
 
-  if (mode === 'subtitle_only') {
-    if (allowProfileId && profileId !== null) {
-      errors.push(validationError('profile_id', 'subtitle_only requires profile_id to be null.'))
-    }
-    if (restorationSettings !== null) {
-      errors.push(validationError('restoration_settings', 'subtitle_only requires restoration_settings to be null.'))
-    }
-    if (upscale !== null) errors.push(validationError('upscale', 'subtitle_only requires upscale to be null.'))
-    errors.push(...validateSubtitleSettings(subtitle, true))
-    return errors
+  if (allowProfileId && modeRequiresSubtitle && profileId !== null) {
+    errors.push(validationError('profile_id', `${mode} requires profile_id to be null.`))
   }
-
-  if (mode === 'restore_then_upscale_and_subtitle') {
-    if (allowProfileId && profileId !== null) {
-      errors.push(validationError('profile_id', 'restore_then_upscale_and_subtitle requires profile_id to be null.'))
-    }
-    if (restorationSettings === null) {
-      errors.push(validationError('restoration_settings', 'restore_then_upscale_and_subtitle requires restoration_settings.'))
-    } else {
-      errors.push(...validateRestorationSettings(restorationSettings))
-    }
-    if (upscale === null) {
-      errors.push(validationError('upscale', 'restore_then_upscale_and_subtitle requires upscale settings.'))
-    } else {
-      errors.push(...validateUpscaleSettings(upscale))
-    }
-    errors.push(...validateSubtitleSettings(subtitle, true))
-    return errors
+  if (modeRequiresRestoration) {
+    if (restorationSettings === null) errors.push(validationError('restoration_settings', `${mode} requires restoration_settings.`))
+    else errors.push(...validateRestorationSettings(restorationSettings))
+  } else if (restorationSettings !== null) {
+    errors.push(validationError('restoration_settings', `${mode} requires restoration_settings to be null.`))
   }
-
-  if (!NIR014_SUBTITLE_MODES.includes(mode)) {
-    if (allowProfileId && profileId !== null && subtitle !== null) {
-      errors.push(validationError('profile_id', `${mode} requires profile_id to be null when subtitle settings are provided.`))
-    }
-    errors.push(...validateSubtitleSettings(subtitle, false))
-    if (subtitle !== null) {
-      errors.push(validationError('subtitle', 'subtitle settings are only valid for subtitle modes.'))
-    }
+  if (modeRequiresUpscale) {
+    if (upscale === null) errors.push(validationError('upscale', `${mode} requires upscale settings.`))
+    else errors.push(...validateUpscaleSettings(upscale))
+  } else if (upscale !== null) {
+    errors.push(validationError('upscale', `${mode} requires upscale to be null.`))
   }
-
-  if (mode === 'upscale_only') {
-    if (allowProfileId && profileId !== null) {
-      errors.push(validationError('profile_id', 'upscale_only requires profile_id to be null.'))
-    }
-    if (restorationSettings !== null) {
-      errors.push(validationError('restoration_settings', 'upscale_only requires restoration_settings to be null.'))
-    }
-  } else if (restorationSettings === null) {
-    errors.push(validationError('restoration_settings', `${mode} requires restoration_settings.`))
-  } else {
-    errors.push(...validateRestorationSettings(restorationSettings))
-  }
-  if (mode === 'restore_only') {
-    if (upscale !== null) errors.push(validationError('upscale', 'restore_only requires upscale to be null.'))
-  } else if (upscale === null) {
-    errors.push(validationError('upscale', 'this mode requires upscale settings.'))
-  } else {
-    errors.push(...validateUpscaleSettings(upscale))
+  errors.push(...validateSubtitleSettings(subtitle, modeRequiresSubtitle))
+  if (!modeRequiresSubtitle && subtitle !== null) {
+    errors.push(validationError('subtitle', 'subtitle settings are only valid for subtitle modes.'))
   }
   return errors
 }

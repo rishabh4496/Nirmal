@@ -10,7 +10,6 @@ import {
   SUBTITLE_CHECKPOINTS,
   SUBTITLE_WORKFLOW_POLICIES,
   describeSubtitleContainerBehavior,
-  isNir014ContractSubtitleMode,
   isSubtitleMode,
   isValidSubtitleCheckpoint,
   modeNeedsRestoration,
@@ -32,11 +31,11 @@ function modeDescription(mode: UpscaleMode): string {
     case 'subtitle_only':
       return 'Generate English SRT subtitles from source audio without running restoration or upscaling. Inputs that already contain subtitle streams are skipped without creating a job or output.';
     case 'restore_only_and_subtitle':
-      return 'Restore/demosaic video and generate English subtitles when no subtitle stream exists. This combined mode remains gated and blocked until the connected API v2 backend exposes readiness and executor support for it.';
+      return 'Restore/demosaic video and generate English subtitles when no subtitle stream exists. Submission follows live pipeline, processing-worker, and subtitle readiness.';
     case 'upscale_only_and_subtitle':
-      return 'Upscale video and generate English subtitles when no subtitle stream exists. This combined mode remains gated and blocked until the connected API v2 backend exposes readiness and executor support for it.';
+      return 'Upscale video and generate English subtitles when no subtitle stream exists. Submission follows live pipeline, processing-worker, model, and subtitle readiness.';
     case 'restore_then_upscale_and_subtitle':
-      return 'Restore/demosaic, upscale, and preserve or generate English subtitles. Requires valid restoration settings, a selectable upscale model, and a ready local subtitle engine.';
+      return 'Restore/demosaic, upscale, and preserve or generate English subtitles. Submission follows live pipeline, processing-worker, model, and subtitle readiness.';
     default:
       return '';
   }
@@ -61,10 +60,12 @@ export function SubtitleWorkflowPanel({
 
   const subtitleChecks = readinessChecks.filter(
     (check) => check.id.startsWith('subtitle-')
+      || check.id === 'api-v2-route'
+      || check.id === 'processing-workers'
+      || check.id === 'pipeline-readiness'
       || (modeNeedsRestoration(mode) && check.id === 'restoration-settings')
       || (modeNeedsUpscale(mode) && check.id === 'model-selection'),
   );
-  const contractSupported = isNir014ContractSubtitleMode(mode);
   const checkpointSupported = isValidSubtitleCheckpoint(settings.checkpoint);
   const rawCheckpoint = String(settings.checkpoint ?? '');
   const checkpointDisplay = rawCheckpoint || '(empty)';
@@ -84,7 +85,7 @@ export function SubtitleWorkflowPanel({
           <h2 id="nirmal-subtitle-workflow-title">{MODE_LABELS[mode]}</h2>
         </div>
         <span className="nirmal-upscale-protocol">
-          {contractSupported ? 'Draft contract · gated' : 'Combined mode · gated'}
+          {blockedCount > 0 ? 'Readiness blocked' : pendingCount > 0 ? 'Checking readiness' : 'API v2 ready'}
         </span>
       </header>
 

@@ -21,6 +21,7 @@ import {
   isValidSubtitleCheckpoint,
   modeNeedsRestoration,
   modeNeedsUpscale,
+  subtitleReadinessChecks,
   toSubtitleWireSettings,
   type HealthProbe,
   type ModelsProbe,
@@ -33,6 +34,7 @@ import {
   type UpscaleMode,
 } from '../src/components/upscale/types.ts'
 import type { ModelDescriptorV2 } from '../src/lib/upscaleApiV2.ts'
+import { DEFAULT_RESTORATION_SETTINGS_V2 } from '../src/lib/upscaleApiV2.ts'
 
 const SELECTABLE_MODEL: ModelDescriptorV2 = {
   model_id: 'realesrgan-x2',
@@ -79,8 +81,33 @@ const LOADED_EMPTY_MODELS: ModelsProbe = {
   models: [],
 }
 
+const PIPELINE_READY_CAPABILITIES = {
+  state: 'loaded' as const,
+  value: {
+    protocol_version: 2 as const,
+    host: { platform: 'Windows-11', python: '3.12' },
+    gpu_probe: { available: false, reason: null },
+    gpus: [],
+    media_tools: {
+      ffmpeg: { available: true, path: 'C:\\ffmpeg.exe', version: '7.1', reason: null },
+      ffprobe: { available: true, path: 'C:\\ffprobe.exe', version: '7.1', reason: null },
+      ffmpeg_features: { hwaccels: [], video_encoders: ['libx264'], nvenc_encoders: [], verified: true },
+    },
+    subtitle_ready: true,
+    pipeline: {
+      available: true,
+      reason_code: null,
+      reason: null,
+      components: {
+        subtitles: { implemented: true, v2_bound: true, ready: true, reason_code: null, reason: null },
+      },
+      blocking_components: [],
+    },
+  },
+}
+
 describe('NIR-015 subtitle workflow contract', () => {
-  it('supports all four subtitle modes and identifies NIR-014 contract coverage accurately', () => {
+  it('supports all seven API v2 modes with all four subtitle combinations in the contract', () => {
     assert.deepEqual(SUBTITLE_MODES, [
       'subtitle_only',
       'restore_only_and_subtitle',
@@ -89,6 +116,8 @@ describe('NIR-015 subtitle workflow contract', () => {
     ])
     assert.deepEqual(NIR014_CONTRACT_SUBTITLE_MODES, [
       'subtitle_only',
+      'restore_only_and_subtitle',
+      'upscale_only_and_subtitle',
       'restore_then_upscale_and_subtitle',
     ])
     assert.equal(NIR013_PINNED_CHECKPOINT, 'faster-whisper-small')
@@ -107,8 +136,11 @@ describe('NIR-015 subtitle workflow contract', () => {
 
     assert.equal(isNir014ContractSubtitleMode('subtitle_only'), true)
     assert.equal(isNir014ContractSubtitleMode('restore_then_upscale_and_subtitle'), true)
-    assert.equal(isNir014ContractSubtitleMode('restore_only_and_subtitle'), false)
-    assert.equal(isNir014ContractSubtitleMode('upscale_only_and_subtitle'), false)
+    assert.equal(isNir014ContractSubtitleMode('restore_only_and_subtitle'), true)
+    assert.equal(isNir014ContractSubtitleMode('upscale_only_and_subtitle'), true)
+    assert.deepEqual(UNSUPPORTED_RESTORE_UPSCALE_MODES, [])
+    assert.equal(isUnsupportedRestoreUpscaleMode('restore_then_upscale'), false)
+    assert.equal(isUnsupportedRestoreUpscaleMode('restore_then_upscale_and_subtitle'), false)
 
     assert.equal(modeNeedsRestoration('subtitle_only'), false)
     assert.equal(modeNeedsRestoration('upscale_only_and_subtitle'), false)
@@ -134,14 +166,15 @@ describe('NIR-015 subtitle workflow contract', () => {
       mode: UpscaleMode
       expectUpscale: boolean
       expectSubtitle: boolean
+      expectRestoration: boolean
     }> = [
-      { mode: 'subtitle_only', expectUpscale: false, expectSubtitle: true },
-      { mode: 'restore_only_and_subtitle', expectUpscale: false, expectSubtitle: true },
-      { mode: 'upscale_only_and_subtitle', expectUpscale: true, expectSubtitle: true },
-      { mode: 'restore_then_upscale_and_subtitle', expectUpscale: true, expectSubtitle: true },
-      { mode: 'upscale_only', expectUpscale: true, expectSubtitle: false },
-      { mode: 'restore_only', expectUpscale: false, expectSubtitle: false },
-      { mode: 'restore_then_upscale', expectUpscale: true, expectSubtitle: false },
+      { mode: 'subtitle_only', expectUpscale: false, expectSubtitle: true, expectRestoration: false },
+      { mode: 'restore_only_and_subtitle', expectUpscale: false, expectSubtitle: true, expectRestoration: true },
+      { mode: 'upscale_only_and_subtitle', expectUpscale: true, expectSubtitle: true, expectRestoration: false },
+      { mode: 'restore_then_upscale_and_subtitle', expectUpscale: true, expectSubtitle: true, expectRestoration: true },
+      { mode: 'upscale_only', expectUpscale: true, expectSubtitle: false, expectRestoration: false },
+      { mode: 'restore_only', expectUpscale: false, expectSubtitle: false, expectRestoration: true },
+      { mode: 'restore_then_upscale', expectUpscale: true, expectSubtitle: false, expectRestoration: true },
     ]
 
     for (const testCase of cases) {
@@ -153,7 +186,8 @@ describe('NIR-015 subtitle workflow contract', () => {
       })
       assert.equal(draft.mode, testCase.mode)
       assert.equal(draft.profile_id, null)
-      assert.equal(draft.restoration_settings, null)
+      assert.equal(draft.restoration_settings !== null, testCase.expectRestoration)
+      if (testCase.expectRestoration) assert.deepEqual(draft.restoration_settings, DEFAULT_RESTORATION_SETTINGS_V2)
       assert.equal(draft.upscale !== null, testCase.expectUpscale)
       assert.equal(draft.subtitle !== null, testCase.expectSubtitle)
       if (testCase.expectSubtitle) {
@@ -243,171 +277,177 @@ describe('NIR-015 subtitle workflow contract', () => {
 })
 
 describe('NIR-015 fail-closed readiness gates', () => {
-  it('blocks subtitle_only even when workers are ready because no non-mutating subtitle probe exists', () => {
-    const readiness = buildApiV2Readiness(
-      VALID_WORKERS_READY,
-      LOADED_SELECTABLE_MODELS,
-      { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' },
-      'subtitle_only',
-      createDefaultSubtitleWorkflowSettings(),
-    )
-    assert.equal(readiness.ready, false)
-    assert.equal(readiness.connectionLabel, 'Subtitle readiness blocked')
-    assert.equal(readiness.checks.find((c) => c.id === 'model-selection'), undefined)
-    assert.equal(readiness.checks.find((c) => c.id === 'restoration-settings'), undefined)
-    assert.equal(readiness.checks.find((c) => c.id === 'subtitle-mode-support')?.status, 'blocked')
-    assert.equal(readiness.checks.find((c) => c.id === 'subtitle-engine-readiness')?.status, 'blocked')
-    assert.equal(readiness.checks.find((c) => c.id === 'subtitle-skip-policy')?.status, 'ready')
-    assert.equal(readiness.checks.find((c) => c.id === 'subtitle-source-media')?.status, 'pending')
-  })
+  const allModes: readonly UpscaleMode[] = [
+    'upscale_only',
+    'restore_only',
+    'restore_then_upscale',
+    'subtitle_only',
+    'restore_only_and_subtitle',
+    'upscale_only_and_subtitle',
+    'restore_then_upscale_and_subtitle',
+  ]
+  const selectedSettings = { ...createDefaultUpscaleSettings(), family: 'temporal' as const, model_id: 'realesrgan-x2' }
 
-  it('blocks restore_only_and_subtitle and upscale_only_and_subtitle until readiness/executor support exists', () => {
-    const settings = { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' }
-    for (const mode of ['restore_only_and_subtitle', 'upscale_only_and_subtitle'] as const) {
+  it('unlocks all seven modes when live health, pipeline, model, and subtitle probes report ready', () => {
+    for (const mode of allModes) {
       const readiness = buildApiV2Readiness(
-        VALID_WORKERS_READY,
+        { ...VALID_WORKERS_READY, subtitleReady: true },
         LOADED_SELECTABLE_MODELS,
-        settings,
+        selectedSettings,
         mode,
         createDefaultSubtitleWorkflowSettings(),
+        PIPELINE_READY_CAPABILITIES,
       )
-      assert.equal(readiness.ready, false)
-      const modeCheck = readiness.checks.find((c) => c.id === 'subtitle-mode-support')
-      assert.equal(modeCheck?.status, 'blocked')
-      assert.doesNotMatch(modeCheck?.detail ?? '', /not defined in the current API v2 backend contract/i)
-      assert.match(modeCheck?.detail ?? '', /readiness and executor support/i)
-      assert.equal(readiness.checks.find((c) => c.id === 'subtitle-skip-policy')?.status, 'blocked')
-      assert.match(
-        readiness.checks.find((c) => c.id === 'subtitle-skip-policy')?.detail ?? '',
-        /readiness or executor support/i,
+      assert.equal(readiness.ready, true, mode + ': ' + readiness.summary)
+      assert.ok(readiness.checks.every((check) => check.status === 'ready'), mode + ' should have only ready checks')
+      assert.equal(readiness.checks.find((check) => check.id === 'mode-availability'), undefined)
+      if (modeNeedsUpscale(mode)) assert.equal(readiness.checks.find((check) => check.id === 'model-selection')?.status, 'ready')
+      if (isSubtitleMode(mode)) assert.equal(readiness.checks.find((check) => check.id === 'subtitle-engine-readiness')?.status, 'ready')
+    }
+
+    const readinessFromCapabilitiesSubtitleSignal = buildApiV2Readiness(
+      VALID_WORKERS_READY,
+      LOADED_SELECTABLE_MODELS,
+      selectedSettings,
+      'subtitle_only',
+      createDefaultSubtitleWorkflowSettings(),
+      PIPELINE_READY_CAPABILITIES,
+    )
+    assert.equal(readinessFromCapabilitiesSubtitleSignal.ready, true)
+  })
+
+  it('fails closed for every mode when disconnected or processing workers are not ready', () => {
+    for (const mode of allModes) {
+      const disconnected = buildApiV2Readiness(
+        { kind: 'unavailable', message: 'offline' },
+        LOADED_SELECTABLE_MODELS,
+        selectedSettings,
+        mode,
+        createDefaultSubtitleWorkflowSettings(),
+        { state: 'failed', message: 'API v2 disconnected' },
       )
-      assert.equal(
-        readiness.checks.some((c) => c.id === 'restoration-settings'),
-        mode === 'restore_only_and_subtitle',
+      assert.equal(disconnected.ready, false, mode + ' must stay blocked while disconnected')
+      assert.equal(disconnected.checks.find((check) => check.id === 'api-v2-route')?.status, 'blocked')
+      assert.equal(disconnected.checks.find((check) => check.id === 'processing-workers')?.status, 'blocked')
+      assert.equal(disconnected.checks.find((check) => check.id === 'pipeline-readiness')?.status, 'blocked')
+
+      const workersBlocked = buildApiV2Readiness(
+        VALID_WORKERS_NOT_READY,
+        LOADED_SELECTABLE_MODELS,
+        selectedSettings,
+        mode,
+        createDefaultSubtitleWorkflowSettings(),
+        PIPELINE_READY_CAPABILITIES,
       )
-      assert.equal(
-        readiness.checks.some((c) => c.id === 'model-selection'),
-        mode === 'upscale_only_and_subtitle',
-      )
+      assert.equal(workersBlocked.ready, false, mode + ' must stay blocked without processing workers')
+      assert.equal(workersBlocked.checks.find((check) => check.id === 'processing-workers')?.status, 'blocked')
     }
   })
 
-  it('does not report skip policy as backend-ready while health is pending or unavailable', () => {
-    const pendingReadiness = buildApiV2Readiness(
-      { kind: 'pending' },
-      { kind: 'pending' },
-      createDefaultUpscaleSettings(),
-      'subtitle_only',
-      createDefaultSubtitleWorkflowSettings(),
-    )
-    assert.equal(pendingReadiness.checks.find((c) => c.id === 'subtitle-skip-policy')?.status, 'pending')
-
-    const unavailableReadiness = buildApiV2Readiness(
-      { kind: 'unavailable', message: 'connection refused' },
-      { kind: 'failed', message: 'offline' },
-      createDefaultUpscaleSettings(),
-      'subtitle_only',
-      createDefaultSubtitleWorkflowSettings(),
-    )
-    assert.equal(unavailableReadiness.checks.find((c) => c.id === 'subtitle-skip-policy')?.status, 'blocked')
-
-    const missingReadiness = buildApiV2Readiness(
-      { kind: 'route-missing' },
-      { kind: 'failed', message: '404' },
-      createDefaultUpscaleSettings(),
-      'subtitle_only',
-      createDefaultSubtitleWorkflowSettings(),
-    )
-    assert.equal(missingReadiness.checks.find((c) => c.id === 'subtitle-skip-policy')?.status, 'blocked')
-  })
-
-  it('blocks restore_then_upscale_and_subtitle on workers, model, restoration settings, and subtitle engine', () => {
-    const readiness = buildApiV2Readiness(
-      VALID_WORKERS_NOT_READY,
-      LOADED_EMPTY_MODELS,
-      createDefaultUpscaleSettings(),
-      'restore_then_upscale_and_subtitle',
-      createDefaultSubtitleWorkflowSettings(),
-    )
-    assert.equal(readiness.ready, false)
-    assert.equal(readiness.checks.find((c) => c.id === 'processing-workers')?.status, 'blocked')
-    assert.equal(readiness.checks.find((c) => c.id === 'model-selection')?.status, 'blocked')
-    assert.equal(readiness.checks.find((c) => c.id === 'restoration-settings')?.status, 'blocked')
-    assert.equal(readiness.checks.find((c) => c.id === 'subtitle-mode-support')?.status, 'blocked')
-    assert.equal(readiness.checks.find((c) => c.id === 'subtitle-engine-readiness')?.status, 'blocked')
-  })
-
-  it('blocks when skip_if_subtitles_exist is disabled because backend has no override flag', () => {
-    const readiness = buildApiV2Readiness(
-      VALID_WORKERS_READY,
-      LOADED_SELECTABLE_MODELS,
-      createDefaultUpscaleSettings(),
-      'subtitle_only',
-      { ...createDefaultSubtitleWorkflowSettings(), skip_if_subtitles_exist: false },
-    )
-    assert.equal(readiness.ready, false)
-    assert.equal(readiness.checks.find((c) => c.id === 'subtitle-skip-policy')?.status, 'blocked')
-  })
-
-  it('keeps upscale_only readiness working only when workers and a selectable model are ready', () => {
-    const blocked = buildApiV2Readiness(
-      VALID_WORKERS_NOT_READY,
-      LOADED_SELECTABLE_MODELS,
-      { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' },
-      'upscale_only',
-    )
-    assert.equal(blocked.ready, false)
-
-    const ready = buildApiV2Readiness(
-      VALID_WORKERS_READY,
-      LOADED_SELECTABLE_MODELS,
-      { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' },
-      'upscale_only',
-    )
-    assert.equal(ready.ready, true)
-    assert.equal(ready.connectionLabel, 'API v2 ready')
-  })
-
-  it('marks restore_then_upscale modes unavailable and reports capabilities pipeline blockers', () => {
-    assert.deepEqual(UNSUPPORTED_RESTORE_UPSCALE_MODES, [
-      'restore_then_upscale',
-      'restore_then_upscale_and_subtitle',
-    ])
-    assert.equal(isUnsupportedRestoreUpscaleMode('restore_then_upscale'), true)
-    assert.equal(isUnsupportedRestoreUpscaleMode('restore_then_upscale_and_subtitle'), true)
-    assert.equal(isUnsupportedRestoreUpscaleMode('upscale_only'), false)
-
-    for (const mode of UNSUPPORTED_RESTORE_UPSCALE_MODES) {
-      const readiness = buildApiV2Readiness(
+  it('fails closed when pipeline is unavailable or its capability probe has not loaded', () => {
+    const pipelineBlocked = {
+      ...PIPELINE_READY_CAPABILITIES,
+      value: {
+        ...PIPELINE_READY_CAPABILITIES.value,
+        pipeline: {
+          available: false,
+          reason_code: 'v2_executor_unbound',
+          reason: 'No V2Executor bound.',
+          components: {},
+          blocking_components: ['executor'],
+        },
+      },
+    }
+    for (const mode of allModes) {
+      const blocked = buildApiV2Readiness(
         VALID_WORKERS_READY,
         LOADED_SELECTABLE_MODELS,
-        { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' },
+        selectedSettings,
         mode,
+        createDefaultSubtitleWorkflowSettings(),
+        pipelineBlocked,
       )
-      assert.equal(readiness.ready, false)
-      const modeCheck = readiness.checks.find((c) => c.id === 'mode-availability')
-      assert.equal(modeCheck?.status, 'blocked')
-      assert.match(modeCheck?.detail ?? '', /unavailable/i)
+      assert.equal(blocked.ready, false, mode + ' must stay blocked when pipeline.available is false')
+      assert.equal(blocked.checks.find((check) => check.id === 'pipeline-readiness')?.status, 'blocked')
+      assert.match(blocked.checks.find((check) => check.id === 'pipeline-readiness')?.detail ?? '', /v2_executor_unbound/)
     }
 
-    const blockedByCapabilities = buildApiV2Readiness(
+    const waiting = buildApiV2Readiness(VALID_WORKERS_READY, LOADED_SELECTABLE_MODELS, selectedSettings, 'restore_then_upscale')
+    assert.equal(waiting.ready, false)
+    assert.equal(waiting.checks.find((check) => check.id === 'pipeline-readiness')?.status, 'pending')
+  })
+
+  it('requires a selectable model for every mode that upscales', () => {
+    for (const mode of allModes.filter(modeNeedsUpscale)) {
+      const readiness = buildApiV2Readiness(
+        VALID_WORKERS_READY,
+        LOADED_EMPTY_MODELS,
+        selectedSettings,
+        mode,
+        createDefaultSubtitleWorkflowSettings(),
+        PIPELINE_READY_CAPABILITIES,
+      )
+      assert.equal(readiness.ready, false, mode + ' must stay blocked without a selectable model')
+      assert.equal(readiness.checks.find((check) => check.id === 'model-selection')?.status, 'blocked')
+    }
+  })
+
+  it('requires explicit subtitle readiness and a supported checkpoint for all subtitle modes', () => {
+    const subtitleModes = allModes.filter(isSubtitleMode)
+    for (const mode of subtitleModes) {
+      const notSubtitleReady = buildApiV2Readiness(
+        { ...VALID_WORKERS_READY, subtitleReady: false },
+        LOADED_SELECTABLE_MODELS,
+        selectedSettings,
+        mode,
+        createDefaultSubtitleWorkflowSettings(),
+        PIPELINE_READY_CAPABILITIES,
+      )
+      assert.equal(notSubtitleReady.ready, false, mode + ' must require subtitle readiness')
+      assert.equal(notSubtitleReady.checks.find((check) => check.id === 'subtitle-engine-readiness')?.status, 'blocked')
+
+      for (const legacy of ['auto', 'large-v3', 'medium', 'tiny'] as const) {
+        const invalidCheckpoint = buildApiV2Readiness(
+          { ...VALID_WORKERS_READY, subtitleReady: true },
+          LOADED_SELECTABLE_MODELS,
+          selectedSettings,
+          mode,
+          { ...createDefaultSubtitleWorkflowSettings(), checkpoint: legacy } as unknown as SubtitleWorkflowSettings,
+          PIPELINE_READY_CAPABILITIES,
+        )
+        assert.equal(invalidCheckpoint.ready, false)
+        const engineCheck = invalidCheckpoint.checks.find((check) => check.id === 'subtitle-engine-readiness')
+        assert.equal(engineCheck?.status, 'blocked')
+        assert.match(engineCheck?.detail ?? '', /unknown_checkpoint/i)
+        assert.ok((engineCheck?.detail ?? '').includes(legacy))
+      }
+    }
+  })
+
+  it('blocks subtitle submission when skip_if_subtitles_exist is disabled', () => {
+    const readiness = buildApiV2Readiness(
+      { ...VALID_WORKERS_READY, subtitleReady: true },
+      LOADED_SELECTABLE_MODELS,
+      selectedSettings,
+      'subtitle_only',
+      { ...createDefaultSubtitleWorkflowSettings(), skip_if_subtitles_exist: false },
+      PIPELINE_READY_CAPABILITIES,
+    )
+    assert.equal(readiness.ready, false)
+    assert.equal(readiness.checks.find((check) => check.id === 'subtitle-skip-policy')?.status, 'blocked')
+  })
+
+  it('keeps valid worker and model readiness insufficient when the v2 pipeline is unavailable', () => {
+    const readiness = buildApiV2Readiness(
       VALID_WORKERS_READY,
       LOADED_SELECTABLE_MODELS,
-      { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' },
+      selectedSettings,
       'upscale_only',
       createDefaultSubtitleWorkflowSettings(),
       {
         state: 'loaded',
         value: {
-          protocol_version: 2,
-          host: { platform: 'Windows-11', python: '3.12' },
-          gpu_probe: { available: false, reason: 'none' },
-          gpus: [],
-          media_tools: {
-            ffmpeg: { available: false, path: null, version: null, reason: 'missing' },
-            ffprobe: { available: false, path: null, version: null, reason: 'missing' },
-            ffmpeg_features: { hwaccels: [], video_encoders: [], nvenc_encoders: [], verified: false },
-          },
+          ...PIPELINE_READY_CAPABILITIES.value,
           pipeline: {
             available: false,
             reason_code: 'v2_executor_unbound',
@@ -420,28 +460,24 @@ describe('NIR-015 fail-closed readiness gates', () => {
         },
       },
     )
-    assert.equal(blockedByCapabilities.ready, false)
-    const pipeCheck = blockedByCapabilities.checks.find((c) => c.id === 'pipeline-readiness')
+    assert.equal(readiness.ready, false)
+    const pipeCheck = readiness.checks.find((check) => check.id === 'pipeline-readiness')
     assert.equal(pipeCheck?.status, 'blocked')
     assert.match(pipeCheck?.detail ?? '', /v2_executor_unbound/)
     assert.match(pipeCheck?.detail ?? '', /Blocking components: executor/)
   })
 
-  it('blocks untyped legacy subtitle checkpoints with unknown_checkpoint', () => {
-    for (const legacy of ['auto', 'large-v3', 'medium', 'tiny'] as const) {
-      const readiness = buildApiV2Readiness(
-        VALID_WORKERS_READY,
-        LOADED_SELECTABLE_MODELS,
-        { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' },
-        'subtitle_only',
-        { ...createDefaultSubtitleWorkflowSettings(), checkpoint: legacy } as unknown as SubtitleWorkflowSettings,
-      )
-      assert.equal(readiness.ready, false)
-      const engineCheck = readiness.checks.find((c) => c.id === 'subtitle-engine-readiness')
-      assert.equal(engineCheck?.status, 'blocked')
-      assert.match(engineCheck?.detail ?? '', /unknown_checkpoint/i)
-      assert.ok((engineCheck?.detail ?? '').includes(legacy))
-    }
+  it('keeps existing-subtitle policy fail-closed while health is pending or unavailable', () => {
+    const pending = subtitleReadinessChecks('subtitle_only', { kind: 'pending' }, createDefaultSubtitleWorkflowSettings(), { state: 'pending' })
+    const unavailable = subtitleReadinessChecks(
+      'subtitle_only',
+      { kind: 'unavailable', message: 'offline' },
+      createDefaultSubtitleWorkflowSettings(),
+      { state: 'failed', message: 'offline' },
+    )
+    assert.equal(pending.find((check) => check.id === 'subtitle-skip-policy')?.status, 'pending')
+    assert.equal(unavailable.find((check) => check.id === 'subtitle-skip-policy')?.status, 'blocked')
+    assert.match(unavailable.find((check) => check.id === 'subtitle-skip-policy')?.detail ?? '', /cannot be verified/i)
   })
 })
 
@@ -593,11 +629,12 @@ describe('SubtitleWorkflowPanel checkpoint selector UI', () => {
 
       for (const mode of ['restore_only_and_subtitle', 'upscale_only_and_subtitle'] as const) {
         const combinedReadiness = buildApiV2Readiness(
-          VALID_WORKERS_READY,
+          { ...VALID_WORKERS_READY, subtitleReady: true },
           LOADED_SELECTABLE_MODELS,
-          { ...createDefaultUpscaleSettings(), model_id: 'realesrgan-x2' },
+          { ...createDefaultUpscaleSettings(), family: 'temporal', model_id: 'realesrgan-x2' },
           mode,
           defaultSettings,
+          PIPELINE_READY_CAPABILITIES,
         )
         const combinedHtml = renderToStaticMarkup(createElement(SubtitleWorkflowPanel, {
           mode,
@@ -607,8 +644,9 @@ describe('SubtitleWorkflowPanel checkpoint selector UI', () => {
           onSettingsChange: () => {},
           onOutputContainerChange: () => {},
         }))
-        assert.match(combinedHtml, /Combined mode · gated/)
-        assert.match(combinedHtml, /readiness and executor support/i)
+        assert.match(combinedHtml, /API v2 ready/)
+        assert.match(combinedHtml, /Submission follows live pipeline, processing-worker/)
+        assert.doesNotMatch(combinedHtml, /gated and blocked/)
         assert.doesNotMatch(combinedHtml, /not yet supported by the connected API v2 \/ NIR-014 backend contract/i)
         assert.doesNotMatch(combinedHtml, /not defined in the current API v2 backend contract/i)
       }
@@ -624,7 +662,19 @@ describe('SubtitleWorkflowPanel checkpoint selector UI', () => {
       }))
       assert.match(presetHtml, /Restore \+ upscale \(unavailable\)/)
       assert.match(presetHtml, /Restore \+ upscale \+ subtitles \(unavailable\)/)
-      assert.match(presetHtml, /restore_then_upscale[\s\S]*unavailable until a v2 executor/)
+
+      const availablePresetHtml = renderToStaticMarkup(createElement(presetMod.PresetModePanel, {
+        mode: 'restore_then_upscale',
+        settings: createDefaultUpscaleSettings(),
+        combinedModesSupported: true,
+        models: [SELECTABLE_MODEL],
+        onModeChange: () => {},
+        onSettingsChange: () => {},
+      }))
+      assert.match(availablePresetHtml, /Restore \+ upscale/)
+      assert.match(availablePresetHtml, /Restore \+ upscale \+ subtitles/)
+      assert.doesNotMatch(availablePresetHtml, /Restore \+ upscale \(unavailable\)/)
+      assert.doesNotMatch(availablePresetHtml, /Restore \+ upscale \+ subtitles \(unavailable\)/)
 
       const planHtml = renderToStaticMarkup(createElement(planMod.ExecutionPlanPanel, {
         mode: 'restore_then_upscale',
@@ -664,7 +714,6 @@ describe('SubtitleWorkflowPanel checkpoint selector UI', () => {
       assert.match(planHtml, /implemented: yes · v2 bound: no · ready: no/)
       assert.match(planHtml, /mystery_blocker/)
       assert.match(planHtml, /component details were not provided/i)
-      assert.match(planHtml, /restore_then_upscale[\s\S]*unavailable until a v2 executor/)
     } finally {
       await server.close()
     }

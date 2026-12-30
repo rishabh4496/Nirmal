@@ -7,13 +7,16 @@
  *   inspection, or processing workers ready without an explicit backend probe.
  * - Never emit unaccepted wire keys inside `request.subtitle`; NIR-014 defines
  *   `SubtitleSettings` with `extra="forbid"` containing only `checkpoint` and `device`.
- * - `restore_only_and_subtitle` and `upscale_only_and_subtitle` exist in later
- *   NIR-014/NIR-015 backend drafts (`50e0e06` / `5df8b76`), but remain gated and
- *   blocked in this build until the connected backend API v2 exposes readiness
- *   and executor support for them.
+ * - Every API v2 mode is requestable only after live health, pipeline, model,
+ *   and subtitle readiness checks prove the components required by that mode.
  */
 
-import type { CapabilitiesV2Response, ModelDescriptorV2 } from '../../lib/upscaleApiV2.ts';
+import {
+  DEFAULT_RESTORATION_SETTINGS_V2,
+  type CapabilitiesV2Response,
+  type ModelDescriptorV2,
+  type RestorationSettingsSubset,
+} from '../../lib/upscaleApiV2.ts';
 import type {
   BackendAvailability,
   OutputContainer,
@@ -35,14 +38,11 @@ export const SUBTITLE_MODES: readonly SubtitleMode[] = [
   'restore_then_upscale_and_subtitle',
 ] as const;
 
-/**
- * Subtitle modes in the earlier NIR-014 API v2 baseline (`models_v2.py` at 2a33999).
- * Later backend drafts (`50e0e06` / `5df8b76`) also define `restore_only_and_subtitle`
- * and `upscale_only_and_subtitle`, which stay gated here until connected API readiness
- * and executor support exist.
- */
+/** All subtitle-bearing modes accepted by the frozen API v2 models_v2.py contract. */
 export const NIR014_CONTRACT_SUBTITLE_MODES: readonly SubtitleMode[] = [
   'subtitle_only',
+  'restore_only_and_subtitle',
+  'upscale_only_and_subtitle',
   'restore_then_upscale_and_subtitle',
 ] as const;
 
@@ -81,7 +81,7 @@ export const SUBTITLE_WORKFLOW_POLICIES = {
 
 export type HealthProbe =
   | { kind: 'pending' }
-  | { kind: 'valid'; coreVersion: string; processingWorkersReady: boolean }
+  | { kind: 'valid'; coreVersion: string; processingWorkersReady: boolean; subtitleReady?: boolean }
   | { kind: 'route-missing' }
   | { kind: 'invalid'; message: string }
   | { kind: 'unavailable'; message: string };
@@ -91,10 +91,8 @@ export type ModelsProbe =
   | { kind: 'loaded'; models: ModelDescriptorV2[] }
   | { kind: 'failed'; message: string };
 
-export const UNSUPPORTED_RESTORE_UPSCALE_MODES: readonly UpscaleMode[] = [
-  'restore_then_upscale',
-  'restore_then_upscale_and_subtitle',
-] as const;
+/** Kept as an empty compatibility export; no v2 mode is permanently unsupported. */
+export const UNSUPPORTED_RESTORE_UPSCALE_MODES: readonly UpscaleMode[] = [];
 
 export type CapabilitiesProbe =
   | { state: 'pending' }
@@ -125,7 +123,7 @@ export interface BatchQueueModeSummary {
 export interface ModeRequestDraft {
   mode: UpscaleMode;
   profile_id: null;
-  restoration_settings: null;
+  restoration_settings: RestorationSettingsSubset | null;
   upscale: UpscaleSettings | null;
   subtitle: SubtitleSettings | null;
   output: OutputSettings;
@@ -242,12 +240,13 @@ export function buildModeRequestDraft(params: {
   upscale: UpscaleSettings;
   subtitleWorkflow: SubtitleWorkflowSettings;
   output: OutputSettings;
+  restorationSettings?: RestorationSettingsSubset;
 }): ModeRequestDraft {
-  const { mode, upscale, subtitleWorkflow, output } = params;
+  const { mode, upscale, subtitleWorkflow, output, restorationSettings = DEFAULT_RESTORATION_SETTINGS_V2 } = params;
   return {
     mode,
     profile_id: null,
-    restoration_settings: null,
+    restoration_settings: modeNeedsRestoration(mode) ? restorationSettings : null,
     upscale: modeNeedsUpscale(mode) ? upscale : null,
     subtitle: isSubtitleMode(mode) ? toSubtitleWireSettings(subtitleWorkflow) : null,
     output,
@@ -255,8 +254,11 @@ export function buildModeRequestDraft(params: {
   };
 }
 
-export function restorationSettingsCheck(mode: UpscaleMode): PreflightCheck | null {
-  if (!modeNeedsRestoration(mode)) return null;
+export function restorationSettingsCheck(
+  mode: UpscaleMode,
+  settings?: RestorationSettingsSubset | null,
+): PreflightCheck | null {
+  if (!modeNeedsRestoration(mode) || settings) return null;
   return {
     id: 'restoration-settings',
     label: 'Restoration settings',
@@ -333,8 +335,58 @@ export function subtitleReadinessChecks(
   mode: SubtitleMode,
   health: HealthProbe,
   subtitleWorkflow: SubtitleWorkflowSettings,
+  capabilities?: CapabilitiesProbe,
 ): PreflightCheck[] {
-  const contractSupported = isNir014ContractSubtitleMode(mode);
+  const modeLabel = MODE_LABELS[mode];
+  const engineCheckBase = { id: 'subtitle-engine-readiness', label: 'Subtitle engine readiness' };
+  const reportedSubtitleComponent = capabilities?.state === 'loaded'
+    ? capabilities.value.pipeline.components.subtitles
+    : undefined;
+  const capabilitiesExplicitlyBlockSubtitle = capabilities?.state === 'loaded'
+    && (capabilities.value.subtitle_ready === false
+      || (reportedSubtitleComponent !== undefined && (!reportedSubtitleComponent.ready || !reportedSubtitleComponent.v2_bound)));
+  let engineStatus: PreflightCheck['status'] = 'blocked';
+  let engineDetail = 'Subtitle engine readiness is unverified.';
+  if (health.kind === 'pending') {
+    engineStatus = 'pending';
+    engineDetail = 'Waiting for GET /api/v2/health to report subtitle readiness.';
+  } else if (health.kind !== 'valid') {
+    engineDetail = 'Subtitle readiness cannot be checked while API v2 health is unavailable.';
+  } else if (!health.processingWorkersReady) {
+    engineDetail = 'processing_workers_ready is false; the backend cannot accept this processing job.';
+  } else if (health.subtitleReady === false || capabilitiesExplicitlyBlockSubtitle) {
+    engineDetail = health.subtitleReady === false
+      ? 'subtitle_ready is false; the local subtitle engine or selected checkpoint is unavailable.'
+      : reportedSubtitleComponent?.reason
+        ? `Subtitle capability reports unavailable: ${reportedSubtitleComponent.reason}`
+        : 'Capabilities report subtitle readiness as false or the subtitle component is not bound to the v2 executor.';
+  } else if (health.subtitleReady === true) {
+    engineStatus = 'ready';
+    engineDetail = 'subtitle_ready is true for the connected API v2 health session.';
+  } else if (capabilities?.state === 'pending' || capabilities === undefined) {
+    engineStatus = 'pending';
+    engineDetail = 'Waiting for subtitle readiness in GET /api/v2/capabilities.';
+  } else if (capabilities.state === 'failed') {
+    engineDetail = `Subtitle readiness is unavailable: ${capabilities.message}`;
+  } else if (capabilities.value.subtitle_ready === true) {
+    engineStatus = 'ready';
+    engineDetail = 'subtitle_ready is true in the connected API v2 capabilities response.';
+  } else if (capabilities.value.subtitle_ready === false) {
+    engineDetail = 'subtitle_ready is false in the connected API v2 capabilities response.';
+  } else {
+    const subtitleComponent = capabilities.value.pipeline.components.subtitles;
+    if (subtitleComponent?.ready === true && subtitleComponent.v2_bound) {
+      engineStatus = 'ready';
+      engineDetail = 'The subtitle component is ready and bound to the API v2 executor.';
+    } else if (subtitleComponent) {
+      engineDetail = subtitleComponent.reason
+        ? `Subtitle component is not ready: ${subtitleComponent.reason}`
+        : 'The subtitle component is not both ready and bound to the API v2 executor.';
+    } else {
+    engineDetail = `The API v2 server did not report subtitle_ready or a bound subtitle component for ${modeLabel}.`;
+    }
+  }
+
   const skipCheck: PreflightCheck = !subtitleWorkflow.skip_if_subtitles_exist
     ? {
         id: 'subtitle-skip-policy',
@@ -356,166 +408,59 @@ export function subtitleReadinessChecks(
             status: 'blocked',
             detail: 'Backend skip/preserve policy for existing subtitles cannot be verified while API v2 health is unavailable.',
           }
-        : !contractSupported
-          ? {
-              id: 'subtitle-skip-policy',
-              label: 'Existing subtitle skip policy',
-              status: 'blocked',
-              detail: `The connected API v2 backend does not report readiness or executor support for ${MODE_LABELS[mode]} (${mode}), so backend skip/preserve handling cannot be verified.`,
-            }
-          : {
-              id: 'subtitle-skip-policy',
-              label: 'Existing subtitle skip policy',
-              status: 'ready',
-              detail: SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.skipDetail,
-            };
-
+        : {
+            id: 'subtitle-skip-policy',
+            label: 'Existing subtitle skip policy',
+            status: 'ready',
+            detail: SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.skipDetail,
+          };
   const checkpointSupported = isValidSubtitleCheckpoint(subtitleWorkflow.checkpoint);
-  const checkpointDetail = checkpointSupported
-    ? `No API v2 subtitle readiness probe exists for this mode. Backend NIR-013/NIR-014 only accepts ${NIR013_PINNED_CHECKPOINT}, and local model weights and runtime readiness are not verified.`
-    : `Unsupported checkpoint ${String(subtitleWorkflow.checkpoint)} (backend rejects non-${NIR013_PINNED_CHECKPOINT} values as unknown_checkpoint).`;
-
-  if (!contractSupported) {
-    return [
-      {
-        id: 'subtitle-mode-support',
-        label: 'Subtitle workflow mode support',
-        status: 'blocked',
-        detail: `${MODE_LABELS[mode]} (${mode}) is gated in this build until the connected API v2 backend exposes readiness and executor support for this combined mode. Submission stays blocked.`,
-      },
-      {
-        id: 'subtitle-engine-readiness',
-        label: 'Subtitle engine readiness',
-        status: 'blocked',
-        detail: checkpointDetail,
-      },
-      skipCheck,
-      {
-        id: 'subtitle-source-media',
-        label: 'Input media and container support',
-        status: health.kind === 'valid' ? 'pending' : 'blocked',
-        detail: health.kind === 'valid'
-          ? 'Audio/subtitle stream counts and container compatibility have not been probed for these inputs.'
-          : 'Source stream and container checks require the unavailable backend.',
-      },
-    ];
-  }
-
   if (!checkpointSupported) {
-    return [
-      {
-        id: 'subtitle-mode-support',
-        label: 'Subtitle workflow mode support',
-        status: health.kind === 'pending' ? 'pending' : 'blocked',
-        detail: health.kind === 'valid'
-          ? 'The connected API v2 health and capabilities contracts do not report subtitle mode support. Studio will not send a mutating create request as a probe, so submission stays disabled.'
-          : health.kind === 'pending'
-            ? 'Waiting for the API v2 health probe before checking subtitle workflow support.'
-            : 'API v2 health is unavailable, so subtitle mode support cannot be checked.',
-      },
-      {
-        id: 'subtitle-engine-readiness',
-        label: 'Subtitle engine readiness',
-        status: 'blocked',
-        detail: checkpointDetail,
-      },
-      skipCheck,
-      {
+    engineStatus = 'blocked';
+    engineDetail = `Unsupported checkpoint ${String(subtitleWorkflow.checkpoint)} (backend rejects non-${NIR013_PINNED_CHECKPOINT} values as unknown_checkpoint).`;
+  }
+  const sourceCheck: PreflightCheck = health.kind === 'valid'
+    ? {
         id: 'subtitle-source-media',
         label: 'Input media and container support',
-        status: health.kind === 'valid' || health.kind === 'pending' ? 'pending' : 'blocked',
-        detail: health.kind === 'valid'
-          ? 'Audio/subtitle stream counts and container compatibility are only checked by the backend during request handling.'
-          : health.kind === 'pending'
-            ? 'Audio/subtitle streams and container compatibility have not been checked for these inputs.'
-            : 'Source stream and container checks require the unavailable backend.',
-      },
-    ];
-  }
-
-  if (health.kind === 'pending') {
-    return [
-      {
-        id: 'subtitle-mode-support',
-        label: 'Subtitle workflow mode support',
-        status: 'pending',
-        detail: 'Waiting for the API v2 health probe before checking subtitle workflow support.',
-      },
-      {
-        id: 'subtitle-engine-readiness',
-        label: 'Subtitle engine readiness',
-        status: 'pending',
-        detail: 'No subtitle engine readiness result has been reported yet.',
-      },
-      skipCheck,
-      {
-        id: 'subtitle-source-media',
-        label: 'Input media and container support',
-        status: 'pending',
-        detail: 'Audio/subtitle streams and container compatibility have not been checked for these inputs.',
-      },
-    ];
-  }
-
-  if (health.kind !== 'valid') {
-    return [
-      {
-        id: 'subtitle-mode-support',
-        label: 'Subtitle workflow mode support',
-        status: 'blocked',
-        detail: 'API v2 health is unavailable, so subtitle mode support cannot be checked.',
-      },
-      {
-        id: 'subtitle-engine-readiness',
-        label: 'Subtitle engine readiness',
-        status: 'blocked',
-        detail: 'The subtitle engine cannot be checked while the API v2 route is unavailable.',
-      },
-      skipCheck,
-      {
-        id: 'subtitle-source-media',
-        label: 'Input media and container support',
-        status: 'blocked',
-        detail: 'Source stream and container checks require the unavailable backend.',
-      },
-    ];
-  }
-
+        status: 'ready',
+        detail: 'The backend validates input streams and container compatibility during batch or job creation.',
+      }
+    : health.kind === 'pending'
+      ? {
+          id: 'subtitle-source-media',
+          label: 'Input media and container support',
+          status: 'pending',
+          detail: 'Input stream and container checks will run after the API v2 health probe completes.',
+        }
+      : {
+          id: 'subtitle-source-media',
+          label: 'Input media and container support',
+          status: 'blocked',
+          detail: 'Source stream and container checks require the unavailable backend.',
+        };
   return [
     {
       id: 'subtitle-mode-support',
       label: 'Subtitle workflow mode support',
-      status: 'blocked',
-      detail: 'The connected API v2 health and capabilities contracts do not report subtitle mode support. Studio will not send a mutating create request as a probe, so submission stays disabled.',
+      status: engineStatus,
+      detail: engineDetail,
     },
-    {
-      id: 'subtitle-engine-readiness',
-      label: 'Subtitle engine readiness',
-      status: 'blocked',
-      detail: `No non-mutating API v2 subtitle engine readiness probe is exposed. Backend NIR-013/NIR-014 only accepts ${NIR013_PINNED_CHECKPOINT}, and local model weights and runtime readiness are not verified.`,
-    },
+    { ...engineCheckBase, status: engineStatus, detail: engineDetail },
     skipCheck,
-    {
-      id: 'subtitle-source-media',
-      label: 'Input media and container support',
-      status: 'pending',
-      detail: 'Audio/subtitle stream counts and container compatibility are only checked by the backend during request handling.',
-    },
+    sourceCheck,
   ];
 }
 
-function unsupportedModeCheck(mode: UpscaleMode): PreflightCheck | null {
-  if (!isUnsupportedRestoreUpscaleMode(mode)) return null;
-  return {
-    id: 'mode-availability',
-    label: 'Combined restore + upscale mode',
-    status: 'blocked',
-    detail: `${MODE_LABELS[mode]} (${mode}) is unavailable until a v2 executor implements combined restoration and upscaling.`,
-  };
-}
-
-function pipelineReadinessCheck(capabilities: CapabilitiesProbe | undefined): PreflightCheck | null {
-  if (!capabilities) return null;
+function pipelineReadinessCheck(capabilities: CapabilitiesProbe | undefined): PreflightCheck {
+  if (!capabilities) {
+    return {
+      id: 'pipeline-readiness',
+      label: 'Pipeline readiness',
+      status: 'pending',
+      detail: 'Waiting for GET /api/v2/capabilities before submission can be enabled.',
+    };
+  }
   if (capabilities.state === 'pending') {
     return {
       id: 'pipeline-readiness',
@@ -533,12 +478,12 @@ function pipelineReadinessCheck(capabilities: CapabilitiesProbe | undefined): Pr
     };
   }
   const { pipeline } = capabilities.value;
-  if (pipeline.available && pipeline.blocking_components.length === 0) {
+  if (pipeline.available) {
     return {
       id: 'pipeline-readiness',
       label: 'Pipeline readiness',
       status: 'ready',
-      detail: 'Core reports the v2 processing pipeline available with no blocking components.',
+      detail: 'Core reports the v2 processing pipeline available.',
     };
   }
   const blocking = pipeline.blocking_components.length > 0
@@ -572,18 +517,16 @@ export function buildApiV2Readiness(
   capabilities?: CapabilitiesProbe,
 ): ApiV2Readiness {
   const route = routeCheck(health);
-  const modeAvailability = unsupportedModeCheck(mode);
   const pipelineCheck = pipelineReadinessCheck(capabilities);
-  const restoration = restorationSettingsCheck(mode);
+  const restoration = restorationSettingsCheck(mode, DEFAULT_RESTORATION_SETTINGS_V2);
   const needsUpscaleModel = modeNeedsUpscale(mode);
   const subtitleChecks = isSubtitleMode(mode)
-    ? subtitleReadinessChecks(mode, health, subtitleWorkflow)
+    ? subtitleReadinessChecks(mode, health, subtitleWorkflow, capabilities)
     : [];
   const checks = [
     route,
     workersCheck(health),
-    ...(pipelineCheck ? [pipelineCheck] : []),
-    ...(modeAvailability ? [modeAvailability] : []),
+    pipelineCheck,
     ...(needsUpscaleModel ? [modelCheck(models, settings)] : []),
     ...(restoration ? [restoration] : []),
     ...subtitleChecks,
@@ -603,8 +546,10 @@ export function buildApiV2Readiness(
     connectionLabel,
     summary: ready
       ? isSubtitleMode(mode)
-        ? 'Subtitle workflow, engine, and processing-worker readiness were verified.'
-        : 'API v2 preflight passed: health is valid, processing workers are ready, and the selected model is selectable.'
+        ? 'Subtitle engine, pipeline, and processing-worker readiness were verified.'
+        : needsUpscaleModel
+          ? 'API v2 preflight passed: pipeline and processing workers are ready, and the selected model is selectable.'
+          : 'API v2 preflight passed: pipeline and processing workers are ready for restoration.'
       : `Submission blocked. ${firstIssue ? `${firstIssue.label}: ${firstIssue.detail}` : 'Preflight has not reported.'}`,
     checks,
     backendAvailability: {

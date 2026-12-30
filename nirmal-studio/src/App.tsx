@@ -24,7 +24,6 @@ import {
   buildApiV2Readiness,
   buildModeRequestDraft,
   isSubtitleMode,
-  restorationSettingsCheck,
   type CapabilitiesProbe,
   type HealthProbe,
   type ModelsProbe,
@@ -439,7 +438,6 @@ export default function App({
   const capabilitiesProbe: CapabilitiesProbe = apiV2Client === null
     ? { state: 'failed', message: 'API v2 is not connected, so host media capabilities were not requested.' }
     : currentProbe?.capabilities ?? { state: 'pending' }
-  const restorationBlocker = restorationSettingsCheck(upscaleMode)
   const apiV2Readiness = buildApiV2Readiness(healthProbe, modelsProbe, upscaleSettings, upscaleMode, subtitleWorkflow, capabilitiesProbe)
   const upscalePreflightChecks = apiV2Readiness.checks
 
@@ -708,10 +706,6 @@ export default function App({
 
   async function submitUpscale(kind: 'batch' | 'single') {
     if (upscaleSubmittingRef.current) return
-    if (restorationBlocker) {
-      setUpscaleIntakeMessage(`${restorationBlocker.label}: ${restorationBlocker.detail}`)
-      return
-    }
     if (!apiV2Client || !apiV2Readiness.ready) {
       setUpscaleIntakeMessage(apiV2Readiness.summary)
       return
@@ -1343,11 +1337,6 @@ export default function App({
                         <p className="nirmal-upscale-muted" role="status">
                           {apiV2Readiness.summary} Settings and source intake are local drafts. Media probing is still unavailable.
                         </p>
-                        {restorationBlocker && (
-                          <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="status">
-                            <span><strong>{restorationBlocker.label}:</strong> {restorationBlocker.detail}</span>
-                          </div>
-                        )}
                       </section>
 
                       <Suspense fallback={<section className="nirmal-upscale-panel panel-loading" role="status">Loading workflow panels…</section>}>
@@ -1357,6 +1346,10 @@ export default function App({
                               mode={upscaleMode}
                               settings={upscaleSettings}
                               models={modelsProbe.kind === 'loaded' ? modelsProbe.models : null}
+                              combinedModesSupported={capabilitiesProbe.state === 'loaded'
+                                && capabilitiesProbe.value.pipeline?.available === true
+                                && healthProbe.kind === 'valid'
+                                && healthProbe.processingWorkersReady === true}
                               onModeChange={setUpscaleMode}
                               onSettingsChange={setUpscaleSettings}
                             />
@@ -1617,6 +1610,7 @@ function toHealthProbe(result: ApiResult<HealthV2Response>): HealthProbe {
     kind: 'valid',
     coreVersion: result.data.core_version,
     processingWorkersReady: result.data.processing_workers_ready,
+    ...(result.data.subtitle_ready === undefined ? {} : { subtitleReady: result.data.subtitle_ready }),
   }
 }
 
