@@ -18,6 +18,18 @@ interface StudioEmblemProps {
   suspendWebgl?: boolean
 }
 
+function isMotionBlockedByRoot(): boolean {
+  if (typeof document === 'undefined') return false
+  const root = document.documentElement
+  const motion = root.getAttribute('data-nirmal-motion')
+  return (
+    motion === 'reduced' ||
+    motion === 'off' ||
+    root.getAttribute('data-nirmal-lite') === 'on' ||
+    root.getAttribute('data-nirmal-gpu-saver') === 'active'
+  )
+}
+
 export default function StudioEmblem({ paused = false, suspendWebgl = false }: StudioEmblemProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const pausedRef = useRef(paused || suspendWebgl)
@@ -32,6 +44,7 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
 
     let renderer: WebGLRenderer | null = null
     let resizeObserver: ResizeObserver | null = null
+    let mutationObserver: MutationObserver | null = null
     let animationFrameId = 0
     let disposed = false
     const geometries: BufferGeometry[] = []
@@ -48,22 +61,22 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
 
       const outerGeometry = new IcosahedronGeometry(0.76, 1)
       const outerMaterial = new MeshBasicMaterial({
-        color: 0x22d3ee,
+        color: 0x79bfff,
         wireframe: true,
         transparent: true,
-        opacity: 0.85,
+        opacity: 0.72,
       })
       const innerGeometry = new OctahedronGeometry(0.38, 1)
       const innerMaterial = new MeshBasicMaterial({
-        color: 0x8b5cf6,
+        color: 0xa8b0b8,
         wireframe: true,
         transparent: true,
-        opacity: 0.78,
+        opacity: 0.62,
       })
       const orbitGeometry = new TorusGeometry(1.05, 0.011, 10, 112)
-      const orbitMaterial = new MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.58 })
+      const orbitMaterial = new MeshBasicMaterial({ color: 0x79bfff, transparent: true, opacity: 0.45 })
       const orbitWideGeometry = new TorusGeometry(1.22, 0.007, 10, 128)
-      const orbitWideMaterial = new MeshBasicMaterial({ color: 0x10b981, transparent: true, opacity: 0.36 })
+      const orbitWideMaterial = new MeshBasicMaterial({ color: 0x56c596, transparent: true, opacity: 0.34 })
       geometries.push(outerGeometry, innerGeometry, orbitGeometry, orbitWideGeometry)
       materials.push(outerMaterial, innerMaterial, orbitMaterial, orbitWideMaterial)
 
@@ -76,6 +89,22 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
       orbitWide.rotation.set(-0.58, 0.7, 0.12)
       scene.add(outer, inner, orbit, orbitWide)
 
+      const reducedMotionQuery =
+        typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+          ? window.matchMedia('(prefers-reduced-motion: reduce)')
+          : null
+
+      const isFrozen = () =>
+        disposed ||
+        pausedRef.current ||
+        document.hidden ||
+        Boolean(reducedMotionQuery?.matches) ||
+        isMotionBlockedByRoot()
+
+      const draw = () => {
+        if (!disposed) renderer?.render(scene, camera)
+      }
+
       const resize = () => {
         const bounds = canvas.getBoundingClientRect()
         const width = Math.max(1, Math.round(bounds.width))
@@ -83,6 +112,7 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
         renderer?.setSize(width, height, false)
         camera.aspect = width / height
         camera.updateProjectionMatrix()
+        if (isFrozen()) draw()
       }
 
       if (typeof ResizeObserver !== 'undefined') {
@@ -93,7 +123,7 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
 
       const animate = () => {
         animationFrameId = 0
-        if (disposed || reducedMotionQuery.matches || pausedRef.current || document.hidden) return
+        if (isFrozen()) return
         outer.rotation.y += 0.0025
         outer.rotation.x += 0.0008
         inner.rotation.y -= 0.003
@@ -102,31 +132,44 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
         renderer?.render(scene, camera)
         animationFrameId = window.requestAnimationFrame(animate)
       }
-      const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
-      const draw = () => renderer?.render(scene, camera)
       const start = () => {
-        if (reducedMotionQuery.matches || pausedRef.current || document.hidden || animationFrameId !== 0) return
+        if (isFrozen() || animationFrameId !== 0) return
         animationFrameId = window.requestAnimationFrame(animate)
       }
       const stop = () => {
         if (animationFrameId !== 0) window.cancelAnimationFrame(animationFrameId)
         animationFrameId = 0
       }
-      loopRef.current = { start, stop, draw }
-      const onVisibilityChange = () => {
-        if (document.hidden || pausedRef.current) stop()
-        else start()
-      }
-      const onMotionPreferenceChange = (event: MediaQueryListEvent) => {
-        if (event.matches) {
+      const syncMotionState = () => {
+        if (isFrozen()) {
           stop()
           draw()
         } else {
           start()
         }
       }
+      loopRef.current = { start, stop, draw }
+      const onVisibilityChange = () => {
+        if (document.hidden || pausedRef.current || Boolean(reducedMotionQuery?.matches) || isMotionBlockedByRoot()) {
+          stop()
+        } else {
+          start()
+        }
+      }
+      const onMotionPreferenceChange = () => {
+        syncMotionState()
+      }
+      if (typeof MutationObserver !== 'undefined') {
+        mutationObserver = new MutationObserver(() => {
+          syncMotionState()
+        })
+        mutationObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-nirmal-motion', 'data-nirmal-lite', 'data-nirmal-gpu-saver'],
+        })
+      }
       document.addEventListener('visibilitychange', onVisibilityChange)
-      reducedMotionQuery.addEventListener('change', onMotionPreferenceChange)
+      reducedMotionQuery?.addEventListener('change', onMotionPreferenceChange)
       draw()
       start()
 
@@ -134,7 +177,8 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
         disposed = true
         stop()
         document.removeEventListener('visibilitychange', onVisibilityChange)
-        reducedMotionQuery.removeEventListener('change', onMotionPreferenceChange)
+        reducedMotionQuery?.removeEventListener('change', onMotionPreferenceChange)
+        mutationObserver?.disconnect()
         resizeObserver?.disconnect()
         for (const geometry of geometries) geometry.dispose()
         for (const material of materials) material.dispose()
@@ -148,6 +192,7 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
     return () => {
       disposed = true
       window.cancelAnimationFrame(animationFrameId)
+      mutationObserver?.disconnect()
       resizeObserver?.disconnect()
       for (const geometry of geometries) geometry.dispose()
       for (const material of materials) material.dispose()

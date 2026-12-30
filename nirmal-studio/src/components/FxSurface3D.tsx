@@ -1,13 +1,10 @@
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
-  useRef,
   useState,
   type CSSProperties,
   type HTMLAttributes,
-  type MouseEvent,
   type ReactNode,
 } from 'react'
 
@@ -49,26 +46,20 @@ export interface FxSurface3DProps extends HTMLAttributes<HTMLDivElement> {
   as?: 'div' | 'section' | 'article'
 }
 
-const MAX_TILT_DEG = {
-  subtle: 3.8,
-  medium: 7.2,
-  hero: 9.5,
-} as const
-
-const MAX_PARALLAX_PX = {
-  subtle: 8,
-  medium: 14,
-  hero: 20,
-} as const
-
-const REST_TILT = {
-  rx: 0,
-  ry: 0,
-  mx: 50,
-  my: 50,
-  px: 0,
-  py: 0,
-  angle: 135,
+function readEnvironmentMotionBlocked(): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false
+  const prefersReduced =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  const root = document.documentElement
+  const motion = root.getAttribute('data-nirmal-motion')
+  return (
+    prefersReduced ||
+    motion === 'reduced' ||
+    motion === 'off' ||
+    root.getAttribute('data-nirmal-lite') === 'on' ||
+    root.getAttribute('data-nirmal-gpu-saver') === 'active'
+  )
 }
 
 export function FxSurface3D({
@@ -85,110 +76,57 @@ export function FxSurface3D({
   ...rest
 }: FxSurface3DProps) {
   const { hoverFxEnabled, liteMode, gpuSaverActive, effectiveMotion } = useStudioVisualFx()
-  const ref = useRef<HTMLDivElement | null>(null)
-  const rafRef = useRef<number>(0)
-  const pendingRef = useRef<typeof REST_TILT | null>(null)
-  const [hovered, setHovered] = useState(false)
-  const [tilt, setTilt] = useState(REST_TILT)
-
-  const activeFx =
-    interactive && hoverFxEnabled && !liteMode && !gpuSaverActive && effectiveMotion === 'full'
+  const [envBlocked, setEnvBlocked] = useState(false)
 
   useEffect(() => {
-    if (!activeFx) {
-      if (rafRef.current) {
-        window.cancelAnimationFrame(rafRef.current)
-        rafRef.current = 0
-      }
-      pendingRef.current = null
-      setHovered(false)
-      setTilt(REST_TILT)
+    const sync = () => setEnvBlocked(readEnvironmentMotionBlocked())
+    sync()
+
+    const mediaQuery =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null
+    mediaQuery?.addEventListener('change', sync)
+
+    let observer: MutationObserver | null = null
+    if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+      observer = new MutationObserver(sync)
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-nirmal-motion', 'data-nirmal-lite', 'data-nirmal-gpu-saver'],
+      })
     }
+
     return () => {
-      if (rafRef.current) {
-        window.cancelAnimationFrame(rafRef.current)
-        rafRef.current = 0
-      }
+      mediaQuery?.removeEventListener('change', sync)
+      observer?.disconnect()
     }
-  }, [activeFx])
+  }, [])
 
-  const handleMouseMove = useCallback(
-    (event: MouseEvent<HTMLDivElement>) => {
-      onMouseMove?.(event)
-      if (!activeFx || !ref.current) return
-      const rect = ref.current.getBoundingClientRect()
-      if (rect.width <= 0 || rect.height <= 0) return
-      const px = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))
-      const py = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height))
-      const maxDeg = MAX_TILT_DEG[intensity]
-      const maxShift = MAX_PARALLAX_PX[intensity]
-      const ry = (px - 0.5) * 2 * maxDeg
-      const rx = (0.5 - py) * 2 * maxDeg
-      const shiftX = (0.5 - px) * 2 * maxShift
-      const shiftY = (0.5 - py) * 2 * maxShift
-      const angle = Math.round((Math.atan2(py - 0.5, px - 0.5) * 180) / Math.PI + 90)
-      pendingRef.current = {
-        rx: Math.round(rx * 100) / 100,
-        ry: Math.round(ry * 100) / 100,
-        mx: Math.round(px * 1000) / 10,
-        my: Math.round(py * 1000) / 10,
-        px: Math.round(shiftX * 10) / 10,
-        py: Math.round(shiftY * 10) / 10,
-        angle,
-      }
-      if (!rafRef.current) {
-        rafRef.current = window.requestAnimationFrame(() => {
-          rafRef.current = 0
-          if (pendingRef.current) {
-            setTilt(pendingRef.current)
-          }
-        })
-      }
-    },
-    [activeFx, intensity, onMouseMove],
-  )
+  const motionAllowed =
+    interactive &&
+    hoverFxEnabled &&
+    !liteMode &&
+    !gpuSaverActive &&
+    effectiveMotion === 'full' &&
+    !envBlocked
 
-  const handleMouseEnter = useCallback(
-    (event: MouseEvent<HTMLDivElement>) => {
-      onMouseEnter?.(event)
-      if (activeFx) setHovered(true)
-    },
-    [activeFx, onMouseEnter],
-  )
-
-  const handleMouseLeave = useCallback(
-    (event: MouseEvent<HTMLDivElement>) => {
-      onMouseLeave?.(event)
-      if (rafRef.current) {
-        window.cancelAnimationFrame(rafRef.current)
-        rafRef.current = 0
-      }
-      pendingRef.current = null
-      setHovered(false)
-      setTilt(REST_TILT)
-    },
-    [onMouseLeave],
-  )
-
-  const fxStyle: CSSProperties = activeFx
-    ? {
-        ...style,
-        ['--fx-rx' as string]: `${tilt.rx}deg`,
-        ['--fx-ry' as string]: `${tilt.ry}deg`,
-        ['--fx-mx' as string]: `${tilt.mx}%`,
-        ['--fx-my' as string]: `${tilt.my}%`,
-        ['--fx-px' as string]: `${tilt.px}px`,
-        ['--fx-py' as string]: `${tilt.py}px`,
-        ['--fx-angle' as string]: `${tilt.angle}deg`,
-      }
-    : { ...style }
+  // Pro Reference Monitor flat hierarchy: rock-steady panels with 1px borders,
+  // zero 3D tilt, zero neon border sheen, zero spotlight, and zero blur overhead.
+  const fxStyle: CSSProperties = {
+    backdropFilter: 'none',
+    WebkitBackdropFilter: 'none',
+    boxShadow: 'none',
+    transform: 'none',
+    transition: motionAllowed ? 'border-color 100ms ease-out' : 'none',
+    ...style,
+  }
 
   const classes = [
     'fx-surface-3d',
     `fx-accent-${accent}`,
     `fx-intensity-${intensity}`,
-    activeFx ? 'fx-enabled' : 'fx-static',
-    activeFx && hovered ? 'fx-hovered' : '',
+    'fx-static',
     className,
   ]
     .filter(Boolean)
@@ -197,17 +135,14 @@ export function FxSurface3D({
   const Tag = as
   return (
     <Tag
-      ref={ref as never}
       className={classes}
       style={fxStyle}
-      onMouseMove={handleMouseMove}
-      onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
+      data-fx-motion={motionAllowed ? 'subtle' : 'off'}
+      onMouseMove={onMouseMove}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
       {...rest}
     >
-      {activeFx ? <span className="fx-specular-layer" aria-hidden="true" /> : null}
-      {activeFx ? <span className="fx-parallax-highlight" aria-hidden="true" /> : null}
-      {activeFx ? <span className="fx-border-glow" aria-hidden="true" /> : null}
       <div className="fx-surface-content">{children}</div>
     </Tag>
   )

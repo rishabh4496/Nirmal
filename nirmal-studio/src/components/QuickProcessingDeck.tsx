@@ -204,42 +204,92 @@ export function resolveQuickWorkflow(
 
 const M3_QUICK_DECK_CSS = `
 .m3-deck-scope {
-  --m3-surface-container: rgba(18, 27, 46, 0.88);
-  --m3-surface-container-high: rgba(26, 38, 64, 0.92);
-  --m3-on-surface: #eef4ff;
-  --m3-on-surface-variant: #a8b8d4;
-  --m3-outline: rgba(148, 185, 255, 0.22);
-  --m3-outline-strong: rgba(56, 217, 255, 0.56);
-  --m3-primary: #38d9ff;
-  --m3-on-primary: #04212b;
-  --m3-primary-container: rgba(34, 211, 238, 0.18);
-  --m3-on-primary-container: #b7f5ff;
-  --m3-secondary-container: rgba(139, 92, 246, 0.2);
-  --m3-on-secondary-container: #e4dcff;
-  --m3-tertiary-container: rgba(16, 185, 129, 0.18);
-  --m3-on-tertiary-container: #a7f3d0;
-  --m3-warning-container: rgba(245, 158, 11, 0.18);
-  --m3-on-warning-container: #fde68a;
-  color: var(--m3-on-surface);
+  --deck-bg-app: var(--nrm-bg-app, #171A1D);
+  --deck-bg-panel: var(--nrm-bg-panel, #202428);
+  --deck-bg-raised: var(--nrm-bg-raised, #292E33);
+  --deck-ink: var(--nrm-text-primary, #F2F4F6);
+  --deck-muted: var(--nrm-text-muted, #A8B0B8);
+  --deck-border: var(--nrm-border, #3B4249);
+  --deck-border-strong: var(--nrm-border-strong, #515B64);
+  --deck-accent: var(--nrm-accent, #79BFFF);
+  --deck-on-accent: var(--nrm-on-accent, #101214);
+  --deck-accent-bg: rgba(121, 191, 255, 0.14);
+  --deck-success: var(--nrm-success, #56C596);
+  --deck-success-bg: rgba(86, 197, 150, 0.14);
+  --deck-success-border: rgba(86, 197, 150, 0.45);
+  --deck-warning: var(--nrm-warning, #E6B45E);
+  --deck-warning-bg: rgba(230, 180, 94, 0.14);
+  --deck-warning-border: rgba(230, 180, 94, 0.45);
+  --deck-radius-sm: var(--nrm-radius-sm, 4px);
+  --deck-radius-md: var(--nrm-radius-md, 6px);
+  --deck-radius-lg: var(--nrm-radius-lg, 8px);
+  --deck-mono: 'Cascadia Code', 'Cascadia Mono', ui-monospace, Consolas, monospace;
+  color: var(--deck-ink);
+}
+
+html[data-nirmal-theme="slate"] .m3-deck-scope {
+  --deck-bg-app: var(--nrm-bg-app, #141920);
+  --deck-bg-panel: var(--nrm-bg-panel, #1C232C);
+  --deck-bg-raised: var(--nrm-bg-raised, #252E3A);
+  --deck-ink: var(--nrm-text-primary, #EEF2F7);
+  --deck-muted: var(--nrm-text-muted, #9CA8B7);
+  --deck-border: var(--nrm-border, #364252);
+  --deck-border-strong: var(--nrm-border-strong, #4A5A6E);
+  --deck-accent: var(--nrm-accent, #82C4FF);
+  --deck-on-accent: var(--nrm-on-accent, #0C1015);
+  --deck-accent-bg: rgba(130, 196, 255, 0.14);
+  --deck-success: var(--nrm-success, #56C596);
+  --deck-success-bg: rgba(86, 197, 150, 0.14);
+  --deck-success-border: rgba(86, 197, 150, 0.45);
+  --deck-warning: var(--nrm-warning, #E6B45E);
+  --deck-warning-bg: rgba(230, 180, 94, 0.14);
+  --deck-warning-border: rgba(230, 180, 94, 0.45);
 }
 
 html[data-nirmal-theme="paper"] .m3-deck-scope {
-  --m3-surface-container: #ffffff;
-  --m3-surface-container-high: #edf2f8;
-  --m3-on-surface: #0f172a;
-  --m3-on-surface-variant: #3b4b63;
-  --m3-outline: rgba(15, 23, 42, 0.15);
-  --m3-outline-strong: rgba(8, 127, 155, 0.52);
-  --m3-primary: #087f9b;
-  --m3-on-primary: #ffffff;
-  --m3-primary-container: #d8f3fa;
-  --m3-on-primary-container: #064152;
-  --m3-secondary-container: #ece6ff;
-  --m3-on-secondary-container: #2e1576;
-  --m3-tertiary-container: #d7f6ea;
-  --m3-on-tertiary-container: #064e3b;
-  --m3-warning-container: #fef3c7;
-  --m3-on-warning-container: #78350f;
+  --deck-bg-app: var(--nrm-bg-app, #F3F5F6);
+  --deck-bg-panel: var(--nrm-bg-panel, #FFFFFF);
+  --deck-bg-raised: var(--nrm-bg-raised, #E9ECEF);
+  --deck-ink: var(--nrm-text-primary, #1C2329);
+  --deck-muted: var(--nrm-text-muted, #56616A);
+  --deck-border: var(--nrm-border, #CBD2D8);
+  --deck-border-strong: var(--nrm-border-strong, #9AA6B2);
+  --deck-accent: var(--nrm-accent, #005FAE);
+  --deck-on-accent: var(--nrm-on-accent, #FFFFFF);
+  --deck-accent-bg: rgba(0, 95, 174, 0.10);
+  --deck-success: var(--nrm-success, #167346);
+  --deck-success-bg: rgba(22, 115, 70, 0.10);
+  --deck-success-border: rgba(22, 115, 70, 0.35);
+  --deck-warning: var(--nrm-warning, #835000);
+  --deck-warning-bg: rgba(131, 80, 0, 0.10);
+  --deck-warning-border: rgba(131, 80, 0, 0.35);
+}
+
+html[data-nirmal-theme="high-contrast"] .m3-deck-scope {
+  --deck-bg-app: var(--nrm-bg-app, #000000);
+  --deck-bg-panel: var(--nrm-bg-panel, #0B0D10);
+  --deck-bg-raised: var(--nrm-bg-raised, #161A20);
+  --deck-ink: var(--nrm-text-primary, #FFFFFF);
+  --deck-muted: var(--nrm-text-muted, #D8E0E8);
+  --deck-border: var(--nrm-border, #8CA0B5);
+  --deck-border-strong: var(--nrm-border-strong, #FFFFFF);
+  --deck-accent: var(--nrm-accent, #7CC4FF);
+  --deck-on-accent: var(--nrm-on-accent, #000000);
+  --deck-accent-bg: #161A20;
+  --deck-success: var(--nrm-success, #6EE7B7);
+  --deck-success-bg: #0B0D10;
+  --deck-success-border: #6EE7B7;
+  --deck-warning: var(--nrm-warning, #FCD34D);
+  --deck-warning-bg: #0B0D10;
+  --deck-warning-border: #FCD34D;
+}
+
+.m3-quick-deck-card {
+  padding: 16px;
+  border-radius: var(--deck-radius-lg);
+  background: var(--deck-bg-panel);
+  border: 1px solid var(--deck-border);
+  box-shadow: none;
 }
 
 .m3-deck-head {
@@ -248,56 +298,58 @@ html[data-nirmal-theme="paper"] .m3-deck-scope {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .m3-deck-eyebrow {
   margin: 0 0 4px;
-  font-size: 0.72rem;
-  font-weight: 700;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--m3-primary);
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--deck-muted);
 }
 
 .m3-deck-head h3 {
   margin: 0;
-  font-size: 1.15rem;
-  font-weight: 800;
-  color: var(--m3-on-surface);
+  font-size: 1rem;
+  font-weight: 650;
+  color: var(--deck-ink);
 }
 
 .m3-deck-stage-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 10px;
-  margin-bottom: 14px;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 
 .m3-stage-chip {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 12px 15px;
-  border-radius: 20px;
-  border: 1px solid var(--m3-outline);
-  background: var(--m3-surface-container);
-  color: var(--m3-on-surface);
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--deck-radius-md);
+  border: 1px solid var(--deck-border);
+  background: var(--deck-bg-raised);
+  color: var(--deck-ink);
   text-align: left;
   cursor: pointer;
-  transition: transform 220ms cubic-bezier(0.2, 0.9, 0.25, 1.2), border-color 180ms ease, background 180ms ease;
+  transition: border-color 100ms ease-out, background-color 100ms ease-out;
 }
 
 .m3-stage-chip:hover {
-  transform: translateY(-2px);
-  border-color: var(--m3-outline-strong);
+  border-color: var(--deck-border-strong);
+}
+
+.m3-stage-chip:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--deck-bg-app), 0 0 0 4px var(--deck-accent);
 }
 
 .m3-stage-chip-on {
-  background: var(--m3-primary-container);
-  border-color: var(--m3-primary);
-  color: var(--m3-on-primary-container);
+  background: var(--deck-accent-bg);
+  border-color: var(--deck-accent);
+  color: var(--deck-ink);
 }
 
 .m3-stage-chip-copy {
@@ -307,17 +359,13 @@ html[data-nirmal-theme="paper"] .m3-deck-scope {
 }
 
 .m3-stage-chip-copy strong {
-  font-size: 0.88rem;
+  font-size: 0.875rem;
+  font-weight: 600;
 }
 
 .m3-stage-chip-copy small {
-  font-size: 0.73rem;
-  color: var(--m3-on-surface-variant);
-}
-
-.m3-stage-chip-on .m3-stage-chip-copy small {
-  color: inherit;
-  opacity: 0.86;
+  font-size: 0.75rem;
+  color: var(--deck-muted);
 }
 
 .m3-stage-indicator {
@@ -326,18 +374,16 @@ html[data-nirmal-theme="paper"] .m3-deck-scope {
   width: 24px;
   height: 24px;
   flex: 0 0 24px;
-  border-radius: 999px;
-  font-size: 0.75rem;
-  font-weight: 800;
-  border: 1px solid var(--m3-outline);
-  background: var(--m3-surface-container-high);
-  color: var(--m3-on-surface-variant);
+  border-radius: var(--deck-radius-sm);
+  border: 1px solid var(--deck-border);
+  background: var(--deck-bg-panel);
+  color: var(--deck-muted);
 }
 
 .m3-stage-chip-on .m3-stage-indicator {
-  background: var(--m3-primary);
-  border-color: var(--m3-primary);
-  color: var(--m3-on-primary);
+  background: var(--deck-accent);
+  border-color: var(--deck-accent);
+  color: var(--deck-on-accent);
 }
 
 .m3-deck-quality-row {
@@ -345,32 +391,43 @@ html[data-nirmal-theme="paper"] .m3-deck-scope {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .m3-deck-quality-label {
-  font-size: 0.76rem;
-  font-weight: 700;
-  color: var(--m3-on-surface-variant);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--deck-muted);
   margin-right: 4px;
 }
 
 .m3-quality-chip {
-  padding: 7px 14px;
-  border-radius: 999px;
-  border: 1px solid var(--m3-outline);
-  background: var(--m3-surface-container-high);
-  color: var(--m3-on-surface);
-  font-size: 0.79rem;
-  font-weight: 700;
+  min-height: 28px;
+  padding: 4px 12px;
+  border-radius: var(--deck-radius-sm);
+  border: 1px solid var(--deck-border);
+  background: var(--deck-bg-panel);
+  color: var(--deck-ink);
+  font-size: 0.8125rem;
+  font-weight: 600;
   cursor: pointer;
-  transition: transform 200ms cubic-bezier(0.2, 0.9, 0.25, 1.2), background 180ms ease, border-color 180ms ease;
+  transition: background-color 100ms ease-out, border-color 100ms ease-out, color 100ms ease-out;
+}
+
+.m3-quality-chip:hover:not(.m3-quality-chip-active) {
+  background: var(--deck-bg-raised);
+  border-color: var(--deck-border-strong);
+}
+
+.m3-quality-chip:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--deck-bg-app), 0 0 0 4px var(--deck-accent);
 }
 
 .m3-quality-chip-active {
-  background: var(--m3-primary);
-  border-color: var(--m3-primary);
-  color: var(--m3-on-primary);
+  background: var(--deck-accent);
+  border-color: var(--deck-accent);
+  color: var(--deck-on-accent);
 }
 
 .m3-deck-summary {
@@ -379,60 +436,72 @@ html[data-nirmal-theme="paper"] .m3-deck-scope {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 13px 15px;
-  border-radius: 18px;
-  background: var(--m3-surface-container-high);
-  border: 1px solid var(--m3-outline);
+  padding: 12px;
+  border-radius: var(--deck-radius-md);
+  background: var(--deck-bg-raised);
+  border: 1px solid var(--deck-border);
 }
 
 .m3-deck-model-pills {
   display: flex;
   flex-wrap: wrap;
-  gap: 7px;
+  gap: 8px;
   margin-top: 8px;
 }
 
 .m3-deck-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 0.72rem;
-  font-weight: 700;
-  background: var(--m3-secondary-container);
-  color: var(--m3-on-secondary-container);
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: var(--deck-radius-sm);
+  border: 1px solid var(--deck-border);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--deck-bg-panel);
+  color: var(--deck-ink);
 }
 
 .m3-deck-pill-primary {
-  background: var(--m3-primary-container);
-  color: var(--m3-on-primary-container);
+  font-family: var(--deck-mono);
+  background: var(--deck-accent-bg);
+  border-color: var(--deck-accent);
+  color: var(--deck-ink);
 }
 
 .m3-deck-pill-tertiary {
-  background: var(--m3-tertiary-container);
-  color: var(--m3-on-tertiary-container);
+  background: var(--deck-success-bg);
+  border-color: var(--deck-success-border);
+  color: var(--deck-success);
 }
 
 .m3-deck-pill-warning {
-  background: var(--m3-warning-container);
-  color: var(--m3-on-warning-container);
+  background: var(--deck-warning-bg);
+  border-color: var(--deck-warning-border);
+  color: var(--deck-warning);
 }
 
 .m3-deck-launch {
-  padding: 10px 20px;
-  border-radius: 999px;
-  border: none;
-  background: var(--m3-primary);
-  color: var(--m3-on-primary);
-  font-size: 0.86rem;
-  font-weight: 800;
+  min-height: 32px;
+  padding: 6px 16px;
+  border-radius: var(--deck-radius-sm);
+  border: 1px solid var(--deck-accent);
+  background: var(--deck-accent);
+  color: var(--deck-on-accent);
+  font-size: 0.8125rem;
+  font-weight: 600;
   cursor: pointer;
-  transition: transform 220ms cubic-bezier(0.2, 0.9, 0.25, 1.2), opacity 160ms ease;
+  transition: opacity 100ms ease-out;
 }
 
 .m3-deck-launch:hover:not(:disabled) {
-  transform: translateY(-1px) scale(1.02);
+  opacity: 0.92;
+}
+
+.m3-deck-launch:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--deck-bg-app), 0 0 0 4px var(--deck-accent);
 }
 
 .m3-deck-launch:disabled {
@@ -442,8 +511,8 @@ html[data-nirmal-theme="paper"] .m3-deck-scope {
 
 .m3-deck-note {
   margin: 4px 0 0;
-  font-size: 0.78rem;
-  color: var(--m3-on-surface-variant);
+  font-size: 0.8125rem;
+  color: var(--deck-muted);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -452,12 +521,49 @@ html[data-nirmal-theme="paper"] .m3-deck-scope {
   }
 }
 
+html[data-nirmal-motion="reduced"] .m3-deck-scope *,
+html[data-nirmal-motion="off"] .m3-deck-scope *,
 html[data-nirmal-lite="on"] .m3-deck-scope *,
 html[data-nirmal-gpu-saver="active"] .m3-deck-scope * {
   transition: none !important;
   box-shadow: none !important;
 }
 `
+
+function StageStatusIcon({ active }: { active: boolean }) {
+  if (active) {
+    return (
+      <svg
+        width="14"
+        height="14"
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />
+      </svg>
+    )
+  }
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M8 3.5v9M3.5 8h9" />
+    </svg>
+  )
+}
 
 export interface QuickProcessingDeckProps {
   initialStages?: Partial<QuickStageSelection>
@@ -521,10 +627,10 @@ export function QuickProcessingDeck({
       <FxSurface3D accent="cyan" intensity="subtle" className="m3-quick-deck-card">
         <div className="m3-deck-head">
           <div>
-            <p className="m3-deck-eyebrow">Material 3 Expressive · All-In-One Workbench</p>
+            <p className="m3-deck-eyebrow">Workflow Configuration</p>
             <h3>Quick Processing Deck</h3>
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
             <span className="m3-deck-pill m3-deck-pill-primary">
               v2 Mode: {resolved.mode ?? 'none'}
             </span>
@@ -538,7 +644,7 @@ export function QuickProcessingDeck({
           </div>
         </div>
 
-        {/* Toggleable Android-style Stage Chips */}
+        {/* Toggleable Pipeline Stage Chips */}
         <div className="m3-deck-stage-grid" role="group" aria-label="Pipeline stages">
           {QUICK_STAGE_CHIPS.map((chip) => {
             const on = stages[chip.key]
@@ -555,7 +661,7 @@ export function QuickProcessingDeck({
                   <small>{chip.subtitle}</small>
                 </span>
                 <span className="m3-stage-indicator" aria-hidden="true">
-                  {on ? '✓' : '+'}
+                  <StageStatusIcon active={on} />
                 </span>
               </button>
             )
