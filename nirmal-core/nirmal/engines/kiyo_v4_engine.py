@@ -1,0 +1,717 @@
+"""Native, standalone Kiyo v4 BasicVSR++ restoration worker.
+
+This module intentionally imports no ML packages at import time. The network
+definition below is constructed only when a worker executes a restore request,
+and mirrors the upstream Kukkiri BasicVSR++ module layout so the pinned v4
+checkpoint loads with ``strict=True``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+_MODEL_ID = "kiyo-v4"
+_RESTORER_NAME = "restorer.safetensors"
+
+
+class KiyoV4Error(RuntimeError):
+    """Raised when verified Kiyo v4 weights or inference are unavailable."""
+
+
+@dataclass(frozen=True)
+class KiyoV4Availability:
+    available: bool
+    weights_path: str | None = None
+    code: str | None = None
+    reason: str | None = None
+    sha256: str | None = None
+
+    def __bool__(self) -> bool:
+        return self.available
+
+
+def _restorer_artifact() -> Any:
+    """Read the authoritative restorer byte pin from Nirmal's registry."""
+    from nirmal.api.registry import BY_ID
+
+    spec = BY_ID.get(_MODEL_ID)
+    if spec is None:
+        raise KiyoV4Error("The kiyo-v4 model is missing from nirmal.api.registry.")
+    artifact = next((item for item in spec.artifacts if item.name == _RESTORER_NAME), None)
+    if artifact is None or artifact.expected_bytes is None or not artifact.sha256:
+        raise KiyoV4Error("The kiyo-v4 restorer artifact has no complete registry byte pin.")
+    digest = str(artifact.sha256).lower()
+    if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+        raise KiyoV4Error("The kiyo-v4 restorer registry SHA-256 pin is invalid.")
+    return artifact
+
+
+def _root_candidates(roots: Any) -> list[Path]:
+    if roots is None:
+        return []
+    if isinstance(roots, (str, Path)):
+        values: Iterable[Any] = (roots,)
+    elif isinstance(roots, Mapping):
+        values = roots.values()
+    else:
+        try:
+            values = iter(roots)
+        except TypeError:
+            values = (roots,)
+
+    out: list[Path] = []
+    for value in values:
+        if value is None:
+            continue
+        try:
+            out.append(Path(value).expanduser())
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def kiyo_v4_weights_path(roots: Any) -> Path | None:
+    """Resolve ``v4/restorer.safetensors`` under one or more configured roots.
+
+    A root may be the restoration root, the ``v4`` directory itself, or the
+    checkpoint file. Existing candidates are preferred; when none exists the
+    first deterministic candidate is returned for useful availability errors.
+    """
+    artifact = _restorer_artifact()
+    relative = Path(*str(artifact.relative_path).split("/"))
+    candidates: list[Path] = []
+    for root in _root_candidates(roots):
+        if root.name.casefold() == _RESTORER_NAME.casefold():
+            candidates.append(root)
+        elif root.name.casefold() == "v4":
+            candidates.append(root / _RESTORER_NAME)
+        else:
+            candidates.append(root / relative)
+    return next((path for path in candidates if path.is_file()), candidates[0] if candidates else None)
+
+
+def _verify_weights(path: Path) -> tuple[int, str]:
+    artifact = _restorer_artifact()
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise KiyoV4Error(f"Kiyo v4 restorer weights are missing or symlinked: {path}")
+        size = path.stat().st_size
+        expected_size = int(artifact.expected_bytes)
+        if size != expected_size:
+            raise KiyoV4Error(
+                f"Kiyo v4 restorer byte-size mismatch ({size} != {expected_size})."
+            )
+        hasher = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                hasher.update(block)
+        observed = hasher.hexdigest()
+        expected = str(artifact.sha256).lower()
+        if observed != expected:
+            raise KiyoV4Error("Kiyo v4 restorer SHA-256 mismatch; refusing to load weights.")
+        return size, observed
+    except OSError as exc:
+        raise KiyoV4Error(f"Unable to verify Kiyo v4 restorer weights: {exc}") from exc
+
+
+def check_kiyo_v4_availability(weights_root: Any) -> KiyoV4Availability:
+    """Check the local v4 artifact against the registry without loading it."""
+    try:
+        path = kiyo_v4_weights_path(weights_root)
+        if path is None:
+            return KiyoV4Availability(False, code="weights_unavailable", reason="No weights root is configured.")
+        _, digest = _verify_weights(path)
+        return KiyoV4Availability(True, str(path.resolve()), sha256=digest)
+    except KiyoV4Error as exc:
+        return KiyoV4Availability(False, code="weights_unavailable", reason=str(exc))
+
+
+def _build_basicvsrpp_class(torch: Any) -> type:
+    """Build the exact Kukkiri BasicVSR++ module graph using lazy imports."""
+    from torchvision.ops import deform_conv2d
+
+    nn = torch.nn
+    functional = torch.nn.functional
+
+    def flow_warp(x: Any, flow: Any, interpolation: str = "bilinear", padding_mode: str = "zeros", align_corners: bool = True) -> Any:
+        if x.size()[-2:] != flow.size()[1:3]:
+            raise ValueError(f"spatial sizes of input {x.size()[-2:]} and flow {flow.size()[1:3]} differ")
+        _, _, h, w = x.size()
+        grid_y, grid_x = torch.meshgrid(
+            torch.arange(0, h, device=flow.device, dtype=x.dtype),
+            torch.arange(0, w, device=flow.device, dtype=x.dtype),
+            indexing="ij",
+        )
+        grid = torch.stack((grid_x, grid_y), 2)
+        grid.requires_grad = False
+        grid_flow = grid + flow
+        gx = 2.0 * grid_flow[:, :, :, 0] / max(w - 1, 1) - 1.0
+        gy = 2.0 * grid_flow[:, :, :, 1] / max(h - 1, 1) - 1.0
+        grid_flow = torch.stack((gx, gy), dim=3).to(x)
+        return functional.grid_sample(
+            x, grid_flow, mode=interpolation, padding_mode=padding_mode, align_corners=align_corners
+        )
+
+    def default_init_weights(module: Any, scale: float = 1.0) -> None:
+        for layer in module.modules():
+            if isinstance(layer, (nn.Conv2d, nn.Linear)):
+                nn.init.kaiming_normal_(layer.weight, a=0, mode="fan_in", nonlinearity="leaky_relu")
+                layer.weight.data *= scale
+                if layer.bias is not None:
+                    nn.init.constant_(layer.bias, 0)
+
+    class ResidualBlockNoBN(nn.Module):
+        def __init__(self, mid_channels: int = 64, res_scale: float = 1.0) -> None:
+            super().__init__()
+            self.res_scale = res_scale
+            self.conv1 = nn.Conv2d(mid_channels, mid_channels, 3, 1, 1, bias=True)
+            self.conv2 = nn.Conv2d(mid_channels, mid_channels, 3, 1, 1, bias=True)
+            self.relu = nn.ReLU(inplace=True)
+            if res_scale == 1.0:
+                for layer in (self.conv1, self.conv2):
+                    default_init_weights(layer, 0.1)
+
+        def forward(self, x: Any) -> Any:
+            return x + self.conv2(self.relu(self.conv1(x))) * self.res_scale
+
+    class ResidualBlocksWithInputConv(nn.Module):
+        def __init__(self, in_channels: int, out_channels: int = 64, num_blocks: int = 30) -> None:
+            super().__init__()
+            self.main = nn.Sequential(
+                nn.Conv2d(in_channels, out_channels, 3, 1, 1, bias=True),
+                nn.LeakyReLU(negative_slope=0.1, inplace=True),
+                nn.Sequential(*[ResidualBlockNoBN(mid_channels=out_channels) for _ in range(num_blocks)]),
+            )
+
+        def forward(self, feat: Any) -> Any:
+            return self.main(feat)
+
+    class PixelShufflePack(nn.Module):
+        def __init__(self, in_channels: int, out_channels: int, scale_factor: int, upsample_kernel: int) -> None:
+            super().__init__()
+            self.scale_factor = scale_factor
+            self.upsample_conv = nn.Conv2d(
+                in_channels, out_channels * scale_factor * scale_factor, upsample_kernel,
+                padding=(upsample_kernel - 1) // 2,
+            )
+            default_init_weights(self, 1)
+
+        def forward(self, x: Any) -> Any:
+            return functional.pixel_shuffle(self.upsample_conv(x), self.scale_factor)
+
+    class ConvAct(nn.Module):
+        def __init__(self, cin: int, cout: int, kernel: int, act: bool) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(cin, cout, kernel, 1, kernel // 2)
+            self.activate = nn.ReLU(inplace=True) if act else nn.Identity()
+
+        def forward(self, x: Any) -> Any:
+            return self.activate(self.conv(x))
+
+    class SPyNetBasicModule(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.basic_module = nn.Sequential(
+                ConvAct(8, 32, 7, True), ConvAct(32, 64, 7, True), ConvAct(64, 32, 7, True),
+                ConvAct(32, 16, 7, True), ConvAct(16, 2, 7, False),
+            )
+
+        def forward(self, x: Any) -> Any:
+            return self.basic_module(x)
+
+    class SPyNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.basic_module = nn.ModuleList([SPyNetBasicModule() for _ in range(6)])
+            self.register_buffer("mean", torch.Tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+            self.register_buffer("std", torch.Tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+        def compute_flow(self, ref: Any, supp: Any) -> Any:
+            n, _, h, w = ref.size()
+            ref = [(ref - self.mean) / self.std]
+            supp = [(supp - self.mean) / self.std]
+            for _ in range(5):
+                ref.append(functional.avg_pool2d(ref[-1], kernel_size=2, stride=2, count_include_pad=False))
+                supp.append(functional.avg_pool2d(supp[-1], kernel_size=2, stride=2, count_include_pad=False))
+            ref, supp = ref[::-1], supp[::-1]
+            flow = ref[0].new_zeros(n, 2, h // 32, w // 32)
+            for level in range(len(ref)):
+                flow_up = flow if level == 0 else functional.interpolate(
+                    flow, scale_factor=2, mode="bilinear", align_corners=True
+                ) * 2.0
+                warped = flow_warp(supp[level], flow_up.permute(0, 2, 3, 1), padding_mode="border")
+                flow = flow_up + self.basic_module[level](torch.cat([ref[level], warped, flow_up], 1))
+            return flow
+
+        def forward(self, ref: Any, supp: Any) -> Any:
+            h, w = ref.shape[2:4]
+            w_up = w if (w % 32) == 0 else 32 * (w // 32 + 1)
+            h_up = h if (h % 32) == 0 else 32 * (h // 32 + 1)
+            ref = functional.interpolate(ref, size=(h_up, w_up), mode="bilinear", align_corners=False)
+            supp = functional.interpolate(supp, size=(h_up, w_up), mode="bilinear", align_corners=False)
+            flow = functional.interpolate(self.compute_flow(ref, supp), size=(h, w), mode="bilinear", align_corners=False)
+            flow[:, 0, :, :] *= float(w) / float(w_up)
+            flow[:, 1, :, :] *= float(h) / float(h_up)
+            return flow
+
+    class ModulatedDeformConv2d(nn.Module):
+        def __init__(
+            self, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1,
+            padding: int = 0, dilation: int = 1, groups: int = 1, deform_groups: int = 1,
+            bias: bool = True,
+        ) -> None:
+            super().__init__()
+            kernel = (kernel_size, kernel_size) if isinstance(kernel_size, int) else tuple(kernel_size)
+            self.in_channels, self.out_channels, self.kernel_size = in_channels, out_channels, kernel
+            self.stride = (stride, stride) if isinstance(stride, int) else tuple(stride)
+            self.padding = (padding, padding) if isinstance(padding, int) else tuple(padding)
+            self.dilation = (dilation, dilation) if isinstance(dilation, int) else tuple(dilation)
+            self.groups, self.deform_groups = groups, deform_groups
+            self.weight = nn.Parameter(torch.empty(out_channels, in_channels // groups, *kernel))
+            self.bias = nn.Parameter(torch.empty(out_channels)) if bias else None
+            stdv = 1.0 / math.sqrt(in_channels // groups * kernel[0] * kernel[1])
+            nn.init.uniform_(self.weight, -stdv, stdv)
+            if self.bias is not None:
+                nn.init.zeros_(self.bias)
+
+        def deform_conv(self, x: Any, offset: Any, mask: Any) -> Any:
+            return deform_conv2d(
+                x, offset, self.weight, self.bias, self.stride, self.padding, self.dilation, mask=mask
+            )
+
+    class SecondOrderDeformableAlignment(ModulatedDeformConv2d):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.max_residue_magnitude = kwargs.pop("max_residue_magnitude", 10)
+            super().__init__(*args, **kwargs)
+            self.conv_offset = nn.Sequential(
+                nn.Conv2d(3 * self.out_channels + 4, self.out_channels, 3, 1, 1),
+                nn.LeakyReLU(negative_slope=0.1, inplace=True),
+                nn.Conv2d(self.out_channels, self.out_channels, 3, 1, 1),
+                nn.LeakyReLU(negative_slope=0.1, inplace=True),
+                nn.Conv2d(self.out_channels, self.out_channels, 3, 1, 1),
+                nn.LeakyReLU(negative_slope=0.1, inplace=True),
+                nn.Conv2d(self.out_channels, 27 * self.deform_groups, 3, 1, 1),
+            )
+            nn.init.constant_(self.conv_offset[-1].weight, 0)
+            nn.init.constant_(self.conv_offset[-1].bias, 0)
+
+        def forward(self, x: Any, extra_feat: Any, flow_1: Any, flow_2: Any) -> Any:
+            out = self.conv_offset(torch.cat([extra_feat, flow_1, flow_2], dim=1))
+            o1, o2, mask = torch.chunk(out, 3, dim=1)
+            offset = self.max_residue_magnitude * torch.tanh(torch.cat((o1, o2), dim=1))
+            offset_1, offset_2 = torch.chunk(offset, 2, dim=1)
+            offset_1 = offset_1 + flow_1.flip(1).repeat(1, offset_1.size(1) // 2, 1, 1)
+            offset_2 = offset_2 + flow_2.flip(1).repeat(1, offset_2.size(1) // 2, 1, 1)
+            offset = torch.cat([offset_1, offset_2], dim=1)
+            return self.deform_conv(x, offset, torch.sigmoid(mask))
+
+    class BasicVSRPlusPlusNet(nn.Module):
+        def __init__(
+            self, mid_channels: int = 64, num_blocks: int = 7, max_residue_magnitude: float = 10,
+            is_low_res_input: bool = True,
+        ) -> None:
+            super().__init__()
+            self.mid_channels = mid_channels
+            self.is_low_res_input = is_low_res_input
+            self.spynet = SPyNet()
+            if is_low_res_input:
+                self.feat_extract = ResidualBlocksWithInputConv(3, mid_channels, 5)
+            else:
+                self.feat_extract = nn.Sequential(
+                    nn.Conv2d(3, mid_channels, 3, 2, 1), nn.LeakyReLU(negative_slope=0.1, inplace=True),
+                    nn.Conv2d(mid_channels, mid_channels, 3, 2, 1), nn.LeakyReLU(negative_slope=0.1, inplace=True),
+                    ResidualBlocksWithInputConv(mid_channels, mid_channels, 5),
+                )
+            self.deform_align = nn.ModuleDict()
+            self.backbone = nn.ModuleDict()
+            for i, module_name in enumerate(("backward_1", "forward_1", "backward_2", "forward_2")):
+                self.deform_align[module_name] = SecondOrderDeformableAlignment(
+                    2 * mid_channels, mid_channels, 3, padding=1, deform_groups=16,
+                    max_residue_magnitude=max_residue_magnitude,
+                )
+                self.backbone[module_name] = ResidualBlocksWithInputConv(
+                    (2 + i) * mid_channels, mid_channels, num_blocks
+                )
+            self.reconstruction = ResidualBlocksWithInputConv(5 * mid_channels, mid_channels, 5)
+            self.upsample1 = PixelShufflePack(mid_channels, mid_channels, 2, upsample_kernel=3)
+            self.upsample2 = PixelShufflePack(mid_channels, 64, 2, upsample_kernel=3)
+            self.conv_hr = nn.Conv2d(64, 64, 3, 1, 1)
+            self.conv_last = nn.Conv2d(64, 3, 3, 1, 1)
+            self.img_upsample = nn.Upsample(scale_factor=4, mode="bilinear", align_corners=False)
+            self.lrelu = nn.LeakyReLU(negative_slope=0.1, inplace=True)
+
+        def compute_flow(self, lqs: Any) -> tuple[Any, Any]:
+            n, t, c, h, w = lqs.size()
+            lqs_1 = lqs[:, :-1].reshape(-1, c, h, w)
+            lqs_2 = lqs[:, 1:].reshape(-1, c, h, w)
+            flows_backward = self.spynet(lqs_1, lqs_2).view(n, t - 1, 2, h, w)
+            flows_forward = self.spynet(lqs_2, lqs_1).view(n, t - 1, 2, h, w)
+            return flows_forward, flows_backward
+
+        def propagate(self, feats: dict[str, Any], flows: Any, module_name: str) -> dict[str, Any]:
+            n, t, _, h, w = flows.size()
+            frame_idx = list(range(0, t + 1))
+            flow_idx = list(range(-1, t))
+            mapping_idx = list(range(0, len(feats["spatial"])))
+            mapping_idx += mapping_idx[::-1]
+            if "backward" in module_name:
+                frame_idx = frame_idx[::-1]
+                flow_idx = frame_idx
+            feat_prop = flows.new_zeros(n, self.mid_channels, h, w)
+            for i, idx in enumerate(frame_idx):
+                feat_current = feats["spatial"][mapping_idx[idx]]
+                if i > 0:
+                    flow_n1 = flows[:, flow_idx[i]]
+                    cond_n1 = flow_warp(feat_prop, flow_n1.permute(0, 2, 3, 1))
+                    feat_n2 = torch.zeros_like(feat_prop)
+                    flow_n2 = torch.zeros_like(flow_n1)
+                    cond_n2 = torch.zeros_like(cond_n1)
+                    if i > 1:
+                        feat_n2 = feats[module_name][-2]
+                        flow_n2 = flow_n1 + flow_warp(
+                            flows[:, flow_idx[i - 1]], flow_n1.permute(0, 2, 3, 1)
+                        )
+                        cond_n2 = flow_warp(feat_n2, flow_n2.permute(0, 2, 3, 1))
+                    cond = torch.cat([cond_n1, feat_current, cond_n2], dim=1)
+                    feat_prop = torch.cat([feat_prop, feat_n2], dim=1)
+                    feat_prop = self.deform_align[module_name](feat_prop, cond, flow_n1, flow_n2)
+                feat = [feat_current] + [feats[key][idx] for key in feats if key not in ("spatial", module_name)] + [feat_prop]
+                feat_prop = feat_prop + self.backbone[module_name](torch.cat(feat, dim=1))
+                feats[module_name].append(feat_prop)
+            if "backward" in module_name:
+                feats[module_name] = feats[module_name][::-1]
+            return feats
+
+        def upsample(self, lqs: Any, feats: dict[str, Any]) -> Any:
+            outputs = []
+            mapping_idx = list(range(0, len(feats["spatial"])))
+            mapping_idx += mapping_idx[::-1]
+            for i in range(0, lqs.size(1)):
+                hr = [feats[key].pop(0) for key in feats if key != "spatial"]
+                hr.insert(0, feats["spatial"][mapping_idx[i]])
+                hr = self.reconstruction(torch.cat(hr, dim=1))
+                hr = self.lrelu(self.upsample1(hr))
+                hr = self.lrelu(self.upsample2(hr))
+                hr = self.lrelu(self.conv_hr(hr))
+                hr = self.conv_last(hr)
+                hr = hr + (self.img_upsample(lqs[:, i]) if self.is_low_res_input else lqs[:, i])
+                outputs.append(hr)
+            return torch.stack(outputs, dim=1)
+
+        def forward(self, lqs: Any) -> Any:
+            n, t, c, h, w = lqs.size()
+            if self.is_low_res_input:
+                lqs_downsample = lqs.clone()
+            else:
+                lqs_downsample = functional.interpolate(
+                    lqs.view(-1, c, h, w), scale_factor=0.25, mode="bicubic"
+                ).view(n, t, c, h // 4, w // 4)
+            feats_ = self.feat_extract(lqs.view(-1, c, h, w))
+            fh, fw = feats_.shape[2:]
+            feats_ = feats_.view(n, t, -1, fh, fw)
+            feats: dict[str, Any] = {"spatial": [feats_[:, i] for i in range(0, t)]}
+            if lqs_downsample.size(3) < 64 or lqs_downsample.size(4) < 64:
+                raise ValueError("BasicVSR++ flow input must be at least 64x64 pixels")
+            flows_forward, flows_backward = self.compute_flow(lqs_downsample)
+            for iteration in (1, 2):
+                for direction in ("backward", "forward"):
+                    module_name = f"{direction}_{iteration}"
+                    feats[module_name] = []
+                    feats = self.propagate(
+                        feats, flows_backward if direction == "backward" else flows_forward, module_name
+                    )
+            return self.upsample(lqs, feats)
+
+    return BasicVSRPlusPlusNet
+
+
+class BasicVSRPlusPlusNet:
+    """Lazy factory for the exact BasicVSR++ module graph."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        import torch
+
+        return _build_basicvsrpp_class(torch)(*args, **kwargs)
+
+
+def _stack_from_input(np: Any, value: Any, shape: Any, dtype: str | None, label: str) -> Any:
+    if isinstance(value, np.ndarray):
+        arr = value
+        if arr.dtype != np.uint8:
+            raise ValueError(f"{label} dtype must be uint8, got {arr.dtype}")
+        if shape is not None and tuple(int(d) for d in shape) != tuple(arr.shape):
+            raise ValueError(f"{label} shape does not match the provided array")
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        if shape is None:
+            raise ValueError(f"{label}_shape is required when {label} is bytes")
+        if dtype not in (None, "uint8"):
+            raise ValueError(f"{label} dtype must be uint8, got {dtype!r}")
+        dims = tuple(int(d) for d in shape)
+        if len(dims) != 4 or any(d <= 0 for d in dims) or dims[3] != 3:
+            raise ValueError(f"{label} shape must be [N, H, W, 3]")
+        raw = bytes(value)
+        expected = math.prod(dims)
+        if len(raw) != expected:
+            raise ValueError(f"{label} byte length {len(raw)} does not match shape ({expected})")
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(dims)
+    else:
+        raise ValueError(f"{label} must be a numpy array or bytes-like object")
+    if arr.ndim != 4 or arr.shape[-1] != 3 or any(int(d) <= 0 for d in arr.shape):
+        raise ValueError(f"{label} shape must be [N, H, W, 3]")
+    return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
+def _infer_num_blocks(state: Mapping[str, Any]) -> int:
+    indexes: list[int] = []
+    for key in state:
+        parts = key.split(".")
+        if (
+            len(parts) > 5 and parts[:4] == ["backbone", "backward_1", "main", "2"]
+            and parts[-2:] == ["conv1", "weight"]
+        ):
+            try:
+                indexes.append(int(parts[4]))
+            except ValueError:
+                continue
+    return max(indexes) + 1 if indexes else 7
+
+
+def _chunk_plan(frame_count: int, height: int, width: int, device: str, total_vram_bytes: int | None) -> tuple[int, int]:
+    area = height * width
+    if area <= 256 * 256:
+        chunk = 16
+    elif area <= 384 * 384:
+        chunk = 8
+    elif area <= 512 * 512:
+        chunk = 4
+    elif area <= 768 * 768:
+        chunk = 2
+    else:
+        chunk = 1
+    if device.startswith("cuda") and total_vram_bytes is not None and total_vram_bytes < 8 * 1024**3:
+        if area > 256 * 256:
+            chunk = max(1, chunk // 2)
+    elif device == "cpu":
+        chunk = min(chunk, 8)
+    overlap = min(4, max(1, chunk // 4)) if frame_count > chunk and chunk > 1 else 0
+    return chunk, overlap
+
+
+class KiyoV4WorkerClient:
+    """In-process BasicVSR++ worker compatible with ``restore_manifest``."""
+
+    def __init__(
+        self,
+        weights_root: Any = None,
+        *,
+        weights_path: str | Path | None = None,
+        device: str = "cuda",
+        model_config: Mapping[str, Any] | None = None,
+        chunk_frames: int | None = None,
+        overlap_frames: int | None = None,
+    ) -> None:
+        self.weights_root = weights_root
+        self.weights_path = Path(weights_path) if weights_path is not None else None
+        self.device = str(device)
+        self.model_config = dict(model_config or {})
+        self.chunk_frames = chunk_frames
+        self.overlap_frames = overlap_frames
+
+    def check_availability(self) -> KiyoV4Availability:
+        if self.weights_path is not None:
+            try:
+                _, digest = _verify_weights(self.weights_path)
+                return KiyoV4Availability(True, str(self.weights_path.resolve()), sha256=digest)
+            except KiyoV4Error as exc:
+                return KiyoV4Availability(False, str(self.weights_path), "weights_unavailable", str(exc))
+        return check_kiyo_v4_availability(self.weights_root)
+
+    def restore(
+        self,
+        crops: Any,
+        *,
+        crops_shape: tuple[int, int, int, int] | None = None,
+        crops_dtype: str | None = None,
+        input_color_order: str = "RGB",
+        lead: Any = None,
+        lead_shape: tuple[int, int, int, int] | None = None,
+        lead_dtype: str | None = None,
+        lead_color_order: str | None = None,
+        output_color_order: str = "RGB",
+        strength: float = 1.0,
+        adapter_path: str | Path | None = None,
+        resident_blocks: int | None = None,
+        map_blocks: bool = False,
+        low_memory: bool = False,
+        timeout_seconds: float | None = None,
+        cancel_event: Any = None,
+        request_id: str | None = None,
+        **_: Any,
+    ) -> Any:
+        del resident_blocks, map_blocks, low_memory
+        from nirmal.engines.ltx_worker import LtxRestorationResult, LtxWorkerError, LtxWorkerErrorCode
+
+        started = time.monotonic()
+        req_id = request_id or uuid.uuid4().hex
+        try:
+            if adapter_path is not None:
+                raise ValueError("Kiyo v4 does not accept LoRA adapter paths")
+            if input_color_order not in ("RGB", "BGR") or output_color_order not in ("RGB", "BGR"):
+                raise ValueError("Color order must be RGB or BGR")
+            if not math.isfinite(float(strength)):
+                raise ValueError("strength must be finite")
+            if timeout_seconds is not None and (not math.isfinite(float(timeout_seconds)) or timeout_seconds <= 0):
+                raise ValueError("timeout_seconds must be finite and greater than zero")
+            if cancel_event is not None and cancel_event.is_set():
+                raise LtxWorkerError("Kiyo v4 restoration was cancelled before inference", code=LtxWorkerErrorCode.CANCELLED)
+            np = __import__("numpy")
+            crops_arr = _stack_from_input(np, crops, crops_shape, crops_dtype, "crops")
+            lead_arr = None
+            effective_lead_order = input_color_order if lead_color_order is None else lead_color_order
+            if lead is not None:
+                if effective_lead_order not in ("RGB", "BGR"):
+                    raise ValueError("lead_color_order must be RGB or BGR")
+                lead_arr = _stack_from_input(np, lead, lead_shape, lead_dtype, "lead")
+                if lead_arr.shape[1:] != crops_arr.shape[1:]:
+                    raise ValueError("lead spatial geometry must match crops")
+            path = self.weights_path or kiyo_v4_weights_path(self.weights_root)
+            if path is None:
+                raise KiyoV4Error("No Kiyo v4 weights root is configured.")
+            weight_bytes, weight_sha256 = _verify_weights(path)
+
+            import gc
+            import torch
+            from safetensors.torch import load_file
+
+            if self.device.startswith("cuda") and not torch.cuda.is_available():
+                raise KiyoV4Error("CUDA was requested but is unavailable in this worker interpreter.")
+            device = torch.device(self.device)
+            precision = torch.float16 if device.type == "cuda" else torch.float32
+            state = load_file(str(path), device="cpu")
+            config = dict(self.model_config)
+            config.setdefault("mid_channels", int(state["feat_extract.0.weight"].shape[0]))
+            config.setdefault("num_blocks", _infer_num_blocks(state))
+            config.setdefault("is_low_res_input", False)
+            model = BasicVSRPlusPlusNet(**config)
+            model.load_state_dict(state, strict=True)
+            model = model.to(device=device, dtype=precision).eval()
+            del state
+
+            original = crops_arr if input_color_order == "RGB" else crops_arr[..., ::-1]
+            if lead_arr is not None:
+                lead_rgb = lead_arr if effective_lead_order == "RGB" else lead_arr[..., ::-1]
+                original = np.concatenate((lead_rgb, original), axis=0)
+            original = np.ascontiguousarray(original, dtype=np.uint8)
+            lead_count = 0 if lead_arr is None else int(lead_arr.shape[0])
+
+            _, src_h, src_w, _ = original.shape
+            padded_h = max(256, ((src_h + 3) // 4) * 4)
+            padded_w = max(256, ((src_w + 3) // 4) * 4)
+            pad_h, pad_w = padded_h - src_h, padded_w - src_w
+            if pad_h or pad_w:
+                pad_mode = "reflect" if src_h > 1 and src_w > 1 else "edge"
+                model_rgb = np.pad(original, ((0, 0), (0, pad_h), (0, pad_w), (0, 0)), mode=pad_mode)
+            else:
+                model_rgb = original
+            model_bgr = np.ascontiguousarray(model_rgb[..., ::-1])
+
+            total_vram_bytes = None
+            if device.type == "cuda":
+                total_vram_bytes = int(torch.cuda.get_device_properties(device).total_memory)
+            chunk_frames, overlap = _chunk_plan(len(model_bgr), padded_h, padded_w, str(device), total_vram_bytes)
+            if self.chunk_frames is not None:
+                chunk_frames = max(1, min(16, int(self.chunk_frames)))
+            if self.overlap_frames is not None:
+                overlap = max(0, min(chunk_frames - 1, int(self.overlap_frames)))
+            stride = max(1, chunk_frames - overlap)
+            starts = [0]
+            while starts[-1] + chunk_frames < len(model_bgr):
+                starts.append(starts[-1] + stride)
+
+            accumulated = np.zeros(model_bgr.shape, dtype=np.float32)
+            weights = np.zeros((len(model_bgr), 1, 1, 1), dtype=np.float32)
+            for index, start in enumerate(starts):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise LtxWorkerError("Kiyo v4 restoration was cancelled", code=LtxWorkerErrorCode.CANCELLED)
+                if timeout_seconds is not None and time.monotonic() - started > timeout_seconds:
+                    raise LtxWorkerError("Kiyo v4 restoration timed out", code=LtxWorkerErrorCode.TIMEOUT)
+                end = min(len(model_bgr), start + chunk_frames)
+                chunk = np.ascontiguousarray(model_bgr[start:end])
+                tensor = torch.from_numpy(chunk).to(device=device, dtype=precision)
+                tensor = tensor.permute(0, 3, 1, 2).unsqueeze(0).div_(255.0).contiguous()
+                with torch.inference_mode():
+                    restored_tensor = model(tensor)
+                if tuple(restored_tensor.shape) != (1, end - start, 3, padded_h, padded_w):
+                    raise KiyoV4Error(f"BasicVSR++ returned unexpected shape {tuple(restored_tensor.shape)}")
+                restored_chunk = (
+                    restored_tensor[0].float().clamp(0.0, 1.0).permute(0, 2, 3, 1).cpu().numpy() * 255.0
+                )
+                source_chunk = chunk.astype(np.float32)
+                restored_chunk = source_chunk + (restored_chunk - source_chunk) * float(strength)
+                restored_chunk = np.clip(restored_chunk, 0.0, 255.0)
+                chunk_weights = np.ones((end - start,), dtype=np.float32)
+                if start > 0 and overlap > 0:
+                    count = min(overlap, len(chunk_weights))
+                    chunk_weights[:count] = np.linspace(0.05, 1.0, count, dtype=np.float32)
+                if end < len(model_bgr) and overlap > 0:
+                    count = min(overlap, len(chunk_weights))
+                    chunk_weights[-count:] = np.minimum(
+                        chunk_weights[-count:], np.linspace(1.0, 0.05, count, dtype=np.float32)
+                    )
+                accumulated[start:end] += restored_chunk * chunk_weights[:, None, None, None]
+                weights[start:end] += chunk_weights[:, None, None, None]
+                del tensor, restored_tensor, restored_chunk, source_chunk, chunk
+
+            restored_bgr = np.clip(accumulated / np.maximum(weights, 1e-6), 0.0, 255.0).round().astype(np.uint8)
+            restored_rgb = np.ascontiguousarray(restored_bgr[lead_count:, :src_h, :src_w, ::-1])
+            if output_color_order == "BGR":
+                restored_rgb = np.ascontiguousarray(restored_rgb[..., ::-1])
+            output_bytes = restored_rgb.tobytes()
+            runtime = {
+                "engine": "kiyo-v4-basicvsrpp-native",
+                "device": str(device),
+                "precision": "float16" if precision == torch.float16 else "float32",
+                "checkpoint_bytes": weight_bytes,
+                "checkpoint_sha256": weight_sha256,
+                "input_color_order": input_color_order,
+                "output_color_order": output_color_order,
+                "chunk_frames": chunk_frames,
+                "overlap_frames": overlap,
+                "elapsed_seconds": round(time.monotonic() - started, 6),
+            }
+            return LtxRestorationResult(
+                request_id=req_id,
+                data=output_bytes,
+                shape=tuple(int(dim) for dim in restored_rgb.shape),
+                dtype="uint8",
+                color_order=output_color_order,
+                sha256=hashlib.sha256(output_bytes).hexdigest(),
+                runtime=runtime,
+            )
+        except LtxWorkerError:
+            raise
+        except KiyoV4Error as exc:
+            raise LtxWorkerError(str(exc), code=LtxWorkerErrorCode.WEIGHTS_UNAVAILABLE) from exc
+        except ValueError as exc:
+            raise LtxWorkerError(str(exc), code=LtxWorkerErrorCode.INVALID_REQUEST) from exc
+        except Exception as exc:
+            raise LtxWorkerError(
+                f"Kiyo v4 restoration failed ({type(exc).__name__}): {exc}",
+                code=LtxWorkerErrorCode.INFERENCE_FAILED,
+            ) from exc
+        finally:
+            try:
+                if "model" in locals():
+                    del model
+                if "state" in locals():
+                    del state
+            finally:
+                if "torch" in locals() and torch.cuda.is_available():
+                    gc.collect()
+                    torch.cuda.empty_cache()

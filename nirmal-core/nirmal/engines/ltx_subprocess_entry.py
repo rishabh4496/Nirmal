@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import multiprocessing
 import os
 import platform
 import sys
@@ -187,6 +188,291 @@ def _resolve_weights_dir(weights_root: Path, version: str) -> Path:
     return weights_root
 
 
+class _StandaloneLtxWeights:
+    """Read-only Kiyo LTX v1.x layout helpers for the standalone LTX packages."""
+
+    @staticmethod
+    def ltx_paths(weights_dir: Path, version: str) -> tuple[Path, Path, Path]:
+        shared_rel = Path("shared") / "ltx-2.5-22b-distilled"
+        roots = (weights_dir, weights_dir.parent)
+        shared = next((root / shared_rel for root in roots if (root / shared_rel).is_dir()), weights_dir / shared_rel)
+        return (
+            shared / "ltx-transformer.safetensors",
+            shared / "ltx-vae.safetensors",
+            shared / "ltx-prompt.safetensors",
+        )
+
+    @staticmethod
+    def has_adapter(version: str) -> bool:
+        return version in _SUPPORTED_VERSIONS
+
+    @staticmethod
+    def lora_path(weights_dir: Path, version: str) -> Path:
+        return weights_dir / f"{version}-lora.safetensors"
+
+
+def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, Any, str | None]:
+    """Resolve the pinned Lightricks runtime without importing Kukkiri."""
+    try:
+        import torch
+        from ltx_core.components.diffusion_steps import EulerDiffusionStep
+        from ltx_core.components.noisers import GaussianNoiser
+        from ltx_core.components.patchifiers import VideoLatentPatchifier
+        from ltx_core.conditioning.types.latent_cond import VideoConditionByLatentIndex
+        from ltx_core.conditioning.types.reference_video_cond import VideoConditionByReferenceLatent
+        from ltx_core.model.transformer import LTXVideoOnlyModelConfigurator
+        from ltx_core.model.transformer.model import X0Model
+        from ltx_core.tools import VideoLatentTools
+        from ltx_core.types import SpatioTemporalScaleFactors, VideoLatentShape, VideoPixelShape
+        from ltx_pipelines.utils.blocks import ImageConditioner, VideoDecoder
+        from ltx_pipelines.utils.blocks.diffusion_stage import _build_state
+        from ltx_pipelines.utils.denoisers import SimpleDenoiser
+        from ltx_pipelines.utils.helpers import create_initial_video_latent
+        from ltx_pipelines.utils.samplers import _step_state
+        from ltx_pipelines.utils.types import ModalitySpec
+    except ImportError as exc:
+        raise _WorkerFailure(
+            "runtime_unavailable",
+            "kukkiri.ltx is unavailable and the standalone ltx-core runtime could not be imported "
+            f"(Kukkiri: {kukkiri_error}; standalone: {exc})",
+            exit_code=3,
+        ) from exc
+
+    class StandaloneInt8Linear(torch.nn.Module):
+        """LTX int8 linear layer used by the pinned distilled transformer."""
+
+        ROWS = 16384
+
+        def __init__(self, in_features: int, out_features: int, bias: bool) -> None:
+            super().__init__()
+            self.in_features, self.out_features = in_features, out_features
+            self.register_buffer("weight", torch.empty(out_features, in_features, dtype=torch.int8))
+            self.register_buffer("weight_scale", torch.empty(out_features, dtype=torch.float32))
+            self.bias = torch.nn.Parameter(torch.empty(out_features, dtype=torch.bfloat16), False) if bias else None
+
+        def forward(self, x: Any) -> Any:
+            rows = x.reshape(-1, x.shape[-1])
+            if rows.shape[0] > self.ROWS:
+                y = torch.cat([self.forward(part) for part in rows.split(self.ROWS)])
+                return y.reshape(*x.shape[:-1], self.out_features)
+            if rows.shape[0] <= 16:
+                y = rows.float() @ (self.weight.float() * self.weight_scale[:, None]).t()
+            else:
+                scale = rows.abs().amax(-1, keepdim=True).float().clamp_min(1e-8) / 127.0
+                quantized = (rows.float() / scale).round().clamp(-127, 127).to(torch.int8)
+                y = torch._int_mm(quantized, self.weight.t()).float() * scale * self.weight_scale
+            y = y.to(x.dtype)
+            if self.bias is not None:
+                y = y + self.bias
+            return y.reshape(*x.shape[:-1], self.out_features)
+
+    def load_transformer(path: Path, device: Any, resident_blocks: int | None, adapter: Path | None, strength: float) -> Any:
+        from safetensors import safe_open
+        from safetensors.torch import load_file
+
+        with safe_open(str(path), framework="pt", device="cpu") as handle:
+            metadata = handle.metadata() or {}
+        raw_config = metadata.get("config")
+        if not isinstance(raw_config, str):
+            raise _WorkerFailure("weights_unavailable", "The standalone LTX transformer has no model config metadata", 4)
+        try:
+            config = json.loads(raw_config)
+        except json.JSONDecodeError as exc:
+            raise _WorkerFailure("weights_unavailable", "The standalone LTX transformer config metadata is invalid", 4) from exc
+        with torch.device("meta"):
+            model = LTXVideoOnlyModelConfigurator.from_metadata({"config": config})
+        state = {key.removeprefix("model.diffusion_model."): value for key, value in load_file(str(path), device="cpu").items()}
+        for name, module in list(model.named_modules()):
+            if not isinstance(module, torch.nn.Linear) or f"{name}.weight_scale" not in state:
+                continue
+            parent_name, _, child_name = name.rpartition(".")
+            with torch.device("meta"):
+                replacement = StandaloneInt8Linear(
+                    module.in_features, module.out_features, module.bias is not None
+                )
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(parent, child_name, replacement)
+
+        if adapter is not None:
+            if not adapter.is_file():
+                raise _WorkerFailure("weights_unavailable", f"Configured LTX adapter file does not exist: {adapter}", 4)
+            adapter_state = load_file(str(adapter), device="cpu")
+            applied = 0
+            for a_key, a in adapter_state.items():
+                if not a_key.endswith(".lora_A.weight"):
+                    continue
+                layer_name = a_key.removeprefix("diffusion_model.").removesuffix(".lora_A.weight")
+                b_key = a_key.replace("lora_A", "lora_B")
+                weight_key = f"{layer_name}.weight"
+                scale_key = f"{layer_name}.weight_scale"
+                if b_key not in adapter_state or weight_key not in state:
+                    raise _WorkerFailure("weights_unavailable", f"LTX adapter does not fit this model ({layer_name})", 4)
+                delta = adapter_state[b_key].float() @ a.float() * float(strength)
+                if scale_key in state:
+                    full = state[weight_key].float() * state[scale_key][:, None] + delta
+                    row_scale = full.abs().amax(1).clamp_min(1e-12) / 127.0
+                    state[weight_key] = (full / row_scale[:, None]).round().clamp(-127, 127).to(torch.int8)
+                    state[scale_key] = row_scale
+                else:
+                    state[weight_key] = (state[weight_key].float() + delta).to(state[weight_key].dtype)
+                applied += 1
+            del adapter_state
+            if not applied:
+                raise _WorkerFailure("weights_unavailable", "The configured LTX adapter has no compatible LoRA tensors", 4)
+
+        try:
+            model.load_state_dict(state, strict=True, assign=True)
+        except RuntimeError as exc:
+            raise _WorkerFailure("weights_unavailable", f"Standalone LTX transformer state dict mismatch: {exc}", 4) from exc
+        del state
+        wrapped = X0Model(model).eval()
+        for tensor in list(wrapped.parameters()) + list(wrapped.buffers()):
+            if tensor.is_meta:
+                raise _WorkerFailure("weights_unavailable", "Standalone LTX transformer has uninitialized meta tensors", 4)
+
+        blocks = wrapped.velocity_model.transformer_blocks
+        keep = len(blocks) if resident_blocks is None else max(0, min(len(blocks), int(resident_blocks)))
+        streamed_ids: set[int] = set()
+        if device.type == "cuda":
+            for index, block in enumerate(blocks):
+                if index < keep:
+                    block.to(device)
+                    continue
+                parked = []
+                for tensor in list(block.parameters()) + list(block.buffers()):
+                    cpu_tensor = tensor.data.to("cpu")
+                    tensor.data = cpu_tensor
+                    parked.append((tensor, cpu_tensor))
+                    streamed_ids.add(id(tensor))
+
+                def load_block(_module: Any, _args: Any, parked_tensors: Any = parked) -> None:
+                    for tensor, cpu_tensor in parked_tensors:
+                        tensor.data = cpu_tensor.to(device, non_blocking=True)
+
+                def unload_block(_module: Any, _args: Any, _result: Any, parked_tensors: Any = parked) -> None:
+                    for tensor, cpu_tensor in parked_tensors:
+                        tensor.data = cpu_tensor
+
+                block.register_forward_pre_hook(load_block)
+                block.register_forward_hook(unload_block)
+            for tensor in list(wrapped.parameters()) + list(wrapped.buffers()):
+                if id(tensor) not in streamed_ids and tensor.device.type != "cuda":
+                    tensor.data = tensor.data.to(device)
+        else:
+            wrapped.to(device)
+        return wrapped
+
+    class StandaloneLtxRestorer:
+        def __init__(
+            self,
+            weights_dir: Path,
+            device: str = "cuda",
+            compile: bool = False,
+            resident_blocks: int | None = None,
+            strength: float = 1.0,
+            adapter: Path | None = None,
+            map_blocks: bool = False,
+            version: str | None = None,
+            low_memory: bool = False,
+        ) -> None:
+            del compile, map_blocks, low_memory
+            from ltx_core.model.video_vae.memory_efficient_decode import disable_memory_efficient_decode
+
+            if version not in _SUPPORTED_VERSIONS:
+                raise _WorkerFailure("invalid_request", f"Unsupported standalone LTX version: {version!r}")
+            transformer_path, vae_path, prompt_path = _StandaloneLtxWeights.ltx_paths(weights_dir, version)
+            self.device = torch.device(device)
+            self.dtype = torch.bfloat16
+            older = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] < 8
+            self.vae_dtype = torch.float16 if older else self.dtype
+            self.context = load_file(str(prompt_path), device="cpu")["video_encoding"].to(self.device, self.dtype)
+            resolved_adapter = adapter or _StandaloneLtxWeights.lora_path(weights_dir, version)
+            self.model = load_transformer(
+                transformer_path,
+                self.device,
+                resident_blocks,
+                resolved_adapter if resolved_adapter.is_file() else None,
+                strength,
+            )
+            self.encoder = ImageConditioner(str(vae_path), self.vae_dtype, self.device)._encoder_builder.build(
+                device=self.device, dtype=self.vae_dtype
+            ).eval()
+            decoder = VideoDecoder(str(vae_path), self.vae_dtype, self.device)._prepared_builder().build(
+                device=self.device, dtype=self.vae_dtype
+            )
+            self.decoder = disable_memory_efficient_decode(decoder.eval())
+
+        def restore_canvas(self, crops: Any, lead: Any = None) -> Any:
+            from ltx_core.components.diffusion_steps import EulerDiffusionStep
+            from ltx_core.components.noisers import GaussianNoiser
+            from ltx_core.components.patchifiers import VideoLatentPatchifier
+            from ltx_core.conditioning.types.latent_cond import VideoConditionByLatentIndex
+            from ltx_core.conditioning.types.reference_video_cond import VideoConditionByReferenceLatent
+            from ltx_core.tools import VideoLatentTools
+            from ltx_core.types import SpatioTemporalScaleFactors, VideoLatentShape, VideoPixelShape
+            from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
+            from ltx_pipelines.utils.blocks.diffusion_stage import _build_state
+            from ltx_pipelines.utils.denoisers import SimpleDenoiser
+            from ltx_pipelines.utils.helpers import create_initial_video_latent
+            from ltx_pipelines.utils.samplers import _step_state
+            from ltx_pipelines.utils.types import ModalitySpec
+
+            x = torch.from_numpy(np.ascontiguousarray(crops)).to(self.device).flip(-1)
+            n, height, width = x.shape[:3]
+            padded_frames = 8 * -(-(n - 1) // 8) + 1
+            if padded_frames > n:
+                x = torch.cat([x, x[-1:].expand(padded_frames - n, -1, -1, -1)])
+            video = (x.float() / 127.5 - 1.0).to(self.vae_dtype).permute(3, 0, 1, 2)[None]
+            del x
+            tiles = None
+            if padded_frames > 41:
+                tiles = TileSizeConfig(frames=DimensionSizeConfig(tile_size=40, overlap=16))
+            ref = (self.encoder(video) if tiles is None else self.encoder.tiled_encode(video, tiles)).to(self.dtype)
+            conditionings = [VideoConditionByReferenceLatent(ref)]
+            if lead is not None:
+                lead_tensor = torch.from_numpy(np.ascontiguousarray(lead)).to(self.device).flip(-1)
+                lead_video = (lead_tensor.permute(3, 0, 1, 2)[None].float() / 127.5 - 1.0).to(self.vae_dtype)
+                conditionings.insert(0, VideoConditionByLatentIndex(self.encoder(lead_video).to(self.dtype), 0.85, 0))
+                del lead_tensor, lead_video
+            del video
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+                torch.cuda.empty_cache()
+            scale_factors = SpatioTemporalScaleFactors.default()
+            latent = create_initial_video_latent(
+                pixel_shape=VideoPixelShape(batch=1, frames=padded_frames, height=height, width=width, fps=30.0),
+                device=self.device,
+                dtype=self.dtype,
+                scale_factors=scale_factors,
+            )
+            spec = ModalitySpec(latent=latent, conditioning_fps=30.0, context=self.context, conditionings=conditionings)
+            tools = VideoLatentTools(
+                VideoLatentPatchifier(patch_size=1), VideoLatentShape.from_torch_shape(latent.shape),
+                30.0, scale_factors=scale_factors,
+            )
+            generator = torch.Generator(device=self.device).manual_seed(42)
+            state = _build_state(spec, tools, GaussianNoiser(generator=generator), self.dtype, self.device)
+            sigmas = torch.tensor((1.0, 0.725, 0.0), device=self.device)
+            with torch.inference_mode():
+                for step in range(len(sigmas) - 1):
+                    result, _ = SimpleDenoiser()(self.model, state, None, sigmas, step, self.context, None)
+                    state = _step_state(state, result.denoised, EulerDiffusionStep(), sigmas, step)
+                latent_out = tools.unpatchify(tools.clear_conditioning(state)).latent
+                decoded = []
+                for frame_batch in self.decoder.decode_video(latent_out.to(self.vae_dtype), tiles, generator):
+                    remaining = n - sum(len(part) for part in decoded)
+                    decoded.append(frame_batch[:remaining].float().clamp(0, 1))
+                    if sum(len(part) for part in decoded) >= n:
+                        break
+            out = torch.cat(decoded, dim=0)
+            out = (out * 255.0 + 0.5).to(torch.uint8).flip(-1).cpu().numpy()
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            return out[:n]
+
+    return np, StandaloneLtxRestorer, _StandaloneLtxWeights, None
+
+
 def _import_runtime() -> tuple[Any, Any, Any, str | None]:
     try:
         import numpy as np
@@ -202,11 +488,7 @@ def _import_runtime() -> tuple[Any, Any, Any, str | None]:
         from kukkiri import weights as kukkiri_weights
         from kukkiri.ltx import LtxRestorer
     except ImportError as exc:
-        raise _WorkerFailure(
-            "runtime_unavailable",
-            f"kukkiri.ltx.LtxRestorer is unavailable in the configured worker interpreter: {exc}",
-            exit_code=3,
-        ) from exc
+        return _standalone_runtime(np, exc)
 
     if not callable(LtxRestorer) or not hasattr(LtxRestorer, "restore_canvas"):
         raise _WorkerFailure(
@@ -325,6 +607,8 @@ def _run_request(request_path: Path) -> int:
         # Import actual Kukkiri LTX runtime; fail as unavailable if absent.
         np, LtxRestorer, kukkiri_weights, kukkiri_version = _import_runtime()
         runtime["kukkiri_version"] = kukkiri_version
+        if LtxRestorer.__name__ == "StandaloneLtxRestorer":
+            runtime["runtime_backend"] = "standalone-ltx-core"
 
         _check_weights_read_only(kukkiri_weights, weights_dir, weights_version, adapter_path)
 
@@ -506,4 +790,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     raise SystemExit(main())
