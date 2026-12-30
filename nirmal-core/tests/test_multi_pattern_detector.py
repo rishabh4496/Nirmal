@@ -122,6 +122,12 @@ def test_clean_sharp_textured_frame_has_no_mosaic_or_blur_false_positives() -> N
     assert detect_localized_blur(image) == []
 
 
+def test_scanner_can_force_cpu_pattern_detection() -> None:
+    scanner = MultiPatternScanner(use_gpu=False)
+
+    assert scanner.use_gpu is False
+
+
 def test_face_geometry_router_classifies_small_upper_portrait_mosaic() -> None:
     target = (480, 120, 546, 177)
     image = _pixelate_region(_lattice_texture(), target, 33, 19)

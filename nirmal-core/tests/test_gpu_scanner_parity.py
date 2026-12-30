@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy.ndimage import gaussian_filter
+
+from nirmal.scanner.multi_pattern import (
+    MultiPatternScanner,
+    YuNetFaceRouter,
+    detect_localized_blur,
+    detect_mosaic_blocks,
+)
+from nirmal.scanner.types import Box
+
+
+def _gpu_kernels():
+    module_name = "nirmal.scanner.gpu_kernels"
+    assert importlib.util.find_spec(module_name) is not None, "GPU scanner kernels are missing"
+    return importlib.import_module(module_name)
+
+
+def _texture(height: int, width: int, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    fine = rng.normal(0.0, 25.0, (height, width, 1))
+    coarse = gaussian_filter(rng.normal(0.0, 42.0, (height, width, 3)), sigma=(4.0, 4.0, 0.0))
+    return np.asarray(np.clip(128.0 + fine + coarse, 0, 255), dtype=np.uint8)
+
+
+def _lattice_texture(height: int, width: int, seed: int = 4) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[:height, :width]
+    image = np.empty((height, width, 3), dtype=np.float32)
+    for channel, phase in enumerate((0.1, 1.2, 2.4)):
+        image[..., channel] = (
+            125.0
+            + 62.0 * np.sin(xx / 24.0 + phase)
+            + 55.0 * np.cos(yy / 17.0 + phase)
+            + 21.0 * np.sin((xx + yy) / 9.0 + phase)
+            + rng.normal(0.0, 12.0, (height, width))
+        )
+    return np.asarray(np.clip(image, 0, 255), dtype=np.uint8)
+
+
+def _pixelate_region(image: np.ndarray, box: tuple[int, int, int, int], block_w: int, block_h: int) -> np.ndarray:
+    output = image.copy()
+    x0, y0, x1, y1 = box
+    crop = output[y0:y1, x0:x1]
+    small_h = max(1, round(crop.shape[0] / block_h))
+    small_w = max(1, round(crop.shape[1] / block_w))
+    ys = np.minimum(np.arange(crop.shape[0]) * small_h // crop.shape[0], small_h - 1)
+    xs = np.minimum(np.arange(crop.shape[1]) * small_w // crop.shape[1], small_w - 1)
+    reduced = np.empty((small_h, small_w, 3), dtype=np.float32)
+    for row in range(small_h):
+        for col in range(small_w):
+            reduced[row, col] = crop[(ys == row)[:, None] & (xs == col)[None, :]].mean(axis=0)
+    output[y0:y1, x0:x1] = np.asarray(reduced[ys[:, None], xs[None, :]], dtype=np.uint8)
+    return output
+
+
+def _iou(left: Box, right: Box) -> float:
+    x0, y0 = max(left.x0, right.x0), max(left.y0, right.y0)
+    x1, y1 = min(left.x1, right.x1), min(left.y1, right.y1)
+    intersection = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    union = left.area + right.area - intersection
+    return intersection / union if union else 0.0
+
+
+def _assert_candidate_parity(reference, accelerated) -> None:
+    assert reference
+    assert accelerated
+    assert max(_iou(left.box, right.box) for left in reference for right in accelerated) >= 0.85
+
+
+@pytest.mark.skipif(not importlib.util.find_spec("torch"), reason="PyTorch is not installed")
+def test_cuda_mosaic_parity_for_rectangular_and_fine_grids() -> None:
+    gpu = _gpu_kernels()
+    if not gpu.gpu_scanner_available():
+        pytest.skip("CUDA scanner is unavailable")
+
+    for target, block_w, block_h in (
+        ((96, 72, 195, 129), 33, 19),
+        ((80, 80, 208, 208), 8, 8),
+    ):
+        image = _pixelate_region(_lattice_texture(256, 320), target, block_w, block_h)
+        reference = detect_mosaic_blocks(image, min_area_percent=0.25)
+        accelerated = gpu.detect_mosaic_blocks_gpu(image, min_area_percent=0.25)
+        _assert_candidate_parity(reference, accelerated)
+
+
+def test_cuda_localized_blur_parity_for_sigma_18() -> None:
+    gpu = _gpu_kernels()
+    if not gpu.gpu_scanner_available():
+        pytest.skip("CUDA scanner is unavailable")
+    image = _texture(384, 512, seed=97)
+    target = (160, 104, 352, 280)
+    image[target[1]:target[3], target[0]:target[2]] = np.asarray(
+        gaussian_filter(image[target[1]:target[3], target[0]:target[2]].astype(np.float32), sigma=(18, 18, 0)),
+        dtype=np.uint8,
+    )
+
+    _assert_candidate_parity(
+        detect_localized_blur(image, min_area_percent=1.0),
+        gpu.detect_localized_blur_gpu(image, min_area_percent=1.0),
+    )
+
+
+def test_cuda_clean_frame_has_no_mosaic_or_blur_false_positives() -> None:
+    gpu = _gpu_kernels()
+    if not gpu.gpu_scanner_available():
+        pytest.skip("CUDA scanner is unavailable")
+    image = _texture(384, 512, seed=71)
+
+    assert detect_mosaic_blocks(image) == []
+    assert detect_localized_blur(image) == []
+    assert gpu.detect_mosaic_blocks_gpu(image) == []
+    assert gpu.detect_localized_blur_gpu(image) == []
+
+
+def test_cuda_pattern_kernels_are_dramatically_faster_at_720p(capsys) -> None:
+    import torch
+
+    gpu = _gpu_kernels()
+    if not gpu.gpu_scanner_available():
+        pytest.skip("CUDA scanner is unavailable")
+    image = _pixelate_region(_lattice_texture(720, 1280, seed=19), (420, 180, 816, 408), 33, 19)
+
+    start = time.perf_counter()
+    detect_mosaic_blocks(image, min_area_percent=0.25)
+    detect_localized_blur(image, min_area_percent=1.0)
+    cpu_ms = (time.perf_counter() - start) * 1000.0
+    gpu.detect_mosaic_blocks_gpu(image, min_area_percent=0.25)
+    gpu.detect_localized_blur_gpu(image, min_area_percent=1.0)
+    torch.cuda.synchronize()
+    timings = []
+    for _ in range(2):
+        start = time.perf_counter()
+        gpu.detect_mosaic_blocks_gpu(image, min_area_percent=0.25)
+        gpu.detect_localized_blur_gpu(image, min_area_percent=1.0)
+        torch.cuda.synchronize()
+        timings.append((time.perf_counter() - start) * 1000.0)
+    gpu_ms = min(timings)
+    print(f"720p detector CPU={cpu_ms:.2f} ms/frame GPU={gpu_ms:.2f} ms/frame speedup={cpu_ms / gpu_ms:.1f}x")
+    assert cpu_ms / gpu_ms >= 4.0
+
+
+def test_cuda_scanner_memory_delta_stays_below_600_mb() -> None:
+    import torch
+
+    gpu = _gpu_kernels()
+    if not gpu.gpu_scanner_available():
+        pytest.skip("CUDA scanner is unavailable")
+    image = _pixelate_region(_lattice_texture(720, 1280, seed=19), (420, 180, 816, 408), 33, 19)
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    gpu.detect_mosaic_blocks_gpu(image, min_area_percent=0.25)
+    gpu.detect_localized_blur_gpu(image, min_area_percent=1.0)
+    torch.cuda.synchronize()
+    peak_delta = torch.cuda.max_memory_allocated() - baseline
+    assert peak_delta < 600 * 1024 * 1024
+    assert peak_delta < 400 * 1024 * 1024
+    del gpu
+    torch.cuda.empty_cache()
+
+
+def test_yunet_prefers_cuda_execution_provider_when_available() -> None:
+    import onnxruntime as ort
+
+    model = Path(r"F:\Nirmal\nirmal-core\models\restoration\specialists\face_detection_yunet_2023mar.onnx")
+    router = YuNetFaceRouter(model, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+    assert router.available
+    assert router._session.get_providers()[0] == "CUDAExecutionProvider"
+    assert "CUDAExecutionProvider" in ort.get_available_providers()
+
+
+def test_yunet_retries_real_session_with_cpu_after_cuda_initialization_failure(monkeypatch) -> None:
+    import onnxruntime as ort
+
+    model = Path(r"F:\Nirmal\nirmal-core\models\restoration\specialists\face_detection_yunet_2023mar.onnx")
+    real_session = ort.InferenceSession
+    requested = []
+
+    def session_with_cuda_failure(path, providers):
+        requested.append(tuple(providers))
+        if providers[0] == "CUDAExecutionProvider":
+            raise RuntimeError("injected CUDA provider initialization failure")
+        return real_session(path, providers=["CPUExecutionProvider"])
+
+    monkeypatch.setattr(ort, "InferenceSession", session_with_cuda_failure)
+    router = YuNetFaceRouter(model, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+
+    assert requested == [("CUDAExecutionProvider", "CPUExecutionProvider"), ("CPUExecutionProvider",)]
+    assert router.available
+    assert router._session.get_providers() == ["CPUExecutionProvider"]
+
+
+def test_yunet_can_be_forced_to_cpu_provider() -> None:
+    model = Path(r"F:\Nirmal\nirmal-core\models\restoration\specialists\face_detection_yunet_2023mar.onnx")
+    router = YuNetFaceRouter(model, providers=["CPUExecutionProvider"])
+
+    assert router.available
+    assert router.providers == ("CPUExecutionProvider",)
+
+
+def test_scan_video_cuda_hwaccel_keeps_software_fallback_and_frame_count(tmp_path, monkeypatch) -> None:
+    import av
+
+    source = tmp_path / "hwaccel-fallback.mp4"
+    with av.open(str(source), mode="w") as output:
+        stream = output.add_stream("mpeg4", rate=24)
+        stream.codec_context.width = 64
+        stream.codec_context.height = 48
+        stream.codec_context.pix_fmt = "yuv420p"
+        for value in (32, 80, 128, 176):
+            frame = av.VideoFrame.from_ndarray(np.full((48, 64, 3), value, dtype=np.uint8), format="rgb24")
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+
+    scanner = MultiPatternScanner(use_gpu=False)
+    monkeypatch.setattr(scanner, "detect", lambda *_args, **_kwargs: ())
+    result = scanner.scan_video(source, use_hwaccel=True)
+
+    assert result.frame_count == 4
+    assert result.regions == {}
+
+
+def test_multi_pattern_scanner_auto_selects_cuda_or_can_force_cpu() -> None:
+    gpu = _gpu_kernels()
+    assert MultiPatternScanner(use_gpu=False).use_gpu is False
+    assert MultiPatternScanner(use_gpu=True).use_gpu is gpu.gpu_scanner_available()
+    assert MultiPatternScanner().use_gpu is gpu.gpu_scanner_available()

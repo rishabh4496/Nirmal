@@ -499,9 +499,15 @@ def _nms(boxes: list[Box], scores: list[float], threshold: float = 0.35) -> list
 
 
 class YuNetFaceRouter:
-    """CPU-only YuNet face proposals with a small-box head geometry fallback."""
+    """YuNet face proposals with provider fallback and a small-box geometry fallback."""
 
-    def __init__(self, model_path: str | Path | None = None, *, score_threshold: float = 0.25) -> None:
+    def __init__(
+        self,
+        model_path: str | Path | None = None,
+        *,
+        score_threshold: float = 0.25,
+        providers: Sequence[str] | None = None,
+    ) -> None:
         if not math.isfinite(score_threshold) or not 0.0 <= score_threshold <= 1.0:
             raise ValueError("score_threshold must be in [0, 1]")
         self.score_threshold = score_threshold
@@ -510,11 +516,47 @@ class YuNetFaceRouter:
         self._input_name: str | None = None
         self._input_shape: tuple[Any, ...] = ()
         self._load_error: str | None = None
+        self.providers = tuple(providers) if providers is not None else ()
         try:
             if self.model_path.is_file():
                 import onnxruntime as ort
 
-                self._session = ort.InferenceSession(os.fspath(self.model_path), providers=["CPUExecutionProvider"])
+                if providers is None:
+                    available = ort.get_available_providers()
+                    requested = (
+                        ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                        if "CUDAExecutionProvider" in available
+                        else ["CPUExecutionProvider"]
+                    )
+                else:
+                    requested = list(providers)
+                    if not requested or any(not isinstance(item, str) or not item for item in requested):
+                        raise ValueError("providers must contain one or more provider names")
+                    if "CPUExecutionProvider" not in requested:
+                        requested.append("CPUExecutionProvider")
+                if "CUDAExecutionProvider" in requested:
+                    try:
+                        import torch  # noqa: F401 -- loads CUDA DLLs before ONNX Runtime provider creation
+
+                        preload_dlls = getattr(ort, "preload_dlls", None)
+                        if callable(preload_dlls):
+                            preload_dlls()
+                    except Exception:
+                        pass
+                try:
+                    self._session = ort.InferenceSession(os.fspath(self.model_path), providers=requested)
+                    active = tuple(self._session.get_providers())
+                    if "CUDAExecutionProvider" in requested and "CUDAExecutionProvider" not in active:
+                        self._session = ort.InferenceSession(
+                            os.fspath(self.model_path), providers=["CPUExecutionProvider"]
+                        )
+                except Exception:
+                    if "CUDAExecutionProvider" not in requested:
+                        raise
+                    self._session = ort.InferenceSession(
+                        os.fspath(self.model_path), providers=["CPUExecutionProvider"]
+                    )
+                self.providers = tuple(self._session.get_providers())
                 input_meta = self._session.get_inputs()[0]
                 self._input_name = input_meta.name
                 self._input_shape = tuple(input_meta.shape)
@@ -982,6 +1024,7 @@ class MultiPatternScanner:
         blur_min_area_percent: float = 1.0,
         hysteresis_frames: int = 2,
         match_iou: float = 0.12,
+        use_gpu: bool | None = None,
     ) -> None:
         if hysteresis_frames < 0:
             raise ValueError("hysteresis_frames must be non-negative")
@@ -993,6 +1036,9 @@ class MultiPatternScanner:
         self.blur_min_area_percent = blur_min_area_percent
         self.hysteresis_frames = hysteresis_frames
         self.match_iou = match_iou
+        from .gpu_kernels import gpu_scanner_available
+
+        self.use_gpu = gpu_scanner_available() if use_gpu is None else bool(use_gpu and gpu_scanner_available())
         self._tracks: list[_Track] = []
         self._last_frame: int | None = None
 
@@ -1045,10 +1091,22 @@ class MultiPatternScanner:
             result = self.rfdetr_detector.detect(frame_index, image, threshold=threshold)
             raw.extend(result or ())
 
-        mosaic_candidates = detect_mosaic_blocks(
-            image,
-            min_area_percent=self.mosaic_min_area_percent,
-        )
+        if self.use_gpu:
+            from .gpu_kernels import detect_mosaic_blocks_gpu
+
+            try:
+                mosaic_candidates = detect_mosaic_blocks_gpu(
+                    image,
+                    min_area_percent=self.mosaic_min_area_percent,
+                )
+            except Exception:
+                self.use_gpu = False
+                mosaic_candidates = detect_mosaic_blocks(image, min_area_percent=self.mosaic_min_area_percent)
+        else:
+            mosaic_candidates = detect_mosaic_blocks(
+                image,
+                min_area_percent=self.mosaic_min_area_percent,
+            )
         explicit_face_boxes = [item.box for item in raw if item.kind == "face_mosaic"]
         mosaic_boxes = [item.box for item in raw if item.kind == "mosaic_ltx"]
         candidate_boxes = [item.box for item in mosaic_candidates] + mosaic_boxes + explicit_face_boxes
@@ -1069,11 +1127,28 @@ class MultiPatternScanner:
                 candidate.confidence,
                 candidate.box,
             ))
-        blur_candidates = detect_localized_blur(
-            image,
-            exclude_boxes=tuple(face_boxes),
-            min_area_percent=self.blur_min_area_percent,
-        )
+        if self.use_gpu:
+            from .gpu_kernels import detect_localized_blur_gpu
+
+            try:
+                blur_candidates = detect_localized_blur_gpu(
+                    image,
+                    exclude_boxes=tuple(face_boxes),
+                    min_area_percent=self.blur_min_area_percent,
+                )
+            except Exception:
+                self.use_gpu = False
+                blur_candidates = detect_localized_blur(
+                    image,
+                    exclude_boxes=tuple(face_boxes),
+                    min_area_percent=self.blur_min_area_percent,
+                )
+        else:
+            blur_candidates = detect_localized_blur(
+                image,
+                exclude_boxes=tuple(face_boxes),
+                min_area_percent=self.blur_min_area_percent,
+            )
         for candidate in blur_candidates:
             # Suppress weak outer-border bokeh false positives when a subject face is present.
             if face_boxes and candidate.confidence < 0.40:
@@ -1153,6 +1228,7 @@ class MultiPatternScanner:
         hard_cut_mad_threshold: float = 26.0,
         cancel_check: Any | None = None,
         progress_callback: Any | None = None,
+        use_hwaccel: bool | None = None,
     ) -> MultiPatternScanResult:
         """Scan a video file frame-by-frame with hard-cut detection and per-shot tracking."""
         import av
@@ -1171,7 +1247,22 @@ class MultiPatternScanner:
         earlier_anchor_frame: int | None = None
         earlier_anchor_dets: tuple[Detection, ...] = ()
 
-        with av.open(str(path), mode="r") as container:
+        if use_hwaccel is None:
+            use_hwaccel = self.use_gpu
+        container = None
+        if use_hwaccel:
+            try:
+                hwaccel = av.codec.hwaccel.HWAccel(
+                    device_type="cuda",
+                    allow_software_fallback=True,
+                )
+                container = av.open(str(path), mode="r", hwaccel=hwaccel)
+            except Exception:
+                # Unsupported FFmpeg builds and streams use the same software decoder path.
+                container = None
+        if container is None:
+            container = av.open(str(path), mode="r")
+        with container:
             stream = next((s for s in container.streams if s.type == "video"), None)
             if stream is None:
                 raise ValueError(f"No video stream in {path}")
