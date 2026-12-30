@@ -1,5 +1,14 @@
 /** Strict client-side contract for the local Nirmal API v2 upscaler routes. */
 
+import {
+  PERFORMANCE_MODES,
+  type FaceEnhancementBackend,
+  type PerformanceMode,
+} from '../components/upscale/types.ts'
+
+export { PERFORMANCE_MODES }
+export type { FaceEnhancementBackend, PerformanceMode }
+
 export const PROTOCOL_VERSION_V2 = 2 as const
 
 export const STAGE_ORDER_V2 = [
@@ -264,6 +273,12 @@ export interface RestorationSettingsSubset {
   ram_cap_bytes: number | null
   gpu_time_cap_seconds: number | null
   non_commercial_accepted?: boolean
+  restore_general_enabled?: boolean
+  face_enhancement_enabled?: boolean
+  face_backend?: FaceEnhancementBackend
+  face_identity_lock_enabled?: boolean
+  allow_non_commercial_identity_models?: boolean
+  reference_face_path?: string | null
 }
 
 /** Conservative API v2 defaults matching nirmal-core models_v2.RestorationSettings. */
@@ -304,6 +319,7 @@ export interface CreateBatchRequest {
   recursive: boolean
   on_error: 'continue'
   mode: UpscaleMode
+  performance_mode?: PerformanceMode
   profile_id?: string | null
   restoration_settings: RestorationSettingsSubset | null
   upscale: UpscaleSettings | null
@@ -318,6 +334,7 @@ export interface SerializedCreateBatchRequest {
   recursive: boolean
   on_error: 'continue'
   mode: UpscaleMode
+  performance_mode?: PerformanceMode
   profile_id: string | null
   restoration_settings: RestorationSettingsSubset | null
   upscale: SerializedUpscaleSettings | null
@@ -330,6 +347,7 @@ export interface SerializedCreateBatchRequest {
 export interface CreateJobRequest {
   source: CreateJobSource
   mode: UpscaleMode
+  performance_mode?: PerformanceMode
   restoration_settings: RestorationSettingsSubset | null
   upscale: UpscaleSettings | null
   subtitle?: SubtitleSettings | null
@@ -341,6 +359,7 @@ export interface CreateJobRequest {
 export interface SerializedCreateJobRequest {
   source: CreateJobSource
   mode: UpscaleMode
+  performance_mode?: PerformanceMode
   restoration_settings: RestorationSettingsSubset | null
   upscale: SerializedUpscaleSettings | null
   subtitle?: SubtitleSettings | null
@@ -567,6 +586,10 @@ export interface CapabilitiesV2Response {
   }
   /** Optional explicit subtitle runtime signal from newer API v2 servers. */
   subtitle_ready?: boolean
+  performance_modes?: PerformanceMode[]
+  onnx_cuda_ep?: unknown
+  face_enhancement?: unknown
+  face_identity_lock?: unknown
   pipeline: PipelineCapabilityV2
 }
 
@@ -1197,6 +1220,9 @@ export function validateOutputSettings(settings: OutputSettings): ApiV2Error[] {
 
 export function validateCreateBatchRequest(request: CreateBatchRequest): ApiV2Error[] {
   const errors: ApiV2Error[] = []
+  if (request.performance_mode !== undefined && !PERFORMANCE_MODES.includes(request.performance_mode)) {
+    errors.push(validationError('performance_mode', 'performance_mode is not supported.'))
+  }
   if (!Array.isArray(request.sources) || request.sources.length === 0) {
     errors.push(validationError('sources', 'at least one source is required.'))
   } else {
@@ -1219,6 +1245,9 @@ export function validateCreateBatchRequest(request: CreateBatchRequest): ApiV2Er
 
 export function validateCreateJobRequest(request: CreateJobRequest): ApiV2Error[] {
   const errors: ApiV2Error[] = []
+  if (request.performance_mode !== undefined && !PERFORMANCE_MODES.includes(request.performance_mode)) {
+    errors.push(validationError('performance_mode', 'performance_mode is not supported.'))
+  }
   const raw = request as unknown as Record<string, unknown>
   if (isRecord(raw)) {
     if ('input' in raw) errors.push(validationError('input', 'input is not accepted; use source: { kind: "file", path }.'))
@@ -1321,6 +1350,14 @@ export function serializeRestorationSettings(settings: RestorationSettingsSubset
     ram_cap_bytes: settings.ram_cap_bytes,
     gpu_time_cap_seconds: settings.gpu_time_cap_seconds,
     ...(settings.non_commercial_accepted === undefined ? {} : { non_commercial_accepted: settings.non_commercial_accepted }),
+    ...(settings.restore_general_enabled == null ? {} : { restore_general_enabled: settings.restore_general_enabled }),
+    ...(settings.face_enhancement_enabled == null ? {} : { face_enhancement_enabled: settings.face_enhancement_enabled }),
+    ...(settings.face_backend == null ? {} : { face_backend: settings.face_backend }),
+    ...(settings.face_identity_lock_enabled == null ? {} : { face_identity_lock_enabled: settings.face_identity_lock_enabled }),
+    ...(settings.allow_non_commercial_identity_models == null
+      ? {}
+      : { allow_non_commercial_identity_models: settings.allow_non_commercial_identity_models }),
+    ...(settings.reference_face_path == null ? {} : { reference_face_path: settings.reference_face_path }),
   }
 }
 
@@ -1341,6 +1378,7 @@ export function serializeCreateBatchRequest(request: CreateBatchRequest): Serial
     recursive: request.recursive,
     on_error: request.on_error,
     mode: request.mode,
+    ...(request.performance_mode === undefined ? {} : { performance_mode: request.performance_mode }),
     profile_id: request.profile_id ?? null,
     restoration_settings: request.restoration_settings === null ? null : serializeRestorationSettings(request.restoration_settings),
     upscale: request.upscale === null ? null : serializeUpscaleSettings(request.upscale),
@@ -1362,6 +1400,7 @@ export function serializeCreateJobRequest(request: CreateJobRequest): Serialized
   const base: SerializedCreateJobRequest = {
     source: { kind: 'file', path: request.source.path },
     mode: request.mode,
+    ...(request.performance_mode === undefined ? {} : { performance_mode: request.performance_mode }),
     restoration_settings: request.restoration_settings === null ? null : serializeRestorationSettings(request.restoration_settings),
     upscale: request.upscale === null ? null : serializeUpscaleSettings(request.upscale),
     output: serializeOutputSettings(request.output),
@@ -1407,6 +1446,14 @@ export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Res
   if (payload.protocol_version !== PROTOCOL_VERSION_V2) throw new Error('capabilities.protocol_version must be 2.')
   if (payload.subtitle_ready !== undefined && typeof payload.subtitle_ready !== 'boolean') {
     throw new Error('capabilities.subtitle_ready must be a boolean when provided.')
+  }
+  let performanceModes: PerformanceMode[] | undefined
+  if (payload.performance_modes !== undefined) {
+    if (!Array.isArray(payload.performance_modes)
+      || payload.performance_modes.some((mode) => !PERFORMANCE_MODES.includes(mode as PerformanceMode))) {
+      throw new Error('capabilities.performance_modes must contain only supported performance modes.')
+    }
+    performanceModes = [...payload.performance_modes] as PerformanceMode[]
   }
   if (!isRecord(payload.host) || !isNonEmptyString(payload.host.platform) || !isNonEmptyString(payload.host.python)) {
     throw new Error('capabilities.host must include platform and python strings.')
@@ -1576,6 +1623,10 @@ export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Res
       },
     },
     ...(payload.subtitle_ready === undefined ? {} : { subtitle_ready: payload.subtitle_ready }),
+    ...(performanceModes === undefined ? {} : { performance_modes: performanceModes }),
+    ...(payload.onnx_cuda_ep === undefined ? {} : { onnx_cuda_ep: payload.onnx_cuda_ep }),
+    ...(payload.face_enhancement === undefined ? {} : { face_enhancement: payload.face_enhancement }),
+    ...(payload.face_identity_lock === undefined ? {} : { face_identity_lock: payload.face_identity_lock }),
     pipeline,
   }
 }
@@ -2494,7 +2545,9 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
     'restore_even_if_uncensored', 'rescue_mode', 'ltx_strength', 'ltx_window_frames',
     'ltx_overlap_frames', 'tail_reflect_pad_frames', 'full_frame', 'lora_paths', 'quantization',
     'tea_cache', 'verification', 'device_policy', 'device_ids', 'gpu_memory_cap_percent',
-    'ram_cap_bytes', 'gpu_time_cap_seconds', 'non_commercial_accepted',
+    'ram_cap_bytes', 'gpu_time_cap_seconds', 'non_commercial_accepted', 'restore_general_enabled',
+    'face_enhancement_enabled', 'face_backend', 'face_identity_lock_enabled',
+    'allow_non_commercial_identity_models', 'reference_face_path',
   ])
   for (const key of Object.keys(settings)) {
     if (!allowedKeys.has(key)) errors.push(validationError(`restoration_settings.${key}`, 'field is not accepted by API v2 RestorationSettings.'))
@@ -2540,6 +2593,38 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
   }
   if (settings.non_commercial_accepted !== undefined && typeof settings.non_commercial_accepted !== 'boolean') {
     errors.push(validationError('restoration_settings.non_commercial_accepted', 'non_commercial_accepted must be a boolean when provided.'))
+  }
+  for (const field of [
+    'restore_general_enabled',
+    'face_enhancement_enabled',
+    'face_identity_lock_enabled',
+    'allow_non_commercial_identity_models',
+  ] as const) {
+    if (settings[field] !== undefined && typeof settings[field] !== 'boolean') {
+      errors.push(validationError(`restoration_settings.${field}`, `${field} must be a boolean when provided.`))
+    }
+  }
+  if (settings.face_backend !== undefined && !['auto', 'codeformer', 'gfpgan'].includes(settings.face_backend)) {
+    errors.push(validationError('restoration_settings.face_backend', 'face_backend must be auto, codeformer, or gfpgan.'))
+  }
+  if (settings.reference_face_path !== undefined && settings.reference_face_path !== null
+    && !isSafeReferenceFacePath(settings.reference_face_path)) {
+    errors.push(validationError(
+      'restoration_settings.reference_face_path',
+      'reference_face_path must be a local absolute path without UNC, URL, or parent-directory segments.',
+    ))
+  }
+  const restoreGeneralEnabled = settings.restore_general_enabled ?? true
+  const faceEnhancementEnabled = settings.face_enhancement_enabled ?? false
+  const faceIdentityLockEnabled = settings.face_identity_lock_enabled ?? false
+  if (restoreGeneralEnabled === false && faceEnhancementEnabled === false && faceIdentityLockEnabled === false) {
+    errors.push(validationError('restoration_settings', 'At least one restoration specialist must be enabled.'))
+  }
+  if (faceIdentityLockEnabled === true && settings.allow_non_commercial_identity_models !== true) {
+    errors.push(validationError(
+      'restoration_settings.allow_non_commercial_identity_models',
+      'Face identity lock requires explicit non-commercial identity-model opt-in.',
+    ))
   }
   if (!Array.isArray(settings.lora_paths) || settings.lora_paths.some((path) => typeof path !== 'string')) {
     errors.push(validationError('restoration_settings.lora_paths', 'lora_paths must be an array of strings.'))
@@ -2587,6 +2672,14 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
     }
   }
   return errors
+}
+
+function isSafeReferenceFacePath(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value !== value.trim()) return false
+  if (/^(?:\\\\|\/\/)/.test(value)) return false
+  if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) return false
+  if (value.split(/[\\/]+/).includes('..')) return false
+  return /^[a-z]:[\\/]/i.test(value) || /^\/(?!\/)/.test(value)
 }
 
 function validateModeSettings(

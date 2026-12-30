@@ -109,14 +109,34 @@ export function formatGpuGigabytes(bytes: number | null): string {
   return `${(bytes / (1024 ** 3)).toFixed(1)} GB`
 }
 
+export function getRuntimeReadinessBadge(capabilities: Record<string, unknown> | null | undefined): string | null {
+  if (!capabilities) return null
+  if (Array.isArray(capabilities.performance_modes) && capabilities.performance_modes.includes('turbo_trt')) {
+    return 'TRT Ready'
+  }
+  const onnxCudaEp = capabilities.onnx_cuda_ep
+  if (onnxCudaEp === true || (isRecord(onnxCudaEp) && (
+    onnxCudaEp.available === true
+    || onnxCudaEp.ready === true
+    || onnxCudaEp.provider === 'CUDAExecutionProvider'
+    || (Array.isArray(onnxCudaEp.providers) && onnxCudaEp.providers.includes('CUDAExecutionProvider'))
+  ))) return 'CUDA EP'
+  if (isRecord(capabilities.gpu_probe)) {
+    if (capabilities.gpu_probe.available === true) return 'CUDA'
+    if (capabilities.gpu_probe.available === false) return 'CPU'
+  }
+  return null
+}
+
 export function getTopBarGpuLabel(input: {
   connection: CoreConnection
   health?: Record<string, unknown> | null
+  capabilities?: Record<string, unknown> | null
   gpu?: GpuDeviceSnapshot | null
   activeFps?: number | null
   isProcessing?: boolean
 }): string {
-  const { connection, health, gpu, activeFps, isProcessing } = input
+  const { connection, health, capabilities, gpu, activeFps, isProcessing } = input
   let label: string
   if (!connection.connected) {
     label = 'Core offline'
@@ -128,6 +148,11 @@ export function getTopBarGpuLabel(input: {
     label = `${formatGpuName(gpu.name)} · ${(gpu.usedBytes / (1024 ** 3)).toFixed(1)} / ${(gpu.freeBytes / (1024 ** 3)).toFixed(1)} GB`
   } else {
     label = 'Core ready'
+  }
+
+  if (connection.connected && health?.http_ready === true && health.processing_workers_ready === true) {
+    const runtimeBadge = getRuntimeReadinessBadge(capabilities)
+    if (runtimeBadge) label += ` · ${runtimeBadge}`
   }
 
   if (isProcessing === true && typeof activeFps === 'number' && Number.isFinite(activeFps)) {
@@ -222,7 +247,14 @@ export function TopBarGpuPill({
     }
   }, [open])
 
-  const label = getTopBarGpuLabel({ connection, health: healthSnapshot, gpu, activeFps, isProcessing })
+  const label = getTopBarGpuLabel({
+    connection,
+    health: healthSnapshot,
+    capabilities: capabilitiesSnapshot,
+    gpu,
+    activeFps,
+    isProcessing,
+  })
   const dotTone = !connection.connected || healthSnapshot?.http_ready === false
     ? 'nrm-gpu-dot-offline'
     : healthSnapshot?.processing_workers_ready === false

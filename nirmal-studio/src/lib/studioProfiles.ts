@@ -458,7 +458,7 @@ export function loadCustomProfiles(): StudioProfile[] {
   for (const entry of parsed.profiles) {
     if (!isStudioProfile(entry, true) || seenIds.has(entry.id)) continue
     seenIds.add(entry.id)
-    profiles.push(entry)
+    profiles.push(toStoredCustomProfile(entry))
     if (profiles.length >= MAX_CUSTOM_STUDIO_PROFILES) break
   }
   return profiles
@@ -470,10 +470,11 @@ export function saveCustomProfile(profile: StudioProfile): StudioProfileStoreRes
   if (!isStudioProfile(profile, true)) {
     return { ok: false, error: 'Profile is invalid and was not saved.', profiles: current }
   }
-  const existingIndex = current.findIndex((candidate) => candidate.id === profile.id)
+  const safeProfile = toStoredCustomProfile(profile)
+  const existingIndex = current.findIndex((candidate) => candidate.id === safeProfile.id)
   const next = existingIndex >= 0
-    ? current.map((candidate, index) => (index === existingIndex ? profile : candidate))
-    : [...current, profile]
+    ? current.map((candidate, index) => (index === existingIndex ? safeProfile : candidate))
+    : [...current, safeProfile]
   if (next.length > MAX_CUSTOM_STUDIO_PROFILES) {
     return {
       ok: false,
@@ -482,6 +483,57 @@ export function saveCustomProfile(profile: StudioProfile): StudioProfileStoreRes
     }
   }
   return writeCustomProfiles(next, current)
+}
+
+function toStoredCustomProfile(profile: StudioProfile): StudioProfile {
+  const convert = profile.convertSettings
+  return {
+    id: profile.id,
+    name: profile.name,
+    description: profile.description,
+    builtin: false,
+    createdAt: profile.createdAt,
+    stages: {
+      demosaic: profile.stages.demosaic,
+      upscale: profile.stages.upscale,
+      subtitles: profile.stages.subtitles,
+      ...(profile.stages.convert === undefined ? {} : { convert: profile.stages.convert }),
+    },
+    restorationModelId: profile.restorationModelId,
+    rescueMode: profile.rescueMode,
+    sensitivity: profile.sensitivity,
+    quantization: profile.quantization,
+    upscaleFamily: profile.upscaleFamily,
+    upscaleModelId: profile.upscaleModelId,
+    upscalePreset: profile.upscalePreset,
+    scaleFactor: profile.scaleFactor,
+    subtitleDevice: profile.subtitleDevice,
+    container: profile.container,
+    codec: profile.codec,
+    ...(profile.spliceMode === undefined ? {} : { spliceMode: profile.spliceMode }),
+    ...(convert === undefined
+      ? {}
+      : {
+          convertSettings: {
+            preset: convert.preset,
+            codec: convert.codec,
+            bit_depth: convert.bit_depth,
+            rate_mode: convert.rate_mode,
+            target_vmaf: convert.target_vmaf,
+            target_size_mb: convert.target_size_mb,
+            target_size_percent: convert.target_size_percent,
+            crf: convert.crf,
+            min_vmaf_floor: convert.min_vmaf_floor,
+            encoder_preference: convert.encoder_preference,
+            audio_mode: convert.audio_mode,
+            deband: convert.deband,
+            denoise: convert.denoise,
+            film_grain: convert.film_grain,
+            sharpen: convert.sharpen,
+            faststart: convert.faststart,
+          },
+        }),
+  }
 }
 
 /** Removes a custom profile by id. Unknown or built-in ids leave storage unchanged. */

@@ -44,6 +44,18 @@ export type SubtitleWorkflowSettings = {
   sidecar_srt?: boolean;
 };
 export type UpscaleFamily = 'fast' | 'temporal' | 'generative';
+export type PerformanceMode = 'turbo_trt' | 'balanced' | 'cinema';
+export const PERFORMANCE_MODES = ['turbo_trt', 'balanced', 'cinema'] as const;
+export type FaceEnhancementBackend = 'auto' | 'codeformer' | 'gfpgan';
+export const DEFAULT_PERFORMANCE_MODE: PerformanceMode = 'balanced';
+export const DEFAULT_RESTORATION_SPECIALIST_SETTINGS = {
+  restore_general_enabled: true,
+  face_enhancement_enabled: false,
+  face_backend: 'gfpgan',
+  face_identity_lock_enabled: false,
+  allow_non_commercial_identity_models: false,
+  reference_face_path: null,
+} as const;
 export type QualityPreset = 'fast' | 'balanced' | 'detail';
 export type UpscaleScale =
   | { kind: 'factor'; value: 1.5 | 2.0 | 4.0 }

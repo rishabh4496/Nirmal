@@ -30,6 +30,8 @@ export interface RawHubModelItem {
   vram_badge?: HubModelEntry['vram_badge'] | null
   sha256_badge?: string | null
   sha256?: string | null
+  artifact_sha256?: string | null
+  specialist?: boolean | null
   local_path?: string | null
   download_supported?: boolean | null
   download?: BackendDownloadState | null
@@ -66,6 +68,7 @@ export interface HubModelEntry {
   reason_code?: string | null
   reason?: string | null
   experimental_badge?: string | null
+  specialist?: boolean
 }
 
 const VALID_CATEGORIES = new Set<Exclude<ModelCategory, 'all'>>([
@@ -82,6 +85,10 @@ function normalizeCategory(
 ): Exclude<ModelCategory, 'all'> {
   const normalized = (rawCategory ?? '').trim().toLowerCase()
   switch (normalized) {
+    case 'specialist':
+    case 'specialists':
+    case 'restoration_specialist':
+    case 'restoration_specialists':
     case 'restoration':
     case 'restore':
     case 'demosaic':
@@ -197,6 +204,10 @@ export function normalizeHubItem(
   incoming: RawHubModelItem,
   existing?: HubModelEntry,
 ): HubModelEntry {
+  const rawCategory = (incoming.category ?? '').trim().toLowerCase()
+  const specialist = incoming.specialist === true
+    || ['specialist', 'specialists', 'restoration_specialist', 'restoration_specialists'].includes(rawCategory)
+    || existing?.specialist === true
   const category = normalizeCategory(incoming.category, existing?.category ?? 'restoration')
   const download = extractDownloadSnapshot(incoming, existing)
   const displayName =
@@ -218,10 +229,13 @@ export function normalizeHubItem(
         (typeof incoming.size_bytes === 'number' && incoming.size_bytes > 0
           ? formatByteSize(incoming.size_bytes)
         : 'Size not reported')
+  const artifactSha256 = incoming.artifact_sha256 ?? incoming.sha256
   const sha256Badge =
     typeof incoming.sha256_badge === 'string' && incoming.sha256_badge.trim()
       ? incoming.sha256_badge
-      : existing?.sha256_badge ??
+      : specialist && typeof artifactSha256 === 'string' && artifactSha256.trim().length >= 12
+        ? `SHA-256 ${artifactSha256.slice(0, 12)}…`
+        : existing?.sha256_badge ??
         (typeof incoming.sha256 === 'string' && incoming.sha256.trim().length >= 12
           ? `SHA-256 ${incoming.sha256.slice(0, 8)}…${incoming.sha256.slice(-4)}`
           : 'Pending verification')
@@ -270,6 +284,7 @@ export function normalizeHubItem(
         ? incoming.reason
         : (download.reason ?? existing?.reason ?? null),
     experimental_badge: existing?.experimental_badge ?? null,
+    ...(specialist ? { specialist: true } : {}),
   }
 }
 
@@ -305,6 +320,18 @@ export function getModelStatusBadge(
     return { label: '◐ Downloaded', tone: 'primary' }
   }
   return { label: '○ Not Installed', tone: 'neutral' }
+}
+
+export function SpecialistReadinessBadges({ model }: { model: HubModelEntry }) {
+  return (
+    <div className="m3-hub-card-badges" aria-label="Specialist artifact states">
+      <span className="m3-tonal-pill m3-tonal-neutral">{model.installed ? 'Installed' : 'Not installed'}</span>
+      <span className="m3-tonal-pill m3-tonal-neutral">{model.verified ? 'Verified' : 'Not verified'}</span>
+      <span className={`m3-tonal-pill ${model.ready ? 'm3-tonal-ready' : 'm3-tonal-neutral'}`}>
+        {model.ready ? 'Ready' : 'Not ready'}
+      </span>
+    </div>
+  )
 }
 
 export interface CustomLoraItem {
@@ -1223,12 +1250,14 @@ export function ModelHubPanel({
         const payload = (await response.json()) as {
           items?: RawHubModelItem[]
           models?: RawHubModelItem[]
+          specialists?: RawHubModelItem[]
         }
-        const incomingModels = Array.isArray(payload.items)
-          ? payload.items
-          : Array.isArray(payload.models)
-            ? payload.models
-            : []
+        const incomingModels = [
+          ...(Array.isArray(payload.items) ? payload.items : Array.isArray(payload.models) ? payload.models : []),
+          ...(Array.isArray(payload.specialists)
+            ? payload.specialists.map((specialist) => ({ ...specialist, specialist: true }))
+            : []),
+        ]
         if (incomingModels.length > 0) {
           let readyCount = 0
           let syncedCount = 0
@@ -1799,6 +1828,7 @@ export function ModelHubPanel({
                   <span className="m3-tonal-pill m3-tonal-secondary">{model.license_label}</span>
                   <span className="m3-tonal-pill m3-tonal-neutral">{model.sha256_badge}</span>
                 </div>
+                {model.specialist ? <SpecialistReadinessBadges model={model} /> : null}
 
                 {model.experimental_badge ? (
                   <p className="m3-model-reason" role="note">{model.experimental_badge}</p>
