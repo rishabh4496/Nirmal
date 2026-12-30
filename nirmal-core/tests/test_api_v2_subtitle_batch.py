@@ -400,14 +400,13 @@ def test_subtitle_ready_alone_does_not_authorize_restore_only_or_health(tmp_path
             assert blocked.status_code == 503, blocked.text
             assert blocked.json()["error"]["code"] == "workers_not_ready"
 
-        unsupported = client.post(
+        combined_blocked = client.post(
             "/api/v2/batches",
             headers={"Authorization": f"Bearer {TOKEN}"},
             json=_combined_body(source, tmp_path, output_name="comb-blocked"),
         )
-        assert unsupported.status_code == 422, unsupported.text
-        assert unsupported.json()["error"]["code"] == "unsupported_mode"
-        assert unsupported.json()["error"]["details"] == {"field": "mode"}
+        assert combined_blocked.status_code == 503, combined_blocked.text
+        assert combined_blocked.json()["error"]["code"] == "workers_not_ready"
 
         assert executor.submitted == []
         assert _count(store.db_path, "v2_batches") == 0
@@ -590,7 +589,7 @@ def test_restore_only_and_subtitle_fails_closed_when_restoration_unavailable(tmp
     assert _count(store.db_path, "v2_batches") == 0
 
 
-def test_combined_restore_then_upscale_and_subtitle_matches_unsupported_mode_gate(tmp_path: Path, monkeypatch) -> None:
+def test_combined_restore_then_upscale_and_subtitle_is_accepted_when_ready(tmp_path: Path, monkeypatch) -> None:
     source = tmp_path / "combined-source.mkv"
     _write_clip(source, tmp_path, audio=True)
     _fake_engine_available(monkeypatch)
@@ -604,9 +603,10 @@ def test_combined_restore_then_upscale_and_subtitle_matches_unsupported_mode_gat
             headers={"Authorization": f"Bearer {TOKEN}"},
             json=_combined_body(source, tmp_path),
         )
-        assert response.status_code == 422, response.text
-        assert response.json()["error"]["code"] == "unsupported_mode"
-        assert response.json()["error"]["details"] == {"field": "mode"}
+        assert response.status_code == 202, response.text
+        batch_job = store.get_v2_job(response.json()["items"][0]["job_id"])
+        assert batch_job["request"]["mode"] == "restore_then_upscale_and_subtitle"
+        assert batch_job["request"]["subtitle"]["checkpoint"] == "faster-whisper-small"
 
         job_body = {
             "source": {"kind": "file", "path": str(source)},
@@ -621,12 +621,12 @@ def test_combined_restore_then_upscale_and_subtitle_matches_unsupported_mode_gat
             headers={"Authorization": f"Bearer {TOKEN}"},
             json=job_body,
         )
-        assert job_response.status_code == 422, job_response.text
-        assert job_response.json()["error"]["code"] == "unsupported_mode"
-        assert job_response.json()["error"]["details"] == {"field": "mode"}
-    assert executor.submitted == []
-    assert _count(store.db_path, "v2_batches") == 0
-    assert _count(store.db_path, "v2_jobs") == 0
+        assert job_response.status_code == 202, job_response.text
+        direct_job = store.get_v2_job(job_response.json()["job_id"])
+        assert direct_job["request"]["mode"] == "restore_then_upscale_and_subtitle"
+    assert len(executor.submitted) == 2
+    assert _count(store.db_path, "v2_batches") == 2
+    assert _count(store.db_path, "v2_jobs") == 2
 
 
 def test_post_create_handoff_worker_unavailable_preserves_queued_state(tmp_path: Path, monkeypatch) -> None:

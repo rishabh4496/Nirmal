@@ -88,6 +88,20 @@ _NEXT = {
     JobState.CANCELLED.value: set(),
 }
 _STAGE_NUMBER = {Stage.SCAN.value: 1, Stage.RESTORE.value: 2, Stage.VERIFY.value: 3, Stage.ASSEMBLE.value: 4}
+# API v2 executor-owned stages and the persisted job state each one runs under.
+_V2_ACTIVE_STATES = frozenset({"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"})
+_V2_STAGE_STATE = {
+    "scan": "scanning",
+    "restore": "restoring",
+    "verify": "verifying",
+    "upscale": "upscaling",
+    "assemble": "assembling",
+    "output_verify": "output_verifying",
+}
+# Persisted v2 event types (contracts/ipc_schema.json v2PersistedEventType) a v2
+# executor may emit for live progress.
+_V2_PROGRESS_EVENT_TYPES = frozenset({"job.state", "upscale.progress", "upscale.profile", "part.progress"})
+_V2_REASON_CODE = re.compile(r"[a-z0-9_.-]{1,80}")
 _SPAN_TRANSITIONS = {
     SpanState.DETECTED.value: {SpanState.RESTORING.value, SpanState.DISABLED.value, SpanState.FAILED.value},
     SpanState.RESTORING.value: {SpanState.VERIFYING.value, SpanState.RETRY_PENDING.value, SpanState.FAILED.value},
@@ -984,6 +998,324 @@ class JobStore:
                 batch_id,
                 "job.state",
                 {"job_id": job_id, "state": "failed", "reason": reason_code, "error": error},
+                job_id=job_id,
+            )
+        return self.get_v2_job(job_id)
+
+    # ------------------------------------------------------------------
+    # Generic API v2 executor lifecycle (video and combined modes)
+    # ------------------------------------------------------------------
+
+    def begin_v2_stage(self, job_id: str, stage: str) -> bool:
+        """Enter or resume one executor-owned v2 stage at a work boundary.
+
+        Returns ``False`` without changing anything when the job is not owned
+        by a running executor (stopping, paused, terminal) or a control request
+        is pending, so the executor can honor it before starting new work.
+        """
+        if stage not in _V2_STAGE_STATE:
+            raise ValidationFailure("Unknown v2 stage", details={"field": "stage"})
+        self._v2_job_id(job_id)
+        target = _V2_STAGE_STATE[stage]
+        with self._tx() as (connection, _emitted):
+            row = connection.execute(
+                "SELECT state,stage,requested_action,batch_id FROM v2_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            state = str(row["state"])
+            if state != "queued" and state not in _V2_ACTIVE_STATES:
+                return False
+            if row["requested_action"] in {"pause", "stop", "cancel"}:
+                return False
+            run = connection.execute(
+                "SELECT state FROM v2_stage_runs WHERE job_id=? AND stage=? AND attempt=1", (job_id, stage)
+            ).fetchone()
+            if run is None:
+                raise ConflictError("The v2 stage run is missing")
+            run_state = str(run["state"])
+            if run_state in {"skipped", "failed"}:
+                raise ConflictError(f"The v2 {stage} stage is {run_state} for this job")
+            if state == target and row["stage"] == stage and run_state in {"running", "completed"}:
+                return True
+            now = _now()
+            connection.execute(
+                "UPDATE v2_jobs SET state=?,stage=?,paused_from_state=NULL,updated_at=? WHERE job_id=?",
+                (target, stage, now, job_id),
+            )
+            if run_state != "completed":
+                connection.execute(
+                    "UPDATE v2_stage_runs SET state='running',finished_at=NULL,reason=NULL,error_json=NULL "
+                    "WHERE job_id=? AND stage=? AND attempt=1",
+                    (job_id, stage),
+                )
+            if state == "queued":
+                self._write_v2_manifest_item(connection, job_id, "active")
+            self._v2_emit(
+                connection,
+                str(row["batch_id"]),
+                "job.state",
+                {"job_id": job_id, "state": target, "stage": stage},
+                job_id=job_id,
+            )
+            return True
+
+    def pause_v2_execution(self, job_id: str) -> bool:
+        """Persist a requested Pause at an executor work boundary (any v2 stage)."""
+        self._v2_job_id(job_id)
+        with self._tx() as (connection, _emitted):
+            row = connection.execute(
+                "SELECT state,stage,requested_action,batch_id FROM v2_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            state = str(row["state"])
+            if row["requested_action"] != "pause" or (state != "queued" and state not in _V2_ACTIVE_STATES):
+                return False
+            now = _now()
+            connection.execute(
+                "UPDATE v2_jobs SET state='paused',paused_from_state=?,requested_action=NULL,updated_at=? WHERE job_id=?",
+                (state, now, job_id),
+            )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='paused',reason='paused_at_work_boundary' WHERE job_id=? AND state='running'",
+                (job_id,),
+            )
+            self._write_v2_manifest_item(connection, job_id, "paused")
+            self._v2_emit(
+                connection,
+                str(row["batch_id"]),
+                "job.state",
+                {"job_id": job_id, "state": "paused", "stage": row["stage"], "reason": "paused_at_work_boundary"},
+                job_id=job_id,
+            )
+            return True
+
+    def record_v2_progress(
+        self,
+        job_id: str,
+        *,
+        stage: str,
+        progress: dict[str, Any],
+        telemetry: dict[str, Any] | None = None,
+        event_type: str = "job.state",
+    ) -> bool:
+        """Persist the latest measured progress and emit one live v2 event.
+
+        Values come from the executor's real counters; the store only rejects
+        malformed payloads. Progress after the job left an executor-owned state
+        is ignored so a late sample cannot resurrect a stopped job's display.
+        """
+        if stage not in _V2_STAGE_STATE:
+            raise ValidationFailure("Unknown v2 stage", details={"field": "stage"})
+        if event_type not in _V2_PROGRESS_EVENT_TYPES:
+            raise ValidationFailure("Unsupported v2 progress event type", details={"field": "event_type"})
+        if not isinstance(progress, dict) or (telemetry is not None and not isinstance(telemetry, dict)):
+            raise ValidationFailure("Progress payload is malformed")
+        _check_secret_keys(progress, "progress")
+        self._v2_job_id(job_id)
+        with self._tx() as (connection, _emitted):
+            row = connection.execute("SELECT state,batch_id FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            state = str(row["state"])
+            if state not in _V2_ACTIVE_STATES and state != "stopping":
+                return False
+            snapshot = {"stage": stage, **progress}
+            if telemetry is not None:
+                snapshot["telemetry"] = telemetry
+            connection.execute(
+                "UPDATE v2_jobs SET progress_json=?,updated_at=? WHERE job_id=?",
+                (_json(snapshot), _now(), job_id),
+            )
+            data: dict[str, Any] = {"job_id": job_id, **progress}
+            if event_type == "job.state":
+                data = {"job_id": job_id, "state": state, "stage": stage, "progress": progress}
+            if telemetry is not None:
+                data["telemetry"] = telemetry
+            self._v2_emit(connection, str(row["batch_id"]), event_type, data, job_id=job_id)
+            return True
+
+    def complete_v2_stage(
+        self,
+        job_id: str,
+        stage: str,
+        checkpoint: dict[str, Any] | None = None,
+    ) -> bool:
+        """Mark one executor-owned v2 stage completed with its verified evidence."""
+        if stage not in _V2_STAGE_STATE:
+            raise ValidationFailure("Unknown v2 stage", details={"field": "stage"})
+        if checkpoint is not None and not isinstance(checkpoint, dict):
+            raise ValidationFailure("Stage checkpoint is malformed")
+        self._v2_job_id(job_id)
+        with self._tx() as (connection, _emitted):
+            row = connection.execute("SELECT state FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            if str(row["state"]) not in _V2_ACTIVE_STATES:
+                return False
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='completed',finished_at=?,checkpoint_json=?,reason=NULL,error_json=NULL "
+                "WHERE job_id=? AND stage=? AND attempt=1 AND state IN ('queued','running','paused')",
+                (_now(), _json(checkpoint) if checkpoint is not None else None, job_id, stage),
+            )
+            return True
+
+    def commit_v2_output(
+        self,
+        job_id: str,
+        *,
+        verification: dict[str, Any],
+        publish: Callable[[], None],
+        metrics: dict[str, Any] | None = None,
+    ) -> str:
+        """Atomically accept a verified v2 output candidate and publish it.
+
+        Generic over every executor mode. As with subtitle-only output, the
+        same-volume publication runs inside the store transaction so a racing
+        Stop either wins before publication or observes a completed job.
+        """
+        if not isinstance(verification, dict) or not callable(publish):
+            raise ValidationFailure("Output verification is malformed")
+        if verification.get("verdict") != "pass":
+            raise ValidationFailure("Only a passing output verification can be committed")
+        _check_secret_keys(verification, "verification")
+        checkpoint = _json(verification)
+        self._v2_job_id(job_id)
+        with self._tx() as (connection, _emitted):
+            row = connection.execute(
+                "SELECT state,stage,requested_action,batch_id,output_path FROM v2_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            if row["state"] in {"stopping", "cancelling", "stopped", "cancelled"}:
+                return "stopped"
+            if row["state"] != "output_verifying" or row["stage"] != "output_verify":
+                return str(row["state"])
+            if row["requested_action"] == "pause":
+                return "pause"
+            if row["requested_action"] in {"stop", "cancel"}:
+                return "stopped"
+            try:
+                verified_path = Path(str(verification.get("output_path"))).resolve(strict=False)
+                durable_path = Path(str(row["output_path"])).resolve(strict=False)
+            except (OSError, RuntimeError, ValueError):
+                raise ValidationFailure("Output verification path is invalid") from None
+            if verified_path != durable_path:
+                raise ValidationFailure("Output verification does not match the durable job")
+            output_verify = connection.execute(
+                "SELECT state FROM v2_stage_runs WHERE job_id=? AND stage='output_verify' AND attempt=1",
+                (job_id,),
+            ).fetchone()
+            if output_verify is None or output_verify["state"] != "running":
+                raise ConflictError("Output verification stage is not ready to commit")
+
+            publish()
+            now = _now()
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='completed',finished_at=?,checkpoint_json=?,reason=NULL,error_json=NULL "
+                "WHERE job_id=? AND stage='output_verify' AND attempt=1",
+                (now, checkpoint, job_id),
+            )
+            connection.execute(
+                "UPDATE v2_jobs SET state='completed',stage=NULL,requested_action=NULL,paused_from_state=NULL,"
+                "resume_eligible=0,metrics_json=?,updated_at=? WHERE job_id=?",
+                (_json(metrics) if metrics is not None else None, now, job_id),
+            )
+            self._write_v2_manifest_item(connection, job_id, "completed")
+            batch_id = str(row["batch_id"])
+            self._refresh_v2_batch_state(connection, batch_id)
+            self._v2_emit(
+                connection,
+                batch_id,
+                "output_verification.result",
+                {"job_id": job_id, **verification},
+                job_id=job_id,
+            )
+            self._v2_emit(
+                connection,
+                batch_id,
+                "job.state",
+                {"job_id": job_id, "state": "completed", "stage": None},
+                job_id=job_id,
+            )
+            batch = connection.execute("SELECT state,manifest_json FROM v2_batches WHERE batch_id=?", (batch_id,)).fetchone()
+            manifest = json.loads(batch["manifest_json"])
+            self._v2_emit(
+                connection,
+                batch_id,
+                "batch.snapshot",
+                {"batch_id": batch_id, "state": batch["state"], "manifest": manifest, "counts": self._v2_counts(manifest)},
+            )
+            return "completed"
+
+    def fail_v2_execution(
+        self,
+        job_id: str,
+        reason_code: str,
+        *,
+        stage: str | None = None,
+        message: str | None = None,
+        remediation: str | None = None,
+        recoverable: bool = False,
+    ) -> dict[str, Any]:
+        """Persist a typed, non-crashing failure from a real v2 stage operation."""
+        if not isinstance(reason_code, str) or not _V2_REASON_CODE.fullmatch(reason_code):
+            reason_code = "v2_execution_failed"
+        if stage is not None and stage not in _V2_STAGE_STATE:
+            stage = None
+        error = {
+            "code": reason_code,
+            "message": message or "The v2 processing operation failed.",
+            "stage": stage,
+            "recoverable": bool(recoverable),
+            "remediation": remediation,
+            "trace_id": str(uuid.uuid4()),
+        }
+        self._v2_job_id(job_id)
+        with self._tx() as (connection, _emitted):
+            row = connection.execute("SELECT state,stage,batch_id,requested_action FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError("Job not found")
+            state = str(row["state"])
+            if state != "queued" and state not in _V2_ACTIVE_STATES:
+                return self.get_v2_job(job_id)
+            if row["requested_action"] in {"stop", "cancel"}:
+                # A stage exception racing with a durable Stop/Cancel must not
+                # replace the user's terminal control with FAILED.
+                return self.get_v2_job(job_id)
+            failed_stage = stage or (str(row["stage"]) if row["stage"] else None)
+            now = _now()
+            if failed_stage is not None:
+                connection.execute(
+                    "UPDATE v2_stage_runs SET state='failed',finished_at=?,reason=?,error_json=? "
+                    "WHERE job_id=? AND stage=? AND attempt=1 AND state IN ('queued','running','paused')",
+                    (now, reason_code, _json(error), job_id, failed_stage),
+                )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='failed',finished_at=?,reason=?,error_json=? "
+                "WHERE job_id=? AND attempt=1 AND state IN ('running','paused')",
+                (now, reason_code, _json(error), job_id),
+            )
+            connection.execute(
+                "UPDATE v2_stage_runs SET state='skipped',finished_at=?,reason='upstream_failed' "
+                "WHERE job_id=? AND attempt=1 AND state='queued'",
+                (now, job_id),
+            )
+            connection.execute(
+                "UPDATE v2_jobs SET state='failed',stage=NULL,requested_action=NULL,paused_from_state=NULL,"
+                "resume_eligible=0,error_json=?,updated_at=? WHERE job_id=?",
+                (_json(error), now, job_id),
+            )
+            self._write_v2_manifest_item(connection, job_id, "failed", error)
+            batch_id = str(row["batch_id"])
+            self._refresh_v2_batch_state(connection, batch_id)
+            self._v2_emit(
+                connection,
+                batch_id,
+                "job.state",
+                {"job_id": job_id, "state": "failed", "stage": failed_stage, "reason": reason_code, "error": error},
                 job_id=job_id,
             )
         return self.get_v2_job(job_id)

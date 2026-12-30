@@ -1,51 +1,887 @@
-"""Production API v2 executor bindings for locally available stages.
+"""Production API v2 executor bound to every v2 pipeline mode.
 
-Only ``subtitle_only`` is bound here. It uses NIR-013's pinned local
-faster-whisper engine and the verified subtitle muxer; video operations remain
-unavailable until their model and stage bindings are verified.
+Modes and their real stage bindings:
+
+* ``subtitle_only``: pinned local faster-whisper engine -> verified subtitle mux.
+* ``restore_only`` (+ ``_and_subtitle``): Stage 1 RF-DETR scan -> Stage 2 isolated
+  LTX restore (optional single custom LoRA) -> Stage 3 residual verification ->
+  Stage 4 verified frame-replacement assembly (audio stream-copied).
+* ``upscale_only`` (+ ``_and_subtitle``): verified Spandrel ``.safetensors``
+  model over PyAV decode -> lossless-quality verified parts -> FFmpeg final mux
+  with source audio stream-copied and source color tags.
+* ``restore_then_upscale`` (+ ``_and_subtitle``): verified restoration into a
+  high-quality intermediate, then the upscaler over that intermediate.
+
+Every job ends in an output-verification gate (decoded frame count, duration,
+A/V offset, bit-exact audio packets, color tags, geometry, subtitle streams);
+only a passing candidate is published, inside a store transaction that a racing
+Stop cannot interleave with. Stop, Pause, and Resume are honored at work
+boundaries; Stop never publishes unverified output and keeps verified parts.
+Telemetry values are measured counters only (frames, wall time, VRAM samples).
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
+import hashlib
+import json
+import logging
+import math
 import os
+import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 from nirmal.core import JobStore
-from nirmal.muxer.subtitles import SubtitleMuxError, mux_generated_english_subtitles
+from nirmal.core.models_v2 import (
+    ALL_V2_MODES,
+    COMBINED_SUBTITLE_MODES,
+    RESTORATION_MODES,
+    SUBTITLE_MODES,
+    UPSCALE_MODES,
+    V2_MODE_STAGES,
+    VIDEO_REQUIRED_MODES,
+)
+from nirmal.muxer.subtitles import (
+    SubtitleMuxError,
+    mux_generated_english_subtitles,
+    mux_preserving_source_subtitles,
+    subtitle_codecs_fit_container,
+)
 from nirmal.subtitles.engine import SubtitleEngineError, generate_subtitles
 
+from .model_hub import LocalRuntime
 from .v2_dispatch import V2WorkerUnavailable
 
+logger = logging.getLogger(__name__)
 
-class _SubtitleExecutionError(RuntimeError):
-    def __init__(self, code: str, message: str) -> None:
+_ACTIVE_STATES = frozenset({"probing", "scanning", "restoring", "verifying", "upscaling", "output_verifying", "assembling"})
+_STOP_STATES = frozenset({"stopping", "cancelling", "stopped", "cancelled"})
+_STAGE_STATE = {
+    "scan": "scanning",
+    "restore": "restoring",
+    "verify": "verifying",
+    "upscale": "upscaling",
+    "assemble": "assembling",
+    "output_verify": "output_verifying",
+}
+# Relative wall-time weights used only to combine measured per-stage progress
+# into one overall percentage. They never fabricate progress inside a stage.
+_STAGE_WEIGHTS = {"scan": 0.15, "restore": 0.30, "verify": 0.10, "upscale": 0.45, "assemble": 0.12, "output_verify": 0.05}
+_CODEC = {
+    "h264": ("libx264", {"same_as_source": "18", "higher": "14"}, ["-preset", "medium"]),
+    "hevc": ("libx265", {"same_as_source": "20", "higher": "16"}, ["-preset", "medium", "-tag:v", "hvc1"]),
+    "av1": ("libsvtav1", {"same_as_source": "30", "higher": "24"}, ["-preset", "8"]),
+}
+_FRAME_MUX_CODEC = {"h264": "libx264", "hevc": "libx265", "av1": "libsvtav1"}
+_FRAME_MUX_OPTIONS = {
+    "h264": {"same_as_source": (("preset", "medium"), ("crf", "16")), "higher": (("preset", "medium"), ("crf", "14"))},
+    "hevc": {"same_as_source": (("preset", "medium"), ("crf", "18")), "higher": (("preset", "medium"), ("crf", "16"))},
+    "av1": {"same_as_source": (("preset", "8"), ("crf", "24")), "higher": (("preset", "8"), ("crf", "20"))},
+}
+_PART_ENCODER_OPTIONS = {"preset": "fast", "crf": "10", "bf": "0"}
+_DEFAULT_TILE = 512
+_DEFAULT_TILE_OVERLAP = 32
+_REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+class _ExecutionError(RuntimeError):
+    """Typed, non-crashing stage failure persisted as an error envelope."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        stage: str | None = None,
+        remediation: str | None = None,
+        recoverable: bool = False,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.stage = stage
+        self.remediation = remediation
+        self.recoverable = recoverable
+
+
+class _SubtitleExecutionError(_ExecutionError):
+    """Subtitle-only failure (kept for the original subtitle execution path)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(code, message, stage="assemble")
+
+
+class _StopRequested(Exception):
+    """A durable Stop/Cancel (or shutdown) reached a work boundary."""
+
+
+# ---------------------------------------------------------------------------
+# Injectable stage bindings (defaults are the real modules)
+# ---------------------------------------------------------------------------
+
+
+def _default_load_detector(weights_root: str, device: str, temp_dir: str | None) -> Any:
+    from nirmal.scanner import RfdetrDetector
+
+    return RfdetrDetector.load_verified(weights_root, device=device, temp_dir=temp_dir)
+
+
+def _default_load_verification_detector(settings: dict[str, Any], weights_root: str, device: str, temp_dir: str | None) -> Any:
+    from nirmal.verifier.rfdetr import RfdetrResidualBlockDetector
+
+    return RfdetrResidualBlockDetector.load_verified(
+        weights_root,
+        device=device,
+        temp_dir=temp_dir,
+        threshold=0.25 if settings.get("sensitivity") == "high" else 0.35,
+        prior_demosaic_sensitivity=settings.get("prior_demosaic_sensitivity", "normal"),
+        include_kinds=("mosaic_ltx", "prior_demosaic_rescue"),
+    )
+
+
+def _default_create_upscaler(model_id: str, weights_root: str | None, geometry: Any) -> Any:
+    from nirmal.upscale.spandrel_adapter import create_spandrel_adapter
+
+    return create_spandrel_adapter(model_id, weights_root, geometry)
+
+
+def _lazy(module: str, name: str) -> Callable[..., Any]:
+    def call(*args: Any, **kwargs: Any) -> Any:
+        import importlib
+
+        return getattr(importlib.import_module(module), name)(*args, **kwargs)
+
+    call.__name__ = name
+    return call
+
+
+@dataclass
+class V2StageBindings:
+    """Stage entry points used by the executor.
+
+    Production uses the defaults (the real scanner, LTX worker, verifier,
+    verified muxer, Spandrel adapter, and subtitle engine). Tests can supply
+    deterministic doubles to exercise the real media, store, and control flow
+    without model weights; such runs are plumbing checks, not inference.
+    """
+
+    load_detector: Callable[[str, str, str | None], Any] = _default_load_detector
+    load_verification_detector: Callable[[dict[str, Any], str, str, str | None], Any] = _default_load_verification_detector
+    create_restore_worker: Callable[[str, str], Any] | None = None
+    create_upscaler: Callable[[str, str | None, Any], Any] = _default_create_upscaler
+    generate_subtitles: Callable[..., Any] = generate_subtitles
+    scan_video: Callable[..., Any] = field(default_factory=lambda: _lazy("nirmal.scanner", "scan_video"))
+    restore_manifest: Callable[..., Any] = field(default_factory=lambda: _lazy("nirmal.restore", "restore_manifest"))
+    verify_frame_pairs: Callable[..., Any] = field(default_factory=lambda: _lazy("nirmal.verifier", "verify_frame_pairs"))
+    assemble_verified_output: Callable[..., Any] = field(default_factory=lambda: _lazy("nirmal.muxer.verified", "assemble_verified_output"))
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def _release_cuda_memory() -> None:
+    """Free Python references and cached CUDA blocks between model stages."""
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return
+    with contextlib.suppress(Exception):
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+
+
+_VRAM_CACHE: dict[str, Any] = {"at": 0.0, "value": (None, None)}
+
+
+def _vram_sample() -> tuple[float | None, float | None]:
+    """Measured device VRAM in MiB (used, total); ``None`` when unobservable."""
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        with contextlib.suppress(Exception):
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                free, total = torch.cuda.mem_get_info()
+                return round((total - free) / 1048576, 1), round(total / 1048576, 1)
+    now = time.monotonic()
+    if now - _VRAM_CACHE["at"] < 5.0:
+        return _VRAM_CACHE["value"]
+    value: tuple[float | None, float | None] = (None, None)
+    executable = shutil.which("nvidia-smi")
+    if executable is not None:
+        with contextlib.suppress(Exception):
+            result = subprocess.run(
+                [executable, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                used, total = (float(part.strip()) for part in result.stdout.splitlines()[0].split(",")[:2])
+                value = (used, total)
+    _VRAM_CACHE.update(at=now, value=value)
+    return value
+
+
+def _sha256_file(path: Path, stop: Callable[[], bool] | None = None) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+            if stop is not None and stop():
+                raise _StopRequested()
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _tool(name: str) -> str:
+    executable = shutil.which(name)
+    if executable is None:
+        raise _ExecutionError(f"{name}_unavailable", f"{name} is required on PATH for this v2 stage.", remediation=f"Install {name} and restart Nirmal Core.")
+    return executable
+
+
+def _ffprobe_json(path: Path) -> dict[str, Any]:
+    result = subprocess.run(
+        [_tool("ffprobe"), "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode != 0:
+        raise _ExecutionError("probe_failed", "ffprobe could not read the media file.")
+    try:
+        data = json.loads(result.stdout)
+    except ValueError as exc:
+        raise _ExecutionError("probe_failed", "ffprobe returned malformed output.") from exc
+    return data if isinstance(data, dict) else {}
+
+
+_ENCODER_CACHE: dict[str, frozenset[str]] = {}
+
+
+def _ffmpeg_encoders() -> frozenset[str]:
+    if "value" not in _ENCODER_CACHE:
+        result = subprocess.run(
+            [_tool("ffmpeg"), "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        names: set[str] = set()
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and len(fields[0]) == 6 and fields[0][0] == "V":
+                names.add(fields[1])
+        _ENCODER_CACHE["value"] = frozenset(names)
+    return _ENCODER_CACHE["value"]
+
+
+@dataclass(frozen=True)
+class _MediaInfo:
+    path: Path
+    width: int
+    height: int
+    fps: Fraction
+    time_base: Fraction
+    frame_pts: tuple[int, ...]
+    video_start_seconds: float | None
+    audio_start_seconds: float | None
+    audio_stream_count: int
+    subtitle_codecs: tuple[str | None, ...]
+    color: dict[str, str | None]
+    color_tags: tuple[int, int, int, int]
+
+    @property
+    def frame_count(self) -> int:
+        return len(self.frame_pts)
+
+    @property
+    def frame_duration(self) -> Fraction:
+        return Fraction(self.fps.denominator, self.fps.numerator)
+
+    @property
+    def duration_seconds(self) -> float:
+        if not self.frame_pts:
+            return 0.0
+        return float(Fraction(self.frame_pts[-1] - self.frame_pts[0]) * self.time_base + self.frame_duration)
+
+
+def _decoded_pts(path: Path, stop: Callable[[], bool] | None = None) -> tuple[list[int], Fraction, Fraction, tuple[int, int, int, int], int, int]:
+    import av
+
+    with av.open(str(path), mode="r") as container:
+        if not container.streams.video:
+            raise _ExecutionError("no_video_stream", "The media file has no video stream.")
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
+        time_base = stream.time_base
+        rate = stream.average_rate or stream.guessed_rate
+        if time_base is None or rate is None or rate.numerator <= 0:
+            raise _ExecutionError("unknown_frame_rate", "The video stream has no usable time base or frame rate.")
+        codec = stream.codec_context
+        tags = (int(codec.color_primaries or 2), int(codec.color_trc or 2), int(codec.colorspace or 2), int(codec.color_range or 0))
+        pts: list[int] = []
+        for index, frame in enumerate(container.decode(stream)):
+            if frame.pts is None:
+                raise _ExecutionError("missing_pts", "A decoded video frame has no presentation timestamp.")
+            value = int(frame.pts)
+            if pts and value <= pts[-1]:
+                raise _ExecutionError("non_monotonic_pts", "Decoded video timestamps are not strictly increasing.")
+            pts.append(value)
+            if stop is not None and index % 256 == 0 and stop():
+                raise _StopRequested()
+        if not pts:
+            raise _ExecutionError("empty_video", "The video stream contains no decodable frames.")
+        return pts, Fraction(time_base.numerator, time_base.denominator), Fraction(rate.numerator, rate.denominator), tags, int(codec.width), int(codec.height)
+
+
+def _media_info(path: Path, stop: Callable[[], bool] | None = None) -> _MediaInfo:
+    probe = _ffprobe_json(path)
+    streams = [item for item in probe.get("streams", []) if isinstance(item, dict)]
+    video = next((item for item in streams if item.get("codec_type") == "video"), None)
+    if video is None:
+        raise _ExecutionError("no_video_stream", "The media file has no video stream.")
+    audio = [item for item in streams if item.get("codec_type") == "audio"]
+    subtitles = [item for item in streams if item.get("codec_type") == "subtitle"]
+    pts, time_base, fps, tags, width, height = _decoded_pts(path, stop)
+
+    def start(item: dict[str, Any] | None) -> float | None:
+        try:
+            return float(item["start_time"]) if item and item.get("start_time") not in {None, "N/A"} else None
+        except (TypeError, ValueError):
+            return None
+
+    def color_name(key: str) -> str | None:
+        value = video.get(key)
+        return value if isinstance(value, str) and value not in {"unknown", "N/A", "reserved"} else None
+
+    return _MediaInfo(
+        path=path,
+        width=width,
+        height=height,
+        fps=fps,
+        time_base=time_base,
+        frame_pts=tuple(pts),
+        video_start_seconds=start(video),
+        audio_start_seconds=start(audio[0]) if audio else None,
+        audio_stream_count=len(audio),
+        subtitle_codecs=tuple(item.get("codec_name") for item in subtitles),
+        color={key: color_name(key) for key in ("color_primaries", "color_transfer", "color_space", "color_range")},
+        color_tags=tags,
+    )
+
+
+def _audio_packet_digests(path: Path) -> list[tuple[int, str, float | None, float | None, float]]:
+    """Per audio stream payload digest and measured packet timeline in stream order."""
+    import av
+
+    with av.open(str(path), mode="r") as container:
+        audio = list(container.streams.audio)
+        if not audio:
+            return []
+        digests = {stream.index: hashlib.sha256() for stream in audio}
+        counts = dict.fromkeys(digests, 0)
+        starts: dict[int, Fraction | None] = dict.fromkeys(digests)
+        ends: dict[int, Fraction | None] = dict.fromkeys(digests)
+        resolutions = {
+            stream.index: Fraction(stream.time_base.numerator, stream.time_base.denominator)
+            for stream in audio
+            if stream.time_base is not None
+        }
+        for packet in container.demux(*audio):
+            if packet.size == 0:
+                continue
+            stream_id = packet.stream.index
+            payload = bytes(packet)
+            digests[stream_id].update(payload)
+            counts[stream_id] += 1
+            time_base = resolutions.get(stream_id)
+            if packet.pts is not None and time_base is not None:
+                packet_start = int(packet.pts) * time_base
+                packet_end = packet_start + max(0, int(packet.duration or 0)) * time_base
+                starts[stream_id] = packet_start if starts[stream_id] is None else min(starts[stream_id], packet_start)
+                ends[stream_id] = packet_end if ends[stream_id] is None else max(ends[stream_id], packet_end)
+        result: list[tuple[int, str, float | None, float | None, float]] = []
+        for stream in audio:
+            stream_id = stream.index
+            start = starts[stream_id]
+            end = ends[stream_id]
+            duration = float(end - start) if start is not None and end is not None else None
+            resolution = float(resolutions.get(stream_id, Fraction(1, 1000)))
+            result.append((counts[stream_id], digests[stream_id].hexdigest(), float(start) if start is not None else None, duration, resolution))
+        return result
+
+
+def _resize_rgb(pixels: Any, width: int, height: int) -> Any:
+    import av
+    import numpy as np
+
+    if pixels.shape[1] == width and pixels.shape[0] == height:
+        return pixels
+    frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(pixels), format="rgb24")
+    return frame.reformat(width=width, height=height, format="rgb24", interpolation="LANCZOS").to_ndarray()
+
+
+@dataclass(frozen=True)
+class _ScalePlan:
+    scaled_width: int
+    scaled_height: int
+    output_width: int
+    output_height: int
+    crop: tuple[int, int] | None
+    pad: tuple[int, int] | None
+    beyond_native: bool
+
+
+def _even(value: float) -> int:
+    rounded = max(2, int(round(value)))
+    return rounded - (rounded % 2)
+
+
+def _scale_plan(scale: dict[str, Any], target_policy: str, width: int, height: int, native: int) -> _ScalePlan:
+    if scale.get("kind") == "factor":
+        factor = float(scale["value"])
+        if factor > native:
+            raise _ExecutionError("scale_unsupported", "The requested scale exceeds the verified model's native scale.", stage="upscale")
+        out_w, out_h = _even(width * factor), _even(height * factor)
+        return _ScalePlan(out_w, out_h, out_w, out_h, None, None, False)
+    target_w, target_h = int(scale["width"]), int(scale["height"])
+    target_w, target_h = target_w - target_w % 2, target_h - target_h % 2
+    if target_w < 2 or target_h < 2:
+        raise _ExecutionError("scale_unsupported", "The requested target geometry is too small.", stage="upscale")
+    fit = min(target_w / width, target_h / height)
+    cover = max(target_w / width, target_h / height)
+    if target_policy == "crop":
+        scaled_w, scaled_h = max(target_w, _even(width * cover)), max(target_h, _even(height * cover))
+        return _ScalePlan(scaled_w, scaled_h, target_w, target_h, ((scaled_w - target_w) // 2, (scaled_h - target_h) // 2), None, cover > native)
+    scaled_w, scaled_h = min(target_w, _even(width * fit)), min(target_h, _even(height * fit))
+    if target_policy == "pad":
+        return _ScalePlan(scaled_w, scaled_h, target_w, target_h, None, ((target_w - scaled_w) // 2, (target_h - scaled_h) // 2), fit > native)
+    return _ScalePlan(scaled_w, scaled_h, scaled_w, scaled_h, None, None, fit > native)
+
+
+def _apply_scale_plan(pixels: Any, plan: _ScalePlan) -> Any:
+    import numpy as np
+
+    resized = _resize_rgb(pixels, plan.scaled_width, plan.scaled_height)
+    if plan.crop is not None:
+        x, y = plan.crop
+        return np.ascontiguousarray(resized[y:y + plan.output_height, x:x + plan.output_width])
+    if plan.pad is not None:
+        x, y = plan.pad
+        canvas = np.zeros((plan.output_height, plan.output_width, 3), dtype=np.uint8)
+        canvas[y:y + plan.scaled_height, x:x + plan.scaled_width] = resized
+        return canvas
+    return resized
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    torch = sys.modules.get("torch")
+    oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None) if torch is not None else None
+    if oom_type is not None and isinstance(exc, oom_type):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).casefold()
+
+
+class _FrameUpscaler:
+    """Run a verified frame adapter full-frame or in fixed-size overlapping tiles.
+
+    Tiles always have the adapter's exact input geometry (edge tiles shift
+    inward instead of padding), so one verified adapter instance serves every
+    tile. Full-frame inference falls back to tiling on a CUDA out-of-memory.
+    """
+
+    def __init__(
+        self,
+        create: Callable[[str, str | None, Any], Any],
+        model_id: str,
+        weights_root: str | None,
+        geometry: Any,
+        tile_size: int | None,
+        tile_overlap: int | None,
+    ) -> None:
+        self._create = create
+        self._model_id = model_id
+        self._weights_root = weights_root
+        self._geometry = geometry
+        self._adapter: Any = None
+        self.tile: int | None = None
+        self.overlap = 0
+        self.crop_hw: tuple[int, int] | None = None
+        if tile_size is None:
+            self._adapter = create(model_id, weights_root, geometry)
+        else:
+            self._init_tiled(int(tile_size), int(tile_overlap or 0))
+        capabilities = self._adapter.capabilities()
+        factors = [float(value) for value in capabilities.scale_factors]
+        if not factors or factors[0] <= 0 or factors[0] != int(factors[0]):
+            raise _ExecutionError("upscale_model_invalid", "The verified model reported an unusable native scale.", stage="upscale")
+        self.scale = int(factors[0])
+        self.device = str(capabilities.device)
+        self.precision = str(capabilities.precision)
+
+    @property
+    def mode(self) -> str:
+        return "tiled" if self.tile is not None else "full_frame"
+
+    def _init_tiled(self, tile: int, overlap: int) -> None:
+        height, width = self._geometry.height, self._geometry.width
+        overlap = max(0, min(overlap, tile // 2))
+        crop_h = min(height, tile + 2 * overlap)
+        crop_w = min(width, tile + 2 * overlap)
+        tile_geometry = replace(self._geometry, width=crop_w, height=crop_h, frame_count=None)
+        self._adapter = self._create(self._model_id, self._weights_root, tile_geometry)
+        self.tile, self.overlap, self.crop_hw = tile, overlap, (crop_h, crop_w)
+
+    def close(self) -> None:
+        self._adapter = None
+        _release_cuda_memory()
+
+    def _infer(self, pixels: Any, identity: Any) -> Any:
+        from nirmal.upscale.contract import WindowSpec
+
+        outputs = self._adapter.process_window([pixels], WindowSpec(identity.index, identity.index + 1, 0, 0), [identity])
+        if len(outputs) != 1 or outputs[0].identity != identity:
+            raise _ExecutionError("upscale_contract_violation", "The upscaler changed frame identity or count.", stage="upscale")
+        return outputs[0].pixels
+
+    def upscale(self, pixels: Any, identity: Any) -> Any:
+        if self.tile is None:
+            try:
+                return self._infer(pixels, identity)
+            except Exception as exc:
+                if not _is_cuda_oom(exc):
+                    raise
+                logger.warning("Full-frame upscale exhausted GPU memory; switching to %spx tiles.", _DEFAULT_TILE)
+                self._adapter = None
+                _release_cuda_memory()
+                self._init_tiled(_DEFAULT_TILE, _DEFAULT_TILE_OVERLAP)
+        return self._tiled(pixels, identity)
+
+    def _tiled(self, pixels: Any, identity: Any) -> Any:
+        import numpy as np
+
+        assert self.tile is not None and self.crop_hw is not None
+        height, width = pixels.shape[:2]
+        crop_h, crop_w = self.crop_hw
+        scale = self.scale
+        core_h = crop_h - 2 * self.overlap if crop_h < height else height
+        core_w = crop_w - 2 * self.overlap if crop_w < width else width
+        output = np.empty((height * scale, width * scale, 3), dtype=np.uint8)
+        for y0 in range(0, height, max(1, core_h)):
+            y1 = min(y0 + core_h, height)
+            cy = min(max(y0 - self.overlap, 0), height - crop_h)
+            for x0 in range(0, width, max(1, core_w)):
+                x1 = min(x0 + core_w, width)
+                cx = min(max(x0 - self.overlap, 0), width - crop_w)
+                tile = np.ascontiguousarray(pixels[cy:cy + crop_h, cx:cx + crop_w])
+                result = self._infer(tile, identity)
+                output[y0 * scale:y1 * scale, x0 * scale:x1 * scale] = result[(y0 - cy) * scale:(y1 - cy) * scale, (x0 - cx) * scale:(x1 - cx) * scale]
+        return output
+
+
+class _PartEncoder:
+    """High-quality yuv444p H.264 part writer that preserves source PTS and time base."""
+
+    def __init__(self, path: Path, width: int, height: int, fps: Fraction, time_base: Fraction, color_tags: tuple[int, int, int, int]) -> None:
+        import av
+
+        if "libx264" not in av.codecs_available:
+            raise _ExecutionError("encoder_missing", "PyAV has no libx264 encoder for verified upscale parts.", stage="upscale")
+        self.path = path
+        self._time_base = time_base
+        options = {"video_track_timescale": str(time_base.denominator)} if time_base.numerator == 1 else {}
+        self._container = av.open(str(path), mode="w", format="mp4", options=options)
+        stream = self._container.add_stream("libx264", rate=fps)
+        codec = stream.codec_context
+        codec.width, codec.height, codec.pix_fmt = width, height, "yuv444p"
+        codec.time_base = time_base
+        codec.color_primaries, codec.color_trc, codec.colorspace, codec.color_range = color_tags
+        codec.options = dict(_PART_ENCODER_OPTIONS)
+        stream.time_base = time_base
+        self._stream = stream
+        self.frames = 0
+
+    def encode(self, pixels: Any, pts: int) -> None:
+        import av
+        from av.video.reformatter import Colorspace
+
+        frame = av.VideoFrame.from_ndarray(pixels, format="rgb24").reformat(format="yuv444p", dst_colorspace=Colorspace.ITU709)
+        frame.pts = pts
+        frame.time_base = self._time_base
+        for packet in self._stream.encode(frame):
+            self._container.mux(packet)
+        self.frames += 1
+
+    def close(self) -> None:
+        for packet in self._stream.encode(None):
+            self._container.mux(packet)
+        self._container.close()
+
+    def abort(self) -> None:
+        with contextlib.suppress(Exception):
+            self._container.close()
+        with contextlib.suppress(OSError):
+            self.path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Control and telemetry (used from the pipeline worker thread)
+# ---------------------------------------------------------------------------
+
+
+class _StageControl:
+    """Honor durable Stop / Pause / Resume at executor work boundaries."""
+
+    def __init__(self, store: JobStore, job_id: str, stop_event: threading.Event, poll_seconds: float = 0.2) -> None:
+        self._store = store
+        self._job_id = job_id
+        self._stop_event = stop_event
+        self._poll = poll_seconds
+        self._last_check = 0.0
+        self._last_stop_probe = 0.0
+        self.current_stage: str | None = None
+
+    def stop_requested(self) -> bool:
+        """Non-blocking Stop probe for cancel callbacks; polls the store at most every poll interval."""
+        if self._stop_event.is_set():
+            return True
+        now = time.monotonic()
+        if now - self._last_stop_probe < self._poll:
+            return False
+        self._last_stop_probe = now
+        try:
+            state = self._store.get_v2_job(self._job_id)["state"]
+        except Exception:  # noqa: BLE001 - a vanished job must stop work
+            self._stop_event.set()
+            return True
+        if state in _STOP_STATES:
+            self._stop_event.set()
+            return True
+        return False
+
+    def boundary(self, stage: str) -> None:
+        """Block until ``stage`` may run: raises on Stop, waits while paused, re-enters on resume."""
+        self.current_stage = stage
+        target = _STAGE_STATE[stage]
+        while True:
+            if self._stop_event.is_set():
+                raise _StopRequested()
+            snapshot = self._store.get_v2_job(self._job_id)
+            state = snapshot["state"]
+            if state in _STOP_STATES:
+                self._stop_event.set()
+                raise _StopRequested()
+            if state in {"completed", "failed"}:
+                raise _StopRequested()
+            if snapshot.get("requested_action") == "pause" and (state in _ACTIVE_STATES or state == "queued"):
+                self._store.pause_v2_execution(self._job_id)
+                continue
+            if state == "paused":
+                self._stop_event.wait(self._poll)
+                continue
+            if state == target and snapshot.get("stage") == stage:
+                self._last_check = time.monotonic()
+                return
+            if not self._store.begin_v2_stage(self._job_id, stage):
+                self._stop_event.wait(self._poll)
+
+    def check(self, stage: str, *, force: bool = False) -> None:
+        """Cheap in-loop boundary: always honors the in-memory stop flag, polls the store at most every poll interval."""
+        if self._stop_event.is_set():
+            raise _StopRequested()
+        now = time.monotonic()
+        if force or now - self._last_check >= self._poll:
+            self._last_check = now
+            self.boundary(stage)
+
+
+class _Telemetry:
+    """Measured progress and ``telemetry_frame`` samples pushed to the v2 event stream."""
+
+    def __init__(self, store: JobStore, job_id: str, stages: tuple[str, ...], interval_seconds: float) -> None:
+        self._store = store
+        self._job_id = job_id
+        total = sum(_STAGE_WEIGHTS[stage] for stage in stages) or 1.0
+        self._weights = {stage: _STAGE_WEIGHTS[stage] / total for stage in stages}
+        self._interval = interval_seconds
+        self._completed: set[str] = set()
+        self._stage_fps: dict[str, float] = {}
+        self._stage: str | None = None
+        self._stage_started = time.monotonic()
+        self._samples: deque[tuple[float, int]] = deque(maxlen=32)
+        self._last_emit = 0.0
+        self.skipped_frames = 0
+        self.reconstructed_frames = 0
+
+    def start_stage(self, stage: str) -> None:
+        if stage != self._stage:
+            self._stage = stage
+            self._stage_started = time.monotonic()
+            self._samples.clear()
+
+    def finish_stage(self, stage: str, frames: int | None = None) -> None:
+        elapsed = time.monotonic() - self._stage_started if self._stage == stage else None
+        if frames and elapsed and elapsed > 0:
+            self._stage_fps[stage] = frames / elapsed
+        self._completed.add(stage)
+
+    def report(
+        self,
+        stage: str,
+        done: int | None,
+        total: int | None,
+        *,
+        force: bool = False,
+        event_type: str = "job.state",
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        self.start_stage(stage)
+        now = time.monotonic()
+        if done is not None:
+            self._samples.append((now, int(done)))
+        if not force and now - self._last_emit < self._interval:
+            return
+        self._last_emit = now
+        elapsed = now - self._stage_started
+        fps_avg = (done / elapsed) if done and elapsed > 0 else None
+        fps_current = None
+        if len(self._samples) >= 2:
+            (t0, f0), (t1, f1) = self._samples[0], self._samples[-1]
+            if t1 > t0 and f1 >= f0:
+                fps_current = (f1 - f0) / (t1 - t0)
+        stage_pct = round(min(100.0, 100.0 * done / total), 2) if done is not None and total else None
+        overall = sum(self._weights.get(name, 0.0) for name in self._completed if name != stage)
+        if stage_pct is not None:
+            overall += self._weights.get(stage, 0.0) * stage_pct / 100.0
+        eta = round((total - done) / fps_avg, 1) if fps_avg and total and done is not None and total >= done else None
+        used, vram_total = _vram_sample()
+        bottleneck = min(self._stage_fps, key=self._stage_fps.__getitem__) if self._stage_fps else None
+        telemetry = {
+            "fps_current": round(fps_current, 3) if fps_current is not None else None,
+            "fps_avg": round(fps_avg, 3) if fps_avg is not None else None,
+            "vram_used_mb": used,
+            "vram_total_mb": vram_total,
+            "stage_name": stage,
+            "stage_pct": stage_pct,
+            "overall_pct": round(min(100.0, overall * 100.0), 2),
+            "eta_sec": eta,
+            "skipped_frames": int(self.skipped_frames),
+            "reconstructed_frames": int(self.reconstructed_frames),
+            "bottleneck_stage": bottleneck,
+            "worker_pid": os.getpid(),
+        }
+        progress: dict[str, Any] = {"frames_done": done, "frames_total": total}
+        if extra:
+            progress.update(extra)
+        with contextlib.suppress(Exception):
+            self._store.record_v2_progress(self._job_id, stage=stage, progress=progress, telemetry=telemetry, event_type=event_type)
+
+
+@dataclass
+class _RestoreOutcome:
+    replacements: Any = None
+    results: tuple[Any, ...] = ()
+    source_sha256: str | None = None
+    replacement_sha256: dict[int, str] = field(default_factory=dict)
+    clean_ranges: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def has_replacements(self) -> bool:
+        return self.replacements is not None and bool(self.replacements.frame_indices)
+
+
+@dataclass
+class _UpscaleOutcome:
+    part_paths: list[Path]
+    part_ids: list[str]
+    frame_count: int
+    first_pts: int
+    time_base: Fraction
+    width: int
+    height: int
+    model_id: str
+    device: str
+    precision: str
+    inference_mode: str
+    beyond_native: bool
+
+
+@dataclass
+class _JobContext:
+    job_id: str
+    request: dict[str, Any]
+    mode: str
+    source: Path
+    output: Path
+    workdir: Path
+    control: _StageControl
+    telemetry: _Telemetry
+    stages: tuple[str, ...]
+    candidates: list[Path] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Executor
+# ---------------------------------------------------------------------------
 
 
 class ProductionV2Executor:
-    """Run real standalone subtitle jobs through the pinned local engine and muxer.
+    """Run real v2 jobs for all seven modes through verified local stages.
 
-    Submission returns once a background task owns the job. Inference and muxing
-    are work-boundary operations: Stop waits for the active operation to return,
-    and Pause suspends between operations. A muxed candidate is not published to
-    the requested output path until a durable store transaction accepts the
-    completion, so a Stop that wins first cannot publish an output.
+    Submission returns once a background task owns the job. Stage work runs on
+    a worker thread; Stop and Pause are honored only at work boundaries (scan
+    checkpoints, restore windows, upscale frames/parts, between muxes). Video
+    jobs are serialized and share the process GPU gate with v1 scans so model
+    stages never contend for VRAM; GPU memory is released between stages.
     """
 
-    def __init__(self, store: JobStore) -> None:
+    supported_modes = ALL_V2_MODES
+
+    def __init__(
+        self,
+        store: JobStore,
+        *,
+        runtime: LocalRuntime | None = None,
+        gpu_gate: Any | None = None,
+        bindings: V2StageBindings | None = None,
+        progress_interval_seconds: float = 1.0,
+    ) -> None:
         self._store = store
+        self._runtime = runtime or LocalRuntime()
+        self._gpu_gate = gpu_gate
+        self._bindings = bindings or V2StageBindings()
+        self._progress_interval = progress_interval_seconds
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._stop_events: dict[str, threading.Event] = {}
+        self._video_slot: asyncio.Lock | None = None
         self._closed = False
+
+    @property
+    def runtime(self) -> LocalRuntime:
+        return self._runtime
 
     async def submit(
         self,
@@ -54,19 +890,37 @@ class ProductionV2Executor:
         on_finished: Callable[[str], Awaitable[dict[str, Any]]],
     ) -> None:
         request = snapshot.get("request") or {}
-        if request.get("mode") != "subtitle_only" or request.get("subtitle_action") != "generate":
-            raise V2WorkerUnavailable("The production v2 executor currently supports generated subtitle-only jobs.")
-        if not isinstance(request.get("subtitle"), dict):
-            raise V2WorkerUnavailable("The frozen subtitle selection is unavailable.")
+        mode = request.get("mode")
+        source = request.get("source")
+        if not isinstance(source, dict) or not isinstance(source.get("path"), str) or not source["path"]:
+            raise V2WorkerUnavailable("The frozen source path is unavailable.")
+        if not isinstance(snapshot.get("output_path"), str) or not snapshot["output_path"]:
+            raise V2WorkerUnavailable("The frozen output path is unavailable.")
+        if mode == "subtitle_only":
+            if request.get("subtitle_action") != "generate":
+                raise V2WorkerUnavailable("subtitle_only jobs with existing subtitles are skipped, not executed.")
+            if not isinstance(request.get("subtitle"), dict):
+                raise V2WorkerUnavailable("The frozen subtitle selection is unavailable.")
+        elif mode in VIDEO_REQUIRED_MODES:
+            if mode in RESTORATION_MODES and not isinstance(request.get("restoration_settings"), dict):
+                raise V2WorkerUnavailable("The frozen restoration settings are unavailable.")
+            if mode in UPSCALE_MODES and not isinstance(request.get("upscale"), dict):
+                raise V2WorkerUnavailable("The frozen upscale settings are unavailable.")
+            if mode in COMBINED_SUBTITLE_MODES:
+                action = request.get("subtitle_action")
+                if action not in {"generate", "preserve_existing"}:
+                    raise V2WorkerUnavailable("The frozen subtitle action is unavailable.")
+                if action == "generate" and not isinstance(request.get("subtitle"), dict):
+                    raise V2WorkerUnavailable("The frozen subtitle selection is unavailable.")
+        else:
+            raise V2WorkerUnavailable("Unsupported v2 job mode.")
         if self._closed:
             raise V2WorkerUnavailable("The production v2 executor is shutting down.")
         if job_id in self._tasks:
             return
-
         stop_event = threading.Event()
         self._stop_events[job_id] = stop_event
-        task = asyncio.create_task(self._run(job_id, snapshot, on_finished, stop_event))
-        self._tasks[job_id] = task
+        self._tasks[job_id] = asyncio.create_task(self._run(job_id, snapshot, on_finished, stop_event))
 
     async def request_stop(self, job_id: str) -> None:
         stop_event = self._stop_events.get(job_id)
@@ -87,6 +941,25 @@ class ProductionV2Executor:
         on_finished: Callable[[str], Awaitable[dict[str, Any]]],
         stop_event: threading.Event,
     ) -> None:
+        try:
+            if (snapshot.get("request") or {}).get("mode") == "subtitle_only":
+                await self._run_subtitle_only(job_id, snapshot, stop_event)
+            else:
+                await self._run_video(job_id, snapshot, stop_event)
+        finally:
+            self._stop_events.pop(job_id, None)
+            if self._tasks.get(job_id) is asyncio.current_task():
+                self._tasks.pop(job_id, None)
+            try:
+                await on_finished(job_id)
+            except Exception:  # noqa: BLE001 - ownership cleanup must not become a second worker failure
+                pass
+
+    # ------------------------------------------------------------------
+    # subtitle_only (original verified path)
+    # ------------------------------------------------------------------
+
+    async def _run_subtitle_only(self, job_id: str, snapshot: dict[str, Any], stop_event: threading.Event) -> None:
         candidate: Path | None = None
         subtitle_path: Path | None = None
         try:
@@ -102,22 +975,19 @@ class ProductionV2Executor:
                 return
 
             subtitle = request["subtitle"]
-            model_root = os.environ.get("NIRMAL_SUBTITLE_MODEL_ROOT")
+            model_root = self._runtime.subtitle_model_root()
             try:
                 result = await asyncio.to_thread(
-                    generate_subtitles,
+                    self._bindings.generate_subtitles,
                     source,
-                    **({"model_root": Path(model_root)} if model_root else {}),
+                    **({"model_root": model_root} if model_root else {}),
                     checkpoint=subtitle["checkpoint"],
                     device=subtitle["device"],
                 )
             except SubtitleEngineError as exc:
                 raise _SubtitleExecutionError(exc.reason_code, "Local subtitle generation failed.") from exc
             if result.status != "generated" or not isinstance(result.srt, str) or not result.srt.strip():
-                raise _SubtitleExecutionError(
-                    "source_changed",
-                    "The source no longer matches the subtitle-only request.",
-                )
+                raise _SubtitleExecutionError("source_changed", "The source no longer matches the subtitle-only request.")
             self._verify_input_identity(source, request.get("input_identity"))
             if not await self._at_work_boundary(job_id, stop_event):
                 return
@@ -165,34 +1035,22 @@ class ProductionV2Executor:
                         return
                     continue
                 return
-        except _SubtitleExecutionError as exc:
+        except _ExecutionError as exc:
             await asyncio.to_thread(self._store.fail_v2_subtitle_execution, job_id, exc.code)
         except Exception:  # noqa: BLE001 - persist a truthful failed job for unexpected stage errors
-            await asyncio.to_thread(
-                self._store.fail_v2_subtitle_execution,
-                job_id,
-                "subtitle_execution_failed",
-            )
+            await asyncio.to_thread(self._store.fail_v2_subtitle_execution, job_id, "subtitle_execution_failed")
         finally:
             with contextlib.suppress(OSError):
                 if candidate is not None:
                     candidate.unlink(missing_ok=True)
                 if subtitle_path is not None:
                     subtitle_path.unlink(missing_ok=True)
-            self._stop_events.pop(job_id, None)
-            current = self._tasks.get(job_id)
-            if current is asyncio.current_task():
-                self._tasks.pop(job_id, None)
-            try:
-                await on_finished(job_id)
-            except Exception:  # noqa: BLE001 - ownership cleanup must not become a second worker failure
-                pass
 
     async def _at_work_boundary(self, job_id: str, stop_event: threading.Event) -> bool:
-        """Honor Stop and Pause only between inference and mux work units."""
+        """Honor Stop and Pause only between subtitle inference and mux work units."""
         while True:
             snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
-            if stop_event.is_set() or snapshot["state"] in {"stopping", "cancelling", "stopped", "cancelled"}:
+            if stop_event.is_set() or snapshot["state"] in _STOP_STATES:
                 return False
             if snapshot["state"] == "assembling" and snapshot.get("requested_action") == "pause":
                 await asyncio.to_thread(self._store.pause_v2_subtitle_execution, job_id)
@@ -201,32 +1059,1083 @@ class ProductionV2Executor:
                 await asyncio.sleep(0.05)
                 continue
             if snapshot["state"] == "queued":
-                started = await asyncio.to_thread(self._store.begin_v2_subtitle_execution, job_id)
-                if not started:
-                    continue
+                await asyncio.to_thread(self._store.begin_v2_subtitle_execution, job_id)
                 continue
             return snapshot["state"] == "assembling"
 
+    # ------------------------------------------------------------------
+    # Video and combined modes
+    # ------------------------------------------------------------------
+
+    async def _run_video(self, job_id: str, snapshot: dict[str, Any], stop_event: threading.Event) -> None:
+        request = snapshot["request"]
+        mode = str(request["mode"])
+        output = Path(snapshot["output_path"])
+        gpu_owner = f"v2-video:{job_id}"
+        gpu_held = False
+        ctx: _JobContext | None = None
+        keep_parts = bool((request.get("segmentation") or {}).get("keep_parts", True))
+        outcome = "failed"
+        if self._video_slot is None:
+            self._video_slot = asyncio.Lock()
+        slot_held = False
+        try:
+            slot_held = await self._acquire_slot(stop_event)
+            if not slot_held:
+                outcome = "stopped"
+                return
+            gpu_held = await self._acquire_gpu(job_id, gpu_owner, stop_event)
+            if not gpu_held and self._gpu_gate is not None:
+                outcome = "stopped"
+                return
+            workdir = self._create_workdir(request, output, job_id)
+            control = _StageControl(self._store, job_id, stop_event)
+            ctx = _JobContext(
+                job_id=job_id,
+                request=request,
+                mode=mode,
+                source=Path(request["source"]["path"]),
+                output=output,
+                workdir=workdir,
+                control=control,
+                telemetry=_Telemetry(self._store, job_id, V2_MODE_STAGES[mode], self._progress_interval),
+                stages=V2_MODE_STAGES[mode],
+            )
+            self._verify_input_identity(ctx.source, request.get("input_identity"))
+            await asyncio.to_thread(self._execute_pipeline, ctx)
+            outcome = "completed"
+        except _StopRequested:
+            outcome = "stopped"
+        except _ExecutionError as exc:
+            failed = await asyncio.to_thread(
+                self._store.fail_v2_execution,
+                job_id,
+                exc.code,
+                stage=exc.stage or (ctx.control.current_stage if ctx else None),
+                message=str(exc),
+                remediation=exc.remediation,
+                recoverable=exc.recoverable,
+            )
+            if failed.get("state") in _STOP_STATES or failed.get("requested_action") in {"stop", "cancel"}:
+                outcome = "stopped"
+        except Exception as exc:  # noqa: BLE001 - persist a truthful failed job, never crash the core
+            logger.warning("v2 job %s failed in stage %s (%s).", job_id, ctx.control.current_stage if ctx else None, type(exc).__name__)
+            failed = await asyncio.to_thread(
+                self._store.fail_v2_execution,
+                job_id,
+                "v2_execution_failed",
+                stage=ctx.control.current_stage if ctx else None,
+                message="The v2 processing operation failed unexpectedly.",
+            )
+            if failed.get("state") in _STOP_STATES or failed.get("requested_action") in {"stop", "cancel"}:
+                outcome = "stopped"
+        finally:
+            if ctx is not None:
+                await asyncio.to_thread(self._cleanup, ctx, outcome, keep_parts)
+            if gpu_held and self._gpu_gate is not None:
+                self._gpu_gate.release(gpu_owner)
+            if slot_held and self._video_slot is not None:
+                self._video_slot.release()
+            await asyncio.to_thread(_release_cuda_memory)
+
+    async def _acquire_slot(self, stop_event: threading.Event) -> bool:
+        """Serialize video jobs while still honoring a Stop that arrives during the wait."""
+        assert self._video_slot is not None
+        while not stop_event.is_set():
+            if not self._video_slot.locked():
+                # Uncontended asyncio.Lock.acquire returns without yielding, so
+                # no other task can take the slot between the check and here.
+                await self._video_slot.acquire()
+                return True
+            await asyncio.sleep(0.1)
+        return False
+
+    async def _acquire_gpu(self, job_id: str, owner: str, stop_event: threading.Event) -> bool:
+        if self._gpu_gate is None:
+            return False
+        while not stop_event.is_set():
+            if self._gpu_gate.try_acquire(owner):
+                return True
+            snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
+            if snapshot["state"] in _STOP_STATES:
+                return False
+            await asyncio.sleep(0.25)
+        return False
+
+    @staticmethod
+    def _create_workdir(request: dict[str, Any], output: Path, job_id: str) -> Path:
+        output_settings = request.get("output") or {}
+        base = Path(output_settings["temp_root"]) if output_settings.get("temp_root") else output.parent
+        base.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=f".nirmal-v2-{job_id[:8]}-", dir=base))
+
+    def _cleanup(self, ctx: _JobContext, outcome: str, keep_parts: bool) -> None:
+        for candidate in ctx.candidates:
+            with contextlib.suppress(OSError):
+                candidate.unlink(missing_ok=True)
+        shutil.rmtree(ctx.workdir, ignore_errors=True)
+        if outcome == "stopped":
+            return
+        with contextlib.suppress(Exception):
+            for part in self._store.list_job_parts(ctx.job_id):
+                if part["state"] in {"queued", "processing", "finalizing"}:
+                    self._store.transition_job_part(part["part_id"], "failed", failure_details={"code": "job_ended_before_part_commit", "message": "The job ended before this part was verified."})
+        if keep_parts:
+            return
+        # Completed or failed without keep_parts: remove this job's verified parts.
+        with contextlib.suppress(Exception):
+            parts = self._store.list_job_parts(ctx.job_id)
+            removable = [part for part in parts if part["state"] in {"ready", "partial_ready", "failed"}]
+            root = self._parts_root(ctx.request, ctx.output)
+            for part in removable:
+                with contextlib.suppress(OSError):
+                    (root / part["output_relpath"]).unlink(missing_ok=True)
+            if removable:
+                self._store.discard_job_parts(ctx.job_id, [part["part_id"] for part in removable])
+            with contextlib.suppress(OSError):
+                (root / ".nirmal-parts" / ctx.job_id).rmdir()
+
+    @staticmethod
+    def _parts_root(request: dict[str, Any], output: Path) -> Path:
+        settings = request.get("output") or {}
+        return Path(settings.get("temp_root") or settings.get("output_root") or output.parent)
+
+    def _execute_pipeline(self, ctx: _JobContext) -> None:
+        stop = ctx.control.stop_requested
+        ctx.control.boundary(ctx.stages[0])
+        source_info = _media_info(ctx.source, stop)
+        ctx.metrics["source"] = {
+            "width": source_info.width,
+            "height": source_info.height,
+            "frame_count": source_info.frame_count,
+            "fps": f"{source_info.fps.numerator}/{source_info.fps.denominator}",
+            "duration_seconds": round(source_info.duration_seconds, 6),
+            "audio_streams": source_info.audio_stream_count,
+            "subtitle_streams": len(source_info.subtitle_codecs),
+        }
+        restore = _RestoreOutcome()
+        upscale_input = ctx.source
+        if "scan" in ctx.stages:
+            restore = self._run_restoration(ctx, source_info)
+        upscaled: _UpscaleOutcome | None = None
+        if "upscale" in ctx.stages:
+            ctx.control.boundary("upscale")
+            if restore.has_replacements:
+                intermediate = ctx.workdir / "restored-intermediate.mp4"
+                self._assemble_restored(ctx, source_info, restore, intermediate, intermediate_output=True, stage="upscale")
+                self._release_restore(restore)
+                upscale_input = intermediate
+            upscaled = self._run_upscale(ctx, upscale_input, source_info)
+            self._release_restore(restore)
+
+        ctx.control.boundary("assemble")
+        subtitle_mode = ctx.mode in SUBTITLE_MODES
+        final_candidate = ctx.output.with_name(f".{ctx.output.stem}.nirmal-{uuid.uuid4().hex}.candidate{ctx.output.suffix}")
+        ctx.output.parent.mkdir(parents=True, exist_ok=True)
+        ctx.candidates.append(final_candidate)
+        video_destination = ctx.workdir / f"video{ctx.output.suffix}" if subtitle_mode else final_candidate
+        if upscaled is not None:
+            self._final_mux_upscaled(ctx, upscaled, source_info, video_destination, include_subtitles=not subtitle_mode)
+            expected_geometry = (upscaled.width, upscaled.height)
+        elif restore.has_replacements:
+            self._assemble_restored(ctx, source_info, restore, video_destination, intermediate_output=False, stage="assemble")
+            expected_geometry = (source_info.width, source_info.height)
+        else:
+            self._remux_source(ctx, source_info, video_destination, include_subtitles=not subtitle_mode)
+            expected_geometry = (source_info.width, source_info.height)
+        self._release_restore(restore)
+        subtitle_result: dict[str, Any] | None = None
+        if subtitle_mode:
+            ctx.control.check("assemble", force=True)
+            subtitle_result = self._apply_subtitles(ctx, video_destination, final_candidate)
+        self._verify_input_identity(ctx.source, ctx.request.get("input_identity"))
+        self._store.complete_v2_stage(ctx.job_id, "assemble", {"candidate_ready": True, "subtitles": subtitle_result})
+        ctx.telemetry.finish_stage("assemble", source_info.frame_count)
+
+        ctx.control.boundary("output_verify")
+        verification = self._verify_output(ctx, final_candidate, source_info, expected_geometry, subtitle_result)
+        if verification["verdict"] != "pass":
+            failed = [check["name"] for check in verification["checks"] if check["verdict"] != "pass"]
+            raise _ExecutionError(
+                "output_verification_failed",
+                "The output candidate failed verification: " + ", ".join(failed) + ".",
+                stage="output_verify",
+            )
+        overwrite = (ctx.request.get("output") or {}).get("overwrite") == "replace"
+        metrics = {
+            **ctx.metrics,
+            "telemetry": {
+                "skipped_frames": ctx.telemetry.skipped_frames,
+                "reconstructed_frames": ctx.telemetry.reconstructed_frames,
+                "worker_pid": os.getpid(),
+            },
+        }
+        while True:
+            outcome = self._store.commit_v2_output(
+                ctx.job_id,
+                verification=verification,
+                publish=lambda: self._publish_candidate(final_candidate, ctx.output, overwrite=overwrite),
+                metrics=metrics,
+            )
+            if outcome == "completed":
+                ctx.candidates.remove(final_candidate)
+                return
+            if outcome == "pause":
+                ctx.control.boundary("output_verify")
+                continue
+            raise _StopRequested()
+
+    # -- restoration (Stage 1-3) ---------------------------------------------
+
+    def _run_restoration(self, ctx: _JobContext, source_info: _MediaInfo) -> _RestoreOutcome:
+        from nirmal.api.jobs import _resolve_scan_device
+        from nirmal.core.models import SourceMedia, SpanKind, SpanManifest, SpanRecord, SpanROI, SpanState
+        from nirmal.muxer.frame_mux import ReplacementFrameStore
+        from nirmal.restore import RestoreConfig
+        from nirmal.scanner import probe_media
+        from nirmal.scanner.manifest import sha256_file
+
+        settings = dict(ctx.request["restoration_settings"])
+        status = self._runtime.restoration_status(settings)
+        if not status.ready or status.weights_root is None or status.python_executable is None:
+            raise _ExecutionError(
+                status.reason_code or "restoration_engine_unavailable",
+                "The verified restoration stack (licensed detector, LTX worker, weights) is not ready.",
+                stage="scan",
+                remediation="Configure NIRMAL_LTX_WORKER_PYTHON and a weights root, or adopt Kukkiri weights in the Model Hub.",
+                recoverable=True,
+            )
+        if settings.get("full_frame") is True:
+            raise _ExecutionError("full_frame_unsupported", "Full-frame restoration is unavailable in the LTX worker contract.", stage="scan")
+        if settings.get("respect_hard_cuts", True) is not True:
+            raise _ExecutionError("hard_cut_protection_required", "Stage 1 requires hard-cut protection to remain enabled.", stage="scan")
+
+        # Stage 1: scan
+        ctx.control.boundary("scan")
+        stop = ctx.control.stop_requested
+        device = _resolve_scan_device(settings)
+        detector = self._bindings.load_detector(status.weights_root, device, str(ctx.workdir))
+        probe = probe_media(ctx.source)
+
+        def scan_progress(progress: dict[str, object]) -> None:
+            decoded = progress.get("decoded_frame")
+            total = progress.get("total_frames")
+            ctx.telemetry.report(
+                "scan",
+                int(decoded) + 1 if isinstance(decoded, int) else None,
+                int(total) if isinstance(total, int) else source_info.frame_count,
+                extra={"phase": progress.get("phase"), "detector_fps": progress.get("detector_fps"), "positive_count": progress.get("positive_count")},
+            )
+
+        try:
+            result = self._bindings.scan_video(
+                ctx.source,
+                job_id=ctx.job_id,
+                detector=detector,
+                coarse_stride=6,
+                threshold=0.25 if settings.get("sensitivity") == "high" else 0.35,
+                prior_demosaic_sensitivity=settings.get("prior_demosaic_sensitivity", "normal"),
+                gap_bridge_frames=settings.get("gap_bridge_frames", 18),
+                context_padding_frames=settings.get("context_padding_frames", 12),
+                minimum_area_percent=settings.get("minimum_area_percent", 2.0),
+                respect_hard_cuts=True,
+                journal_path=ctx.workdir / "scan.sqlite3",
+                probe=probe,
+                progress_callback=scan_progress,
+                control_callback=lambda: ctx.control.check("scan"),
+            )
+        finally:
+            del detector
+            _release_cuda_memory()
+        manifest = result.manifest
+        active = [span for span in manifest.spans if str(getattr(span.kind, "value", span.kind)) != SpanKind.CLEAN_PASSTHROUGH.value]
+        reconstructed = sum(span.end_frame - span.start_frame + 1 for span in active)
+        ctx.telemetry.reconstructed_frames = 0
+        ctx.telemetry.skipped_frames = max(0, manifest.frame_count - reconstructed)
+        self._store.complete_v2_stage(ctx.job_id, "scan", {
+            "frame_count": manifest.frame_count,
+            "span_count": len(manifest.spans),
+            "active_span_count": len(active),
+            "active_frame_count": reconstructed,
+            "hard_cut_frames": list(result.hard_cut_frames),
+        })
+        ctx.telemetry.report("scan", manifest.frame_count, manifest.frame_count, force=True)
+        ctx.telemetry.finish_stage("scan", manifest.frame_count)
+        ctx.metrics["scan"] = {"active_span_count": len(active), "active_frame_count": reconstructed, "frame_count": manifest.frame_count}
+        if not active:
+            bypass = {"skip_bypass": True, "reason": "no_mosaic_spans_detected", "passthrough_frames": manifest.frame_count}
+            self._store.complete_v2_stage(ctx.job_id, "restore", bypass)
+            self._store.complete_v2_stage(ctx.job_id, "verify", bypass)
+            return _RestoreOutcome(source_sha256=manifest.source_sha256)
+
+        # Stage 2: restore
+        ctx.control.boundary("restore")
+        source_sha = sha256_file(ctx.source)
+        if source_sha != manifest.source_sha256:
+            raise _ExecutionError("source_changed", "The source changed after the Stage 1 scan.", stage="restore")
+        width, height = manifest.width, manifest.height
+        fps = manifest.fps or source_info.fps
+        time_base = manifest.time_base or source_info.time_base
+
+        def span_roi(frame: int, box: Any) -> SpanROI:
+            x0, y0 = max(0, math.floor(box.x0)), max(0, math.floor(box.y0))
+            return SpanROI(frame=frame, x0=x0, y0=y0, x1=max(x0 + 1, math.ceil(box.x1)), y1=max(y0 + 1, math.ceil(box.y1)))
+
+        records = [
+            SpanRecord(
+                span_id=str(uuid.uuid4()),
+                start_frame=span.start_frame,
+                end_frame=span.end_frame,
+                kind=SpanKind(str(getattr(span.kind, "value", span.kind))),
+                state=SpanState.RESTORING,
+                shot_id=span.shot_id,
+                confidence=span.confidence,
+                rois=[span_roi(frame, box) for frame, box in span.rois],
+                context_start_frame=span.context_start_frame,
+                context_end_frame=span.context_end_frame,
+                retry_count=span.retry_count,
+                metrics={"scanner_span_id": span.span_id},
+            )
+            for span in active
+        ]
+        core_manifest = SpanManifest(
+            job_id=ctx.job_id,
+            source=SourceMedia(
+                path=str(ctx.source),
+                sha256=source_sha,
+                width=width,
+                height=height,
+                fps_num=fps.numerator,
+                fps_den=fps.denominator,
+                time_base_num=time_base.numerator,
+                time_base_den=time_base.denominator,
+            ),
+            spans=records,
+        )
+        lora_paths = settings.get("lora_paths") or []
+        strength = settings.get("ltx_strength")
+        window_frames = settings.get("ltx_window_frames")
+        overlap_frames = settings.get("ltx_overlap_frames")
+        config = RestoreConfig(
+            strength=float(strength) if isinstance(strength, (int, float)) and not isinstance(strength, bool) else 1.05,
+            window_frames=window_frames if isinstance(window_frames, int) and not isinstance(window_frames, bool) else 96,
+            seam_overlap_frames=overlap_frames if isinstance(overlap_frames, int) and not isinstance(overlap_frames, bool) else 12,
+            adapter_path=lora_paths[0] if len(lora_paths) == 1 else None,
+        )
+        create_worker = self._bindings.create_restore_worker or self._runtime.ltx_client
+        worker = create_worker(status.weights_root, status.python_executable)
+        replacements = ReplacementFrameStore(expected_hw=(height, width), spill_dir=ctx.workdir / "replacements", max_memory_frames=16)
+        cancel_event = threading.Event()
+
+        def cancel_check() -> bool:
+            if stop():
+                cancel_event.set()
+                return True
+            return False
+
+        def on_checkpoint(checkpoint: Any) -> None:
+            ctx.telemetry.reconstructed_frames = len(replacements.frame_indices)
+            ctx.telemetry.report(
+                "restore",
+                len(replacements.frame_indices),
+                reconstructed,
+                extra={"window_index": checkpoint.window_index, "window_count": checkpoint.window_count, "phase": checkpoint.phase},
+            )
+            ctx.control.check("restore")
+
+        try:
+            restored = self._bindings.restore_manifest(
+                manifest=core_manifest,
+                source_path=ctx.source,
+                worker=worker,
+                config=config,
+                frame_sink=replacements.frame_sink,
+                cancel_event=cancel_event,
+                cancel_check=cancel_check,
+                checkpoint_callback=on_checkpoint,
+            )
+        except BaseException:
+            replacements.close()
+            raise
+        if restored.status == "cancelled" or stop():
+            replacements.close()
+            raise _StopRequested()
+        if restored.status != "completed":
+            replacements.close()
+            raise _ExecutionError(
+                restored.error_code or "restore_failed",
+                "The restoration stage did not produce a complete result.",
+                stage="restore",
+                recoverable=restored.status == "unavailable",
+            )
+        counts: dict[str, int] = {}
+        for span_result in restored.span_results:
+            counts[span_result.status.value] = counts.get(span_result.status.value, 0) + 1
+        ctx.telemetry.reconstructed_frames = len(replacements.frame_indices)
+        self._store.complete_v2_stage(ctx.job_id, "restore", {
+            "span_status_counts": counts,
+            "total_inference_calls": restored.total_inference_calls,
+            "replacement_frame_count": len(replacements.frame_indices),
+            "lora_adapter": Path(config.adapter_path).name if config.adapter_path else None,
+        })
+        ctx.telemetry.report("restore", len(replacements.frame_indices), reconstructed, force=True)
+        ctx.telemetry.finish_stage("restore", len(replacements.frame_indices))
+        _release_cuda_memory()
+
+        # Stage 3: verify
+        try:
+            return self._run_verification(ctx, settings, status.weights_root, device, records, replacements, source_sha, width, height, manifest)
+        except BaseException:
+            replacements.close()
+            raise
+
+    def _run_verification(self, ctx, settings, weights_root, device, records, replacements, source_sha, width, height, manifest) -> _RestoreOutcome:  # type: ignore[no-untyped-def]
+        from nirmal.core.models import SpanKind, SpanROI, VerificationSettings
+        from nirmal.restore import compute_window_crop_rect, effective_roi_for_frame, iter_frame_range, resolve_span_rois
+        from nirmal.verifier import VerificationStatus
+
+        ctx.control.boundary("verify")
+        detector = self._bindings.load_verification_detector(settings, weights_root, device, str(ctx.workdir))
+        verification_settings = VerificationSettings.model_validate(settings.get("verification") or {})
+        results: list[Any] = []
+        verified_frames = 0
+        total_frames = sum(span.end_frame - span.start_frame + 1 for span in records)
+        try:
+            for span in records:
+                ctx.control.check("verify", force=True)
+                indices = range(span.start_frame, span.end_frame + 1)
+                if any(index not in replacements for index in indices):
+                    raise _ExecutionError("restored_frames_missing", "Restored-frame artifacts are missing for a span.", stage="verify")
+                resolved = resolve_span_rois(span, width, height)
+                if resolved is None:
+                    raise _ExecutionError("verification_roi_missing", "A restored span has no usable ROI evidence.", stage="verify")
+                rois = []
+                for frame_index in indices:
+                    boxes, polygons = effective_roi_for_frame(resolved, frame_index, width, height)
+                    rect = compute_window_crop_rect([(boxes, polygons)], width, height, margin_px=0, align_multiple=1)
+                    rois.append(SpanROI(frame=frame_index, x0=rect.x0, y0=rect.y0, x1=rect.x1, y1=rect.y1))
+
+                def source_frames(span: Any = span) -> Iterator[Any]:
+                    for _, frame in iter_frame_range(ctx.source, span.start_frame, span.end_frame, expected_width=width, expected_height=height, cancel_check=lambda: False):
+                        ctx.control.check("verify")
+                        yield frame
+
+                def restored_frames(span: Any = span) -> Iterator[Any]:
+                    for index in range(span.start_frame, span.end_frame + 1):
+                        yield replacements.get(index)
+
+                result = self._bindings.verify_frame_pairs(
+                    source_frames(),
+                    restored_frames(),
+                    detector=detector,
+                    rois=tuple(rois),
+                    start_frame=span.start_frame,
+                    source_sha256=source_sha,
+                    retries_used=span.retry_count,
+                    settings=verification_settings,
+                )
+                results.append(result)
+                verified_frames += result.frame_count
+                ctx.telemetry.report("verify", verified_frames, total_frames, extra={"span_status": result.status.value, "thresholds_calibrated": result.thresholds_calibrated})
+                if result.status is not VerificationStatus.PASS:
+                    raise _ExecutionError(
+                        "verification_failed",
+                        f"Stage 3 verification returned {result.status.value} for a restored span.",
+                        stage="verify",
+                        remediation="Review the span in the editor or adjust restoration settings and retry.",
+                    )
+        finally:
+            del detector
+            _release_cuda_memory()
+        expected = sorted(index for result in results for index in range(result.start_frame, result.end_frame + 1))
+        if expected != list(replacements.frame_indices):
+            raise _ExecutionError("verification_coverage_mismatch", "Verified frame coverage does not match restored frames.", stage="verify")
+        digests = {index: replacements.frame_sha256(index) for index in expected}
+        clean = tuple(
+            (span.start_frame, span.end_frame)
+            for span in manifest.spans
+            if str(getattr(span.kind, "value", span.kind)) == SpanKind.CLEAN_PASSTHROUGH.value
+        )
+        self._store.complete_v2_stage(ctx.job_id, "verify", {
+            "verified_span_count": len(results),
+            "verified_frame_count": verified_frames,
+            "thresholds_calibrated": all(result.thresholds_calibrated for result in results),
+            "statuses": [result.status.value for result in results],
+        })
+        ctx.telemetry.report("verify", verified_frames, total_frames, force=True)
+        ctx.telemetry.finish_stage("verify", verified_frames)
+        ctx.metrics["restore"] = {"replacement_frames": len(expected), "verified_spans": len(results)}
+        return _RestoreOutcome(replacements, tuple(results), source_sha, digests, clean)
+
+    @staticmethod
+    def _release_restore(restore: _RestoreOutcome) -> None:
+        if restore.replacements is not None:
+            with contextlib.suppress(Exception):
+                restore.replacements.close()
+            restore.replacements = None
+
+    def _assemble_restored(
+        self,
+        ctx: _JobContext,
+        source_info: _MediaInfo,
+        restore: _RestoreOutcome,
+        destination: Path,
+        *,
+        intermediate_output: bool,
+        stage: str,
+    ) -> None:
+        from nirmal.muxer.frame_mux import FrameMuxConfig, FrameMuxStatus
+
+        output_settings = ctx.request.get("output") or {}
+        if intermediate_output:
+            config = FrameMuxConfig(
+                video_codec="libx264",
+                pix_fmt="yuv444p",
+                codec_options=(("preset", "fast"), ("crf", "8")),
+                preserve_audio=False,
+                preserve_subtitles=False,
+                expected_clean_ranges=restore.clean_ranges,
+            )
+        else:
+            codec_id = str(output_settings.get("codec", "h264"))
+            quality = str(output_settings.get("quality", "same_as_source"))
+            if codec_id not in _FRAME_MUX_CODEC:
+                raise _ExecutionError("codec_unsupported", "The requested output codec is unsupported.", stage=stage)
+            config = FrameMuxConfig(
+                video_codec=_FRAME_MUX_CODEC[codec_id],
+                codec_options=_FRAME_MUX_OPTIONS[codec_id].get(quality, _FRAME_MUX_OPTIONS[codec_id]["same_as_source"]),
+                preserve_audio=True,
+                preserve_subtitles=ctx.mode not in SUBTITLE_MODES,
+                preserve_metadata=True,
+                expected_clean_ranges=restore.clean_ranges,
+            )
+        total = source_info.frame_count
+
+        def progress(done: int, replaced: int) -> None:
+            ctx.telemetry.report(stage, done, total, extra={"replaced_frames": replaced, "operation": "verified_frame_assembly"})
+
+        result = self._bindings.assemble_verified_output(
+            ctx.source,
+            destination,
+            restore.replacements,
+            restore.results,
+            source_sha256=restore.source_sha256,
+            config=config,
+            expected_replacement_sha256=restore.replacement_sha256,
+            cancel_check=ctx.control.stop_requested,
+            progress_callback=progress,
+        )
+        if not result.ok:
+            if result.status is FrameMuxStatus.CANCELLED:
+                raise _StopRequested()
+            raise _ExecutionError(result.error_code or "frame_mux_failed", "Verified frame assembly failed.", stage=stage)
+        ctx.metrics["assembly" if not intermediate_output else "restored_intermediate"] = {
+            "total_video_frames": result.total_video_frames,
+            "replaced_frame_count": result.replaced_frame_count,
+            "passthrough_frame_count": result.passthrough_frame_count,
+            "audio_streams_copied": result.audio_streams_copied,
+            "timeline_verified": result.timeline_verified,
+        }
+
+    # -- upscale ---------------------------------------------------------------
+
+    def _run_upscale(self, ctx: _JobContext, input_path: Path, source_info: _MediaInfo) -> _UpscaleOutcome:
+        import av
+        from av.video.reformatter import Colorspace
+
+        from nirmal.core.checkpoints import identity_fingerprint
+        from nirmal.upscale.contract import FrameIdentity, StreamGeometry
+
+        settings = dict(ctx.request["upscale"])
+        model_id = str(settings["model_id"])
+        status = self._runtime.upscale_status(model_id)
+        if not status.available:
+            raise _ExecutionError(
+                "upscale_model_unavailable",
+                "The selected upscale model is not verified and loadable on this machine.",
+                stage="upscale",
+                remediation="Download or import the pinned .safetensors artifact in the Model Hub.",
+                recoverable=True,
+            )
+        stop = ctx.control.stop_requested
+        info = source_info if input_path == ctx.source else _media_info(input_path, stop)
+        if info.frame_count != source_info.frame_count:
+            raise _ExecutionError("frame_count_mismatch", "The upscale input does not match the source frame count.", stage="upscale")
+        geometry = StreamGeometry(
+            width=info.width,
+            height=info.height,
+            pix_fmt="rgb24",
+            color_primaries=source_info.color.get("color_primaries"),
+            color_transfer=source_info.color.get("color_transfer"),
+            color_space=source_info.color.get("color_space"),
+            color_range=source_info.color.get("color_range"),
+            fps_num=info.fps.numerator,
+            fps_den=info.fps.denominator,
+            frame_count=info.frame_count,
+            time_base_num=info.time_base.numerator,
+            time_base_den=info.time_base.denominator,
+        )
+        try:
+            upscaler = _FrameUpscaler(self._bindings.create_upscaler, model_id, status.weights_root, geometry, settings.get("tile_size"), settings.get("tile_overlap"))
+        except _ExecutionError:
+            raise
+        except Exception as exc:
+            reason = getattr(exc, "reason_code", None)
+            code = reason if isinstance(reason, str) and reason.replace("_", "").isalnum() and reason.islower() else "upscale_model_load_failed"
+            raise _ExecutionError(code, "The verified upscale model could not be loaded.", stage="upscale") from exc
+        try:
+            plan = _scale_plan(settings["scale"], str(settings.get("target_policy", "preserve_aspect")), info.width, info.height, upscaler.scale)
+            input_sha = _sha256_file(input_path, stop)
+            identity = {
+                "version": 1,
+                "input_sha256": input_sha,
+                "model_id": model_id,
+                "output": [plan.output_width, plan.output_height],
+                "scale": settings["scale"],
+                "target_policy": settings.get("target_policy"),
+                "tiles": [settings.get("tile_size"), settings.get("tile_overlap")],
+                "encoder": _PART_ENCODER_OPTIONS,
+                "time_base": [info.time_base.numerator, info.time_base.denominator],
+            }
+            fingerprint = identity_fingerprint(identity)
+            ranges = self._part_ranges(ctx.request, info)
+            root = self._parts_root(ctx.request, ctx.output)
+            parts_dir = root / ".nirmal-parts" / ctx.job_id
+            parts_dir.mkdir(parents=True, exist_ok=True)
+            part_state = self._prepare_parts(ctx, ranges, info, fingerprint, root)
+            total = info.frame_count
+            done = 0
+            effective = f"{plan.output_width}x{plan.output_height}"
+            part_paths: list[Path] = []
+            part_ids: list[str] = []
+            encoder: _PartEncoder | None = None
+            current_part: dict[str, Any] | None = None
+            part_index = 0
+            ctx.control.boundary("upscale")
+            with av.open(str(input_path), mode="r") as container:
+                stream = container.streams.video[0]
+                stream.thread_type = "AUTO"
+                try:
+                    for frame_index, frame in enumerate(container.decode(stream)):
+                        if frame_index >= total or int(frame.pts) != info.frame_pts[frame_index]:
+                            raise _ExecutionError("frame_identity_mismatch", "Decoded frames do not match the planned frame timeline.", stage="upscale")
+                        start, end = ranges[part_index]
+                        prepared = part_state[part_index]
+                        if prepared["reused"]:
+                            done += 1
+                            if frame_index == end:
+                                part_paths.append(root / prepared["part"]["output_relpath"])
+                                part_ids.append(prepared["part"]["part_id"])
+                                part_index += 1
+                            continue
+                        if encoder is None:
+                            ctx.control.boundary("upscale")
+                            current_part = self._start_part(ctx, part_index, start, end, info, prepared)
+                            temp_path = parts_dir / f".part-{part_index:04d}.{uuid.uuid4().hex}.tmp.mp4"
+                            encoder = _PartEncoder(temp_path, plan.output_width, plan.output_height, info.fps, info.time_base, source_info.color_tags)
+                        rgb = frame.reformat(format="rgb24", src_colorspace=Colorspace.ITU709, dst_colorspace=Colorspace.ITU709).to_ndarray()
+                        native = upscaler.upscale(rgb, FrameIdentity(frame_index, int(frame.pts), info.time_base.numerator, info.time_base.denominator))
+                        encoder.encode(_apply_scale_plan(native, plan), int(frame.pts))
+                        done += 1
+                        ctx.telemetry.report(
+                            "upscale",
+                            done,
+                            total,
+                            event_type="upscale.progress",
+                            extra={
+                                "model_id": model_id,
+                                "current_frame": frame_index,
+                                "current_window": part_index,
+                                "completed_windows": part_index,
+                                "total_windows": len(ranges),
+                                "effective_resolution": effective,
+                                "effective_device": upscaler.device,
+                                "inference_mode": upscaler.mode,
+                            },
+                        )
+                        if frame_index == end:
+                            assert current_part is not None
+                            final = self._finish_part(ctx, encoder, current_part, root, info, fingerprint, identity)
+                            encoder = None
+                            part_paths.append(final)
+                            part_ids.append(current_part["part_id"])
+                            part_index += 1
+                            current_part = None
+                            ctx.control.check("upscale", force=True)
+                        else:
+                            ctx.control.check("upscale")
+                finally:
+                    if encoder is not None:
+                        encoder.abort()
+            if done != total or part_index != len(ranges):
+                raise _ExecutionError("frame_count_mismatch", "The upscale pass did not cover every source frame.", stage="upscale")
+            self._store.complete_v2_stage(ctx.job_id, "upscale", {
+                "model_id": model_id,
+                "frames": total,
+                "parts": len(part_paths),
+                "reused_parts": sum(1 for item in part_state if item["reused"]),
+                "effective_resolution": effective,
+                "device": upscaler.device,
+                "precision": upscaler.precision,
+                "inference_mode": upscaler.mode,
+                "native_scale": upscaler.scale,
+                "interpolated_beyond_native": plan.beyond_native,
+            })
+            ctx.telemetry.report("upscale", total, total, force=True, event_type="upscale.progress", extra={
+                "model_id": model_id, "current_frame": total - 1, "completed_windows": len(ranges), "total_windows": len(ranges),
+                "effective_resolution": effective, "effective_device": upscaler.device,
+            })
+            ctx.telemetry.finish_stage("upscale", total)
+            ctx.metrics["upscale"] = {"model_id": model_id, "effective_resolution": effective, "device": upscaler.device, "inference_mode": upscaler.mode, "parts": len(part_paths)}
+            return _UpscaleOutcome(
+                part_paths, part_ids, total, info.frame_pts[0], info.time_base, plan.output_width, plan.output_height,
+                model_id, upscaler.device, upscaler.precision, upscaler.mode, plan.beyond_native,
+            )
+        finally:
+            upscaler.close()
+
+    @staticmethod
+    def _part_ranges(request: dict[str, Any], info: _MediaInfo) -> list[tuple[int, int]]:
+        segmentation = request.get("segmentation") or {}
+        enabled = segmentation.get("enabled", "auto")
+        active = info.duration_seconds > 300 if enabled == "auto" else bool(enabled)
+        total = info.frame_count
+        if not active:
+            return [(0, total - 1)]
+        seconds = int(segmentation.get("target_part_duration_seconds", 300))
+        per_part = max(1, round(seconds * info.fps.numerator / info.fps.denominator))
+        return [(start, min(total - 1, start + per_part - 1)) for start in range(0, total, per_part)]
+
+    def _prepare_parts(self, ctx: _JobContext, ranges: list[tuple[int, int]], info: _MediaInfo, fingerprint: str, root: Path) -> list[dict[str, Any]]:
+        """Reuse parts verified for this exact identity (after a resumable Stop); discard stale ones."""
+        existing = {part["part_index"]: part for part in self._store.list_job_parts(ctx.job_id)}
+        checkpoints = {row["window_index"]: row for row in self._store.list_upscale_checkpoints(ctx.job_id)}
+        prepared: list[dict[str, Any]] = []
+        stale: list[str] = []
+        for index, (start, end) in enumerate(ranges):
+            part = existing.get(index)
+            checkpoint = checkpoints.get(index)
+            reused = False
+            if part is not None and part["state"] in {"ready", "partial_ready"}:
+                path = root / part["output_relpath"]
+                if (
+                    checkpoint is not None
+                    and checkpoint.get("identity_fingerprint") == fingerprint
+                    and checkpoint.get("output_sha256") == part.get("sha256")
+                    and part["start_frame"] == start
+                    and part["end_frame"] == end
+                    and path.is_file()
+                    and _sha256_file(path, ctx.control.stop_requested) == part.get("sha256")
+                ):
+                    reused = True
+                else:
+                    with contextlib.suppress(OSError):
+                        path.unlink(missing_ok=True)
+                    stale.append(part["part_id"])
+                    part = None
+            elif part is not None and part["state"] == "failed":
+                failure = part.get("failure_details") or {}
+                if failure.get("code") not in {"interrupted_after_restart", "stopped_before_part_commit"}:
+                    stale.append(part["part_id"])
+                    part = None
+            prepared.append({"reused": reused, "part": part})
+        if stale:
+            self._store.discard_job_parts(ctx.job_id, stale)
+        return prepared
+
+    def _start_part(self, ctx: _JobContext, index: int, start: int, end: int, info: _MediaInfo, prepared: dict[str, Any]) -> dict[str, Any]:
+        existing = prepared.get("part")
+        part = self._store.create_job_part(
+            ctx.job_id,
+            index,
+            start,
+            end,
+            info.frame_pts[start],
+            info.frame_pts[end],
+            info.time_base.numerator,
+            info.time_base.denominator,
+            start,
+            end,
+            f".nirmal-parts/{ctx.job_id}/part-{index:04d}.mp4",
+            part_id=existing["part_id"] if existing else None,
+        )
+        return self._store.transition_job_part(part["part_id"], "processing")
+
+    def _finish_part(self, ctx: _JobContext, encoder: _PartEncoder, part: dict[str, Any], root: Path, info: _MediaInfo, fingerprint: str, identity: dict[str, Any]) -> Path:
+        encoder.close()
+        final = root / part["output_relpath"]
+        published = self._store.publish_job_part(part["part_id"], encoder.path, final, frame_count=part["end_frame"] - part["start_frame"] + 1)
+        self._store.save_upscale_checkpoint(
+            ctx.job_id,
+            attempt=1,
+            window_index=part["part_index"],
+            window_start=part["start_frame"],
+            window_end=part["end_frame"],
+            pts=part["last_pts"],
+            time_base_num=info.time_base.numerator,
+            time_base_den=info.time_base.denominator,
+            identity=identity,
+            output_relpath=part["output_relpath"],
+            output_sha256=published["sha256"],
+        )
+        return final
+
+    def _final_mux_upscaled(self, ctx: _JobContext, upscaled: _UpscaleOutcome, source_info: _MediaInfo, destination: Path, *, include_subtitles: bool) -> None:
+        container = "mp4" if destination.suffix.casefold() == ".mp4" else "mkv"
+        if include_subtitles and source_info.subtitle_codecs and not subtitle_codecs_fit_container(list(source_info.subtitle_codecs), container):
+            raise _ExecutionError("subtitle_container_incompatible", "Source subtitle tracks cannot be kept in the output container.", stage="assemble")
+        command = [_tool("ffmpeg"), "-hide_banner", "-nostdin", "-xerror", "-n", "-copyts"]
+        if len(upscaled.part_paths) == 1:
+            command += ["-i", str(upscaled.part_paths[0])]
+        else:
+            listing = ctx.workdir / "parts.txt"
+            listing.write_text("".join("file '" + str(path).replace("'", "'\\''") + "'\n" for path in upscaled.part_paths), encoding="utf-8")
+            offset = Fraction(upscaled.first_pts) * upscaled.time_base
+            command += ["-itsoffset", f"{float(offset):.9f}", "-f", "concat", "-safe", "0", "-i", str(listing)]
+        command += ["-i", str(ctx.source), "-map", "0:v:0", "-map", "1:a?"]
+        if include_subtitles and source_info.subtitle_codecs:
+            command += ["-map", "1:s?"]
+        command += ["-map_metadata", "1", "-map_chapters", "1"]
+        command += self._encoder_args(ctx, stage="assemble")
+        command += self._color_args(source_info)
+        command += ["-c:a", "copy"]
+        if include_subtitles and source_info.subtitle_codecs:
+            command += ["-c:s", "copy"]
+        if container == "mp4":
+            command += ["-movflags", "+faststart"]
+        command += ["-progress", "pipe:1", "-nostats", str(destination)]
+        self._run_ffmpeg(ctx, command, stage="assemble", total_frames=upscaled.frame_count, label="final mux")
+
+    def _remux_source(self, ctx: _JobContext, source_info: _MediaInfo, destination: Path, *, include_subtitles: bool) -> None:
+        """skip_bypass: no mosaic spans were detected, so the source video is stream-copied losslessly."""
+        container = "mp4" if destination.suffix.casefold() == ".mp4" else "mkv"
+        keep_subtitles = include_subtitles and bool(source_info.subtitle_codecs)
+        if keep_subtitles and not subtitle_codecs_fit_container(list(source_info.subtitle_codecs), container):
+            raise _ExecutionError("subtitle_container_incompatible", "Source subtitle tracks cannot be kept in the output container.", stage="assemble")
+        command = [_tool("ffmpeg"), "-hide_banner", "-nostdin", "-xerror", "-n", "-i", str(ctx.source), "-map", "0:v:0", "-map", "0:a?"]
+        if keep_subtitles:
+            command += ["-map", "0:s?"]
+        command += ["-map_metadata", "0", "-map_chapters", "0", "-c", "copy"]
+        if container == "mp4":
+            command += ["-movflags", "+faststart"]
+        command += ["-progress", "pipe:1", "-nostats", str(destination)]
+        self._run_ffmpeg(ctx, command, stage="assemble", total_frames=source_info.frame_count, label="lossless passthrough remux")
+        ctx.metrics["assembly"] = {"strategy": "skip_bypass_stream_copy", "video_reencoded": False}
+
+    @staticmethod
+    def _encoder_args(ctx: _JobContext, *, stage: str) -> list[str]:
+        output_settings = ctx.request.get("output") or {}
+        codec_id = str(output_settings.get("codec", "h264"))
+        if codec_id not in _CODEC:
+            raise _ExecutionError("codec_unsupported", "The requested output codec is unsupported.", stage=stage)
+        encoder, crf_by_quality, extra = _CODEC[codec_id]
+        if encoder not in _ffmpeg_encoders():
+            raise _ExecutionError("encoder_unavailable", f"FFmpeg on this machine has no {encoder} encoder.", stage=stage, remediation="Install an FFmpeg build with the requested encoder.")
+        crf = crf_by_quality.get(str(output_settings.get("quality", "same_as_source")), crf_by_quality["same_as_source"])
+        return ["-c:v", encoder, *extra, "-crf", crf, "-pix_fmt", "yuv420p"]
+
+    @staticmethod
+    def _color_args(source_info: _MediaInfo) -> list[str]:
+        args: list[str] = []
+        for key, option in (("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc"), ("color_space", "-colorspace"), ("color_range", "-color_range")):
+            value = source_info.color.get(key)
+            if value:
+                args += [option, value]
+        return args
+
+    def _run_ffmpeg(self, ctx: _JobContext, command: list[str], *, stage: str, total_frames: int, label: str) -> None:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        latest: dict[str, int] = {"frame": 0}
+        stderr_tail: deque[str] = deque(maxlen=40)
+
+        def read_progress() -> None:
+            assert process.stdout is not None
+            for line in process.stdout:
+                if line.startswith("frame="):
+                    with contextlib.suppress(ValueError):
+                        latest["frame"] = int(line.split("=", 1)[1].strip())
+
+        def read_errors() -> None:
+            assert process.stderr is not None
+            for line in process.stderr:
+                stderr_tail.append(line.rstrip())
+
+        readers = [threading.Thread(target=read_progress, daemon=True), threading.Thread(target=read_errors, daemon=True)]
+        for reader in readers:
+            reader.start()
+        try:
+            while process.poll() is None:
+                if ctx.control.stop_requested():
+                    process.kill()
+                    process.wait(timeout=30)
+                    raise _StopRequested()
+                ctx.telemetry.report(stage, min(latest["frame"], total_frames), total_frames, extra={"operation": label})
+                time.sleep(0.25)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                with contextlib.suppress(Exception):
+                    process.wait(timeout=30)
+            for reader in readers:
+                reader.join(timeout=5)
+        if process.returncode != 0:
+            logger.warning("FFmpeg %s failed with exit code %s: %s", label, process.returncode, " | ".join(list(stderr_tail)[-5:]))
+            raise _ExecutionError("ffmpeg_failed", f"FFmpeg {label} failed.", stage=stage)
+        ctx.telemetry.report(stage, total_frames, total_frames, force=True, extra={"operation": label})
+
+    # -- subtitles ---------------------------------------------------------------
+
+    def _apply_subtitles(self, ctx: _JobContext, video: Path, destination: Path) -> dict[str, Any]:
+        action = ctx.request.get("subtitle_action")
+        try:
+            if action == "preserve_existing":
+                result = mux_preserving_source_subtitles(video_path=video, subtitle_source_path=ctx.source, output_path=destination, overwrite=False)
+                return {"action": action, "generated_subtitle_codec": None, "source_subtitle_streams_preserved": result.source_subtitle_streams_preserved}
+            subtitle = ctx.request["subtitle"]
+            model_root = self._runtime.subtitle_model_root()
+            try:
+                generated = self._bindings.generate_subtitles(
+                    ctx.source,
+                    **({"model_root": model_root} if model_root else {}),
+                    checkpoint=subtitle["checkpoint"],
+                    device=subtitle["device"],
+                )
+            except SubtitleEngineError as exc:
+                raise _ExecutionError(exc.reason_code if isinstance(exc.reason_code, str) else "subtitle_generation_failed", "Local subtitle generation failed.", stage="assemble") from exc
+            if generated.status != "generated" or not isinstance(generated.srt, str) or not generated.srt.strip():
+                raise _ExecutionError("subtitle_generation_failed", "The subtitle engine produced no subtitle cues.", stage="assemble")
+            _release_cuda_memory()
+            ctx.control.check("assemble", force=True)
+            srt = ctx.workdir / "generated.srt"
+            srt.write_text(generated.srt, encoding="utf-8", newline="")
+            result = mux_generated_english_subtitles(video_path=video, subtitle_path=srt, output_path=destination, overwrite=False)
+            return {"action": "generate", "generated_subtitle_codec": result.generated_subtitle_codec, "source_subtitle_streams_preserved": result.source_subtitle_streams_preserved}
+        except SubtitleMuxError as exc:
+            raise _ExecutionError("subtitle_mux_failed", "The subtitle track could not be muxed.", stage="assemble") from exc
+
+    # -- output verification -------------------------------------------------------
+
+    def _verify_output(
+        self,
+        ctx: _JobContext,
+        candidate: Path,
+        source_info: _MediaInfo,
+        geometry: tuple[int, int],
+        subtitle_result: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        stop = ctx.control.stop_requested
+        checks: list[dict[str, Any]] = []
+
+        def check(name: str, passed: bool, measured: Any, expected: Any, detail: str | None = None) -> None:
+            checks.append({"name": name, "verdict": "pass" if passed else "fail", "measured": measured, "expected": expected, "detail": detail})
+
+        ctx.telemetry.report("output_verify", 0, source_info.frame_count, force=True, extra={"operation": "decode_verify"})
+        try:
+            output_info = _media_info(candidate, stop)
+        except _ExecutionError as exc:
+            check("decodable", False, False, True, exc.code)
+            return {"verdict": "fail", "output_path": str(ctx.output), "checks": checks}
+        check("decodable", True, True, True)
+        check("frame_count", output_info.frame_count == source_info.frame_count, output_info.frame_count, source_info.frame_count)
+        if output_info.frame_count == source_info.frame_count:
+            timestamp_deltas = [
+                abs(float(Fraction(source_pts) * source_info.time_base - Fraction(output_pts) * output_info.time_base))
+                for source_pts, output_pts in zip(source_info.frame_pts, output_info.frame_pts)
+            ]
+            max_timestamp_delta = max(timestamp_deltas, default=0.0)
+            timestamp_tolerance = max(float(source_info.time_base), float(output_info.time_base), 1e-6)
+        else:
+            max_timestamp_delta = None
+            timestamp_tolerance = max(float(source_info.time_base), float(output_info.time_base), 1e-6)
+        check(
+            "video_timestamps",
+            max_timestamp_delta is not None and max_timestamp_delta <= timestamp_tolerance + 1e-9,
+            round(max_timestamp_delta, 9) if max_timestamp_delta is not None else None,
+            round(timestamp_tolerance, 9),
+            "Each output frame must retain its source presentation timestamp within one stream time-base tick.",
+        )
+        frame_seconds = float(source_info.frame_duration)
+        duration_delta = abs(output_info.duration_seconds - source_info.duration_seconds)
+        check("duration", duration_delta <= frame_seconds + 1e-6, round(output_info.duration_seconds, 6), round(source_info.duration_seconds, 6), "Must match within one frame.")
+        check("geometry", (output_info.width, output_info.height) == geometry, f"{output_info.width}x{output_info.height}", f"{geometry[0]}x{geometry[1]}")
+        check("audio_stream_count", output_info.audio_stream_count == source_info.audio_stream_count, output_info.audio_stream_count, source_info.audio_stream_count)
+        if source_info.audio_stream_count:
+            source_audio = _audio_packet_digests(source_info.path)
+            output_audio = _audio_packet_digests(candidate)
+            payload_match = len(source_audio) == len(output_audio) and all(
+                left[:2] == right[:2] for left, right in zip(source_audio, output_audio)
+            )
+            check("audio_bitexact", payload_match, [item[0] for item in output_audio], [item[0] for item in source_audio], "Audio packets must be stream-copied byte for byte.")
+            duration_match = len(source_audio) == len(output_audio) and all(
+                left[3] is not None
+                and right[3] is not None
+                and abs(left[3] - right[3]) <= max(left[4], right[4]) + 1e-9
+                for left, right in zip(source_audio, output_audio)
+            )
+            check(
+                "audio_duration",
+                duration_match,
+                [round(item[3], 6) if item[3] is not None else None for item in output_audio],
+                [round(item[3], 6) if item[3] is not None else None for item in source_audio],
+                "Copied audio packet timelines must retain each stream's measured duration within one timestamp tick.",
+            )
+            if source_info.video_start_seconds is not None and source_info.audio_start_seconds is not None and output_info.video_start_seconds is not None and output_info.audio_start_seconds is not None:
+                source_offset = source_info.video_start_seconds - source_info.audio_start_seconds
+                output_offset = output_info.video_start_seconds - output_info.audio_start_seconds
+                check("av_sync_offset", abs(output_offset - source_offset) <= frame_seconds + 1e-6, round(output_offset, 6), round(source_offset, 6), "Video/audio start offset must match within one frame.")
+        for key in ("color_primaries", "color_transfer", "color_space", "color_range"):
+            expected = source_info.color.get(key)
+            measured = output_info.color.get(key)
+            defaults = {None, "tv"} if key == "color_range" else {None, "bt709"}
+            check(key, measured == expected if expected else measured in defaults, measured, expected)
+        if subtitle_result is not None:
+            expected_subtitles = len(source_info.subtitle_codecs) + (1 if subtitle_result.get("generated_subtitle_codec") else 0)
+            check("subtitle_stream_count", len(output_info.subtitle_codecs) == expected_subtitles, len(output_info.subtitle_codecs), expected_subtitles)
+        verdict = "pass" if all(item["verdict"] == "pass" for item in checks) else "fail"
+        ctx.telemetry.report("output_verify", output_info.frame_count, source_info.frame_count, force=True, extra={"operation": "decode_verify"})
+        return {
+            "verdict": verdict,
+            "output_path": str(ctx.output),
+            "checks": checks,
+            "frame_count": output_info.frame_count,
+            "duration_seconds": round(output_info.duration_seconds, 6),
+            "width": output_info.width,
+            "height": output_info.height,
+        }
+
+    # -- shared helpers ------------------------------------------------------------
+
     @staticmethod
     def _verify_input_identity(source: Path, identity: Any) -> None:
+        def changed(code: str, message: str) -> _ExecutionError:
+            return _ExecutionError(code, message, remediation="Restore the original source file or resubmit the job.")
+
         try:
             metadata = source.lstat()
         except OSError as exc:
-            raise _SubtitleExecutionError("source_changed", "The source is no longer available.") from exc
-        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & reparse_flag:
-            raise _SubtitleExecutionError("source_changed", "The source is no longer a regular local file.")
+            raise changed("source_changed", "The source is no longer available.") from exc
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & _REPARSE_FLAG:
+            raise changed("source_changed", "The source is no longer a regular local file.")
         for parent in source.parents:
             try:
                 parent_metadata = parent.lstat()
             except OSError as exc:
-                raise _SubtitleExecutionError("source_changed", "The source path is no longer available.") from exc
-            if stat.S_ISLNK(parent_metadata.st_mode) or getattr(parent_metadata, "st_file_attributes", 0) & reparse_flag:
-                raise _SubtitleExecutionError("source_changed", "The source path contains a reparse point.")
+                raise changed("source_changed", "The source path is no longer available.") from exc
+            if stat.S_ISLNK(parent_metadata.st_mode) or getattr(parent_metadata, "st_file_attributes", 0) & _REPARSE_FLAG:
+                raise changed("source_changed", "The source path contains a reparse point.")
         if not isinstance(identity, dict):
-            raise _SubtitleExecutionError("source_identity_missing", "The frozen source identity is unavailable.")
+            raise changed("source_identity_missing", "The frozen source identity is unavailable.")
         if metadata.st_size != identity.get("size_bytes") or metadata.st_mtime_ns != identity.get("mtime_ns"):
-            raise _SubtitleExecutionError("source_changed", "The source changed after the v2 request was accepted.")
+            raise changed("source_changed", "The source changed after the v2 request was accepted.")
 
     @staticmethod
     def _write_srt(directory: Path, stem: str, content: str) -> Path:
@@ -245,15 +2154,15 @@ class ProductionV2Executor:
     @staticmethod
     def _publish_candidate(candidate: Path, output: Path, *, overwrite: bool) -> None:
         if not candidate.is_file() or candidate.stat().st_size == 0:
-            raise _SubtitleExecutionError("subtitle_mux_failed", "The verified mux candidate is unavailable.")
+            raise _ExecutionError("output_candidate_missing", "The verified output candidate is unavailable.", stage="output_verify")
         if overwrite:
             os.replace(candidate, output)
             return
         try:
             os.link(candidate, output)
         except FileExistsError as exc:
-            raise _SubtitleExecutionError("output_collision", "The requested output path already exists.") from exc
+            raise _ExecutionError("output_collision", "The requested output path already exists.", stage="output_verify") from exc
         candidate.unlink(missing_ok=True)
 
 
-__all__ = ["ProductionV2Executor"]
+__all__ = ["ProductionV2Executor", "V2StageBindings"]

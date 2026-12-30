@@ -1020,9 +1020,8 @@ def test_real_v2_health_models_and_denied_submissions_leave_store_empty(tmp_path
             denied += 1
             _assert_api_error(
                 client.post("/api/v2/jobs", json=_combined_job_body(source, output_root)),
-                422,
-                "unsupported_mode",
-                field="mode",
+                409,
+                "engine_not_available",
             )
             denied += 1
             _assert_api_error(
@@ -1053,9 +1052,8 @@ def test_real_v2_health_models_and_denied_submissions_leave_store_empty(tmp_path
             denied += 1
             _assert_api_error(
                 client.post("/api/v2/batches", json=_combined_batch_body(source, output_root)),
-                422,
-                "unsupported_mode",
-                field="mode",
+                409,
+                "engine_not_available",
             )
             denied += 1
             _assert_api_error(
