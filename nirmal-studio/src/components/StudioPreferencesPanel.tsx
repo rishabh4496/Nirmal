@@ -78,7 +78,7 @@ const THEME_OPTIONS: ReadonlyArray<{
   {
     value: 'mineral',
     label: 'Mineral',
-    description: 'Default dark jade-glass workspace.',
+    description: 'Obsidian charcoal reference monitor palette.',
   },
   {
     value: 'slate',
@@ -88,12 +88,12 @@ const THEME_OPTIONS: ReadonlyArray<{
   {
     value: 'paper',
     label: 'Paper',
-    description: 'Readable light palette for bright rooms.',
+    description: 'Bright daylight palette with neutral dark preview matte.',
   },
   {
     value: 'high-contrast',
     label: 'High contrast',
-    description: 'Solid borders, stark ink contrast, crisp focus rings.',
+    description: 'Solid borders, maximum contrast, crisp focus rings.',
   },
 ]
 
@@ -514,7 +514,11 @@ export function StudioPreferencesPanel({ defaultOpen = false }: StudioPreference
         aria-haspopup="dialog"
         onClick={() => setOpen((current) => !current)}
       >
-        <span className="nirmal-prefs-trigger-dot" aria-hidden="true" />
+        <svg className="nirmal-prefs-trigger-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+          <path d="M4 7h5m4 0h7M4 17h9m4 0h3" />
+          <circle cx="11" cy="7" r="2" />
+          <circle cx="15" cy="17" r="2" />
+        </svg>
         <span>Display</span>
       </button>
 
@@ -615,7 +619,9 @@ export function StudioPreferencesPanel({ defaultOpen = false }: StudioPreference
                       )
                     }
                   >
-                    −
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true" focusable="false">
+                      <path d="M5 12h14" />
+                    </svg>
                   </button>
                   <input
                     id={scaleInputId}
@@ -649,7 +655,9 @@ export function StudioPreferencesPanel({ defaultOpen = false }: StudioPreference
                       )
                     }
                   >
-                    +
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true" focusable="false">
+                      <path d="M5 12h14M12 5v14" />
+                    </svg>
                   </button>
                 </div>
                 {preferences.fontScale !== FONT_SCALE_DEFAULT && (

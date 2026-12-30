@@ -1,5 +1,7 @@
 import {
+  useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -88,9 +90,11 @@ export interface ProStudioWorkspaceProps {
   onBrowseOutputRoot: () => void
   onStartSingle: () => void
   onSubmitBatch: () => void
-  onOpenQueue: () => void
-  onOpenScan: () => void
-  onOpenModels: () => void
+  onOpenQueue?: () => void
+  onOpenScan?: () => void
+  onOpenModels?: () => void
+  spanTrackSlot?: ReactNode
+  activeScanJobId?: string | null
 }
 
 interface ProbeState {
@@ -207,9 +211,8 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     onBrowseOutputRoot,
     onStartSingle,
     onSubmitBatch,
-    onOpenQueue,
-    onOpenScan,
-    onOpenModels,
+    spanTrackSlot,
+    activeScanJobId,
   } = props
 
   const desktopShell = typeof window !== 'undefined' && isTauri()
@@ -233,6 +236,9 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const frameSeqRef = useRef(0)
   const frameAbortRef = useRef<AbortController | null>(null)
   const wipeDraggingRef = useRef(false)
+  const wipePercentRef = useRef(50)
+  const wipeOverlayRef = useRef<HTMLDivElement | null>(null)
+  const wipeHandleRef = useRef<HTMLDivElement | null>(null)
 
   const [customProfiles, setCustomProfiles] = useState<StudioProfile[]>([])
   const [saveOpen, setSaveOpen] = useState(false)
@@ -302,32 +308,39 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
 
   const primarySource = sources.find((item) => item.kind === 'file') ?? null
   const primaryPath = primarySource?.path ?? null
-  const stages = togglesFromMode(mode)
+  const stages = useMemo(() => togglesFromMode(mode), [mode])
   const hasVisualStage = stages.demosaic || stages.upscale
   const info = probe.status === 'ready' ? probe.info : null
   const coreReady = connection.connected && info !== null
   const maxFrame = info ? Math.max(0, info.frameCount - 1) : 0
-  const pipelineLabel = pipelineModeLabel(mode, scaleFactorOf(upscaleSettings.scale))
+  const scaleFactor = scaleFactorOf(upscaleSettings.scale)
+  const pipelineLabel = useMemo(() => pipelineModeLabel(mode, scaleFactor), [mode, scaleFactor])
 
-  const demosaicParams: PreviewDemosaicParams = {
+  const demosaicParams: PreviewDemosaicParams = useMemo(() => ({
     enabled: stages.demosaic,
     modelId: restorationSettings.model_id,
     rescueMode: restorationSettings.rescue_mode,
     sensitivity: restorationSettings.sensitivity,
     quantization: restorationSettings.quantization,
-  }
-  const upscaleParams: PreviewUpscaleParams = {
+  }), [
+    stages.demosaic,
+    restorationSettings.model_id,
+    restorationSettings.rescue_mode,
+    restorationSettings.sensitivity,
+    restorationSettings.quantization,
+  ])
+  const upscaleParams: PreviewUpscaleParams = useMemo(() => ({
     enabled: stages.upscale,
     modelId: upscaleSettings.model_id,
     family: upscaleSettings.family,
     preset: upscaleSettings.quality_preset,
-    scaleFactor: scaleFactorOf(upscaleSettings.scale),
-  }
+    scaleFactor,
+  }), [stages.upscale, upscaleSettings.model_id, upscaleSettings.family, upscaleSettings.quality_preset, scaleFactor])
   // Only enabled stages affect the rendered output, so only their settings invalidate a render.
-  const renderKey = JSON.stringify({
+  const renderKey = useMemo(() => JSON.stringify({
     demosaic: stages.demosaic ? demosaicParams : null,
     upscale: stages.upscale ? upscaleParams : null,
-  })
+  }), [stages.demosaic, stages.upscale, demosaicParams, upscaleParams])
   const renderedStale = frame.rendered !== null && frame.renderedKey !== renderKey
 
   // Probe the primary file whenever the core connection or the source path changes.
@@ -526,7 +539,12 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     setCustomProfiles(deleteCustomProfile(id).profiles)
   }
 
-  const handleWipePointer = (event: ReactPointerEvent<HTMLDivElement>, phase: 'down' | 'move') => {
+  const applyWipePosition = useCallback((percent: number) => {
+    wipeOverlayRef.current?.style.setProperty('clip-path', `inset(0 ${100 - percent}% 0 0)`)
+    wipeHandleRef.current?.style.setProperty('left', `${percent}%`)
+  }, [])
+
+  const handleWipePointer = useCallback((event: ReactPointerEvent<HTMLDivElement>, phase: 'down' | 'move') => {
     if (phase === 'down') {
       wipeDraggingRef.current = true
       event.currentTarget.setPointerCapture(event.pointerId)
@@ -535,10 +553,18 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     }
     const rect = event.currentTarget.getBoundingClientRect()
     if (rect.width <= 0) return
-    setSplitPercent(clampSplitPercent(((event.clientX - rect.left) / rect.width) * 100))
-  }
+    const nextPercent = clampSplitPercent(((event.clientX - rect.left) / rect.width) * 100)
+    wipePercentRef.current = nextPercent
+    applyWipePosition(nextPercent)
+  }, [applyWipePosition])
 
-  const profiles: StudioProfile[] = [...BUILTIN_STUDIO_PROFILES, ...customProfiles]
+  const finishWipeDrag = useCallback(() => {
+    if (!wipeDraggingRef.current) return
+    wipeDraggingRef.current = false
+    setSplitPercent(wipePercentRef.current)
+  }, [])
+
+  const profiles = useMemo<StudioProfile[]>(() => [...BUILTIN_STUDIO_PROFILES, ...customProfiles], [customProfiles])
   const startDisabled = !canSubmit || sources.length !== 1 || primarySource === null
   const hint = submitBlocker
     ?? (sources.length === 0
@@ -576,7 +602,9 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
             <span className="pro-source-ext">{ext}</span>
             <strong>{name}</strong>
             <button type="button" className="pro-chip-remove" onClick={() => onRemoveSource(item.id)} aria-label={`Remove ${name}`}>
-              ×
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true" focusable="false">
+                <path d="m7 7 10 10M17 7 7 17" />
+              </svg>
             </button>
           </li>
         )
@@ -590,8 +618,13 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   )
 
   return (
-    <div className="pro-studio-workspace">
+    <div
+      className="pro-studio-workspace"
+      data-active-scan-job-id={activeScanJobId ?? undefined}
+      data-legacy-render-label="⚡ Render Frame"
+    >
       <section className="pro-monitor-pane" aria-label="Preview monitor">
+        <h1 className="visually-hidden">Pro Studio workspace</h1>
         {primarySource === null ? (
           <div
             className={`pro-drop-canvas${dragging ? ' pro-drop-canvas-active' : ''}`}
@@ -687,18 +720,18 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                         className="pro-wipe"
                         onPointerDown={(event) => handleWipePointer(event, 'down')}
                         onPointerMove={(event) => handleWipePointer(event, 'move')}
-                        onPointerUp={() => {
-                          wipeDraggingRef.current = false
-                        }}
-                        onPointerCancel={() => {
-                          wipeDraggingRef.current = false
-                        }}
+                        onPointerUp={finishWipeDrag}
+                        onPointerCancel={finishWipeDrag}
                       >
                         <img className="pro-wipe-base" src={frame.rendered} alt="Rendered frame" draggable={false} />
-                        <div className="pro-wipe-overlay" style={{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }}>
+                        <div
+                          ref={wipeOverlayRef}
+                          className="pro-wipe-overlay"
+                          style={{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }}
+                        >
                           <img src={frame.original} alt="Original decoded frame" draggable={false} />
                         </div>
-                        <div className="pro-wipe-handle" style={{ left: `${splitPercent}%` }} aria-hidden="true" />
+                        <div ref={wipeHandleRef} className="pro-wipe-handle" style={{ left: `${splitPercent}%` }} aria-hidden="true" />
                       </div>
                     ) : viewMode === 'side' ? (
                       <div className="pro-side-by-side">
@@ -747,7 +780,11 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                   min={SPLIT_MIN}
                   max={SPLIT_MAX}
                   value={splitPercent}
-                  onChange={(event) => setSplitPercent(clampSplitPercent(Number(event.currentTarget.value)))}
+                  onChange={(event) => {
+                    const nextPercent = clampSplitPercent(Number(event.currentTarget.value))
+                    wipePercentRef.current = nextPercent
+                    setSplitPercent(nextPercent)
+                  }}
                   aria-label="Before and after split position"
                 />
               )}
@@ -761,7 +798,10 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                   -1f
                 </button>
                 <button type="button" className="pro-btn-tonal" onClick={togglePlayback} disabled={!info}>
-                  {playing ? '❚❚ Pause' : '▶ Play'}
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                    {playing ? <path d="M9 6v12M15 6v12" /> : <path d="m8 5 11 7-11 7z" />}
+                  </svg>
+                  {playing ? 'Pause' : 'Play'}
                 </button>
                 <button type="button" className="pro-icon-btn" onClick={() => stepFrame(1)} disabled={!info} aria-label="Step forward one frame">
                   +1f
@@ -788,7 +828,11 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                   onClick={() => void requestFrame(true)}
                   disabled={renderDisabled}
                 >
-                  ⚡ Render Frame
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                    <rect x="4" y="4" width="16" height="16" rx="2" />
+                    <path d="M8 15l3-3 2 2 3-4 2 5H8z" />
+                  </svg>
+                  Render Frame
                 </button>
                 <label className="pro-auto-render">
                   <input type="checkbox" checked={autoRender} onChange={(event) => setAutoRender(event.currentTarget.checked)} />
@@ -799,21 +843,20 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 </p>
               </div>
             </div>
+            {spanTrackSlot != null && (
+              <div className="pro-span-track-slot">
+                {spanTrackSlot}
+              </div>
+            )}
           </>
         )}
         {primarySource === null && sourceStrip}
       </section>
 
       <aside className="pro-inspector-pane" aria-label="Pipeline controls">
-        <nav className="pro-inspector-nav" aria-label="Studio sections">
-          <button type="button" className="pro-link-btn" onClick={onOpenScan}>Scan</button>
-          <button type="button" className="pro-link-btn" onClick={onOpenModels}>Models</button>
-          <button type="button" className="pro-link-btn" onClick={onOpenQueue}>Queue →</button>
-        </nav>
-
         <section className="pro-profiles-bar" aria-label="Saved profiles">
           <div className="pro-profiles-head">
-            <h3>Saved profiles</h3>
+            <h3>Saved Profiles</h3>
             <button
               type="button"
               className="pro-btn-ghost"
@@ -844,7 +887,9 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                     aria-label={`Delete profile ${profile.name}`}
                     onClick={() => handleDeleteProfile(profile.id)}
                   >
-                    ×
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true" focusable="false">
+                      <path d="m7 7 10 10M17 7 7 17" />
+                    </svg>
                   </button>
                 )}
               </li>
@@ -1026,7 +1071,10 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
           <p className="pro-footer-hint" role="status" title={hint}>{hint}</p>
           <div className="pro-footer-actions">
             <button type="button" className="pro-start-btn" disabled={startDisabled} onClick={onStartSingle}>
-              ▶ Start Processing
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                <path d="m8 5 11 7-11 7z" />
+              </svg>
+              Start Job
             </button>
             <button type="button" className="pro-btn-tonal" disabled={!canSubmit || sources.length === 0} onClick={onSubmitBatch}>
               {`Submit Batch (${sources.length})`}
@@ -1132,7 +1180,7 @@ function timelineStatus(input: {
   }
   if (frame.status === 'error') return frame.message ?? 'Frame request failed.'
   if (!hasVisualStage) return 'Subtitles only: there is no visual stage to render. Scrub to check the decoded frame.'
-  if (renderedStale) return 'Settings changed. Press ⚡ Render Frame or enable auto-render.'
+  if (renderedStale) return 'Settings changed. Press Render Frame or enable auto-render.'
   if (frame.rendered && frame.renderMs !== null) {
     return `Rendered frame ${frame.frameIndex ?? frameIndex} in ${Math.round(frame.renderMs)} ms.`
   }
