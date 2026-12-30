@@ -91,17 +91,21 @@ function Get-CorePayloadHash {
         Get-ChildItem -LiteralPath (Join-Path $StageDirectory 'nirmal-core') -Recurse -File -Force
         Get-Item -LiteralPath (Join-Path $StageDirectory 'scripts\setup_core.ps1') -Force
     )
-    $records = @($sourceFiles | ForEach-Object {
-        $relative = [System.IO.Path]::GetFullPath($_.FullName).Substring($stagePrefix.Length).Replace('\', '/')
-        [pscustomobject]@{
+    $byPath = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::Ordinal)
+    foreach ($file in $sourceFiles) {
+        $relative = [System.IO.Path]::GetFullPath($file.FullName).Substring($stagePrefix.Length).Replace('\', '/')
+        $byPath[$relative] = [pscustomobject]@{
             RelativePath = $relative
-            Hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            Hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         }
-    })
-    [object[]]$sortedRecords = $records
-    [string[]]$sortKeys = @($sortedRecords | ForEach-Object { $_.RelativePath })
-    [System.Array]::Sort($sortKeys, $sortedRecords, [System.StringComparer]::Ordinal)
-    $lines = @($sortedRecords | ForEach-Object { "$($_.Hash)  $($_.RelativePath)" })
+    }
+    $sortKeys = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($k in $byPath.Keys) { [void]$sortKeys.Add($k) }
+    $sortKeys.Sort([System.StringComparer]::Ordinal)
+    $lines = foreach ($key in $sortKeys) {
+        $rec = $byPath[$key]
+        "$($rec.Hash)  $($rec.RelativePath)"
+    }
     $material = ($lines -join "`n") + "`n"
     $algorithm = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -351,9 +355,14 @@ try {
     }
 
     if ($null -ne $manifestFullPath) {
-        $sortedFiles = [object[]]$validatedFiles
-        $sortKeys = [string[]]@($sortedFiles | ForEach-Object { $_.RelativePath })
-        [System.Array]::Sort($sortKeys, $sortedFiles, [System.StringComparer]::Ordinal)
+        $byRel = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::Ordinal)
+        foreach ($item in $validatedFiles) {
+            $byRel[$item.RelativePath] = $item
+        }
+        $sortKeys = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($k in $byRel.Keys) { [void]$sortKeys.Add($k) }
+        $sortKeys.Sort([System.StringComparer]::Ordinal)
+        $sortedFiles = @($sortKeys | ForEach-Object { $byRel[$_] })
         $manifestLines = @("# SHA-256 manifest for validated Nirmal Windows assets (mode=$Mode)")
         foreach ($item in $sortedFiles) {
             $hash = (Get-FileHash -LiteralPath $item.FullPath -Algorithm SHA256).Hash.ToLowerInvariant()

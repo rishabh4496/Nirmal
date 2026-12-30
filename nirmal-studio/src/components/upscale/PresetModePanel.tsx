@@ -1,4 +1,8 @@
 import type { ChangeEvent } from 'react';
+import {
+  DEFAULT_RESTORATION_SETTINGS_V2,
+  type RestorationSettingsSubset,
+} from '../../lib/upscaleApiV2';
 import type {
   ModelDescriptorView,
   QualityPreset,
@@ -7,16 +11,18 @@ import type {
   UpscaleSettings,
 } from './types';
 import { PRESET_FAMILY_MAP } from './types';
-import { modeNeedsUpscale } from './subtitleWorkflow';
+import { modeNeedsRestoration, modeNeedsUpscale } from './subtitleWorkflow';
 import './upscale.css';
 
 export type PresetModePanelProps = {
   mode: UpscaleMode;
   settings: UpscaleSettings;
+  restorationSettings?: RestorationSettingsSubset;
   models?: ModelDescriptorView[] | null;
   combinedModesSupported?: boolean;
   onModeChange: (mode: UpscaleMode) => void;
   onSettingsChange: (settings: UpscaleSettings) => void;
+  onRestorationSettingsChange?: (settings: RestorationSettingsSubset) => void;
 };
 
 const FAMILY_LABELS: Record<UpscaleFamily, string> = {
@@ -40,13 +46,21 @@ function parseOptionalPositiveInteger(value: string): number | null {
 export function PresetModePanel({
   mode,
   settings,
+  restorationSettings = DEFAULT_RESTORATION_SETTINGS_V2,
   models,
   combinedModesSupported = false,
   onModeChange,
   onSettingsChange,
+  onRestorationSettingsChange,
 }: PresetModePanelProps) {
   const update = <K extends keyof UpscaleSettings>(key: K, value: UpscaleSettings[K]) => {
     onSettingsChange({ ...settings, [key]: value });
+  };
+  const updateRestoration = <K extends keyof RestorationSettingsSubset>(
+    key: K,
+    value: RestorationSettingsSubset[K],
+  ) => {
+    onRestorationSettingsChange?.({ ...restorationSettings, [key]: value });
   };
   const familyForPreset = PRESET_FAMILY_MAP[settings.quality_preset];
   const familyLocked = settings.family !== familyForPreset;
@@ -64,6 +78,7 @@ export function PresetModePanel({
   };
 
   const showUpscaleControls = modeNeedsUpscale(mode);
+  const showRestorationControls = modeNeedsRestoration(mode);
 
   return (
     <section className="nirmal-upscale-panel" aria-labelledby="nirmal-upscale-mode-title">
@@ -84,10 +99,10 @@ export function PresetModePanel({
             onChange={(event) => onModeChange(event.currentTarget.value as UpscaleMode)}
           >
             <option value="upscale_only">Standalone upscaling</option>
-            <option value="restore_only">Restore + demosaic only</option>
+            <option value="restore_only">Standalone demosaic (restore only)</option>
             <option value="restore_then_upscale">Restore + upscale{combinedModesSupported ? '' : ' (unavailable)'}</option>
             <option value="subtitle_only">Subtitles only</option>
-            <option value="restore_only_and_subtitle">Restore + demosaic + subtitles</option>
+            <option value="restore_only_and_subtitle">Standalone demosaic + subtitles</option>
             <option value="upscale_only_and_subtitle">Upscale + subtitles</option>
             <option value="restore_then_upscale_and_subtitle">Restore + upscale + subtitles{combinedModesSupported ? '' : ' (unavailable)'}</option>
           </select>
@@ -108,31 +123,99 @@ export function PresetModePanel({
         )}
       </div>
 
+      {showRestorationControls && (
+        <div className="nirmal-upscale-grid" aria-label="Standalone demosaic and restoration engine settings">
+          <label className="nirmal-upscale-field" htmlFor="nirmal-restoration-model">
+            <span>Demosaic / restoration model</span>
+            <select
+              id="nirmal-restoration-model"
+              value={restorationSettings.model_id}
+              onChange={(event) => updateRestoration('model_id', event.currentTarget.value)}
+            >
+              <option value="kiyo-v4">kiyo-v4 — BasicVSR++ Fast Demosaic (~150 MB VRAM, Zero-Kukkiri)</option>
+              <option value="kiyo-ltx-v1.2">kiyo-ltx-v1.2 — LTX-2.5 22B Cinema Demosaic (12 GB)</option>
+            </select>
+          </label>
+          <label className="nirmal-upscale-field" htmlFor="nirmal-restoration-rescue">
+            <span>Demosaic strategy</span>
+            <select
+              id="nirmal-restoration-rescue"
+              value={restorationSettings.rescue_mode}
+              onChange={(event) =>
+                updateRestoration(
+                  'rescue_mode',
+                  event.currentTarget.value as RestorationSettingsSubset['rescue_mode'],
+                )
+              }
+            >
+              <option value="auto_guided">Auto Guided Re-Anchor (Mosaic + prior-demosaic rescue)</option>
+              <option value="direct_diffusion">Direct Demosaic Diffusion</option>
+              <option value="two_stage">Two-Stage Archival Rescue</option>
+            </select>
+          </label>
+          <label className="nirmal-upscale-field" htmlFor="nirmal-restoration-sensitivity">
+            <span>Mosaic detection sensitivity</span>
+            <select
+              id="nirmal-restoration-sensitivity"
+              value={restorationSettings.sensitivity}
+              onChange={(event) =>
+                updateRestoration(
+                  'sensitivity',
+                  event.currentTarget.value as RestorationSettingsSubset['sensitivity'],
+                )
+              }
+            >
+              <option value="normal">Normal (balanced clean-frame skip bypass)</option>
+              <option value="high">High (catch faint / fine mosaics)</option>
+            </select>
+          </label>
+          <label className="nirmal-upscale-field" htmlFor="nirmal-restoration-quant">
+            <span>VRAM quantization</span>
+            <select
+              id="nirmal-restoration-quant"
+              value={restorationSettings.quantization}
+              onChange={(event) =>
+                updateRestoration(
+                  'quantization',
+                  event.currentTarget.value as RestorationSettingsSubset['quantization'],
+                )
+              }
+            >
+              <option value="auto">Auto (RTX 4070 FP8 / RTX 3060 INT8)</option>
+              <option value="fp8">FP8 (Ada / 12 GB)</option>
+              <option value="int8">INT8 (6 GB safe)</option>
+              <option value="nf4">NF4 (Ultra-low VRAM)</option>
+              <option value="none">FP16 / None</option>
+            </select>
+          </label>
+        </div>
+      )}
+
       {mode === 'subtitle_only' ? (
         <div className="nirmal-upscale-notice" role="note">
           <strong>Subtitle-only workflow</strong>
           <p>Auto-detect source language and generate English SRT subtitles from source audio. Existing subtitle streams are skipped without creating a job or output.</p>
         </div>
       ) : mode === 'restore_only_and_subtitle' ? (
-        <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
-          <strong>Restore + demosaic + subtitles</strong>
-          <p>Requested workflow combines restoration/demosaic with English subtitles (skipping/preserving existing subtitle streams). Submission stays blocked until restoration settings, workers, and connected API readiness/executor support for this mode are available.</p>
+        <div className="nirmal-upscale-notice" role="note">
+          <strong>Standalone demosaic + subtitles</strong>
+          <p>Runs RF-DETR mosaic scan → {restorationSettings.model_id} demosaic → verification → English SRT subtitle muxing (preserving existing subtitle streams).</p>
         </div>
       ) : mode === 'upscale_only_and_subtitle' ? (
-        <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
+        <div className="nirmal-upscale-notice" role="note">
           <strong>Upscale + subtitles</strong>
-          <p>Requested workflow combines upscaling with English subtitles (skipping/preserving existing subtitle streams). Submission stays blocked until a selectable model, workers, and connected API readiness/executor support for this mode are available.</p>
+          <p>Runs 4× Spandrel upscaling + local Whisper English subtitles (skipping/preserving existing subtitle streams).</p>
         </div>
       ) : mode === 'restore_then_upscale_and_subtitle' ? (
         <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
           <strong>Restore + upscale + subtitles{combinedModesSupported ? '' : ' (unavailable)'}</strong>
-          <p>Existing subtitle streams are preserved when supported. Submission follows live processing, model, pipeline, and subtitle readiness.</p>
+          <p>Full pipeline: RF-DETR scan → {restorationSettings.model_id} demosaic → verify → 4× upscale → English subtitles.</p>
         </div>
       ) : mode === 'restore_only' ? (
         <div className="nirmal-upscale-notice" role="note">
-          <strong>Restore + demosaic only</strong>
-          <p>scan → restore → verify → output verify → assemble</p>
-          <p>Submission uses the API v2 restoration defaults and requires the connected pipeline and processing worker to be ready.</p>
+          <strong>Standalone demosaic (restore only)</strong>
+          <p>scan → demosaic ({restorationSettings.model_id}) → verify → output verify → assemble</p>
+          <p>Clean non-mosaic frames pass through untouched via lossless skip bypass. No 4× upscaling is applied.</p>
         </div>
       ) : mode === 'upscale_only' ? (
         <div className="nirmal-upscale-notice" role="note">
@@ -146,8 +229,8 @@ export function PresetModePanel({
       ) : (
         <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
           <strong>Restore + upscale{combinedModesSupported ? '' : ' (unavailable)'}</strong>
-          <p>scan → restore → verify → upscale → output verify → assemble</p>
-          <p>Submission uses the API v2 restoration defaults and follows live pipeline, worker, and selectable model readiness.</p>
+          <p>scan → demosaic ({restorationSettings.model_id}) → verify → upscale → output verify → assemble</p>
+          <p>Runs continuous-span demosaic restoration followed by 4× Spandrel upscaling.</p>
         </div>
       )}
 

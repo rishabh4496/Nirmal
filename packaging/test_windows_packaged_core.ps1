@@ -115,6 +115,20 @@ try {
     if ($stageManifest.weights_bundled -ne $false -or $stageManifest.python_runtime_bundled -ne $false) {
         throw 'The staged payload makes an invalid weights or Python-runtime bundling claim.'
     }
+    # Cross-check the PowerShell-staged payload hash against an independent Python
+    # UTF-8 ordinal sort matching nirmal-studio/src-tauri/src/core_runtime.rs.
+    $pyExe = Join-Path $root '.venv\Scripts\python.exe'
+    if (-not (Test-Path -LiteralPath $pyExe -PathType Leaf)) {
+        $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+        if ($null -ne $pyCmd) { $pyExe = $pyCmd.Source }
+    }
+    if (Test-Path -LiteralPath $pyExe -PathType Leaf) {
+        $parityScript = "import hashlib, json, pathlib, sys; root=pathlib.Path(sys.argv[1]); m=json.loads((root/'stage-manifest.json').read_text(encoding='utf-8-sig')); core=root/'nirmal-core'; files=sorted([p for p in core.rglob('*') if p.is_file()], key=lambda p: p.relative_to(core).as_posix()); h=hashlib.sha256(); [h.update((p.relative_to(core).as_posix() + ':' + hashlib.sha256(p.read_bytes()).hexdigest() + '\n').encode('utf-8')) for p in files]; actual=h.hexdigest(); expected=m['core_payload_sha256'].lower(); assert actual==expected, f'Rust/Python ordinal hash mismatch: expected={expected} actual={actual}'"
+        & $pyExe -c $parityScript $stageDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "Cross-language ordinal SHA-256 parity check failed (exit code $LASTEXITCODE)."
+        }
+    }
     $readOnlyCoreDir = Join-Path $stageDir 'nirmal-core'
     $stageManifestHashBefore = (Get-FileHash -LiteralPath (Join-Path $stageDir 'stage-manifest.json') -Algorithm SHA256).Hash
     $payloadHashBefore = $stageManifest.core_payload_sha256

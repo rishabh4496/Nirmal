@@ -39,12 +39,14 @@ import type {
 } from './components/upscale/types'
 import type { ApiV2EventsSubscriber } from './components/upscale/v2StreamContract'
 import {
+  DEFAULT_RESTORATION_SETTINGS_V2,
   createUpscaleApiV2Client,
   type ApiResult,
   type ApiV2Error,
   type HealthV2Response,
   type CapabilitiesV2Response,
   type ModelDescriptorV2,
+  type RestorationSettingsSubset,
   type UpscaleApiV2Client,
 } from './lib/upscaleApiV2'
 import {
@@ -66,9 +68,15 @@ import {
 import { FxSurface3D, StudioVisualFxContext, type StudioVisualFxState } from './components/FxSurface3D'
 import { MaterialRippleButton } from './components/MaterialRippleButton'
 import { StudioTimelinePreview } from './components/StudioTimelinePreview'
-import { QuickProcessingDeck } from './components/QuickProcessingDeck'
+import { QuickProcessingDeck, resolveQuickProfileModels } from './components/QuickProcessingDeck'
 import { ModelHubPanel } from './components/ModelHubPanel'
 import { AdvancedSettingsStudio } from './components/AdvancedSettingsStudio'
+import {
+  MediaDropzone,
+  deriveDefaultOutputFolder,
+  deriveDefaultOutputPath,
+  extractBaseName,
+} from './components/MediaDropzone'
 import {
   applyStudioPreferencesToRoot,
   loadStudioPreferences,
@@ -251,6 +259,9 @@ export default function App({
   const subscription = useRef<ScanSubscription | null>(null)
   const [upscaleMode, setUpscaleMode] = useState<UpscaleMode>('upscale_only')
   const [upscaleSettings, setUpscaleSettings] = useState<UpscaleSettings>(createDefaultUpscaleSettings)
+  const [restorationSettings, setRestorationSettings] = useState<RestorationSettingsSubset>(() => ({
+    ...DEFAULT_RESTORATION_SETTINGS_V2,
+  }))
   const [subtitleWorkflow, setSubtitleWorkflow] = useState<SubtitleWorkflowSettings>(createDefaultSubtitleWorkflowSettings)
   const [outputSettings, setOutputSettings] = useState<OutputSettings>(createDefaultOutputSettings)
   const [draftSources, setDraftSources] = useState<DraftSourceItem[]>([])
@@ -678,12 +689,72 @@ export default function App({
     setUpscaleIntakeMessage(result.message ?? `The ${purpose.toLowerCase()} picker is unavailable.`)
   }
 
-  async function addUpscaleFiles() {
-    reportPickerResult(await pickUpscaleFiles('Add video files'), 'source', (path) => addDraftSource(path, 'file'))
+  const ingestSelectedPaths = useCallback(
+    (paths: string[], kind: 'file' | 'directory', preferOverwriteScan = false) => {
+      const cleaned = paths.map((p) => p.trim()).filter((p) => p.length > 0)
+      if (cleaned.length === 0) return
+      const existingPaths = new Set(draftSources.map((s) => s.path.toLowerCase()))
+      let addedCount = 0
+      for (const path of cleaned) {
+        if (!existingPaths.has(path.toLowerCase())) {
+          addDraftSource(path, kind)
+          existingPaths.add(path.toLowerCase())
+          addedCount += 1
+        }
+      }
+      const firstPath = cleaned[0]!
+      if (kind === 'file') {
+        setInputPath((prev) => (preferOverwriteScan || !prev.trim() ? firstPath : prev))
+        setOutputPath((prev) => (preferOverwriteScan || !prev.trim() ? deriveDefaultOutputPath(firstPath) : prev))
+        setOutputSettings((current) =>
+          current.output_root.trim()
+            ? current
+            : { ...current, output_root: deriveDefaultOutputFolder(firstPath) },
+        )
+      }
+      if (addedCount > 0) {
+        setUpscaleIntakeMessage(
+          `${addedCount} ${kind === 'directory' ? 'folder' : 'video'}${addedCount === 1 ? '' : 's'} ready in workspace.`,
+        )
+      }
+    },
+    [draftSources],
+  )
+
+  async function addUpscaleFiles(preferOverwriteScan = false) {
+    const result = await pickUpscaleFiles('Add video files')
+    if (result.status === 'selected' && result.paths.length > 0) {
+      ingestSelectedPaths(result.paths, 'file', preferOverwriteScan)
+      return
+    }
+    reportPickerResult(result, 'source', (path) => addDraftSource(path, 'file'))
   }
 
   async function addUpscaleFolder() {
-    reportPickerResult(await pickUpscaleFolder('Add a source folder'), 'folder', (path) => addDraftSource(path, 'directory'))
+    const result = await pickUpscaleFolder('Add a source folder')
+    if (result.status === 'selected' && result.paths.length > 0) {
+      ingestSelectedPaths(result.paths, 'directory')
+      return
+    }
+    reportPickerResult(result, 'folder', (path) => addDraftSource(path, 'directory'))
+  }
+
+  async function browseScanOutputFolder() {
+    const result = await pickOutputDirectory('Choose output folder for restored video')
+    if (result.status === 'selected' && result.paths.length > 0) {
+      const folder = result.paths[0]!.replace(/[\\/]+$/, '')
+      const sep = folder.includes('\\') ? '\\' : '/'
+      const base = inputPath.trim() ? extractBaseName(deriveDefaultOutputPath(inputPath)) : 'restored-output.mkv'
+      setOutputPath(`${folder}${sep}${base}`)
+      setOutputSettings((current) => ({ ...current, output_root: folder }))
+    }
+  }
+
+  async function browseScanWeightsFolder() {
+    const result = await pickOutputDirectory('Choose verified detector weights folder')
+    if (result.status === 'selected' && result.paths.length > 0) {
+      setWeightsRoot(result.paths[0]!)
+    }
   }
 
   async function browseOutputDirectory(target: 'output_root' | 'temp_root') {
@@ -721,6 +792,7 @@ export default function App({
       upscale: upscaleSettings,
       subtitleWorkflow,
       output: outputSettings,
+      restorationSettings,
     })
     try {
       if (kind === 'batch') {
@@ -881,6 +953,14 @@ export default function App({
   const animateTabs = !liteMode && !gpuSaverActive && effectiveMotion === 'full'
   const isLightTheme = theme === 'paper'
   const coreBaseUrl = connection.connected && connection.port !== null ? `http://127.0.0.1:${connection.port}` : null
+  const workflowSubmitBlocker = useMemo(() => {
+    if (!apiV2Readiness.ready) return apiV2Readiness.summary
+    if (draftSources.length === 0) return 'Upload or drop at least one video file to start.'
+    const blocked = upscalePreflightChecks.find((check) => check.status === 'blocked')
+    if (blocked) return `${blocked.label}: ${blocked.detail}`
+    return null
+  }, [apiV2Readiness.ready, apiV2Readiness.summary, draftSources.length, upscalePreflightChecks])
+  const canSubmitFromWorkflow = apiV2Readiness.ready && draftSources.length > 0 && !upscalePreflightChecks.some((check) => check.status === 'blocked')
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -1026,6 +1106,23 @@ export default function App({
                 <div className="nle-command-controls">
                   <MaterialRippleButton
                     variant="pill"
+                    accent="cyan"
+                    active
+                    className="nle-fx-toggle m3-topbar-upload-btn"
+                    onClick={() => {
+                      if (isTauri()) {
+                        void addUpscaleFiles(activeTab === 'scan')
+                      } else {
+                        setActiveTab('workflow')
+                      }
+                    }}
+                    title="Upload or browse video files from disk"
+                  >
+                    <span>＋ Upload Video</span>
+                  </MaterialRippleButton>
+
+                  <MaterialRippleButton
+                    variant="pill"
                     accent={isLightTheme ? 'amber' : 'violet'}
                     active={isLightTheme}
                     className={`nle-fx-toggle m3-theme-switch${isLightTheme ? ' m3-theme-switch-light' : ' m3-theme-switch-dark'}`}
@@ -1084,30 +1181,51 @@ export default function App({
                 </div>
               </header>
 
-              <FxSurface3D accent="cyan" intensity="subtle" as="section" className="hero studio-hero-compact" id="overview" aria-labelledby="hero-title">
-                <div className="hero-copy">
-                  <p className="eyebrow">Local GPU Video Restoration · LTX-2.5 · Spandrel · Whisper</p>
-                  <h1 id="hero-title">Precision restoration. Frame by frame.</h1>
-                  <p className="hero-description">
-                    2027-grade offline Windows 11 workstation for continuous-span LTX-2.5 de-pixelation, photorealistic prior-demosaic rescue, 4× Spandrel upscaling, and local subtitle generation. Visual FX auto-suspend to zero GPU overhead during processing.
-                  </p>
+              {activeTab === 'overview' ? (
+                <FxSurface3D accent="cyan" intensity="subtle" as="section" className="hero studio-hero-compact" id="overview" aria-labelledby="hero-title">
+                  <div className="hero-copy">
+                    <p className="eyebrow">Local GPU Video Restoration · LTX-2.5 · Spandrel · Whisper</p>
+                    <h1 id="hero-title">Nirmal Studio Workstation</h1>
+                    <p className="hero-description">
+                      Offline Windows 11 GPU suite for LTX-2.5 &amp; BasicVSR++ de-pixelation, prior-demosaic rescue, 4× Spandrel upscaling, and local subtitle generation. Visual FX auto-suspend during CUDA jobs.
+                    </p>
+                    <div className="hero-signals" aria-label="Workstation status">
+                      <span className={connection.connected ? 'hero-signal hero-signal-live' : 'hero-signal'}>
+                        <i aria-hidden="true" />{connection.connected ? 'Local core connected' : 'Waiting for local core'}
+                      </span>
+                      <span className="hero-signal"><i aria-hidden="true" />Measured scan telemetry</span>
+                      <span className="hero-signal">
+                        <i aria-hidden="true" />{apiV2Readiness.connectionLabel}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="emblem-panel studio-emblem-compact" aria-label="Decorative wireframe emblem">
+                    <Suspense fallback={<div className="emblem-fallback" aria-hidden="true" />}>
+                      <StudioEmblem paused={gpuSaverActive} suspendWebgl={suspendWebgl} />
+                    </Suspense>
+                    <span className="emblem-caption">{suspendWebgl ? 'LITE / GPU SAVER' : 'NIRMAL / 3D ENGINE'}</span>
+                  </div>
+                </FxSurface3D>
+              ) : (
+                <div className="m3-context-strip" aria-label="Workspace status strip">
+                  <div className="m3-context-strip-left">
+                    <span className="m3-context-tab-title">
+                      {STUDIO_TABS.find((t) => t.id === activeTab)?.label ?? 'Workspace'}
+                    </span>
+                    <span className="m3-context-tab-desc">
+                      {STUDIO_TABS.find((t) => t.id === activeTab)?.description}
+                    </span>
+                  </div>
                   <div className="hero-signals" aria-label="Workstation status">
                     <span className={connection.connected ? 'hero-signal hero-signal-live' : 'hero-signal'}>
-                      <i aria-hidden="true" />{connection.connected ? 'Local core connected' : 'Waiting for local core'}
+                      <i aria-hidden="true" />{connection.connected ? 'Core live' : 'Core offline'}
                     </span>
-                    <span className="hero-signal"><i aria-hidden="true" />Measured scan telemetry</span>
                     <span className="hero-signal">
                       <i aria-hidden="true" />{apiV2Readiness.connectionLabel}
                     </span>
                   </div>
                 </div>
-                <div className="emblem-panel studio-emblem-compact" aria-label="Decorative wireframe emblem">
-                  <Suspense fallback={<div className="emblem-fallback" aria-hidden="true" />}>
-                    <StudioEmblem paused={gpuSaverActive} suspendWebgl={suspendWebgl} />
-                  </Suspense>
-                  <span className="emblem-caption">{suspendWebgl ? 'LITE / GPU SAVER' : 'NIRMAL / 3D ENGINE'}</span>
-                </div>
-              </FxSurface3D>
+              )}
 
               <div
                 id="studio-panel-overview"
@@ -1140,10 +1258,31 @@ export default function App({
                         />
                       </Suspense>
 
+                      <MediaDropzone
+                        variant="overview"
+                        sources={draftSources}
+                        primarySourcePath={inputPath}
+                        onBrowseFiles={() => void addUpscaleFiles(false)}
+                        onBrowseFolder={() => void addUpscaleFolder()}
+                        onAddPaths={(paths, kind) => ingestSelectedPaths(paths, kind, false)}
+                        onRemoveSource={(id) => setDraftSources((current) => current.filter((s) => s.id !== id))}
+                        onClearSources={() => setDraftSources([])}
+                      />
+
                       <QuickProcessingDeck
                         onLaunchWorkflow={(selection) => {
                           setUpscaleMode(selection.mode)
-                          setActiveTab('queue')
+                          const models = resolveQuickProfileModels(selection.quality)
+                          setRestorationSettings((current) => ({
+                            ...current,
+                            model_id: models.restorationModelId,
+                          }))
+                          setUpscaleSettings((current) => ({
+                            ...current,
+                            family: 'fast',
+                            model_id: models.upscalerModelId,
+                          }))
+                          setActiveTab('workflow')
                         }}
                       />
 
@@ -1257,37 +1396,78 @@ export default function App({
                             {connection.connected ? 'Core connected' : 'Core unavailable'}
                           </StatusValue>
                         </div>
+
+                        <div className="scan-dropzone-wrap">
+                          <MediaDropzone
+                            variant="scan"
+                            sources={draftSources}
+                            primarySourcePath={inputPath}
+                            onBrowseFiles={() => void addUpscaleFiles(true)}
+                            onBrowseFolder={() => void addUpscaleFolder()}
+                            onAddPaths={(paths, kind) => ingestSelectedPaths(paths, kind, true)}
+                            onRemoveSource={(id) => setDraftSources((current) => current.filter((s) => s.id !== id))}
+                            onClearSources={() => setDraftSources([])}
+                          />
+                        </div>
+
                         <form className="scan-form" onSubmit={(event) => void startScan(event)}>
                           <label className="scan-field">
                             <span>Source video path</span>
-                            <input
-                              autoComplete="off"
-                              value={inputPath}
-                              onChange={(event) => setInputPath(event.currentTarget.value)}
-                              placeholder="F:\\Videos\\source.mkv"
-                              required
-                            />
+                            <div className="scan-input-row">
+                              <input
+                                autoComplete="off"
+                                value={inputPath}
+                                onChange={(event) => setInputPath(event.currentTarget.value)}
+                                placeholder="F:\\Videos\\source.mkv"
+                                required
+                              />
+                              <button
+                                type="button"
+                                className="m3-btn-tonal m3-input-browse-btn"
+                                onClick={() => void addUpscaleFiles(true)}
+                              >
+                                Browse…
+                              </button>
+                            </div>
                           </label>
                           <label className="scan-field">
                             <span>Output file path (later stage)</span>
-                            <input
-                              autoComplete="off"
-                              value={outputPath}
-                              onChange={(event) => setOutputPath(event.currentTarget.value)}
-                              placeholder="F:\\Videos\\source-restored.mkv"
-                              required
-                            />
+                            <div className="scan-input-row">
+                              <input
+                                autoComplete="off"
+                                value={outputPath}
+                                onChange={(event) => setOutputPath(event.currentTarget.value)}
+                                placeholder="F:\\Videos\\source-restored.mkv"
+                                required
+                              />
+                              <button
+                                type="button"
+                                className="m3-btn-tonal m3-input-browse-btn"
+                                onClick={() => void browseScanOutputFolder()}
+                              >
+                                Folder…
+                              </button>
+                            </div>
                             <small>Stage 1 scans and saves its manifest. It does not create this video yet.</small>
                           </label>
                           <label className="scan-field scan-field-wide">
                             <span>Verified detector weights folder</span>
-                            <input
-                              autoComplete="off"
-                              value={weightsRoot}
-                              onChange={(event) => setWeightsRoot(event.currentTarget.value)}
-                              placeholder="F:\\path\\to\\kukkiri\\models"
-                              required
-                            />
+                            <div className="scan-input-row">
+                              <input
+                                autoComplete="off"
+                                value={weightsRoot}
+                                onChange={(event) => setWeightsRoot(event.currentTarget.value)}
+                                placeholder="F:\\Nirmal\\nirmal-core\\models\\restoration\\rfdetr-seg-medium"
+                                required
+                              />
+                              <button
+                                type="button"
+                                className="m3-btn-tonal m3-input-browse-btn"
+                                onClick={() => void browseScanWeightsFolder()}
+                              >
+                                Browse…
+                              </button>
+                            </div>
                           </label>
                           <div className="scan-form-actions">
                             <button className="scan-start-button" type="submit" disabled={!connection.connected || submitting}>
@@ -1326,10 +1506,27 @@ export default function App({
                       exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
                       transition={tabSpring}
                     >
+                      <MediaDropzone
+                        variant="workflow"
+                        sources={draftSources}
+                        primarySourcePath={inputPath}
+                        modeLabel={upscaleMode.replaceAll('_', ' ')}
+                        canSubmit={canSubmitFromWorkflow}
+                        submitBlocker={workflowSubmitBlocker}
+                        onBrowseFiles={() => void addUpscaleFiles(false)}
+                        onBrowseFolder={() => void addUpscaleFolder()}
+                        onAddPaths={(paths, kind) => ingestSelectedPaths(paths, kind, false)}
+                        onRemoveSource={(id) => setDraftSources((current) => current.filter((s) => s.id !== id))}
+                        onClearSources={() => setDraftSources([])}
+                        onSubmitSingle={() => void submitUpscale('single')}
+                        onSubmitBatch={() => void submitUpscale('batch')}
+                        onOpenQueue={() => setActiveTab('queue')}
+                      />
+
                       <section className="nirmal-upscale-panel" aria-labelledby="upscale-unavailable-title">
                         <header className="nirmal-upscale-panel-head">
                           <div>
-                            <p className="nirmal-upscale-eyebrow">LATER PIPELINE STAGE</p>
+                            <p className="nirmal-upscale-eyebrow">PIPELINE CONFIGURATION</p>
                             <h2 id="upscale-unavailable-title">Upscale workflow</h2>
                           </div>
                           <span className="nirmal-upscale-connection">{apiV2Readiness.connectionLabel}</span>
@@ -1345,6 +1542,7 @@ export default function App({
                             <PresetModePanel
                               mode={upscaleMode}
                               settings={upscaleSettings}
+                              restorationSettings={restorationSettings}
                               models={modelsProbe.kind === 'loaded' ? modelsProbe.models : null}
                               combinedModesSupported={capabilitiesProbe.state === 'loaded'
                                 && capabilitiesProbe.value.pipeline?.available === true
@@ -1352,6 +1550,7 @@ export default function App({
                                 && healthProbe.processingWorkersReady === true}
                               onModeChange={setUpscaleMode}
                               onSettingsChange={setUpscaleSettings}
+                              onRestorationSettingsChange={setRestorationSettings}
                             />
 
                             <SubtitleWorkflowPanel

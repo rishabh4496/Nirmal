@@ -45,17 +45,21 @@ function Get-CorePayloadHash {
         Get-ChildItem -LiteralPath (Join-Path $StageDirectory 'nirmal-core') -Recurse -File -Force
         Get-Item -LiteralPath (Join-Path $StageDirectory 'scripts\setup_core.ps1') -Force
     )
-    $records = @($sourceFiles | ForEach-Object {
-        $relative = [System.IO.Path]::GetFullPath($_.FullName).Substring($stagePrefix.Length).Replace('\', '/')
-        [pscustomobject]@{
+    $byPath = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::Ordinal)
+    foreach ($file in $sourceFiles) {
+        $relative = [System.IO.Path]::GetFullPath($file.FullName).Substring($stagePrefix.Length).Replace('\', '/')
+        $byPath[$relative] = [pscustomobject]@{
             RelativePath = $relative
-            Hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            Hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         }
-    })
-    [object[]]$sortedRecords = $records
-    [string[]]$sortKeys = @($sortedRecords | ForEach-Object { $_.RelativePath })
-    [System.Array]::Sort($sortKeys, $sortedRecords, [System.StringComparer]::Ordinal)
-    $lines = @($sortedRecords | ForEach-Object { "$($_.Hash)  $($_.RelativePath)" })
+    }
+    $sortKeys = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($k in $byPath.Keys) { [void]$sortKeys.Add($k) }
+    $sortKeys.Sort([System.StringComparer]::Ordinal)
+    $lines = foreach ($key in $sortKeys) {
+        $rec = $byPath[$key]
+        "$($rec.Hash)  $($rec.RelativePath)"
+    }
     $material = ($lines -join "`n") + "`n"
     $algorithm = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -230,9 +234,14 @@ if ($CreateZip) {
         $rel = [System.IO.Path]::GetFullPath($_.FullName).Substring($stagePrefix.Length).Replace('\', '/')
         [pscustomobject]@{ FullPath = $_.FullName; EntryName = $rel }
     })
-    [object[]]$sortedFiles = $stageFiles
-    [string[]]$sortKeys = @($sortedFiles | ForEach-Object { $_.EntryName })
-    [System.Array]::Sort($sortKeys, $sortedFiles, [System.StringComparer]::Ordinal)
+    $byEntry = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::Ordinal)
+    foreach ($item in $stageFiles) {
+        $byEntry[$item.EntryName] = $item
+    }
+    $sortKeys = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($k in $byEntry.Keys) { [void]$sortKeys.Add($k) }
+    $sortKeys.Sort([System.StringComparer]::Ordinal)
+    $sortedFiles = @($sortKeys | ForEach-Object { $byEntry[$_] })
     $fixedTimestamp = New-Object System.DateTimeOffset(2026, 1, 1, 0, 0, 0, [System.TimeSpan]::Zero)
 
     $zipStream = $null

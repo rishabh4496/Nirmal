@@ -51,10 +51,10 @@ export const NIR013_PINNED_CHECKPOINT = 'faster-whisper-small' as const;
 
 export const MODE_LABELS: Record<UpscaleMode, string> = {
   upscale_only: 'Standalone upscaling',
-  restore_only: 'Restore + demosaic only',
+  restore_only: 'Standalone demosaic (restore only)',
   restore_then_upscale: 'Restore + upscale',
   subtitle_only: 'Subtitles only',
-  restore_only_and_subtitle: 'Restore + demosaic + subtitles',
+  restore_only_and_subtitle: 'Standalone demosaic + subtitles',
   upscale_only_and_subtitle: 'Upscale + subtitles',
   restore_then_upscale_and_subtitle: 'Restore + upscale + subtitles',
 };
