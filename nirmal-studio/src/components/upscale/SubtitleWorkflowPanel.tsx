@@ -17,12 +17,9 @@ import {
 } from './subtitleWorkflow';
 import './upscale.css';
 
-type SubtitleTaskMode = 'auto_to_en' | 'transcribe' | 'translate';
-
 type SubtitleWorkflowExt = SubtitleWorkflowSettings & {
   vad_filter?: boolean;
-  task?: SubtitleTaskMode;
-  save_srt_sidecar?: boolean;
+  sidecar_srt?: boolean;
 };
 
 const FREE_MIT_WHISPER_CATALOG: readonly {
@@ -97,9 +94,9 @@ export function SubtitleWorkflowPanel({
     : 'nirmal-subtitle-checkpoint-error nirmal-subtitle-checkpoint-hint';
   const multiCheckpointEnabled = SUBTITLE_CHECKPOINTS.length > 1;
   const settingsExt = settings as SubtitleWorkflowExt;
-  const vadFilterEnabled = settingsExt.vad_filter ?? true;
-  const taskMode: SubtitleTaskMode = settingsExt.task ?? 'auto_to_en';
-  const saveSrtSidecar = settingsExt.save_srt_sidecar ?? false;
+  const vadFilterEnabled = settingsExt.vad_filter ?? false;
+  const taskMode: 'auto' | 'transcribe' | 'translate' = settings.task ?? 'auto';
+  const saveSrtSidecar = settingsExt.sidecar_srt ?? false;
   const blockedCount = subtitleChecks.filter((check) => check.status === 'blocked').length;
   const pendingCount = subtitleChecks.filter((check) => check.status === 'pending').length;
   const readyCount = subtitleChecks.filter((check) => check.status === 'ready').length;
@@ -220,14 +217,16 @@ export function SubtitleWorkflowPanel({
             id="nirmal-subtitle-task"
             value={taskMode}
             onChange={(event) => {
-              const nextSettings: SubtitleWorkflowExt = {
+              const raw = event.currentTarget.value;
+              const nextTask: SubtitleWorkflowSettings['task'] =
+                raw === 'transcribe' || raw === 'translate' ? raw : undefined;
+              onSettingsChange({
                 ...settings,
-                task: event.currentTarget.value as SubtitleTaskMode,
-              };
-              onSettingsChange(nextSettings);
+                task: nextTask,
+              });
             }}
           >
-            <option value="auto_to_en">Auto → English</option>
+            <option value="auto">Auto → English</option>
             <option value="transcribe">Transcribe source language</option>
             <option value="translate">Translate to English</option>
           </select>
@@ -261,7 +260,7 @@ export function SubtitleWorkflowPanel({
               onChange={(event) => {
                 const nextSettings: SubtitleWorkflowExt = {
                   ...settings,
-                  save_srt_sidecar: event.currentTarget.checked,
+                  sidecar_srt: event.currentTarget.checked,
                 };
                 onSettingsChange(nextSettings);
               }}

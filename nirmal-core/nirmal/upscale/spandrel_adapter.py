@@ -171,6 +171,12 @@ class _SpandrelFrameAdapter:
                     try:
                         with self._torch.autocast(device_type="cuda", dtype=self._torch.float16):
                             result = self._descriptor(image)
+                        if not bool(self._torch.isfinite(result).all()):
+                            self._autocast_fp16 = False
+                            self._descriptor.model.to(dtype=self._torch.float32)
+                            self._model_dtype = self._torch.float32
+                            self._precision = "fp32"
+                            result = self._descriptor(image.to(dtype=self._torch.float32))
                     except (NotImplementedError, RuntimeError, TypeError) as exc:
                         if not self._is_dtype_error(exc):
                             raise

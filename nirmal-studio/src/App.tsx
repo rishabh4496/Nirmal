@@ -1590,11 +1590,15 @@ export default function App({
                             <WorkflowTemplatePanel
                               mode={upscaleMode}
                               upscale={upscaleSettings}
+                              restorationSettings={restorationSettings}
                               subtitle={subtitleWorkflow}
                               output={outputSettings}
                               onApply={(template) => {
                                 setUpscaleMode(template.mode)
                                 setUpscaleSettings(template.upscale)
+                                if (template.restorationSettings) {
+                                  setRestorationSettings(template.restorationSettings)
+                                }
                                 setSubtitleWorkflow(template.subtitle)
                                 setOutputSettings(template.output)
                               }}
@@ -1720,6 +1724,13 @@ export default function App({
                         coreBaseUrl={coreBaseUrl}
                         sessionToken={connection.sessionToken}
                         coreConnected={connection.connected}
+                        activeLoraPath={restorationSettings.lora_paths[0] ?? null}
+                        onActiveLoraChange={(path) => {
+                          setRestorationSettings((current) => ({
+                            ...current,
+                            lora_paths: path ? [path] : [],
+                          }))
+                        }}
                       />
                       <Suspense fallback={<section className="lora-panel panel-loading" role="status">Loading adapter workspace…</section>}>
                         <LoraModulesPanel connection={connection} />

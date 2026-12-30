@@ -92,7 +92,7 @@ def test_verified_fast_safetensors_models_have_exact_huggingface_pins() -> None:
         assert spec.code_license == code_lic
         assert spec.checkpoint_license == ckpt_lic
         assert spec.scale_factors == (4.0,)
-        assert spec.supported_scales == (4.0,)
+        assert spec.supported_scales == (1.5, 2.0, 4.0)
         assert spec.tile_support is True
         assert spec.precision_options == ("fp16", "fp32")
         assert spec.temporal_stability_modes == ("off",)

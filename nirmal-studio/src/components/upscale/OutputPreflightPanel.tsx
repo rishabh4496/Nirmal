@@ -3,7 +3,7 @@ import './upscale.css';
 
 type OutputEncoderPreference = 'auto' | 'nvenc' | 'cpu';
 type OutputSettingsExt = OutputSettings & {
-  encoder?: OutputEncoderPreference;
+  encoder_preference?: OutputEncoderPreference;
 };
 
 export type OutputPreflightPanelProps = {
@@ -27,8 +27,8 @@ export function OutputPreflightPanel({
     onSettingsChange({ ...settings, [key]: value });
   };
   const encoderPreference: OutputEncoderPreference =
-    (settings as OutputSettingsExt).encoder === 'nvenc' || (settings as OutputSettingsExt).encoder === 'cpu'
-      ? ((settings as OutputSettingsExt).encoder as OutputEncoderPreference)
+    (settings as OutputSettingsExt).encoder_preference === 'nvenc' || (settings as OutputSettingsExt).encoder_preference === 'cpu'
+      ? ((settings as OutputSettingsExt).encoder_preference as OutputEncoderPreference)
       : 'auto';
   const applyOutputProfile = (profile: Pick<OutputSettings, 'container' | 'codec' | 'quality'>) => {
     onSettingsChange({ ...settings, ...profile });
@@ -145,7 +145,7 @@ export function OutputPreflightPanel({
               onChange={(event) => {
                 const nextSettings: OutputSettingsExt = {
                   ...settings,
-                  encoder: event.currentTarget.value as OutputEncoderPreference,
+                  encoder_preference: event.currentTarget.value as OutputEncoderPreference,
                 };
                 onSettingsChange(nextSettings);
               }}

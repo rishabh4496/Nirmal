@@ -351,6 +351,8 @@ def _regular_file(path: Path) -> bool:
 def _validate_local_checkpoint(
     model_path: Path,
     checkpoint_spec: SubtitleCheckpointSpec | None = None,
+    *,
+    use_cache: bool = False,
 ) -> tuple[str, str] | None:
     """Return the first local artifact error, or ``None`` when all hashes match."""
     if checkpoint_spec is None:
@@ -399,7 +401,7 @@ def _validate_local_checkpoint(
         if not _regular_file(artifact):
             return "artifact_missing", f"Pinned checkpoint file is missing or not a regular file: {filename}"
         try:
-            actual_hash = _cached_sha256(artifact)
+            actual_hash = _cached_sha256(artifact) if use_cache else _sha256(artifact)
         except _ArtifactChangedError as exc:
             return "artifact_changed", f"Pinned checkpoint file changed while validating {filename}: {exc}"
         except OSError as exc:
@@ -430,6 +432,8 @@ def engine_status(
     model_root: str | os.PathLike[str] = local_model_root,
     checkpoint: str = checkpoint,
     device: str = device,
+    *,
+    use_cache: bool = False,
 ) -> SubtitleEngineStatus:
     """Check local model/package/device readiness without loading or running a model."""
     requested_device = str(device).strip().lower()
@@ -464,7 +468,7 @@ def engine_status(
             model_path=None,
         )
     model_path = root / checkpoint_spec.checkpoint_id
-    artifact_error = _validate_local_checkpoint(model_path, checkpoint_spec)
+    artifact_error = _validate_local_checkpoint(model_path, checkpoint_spec, use_cache=use_cache)
     if artifact_error is not None:
         reason_code, reason = artifact_error
         return _unavailable(
@@ -562,10 +566,12 @@ def engine_status(
 
 def list_subtitle_model_statuses(
     model_root: str | os.PathLike[str] = local_model_root,
+    *,
+    use_cache: bool = True,
 ) -> tuple[SubtitleEngineStatus, ...]:
     """Return local readiness for every reviewed subtitle checkpoint."""
     return tuple(
-        engine_status(model_root=model_root, checkpoint=model.checkpoint_id)
+        engine_status(model_root=model_root, checkpoint=model.checkpoint_id, use_cache=use_cache)
         for model in SUPPORTED_SUBTITLE_CHECKPOINTS
     )
 
@@ -744,12 +750,13 @@ def generate_subtitles(
                     "faster-whisper did not return a source-language code.",
                 )
         selected_task = task_for_language(resolved_language) if task == "auto" else task
-        segments, _info = model.transcribe(
-            audio,
-            language=resolved_language,
-            task=selected_task,
-            vad_filter=vad_filter,
-        )
+        transcribe_kwargs: dict[str, Any] = {
+            "language": resolved_language,
+            "task": selected_task,
+        }
+        if vad_filter:
+            transcribe_kwargs["vad_filter"] = True
+        segments, _info = model.transcribe(audio, **transcribe_kwargs)
 
         cues = (
             SubtitleCue(start=segment.start, end=segment.end, text=segment.text)

@@ -2355,16 +2355,40 @@ class ProductionV2Executor:
             return {"verdict": "fail", "output_path": str(ctx.output), "checks": checks}
         check("decodable", True, True, True)
         check("frame_count", output_info.frame_count == source_info.frame_count, output_info.frame_count, source_info.frame_count)
+        source_audio = _audio_packet_digests(source_info.path) if source_info.audio_stream_count else []
+        output_audio = _audio_packet_digests(candidate) if source_info.audio_stream_count else []
+        is_mp4_to_mkv = candidate.suffix.casefold() == ".mkv" and source_info.path.suffix.casefold() != ".mkv"
+        timestamp_tolerance = max(float(source_info.time_base), float(output_info.time_base), 1e-6)
+        # Matroska cannot store negative AAC encoder priming timestamps, so FFmpeg shifts
+        # every stream forward by the exact negative audio priming delay to preserve A/V sync.
+        priming_shift = (
+            max((-item[2] for item in source_audio if item[2] is not None and item[2] < 0.0), default=0.0)
+            if is_mp4_to_mkv
+            else 0.0
+        )
+        expected_shift = 0.0
+        if (
+            priming_shift > 0.0
+            and source_info.frame_pts
+            and output_info.frame_pts
+        ):
+            observed_shift = float(
+                Fraction(output_info.frame_pts[0]) * output_info.time_base
+                - Fraction(source_info.frame_pts[0]) * source_info.time_base
+            )
+            if abs(observed_shift - priming_shift) <= max(timestamp_tolerance, 0.002):
+                expected_shift = observed_shift
         if output_info.frame_count == source_info.frame_count:
             timestamp_deltas = [
-                abs(float(Fraction(source_pts) * source_info.time_base - Fraction(output_pts) * output_info.time_base))
+                abs(
+                    float(Fraction(output_pts) * output_info.time_base - Fraction(source_pts) * source_info.time_base)
+                    - expected_shift
+                )
                 for source_pts, output_pts in zip(source_info.frame_pts, output_info.frame_pts)
             ]
             max_timestamp_delta = max(timestamp_deltas, default=0.0)
-            timestamp_tolerance = max(float(source_info.time_base), float(output_info.time_base), 1e-6)
         else:
             max_timestamp_delta = None
-            timestamp_tolerance = max(float(source_info.time_base), float(output_info.time_base), 1e-6)
         check(
             "video_timestamps",
             max_timestamp_delta is not None and max_timestamp_delta <= timestamp_tolerance + 1e-9,
@@ -2378,16 +2402,15 @@ class ProductionV2Executor:
         check("geometry", (output_info.width, output_info.height) == geometry, f"{output_info.width}x{output_info.height}", f"{geometry[0]}x{geometry[1]}")
         check("audio_stream_count", output_info.audio_stream_count == source_info.audio_stream_count, output_info.audio_stream_count, source_info.audio_stream_count)
         if source_info.audio_stream_count:
-            source_audio = _audio_packet_digests(source_info.path)
-            output_audio = _audio_packet_digests(candidate)
             payload_match = len(source_audio) == len(output_audio) and all(
                 left[:2] == right[:2] for left, right in zip(source_audio, output_audio)
             )
             check("audio_bitexact", payload_match, [item[0] for item in output_audio], [item[0] for item in source_audio], "Audio packets must be stream-copied byte for byte.")
+            audio_dur_tolerance = 0.05 if (is_mp4_to_mkv and payload_match) else 0.0
             duration_match = len(source_audio) == len(output_audio) and all(
                 left[3] is not None
                 and right[3] is not None
-                and abs(left[3] - right[3]) <= max(left[4], right[4]) + 1e-9
+                and abs(left[3] - right[3]) <= max(left[4], right[4], audio_dur_tolerance) + 1e-9
                 for left, right in zip(source_audio, output_audio)
             )
             check(
@@ -2399,7 +2422,7 @@ class ProductionV2Executor:
             )
             if source_info.video_start_seconds is not None and source_info.audio_start_seconds is not None and output_info.video_start_seconds is not None and output_info.audio_start_seconds is not None:
                 source_offset = source_info.video_start_seconds - source_info.audio_start_seconds
-                output_offset = output_info.video_start_seconds - output_info.audio_start_seconds
+                output_offset = (output_info.video_start_seconds - expected_shift) - output_info.audio_start_seconds
                 check("av_sync_offset", abs(output_offset - source_offset) <= frame_seconds + 1e-6, round(output_offset, 6), round(source_offset, 6), "Video/audio start offset must match within one frame.")
         for key in ("color_primaries", "color_transfer", "color_space", "color_range"):
             expected = source_info.color.get(key)

@@ -49,7 +49,7 @@ def test_all_candidate_models_remain_unverified() -> None:
 
     real_esrgan = get_model("fast.realesrgan-x4plus")
     assert real_esrgan is not None
-    assert real_esrgan.supported_scales == (4.0,)
+    assert real_esrgan.supported_scales == (1.5, 2.0, 4.0)
     assert real_esrgan.scale_factors == (4.0,)
     assert real_esrgan.artifact_filename == "RealESRGAN_x4plus.safetensors"
     assert real_esrgan.sha256 == "37f9a931c215f040aa6d50f711f2cb115f713c46df1d0d6469a8bd7bfe9a60bb"

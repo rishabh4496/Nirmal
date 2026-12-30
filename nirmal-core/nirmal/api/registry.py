@@ -486,7 +486,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         "seedvr2-3b",
         "SeedVR2 3B",
         "3b-ema",
-        ("cuda", "vram>=6gb"),
+        ("cuda", "vram>=12gb"),
         _SEEDVR2_3B,
         (
             "Pinned to ByteDance-Seed/SeedVR2-3B@37255ff8cccfb01071b87f635a5948ca8d53117c "
@@ -498,7 +498,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         "flashvsr-plus",
         "FlashVSR Plus",
         "turbo",
-        ("cuda", "vram>=6gb"),
+        ("cuda", "vram>=12gb"),
         _FLASHVSR_PLUS,
         (
             "Pinned to ruchangyao/FlashVSR_plus@1168fe35adad72cd7d4d51a0289591d6b0186f3e "

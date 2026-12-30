@@ -191,17 +191,6 @@ const ENCODER_OPTIONS: SelectOption[] = [
   { value: 'cpu', label: 'CPU Software' },
 ]
 
-type RestorationSettingsExt = RestorationSettingsSubset & {
-  ltx_non_commercial_acknowledged?: boolean
-}
-type SubtitleWorkflowExt = SubtitleWorkflowSettings & {
-  vad_filter?: boolean
-  save_srt_sidecar?: boolean
-}
-type OutputSettingsExt = OutputSettings & {
-  encoder?: OutputEncoderPreference
-}
-
 const CONTAINER_OPTIONS: SelectOption[] = [
   { value: 'auto', label: 'Auto' },
   { value: 'mkv', label: 'MKV' },
@@ -623,17 +612,17 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const renderDisabled = !coreReady || !hasVisualStage
   const showRenderedFrame = coreReady && frame.original !== null
 
-  const restorationExt = restorationSettings as RestorationSettingsExt
+  const restorationExt = restorationSettings as RestorationSettingsSubset & { non_commercial_accepted?: boolean }
   const isLtxSelected = restorationSettings.model_id === 'kiyo-ltx-v1.2'
-  const ltxAcknowledged = restorationExt.ltx_non_commercial_acknowledged ?? ltxAckLocal
-  const subtitleExt = subtitleWorkflow as SubtitleWorkflowExt
-  const vadFilterEnabled = subtitleExt.vad_filter ?? true
-  const saveSrtSidecar = subtitleExt.save_srt_sidecar ?? false
-  const outputExt = outputSettings as OutputSettingsExt
+  const ltxAcknowledged = restorationExt.non_commercial_accepted ?? ltxAckLocal
+  const subtitleExt = subtitleWorkflow as SubtitleWorkflowSettings & { vad_filter?: boolean; sidecar_srt?: boolean }
+  const vadFilterEnabled = subtitleExt.vad_filter ?? false
+  const saveSrtSidecar = subtitleExt.sidecar_srt ?? false
+  const outputExt = outputSettings as OutputSettings & { encoder_preference?: OutputEncoderPreference }
   const outputEncoder: OutputEncoderPreference = OUTPUT_ENCODER_VALUES.includes(
-    outputExt.encoder as OutputEncoderPreference,
+    outputExt.encoder_preference as OutputEncoderPreference,
   )
-    ? (outputExt.encoder as OutputEncoderPreference)
+    ? (outputExt.encoder_preference as OutputEncoderPreference)
     : 'auto'
 
   const restorationOption = ensureOption(RESTORATION_MODEL_OPTIONS, restorationSettings.model_id)
@@ -1065,11 +1054,10 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                     onChange={(event) => {
                       const nextAck = event.currentTarget.checked
                       setLtxAckLocal(nextAck)
-                      const nextSettings: RestorationSettingsExt = {
+                      onRestorationSettingsChange({
                         ...restorationSettings,
-                        ltx_non_commercial_acknowledged: nextAck,
-                      }
-                      onRestorationSettingsChange(nextSettings)
+                        non_commercial_accepted: nextAck,
+                      })
                     }}
                   />
                   <span>I acknowledge LTX-2.x Non-Commercial §2.2 terms and machine-generated output disclosure.</span>
@@ -1165,11 +1153,10 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 checked={vadFilterEnabled}
                 aria-label="Enable VAD speech filter"
                 onChange={(event) => {
-                  const nextSettings: SubtitleWorkflowExt = {
+                  onSubtitleWorkflowChange({
                     ...subtitleWorkflow,
                     vad_filter: event.currentTarget.checked,
-                  }
-                  onSubtitleWorkflowChange(nextSettings)
+                  })
                 }}
               />
               <span>VAD filter</span>
@@ -1180,11 +1167,10 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 checked={saveSrtSidecar}
                 aria-label="Save .srt sidecar file"
                 onChange={(event) => {
-                  const nextSettings: SubtitleWorkflowExt = {
+                  onSubtitleWorkflowChange({
                     ...subtitleWorkflow,
-                    save_srt_sidecar: event.currentTarget.checked,
-                  }
-                  onSubtitleWorkflowChange(nextSettings)
+                    sidecar_srt: event.currentTarget.checked,
+                  })
                 }}
               />
               <span>Save .srt sidecar</span>
@@ -1222,8 +1208,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               onChange={(value) => {
                 const encoder = OUTPUT_ENCODER_VALUES.find((candidate) => candidate === value)
                 if (encoder) {
-                  const nextOutput: OutputSettingsExt = { ...outputSettings, encoder }
-                  onOutputSettingsChange(nextOutput)
+                  onOutputSettingsChange({ ...outputSettings, encoder_preference: encoder })
                 }
               }}
             />

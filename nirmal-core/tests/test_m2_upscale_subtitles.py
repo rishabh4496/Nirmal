@@ -232,19 +232,19 @@ def test_subtitle_status_cache_rehashes_when_size_or_mtime_changes(
 
     monkeypatch.setattr(subtitle_engine, "_sha256", counted_sha256)
 
-    assert subtitle_engine.engine_status(tmp_path, device="cpu").available
-    assert subtitle_engine.engine_status(tmp_path, device="cpu").available
+    assert subtitle_engine.engine_status(tmp_path, device="cpu", use_cache=True).available
+    assert subtitle_engine.engine_status(tmp_path, device="cpu", use_cache=True).available
     assert hash_calls == [artifact]
 
     initial = artifact.stat()
     artifact.write_bytes(b"evil")
     os.utime(artifact, ns=(initial.st_atime_ns, initial.st_mtime_ns + 5_000_000_000))
-    changed_mtime = subtitle_engine.engine_status(tmp_path, device="cpu")
+    changed_mtime = subtitle_engine.engine_status(tmp_path, device="cpu", use_cache=True)
     assert changed_mtime.reason_code == "artifact_hash_mismatch"
     assert len(hash_calls) == 2
 
     artifact.write_bytes(b"larger artifact")
-    changed_size = subtitle_engine.engine_status(tmp_path, device="cpu")
+    changed_size = subtitle_engine.engine_status(tmp_path, device="cpu", use_cache=True)
     assert changed_size.reason_code == "artifact_hash_mismatch"
     assert len(hash_calls) == 3
 
