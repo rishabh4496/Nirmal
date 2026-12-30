@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+import base64
+import shutil
+import struct
+import subprocess
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from nirmal.api.app import create_app
+from nirmal.core import JobStore
+
+
+TOKEN = "p" * 43
+BOUND_PORT = 43131
+BASE_URL = f"http://127.0.0.1:{BOUND_PORT}"
+
+
+@pytest.fixture
+def api(tmp_path):
+    store = JobStore(tmp_path / "preview.sqlite3")
+    app = create_app(
+        store=store,
+        session_token=TOKEN,
+        bound_port=BOUND_PORT,
+        session_id=str(uuid4()),
+        on_shutdown=lambda: None,
+    )
+    with TestClient(app, base_url=BASE_URL) as client:
+        yield client
+
+
+@pytest.fixture(scope="module")
+def generated_videos(tmp_path_factory):
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("FFmpeg is required to generate real preview test videos.")
+    root = tmp_path_factory.mktemp("preview-media")
+    videos = {}
+    for suffix in ("mp4", "mkv"):
+        path = root / f"sample.{suffix}"
+        command = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=96x64:rate=8:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1",
+            "-shortest",
+            "-c:v",
+            "mpeg4",
+            "-q:v",
+            "3",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(path),
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        assert result.returncode == 0, f"FFmpeg failed ({result.returncode}): {result.stderr}"
+        assert path.is_file() and path.stat().st_size > 0
+        videos[suffix] = path
+    return videos
+
+
+def auth():
+    return {"Authorization": f"Bearer {TOKEN}"}
+
+
+def assert_error(response, status: int, code: str):
+    assert response.status_code == status
+    body = response.json()
+    assert set(body) == {"error"}
+    assert body["error"]["code"] == code
+    assert isinstance(body["error"]["message"], str)
+    return body["error"]
+
+
+def assert_png_data_url(value: str):
+    assert value.startswith("data:image/png;base64,")
+    encoded = value.split(",", 1)[1]
+    payload = base64.b64decode(encoded, validate=True)
+    assert payload.startswith(b"\x89PNG\r\n\x1a\n")
+    assert payload[12:16] == b"IHDR"
+    width, height = struct.unpack(">II", payload[16:24])
+    assert width > 0 and height > 0
+
+
+def test_preview_routes_require_v1_bearer_auth(api, generated_videos):
+    response = api.post("/api/v1/preview/probe", json={"path": str(generated_videos["mp4"])})
+    assert_error(response, 401, "unauthorized")
+
+
+@pytest.mark.parametrize("suffix", ["mp4", "mkv"])
+def test_probe_reads_real_video_and_audio_metadata(api, generated_videos, suffix):
+    response = api.post("/api/v1/preview/probe", headers=auth(), json={"path": str(generated_videos[suffix])})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["path"] == str(generated_videos[suffix].resolve())
+    assert body["width"] == 96
+    assert body["height"] == 64
+    assert body["fps"] == pytest.approx(8.0)
+    assert body["duration_seconds"] == pytest.approx(1.0, abs=0.15)
+    assert body["frame_count"] == 8
+    assert body["codec"] == "mpeg4"
+    assert body["has_audio"] is True
+    assert isinstance(body["pixel_format"], str)
+
+
+def test_path_validation_rejects_relative_unc_traversal_and_missing_files(api, tmp_path):
+    cases = [
+        ("relative.mp4", 400, "invalid_path"),
+        (r"\\server\share\video.mp4", 400, "invalid_path"),
+        (str(tmp_path) + r"\..\video.mp4", 400, "invalid_path"),
+        (str(tmp_path / "missing.mp4"), 404, "file_not_found"),
+        (str(tmp_path), 400, "invalid_path"),
+    ]
+    for path, status, code in cases:
+        response = api.post("/api/v1/preview/probe", headers=auth(), json={"path": path})
+        assert_error(response, status, code)
+
+
+def test_frame_decodes_exact_zero_index_and_mid_video_timestamp(api, generated_videos):
+    path = generated_videos["mp4"]
+    first = api.post(
+        "/api/v1/preview/frame",
+        headers=auth(),
+        json={"path": str(path), "frame_index": 0, "max_preview_edge": 256},
+    )
+    assert first.status_code == 200, first.text
+    first_body = first.json()
+    assert first_body["frame_index"] == 0
+    assert first_body["rendered_data_url"] is None
+    assert first_body["render_ms"] == 0
+    assert first_body["model_used"] is None
+    assert_png_data_url(first_body["original_data_url"])
+
+    middle = api.post(
+        "/api/v1/preview/frame",
+        headers=auth(),
+        json={"path": str(path), "timestamp_seconds": 0.5, "max_preview_edge": 256},
+    )
+    assert middle.status_code == 200, middle.text
+    middle_body = middle.json()
+    assert middle_body["frame_index"] in {3, 4}
+    assert middle_body["timestamp_seconds"] == pytest.approx(0.5, abs=0.1)
+    assert_png_data_url(middle_body["original_data_url"])
+
+
+def test_frame_rejects_invalid_selector_and_out_of_range_frame(api, generated_videos):
+    path = str(generated_videos["mp4"])
+    for payload in ({"path": path}, {"path": path, "frame_index": 1, "timestamp_seconds": 0.1}):
+        response = api.post("/api/v1/preview/frame", headers=auth(), json=payload)
+        assert_error(response, 400, "validation_error")
+    out_of_range = api.post(
+        "/api/v1/preview/frame",
+        headers=auth(),
+        json={"path": path, "timestamp_seconds": 1.25},
+    )
+    assert_error(out_of_range, 400, "frame_out_of_range")
+
+
+def test_render_fails_closed_when_local_weights_are_missing(api, generated_videos, tmp_path, monkeypatch):
+    empty_models = tmp_path / "empty-model-roots"
+    empty_models.mkdir()
+    monkeypatch.setattr("nirmal.api.preview.DEFAULT_MODELS_ROOT", empty_models)
+    monkeypatch.setenv("NIRMAL_RESTORATION_MODEL_ROOT", str(empty_models / "restoration"))
+    monkeypatch.setenv("NIRMAL_WEIGHTS_ROOTS", str(empty_models / "weights"))
+    monkeypatch.setenv("KUKKIRI_WEIGHTS_ROOT", str(empty_models / "kukkiri"))
+
+    response = api.post(
+        "/api/v1/preview/frame",
+        headers=auth(),
+        json={
+            "path": str(generated_videos["mp4"]),
+            "frame_index": 2,
+            "render_mode": "demosaic",
+            "restoration_model_id": "kiyo-v4",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert_png_data_url(body["original_data_url"])
+    assert body["rendered_data_url"] is None
+    assert body["render_available"] is False
+    assert "weights" in body["render_error"].casefold()
+    assert body["model_used"] is None
+
+    monkeypatch.setenv("NIRMAL_LTX_WORKER_PYTHON", str(tmp_path / "missing-ltx-python.exe"))
+    ltx_response = api.post(
+        "/api/v1/preview/frame",
+        headers=auth(),
+        json={
+            "path": str(generated_videos["mp4"]),
+            "frame_index": 2,
+            "render_mode": "demosaic",
+            "restoration_model_id": "kiyo-ltx-v1.2",
+        },
+    )
+    assert ltx_response.status_code == 200, ltx_response.text
+    ltx_body = ltx_response.json()
+    assert_png_data_url(ltx_body["original_data_url"])
+    assert ltx_body["rendered_data_url"] is None
+    assert ltx_body["render_available"] is False
+    assert ltx_body["model_used"] is None
+
+
+def test_unload_route_releases_preview_cache(api):
+    response = api.post("/api/v1/preview/unload", headers=auth())
+    assert response.status_code == 200, response.text
+    assert response.json()["unloaded_models"] >= 0
+    assert isinstance(response.json()["cuda_cache_cleared"], bool)
+
+
+def test_real_local_spandrel_preview_inference_when_verified_weights_exist(api, generated_videos, monkeypatch):
+    weights_root = Path(r"F:\Nirmal\nirmal-core\models\upscale")
+    if not weights_root.is_dir():
+        pytest.skip("No local Spandrel model directory is installed at F:\\Nirmal\\nirmal-core\\models\\upscale.")
+    from nirmal.upscale.registry import engine_status
+
+    model_id = next(
+        (
+            candidate
+            for candidate in ("fast.span", "fast.realplksr", "fast.realesrgan-x4plus")
+            if engine_status(candidate, weights_root).available
+        ),
+        None,
+    )
+    if model_id is None:
+        pytest.skip("No locally installed Spandrel weights pass the registry verification check.")
+    monkeypatch.setenv("NIRMAL_UPSCALE_MODEL_ROOT", str(weights_root))
+    response = api.post(
+        "/api/v1/preview/frame",
+        headers=auth(),
+        json={
+            "path": str(generated_videos["mp4"]),
+            "frame_index": 0,
+            "render_mode": "upscale",
+            "upscale_model_id": model_id,
+            "max_preview_edge": 256,
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["render_available"] is True, body["render_error"]
+    assert body["model_used"] == model_id
+    assert_png_data_url(body["rendered_data_url"])

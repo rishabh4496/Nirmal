@@ -67,6 +67,7 @@ from .capabilities import CapabilityCache
 from .jobs import GpuWorkGate, ScanJobDispatcher, _restore_worker
 from .lora import create_lora_router
 from .model_hub import DEFAULT_MODELS_ROOT, ModelHub, ModelHubError, autodiscovery_enabled, create_model_hub_router, detector_reason_for_root
+from .preview import create_preview_router
 from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, artifact_license_is_verified, model_descriptor
 from .v2_dispatch import V2Executor, V2JobDispatcher, V2SubmissionFailed, V2WorkerUnavailable
 from .v2_executor import ProductionV2Executor
@@ -1185,6 +1186,7 @@ def create_app(
         max_body_bytes=max_body_bytes,
     )
     app.include_router(lora_router)
+    app.include_router(create_preview_router())
     app.include_router(
         create_model_hub_router(
             hub=model_hub,
