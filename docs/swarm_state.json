@@ -1,161 +1,85 @@
 {
-    "schema_version": 1,
-    "project": "Nirmal",
-    "updated_at": "2026-12-29T17:08:06Z",
-    "active_agents": [
-        {
-            "agent_id": "root",
-            "model": "codex/gpt-6-luna",
-            "reasoning_effort": "xhigh",
-            "branch": "main",
-            "status": "active",
-            "last_checkpoint_sha": "f1d0be3",
-            "failover_active": false
-        },
-        {
-            "agent_id": "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3A84512d49-dcb7-4f24-80d5-6c5113b919c7",
-            "model": "codex_2/gpt-6-luna",
-            "reasoning_effort": "xhigh",
-            "branch": "t3/nir-017-v2-lifecycle-and-rfc-remediation",
-            "role": "v2 lifecycle and RFC remediation",
-            "status": "merged",
-            "last_checkpoint_sha": "7b26b1a",
-            "failover_active": false,
-            "task_id": "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3A84512d49-dcb7-4f24-80d5-6c5113b919c7",
-            "child_thread_id": "thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3A84512d49-dcb7-4f24-80d5-6c5113b919c7"
-        },
-        {
-            "agent_id": "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ac5fd27fd-833a-4d46-b756-a4778c9e0ba8",
-            "model": "codex_2/gpt-6-luna",
-            "reasoning_effort": "xhigh",
-            "branch": "t3/nir-007-immutable-packaged-core",
-            "role": "immutable packaged core bootstrap fix",
-            "status": "merged",
-            "last_checkpoint_sha": "d2accbf",
-            "failover_active": false,
-            "task_id": "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ac5fd27fd-833a-4d46-b756-a4778c9e0ba8",
-            "child_thread_id": "thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ac5fd27fd-833a-4d46-b756-a4778c9e0ba8"
-        },
-        {
-            "agent_id": "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ad6557364-25a6-40fd-b08c-1f7052e15027",
-            "model": "antigravity/gemini-helium",
-            "reasoning_effort": "high",
-            "branch": "t3/truthful-adaptive-stage-telemetry-fixes",
-            "role": "truthful adaptive telemetry and capability detail",
-            "status": "merged",
-            "last_checkpoint_sha": "b34051f",
-            "failover_active": false,
-            "task_id": "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ad6557364-25a6-40fd-b08c-1f7052e15027",
-            "child_thread_id": "thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ad6557364-25a6-40fd-b08c-1f7052e15027"
-        },
-        {
-            "agent_id": "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Anirmal-executor-v2-20261229",
-            "model": "codex/gpt-6-luna",
-            "reasoning_effort": "xhigh",
-            "branch": "t3/wire-production-api-v2-executor",
-            "role": "NIR-022 production API-v2 executor and tests",
-            "status": "completed; independent review active",
-            "last_checkpoint_sha": "f93a50b",
-            "failover_active": false,
-            "task_id": "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Anirmal-executor-v2-20261229",
-            "child_thread_id": "thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Anirmal-executor-v2-20261229"
-        },
-        {
-            "agent_id": "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Anirmal-model-license-evidence-20261229",
-            "model": "antigravity/gemini-helium",
-            "reasoning_effort": "high",
-            "branch": "t3/model-license-provenance-review",
-            "role": "NIR-023 artifact-specific licensing and provenance report",
-            "status": "completed; report correction committed; independent review active",
-            "last_checkpoint_sha": "ef43bd3",
-            "failover_active": false,
-            "task_id": "node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Anirmal-model-license-evidence-20261229",
-            "child_thread_id": "thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Anirmal-model-license-evidence-20261229"
-        },
-        {
-            "agent_id": "node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-kukkiri-review-haiku-20261229",
-            "model": "claudeAgent/claude-haiku-5-5",
-            "reasoning_effort": "high",
-            "branch": "T3 isolated worktree (read-only Kiyo/Kukkiri license review)",
-            "role": "independent review of Kiyo, Kukkiri, and RF-DETR evidence",
-            "status": "completed; findings fixed in ef43bd3",
-            "last_checkpoint_sha": "e6221f9",
-            "failover_active": false,
-            "task_id": "node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-kukkiri-review-haiku-20261229",
-            "child_thread_id": "thread:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-kukkiri-review-haiku-20261229"
-        },
-        {
-            "agent_id": "node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-other-models-review-haiku-20261229",
-            "model": "claudeAgent/claude-haiku-5-5",
-            "reasoning_effort": "high",
-            "branch": "T3 isolated worktree (read-only other model license review)",
-            "role": "initial independent review of alternate, subtitle, and upscaler evidence",
-            "status": "completed; findings fixed in 5f248b1",
-            "last_checkpoint_sha": "e6221f9",
-            "failover_active": false,
-            "task_id": "node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-other-models-review-haiku-20261229",
-            "child_thread_id": "thread:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-other-models-review-haiku-20261229"
-        },
-        {
-            "agent_id": "node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-report-fix-review-haiku-20261229",
-            "model": "claudeAgent/claude-haiku-5-5",
-            "reasoning_effort": "high",
-            "branch": "T3 isolated worktree (read-only licensing report re-review)",
-            "role": "re-review corrected NIR-023 license report and NOTICE",
-            "status": "completed; findings fixed in ef43bd3",
-            "last_checkpoint_sha": "5f248b1",
-            "failover_active": false,
-            "task_id": "node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-report-fix-review-haiku-20261229",
-            "child_thread_id": "thread:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-report-fix-review-haiku-20261229"
-        },
-        {
-            "agent_id": "node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3A9e7ce7b0-e722-40a0-a4af-521da689b01f",
-            "model": "claudeAgent/claude-haiku-5-5",
-            "reasoning_effort": "high",
-            "branch": "T3 isolated worktree (read-only executor review)",
-            "role": "NIR-022 independent review of production API-v2 executor",
-            "status": "active",
-            "last_checkpoint_sha": "f93a50b",
-            "failover_active": false,
-            "task_id": "node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3A9e7ce7b0-e722-40a0-a4af-521da689b01f",
-            "child_thread_id": "thread:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3A9e7ce7b0-e722-40a0-a4af-521da689b01f"
-        },
-        {
-            "agent_id": "node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Aa8371608-7d44-4803-b1c4-76cec6d4de4a",
-            "model": "claudeAgent/claude-haiku-5-5",
-            "reasoning_effort": "high",
-            "branch": "T3 isolated worktree (read-only license report review)",
-            "role": "NIR-023 independent review of artifact license report and NOTICE",
-            "status": "active",
-            "last_checkpoint_sha": "ef43bd3",
-            "failover_active": false,
-            "task_id": "node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Aa8371608-7d44-4803-b1c4-76cec6d4de4a",
-            "child_thread_id": "thread:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Aa8371608-7d44-4803-b1c4-76cec6d4de4a"
-        }
-    ],
-    "failovers": [
-        {
-            "timestamp": "2026-12-28T18:59:25Z",
-            "failed_agent": "BM-3",
-            "failed_model": "opencode/deepseek-v4.1-flash-free",
-            "error": "Free usage limit reached; provider was not retried.",
-            "checkpoint_sha": "953c795826eecd7f79cc850ba38960083f677870",
-            "takeover_model": "codex/gpt-6-luna",
-            "takeover_reasoning_effort": "xhigh",
-            "takeover_confirmed": true
-        },
-        {
-            "timestamp": "2026-12-29T16:21:35+05:30",
-            "failed_agent": "NIR-012-release-audit",
-            "failed_model": "opencode/deepseek-v4.1-flash-free",
-            "error": "Free usage limit reached; provider was not retried.",
-            "checkpoint_sha": "7cba53e",
-            "takeover_model": "codex/gpt-6-luna",
-            "takeover_reasoning_effort": "xhigh",
-            "takeover_confirmed": true
-        }
-    ],
-    "quota_visibility": "T3 exposes delegated run status and terminal errors; remaining-token counters are unavailable.",
-    "current_stage": "NIR-022 executor and NIR-023 license evidence implementation commits complete; independent reviews active; release gates remain closed",
-    "stage_status": "in_progress"
+  "schema_version": 1,
+  "project": "Nirmal",
+  "release_version": "1.0.0",
+  "updated_at": "2026-12-30T00:18:00Z",
+  "status": "released_v1.0.0",
+  "active_agents": [
+    {
+      "agent_id": "root",
+      "model": "antigravity/orchestrator",
+      "branch": "main",
+      "status": "completed",
+      "last_checkpoint_sha": "4eceabc",
+      "failover_active": false
+    },
+    {
+      "agent_id": "Worker1-MultiModelRegistryAndEngines",
+      "model": "antigravity_crishabh/gemini-4-neon",
+      "branch": "t3/multi-model-registry-downloaders-rescue",
+      "status": "merged",
+      "last_checkpoint_sha": "a136735",
+      "failover_active": false
+    },
+    {
+      "agent_id": "Worker2-UnifiedV2ExecutorAndModelHub",
+      "model": "codex_2/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/failover-gpt-6-luna-xhigh-unified-7-mode",
+      "status": "merged",
+      "last_checkpoint_sha": "5004f8b",
+      "failover_active": true,
+      "failover_from": "antigravity_crishabh/claude-opus-5-5"
+    },
+    {
+      "agent_id": "Worker3-NativeRustZeroPowerShellBootstrap",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/native-rust-zero-powershell-bootstrap",
+      "status": "merged",
+      "last_checkpoint_sha": "80bdd10",
+      "failover_active": false
+    },
+    {
+      "agent_id": "Worker4A-Material3ExpressiveUI",
+      "model": "antigravity/gemini-4-neon",
+      "branch": "t3/material-3-expressive-ui-light-mode",
+      "status": "merged",
+      "last_checkpoint_sha": "95ca96c",
+      "failover_active": false
+    },
+    {
+      "agent_id": "Worker4B-Material3SettingsModelHubDeck",
+      "model": "antigravity_crishabh/gemini-4-neon",
+      "branch": "t3/material-3-6-category-advanced-settings",
+      "status": "merged",
+      "last_checkpoint_sha": "0175646",
+      "failover_active": false
+    },
+    {
+      "agent_id": "Worker4C-Studio7ModeUnlock",
+      "model": "codex/gpt-6-luna",
+      "reasoning_effort": "xhigh",
+      "branch": "t3/capability-driven-7-mode-studio-workflow",
+      "status": "merged",
+      "last_checkpoint_sha": "e2fc145",
+      "failover_active": false
+    },
+    {
+      "agent_id": "Worker5-RealE2EGpuVerification",
+      "model": "antigravity_antigravity_premlata/gemini-4-neon",
+      "branch": "t3/real-e2e-gpu-media-verification-suite",
+      "status": "merged",
+      "last_checkpoint_sha": "4c45bc8",
+      "failover_active": false
+    }
+  ],
+  "verification_summary": {
+    "python_pytest": "1116 passed, 0 failed, 8 skipped",
+    "studio_tests": "93 passed, 0 failed (19 suites)",
+    "rust_cargo_tests": "23 passed, 0 failed",
+    "packaged_core_smoke": "15 passed, 0 failed (87 files)",
+    "rtx4070_e2e_v1": "4/4 active checks PASSED (12.115s, peak_vram_mb=183.29)",
+    "live_http_v2_combined_job": "PASSED (upscale_only_and_subtitle, 512x384 h264+aac+subrip, health 3.71ms cached)"
+  }
 }

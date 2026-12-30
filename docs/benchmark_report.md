@@ -43,17 +43,42 @@ All measurements below were executed live on this RTX 4070 Windows 11 workstatio
 - **Input Tensor:** `(9, 128, 128, 3)` `uint8` RGB via isolated `LtxWorkerClient` subprocess boundary
 - **Output:** Validated `(9, 128, 128, 3)` `uint8` RGB, `mean_abs_diff=53.66`, `elapsed_seconds=177.875 s` (uncompiled cold load + full 22B transformer diffusion), clean subprocess teardown and temp directory cleanup.
 
+### F. Live End-to-End Verification Runner (`scripts/verify_e2e_v1.py`, integrated `v1.0.0`)
+- **Command:** `F:\Nirmal\.venv\Scripts\python.exe scripts/verify_e2e_v1.py --output-json temp/verify_e2e_v1_final.json` (exit `0`)
+- **Result:** `overall=PASSED`, **4/4 active checks PASSED**, `0 failed`, `1 skipped` (opt-in `--include-ltx`), `elapsed=12.115 s`, `peak_vram_mb=183.29`:
+  - `subtitles_mkv_mux`: **PASSED** (`3.054 s`, `peak_vram_mb=0.0`, `video_reencoded=False`)
+  - `spandrel_cuda_upscale`: **PASSED** (`3.265 s`, avg `29.15 FPS`, `peak_vram_mb=162.6`, released to `0.0 MB` between models)
+  - `rfdetr_mpegts_smart_skip`: **PASSED** (`4.743 s`, `73.19 FPS`, `pyav` `.ts` timeline + smart-skip speedup)
+  - `prior_demosaic_escalation`: **PASSED** (`0.013 s`, `0` outside-ROI pixels modified, exact Stage 3 escalation chain)
+
+### G. Live Authenticated HTTP API v2 Combined Job (`upscale_only_and_subtitle`, `v1.0.0`)
+- **Server:** `python -m nirmal.api.server --host 127.0.0.1 --port 0 --protocol-version 2` (`core_version="1.0.0"`)
+- **Health latency (zero-VRAM cached readiness probe):** `137.27 ms` cold, **`3.71 ms` cached** (`processing_workers_ready=true`, `available_engine_count=3`)
+- **Model Hub (`/api/v1/models/hub`):** `19` catalog entries; `4` immediately ready (`fast.span`, `fast.realplksr`, `fast.realesrgan-x4plus`, `faster-whisper-small`)
+- **Live Job (`POST /api/v2/batches`, `mode="upscale_only_and_subtitle"`):** completed cleanly on RTX 4070 -> `ffprobe` verified `512×384 (h264)` + `aac` audio + `subrip` subtitle stream; clean server shutdown (`exit_code=0`).
+
 ---
 
-## 2. Automated Verification Suites
+## 2. Automated Verification Suites (`v1.0.0` Final Release Gate)
 
-| Suite | Result |
-| --- | --- |
-| `nirmal-core` pytest suite | **944+ passed, 0 failed** (plus unified v2 executor & Model Hub tests in final merge) |
-| `benchmarks/tests` harness suite | **85 passed, 0 failed** |
-| `nirmal-studio` frontend tests (`npm test`) | **88 passed, 0 failed** (19 suites, including Material 3 6-category settings, 11-model Hub, Quick Processing Deck, 3D Pipeline Visualizer, Preferences) |
-| `nirmal-studio` TypeScript (`tsc --noEmit`) & Vite build | **0 errors**, 499 modules |
-| `nirmal-studio/src-tauri` Rust tests (`cargo test --locked --lib`) | **23 passed, 0 failed** (zero PowerShell references, native `rfd` picker, native Rust `uv` bootstrap, Windows Job Object teardown) |
+| Suite | Exact Command | Exit | Result |
+| --- | --- | ---: | --- |
+| Full Python (`nirmal-core` + `tests` + `benchmarks/tests`) | `F:\Nirmal\.venv\Scripts\python.exe -m pytest nirmal-core/tests tests benchmarks/tests -q` | `0` | **1,116 passed, 0 failed**, 8 skipped (`70.00 s`) |
+| `nirmal-studio` TypeScript + Tests + Vite Build (`1.0.0`) | `npm run typecheck; npm test; npm run build` | `0` | **93 passed, 0 failed** (19 suites), `499` modules built in `186–218 ms` |
+| `nirmal-studio/src-tauri` Rust (`1.0.0`) | `cargo test --locked --lib; cargo check --locked` | `0` | **23 passed, 0 failed** (`3.29 s`, zero PowerShell calls) |
+| Windows Packaged-Core Bootstrap Smoke (`1.0.0`) | `powershell -NoProfile -ExecutionPolicy Bypass -File packaging\test_windows_packaged_core.ps1` | `0` | **15/15 passed**, `87` staged files validated, `nirmal-core 1.0.0` |
+| Windows Release Packaging (`1.0.0`) | `powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build_windows_check.ps1 -CreateCoreZip -TauriMode installers -Bundles nsis,msi -AllowBundlerDownload` | `0` | NSIS `.exe` (`2.59 MiB`), MSI `.msi` (`3.69 MiB`), portable `.zip` (`551 KiB`) — all asset-validated |
+
+---
+
+## 3. Verified Windows `v1.0.0` Release Assets (Unsigned `--no-sign`)
+
+| Artifact | Size (Bytes) | SHA-256 |
+| --- | ---: | --- |
+| `Nirmal Studio_1.0.0_x64-setup.exe` | `2,718,896` | `08d410a6824a6a9b04d4e4fab9c7ae577402e44d7398191b0850cda92e1fd45e` |
+| `Nirmal Studio_1.0.0_x64_en-US.msi` | `3,866,624` | `5c536a276e5a0fde92f52da4d2c930302f31522faf1f975cd17e380eb8c6eb28` |
+| `nirmal-core-portable-1.0.0.zip` | `564,556` | `64d8433b52e026d138b095c36f759b4b7025d814104dea9648b6650b4f2323d0` |
+| `scripts/bootstrap_cuda_env.ps1` | — | `a72b7be2ced44d2f5bdca98bc30789541a34906bdc1c177b66b9dd16596405c9` |
 
 ---
 

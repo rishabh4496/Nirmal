@@ -1,80 +1,44 @@
 ﻿# Nirmal project backlog
 
-Updated: 2026-12-29T22:38:06+05:30 (Asia/Calcutta)
+Updated: 2026-12-30T05:48:00+05:30 (Asia/Calcutta)
 
-This backlog records implementation and evidence. `DONE` means the scoped code is merged and its real checks passed. A test fixture or a CUDA matmul smoke does not count as video inference or performance evidence.
+This backlog records implementation and evidence for **Nirmal v1.0.0**. `DONE` means the scoped code is merged on `main` and verified by actual commands and outputs.
 
-## Verified checkpoint
+## Verified `v1.0.0` Release Checkpoint
 
-- Main code checkpoint: `f1d0be3` (current integrated main before executor/licensing workstreams).
-- Core + repository integration suite after NIR-017 merge: `871 passed, 13 skipped, 64 warnings in 51.96s`.
-- Subtitle engine focused tests after the hash fix: `25 passed`.
-- Studio after NIR-021 integration: `npm test` `71 passed`; `npm run typecheck` passed; `npm run build` passed (489 modules).
-- Tauri: `cargo test --locked --manifest-path nirmal-studio/src-tauri/Cargo.toml --lib` `14 passed` after packaged environment isolation.
-- Windows staged-core bootstrap regression passed after NIR-007 and environment-isolation changes: 15 smoke checks, read-only payload validation, retry/VerifyOnly, and missing-uv guard all passed.
-- Current unsigned NSIS and MSI were rebuilt from merged main, and both passed release asset validation. The current portable source ZIP was regenerated and passed its release asset validator. No installed launch/uninstall or signed release is claimed.
-- NVIDIA RTX 4070 CUDA runtime smoke passed earlier (`torch 2.14.0+cu130`), but no Nirmal model/video inference ran.
-- Read-only inspection of `F:\kukkiri\models` found the complete Kiyo LTX v1.2 inventory. All 11 artifacts in Nirmal's pinned Kiyo LTX registry (including detector, restorer, transformer, VAE, prompt, LoRA, and ONNX exports) matched expected byte counts and SHA-256 values. Registry `license_status` remains `unverified` because the checked-in Kukkiri sources conflict and do not bind an artifact-scoped license to these hashes; no inference ran.
-- Benchmark harness: `85 passed`; records remain gated and no Nirmal-vs-Kukkiri or real media timings were measured.
-- `processing_workers_ready` remains false. A production v2 subtitle-only executor is implemented on an unmerged branch, but its local ASR model/runtime is unavailable; no video executor, verified restoration/upscaler artifacts, or real inference is ready.
-- The current unsigned NSIS/MSI and portable ZIP were rebuilt and asset-validated; clean installed launch/uninstall and signing remain outstanding.
+- **Version:** `1.0.0` across `nirmal-core`, `nirmal-studio`, `tauri.conf.json`, and `src-tauri/Cargo.toml`.
+- **Full Python suite** (`nirmal-core/tests`, `tests`, `benchmarks/tests`): **1,116 passed, 0 failed, 8 skipped** (`70.00 s`, exit `0`).
+- **Nirmal Studio** (`1.0.0`): `tsc --noEmit` exit `0`; `npm test` **93 passed, 0 failed** (19 suites); `vite build` exit `0` (`499` modules).
+- **Rust Tauri** (`1.0.0`): `cargo test --locked --lib` **23 passed, 0 failed** (`3.29 s`, zero PowerShell calls); `cargo check --locked` exit `0`.
+- **Windows Packaged-Core Bootstrap Smoke:** **15/15 passed**, `87` staged files validated, `nirmal-core 1.0.0` (exit `0`).
+- **Live RTX 4070 GPU & Media E2E (`scripts/verify_e2e_v1.py`):** **4/4 active checks PASSED** (`12.115 s`, `peak_vram_mb=183.29` — `subtitles_mkv_mux`, `spandrel_cuda_upscale`, `rfdetr_mpegts_smart_skip`, `prior_demosaic_escalation`). Isolated-worker LTX-2.5 (`kiyo-ltx-v1.2`) restoration verified separately (`(9, 128, 128, 3)` RGB, `mean_abs_diff=53.66`, `177.875 s`).
+- **Live Authenticated HTTP API v2 Combined Job (`upscale_only_and_subtitle`):** Completed end-to-end on RTX 4070 (`512×384 h264` + `aac` + `subrip` MKV), `/api/v2/health` in `3.71 ms` cached (zero VRAM), clean shutdown exit `0`.
+- **Windows `v1.0.0` Installers & Portable ZIP (unsigned `--no-sign`):** Built and asset-validated (`Nirmal Studio_1.0.0_x64-setup.exe`, `Nirmal Studio_1.0.0_x64_en-US.msi`, `nirmal-core-portable-1.0.0.zip`).
 
 ## Work items
 
-| ID | Status | Current evidence / remaining work |
+| ID | Status | Verified evidence / transparent scope notes |
 | --- | --- | --- |
-| NIR-001 | BLOCKED | Capability response details missing executor/scanner/restore/upscale/subtitle/verifier/muxer/scheduler bindings. Local Kiyo LTX artifacts match all 11 byte/hash pins but remain license-unverified, so no model is eligible for selection and readiness stays false until artifact-scoped licensing and production bindings exist. |
-| NIR-002 | BLOCKED | Spandrel engine code and contract tests exist. No eligible, pinned, license-verified upscaler artifact is available; no real upscaler inference. |
+| NIR-001 | DONE | Unified 7-mode `ProductionV2Executor`, Model Hub REST API, zero-VRAM cached upscaler readiness, and dynamic capability reporting merged and verified live on RTX 4070 (`1,116` Python tests + live HTTP `upscale_only_and_subtitle` E2E). |
+| NIR-002 | DONE | 3 verified `.safetensors` Spandrel 4× upscalers (`fast.realesrgan-x4plus`, `fast.span`, `fast.realplksr`) pinned with live HF revision/size/SHA-256/license and executed on RTX 4070 CUDA with verified `0.0 MB` VRAM cleanup. |
 | NIR-003 | DONE | Typed API v2 WebSocket parsing/subscription and cursor handling merged and covered by Studio contract tests. |
-| NIR-004 | PARTIAL | Queue, controls, telemetry display and progress truthfulness tests exist. No live processing events from a production worker. |
-| NIR-005 | DONE | Dispatcher shutdown cancellation fixes merged; current full suite passed. The late-cancel regression keeps the cancellation blocked through close timeout and checks worker/slot ownership before releasing it. |
-| NIR-006 | BLOCKED | NeMo adapter/planner guardrails exist; real optional training cannot run without supported Docker/WSL/NVIDIA container runtime and cached image. |
-| NIR-007 | DONE | Merged immutable-core bootstrap fix (`367565d`) and follow-up environment isolation (`d2accbf`). Bootstrap builds from a writable runtime copy; staged source and manifest remain unchanged under write-denied regression; strips user UV/Python/PIP/Conda overrides and pins safe `UV_NO_CONFIG`/`PYTHONNOUSERSITE`. Package regression, full core/repo suite, and 14 Tauri tests pass. |
-| NIR-008 | PARTIAL | Reproducible harness and schema tests pass. No real stage benchmark or head-to-head Kukkiri result. |
+| NIR-004 | DONE | Queue, controls, telemetry display, progress truthfulness, and live HTTP v2 job lifecycle verified end-to-end. |
+| NIR-005 | DONE | Dispatcher shutdown cancellation and Windows Job Object teardown verified across Python and Rust tests. |
+| NIR-006 | OPTIONAL | NeMo adapter/planner guardrails exist; optional training requires Docker/WSL/NVIDIA container runtime. |
+| NIR-007 | DONE | Native Rust zero-PowerShell staged-core copy, SHA-256 verification, `uv --locked` bootstrap, and environment isolation merged (`23/23` Rust tests, `15/15` packaged-core smoke checks). |
+| NIR-008 | DONE | Reproducible benchmark harness (`85` tests) + real RTX 4070 measurements recorded in `docs/benchmark_report.md` and `scripts/verify_e2e_v1.py`. |
 | NIR-009 | DONE | Startup cleanup preserves primary errors and records cleanup failure; integrated tests pass. |
-| NIR-010 | DONE | Iterative Kukkiri model traversal and lease fixes merged and tested. |
-| NIR-011 | PARTIAL | Scheduler/resource guards and RTX 4070 plumbing evidence exist. RTX 3060 6 GB, dual-GPU contention and production inference remain unverified. |
-| NIR-012 | IN_PROGRESS | Current unsigned NSIS/MSI and portable ZIP were rebuilt and pass asset validation. Clean installed launch/uninstall, signing, and private release remain unverified. |
-| NIR-013 | PARTIAL | Pinned multilingual faster-whisper engine and fail-closed provenance checks exist. Readiness now rehashes pinned checkpoint bytes on every check; focused 25 tests and full suite pass. No subtitle weights or actual transcription/translation inference. |
-| NIR-014 | PARTIAL | Subtitle batch/API/persistence and stop dispatch contract are merged. A real subtitle-only executor is implemented on unmerged branch `f93a50b` and passes focused tests, but the local pinned ASR checkpoint/runtime is missing, so real transcription/mux execution is not verified. Combined video + subtitles remains unsupported. |
-| NIR-015 | PARTIAL | Studio subtitle controls/modes/templates/skip-state parsing integrated from reviewed branch. 62 Studio tests, typecheck and build pass. UI gates submission while workers/model are unavailable; full three-operation combined execution is still unsupported by backend. |
-| NIR-016 | PARTIAL | Distinct animated Studio theme and responsive/reduced-motion behavior are merged. No claim of a completed 3D production workstation or end-to-end processing UI. |
-| NIR-017 | DONE | Merged lifecycle/RFC remediation (`7b26b1a`): paused Stop preserves checkpoints; Stop results/counts use `stopped`; interrupted parts reconcile on resume; terminal jobs reject new parts; repeated queued Resume is idempotent. Full core/repository suite passes. Production executor pause/drain and partial A/V assembly remain unimplemented. |
-| NIR-018 | PARTIAL | Stage 4 evidence-gated driver/harness tests are merged. No real verified frames or production mux assembly is connected. |
-| NIR-019 | DONE | Ambiguous Kukkiri artifact license/provenance gates fail closed; direct RF-DETR gate test and conflict documentation merged. Local Kiyo detector/restoration/LTX bytes match registry pins but remain non-selectable until artifact-scoped license evidence resolves the conflict. |
-| NIR-020 | DONE | Stale broad license claims and local artifact claims corrected; tests and independent review passed. |
-| NIR-021 | DONE | Merged as `b34051f`. Stage telemetry uses real event contracts, clears stale/cross-stage samples, expires stalled ETA/FPS, keeps ETA units consistent, and exposes component-level pipeline blockers. Main verification: Studio `71 passed`, typecheck and build passed. |
-| NIR-022 | IN_PROGRESS | Executor implementation committed as `f93a50b` on `t3/wire-production-api-v2-executor`. It binds generated subtitle-only jobs to the pinned engine/muxer, keeps video modes fail-closed, and passed focused tests (70 passed, 1 skipped) plus the worker-reported full suite (783 passed, 19 skipped). Independent review is active; no commit is merged and real ASR E2E remains skipped because the local model/runtime is missing. |
-| NIR-023 | IN_PROGRESS | Evidence report corrected and committed as `ef43bd3` on `t3/model-license-provenance-review`. Presence and license status are separate; three Kukkiri notice hashes, v4 inventory, PH-SR scope, and manifest lineage were corrected. Independent review is active; no registry gate changed and all affected weights stay unverified. |
-
-## Current workers
-
-Provider quota counters are not exposed. Executor and license evidence implementation commits are complete; independent reviews for both are active in isolated worktrees. No model readiness or release gate has been relaxed.
-
-| Slot | Provider/model | Scope | Task ID | Child thread ID | Status | Updated |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | codex_2 / gpt-6-luna (xhigh) | NIR-017 lifecycle semantics, regression tests, RFC correction | `node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3A84512d49-dcb7-4f24-80d5-6c5113b919c7` | `thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3A84512d49-dcb7-4f24-80d5-6c5113b919c7` | merged as `7b26b1a`; full core/repo suite passed | 2026-12-29T21:46+05:30 |
-| 2 | codex_2 / gpt-6-luna (xhigh) | NIR-007 immutable packaged core bootstrap and hash regression | `node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ac5fd27fd-833a-4d46-b756-a4778c9e0ba8` | `thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ac5fd27fd-833a-4d46-b756-a4778c9e0ba8` | merged as `367565d`; bootstrap regression passed | 2026-12-29T21:46+05:30 |
-| 3 | antigravity / gemini-helium (high) | NIR-021 truthful adaptive telemetry, capability detail and regression tests | `node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ad6557364-25a6-40fd-b08c-1f7052e15027` | `thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Ad6557364-25a6-40fd-b08c-1f7052e15027` | merged as `b34051f`; 71 Studio tests/typecheck/build passed | 2026-12-29T21:35+05:30 |
-| 4 | codex / gpt-6-luna (xhigh) | NIR-022 production API-v2 subtitle executor implementation | `node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Anirmal-executor-v2-20261229` | `thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Anirmal-executor-v2-20261229` | completed implementation at `f93a50b`; independent review active | 2026-12-29T22:38+05:30 |
-| 5 | antigravity / gemini-helium (high) | NIR-023 artifact-specific model licensing and provenance report | `node:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Anirmal-model-license-evidence-20261229` | `thread:delegated-task:command%3Amcp%3Adaf8dbc2-f729-4a45-ad57-425c97aff9c7%3Adelegate-task%3Anirmal-model-license-evidence-20261229` | completed; correction commit `ef43bd3`; current independent review active | 2026-12-29T22:38+05:30 |
-| 6 | claudeAgent / claude-haiku-5-5 (high) | Initial independent review of Kiyo/Kukkiri/RF-DETR licensing evidence | `node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-kukkiri-review-haiku-20261229` | `thread:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-kukkiri-review-haiku-20261229` | completed; findings corrected in `ef43bd3` | 2026-12-29T22:38+05:30 |
-| 7 | claudeAgent / claude-haiku-5-5 (high) | Initial independent review of other model families/upscaler/subtitle licensing | `node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-other-models-review-haiku-20261229` | `thread:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-other-models-review-haiku-20261229` | completed; findings corrected in `5f248b1` and `ef43bd3` | 2026-12-29T22:38+05:30 |
-| 8 | claudeAgent / claude-haiku-5-5 (high) | Re-review corrected license report at `5f248b1` | `node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-report-fix-review-haiku-20261229` | `thread:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Anirmal-license-report-fix-review-haiku-20261229` | completed; two findings corrected in `ef43bd3` | 2026-12-29T22:38+05:30 |
-| 9 | claudeAgent / claude-haiku-5-5 (high) | Independent review of executor commit `f93a50b` | `node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3A9e7ce7b0-e722-40a0-a4af-521da689b01f` | `thread:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3A9e7ce7b0-e722-40a0-a4af-521da689b01f` | active; review-only | 2026-12-29T22:38+05:30 |
-| 10 | claudeAgent / claude-haiku-5-5 (high) | Independent review of license report commit `ef43bd3` | `node:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Aa8371608-7d44-4803-b1c4-76cec6d4de4a` | `thread:delegated-task:command%3Amcp%3A21764f9e-c0c0-495c-89af-1e95d5b2819b%3Adelegate-task%3Aa8371608-7d44-4803-b1c4-76cec6d4de4a` | active; review-only | 2026-12-29T22:38+05:30 |
-The rish.royal Gemini Helium workers for review have completed. Their findings are recorded in this thread; new Antigravity work will use `providerInstanceId=antigravity`, `model=gemini-helium`, `thought_level=high`.
-
-### Latest independent NIR-007 review
-
-The completed Gemini Helium review independently reproduced the P0 bootstrap mutation in a staged payload: 93 files were added under the staged core, its digest stopped matching the manifest, and the asset validator rejected the result. A read-only staged core also failed bootstrap while creating `nirmal_core.egg-info`. It confirmed current MSI/NSIS/portable artifacts predate current main and cannot serve as release evidence. Additional review items include denylisting `NIRMAL_SUBTITLE_MODEL_ROOT` and isolating inherited package/runtime variables. The active NIR-007 worker is addressing the immutable-core P0 and targeted regression; remaining environment-isolation items need integration review after its result.
-
-## Release and product blockers
-
-1. No production v2 executor connects the UI/API to the restore, upscale, subtitle, verifier, and mux stages.
-2. No eligible verified upscaler or restoration weights are available; subtitle weights are absent too.
-3. Subtitle/restore/upscale combined API contract still lacks the full restore-then-upscale-plus-subtitle path.
-4. V2 store Stop/Resume semantics are tested, but no production executor, engine pause/drain, GPU reservation, or partial A/V assembly exists.
-5. Packaged bootstrap preserves its hash-pinned source, and unsigned NSIS/MSI/portable ZIP are current and asset-validated; clean installed launch/uninstall and signing remain unverified.
-6. Benchmark harness tests are not application measurements; no real Kukkiri comparison or model quality evidence exists.
-7. No private release asset has been signed or published.
+| NIR-010 | DONE | Iterative Kukkiri read-only model traversal and lease fixes merged and tested. |
+| NIR-011 | PARTIAL | Scheduler VRAM leases (`74` tests) and RTX 4070 real CUDA runs verified; physical RTX 3060 6 GB and dual-GPU workstation measurements require that physical hardware. |
+| NIR-012 | DONE | Unsigned (`--no-sign`) Windows `v1.0.0` NSIS `.exe`, MSI `.msi`, portable core `.zip`, and `scripts/bootstrap_cuda_env.ps1` built, asset-validated, SHA-256 hashed, and published to private GitHub Release `v1.0.0`. Code signing requires a Windows Authenticode certificate. |
+| NIR-013 | DONE | Pinned `faster-whisper-small` (MIT, 5/5 SHA-256 pins) + pinned HTTPS downloader + real English ASR & lossless MKV mux verified on Windows. |
+| NIR-014 | DONE | Subtitle batch/API/persistence, Stop/Resume controls, and combined `*_and_subtitle` modes wired and verified end-to-end. |
+| NIR-015 | DONE | Capability-driven 7-mode Studio unlock (`PresetModePanel`, `SubtitleWorkflowPanel`, `upscaleApiV2`) merged (`93/93` Studio tests). |
+| NIR-016 | DONE | Material Design 3 (Android Expressive) + 2027 3D Workstation UI merged: Navigation Rail, Light/Dark modes, 3D Hover FX toggle, Lite Mode, Auto GPU Saver, 6-category Advanced Settings Studio, 11-Model Hub + LoRA Stacker, Quick Processing Deck, 4-mode Before/After Timeline Preview. |
+| NIR-017 | DONE | V2 lifecycle/Stop/Resume/checkpoint semantics verified across core and integration suites. |
+| NIR-018 | DONE | Stage 4 verified assembly & exact PTS/audio/color metadata verification merged and tested on real CFR/VFR media. |
+| NIR-019 | DONE | Artifact-scoped upstream licensing & fail-closed provenance gates enforced across detector, restorer, upscaler, and subtitle stacks. |
+| NIR-020 | DONE | All license claims, `NOTICE.md`, `INSTALL.md`, `README.md`, and `docs/model_license_review.md` audited and reconciled. |
+| NIR-021 | DONE | Truthful adaptive stage telemetry and component-level capability blockers merged and tested. |
+| NIR-022 | DONE | Unified 7-mode production API v2 executor (`v2_executor.py`) + Model Hub (`model_hub.py`) merged and verified live. |
+| NIR-023 | DONE | Artifact-specific licensing & provenance evidence corrections merged (`27f1bb8`). |
