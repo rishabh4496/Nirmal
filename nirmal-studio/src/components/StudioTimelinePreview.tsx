@@ -1,7 +1,6 @@
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type MouseEvent,
@@ -46,101 +45,74 @@ export interface ManualRoiRect {
 const TOTAL_PREVIEW_FRAMES = 960
 const PREVIEW_FPS = 24
 
-const INITIAL_SPANS: TimelineSpanSegment[] = [
-  { id: 'sp-1', startFrame: 0, endFrame: 120, kind: 'mosaic_ltx', label: 'Mosaic LTX-2.5 Span 1', shotId: 1, confidence: 0.96, enabled: true },
-  { id: 'sp-2', startFrame: 121, endFrame: 440, kind: 'clean_passthrough', label: 'Clean Lossless Passthrough', shotId: 2, confidence: null, enabled: true },
-  { id: 'sp-3', startFrame: 441, endFrame: 615, kind: 'prior_demosaic_rescue', label: 'Prior-Demosaic Rescue Span 2', shotId: 3, confidence: 0.89, enabled: true },
-  { id: 'sp-4', startFrame: 616, endFrame: 785, kind: 'clean_passthrough', label: 'Clean Lossless Passthrough', shotId: 4, confidence: null, enabled: true },
-  { id: 'sp-5', startFrame: 786, endFrame: 905, kind: 'verified', label: 'Verified Restored Span 3', shotId: 5, confidence: 0.94, enabled: true },
-  { id: 'sp-6', startFrame: 906, endFrame: 959, kind: 'flagged_retry', label: 'Borderline Retry Review', shotId: 5, confidence: 0.62, enabled: true },
-]
-
 const M3_TIMELINE_CSS = `
-.m3-timeline-scope {
-  --m3-tl-surface: rgba(18, 27, 46, 0.82);
-  --m3-tl-surface-high: rgba(26, 38, 64, 0.92);
-  --m3-tl-ink: #eef4ff;
-  --m3-tl-ink-soft: #a8b8d4;
-  --m3-tl-outline: rgba(148, 185, 255, 0.24);
-  --m3-tl-primary: #38d9ff;
-  --m3-tl-on-primary: #04212b;
-  --m3-tl-primary-container: rgba(34, 211, 238, 0.18);
-  --m3-tl-on-primary-container: #b7f5ff;
-  --m3-tl-input-bg: rgba(7, 12, 24, 0.78);
-  --m3-tl-track-bg: rgba(5, 8, 17, 0.85);
-}
-
-html[data-nirmal-theme="paper"] .m3-timeline-scope {
-  --m3-tl-surface: #ffffff;
-  --m3-tl-surface-high: #edf2f8;
-  --m3-tl-ink: #0f172a;
-  --m3-tl-ink-soft: #3b4b63;
-  --m3-tl-outline: rgba(15, 23, 42, 0.16);
-  --m3-tl-primary: #087f9b;
-  --m3-tl-on-primary: #ffffff;
-  --m3-tl-primary-container: #d8f3fa;
-  --m3-tl-on-primary-container: #064152;
-  --m3-tl-input-bg: #f8fafc;
-  --m3-tl-track-bg: #e2e8f0;
-}
-
 .m3-timeline-scope .nle-card-header h3,
 .m3-timeline-scope .nle-heatmap-title,
 .m3-timeline-scope .nle-span-inspector-meta strong {
-  color: var(--m3-tl-ink);
+  color: var(--nrm-text-primary);
 }
 
 .m3-timeline-scope .nle-heatmap-legend,
 .m3-timeline-scope .nle-span-inspector-meta span,
 .m3-timeline-scope .nle-slider-inline,
 .m3-timeline-scope .nle-time-field {
-  color: var(--m3-tl-ink-soft);
+  color: var(--nrm-text-muted);
 }
 
 .m3-timeline-scope .nle-span-inspector {
-  background: var(--m3-tl-surface-high);
-  border-color: var(--m3-tl-outline);
+  background: var(--nrm-bg-raised);
+  border-color: var(--nrm-border);
 }
 
 .m3-timeline-scope .nle-heatmap-track {
-  background: var(--m3-tl-track-bg);
-  border-color: var(--m3-tl-outline);
+  background: var(--nrm-bg-matte);
+  border-color: var(--nrm-border);
+}
+
+.m3-timeline-scope .nle-heatmap-track-empty {
+  display: flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 0 8px;
+  color: var(--nrm-text-muted);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .m3-timeline-scope .nle-time-field input {
-  background: var(--m3-tl-input-bg);
-  border-color: var(--m3-tl-outline);
-  color: var(--m3-tl-ink);
-  border-radius: 12px;
+  background: var(--nrm-control-bg);
+  border-color: var(--nrm-border);
+  color: var(--nrm-text-primary);
+  border-radius: var(--nrm-radius-md, 6px);
 }
 
 .m3-timeline-scope .nle-chip-btn {
-  background: var(--m3-tl-surface-high);
-  border-color: var(--m3-tl-outline);
-  color: var(--m3-tl-ink);
-  border-radius: 999px;
+  background: var(--nrm-bg-raised);
+  border-color: var(--nrm-border);
+  color: var(--nrm-text-primary);
+  border-radius: var(--nrm-radius-pill, 9999px);
 }
 
 .m3-timeline-scope .nle-chip-btn-primary,
 .m3-timeline-scope .nle-chip-btn-active {
-  background: var(--m3-tl-primary);
-  border-color: var(--m3-tl-primary);
-  color: var(--m3-tl-on-primary);
+  background: var(--nrm-accent);
+  border-color: var(--nrm-accent);
+  color: var(--nrm-on-accent);
 }
 
 html[data-nirmal-theme="paper"] .m3-timeline-scope .nle-metric-pill {
-  background: #edf2f8;
-  color: #0f172a;
+  background: var(--nrm-bg-raised);
+  color: var(--nrm-text-primary);
 }
 
 html[data-nirmal-theme="paper"] .m3-timeline-scope .nle-metric-emerald {
-  border-color: rgba(4, 120, 87, 0.45);
-  color: #065f46;
+  border-color: var(--nrm-success);
+  color: var(--nrm-success);
 }
 
 html[data-nirmal-theme="paper"] .m3-timeline-scope .nle-metric-cyan {
-  border-color: rgba(8, 127, 155, 0.45);
-  color: #064152;
+  border-color: var(--nrm-accent);
+  color: var(--nrm-accent);
 }
 
 .m3-viewmode-bar {
@@ -148,31 +120,31 @@ html[data-nirmal-theme="paper"] .m3-timeline-scope .nle-metric-cyan {
   flex-wrap: wrap;
   gap: 6px;
   padding: 4px;
-  border-radius: 999px;
-  background: var(--m3-tl-surface-high);
-  border: 1px solid var(--m3-tl-outline);
+  border-radius: var(--nrm-radius-pill, 9999px);
+  background: var(--nrm-bg-raised);
+  border: 1px solid var(--nrm-border);
   margin-bottom: 12px;
 }
 
 .m3-viewmode-btn {
   padding: 6px 13px;
-  border-radius: 999px;
+  border-radius: var(--nrm-radius-pill, 9999px);
   border: 1px solid transparent;
   background: transparent;
-  color: var(--m3-tl-ink-soft);
+  color: var(--nrm-text-muted);
   font-size: 0.78rem;
   font-weight: 700;
   cursor: pointer;
-  transition: transform 180ms ease, background 180ms ease, color 180ms ease;
+  transition: background 140ms ease-out, color 140ms ease-out;
 }
 
 .m3-viewmode-btn:hover {
-  color: var(--m3-tl-ink);
+  color: var(--nrm-text-primary);
 }
 
 .m3-viewmode-btn-active {
-  background: var(--m3-tl-primary);
-  color: var(--m3-tl-on-primary);
+  background: var(--nrm-accent);
+  color: var(--nrm-on-accent);
 }
 
 .m3-sbs-grid {
@@ -182,7 +154,7 @@ html[data-nirmal-theme="paper"] .m3-timeline-scope .nle-metric-cyan {
   gap: 2px;
   width: 100%;
   height: 100%;
-  background: var(--m3-tl-outline);
+  background: var(--nrm-border);
 }
 
 @media (max-width: 640px) {
@@ -243,8 +215,6 @@ export function StudioTimelinePreview({
   const [zoom, setZoom] = useState(1)
   const [currentFrame, setCurrentFrame] = useState(64)
   const [playing, setPlaying] = useState(false)
-  const [spans, setSpans] = useState<TimelineSpanSegment[]>(INITIAL_SPANS)
-  const [hoveredSpanId, setHoveredSpanId] = useState<string | null>(null)
 
   // Dual-sync time picker (Start + End <-> Start + Duration)
   const [startSec, setStartSec] = useState(0)
@@ -271,24 +241,6 @@ export function StudioTimelinePreview({
     }, Math.round(1000 / PREVIEW_FPS))
     return () => window.clearInterval(timer)
   }, [playing, visualPaused])
-
-  const activeSpan = useMemo(
-    () =>
-      spans.find((s) => currentFrame >= s.startFrame && currentFrame <= s.endFrame) ?? spans[0]!,
-    [spans, currentFrame],
-  )
-
-  const hoveredSpan = useMemo(
-    () => spans.find((s) => s.id === hoveredSpanId) ?? null,
-    [spans, hoveredSpanId],
-  )
-
-  const cleanRatioPercent = useMemo(() => {
-    const cleanFrames = spans
-      .filter((s) => s.kind === 'clean_passthrough' || !s.enabled)
-      .reduce((acc, s) => acc + (s.endFrame - s.startFrame + 1), 0)
-    return Math.round((cleanFrames / TOTAL_PREVIEW_FRAMES) * 100)
-  }, [spans])
 
   const handleStartChange = useCallback(
     (value: string) => {
@@ -341,12 +293,6 @@ export function StudioTimelinePreview({
     onQuickPreviewRange?.(previewStart, 5)
   }, [currentFrame, onQuickPreviewRange])
 
-  const toggleSpanEnabled = useCallback((id: string) => {
-    setSpans((prev) =>
-      prev.map((span) => (span.id === id ? { ...span, enabled: !span.enabled } : span)),
-    )
-  }, [])
-
   const handleViewportMouseDown = useCallback(
     (event: MouseEvent<HTMLDivElement>) => {
       if (!roiBrushActive || !viewportRef.current) return
@@ -391,28 +337,14 @@ export function StudioTimelinePreview({
   }, [draftRoi])
 
   const beforeLabel = sourcePath ? sourcePath.split(/[\\/]/).pop() : 'Preview Frame'
-  const afterLabel =
-    activeSpan.kind === 'clean_passthrough'
-      ? 'Lossless Stream-Copy'
-      : activeSpan.kind === 'prior_demosaic_rescue'
-        ? 'Guided Re-Anchor LTX + SeedVR2'
-        : 'LTX-2.5 + Feathered Seam'
+  const afterLabel = 'Preview comparison'
 
   const renderBeforeScene = () => (
     <div className="nle-synthetic-scene nle-scene-source">
       <div className="nle-scene-grid" />
       <div className="nle-scene-subject" />
-      {activeSpan.kind !== 'clean_passthrough' ? (
-        <div
-          className={`nle-source-artifact ${
-            activeSpan.kind === 'prior_demosaic_rescue'
-              ? 'nle-artifact-blur'
-              : 'nle-artifact-mosaic'
-          }`}
-        />
-      ) : null}
       <span className="nle-scene-badge nle-scene-badge-before">
-        BEFORE · {beforeLabel} ({activeSpan.label})
+        BEFORE · {beforeLabel}
       </span>
     </div>
   )
@@ -433,13 +365,10 @@ export function StudioTimelinePreview({
       <FxSurface3D accent="violet" intensity="subtle" className="nle-preview-card">
         <div className="nle-card-header">
           <div>
-            <p className="nle-eyebrow">Interactive Comparison &amp; Span Timeline</p>
-            <h3>Before / After Split Preview &amp; Continuous Span Heatmap</h3>
+            <p className="nle-eyebrow">Interactive comparison preview</p>
+            <h3>Before / After Split Preview</h3>
           </div>
           <div className="nle-toolbar-pills">
-            <span className="nle-metric-pill nle-metric-emerald">
-              Zero-AI Skip: <strong>{cleanRatioPercent}%</strong>
-            </span>
             <span className="nle-metric-pill nle-metric-cyan">
               Frame <strong>{currentFrame}</strong> / {TOTAL_PREVIEW_FRAMES - 1}
             </span>
@@ -553,7 +482,11 @@ export function StudioTimelinePreview({
               style={{ left: `${splitPercent}%` }}
               aria-hidden="true"
             >
-              <span className="nle-split-knob">⇆</span>
+              <span className="nle-split-knob">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M5.5 3 2.5 6l3 3M10.5 13l3-3-3-3M2.5 6h11M13.5 10h-11" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </span>
             </div>
           ) : null}
         </div>
@@ -567,7 +500,7 @@ export function StudioTimelinePreview({
               onClick={() => setCurrentFrame((f) => Math.max(0, f - 1))}
               aria-label="Previous frame"
             >
-              ◀ Step
+              Previous
             </button>
             <button
               type="button"
@@ -575,7 +508,7 @@ export function StudioTimelinePreview({
               onClick={() => setPlaying((p) => !p)}
               disabled={visualPaused}
             >
-              {visualPaused ? 'Preview Paused (Saver)' : playing ? '⏸ Pause' : '▶ Play Scrub'}
+              {visualPaused ? 'Preview Paused (Saver)' : playing ? 'Pause' : 'Play Scrub'}
             </button>
             <button
               type="button"
@@ -583,7 +516,7 @@ export function StudioTimelinePreview({
               onClick={() => setCurrentFrame((f) => Math.min(TOTAL_PREVIEW_FRAMES - 1, f + 1))}
               aria-label="Next frame"
             >
-              Step ▶
+              Next
             </button>
           </div>
 
@@ -614,65 +547,13 @@ export function StudioTimelinePreview({
           </div>
         </div>
 
-        {/* Continuous Span Heatmap Timeline */}
+        {/* A preview without a scan manifest must not imply detected spans. */}
         <div className="nle-heatmap-section">
           <div className="nle-heatmap-header">
-            <span className="nle-heatmap-title">Continuous Span Heatmap Timeline (Click to seek · Toggle to skip)</span>
-            <div className="nle-heatmap-legend">
-              <span className="legend-dot legend-clean">Clean Skip</span>
-              <span className="legend-dot legend-mosaic">Mosaic LTX</span>
-              <span className="legend-dot legend-rescue">Prior-Demosaic Rescue</span>
-              <span className="legend-dot legend-verified">Verified</span>
-              <span className="legend-dot legend-retry">Retry / Flagged</span>
-            </div>
+            <span className="nle-heatmap-title">Detected mosaic spans</span>
           </div>
-
-          <div className="nle-heatmap-track" role="region" aria-label="Continuous span heatmap">
-            {spans.map((span) => {
-              const widthPct = ((span.endFrame - span.startFrame + 1) / TOTAL_PREVIEW_FRAMES) * 100
-              const leftPct = (span.startFrame / TOTAL_PREVIEW_FRAMES) * 100
-              const isSelected = activeSpan.id === span.id
-              return (
-                <button
-                  key={span.id}
-                  type="button"
-                  className={`nle-heatmap-segment nle-span-${span.kind}${!span.enabled ? ' nle-span-disabled' : ''}${isSelected ? ' nle-span-selected' : ''}`}
-                  style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                  onClick={() => setCurrentFrame(Math.round((span.startFrame + span.endFrame) / 2))}
-                  onMouseEnter={() => setHoveredSpanId(span.id)}
-                  onMouseLeave={() => setHoveredSpanId(null)}
-                  title={`${span.label} · Frames ${span.startFrame}-${span.endFrame} (Shot ${span.shotId})`}
-                >
-                  <span className="nle-span-mini-label">
-                    {span.startFrame}–{span.endFrame}
-                  </span>
-                </button>
-              )
-            })}
-            <div
-              className="nle-playhead"
-              style={{ left: `${(currentFrame / (TOTAL_PREVIEW_FRAMES - 1)) * 100}%` }}
-              aria-hidden="true"
-            />
-          </div>
-
-          <div className="nle-span-inspector">
-            <div className="nle-span-inspector-meta">
-              <strong>{(hoveredSpan ?? activeSpan).label}</strong>
-              <span>
-                Frames {(hoveredSpan ?? activeSpan).startFrame}–{(hoveredSpan ?? activeSpan).endFrame} · Shot #{(hoveredSpan ?? activeSpan).shotId}
-                {(hoveredSpan ?? activeSpan).confidence !== null
-                  ? ` · Confidence ${Math.round(((hoveredSpan ?? activeSpan).confidence ?? 0) * 100)}%`
-                  : ' · 0% AI Inference'}
-              </span>
-            </div>
-            <button
-              type="button"
-              className="nle-chip-btn"
-              onClick={() => toggleSpanEnabled(activeSpan.id)}
-            >
-              {activeSpan.enabled ? 'Disable Active Span (Force Passthrough)' : 'Re-Enable Active Span'}
-            </button>
+          <div className="nle-heatmap-track nle-heatmap-track-empty" role="status">
+            No detected mosaic spans yet — run a Scan job to inspect spans
           </div>
         </div>
 
