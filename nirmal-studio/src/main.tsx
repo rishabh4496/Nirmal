@@ -8,6 +8,7 @@ import {
 import './index.css'
 import './studio-preferences.css'
 import './studio-2027.css'
+import './studio-tabs-polish.css'
 
 const rootElement = document.getElementById('root')
 
