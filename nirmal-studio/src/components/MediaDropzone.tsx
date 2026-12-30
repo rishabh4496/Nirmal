@@ -66,6 +66,206 @@ export function deriveDefaultOutputFolder(inputPath: string): string {
   return dir ? `${dir}${sep}nirmal-output` : 'nirmal-output'
 }
 
+const DROPZONE_THEME_CSS = `
+.m3-dropzone-shell {
+  --dz-bg-panel: var(--nrm-bg-panel, #202428);
+  --dz-bg-raised: var(--nrm-bg-raised, #292E33);
+  --dz-text: var(--nrm-text-primary, #F2F4F6);
+  --dz-muted: var(--nrm-text-muted, #A8B0B8);
+  --dz-border: var(--nrm-border, #3B4249);
+  --dz-border-strong: var(--nrm-border-strong, #515B64);
+  --dz-accent: var(--nrm-accent, #79BFFF);
+  --dz-on-accent: var(--nrm-on-accent, #101214);
+  --dz-warning: var(--nrm-warning, #E6B45E);
+  --dz-danger: var(--nrm-danger, #F47D7D);
+  --dz-radius-sm: var(--nrm-radius-sm, 4px);
+  --dz-radius-md: var(--nrm-radius-md, 6px);
+  --dz-radius-lg: var(--nrm-radius-lg, 8px);
+  --dz-mono: var(--nrm-font-mono, 'Cascadia Code', 'Cascadia Mono', ui-monospace, Consolas, monospace);
+  background: var(--dz-bg-panel);
+  border: 1px dashed var(--dz-border-strong);
+  border-radius: var(--dz-radius-lg);
+  color: var(--dz-text);
+  box-shadow: none;
+  transition: border-color 140ms ease-out, background-color 140ms ease-out;
+}
+
+html[data-nirmal-theme="slate"] .m3-dropzone-shell {
+  --dz-bg-panel: var(--nrm-bg-panel, #1C232C);
+  --dz-bg-raised: var(--nrm-bg-raised, #252E3A);
+  --dz-text: var(--nrm-text-primary, #EEF2F7);
+  --dz-muted: var(--nrm-text-muted, #9CA8B7);
+  --dz-border: var(--nrm-border, #364252);
+  --dz-border-strong: var(--nrm-border-strong, #4A5A6E);
+  --dz-accent: var(--nrm-accent, #82C4FF);
+  --dz-on-accent: var(--nrm-on-accent, #0C1015);
+  --dz-warning: var(--nrm-warning, #E6B45E);
+  --dz-danger: var(--nrm-danger, #F47D7D);
+}
+
+html[data-nirmal-theme="paper"] .m3-dropzone-shell {
+  --dz-bg-panel: var(--nrm-bg-panel, #FFFFFF);
+  --dz-bg-raised: var(--nrm-bg-raised, #E9ECEF);
+  --dz-text: var(--nrm-text-primary, #1C2329);
+  --dz-muted: var(--nrm-text-muted, #56616A);
+  --dz-border: var(--nrm-border, #CBD2D8);
+  --dz-border-strong: var(--nrm-border-strong, #9AA6B2);
+  --dz-accent: var(--nrm-accent, #005FAE);
+  --dz-on-accent: var(--nrm-on-accent, #FFFFFF);
+  --dz-warning: var(--nrm-warning, #835000);
+  --dz-danger: var(--nrm-danger, #B42318);
+}
+
+html[data-nirmal-theme="high-contrast"] .m3-dropzone-shell {
+  --dz-bg-panel: var(--nrm-bg-panel, #0B0D10);
+  --dz-bg-raised: var(--nrm-bg-raised, #161A20);
+  --dz-text: var(--nrm-text-primary, #FFFFFF);
+  --dz-muted: var(--nrm-text-muted, #D8E0E8);
+  --dz-border: var(--nrm-border, #8CA0B5);
+  --dz-border-strong: var(--nrm-border-strong, #FFFFFF);
+  --dz-accent: var(--nrm-accent, #7CC4FF);
+  --dz-on-accent: var(--nrm-on-accent, #000000);
+  --dz-warning: var(--nrm-warning, #FCD34D);
+  --dz-danger: var(--nrm-danger, #FCA5A5);
+}
+
+.m3-dropzone-shell.m3-dropzone-active {
+  border-color: var(--dz-accent);
+  border-style: solid;
+  background: color-mix(in srgb, var(--dz-accent) 10%, var(--dz-bg-panel));
+}
+
+.m3-dropzone-shell .m3-dropzone-icon-wrap {
+  background: var(--dz-bg-raised);
+  border: 1px solid var(--dz-border);
+  border-radius: var(--dz-radius-md);
+  color: var(--dz-accent);
+  box-shadow: none;
+}
+
+.m3-dropzone-shell .m3-dropzone-copy h3 {
+  color: var(--dz-text);
+}
+
+.m3-dropzone-shell .m3-dropzone-copy p,
+.m3-dropzone-shell .m3-dropzone-chips-label,
+.m3-dropzone-shell .m3-media-chip-meta span {
+  color: var(--dz-muted);
+}
+
+.m3-dropzone-shell .m3-dropzone-count-pill,
+.m3-dropzone-shell .m3-runbar-mode-pill {
+  background: var(--dz-bg-raised);
+  border: 1px solid var(--dz-border);
+  border-radius: var(--dz-radius-sm);
+  color: var(--dz-text);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.m3-dropzone-shell .m3-media-chip {
+  background: var(--dz-bg-raised);
+  border: 1px solid var(--dz-border);
+  border-radius: var(--dz-radius-md);
+  color: var(--dz-text);
+}
+
+.m3-dropzone-shell .m3-media-chip-ext {
+  background: color-mix(in srgb, var(--dz-accent) 15%, var(--dz-bg-panel));
+  border: 1px solid color-mix(in srgb, var(--dz-accent) 40%, transparent);
+  border-radius: var(--dz-radius-sm);
+  color: var(--dz-accent);
+  font-family: var(--dz-mono);
+  font-size: 0.75rem;
+}
+
+.m3-dropzone-shell .m3-media-chip-ext-dir {
+  background: color-mix(in srgb, var(--dz-warning) 15%, var(--dz-bg-panel));
+  border-color: color-mix(in srgb, var(--dz-warning) 40%, transparent);
+  color: var(--dz-warning);
+}
+
+.m3-dropzone-shell .m3-media-chip-remove {
+  color: var(--dz-muted);
+  border-radius: var(--dz-radius-sm);
+}
+
+.m3-dropzone-shell .m3-media-chip-remove:hover {
+  color: var(--dz-danger);
+  background: color-mix(in srgb, var(--dz-danger) 14%, var(--dz-bg-panel));
+}
+
+.m3-dropzone-shell .m3-dropzone-manual-form input {
+  background: var(--dz-bg-raised);
+  border: 1px solid var(--dz-border);
+  border-radius: var(--dz-radius-sm);
+  color: var(--dz-text);
+  font-family: var(--dz-mono);
+  font-size: 0.8125rem;
+}
+
+.m3-dropzone-shell .m3-dropzone-notice {
+  background: color-mix(in srgb, var(--dz-accent) 12%, var(--dz-bg-panel));
+  border: 1px solid var(--dz-border);
+  border-radius: var(--dz-radius-sm);
+  color: var(--dz-text);
+  font-size: 0.75rem;
+}
+
+.m3-dropzone-shell .m3-btn-primary {
+  background: var(--dz-accent);
+  border-color: var(--dz-accent);
+  color: var(--dz-on-accent);
+  border-radius: var(--dz-radius-sm);
+}
+
+.m3-dropzone-shell .m3-btn-tonal {
+  background: var(--dz-bg-raised);
+  border-color: var(--dz-border);
+  color: var(--dz-text);
+  border-radius: var(--dz-radius-sm);
+}
+
+.m3-dropzone-shell .m3-btn-ghost {
+  color: var(--dz-text);
+  border-color: transparent;
+  border-radius: var(--dz-radius-sm);
+}
+
+.m3-dropzone-shell .m3-btn-ghost svg,
+.m3-dropzone-shell .m3-btn-tonal svg,
+.m3-dropzone-shell .m3-btn-primary svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+.m3-dropzone-shell button:focus-visible,
+.m3-dropzone-shell input:focus-visible {
+  outline: none;
+  box-shadow: var(--nrm-focus-ring, 0 0 0 2px var(--dz-bg-panel), 0 0 0 4px var(--dz-accent));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .m3-dropzone-shell,
+  .m3-dropzone-shell * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+html[data-nirmal-motion="off"] .m3-dropzone-shell,
+html[data-nirmal-motion="off"] .m3-dropzone-shell *,
+html[data-nirmal-lite="on"] .m3-dropzone-shell,
+html[data-nirmal-lite="on"] .m3-dropzone-shell *,
+html[data-nirmal-gpu-saver="active"] .m3-dropzone-shell,
+html[data-nirmal-gpu-saver="active"] .m3-dropzone-shell * {
+  transition: none !important;
+  animation: none !important;
+  box-shadow: none !important;
+}
+`
+
 export interface MediaDropzoneProps {
   variant: 'scan' | 'workflow' | 'overview'
   sources: DraftSourceItem[]
@@ -249,6 +449,7 @@ export function MediaDropzone({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
+      <style>{DROPZONE_THEME_CSS}</style>
       <input
         ref={fileInputRef}
         type="file"
@@ -262,7 +463,7 @@ export function MediaDropzone({
 
       <div className="m3-dropzone-main">
         <div className="m3-dropzone-icon-wrap" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
             <path d="M12 16V4" />
             <path d="m7 9 5-5 5 5" />
             <path d="M20 16.5v2a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5v-2" />
@@ -289,7 +490,7 @@ export function MediaDropzone({
             className="m3-btn-primary m3-upload-primary-btn"
             onClick={handleBrowseClick}
           >
-            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M10 13V4" />
               <path d="m6.5 7.5 3.5-3.5 3.5 3.5" />
               <path d="M4 14.5v1a1.5 1.5 0 0 0 1.5 1.5h9a1.5 1.5 0 0 0 1.5-1.5v-1" />
@@ -303,7 +504,10 @@ export function MediaDropzone({
               className="m3-btn-tonal"
               onClick={onBrowseFolder}
             >
-              Add folder
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+              </svg>
+              <span>Add folder</span>
             </button>
           )}
 
@@ -313,7 +517,11 @@ export function MediaDropzone({
             onClick={() => setManualOpen((prev) => !prev)}
             aria-expanded={manualOpen}
           >
-            {manualOpen ? 'Hide path input' : 'Paste path'}
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="4" rx="1" />
+              <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
+            </svg>
+            <span>{manualOpen ? 'Hide path input' : 'Paste path'}</span>
           </button>
         </div>
       </div>
@@ -329,7 +537,11 @@ export function MediaDropzone({
             autoComplete="off"
           />
           <button type="submit" className="m3-btn-tonal" disabled={!manualPath.trim()}>
-            Add path
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 5v14" />
+              <path d="M5 12h14" />
+            </svg>
+            <span>Add path</span>
           </button>
         </form>
       )}

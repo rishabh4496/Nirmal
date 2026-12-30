@@ -532,55 +532,181 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
   },
 ]
 
+function stripStatusGlyph(label: string): string {
+  return label.replace(/^[●◐○]\s*/, '')
+}
+
+function ModelStatusIcon({
+  tone,
+  downloadState,
+}: {
+  tone: 'ready' | 'primary' | 'warning' | 'neutral'
+  downloadState: string
+}) {
+  return (
+    <svg
+      className="m3-tonal-pill-icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {downloadState === 'downloading' ? (
+        <>
+          <path d="M12 4v11" />
+          <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
+          <path d="M5 19h14" />
+        </>
+      ) : downloadState === 'verifying' ? (
+        <>
+          <path d="M12 3 5 6v6c0 4.2 3 7.8 7 9 4-1.2 7-4.8 7-9V6z" />
+          <path d="m9.2 12 2 2 3.8-4" />
+        </>
+      ) : tone === 'ready' ? (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="m8.5 12.2 2.4 2.4 4.6-4.8" />
+        </>
+      ) : tone === 'warning' ? (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7.5v5" />
+          <path d="M12 16h.01" />
+        </>
+      ) : tone === 'primary' ? (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 8v8" />
+          <path d="m8.5 12.5 3.5 3.5 3.5-3.5" />
+        </>
+      ) : (
+        <circle cx="12" cy="12" r="8" />
+      )}
+    </svg>
+  )
+}
+
 const M3_HUB_CSS = `
 .m3-hub-scope {
-  --m3-surface-container: rgba(18, 27, 46, 0.88);
-  --m3-surface-container-high: rgba(26, 38, 64, 0.92);
-  --m3-on-surface: #eef4ff;
-  --m3-on-surface-variant: #a8b8d4;
-  --m3-outline: rgba(148, 185, 255, 0.22);
-  --m3-outline-strong: rgba(56, 217, 255, 0.56);
-  --m3-primary: #38d9ff;
-  --m3-on-primary: #04212b;
-  --m3-primary-container: rgba(34, 211, 238, 0.18);
-  --m3-on-primary-container: #b7f5ff;
-  --m3-secondary-container: rgba(139, 92, 246, 0.2);
-  --m3-on-secondary-container: #e4dcff;
-  --m3-tertiary-container: rgba(16, 185, 129, 0.18);
-  --m3-on-tertiary-container: #a7f3d0;
-  --m3-warning-container: rgba(245, 158, 11, 0.18);
-  --m3-on-warning-container: #fde68a;
-  --m3-error-container: rgba(244, 63, 94, 0.18);
-  --m3-on-error-container: #fecdd3;
-  --m3-input-bg: rgba(7, 12, 24, 0.78);
-  --m3-switch-track: #2e3e5c;
+  --m3-bg-panel: var(--nrm-bg-panel, #202428);
+  --m3-bg-raised: var(--nrm-bg-raised, #292E33);
+  --m3-surface-container: var(--m3-bg-panel);
+  --m3-surface-container-high: var(--m3-bg-raised);
+  --m3-on-surface: var(--nrm-text-primary, #F2F4F6);
+  --m3-on-surface-variant: var(--nrm-text-muted, #A8B0B8);
+  --m3-outline: var(--nrm-border, #3B4249);
+  --m3-outline-strong: var(--nrm-border-strong, #515B64);
+  --m3-primary: var(--nrm-accent, #79BFFF);
+  --m3-on-primary: var(--nrm-on-accent, #101214);
+  --m3-success: var(--nrm-success, #56C596);
+  --m3-warning: var(--nrm-warning, #E6B45E);
+  --m3-danger: var(--nrm-danger, #F47D7D);
+  --m3-primary-container: color-mix(in srgb, var(--m3-primary) 15%, var(--m3-bg-panel));
+  --m3-on-primary-container: var(--m3-primary);
+  --m3-secondary-container: var(--m3-bg-raised);
+  --m3-on-secondary-container: var(--m3-on-surface);
+  --m3-tertiary-container: color-mix(in srgb, var(--m3-success) 15%, var(--m3-bg-panel));
+  --m3-on-tertiary-container: var(--m3-success);
+  --m3-warning-container: color-mix(in srgb, var(--m3-warning) 15%, var(--m3-bg-panel));
+  --m3-on-warning-container: var(--m3-warning);
+  --m3-error-container: color-mix(in srgb, var(--m3-danger) 15%, var(--m3-bg-panel));
+  --m3-on-error-container: var(--m3-danger);
+  --m3-input-bg: var(--m3-bg-raised);
+  --m3-switch-track: var(--m3-outline);
+  --m3-radius-sm: var(--nrm-radius-sm, 4px);
+  --m3-radius-md: var(--nrm-radius-md, 6px);
+  --m3-radius-lg: var(--nrm-radius-lg, 8px);
+  --m3-mono: var(--nrm-font-mono, 'Cascadia Code', 'Cascadia Mono', ui-monospace, Consolas, monospace);
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
   color: var(--m3-on-surface);
 }
 
+html[data-nirmal-theme="slate"] .m3-hub-scope {
+  --m3-bg-panel: var(--nrm-bg-panel, #1C232C);
+  --m3-bg-raised: var(--nrm-bg-raised, #252E3A);
+  --m3-on-surface: var(--nrm-text-primary, #EEF2F7);
+  --m3-on-surface-variant: var(--nrm-text-muted, #9CA8B7);
+  --m3-outline: var(--nrm-border, #364252);
+  --m3-outline-strong: var(--nrm-border-strong, #4A5A6E);
+  --m3-primary: var(--nrm-accent, #82C4FF);
+  --m3-on-primary: var(--nrm-on-accent, #0C1015);
+  --m3-success: var(--nrm-success, #56C596);
+  --m3-warning: var(--nrm-warning, #E6B45E);
+  --m3-danger: var(--nrm-danger, #F47D7D);
+}
+
 html[data-nirmal-theme="paper"] .m3-hub-scope {
-  --m3-surface-container: #ffffff;
-  --m3-surface-container-high: #edf2f8;
-  --m3-on-surface: #0f172a;
-  --m3-on-surface-variant: #3b4b63;
-  --m3-outline: rgba(15, 23, 42, 0.15);
-  --m3-outline-strong: rgba(8, 127, 155, 0.52);
-  --m3-primary: #087f9b;
-  --m3-on-primary: #ffffff;
-  --m3-primary-container: #d8f3fa;
-  --m3-on-primary-container: #064152;
-  --m3-secondary-container: #ece6ff;
-  --m3-on-secondary-container: #2e1576;
-  --m3-tertiary-container: #d7f6ea;
-  --m3-on-tertiary-container: #064e3b;
-  --m3-warning-container: #fef3c7;
-  --m3-on-warning-container: #78350f;
-  --m3-error-container: #ffe4e6;
-  --m3-on-error-container: #881337;
-  --m3-input-bg: #f8fafc;
-  --m3-switch-track: #cbd5e1;
+  --m3-bg-panel: var(--nrm-bg-panel, #FFFFFF);
+  --m3-bg-raised: var(--nrm-bg-raised, #E9ECEF);
+  --m3-on-surface: var(--nrm-text-primary, #1C2329);
+  --m3-on-surface-variant: var(--nrm-text-muted, #56616A);
+  --m3-outline: var(--nrm-border, #CBD2D8);
+  --m3-outline-strong: var(--nrm-border-strong, #9AA6B2);
+  --m3-primary: var(--nrm-accent, #005FAE);
+  --m3-on-primary: var(--nrm-on-accent, #FFFFFF);
+  --m3-success: var(--nrm-success, #167346);
+  --m3-warning: var(--nrm-warning, #835000);
+  --m3-danger: var(--nrm-danger, #B42318);
+}
+
+html[data-nirmal-theme="high-contrast"] .m3-hub-scope {
+  --m3-bg-panel: var(--nrm-bg-panel, #0B0D10);
+  --m3-bg-raised: var(--nrm-bg-raised, #161A20);
+  --m3-on-surface: var(--nrm-text-primary, #FFFFFF);
+  --m3-on-surface-variant: var(--nrm-text-muted, #D8E0E8);
+  --m3-outline: var(--nrm-border, #8CA0B5);
+  --m3-outline-strong: var(--nrm-border-strong, #FFFFFF);
+  --m3-primary: var(--nrm-accent, #7CC4FF);
+  --m3-on-primary: var(--nrm-on-accent, #000000);
+  --m3-success: var(--nrm-success, #6EE7B7);
+  --m3-warning: var(--nrm-warning, #FCD34D);
+  --m3-danger: var(--nrm-danger, #FCA5A5);
+}
+
+.m3-hub-scope .nle-hub-utility-card,
+.m3-hub-scope .nle-model-card,
+.m3-hub-scope .nle-lora-stack-card {
+  background: var(--m3-surface-container);
+  border: 1px solid var(--m3-outline);
+  border-radius: var(--m3-radius-lg);
+  color: var(--m3-on-surface);
+  box-shadow: none;
+}
+
+.m3-hub-scope .nle-eyebrow {
+  color: var(--m3-on-surface-variant);
+  font-size: 0.75rem;
+}
+
+.m3-hub-scope .nle-inline-note {
+  background: var(--m3-primary-container);
+  border: 1px solid var(--m3-outline);
+  border-radius: var(--m3-radius-md);
+  color: var(--m3-on-surface);
+  padding: 8px 12px;
+  font-size: 0.8125rem;
+}
+
+.m3-hub-scope .nle-progress-track {
+  background: var(--m3-bg-raised);
+  border: 1px solid var(--m3-outline);
+  border-radius: var(--m3-radius-sm);
+  overflow: hidden;
+}
+
+.m3-hub-scope .nle-progress-fill {
+  background: var(--m3-primary);
+}
+
+.m3-hub-scope code {
+  font-family: var(--m3-mono);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .m3-hub-filter-bar {
@@ -590,36 +716,46 @@ html[data-nirmal-theme="paper"] .m3-hub-scope {
   justify-content: space-between;
   gap: 12px;
   padding: 10px 12px;
-  border-radius: 22px;
-  background: var(--m3-surface-container-high);
+  border-radius: var(--m3-radius-lg);
+  background: var(--m3-surface-container);
   border: 1px solid var(--m3-outline);
 }
 
 .m3-hub-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .m3-hub-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 14px;
-  border-radius: 999px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--m3-radius-sm);
   border: 1px solid var(--m3-outline);
-  background: var(--m3-surface-container);
+  background: var(--m3-surface-container-high);
   color: var(--m3-on-surface-variant);
-  font-size: 0.8rem;
-  font-weight: 700;
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
-  transition: transform 200ms cubic-bezier(0.2, 0.9, 0.25, 1.2), background 180ms ease, border-color 180ms ease, color 180ms ease;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
 }
 
 .m3-hub-chip:hover {
-  transform: translateY(-1px);
   color: var(--m3-on-surface);
   border-color: var(--m3-outline-strong);
+}
+
+.m3-hub-chip:focus-visible,
+.m3-hub-btn:focus-visible,
+.m3-hub-search:focus-visible,
+.m3-hub-input:focus-visible,
+.m3-lora-icon-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--nrm-focus-ring, 0 0 0 2px var(--m3-bg-panel), 0 0 0 4px var(--m3-primary));
 }
 
 .m3-hub-chip-active {
@@ -640,35 +776,39 @@ html[data-nirmal-theme="paper"] .m3-hub-scope {
 .m3-hub-search {
   flex: 1 1 220px;
   max-width: 320px;
-  padding: 9px 14px;
-  border-radius: 999px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--m3-radius-sm);
   border: 1px solid var(--m3-outline);
   background: var(--m3-input-bg);
   color: var(--m3-on-surface);
-  font-size: 0.84rem;
+  font-size: 0.8125rem;
+  transition: border-color 140ms ease-out;
+}
+
+.m3-hub-search::placeholder,
+.m3-hub-input::placeholder {
+  color: var(--m3-on-surface-variant);
+  opacity: 0.85;
 }
 
 .m3-model-reason {
   margin: 0 0 8px;
-  font-size: 0.74rem;
+  font-size: 0.75rem;
   color: var(--m3-on-warning-container);
   background: var(--m3-warning-container);
+  border: 1px solid var(--m3-warning);
   padding: 4px 10px;
-  border-radius: 10px;
+  border-radius: var(--m3-radius-sm);
 }
 
 .m3-progress-meta {
   display: flex;
   justify-content: space-between;
-  font-size: 0.72rem;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
   color: var(--m3-on-surface-variant);
   margin-bottom: 4px;
-}
-
-.m3-hub-search:focus {
-  outline: none;
-  border-color: var(--m3-primary);
-  box-shadow: 0 0 0 3px var(--m3-primary-container);
 }
 
 .m3-hub-card-badges {
@@ -682,37 +822,48 @@ html[data-nirmal-theme="paper"] .m3-hub-scope {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 0.7rem;
-  font-weight: 700;
-  letter-spacing: 0.01em;
+  padding: 3px 8px;
+  border-radius: var(--m3-radius-sm);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid transparent;
+}
+
+.m3-tonal-pill-icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
 }
 
 .m3-tonal-ready {
   background: var(--m3-tertiary-container);
+  border-color: color-mix(in srgb, var(--m3-success) 40%, transparent);
   color: var(--m3-on-tertiary-container);
 }
 
 .m3-tonal-primary {
   background: var(--m3-primary-container);
+  border-color: color-mix(in srgb, var(--m3-primary) 40%, transparent);
   color: var(--m3-on-primary-container);
 }
 
 .m3-tonal-secondary {
   background: var(--m3-secondary-container);
+  border-color: var(--m3-outline);
   color: var(--m3-on-secondary-container);
 }
 
 .m3-tonal-warning {
   background: var(--m3-warning-container);
+  border-color: color-mix(in srgb, var(--m3-warning) 40%, transparent);
   color: var(--m3-on-warning-container);
 }
 
 .m3-tonal-neutral {
   background: var(--m3-surface-container-high);
   color: var(--m3-on-surface-variant);
-  border: 1px solid var(--m3-outline);
+  border-color: var(--m3-outline);
 }
 
 .m3-hub-btn {
@@ -720,20 +871,27 @@ html[data-nirmal-theme="paper"] .m3-hub-scope {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 8px 14px;
-  border-radius: 999px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--m3-radius-sm);
   border: 1px solid var(--m3-outline);
   background: var(--m3-surface-container-high);
   color: var(--m3-on-surface);
-  font-size: 0.8rem;
-  font-weight: 700;
+  font-size: 0.8125rem;
+  font-weight: 600;
   cursor: pointer;
-  transition: transform 200ms cubic-bezier(0.2, 0.9, 0.25, 1.2), border-color 180ms ease;
+  transition: background-color 100ms ease-out, border-color 100ms ease-out;
+}
+
+.m3-hub-btn svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
 }
 
 .m3-hub-btn:hover:not(:disabled) {
-  transform: translateY(-1px);
   border-color: var(--m3-outline-strong);
+  background: var(--m3-primary-container);
 }
 
 .m3-hub-btn:disabled {
@@ -747,19 +905,27 @@ html[data-nirmal-theme="paper"] .m3-hub-scope {
   color: var(--m3-on-primary);
 }
 
+.m3-hub-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--m3-primary) 88%, var(--m3-on-surface));
+  border-color: var(--m3-primary);
+}
+
 .m3-hub-btn-danger {
   background: var(--m3-error-container);
-  border-color: transparent;
+  border-color: var(--m3-danger);
   color: var(--m3-on-error-container);
 }
 
 .m3-hub-input {
-  padding: 9px 13px;
-  border-radius: 14px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--m3-radius-sm);
   border: 1px solid var(--m3-outline);
   background: var(--m3-input-bg);
   color: var(--m3-on-surface);
-  font-size: 0.84rem;
+  font-family: var(--m3-mono);
+  font-size: 0.8125rem;
+  transition: border-color 140ms ease-out;
 }
 
 .m3-hub-actions {
@@ -775,9 +941,9 @@ html[data-nirmal-theme="paper"] .m3-hub-scope {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 14px;
-  border-radius: 18px;
-  background: var(--m3-surface-container);
+  padding: 12px;
+  border-radius: var(--m3-radius-md);
+  background: var(--m3-surface-container-high);
   border: 1px solid var(--m3-outline);
 }
 
@@ -785,26 +951,33 @@ html[data-nirmal-theme="paper"] .m3-hub-scope {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .m3-lora-icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 999px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--m3-radius-sm);
   border: 1px solid var(--m3-outline);
-  background: var(--m3-surface-container-high);
+  background: var(--m3-surface-container);
   color: var(--m3-on-surface);
-  font-size: 0.82rem;
-  font-weight: 800;
   cursor: pointer;
+  transition: background-color 100ms ease-out, border-color 100ms ease-out;
+}
+
+.m3-lora-icon-btn svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
 }
 
 .m3-lora-icon-btn:hover:not(:disabled) {
   border-color: var(--m3-outline-strong);
+  background: var(--m3-primary-container);
 }
 
 .m3-lora-icon-btn:disabled {
@@ -815,14 +988,15 @@ html[data-nirmal-theme="paper"] .m3-hub-scope {
 .m3-lora-icon-btn-remove {
   background: var(--m3-error-container);
   color: var(--m3-on-error-container);
-  border-color: transparent;
+  border-color: color-mix(in srgb, var(--m3-danger) 45%, transparent);
 }
 
 .m3-lora-slider-wrap {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 0.78rem;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
   color: var(--m3-on-surface-variant);
 }
 
@@ -831,12 +1005,13 @@ html[data-nirmal-theme="paper"] .m3-hub-scope {
 }
 
 .m3-hub-empty {
-  padding: 26px;
-  border-radius: 20px;
+  padding: 24px;
+  border-radius: var(--m3-radius-lg);
   border: 1px dashed var(--m3-outline);
   background: var(--m3-surface-container);
   text-align: center;
   color: var(--m3-on-surface-variant);
+  font-size: 0.875rem;
 }
 
 .m3-hub-scope .nle-model-title,
@@ -852,14 +1027,21 @@ html[data-nirmal-theme="paper"] .m3-hub-scope {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .m3-hub-scope,
   .m3-hub-scope * {
     transition: none !important;
+    animation: none !important;
   }
 }
 
+html[data-nirmal-motion="off"] .m3-hub-scope,
+html[data-nirmal-motion="off"] .m3-hub-scope *,
+html[data-nirmal-lite="on"] .m3-hub-scope,
 html[data-nirmal-lite="on"] .m3-hub-scope *,
+html[data-nirmal-gpu-saver="active"] .m3-hub-scope,
 html[data-nirmal-gpu-saver="active"] .m3-hub-scope * {
   transition: none !important;
+  animation: none !important;
   box-shadow: none !important;
 }
 `
@@ -1441,7 +1623,11 @@ export function ModelHubPanel({
             disabled={refreshing}
             onClick={() => void refreshHub({ announce: true })}
           >
-            {refreshing ? 'Refreshing…' : 'Refresh Hub'}
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <path d="M21 4v5h-5" />
+            </svg>
+            <span>{refreshing ? 'Refreshing…' : 'Refresh Hub'}</span>
           </button>
         </div>
       </div>
@@ -1485,7 +1671,8 @@ export function ModelHubPanel({
               >
                 <div className="m3-hub-card-badges">
                   <span className={`m3-tonal-pill ${statusToneClass}`}>
-                    {statusBadge.label}
+                    <ModelStatusIcon tone={statusBadge.tone} downloadState={model.download_state} />
+                    <span>{stripStatusGlyph(statusBadge.label)}</span>
                   </span>
                   <span
                     className={`m3-tonal-pill ${
@@ -1601,7 +1788,11 @@ export function ModelHubPanel({
             aria-label="Custom LoRA safetensors path"
           />
           <button type="button" className="m3-hub-btn m3-hub-btn-primary" onClick={handleAddCustomLora}>
-            + Add Custom LoRA
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 5v14" />
+              <path d="M5 12h14" />
+            </svg>
+            <span>Add Custom LoRA</span>
           </button>
         </div>
         <ul className="nle-lora-list" aria-label="Custom LoRA stack">
@@ -1654,7 +1845,10 @@ export function ModelHubPanel({
                   title="Move up"
                   onClick={() => moveLora(idx, -1)}
                 >
-                  ↑
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M12 19V5" />
+                    <path d="m6 11 6-6 6 6" />
+                  </svg>
                 </button>
                 <button
                   type="button"
@@ -1664,7 +1858,10 @@ export function ModelHubPanel({
                   title="Move down"
                   onClick={() => moveLora(idx, 1)}
                 >
-                  ↓
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M12 5v14" />
+                    <path d="m6 13 6 6 6-6" />
+                  </svg>
                 </button>
                 <button
                   type="button"
@@ -1673,7 +1870,10 @@ export function ModelHubPanel({
                   title="Remove LoRA"
                   onClick={() => removeLora(idx)}
                 >
-                  ×
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="m18 6-12 12" />
+                    <path d="m6 6 12 12" />
+                  </svg>
                 </button>
               </div>
             </li>
