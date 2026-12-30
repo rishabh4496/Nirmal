@@ -14,6 +14,7 @@ export type PresetModePanelProps = {
   mode: UpscaleMode;
   settings: UpscaleSettings;
   models?: ModelDescriptorView[] | null;
+  combinedModesSupported?: boolean;
   onModeChange: (mode: UpscaleMode) => void;
   onSettingsChange: (settings: UpscaleSettings) => void;
 };
@@ -40,6 +41,7 @@ export function PresetModePanel({
   mode,
   settings,
   models,
+  combinedModesSupported = false,
   onModeChange,
   onSettingsChange,
 }: PresetModePanelProps) {
@@ -83,11 +85,11 @@ export function PresetModePanel({
           >
             <option value="upscale_only">Standalone upscaling</option>
             <option value="restore_only">Restore + demosaic only</option>
-            <option value="restore_then_upscale">Restore + upscale (unavailable)</option>
+            <option value="restore_then_upscale">Restore + upscale{combinedModesSupported ? '' : ' (unavailable)'}</option>
             <option value="subtitle_only">Subtitles only</option>
             <option value="restore_only_and_subtitle">Restore + demosaic + subtitles</option>
             <option value="upscale_only_and_subtitle">Upscale + subtitles</option>
-            <option value="restore_then_upscale_and_subtitle">Restore + upscale + subtitles (unavailable)</option>
+            <option value="restore_then_upscale_and_subtitle">Restore + upscale + subtitles{combinedModesSupported ? '' : ' (unavailable)'}</option>
           </select>
         </label>
         {showUpscaleControls && (
@@ -123,14 +125,14 @@ export function PresetModePanel({
         </div>
       ) : mode === 'restore_then_upscale_and_subtitle' ? (
         <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
-          <strong>Restore + upscale + subtitles (unavailable)</strong>
-          <p><code>restore_then_upscale_and_subtitle</code> is unavailable until a v2 executor implements combined restoration and upscaling. Existing subtitle streams are preserved when supported, and submission stays blocked.</p>
+          <strong>Restore + upscale + subtitles{combinedModesSupported ? '' : ' (unavailable)'}</strong>
+          <p>Existing subtitle streams are preserved when supported. Submission follows live processing, model, pipeline, and subtitle readiness.</p>
         </div>
       ) : mode === 'restore_only' ? (
         <div className="nirmal-upscale-notice" role="note">
           <strong>Restore + demosaic only</strong>
           <p>scan → restore → verify → output verify → assemble</p>
-          <p>Submission requires a valid API v2 restoration_settings payload and a connected restoration worker.</p>
+          <p>Submission uses the API v2 restoration defaults and requires the connected pipeline and processing worker to be ready.</p>
         </div>
       ) : mode === 'upscale_only' ? (
         <div className="nirmal-upscale-notice" role="note">
@@ -143,9 +145,9 @@ export function PresetModePanel({
         </div>
       ) : (
         <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
-          <strong>Restore + upscale (unavailable)</strong>
+          <strong>Restore + upscale{combinedModesSupported ? '' : ' (unavailable)'}</strong>
           <p>scan → restore → verify → upscale → output verify → assemble</p>
-          <p><code>restore_then_upscale</code> is unavailable until a v2 executor implements combined restoration and upscaling. Submission stays blocked.</p>
+          <p>Submission uses the API v2 restoration defaults and follows live pipeline, worker, and selectable model readiness.</p>
         </div>
       )}
 

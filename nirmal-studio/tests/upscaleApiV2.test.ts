@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   SUBTITLE_CHECKPOINT,
+  DEFAULT_RESTORATION_SETTINGS_V2,
   WS_V2_MAX_SUBSCRIBE_IDS,
   createUpscaleApiV2Client,
   isCanonicalUuidV4,
   parseBatchCreateResponse,
   parseBatchSnapshot,
   parseCapabilitiesV2Response,
+  parseHealthV2Response,
   parseWsV2Event,
   parseWsV2ServerFrame,
   serializeCreateBatchRequest,
@@ -252,7 +254,22 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
     }).subtitle, { checkpoint: 'faster-whisper-small', device: 'auto' })
   })
 
-  it('fails restore_only_and_subtitle and upscale_only_and_subtitle closed against current API v2 contract', () => {
+  it('rejects invented restoration fields while preserving the strict v2 settings shape', () => {
+    const dirtyRestoration = { ...SAMPLE_RESTORATION, invented_setting: true } as unknown as CreateBatchRequest['restoration_settings']
+    const errors = validateCreateBatchRequest({
+      sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
+      recursive: false,
+      on_error: 'continue',
+      mode: 'restore_only',
+      profile_id: null,
+      restoration_settings: dirtyRestoration,
+      upscale: null,
+      output: SAMPLE_OUTPUT,
+    })
+    assert.ok(errors.some((error) => error.details?.field === 'restoration_settings.invented_setting'))
+  })
+
+  it('accepts restore_only_and_subtitle and upscale_only_and_subtitle with contract-shaped settings', () => {
     const restoreSubErrors = validateCreateBatchRequest({
       sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
       recursive: false,
@@ -263,7 +280,7 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       subtitle: { checkpoint: 'faster-whisper-small', device: 'auto' },
       output: SAMPLE_OUTPUT,
     })
-    assert.equal(restoreSubErrors.some((err) => err.details?.field === 'mode'), true)
+    assert.deepEqual(restoreSubErrors, [])
 
     const upscaleSubErrors = validateCreateJobRequest({
       source: { kind: 'file', path: 'C:\\media\\clip.mkv' },
@@ -273,7 +290,88 @@ describe('NIR-014/NIR-015 subtitle API v2 contract', () => {
       subtitle: { checkpoint: 'faster-whisper-small', device: 'cpu' },
       output: SAMPLE_OUTPUT,
     })
-    assert.equal(upscaleSubErrors.some((err) => err.details?.field === 'mode'), true)
+    assert.deepEqual(upscaleSubErrors, [])
+  })
+
+  it('serializes and submits all seven modes through both batch and job endpoints', async () => {
+    const modeCases: Array<{
+      mode: CreateBatchRequest['mode']
+      restoration: boolean
+      upscale: boolean
+      subtitle: boolean
+    }> = [
+      { mode: 'upscale_only', restoration: false, upscale: true, subtitle: false },
+      { mode: 'restore_only', restoration: true, upscale: false, subtitle: false },
+      { mode: 'restore_then_upscale', restoration: true, upscale: true, subtitle: false },
+      { mode: 'subtitle_only', restoration: false, upscale: false, subtitle: true },
+      { mode: 'restore_only_and_subtitle', restoration: true, upscale: false, subtitle: true },
+      { mode: 'upscale_only_and_subtitle', restoration: false, upscale: true, subtitle: true },
+      { mode: 'restore_then_upscale_and_subtitle', restoration: true, upscale: true, subtitle: true },
+    ]
+    const submittedBodies: Record<string, unknown>[] = []
+    const client = createUpscaleApiV2Client({
+      baseUrl: BASE_URL,
+      token: TOKEN,
+      fetchImpl: async (input, init) => {
+        submittedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+        const route = String(input)
+        const payload = route.endsWith('/batches')
+          ? { batch_id: BATCH_A, state: 'queued', accepted_count: 1, rejected_count: 0, items: [] }
+          : { job_id: JOB_1, batch_id: BATCH_A, state: 'queued', created_at: AT, event_cursor: 0 }
+        return { ok: true, status: 201, json: async () => payload } as Response
+      },
+    })
+
+    for (const entry of modeCases) {
+      const restoration = entry.restoration ? DEFAULT_RESTORATION_SETTINGS_V2 : null
+      const upscale = entry.upscale ? SAMPLE_UPSCALE : null
+      const subtitle = entry.subtitle ? { checkpoint: 'faster-whisper-small' as const, device: 'auto' as const } : null
+      const batch: CreateBatchRequest = {
+        sources: [{ kind: 'file', path: 'C:\\media\\clip.mkv' }],
+        recursive: false,
+        on_error: 'continue',
+        mode: entry.mode,
+        profile_id: null,
+        restoration_settings: restoration,
+        upscale,
+        subtitle,
+        output: SAMPLE_OUTPUT,
+      }
+      assert.deepEqual(validateCreateBatchRequest(batch), [], entry.mode + ' batch should match models_v2.py')
+      assert.deepEqual(serializeCreateBatchRequest(batch).restoration_settings, restoration)
+      const batchResult = await client.createBatch(batch)
+      assert.equal(batchResult.ok, true, entry.mode + ' batch should reach and parse the API')
+
+      const job = {
+        source: { kind: 'file' as const, path: 'C:\\media\\clip.mkv' },
+        mode: entry.mode,
+        restoration_settings: restoration,
+        upscale,
+        subtitle,
+        output: SAMPLE_OUTPUT,
+      }
+      assert.deepEqual(validateCreateJobRequest(job), [], entry.mode + ' job should match models_v2.py')
+      const serializedJob = serializeCreateJobRequest(job)
+      assert.deepEqual(serializedJob.restoration_settings, restoration)
+      const jobResult = await client.createJob(job)
+      assert.equal(jobResult.ok, true, entry.mode + ' job should reach and parse the API')
+    }
+
+    assert.equal(submittedBodies.length, modeCases.length * 2)
+    for (let index = 0; index < modeCases.length; index += 1) {
+      const entry = modeCases[index]!
+      const batchBody = submittedBodies[index * 2]!
+      const jobBody = submittedBodies[index * 2 + 1]!
+      assert.equal(batchBody.mode, entry.mode)
+      assert.equal(jobBody.mode, entry.mode)
+      assert.equal(batchBody.restoration_settings !== null, entry.restoration)
+      assert.equal(jobBody.restoration_settings !== null, entry.restoration)
+      assert.equal(batchBody.upscale !== null, entry.upscale)
+      assert.equal(jobBody.upscale !== null, entry.upscale)
+      assert.equal(batchBody.subtitle !== null, entry.subtitle)
+      assert.equal(jobBody.subtitle !== null, entry.subtitle)
+      assert.equal(batchBody.profile_id, null)
+    }
   })
 
   it('validates restore_then_upscale_and_subtitle and rejects missing restoration/upscale', () => {
@@ -1211,5 +1309,54 @@ describe('parseCapabilitiesV2Response pipeline blockers', () => {
       ...basePayload,
       pipeline: { available: false, reason: 'bad', blocking_components: [123] },
     }), /array of strings/)
+  })
+
+  it('preserves live pipeline.available and subtitle_ready signals', () => {
+    const parsed = parseCapabilitiesV2Response({
+      ...basePayload,
+      subtitle_ready: true,
+      pipeline: {
+        available: true,
+        reason: null,
+        components: {
+          subtitles: { implemented: true, v2_bound: true, ready: true },
+        },
+      },
+    })
+    assert.equal(parsed.pipeline.available, true)
+    assert.equal(parsed.subtitle_ready, true)
+    assert.equal(parsed.pipeline.components.subtitles?.ready, true)
+    assert.deepEqual(parsed.pipeline.blocking_components, [])
+  })
+
+  it('accepts old capabilities payloads without pipeline or subtitle_ready and fails closed', () => {
+    const legacy = parseCapabilitiesV2Response(basePayload)
+    assert.equal(legacy.pipeline.available, false)
+    assert.equal(legacy.pipeline.reason_code, 'pipeline_readiness_unreported')
+    assert.equal(legacy.subtitle_ready, undefined)
+
+    const partial = parseCapabilitiesV2Response({
+      ...basePayload,
+      subtitle_ready: true,
+      pipeline: { reason: 'availability not reported by this server' },
+    })
+    assert.equal(partial.subtitle_ready, true)
+    assert.equal(partial.pipeline.available, false)
+  })
+
+  it('parses explicit subtitle_ready from health and remains backward compatible when omitted', () => {
+    const baseHealth = {
+      protocol_version: 2,
+      session_id: 'session-1',
+      state: 'ready',
+      http_ready: true,
+      processing_workers_ready: true,
+      available_engine_count: 1,
+      core_version: '0.1.0',
+    }
+    assert.equal(parseHealthV2Response({ ...baseHealth, subtitle_ready: true }).subtitle_ready, true)
+    assert.equal(parseHealthV2Response(baseHealth).subtitle_ready, undefined)
+    assert.throws(() => parseHealthV2Response({ ...baseHealth, subtitle_ready: 'true' }), /subtitle_ready must be a boolean/)
+    assert.throws(() => parseCapabilitiesV2Response({ ...basePayload, subtitle_ready: 'true' }), /subtitle_ready must be a boolean/)
   })
 })
