@@ -1,6 +1,11 @@
 import type { OutputSettings, PreflightCheck } from './types';
 import './upscale.css';
 
+type OutputEncoderPreference = 'auto' | 'nvenc' | 'cpu';
+type OutputSettingsExt = OutputSettings & {
+  encoder?: OutputEncoderPreference;
+};
+
 export type OutputPreflightPanelProps = {
   settings: OutputSettings;
   preflightChecks: PreflightCheck[];
@@ -21,6 +26,10 @@ export function OutputPreflightPanel({
   const update = <K extends keyof OutputSettings>(key: K, value: OutputSettings[K]) => {
     onSettingsChange({ ...settings, [key]: value });
   };
+  const encoderPreference: OutputEncoderPreference =
+    (settings as OutputSettingsExt).encoder === 'nvenc' || (settings as OutputSettingsExt).encoder === 'cpu'
+      ? ((settings as OutputSettingsExt).encoder as OutputEncoderPreference)
+      : 'auto';
   const applyOutputProfile = (profile: Pick<OutputSettings, 'container' | 'codec' | 'quality'>) => {
     onSettingsChange({ ...settings, ...profile });
   };
@@ -128,6 +137,24 @@ export function OutputPreflightPanel({
               <option value="av1">AV1</option>
             </select>
           </label>
+          <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-encoder">
+            <span>Encoder</span>
+            <select
+              id="nirmal-upscale-encoder"
+              value={encoderPreference}
+              onChange={(event) => {
+                const nextSettings: OutputSettingsExt = {
+                  ...settings,
+                  encoder: event.currentTarget.value as OutputEncoderPreference,
+                };
+                onSettingsChange(nextSettings);
+              }}
+            >
+              <option value="auto">Auto (NVENC if available)</option>
+              <option value="nvenc">NVIDIA NVENC</option>
+              <option value="cpu">CPU Software</option>
+            </select>
+          </label>
           <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-quality">
             <span>Output quality</span>
             <select id="nirmal-upscale-quality" value={settings.quality} onChange={(event) => update('quality', event.currentTarget.value as OutputSettings['quality'])}>
@@ -143,7 +170,7 @@ export function OutputPreflightPanel({
             </select>
           </label>
         </div>
-        <p className="nirmal-upscale-hint">Automatic container selection uses MKV when needed for supported subtitle or attachment streams. Output collisions are resolved before jobs start with deterministic names.</p>
+        <p className="nirmal-upscale-hint">Automatic container selection uses MKV when needed for supported subtitle or attachment streams. Output collisions are resolved before jobs start with deterministic names. Encoding prefers NVIDIA NVENC hardware acceleration with automatic CPU software fallback (<code>libx264</code> / <code>libx265</code> / <code>libsvtav1</code>) when unavailable.</p>
 
         <section className="nirmal-upscale-color-policy" aria-labelledby="nirmal-upscale-color-title">
           <p className="nirmal-upscale-eyebrow">COLOR POLICY</p>

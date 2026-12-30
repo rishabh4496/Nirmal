@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import type { RestorationSettingsSubset } from '../../lib/upscaleApiV2'
 import { createDefaultSubtitleWorkflowSettings } from './types'
 import type { OutputSettings, SubtitleWorkflowSettings, UpscaleMode, UpscaleSettings } from './types'
 import {
@@ -6,6 +7,7 @@ import {
   describeWorkflowTemplate,
   isValidSubtitleCheckpoint,
   isValidSubtitleDevice,
+  modeNeedsRestoration,
 } from './subtitleWorkflow'
 import './upscale.css'
 
@@ -32,6 +34,11 @@ export type WorkflowTemplate = {
   upscale: UpscaleSettings
   subtitle: SubtitleWorkflowSettings
   output: OutputSettings
+  restorationSettings?: RestorationSettingsSubset
+}
+
+type WorkflowTemplateApplyPayload = Pick<WorkflowTemplate, 'mode' | 'upscale' | 'subtitle' | 'output'> & {
+  restorationSettings?: RestorationSettingsSubset
 }
 
 type WorkflowTemplatePanelProps = {
@@ -39,7 +46,8 @@ type WorkflowTemplatePanelProps = {
   upscale: UpscaleSettings
   subtitle: SubtitleWorkflowSettings
   output: OutputSettings
-  onApply: (template: Pick<WorkflowTemplate, 'mode' | 'upscale' | 'subtitle' | 'output'>) => void
+  restorationSettings?: RestorationSettingsSubset
+  onApply: (template: WorkflowTemplateApplyPayload) => void
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -117,6 +125,20 @@ export function parseWorkflowTemplate(value: unknown): WorkflowTemplate | null {
   const scale = upscale.scale as Record<string, unknown>
   if (scale.kind === 'factor' && ![1.5, 2, 4].includes(Number(scale.value))) return null
   if (scale.kind === 'target' && (!Number.isInteger(scale.width) || !Number.isInteger(scale.height))) return null
+
+  let restorationSettings: RestorationSettingsSubset | undefined
+  if (value.restorationSettings !== undefined) {
+    const rawRestoration = value.restorationSettings
+    if (
+      !isRecord(rawRestoration)
+      || typeof rawRestoration.model_id !== 'string'
+      || rawRestoration.model_id.trim().length === 0
+      || !['normal', 'high'].includes(String(rawRestoration.sensitivity))
+      || !['auto_guided', 'direct_diffusion', 'two_stage'].includes(String(rawRestoration.rescue_mode))
+    ) return null
+    restorationSettings = cloneTemplateValue(rawRestoration) as unknown as RestorationSettingsSubset
+  }
+
   return {
     id: value.id,
     name: value.name.trim(),
@@ -125,6 +147,7 @@ export function parseWorkflowTemplate(value: unknown): WorkflowTemplate | null {
     upscale: cloneTemplateValue(upscale) as unknown as UpscaleSettings,
     subtitle: cloneTemplateValue(subtitle),
     output: cloneTemplateValue(output) as unknown as OutputSettings,
+    ...(restorationSettings !== undefined ? { restorationSettings } : {}),
   }
 }
 
@@ -193,10 +216,22 @@ function persistTemplates(templates: WorkflowTemplate[]): boolean {
 }
 
 function describeTemplate(template: WorkflowTemplate): string {
-  return describeWorkflowTemplate(template)
+  const base = describeWorkflowTemplate(template)
+  if (template.restorationSettings && modeNeedsRestoration(template.mode)) {
+    const { model_id, sensitivity, rescue_mode } = template.restorationSettings
+    return `${base} · demosaic ${model_id} (${sensitivity}, ${rescue_mode})`
+  }
+  return base
 }
 
-export function WorkflowTemplatePanel({ mode, upscale, subtitle, output, onApply }: WorkflowTemplatePanelProps) {
+export function WorkflowTemplatePanel({
+  mode,
+  upscale,
+  subtitle,
+  output,
+  restorationSettings,
+  onApply,
+}: WorkflowTemplatePanelProps) {
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([])
   const [name, setName] = useState('')
   const [notice, setNotice] = useState('')
@@ -228,6 +263,9 @@ export function WorkflowTemplatePanel({ mode, upscale, subtitle, output, onApply
       upscale: cloneTemplateValue(upscale),
       subtitle: cloneTemplateValue(subtitle),
       output: cloneTemplateValue(output),
+      ...(restorationSettings !== undefined
+        ? { restorationSettings: cloneTemplateValue(restorationSettings) }
+        : {}),
     }
     const next = [template, ...templates]
     if (!persistTemplates(next)) {
@@ -273,7 +311,7 @@ export function WorkflowTemplatePanel({ mode, upscale, subtitle, output, onApply
           Save current workflow
         </button>
       </div>
-      <p className="nirmal-upscale-hint">Saves mode, model/upscale settings, subtitle policy/checkpoint/device, and output/mux choices. Source files are never saved in a template.</p>
+      <p className="nirmal-upscale-hint">Saves mode, restoration/demosaic model, model/upscale settings, subtitle policy/checkpoint/device, and output/mux choices. Source files are never saved in a template.</p>
       {templates.length === 0 ? (
         <p className="nirmal-upscale-muted">No local templates yet.</p>
       ) : (
@@ -291,6 +329,9 @@ export function WorkflowTemplatePanel({ mode, upscale, subtitle, output, onApply
                     upscale: cloneTemplateValue(template.upscale),
                     subtitle: cloneTemplateValue(template.subtitle),
                     output: cloneTemplateValue(template.output),
+                    ...(template.restorationSettings !== undefined
+                      ? { restorationSettings: cloneTemplateValue(template.restorationSettings) }
+                      : {}),
                   })
                   setNotice(`Loaded “${template.name}”. Check the execution plan before submitting.`)
                 }}>Load</button>

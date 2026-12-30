@@ -17,6 +17,29 @@ import {
 } from './subtitleWorkflow';
 import './upscale.css';
 
+type SubtitleTaskMode = 'auto_to_en' | 'transcribe' | 'translate';
+
+type SubtitleWorkflowExt = SubtitleWorkflowSettings & {
+  vad_filter?: boolean;
+  task?: SubtitleTaskMode;
+  save_srt_sidecar?: boolean;
+};
+
+const FREE_MIT_WHISPER_CATALOG: readonly {
+  id: string;
+  label: string;
+  size: string;
+  speed: string;
+}[] = [
+  { id: 'faster-whisper-tiny', label: 'Tiny', size: '~75 MB', speed: 'Fastest draft · ~1 GB VRAM' },
+  { id: 'faster-whisper-base', label: 'Base', size: '~145 MB', speed: 'Fast · ~1 GB VRAM' },
+  { id: 'faster-whisper-small', label: 'Small', size: '~485 MB', speed: 'Balanced default · ~2 GB VRAM' },
+  { id: 'faster-whisper-medium', label: 'Medium', size: '~1.5 GB', speed: 'High accuracy · ~5 GB VRAM' },
+  { id: 'faster-whisper-large-v3-turbo', label: 'Large v3 Turbo', size: '~1.6 GB', speed: 'Best speed/accuracy · ~6 GB VRAM' },
+];
+
+const WHISPER_META_BY_ID = new Map(FREE_MIT_WHISPER_CATALOG.map((item) => [item.id, item]));
+
 export type SubtitleWorkflowPanelProps = {
   mode: UpscaleMode;
   settings: SubtitleWorkflowSettings;
@@ -72,6 +95,11 @@ export function SubtitleWorkflowPanel({
   const checkpointDescribedBy = checkpointSupported
     ? 'nirmal-subtitle-checkpoint-hint'
     : 'nirmal-subtitle-checkpoint-error nirmal-subtitle-checkpoint-hint';
+  const multiCheckpointEnabled = SUBTITLE_CHECKPOINTS.length > 1;
+  const settingsExt = settings as SubtitleWorkflowExt;
+  const vadFilterEnabled = settingsExt.vad_filter ?? true;
+  const taskMode: SubtitleTaskMode = settingsExt.task ?? 'auto_to_en';
+  const saveSrtSidecar = settingsExt.save_srt_sidecar ?? false;
   const blockedCount = subtitleChecks.filter((check) => check.status === 'blocked').length;
   const pendingCount = subtitleChecks.filter((check) => check.status === 'pending').length;
   const readyCount = subtitleChecks.filter((check) => check.status === 'ready').length;
@@ -126,11 +154,17 @@ export function SubtitleWorkflowPanel({
                 {checkpointDisplay} (unsupported legacy value)
               </option>
             )}
-            {SUBTITLE_CHECKPOINTS.map((checkpoint) => (
-              <option key={checkpoint} value={checkpoint}>
-                {checkpoint} (pinned)
-              </option>
-            ))}
+            {SUBTITLE_CHECKPOINTS.map((checkpoint) => {
+              const meta = WHISPER_META_BY_ID.get(checkpoint);
+              const optionLabel = multiCheckpointEnabled && meta
+                ? `${meta.label} (${meta.size}) — ${meta.speed}`
+                : `${checkpoint} (pinned)`;
+              return (
+                <option key={checkpoint} value={checkpoint}>
+                  {optionLabel}
+                </option>
+              );
+            })}
           </select>
           {!checkpointSupported && (
             <div className="nirmal-subtitle-checkpoint-invalid">
@@ -147,8 +181,20 @@ export function SubtitleWorkflowPanel({
             </div>
           )}
           <small id="nirmal-subtitle-checkpoint-hint" className="nirmal-upscale-hint">
-            Only <code>{NIR013_PINNED_CHECKPOINT}</code> is supported by backend NIR-013/NIR-014. Legacy values (<code>auto</code>, <code>large-v3</code>, <code>medium</code>, <code>tiny</code>) are removed because the backend rejects them as <code>unknown_checkpoint</code>.
+            {multiCheckpointEnabled ? (
+              <>All 5 MIT-licensed Faster-Whisper checkpoints are available offline (tiny, base, small, medium, large-v3-turbo).</>
+            ) : (
+              <>
+                Only <code>{NIR013_PINNED_CHECKPOINT}</code> is supported by backend NIR-013/NIR-014. Legacy values (<code>auto</code>, <code>large-v3</code>, <code>medium</code>, <code>tiny</code>) are removed because the backend rejects them as <code>unknown_checkpoint</code>.
+              </>
+            )}
           </small>
+          {!multiCheckpointEnabled && (
+            <small className="nirmal-upscale-hint">
+              Free MIT Faster-Whisper catalog (unlocks automatically once advertised by the backend):{' '}
+              {FREE_MIT_WHISPER_CATALOG.map((item) => `${item.label} ${item.size}`).join(' · ')}.
+            </small>
+          )}
         </div>
         <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-device">
           <span>Subtitle device</span>
@@ -165,6 +211,65 @@ export function SubtitleWorkflowPanel({
             Explicit CUDA fails closed if CTranslate2 cannot see a CUDA device.
           </small>
         </label>
+      </div>
+
+      <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">
+        <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-task">
+          <span>Language / task</span>
+          <select
+            id="nirmal-subtitle-task"
+            value={taskMode}
+            onChange={(event) => {
+              const nextSettings: SubtitleWorkflowExt = {
+                ...settings,
+                task: event.currentTarget.value as SubtitleTaskMode,
+              };
+              onSettingsChange(nextSettings);
+            }}
+          >
+            <option value="auto_to_en">Auto → English</option>
+            <option value="transcribe">Transcribe source language</option>
+            <option value="translate">Translate to English</option>
+          </select>
+          <small className="nirmal-upscale-hint">
+            Controls whether non-English audio is translated to English or transcribed in its source language.
+          </small>
+        </label>
+
+        <div className="nirmal-subtitle-policy-card">
+          <label className="nirmal-upscale-checkbox" htmlFor="nirmal-subtitle-vad-filter">
+            <input
+              id="nirmal-subtitle-vad-filter"
+              type="checkbox"
+              checked={vadFilterEnabled}
+              onChange={(event) => {
+                const nextSettings: SubtitleWorkflowExt = {
+                  ...settings,
+                  vad_filter: event.currentTarget.checked,
+                };
+                onSettingsChange(nextSettings);
+              }}
+            />
+            <span>VAD speech filter</span>
+          </label>
+          <small>Suppresses non-speech silence and background noise before decoding.</small>
+          <label className="nirmal-upscale-checkbox" htmlFor="nirmal-subtitle-save-srt">
+            <input
+              id="nirmal-subtitle-save-srt"
+              type="checkbox"
+              checked={saveSrtSidecar}
+              onChange={(event) => {
+                const nextSettings: SubtitleWorkflowExt = {
+                  ...settings,
+                  save_srt_sidecar: event.currentTarget.checked,
+                };
+                onSettingsChange(nextSettings);
+              }}
+            />
+            <span>Export .srt sidecar</span>
+          </label>
+          <small>Saves a standalone .srt file beside the output video in addition to muxed tracks.</small>
+        </div>
       </div>
 
       <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">

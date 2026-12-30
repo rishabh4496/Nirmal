@@ -31,6 +31,12 @@ const FAMILY_LABELS: Record<UpscaleFamily, string> = {
   generative: 'Generative detail',
 };
 
+const BUILTIN_FAST_MODELS: readonly { model_id: string; display_name: string }[] = [
+  { model_id: 'fast.span', display_name: '4× SPAN' },
+  { model_id: 'fast.realplksr', display_name: '4× RealPLKSR' },
+  { model_id: 'fast.realesrgan-x4plus', display_name: '4× Real-ESRGAN x4plus' },
+];
+
 const PRESET_LABELS: Record<QualityPreset, string> = {
   fast: 'Fast',
   balanced: 'Balanced',
@@ -64,7 +70,16 @@ export function PresetModePanel({
   };
   const familyForPreset = PRESET_FAMILY_MAP[settings.quality_preset];
   const familyLocked = settings.family !== familyForPreset;
-  const matchingModels = (models ?? []).filter((model) => model.family === settings.family);
+  const allModels = models ?? [];
+  const matchingModels = allModels.filter((model) => model.family === settings.family);
+  const hasTemporalRuntime = allModels.some((model) => model.family === 'temporal' && model.compatible !== false);
+  const hasGenerativeRuntime = allModels.some((model) => model.family === 'generative' && model.compatible !== false);
+  const isFamilyRunnable = (family: UpscaleFamily): boolean => {
+    if (family === 'fast') return true;
+    if (family === 'temporal') return hasTemporalRuntime;
+    return hasGenerativeRuntime;
+  };
+  const isLtxRestoration = restorationSettings.model_id === 'kiyo-ltx-v1.2';
   const tilePairInvalid =
     (settings.tile_size === null) !== (settings.tile_overlap === null) ||
     (settings.tile_size !== null && settings.tile_size <= 0) ||
@@ -174,6 +189,8 @@ export function PresetModePanel({
             <select
               id="nirmal-restoration-quant"
               value={restorationSettings.quantization}
+              disabled={!isLtxRestoration}
+              title={isLtxRestoration ? undefined : 'Applies only to the isolated kiyo-ltx-v1.2 worker.'}
               onChange={(event) =>
                 updateRestoration(
                   'quantization',
@@ -187,7 +204,22 @@ export function PresetModePanel({
               <option value="nf4">NF4 (Ultra-low VRAM)</option>
               <option value="none">FP16 / None</option>
             </select>
+            <small className="nirmal-upscale-hint">
+              {isLtxRestoration
+                ? 'Applies to the isolated LTX-2.x worker memory profile.'
+                : 'Applies only to the isolated LTX worker (disabled for native kiyo-v4).'}
+            </small>
           </label>
+          {isLtxRestoration && (
+            <div
+              className="nirmal-upscale-notice nirmal-upscale-notice-warning"
+              role="note"
+              style={{ gridColumn: '1 / -1' }}
+            >
+              <strong>Non-Commercial §2.2 · kiyo-ltx-v1.2</strong>
+              <p>LTX-2.x weights are licensed for personal, non-commercial use only with machine-generated output disclosure. Switch to kiyo-v4 for unrestricted local fast demosaic.</p>
+            </div>
+          )}
         </div>
       )}
 
@@ -244,10 +276,24 @@ export function PresetModePanel({
             value={settings.family}
             onChange={(event) => update('family', event.currentTarget.value as UpscaleFamily)}
           >
-            {Object.entries(FAMILY_LABELS).map(([value, label]) => (
-              <option key={value} value={value}>{label}</option>
-            ))}
+            {(Object.entries(FAMILY_LABELS) as [UpscaleFamily, string][]).map(([value, label]) => {
+              const runnable = isFamilyRunnable(value);
+              return (
+                <option
+                  key={value}
+                  value={value}
+                  disabled={!runnable && settings.family !== value}
+                >
+                  {runnable ? label : `${label} (no diffusion runtime)`}
+                </option>
+              );
+            })}
           </select>
+          {(!hasTemporalRuntime || !hasGenerativeRuntime) && (
+            <small className="nirmal-upscale-hint">
+              No diffusion runtime installed for unbacked temporal/generative families. Fast (Spandrel) models support 1.5×, 2×, and 4× scaling.
+            </small>
+          )}
         </label>
         <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-model">
           <span>Model</span>
@@ -257,6 +303,11 @@ export function PresetModePanel({
             onChange={(event) => update('model_id', event.currentTarget.value)}
           >
             <option value="auto">Auto — verified models in this family only</option>
+            {settings.family === 'fast' && matchingModels.length === 0 && BUILTIN_FAST_MODELS.map((model) => (
+              <option key={model.model_id} value={model.model_id}>
+                {model.display_name} ({model.model_id})
+              </option>
+            ))}
             {matchingModels.map((model) => (
               <option key={model.model_id} value={model.model_id}>
                 {model.display_name ?? model.model_id} · {model.verification_state}
@@ -264,6 +315,20 @@ export function PresetModePanel({
             ))}
           </select>
         </label>
+        {settings.scale.kind === 'factor' && (
+          <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-scale-factor">
+            <span>Scale factor</span>
+            <select
+              id="nirmal-upscale-scale-factor"
+              value={settings.scale.value}
+              onChange={(event) => update('scale', { kind: 'factor', value: Number(event.currentTarget.value) as 1.5 | 2.0 | 4.0 })}
+            >
+              <option value="1.5">1.5×</option>
+              <option value="2">2×</option>
+              <option value="4">4×</option>
+            </select>
+          </label>
+        )}
       </div>
       {familyLocked && (
         <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="status">
@@ -311,18 +376,9 @@ export function PresetModePanel({
               </select>
             </label>
             {settings.scale.kind === 'factor' ? (
-              <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-scale-factor">
-                <span>Scale factor</span>
-                <select
-                  id="nirmal-upscale-scale-factor"
-                  value={settings.scale.value}
-                  onChange={(event) => update('scale', { kind: 'factor', value: Number(event.currentTarget.value) as 1.5 | 2.0 | 4.0 })}
-                >
-                  <option value="1.5">1.5×</option>
-                  <option value="2">2×</option>
-                  <option value="4">4×</option>
-                </select>
-              </label>
+              <p className="nirmal-upscale-hint">
+                Active scale factor: {settings.scale.value}× (adjustable in the main panel above).
+              </p>
             ) : (
               <div className="nirmal-upscale-grid">
                 <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-target-width">

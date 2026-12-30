@@ -176,6 +176,32 @@ const SUBTITLE_DEVICE_OPTIONS: SelectOption[] = [
   { value: 'cuda', label: 'CUDA GPU' },
   { value: 'cpu', label: 'CPU' },
 ]
+const WHISPER_MODEL_OPTIONS: SelectOption[] = [
+  { value: 'faster-whisper-small', label: 'Small · ~485 MB (default, balanced)' },
+  { value: 'faster-whisper-tiny', label: 'Tiny · ~75 MB (fastest draft)' },
+  { value: 'faster-whisper-base', label: 'Base · ~145 MB (fast)' },
+  { value: 'faster-whisper-medium', label: 'Medium · ~1.5 GB (high accuracy)' },
+  { value: 'faster-whisper-large-v3-turbo', label: 'Large v3 Turbo · ~1.6 GB (best MIT)' },
+]
+const OUTPUT_ENCODER_VALUES = ['auto', 'nvenc', 'cpu'] as const
+type OutputEncoderPreference = (typeof OUTPUT_ENCODER_VALUES)[number]
+const ENCODER_OPTIONS: SelectOption[] = [
+  { value: 'auto', label: 'Auto (NVENC / CPU)' },
+  { value: 'nvenc', label: 'NVIDIA NVENC' },
+  { value: 'cpu', label: 'CPU Software' },
+]
+
+type RestorationSettingsExt = RestorationSettingsSubset & {
+  ltx_non_commercial_acknowledged?: boolean
+}
+type SubtitleWorkflowExt = SubtitleWorkflowSettings & {
+  vad_filter?: boolean
+  save_srt_sidecar?: boolean
+}
+type OutputSettingsExt = OutputSettings & {
+  encoder?: OutputEncoderPreference
+}
+
 const CONTAINER_OPTIONS: SelectOption[] = [
   { value: 'auto', label: 'Auto' },
   { value: 'mkv', label: 'MKV' },
@@ -245,6 +271,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const [saveOpen, setSaveOpen] = useState(false)
   const [saveName, setSaveName] = useState('')
   const [saveError, setSaveError] = useState<string | null>(null)
+  const [ltxAckLocal, setLtxAckLocal] = useState(false)
 
   useEffect(() => {
     onAddPathsRef.current = onAddPaths
@@ -337,11 +364,18 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     preset: upscaleSettings.quality_preset,
     scaleFactor,
   }), [stages.upscale, upscaleSettings.model_id, upscaleSettings.family, upscaleSettings.quality_preset, scaleFactor])
-  // Only enabled stages affect the rendered output, so only their settings invalidate a render.
+  // Only settings that actually affect instant frame preview invalidate the render cache.
   const renderKey = useMemo(() => JSON.stringify({
-    demosaic: stages.demosaic ? demosaicParams : null,
-    upscale: stages.upscale ? upscaleParams : null,
-  }), [stages.demosaic, stages.upscale, demosaicParams, upscaleParams])
+    demosaic: {
+      enabled: stages.demosaic,
+      modelId: stages.demosaic ? restorationSettings.model_id : null,
+    },
+    upscale: {
+      enabled: stages.upscale,
+      modelId: stages.upscale ? upscaleSettings.model_id : null,
+      scaleFactor: stages.upscale ? scaleFactor : null,
+    },
+  }), [stages.demosaic, restorationSettings.model_id, stages.upscale, upscaleSettings.model_id, scaleFactor])
   const renderedStale = frame.rendered !== null && frame.renderedKey !== renderKey
 
   // Probe the primary file whenever the core connection or the source path changes.
@@ -589,8 +623,22 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const renderDisabled = !coreReady || !hasVisualStage
   const showRenderedFrame = coreReady && frame.original !== null
 
+  const restorationExt = restorationSettings as RestorationSettingsExt
+  const isLtxSelected = restorationSettings.model_id === 'kiyo-ltx-v1.2'
+  const ltxAcknowledged = restorationExt.ltx_non_commercial_acknowledged ?? ltxAckLocal
+  const subtitleExt = subtitleWorkflow as SubtitleWorkflowExt
+  const vadFilterEnabled = subtitleExt.vad_filter ?? true
+  const saveSrtSidecar = subtitleExt.save_srt_sidecar ?? false
+  const outputExt = outputSettings as OutputSettingsExt
+  const outputEncoder: OutputEncoderPreference = OUTPUT_ENCODER_VALUES.includes(
+    outputExt.encoder as OutputEncoderPreference,
+  )
+    ? (outputExt.encoder as OutputEncoderPreference)
+    : 'auto'
+
   const restorationOption = ensureOption(RESTORATION_MODEL_OPTIONS, restorationSettings.model_id)
   const upscaleModelOption = ensureOption(UPSCALE_MODEL_OPTIONS, upscaleSettings.model_id)
+  const whisperModelOption = ensureOption(WHISPER_MODEL_OPTIONS, subtitleWorkflow.checkpoint)
 
   // Shown in both states so a folder-only selection can still be listed and removed.
   const sourceStrip = sources.length === 0 ? null : (
@@ -970,11 +1018,64 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               ariaLabel="Demosaic quantization"
               value={restorationSettings.quantization}
               options={QUANTIZATION_OPTIONS}
+              disabled={!isLtxSelected}
+              title={isLtxSelected ? undefined : 'Applies only to the isolated kiyo-ltx-v1.2 worker.'}
               onChange={(value) => {
                 const quantization = QUANTIZATIONS.find((candidate) => candidate === value)
                 if (quantization) onRestorationSettingsChange({ ...restorationSettings, quantization })
               }}
             />
+            {!isLtxSelected ? (
+              <p style={{ margin: 0, fontSize: '0.75rem', color: 'var(--nrm-text-muted)' }}>
+                Quantization applies only to the isolated LTX worker (kiyo-ltx-v1.2); native kiyo-v4 runs directly.
+              </p>
+            ) : (
+              <div
+                role="note"
+                aria-label="LTX-2.x non-commercial license notice"
+                style={{
+                  display: 'grid',
+                  gap: 'var(--nrm-space-2)',
+                  padding: 'var(--nrm-space-2)',
+                  border: '1px solid var(--nrm-warning)',
+                  borderRadius: 'var(--nrm-radius-sm)',
+                  background: 'var(--nrm-bg-panel)',
+                  fontSize: '0.75rem',
+                  color: 'var(--nrm-text-primary)',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--nrm-space-2)' }}>
+                  <strong style={{ color: 'var(--nrm-warning)' }}>Non-Commercial §2.2 opt-in required</strong>
+                  <button
+                    type="button"
+                    className="pro-link-btn"
+                    onClick={() => onRestorationSettingsChange({ ...restorationSettings, model_id: 'kiyo-v4' })}
+                  >
+                    Use free kiyo-v4
+                  </button>
+                </div>
+                <p style={{ margin: 0, color: 'var(--nrm-text-muted)', lineHeight: 1.4 }}>
+                  kiyo-ltx-v1.2 uses LTX-2.x weights licensed for personal, non-commercial use only. Outputs are machine-generated video reconstructions.
+                </p>
+                <label className="pro-auto-render" style={{ fontSize: '0.75rem', alignItems: 'flex-start' }}>
+                  <input
+                    type="checkbox"
+                    checked={ltxAcknowledged}
+                    aria-label="Acknowledge LTX-2.x non-commercial §2.2 terms"
+                    onChange={(event) => {
+                      const nextAck = event.currentTarget.checked
+                      setLtxAckLocal(nextAck)
+                      const nextSettings: RestorationSettingsExt = {
+                        ...restorationSettings,
+                        ltx_non_commercial_acknowledged: nextAck,
+                      }
+                      onRestorationSettingsChange(nextSettings)
+                    }}
+                  />
+                  <span>I acknowledge LTX-2.x Non-Commercial §2.2 terms and machine-generated output disclosure.</span>
+                </label>
+              </div>
+            )}
           </StageCard>
 
           <StageCard
@@ -990,7 +1091,10 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               ariaLabel="Upscale model"
               value={upscaleModelOption.value}
               options={upscaleModelOption.options}
-              onChange={(value) => onUpscaleSettingsChange({ ...upscaleSettings, model_id: value })}
+              onChange={(value) => {
+                const nextFamily = value === 'auto' || value.startsWith('fast.') ? 'fast' : upscaleSettings.family
+                onUpscaleSettingsChange({ ...upscaleSettings, model_id: value, family: nextFamily })
+              }}
             />
             <SelectField
               label="Scale"
@@ -1010,7 +1114,12 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               onChange={(value) => {
                 const preset = QUALITY_PRESETS.find((candidate) => candidate === value)
                 if (preset) {
-                  onUpscaleSettingsChange({ ...upscaleSettings, quality_preset: preset, family: PRESET_FAMILY_MAP[preset] })
+                  const keepFast = upscaleSettings.model_id === 'auto' || upscaleSettings.model_id.startsWith('fast.')
+                  onUpscaleSettingsChange({
+                    ...upscaleSettings,
+                    quality_preset: preset,
+                    family: keepFast ? 'fast' : PRESET_FAMILY_MAP[preset],
+                  })
                 }
               }}
             />
@@ -1018,7 +1127,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
 
           <StageCard
             title="Subtitles"
-            summary={`faster-whisper-small · ${subtitleWorkflow.device}`}
+            summary={`${subtitleWorkflow.checkpoint} · ${subtitleWorkflow.device}`}
             enabled={stages.subtitles}
             locked={stages.subtitles && !(stages.demosaic || stages.upscale)}
             onToggle={() => handleStageToggle('subtitles')}
@@ -1026,8 +1135,20 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
           >
             <div className="pro-subtitle-info">
               <span className="pro-info-pill">Auto-detect → English SRT</span>
-              <span className="pro-checkpoint">Checkpoint: faster-whisper-small</span>
+              <span className="pro-checkpoint">Free MIT · Faster-Whisper</span>
             </div>
+            <SelectField
+              label="Whisper model"
+              ariaLabel="Subtitle Whisper model"
+              value={whisperModelOption.value}
+              options={whisperModelOption.options}
+              onChange={(value) => {
+                onSubtitleWorkflowChange({
+                  ...subtitleWorkflow,
+                  checkpoint: value as SubtitleWorkflowSettings['checkpoint'],
+                })
+              }}
+            />
             <SelectField
               label="Device"
               ariaLabel="Subtitle device"
@@ -1038,6 +1159,36 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 if (device) onSubtitleWorkflowChange({ ...subtitleWorkflow, device })
               }}
             />
+            <label className="pro-auto-render" style={{ fontSize: '0.8125rem' }}>
+              <input
+                type="checkbox"
+                checked={vadFilterEnabled}
+                aria-label="Enable VAD speech filter"
+                onChange={(event) => {
+                  const nextSettings: SubtitleWorkflowExt = {
+                    ...subtitleWorkflow,
+                    vad_filter: event.currentTarget.checked,
+                  }
+                  onSubtitleWorkflowChange(nextSettings)
+                }}
+              />
+              <span>VAD filter</span>
+            </label>
+            <label className="pro-auto-render" style={{ fontSize: '0.8125rem' }}>
+              <input
+                type="checkbox"
+                checked={saveSrtSidecar}
+                aria-label="Save .srt sidecar file"
+                onChange={(event) => {
+                  const nextSettings: SubtitleWorkflowExt = {
+                    ...subtitleWorkflow,
+                    save_srt_sidecar: event.currentTarget.checked,
+                  }
+                  onSubtitleWorkflowChange(nextSettings)
+                }}
+              />
+              <span>Save .srt sidecar</span>
+            </label>
           </StageCard>
         </div>
 
@@ -1062,6 +1213,21 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               if (codec) onOutputSettingsChange({ ...outputSettings, codec })
             }}
           />
+          <div className="pro-field-wide">
+            <SelectField
+              label="Encoder"
+              ariaLabel="Output encoder"
+              value={outputEncoder}
+              options={ENCODER_OPTIONS}
+              onChange={(value) => {
+                const encoder = OUTPUT_ENCODER_VALUES.find((candidate) => candidate === value)
+                if (encoder) {
+                  const nextOutput: OutputSettingsExt = { ...outputSettings, encoder }
+                  onOutputSettingsChange(nextOutput)
+                }
+              }}
+            />
+          </div>
           <label className="pro-field pro-field-wide">
             <span className="pro-field-label">Output folder</span>
             <div className="pro-folder-input">
@@ -1143,18 +1309,22 @@ function SelectField({
   ariaLabel,
   value,
   options,
+  disabled,
+  title,
   onChange,
 }: {
   label: string
   ariaLabel: string
   value: string
   options: SelectOption[]
+  disabled?: boolean
+  title?: string
   onChange: (value: string) => void
 }) {
   return (
-    <label className="pro-field">
+    <label className="pro-field" title={title}>
       <span className="pro-field-label">{label}</span>
-      <select value={value} aria-label={ariaLabel} onChange={(event) => onChange(event.currentTarget.value)}>
+      <select value={value} aria-label={ariaLabel} disabled={disabled} onChange={(event) => onChange(event.currentTarget.value)}>
         {options.map((option) => (
           <option key={option.value} value={option.value}>
             {option.label}
