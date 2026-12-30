@@ -54,6 +54,8 @@ export type OutputCodec = 'h264' | 'hevc' | 'av1';
 export type OutputQuality = 'same_as_source' | 'higher';
 export type OverwritePolicy = 'reject' | 'replace';
 export type ColorPolicy = 'sdr_bt709_only';
+export const SPLICE_MODES = ['auto', 'smart_gop', 'full_reencode'] as const;
+export type SpliceMode = typeof SPLICE_MODES[number];
 export type SegmentationEnabled = 'auto' | 'true' | 'false';
 
 export type SourceEntry = { kind: 'file' | 'directory'; path: string };
@@ -90,6 +92,7 @@ export type OutputSettings = {
   overwrite: OverwritePolicy;
   color_policy: ColorPolicy;
   encoder_preference?: 'auto' | 'nvenc' | 'cpu';
+  splice_mode?: SpliceMode;
 };
 
 export type ApiV2Error = {
@@ -429,5 +432,6 @@ export function createDefaultOutputSettings(): OutputSettings {
     overwrite: 'reject',
     color_policy: 'sdr_bt709_only',
     encoder_preference: 'auto',
+    splice_mode: 'auto',
   };
 }

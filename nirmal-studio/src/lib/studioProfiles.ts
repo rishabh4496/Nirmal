@@ -10,6 +10,7 @@ import type {
   OutputContainer,
   OutputSettings,
   QualityPreset,
+  SpliceMode,
   SubtitleDevice,
   SubtitleWorkflowSettings,
   UpscaleFamily,
@@ -41,6 +42,7 @@ export type ScaleFactor = (typeof SCALE_FACTORS)[number]
 export const SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu']
 export const OUTPUT_CONTAINERS: readonly OutputContainer[] = ['auto', 'mkv', 'mp4']
 export const OUTPUT_CODECS: readonly OutputCodec[] = ['h264', 'hevc', 'av1']
+export const SPLICE_MODES: readonly SpliceMode[] = ['auto', 'smart_gop', 'full_reencode']
 
 /** The three independent mix-and-match switches. Their combination determines the UpscaleMode. */
 export interface StudioProfileStages {
@@ -70,6 +72,8 @@ export interface StudioProfile {
   subtitleDevice: SubtitleDevice
   container: OutputContainer
   codec: OutputCodec
+  /** Optional so legacy saved profiles omitting spliceMode continue to load and default to 'auto'. */
+  spliceMode?: SpliceMode
 }
 
 /** Draft state owned by App.tsx that a profile reads from and writes to. */
@@ -136,6 +140,7 @@ const BUILTIN_SETTINGS: ProfileSettings = {
   subtitleDevice: 'auto',
   container: 'auto',
   codec: 'h264',
+  spliceMode: 'auto',
 }
 
 function builtinProfile(
@@ -221,6 +226,7 @@ export function applyProfileToDraft(profile: StudioProfile, draft: StudioDraftSn
       ...draft.outputSettings,
       container: profile.container,
       codec: profile.codec,
+      splice_mode: isOneOf(SPLICE_MODES, profile.spliceMode) ? profile.spliceMode : 'auto',
     },
   }
 }
@@ -262,6 +268,7 @@ export function buildProfileFromDraft(input: BuildProfileInput): StudioProfile {
     subtitleDevice: draft.subtitleWorkflow.device,
     container: draft.outputSettings.container,
     codec: draft.outputSettings.codec,
+    spliceMode: isOneOf(SPLICE_MODES, draft.outputSettings.splice_mode) ? draft.outputSettings.splice_mode : 'auto',
   }
 }
 
@@ -389,6 +396,7 @@ export function isStudioProfile(value: unknown, requireCustom: boolean): value i
     && isOneOf(SUBTITLE_DEVICES, value.subtitleDevice)
     && isOneOf(OUTPUT_CONTAINERS, value.container)
     && isOneOf(OUTPUT_CODECS, value.codec)
+    && (value.spliceMode === undefined || isOneOf(SPLICE_MODES, value.spliceMode))
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

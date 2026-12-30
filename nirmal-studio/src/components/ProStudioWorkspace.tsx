@@ -15,8 +15,10 @@ import type { CoreConnection } from '../lib/coreClient'
 import type { RestorationSettingsSubset } from '../lib/upscaleApiV2'
 import {
   PRESET_FAMILY_MAP,
+  SPLICE_MODES,
   type DraftSourceItem,
   type OutputSettings,
+  type SpliceMode,
   type SubtitleWorkflowSettings,
   type UpscaleMode,
   type UpscaleSettings,
@@ -201,6 +203,22 @@ const CODEC_OPTIONS: SelectOption[] = [
   { value: 'hevc', label: 'HEVC' },
   { value: 'av1', label: 'AV1' },
 ]
+const SPLICE_MODE_OPTIONS: SelectOption[] = [
+  { value: 'auto', label: 'Auto (Smart GOP with safe fallback)' },
+  { value: 'smart_gop', label: 'Smart GOP only (fail if ineligible)' },
+  { value: 'full_reencode', label: 'Full re-encode' },
+]
+const SPLICE_HELPER_COPY = 'Stream-copies untouched clean GOPs bit-exact on Demosaic / Restore modes; upscaling feeds lossless RGB24 directly.'
+
+function getSpliceModeNote(mode: UpscaleMode, scaleFactor: number): string | null {
+  if (mode === 'restore_then_upscale' || mode === 'restore_then_upscale_and_subtitle') {
+    return `Zero-Intermediate Direct RGB24 Feed (zero intermediate encode); final ${formatScale(scaleFactor)}× output encodes at target resolution.`
+  }
+  if (mode === 'upscale_only' || mode === 'upscale_only_and_subtitle') {
+    return 'Upscaling encodes at target resolution (no packet copy); restore_then_upscale uses Zero-Intermediate Direct RGB24 Feed (zero intermediate encode).'
+  }
+  return null
+}
 
 export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const {
@@ -624,6 +642,10 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   )
     ? (outputExt.encoder_preference as OutputEncoderPreference)
     : 'auto'
+  const spliceMode: SpliceMode = outputSettings.splice_mode && SPLICE_MODES.includes(outputSettings.splice_mode)
+    ? outputSettings.splice_mode
+    : 'auto'
+  const spliceModeNote = getSpliceModeNote(mode, scaleFactor)
 
   const restorationOption = ensureOption(RESTORATION_MODEL_OPTIONS, restorationSettings.model_id)
   const upscaleModelOption = ensureOption(UPSCALE_MODEL_OPTIONS, upscaleSettings.model_id)
@@ -1213,6 +1235,36 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               }}
             />
           </div>
+          <div className="pro-field-wide">
+            <SelectField
+              id="nirmal-splice-mode"
+              label="Smart Splicing"
+              ariaLabel="Smart Splicing"
+              ariaDescribedBy="nirmal-splice-mode-help"
+              value={spliceMode}
+              options={SPLICE_MODE_OPTIONS}
+              onChange={(value) => {
+                const nextSplice = SPLICE_MODES.find((candidate) => candidate === value)
+                if (nextSplice) {
+                  onOutputSettingsChange({ ...outputSettings, splice_mode: nextSplice })
+                }
+              }}
+            />
+            <p
+              id="nirmal-splice-mode-help"
+              style={{ margin: '4px 0 0', fontSize: '0.75rem', color: 'var(--nrm-text-muted)', lineHeight: 1.35 }}
+            >
+              {SPLICE_HELPER_COPY}
+            </p>
+            {spliceModeNote && (
+              <p
+                role="note"
+                style={{ margin: '4px 0 0', fontSize: '0.75rem', color: 'var(--nrm-text-primary)', lineHeight: 1.35 }}
+              >
+                {spliceModeNote}
+              </p>
+            )}
+          </div>
           <label className="pro-field pro-field-wide">
             <span className="pro-field-label">Output folder</span>
             <div className="pro-folder-input">
@@ -1290,16 +1342,20 @@ function StageCard({
 }
 
 function SelectField({
+  id,
   label,
   ariaLabel,
+  ariaDescribedBy,
   value,
   options,
   disabled,
   title,
   onChange,
 }: {
+  id?: string
   label: string
   ariaLabel: string
+  ariaDescribedBy?: string
   value: string
   options: SelectOption[]
   disabled?: boolean
@@ -1307,9 +1363,16 @@ function SelectField({
   onChange: (value: string) => void
 }) {
   return (
-    <label className="pro-field" title={title}>
+    <label className="pro-field" htmlFor={id} title={title}>
       <span className="pro-field-label">{label}</span>
-      <select value={value} aria-label={ariaLabel} disabled={disabled} onChange={(event) => onChange(event.currentTarget.value)}>
+      <select
+        id={id}
+        value={value}
+        aria-label={ariaLabel}
+        aria-describedby={ariaDescribedBy}
+        disabled={disabled}
+        onChange={(event) => onChange(event.currentTarget.value)}
+      >
         {options.map((option) => (
           <option key={option.value} value={option.value}>
             {option.label}

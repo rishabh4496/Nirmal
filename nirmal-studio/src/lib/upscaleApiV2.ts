@@ -51,6 +51,8 @@ export type OutputCodec = 'h264' | 'hevc' | 'av1'
 export type OutputQuality = 'same_as_source' | 'higher'
 export type OverwritePolicy = 'reject' | 'replace'
 export type ColorPolicy = 'sdr_bt709_only'
+export const SPLICE_MODES = ['auto', 'smart_gop', 'full_reencode'] as const
+export type SpliceMode = typeof SPLICE_MODES[number]
 export type UpscaleSource = { kind: 'file' | 'directory'; path: string }
 export type CreateJobSource = { kind: 'file'; path: string }
 /** Wire format accepted by nirmal-core models_v2.SegmentationSettings.enabled. */
@@ -101,6 +103,14 @@ export interface OutputSettings {
   overwrite: OverwritePolicy
   color_policy: ColorPolicy
   encoder_preference?: 'auto' | 'nvenc' | 'cpu'
+  splice_mode?: SpliceMode
+}
+
+export interface SpliceAssemblySummary {
+  packet_copied_frame_count: number | null
+  reencoded_frame_count: number | null
+  clean_passthrough_packet_copied: boolean | null
+  fallback_reasons: string[]
 }
 
 /** Restoration-only subset accepted by the v2 request models. */
@@ -334,6 +344,11 @@ export interface JobSnapshotV2 {
   ready_part_paths?: string[]
   partial_output_path?: string | null
   resume_eligible?: boolean
+  packet_copied_frame_count?: number | null
+  reencoded_frame_count?: number | null
+  clean_passthrough_packet_copied?: boolean | null
+  fallback_reasons?: string[]
+  splice_summary?: SpliceAssemblySummary | null
 }
 
 export interface HealthV2Response {
@@ -917,6 +932,9 @@ export function validateOutputSettings(settings: OutputSettings): ApiV2Error[] {
   if (settings.encoder_preference !== undefined && !['auto', 'nvenc', 'cpu'].includes(settings.encoder_preference)) {
     errors.push(validationError('output.encoder_preference', 'encoder_preference must be auto, nvenc, or cpu.'))
   }
+  if (settings.splice_mode !== undefined && !SPLICE_MODES.includes(settings.splice_mode)) {
+    errors.push(validationError('output.splice_mode', 'splice_mode must be auto, smart_gop, or full_reencode.'))
+  }
   return errors
 }
 
@@ -998,6 +1016,9 @@ export function serializeUpscaleSettings(settings: UpscaleSettings): SerializedU
 }
 
 export function serializeOutputSettings(settings: OutputSettings): OutputSettings {
+  if (settings.splice_mode !== undefined && !SPLICE_MODES.includes(settings.splice_mode)) {
+    throw new Error('output.splice_mode must be auto, smart_gop, or full_reencode.')
+  }
   return {
     output_root: settings.output_root,
     temp_root: settings.temp_root,
@@ -1007,6 +1028,7 @@ export function serializeOutputSettings(settings: OutputSettings): OutputSetting
     overwrite: settings.overwrite,
     color_policy: settings.color_policy,
     ...(settings.encoder_preference === undefined ? {} : { encoder_preference: settings.encoder_preference }),
+    ...(settings.splice_mode === undefined || settings.splice_mode === 'auto' ? {} : { splice_mode: settings.splice_mode }),
   }
 }
 
@@ -1408,14 +1430,62 @@ export function parseBatchSnapshot(payload: unknown): BatchSnapshot {
   }
 }
 
+const SPLICE_SUMMARY_KEYS = [
+  'packet_copied_frame_count',
+  'reencoded_frame_count',
+  'clean_passthrough_packet_copied',
+  'fallback_reasons',
+] as const
+
+function hasSpliceSummaryFields(record: Record<string, unknown>): boolean {
+  return SPLICE_SUMMARY_KEYS.some((key) => Object.hasOwn(record, key))
+}
+
+export function parseSpliceAssemblySummary(payload: unknown): SpliceAssemblySummary | null {
+  if (!isRecord(payload) || !hasSpliceSummaryFields(payload)) return null
+  const copied = payload.packet_copied_frame_count
+  if (copied !== undefined && copied !== null && !isNonNegativeInteger(copied)) {
+    throw new Error('packet_copied_frame_count must be a non-negative integer or null.')
+  }
+  const reencoded = payload.reencoded_frame_count
+  if (reencoded !== undefined && reencoded !== null && !isNonNegativeInteger(reencoded)) {
+    throw new Error('reencoded_frame_count must be a non-negative integer or null.')
+  }
+  const cleanCopied = payload.clean_passthrough_packet_copied
+  if (cleanCopied !== undefined && cleanCopied !== null && typeof cleanCopied !== 'boolean') {
+    throw new Error('clean_passthrough_packet_copied must be a boolean or null.')
+  }
+  const reasons = payload.fallback_reasons
+  if (reasons !== undefined && reasons !== null && !isStringArray(reasons)) {
+    throw new Error('fallback_reasons must be an array of strings.')
+  }
+  return {
+    packet_copied_frame_count: copied ?? null,
+    reencoded_frame_count: reencoded ?? null,
+    clean_passthrough_packet_copied: cleanCopied ?? null,
+    fallback_reasons: reasons ? [...reasons] : [],
+  }
+}
+
 export function parseJobSnapshotV2(payload: unknown): JobSnapshotV2 {
   if (!isRecord(payload)) throw new Error('Expected JSON object for job snapshot.')
   if (!isNonEmptyString(payload.job_id)) throw new Error('job_id must be a non-empty string.')
   if (!isValidBatchItemState(payload.state)) throw new Error('state is not a recognized v2 job state.')
+  const spliceSource = hasSpliceSummaryFields(payload)
+    ? payload
+    : isRecord(payload.assembly) && hasSpliceSummaryFields(payload.assembly)
+      ? payload.assembly
+      : isRecord(payload.metrics) && hasSpliceSummaryFields(payload.metrics)
+        ? payload.metrics
+        : isRecord(payload.splice_summary) && hasSpliceSummaryFields(payload.splice_summary)
+          ? payload.splice_summary
+          : null
+  const spliceSummary = spliceSource === null ? null : parseSpliceAssemblySummary(spliceSource)
   return {
     ...(payload as Record<string, unknown>),
     job_id: payload.job_id,
     state: payload.state,
+    ...(spliceSummary === null ? {} : { splice_summary: spliceSummary }),
   }
 }
 

@@ -1,4 +1,5 @@
-import type { OutputSettings, PreflightCheck } from './types';
+import type { SpliceAssemblySummary } from '../../lib/upscaleApiV2';
+import { SPLICE_MODES, type OutputSettings, type PreflightCheck, type SpliceMode, type UpscaleMode } from './types';
 import './upscale.css';
 
 type OutputEncoderPreference = 'auto' | 'nvenc' | 'cpu';
@@ -6,10 +7,29 @@ type OutputSettingsExt = OutputSettings & {
   encoder_preference?: OutputEncoderPreference;
 };
 
+const SPLICE_HELPER_COPY = 'Stream-copies untouched clean GOPs bit-exact on Demosaic / Restore modes; upscaling feeds lossless RGB24 directly.';
+
+function isUpscalingMode(mode: UpscaleMode | undefined): boolean {
+  return mode === 'upscale_only'
+    || mode === 'upscale_only_and_subtitle'
+    || mode === 'restore_then_upscale'
+    || mode === 'restore_then_upscale_and_subtitle';
+}
+
+function getSpliceModeNote(mode: UpscaleMode | undefined): string | null {
+  if (!isUpscalingMode(mode)) return null;
+  if (mode === 'restore_then_upscale' || mode === 'restore_then_upscale_and_subtitle') {
+    return 'Zero-Intermediate Direct RGB24 Feed (zero intermediate encode); final 4× output encodes at target resolution.';
+  }
+  return 'Upscaling encodes at target resolution (no packet copy); restore_then_upscale uses Zero-Intermediate Direct RGB24 Feed (zero intermediate encode).';
+}
+
 export type OutputPreflightPanelProps = {
   settings: OutputSettings;
   preflightChecks: PreflightCheck[];
   availableVideoEncoders?: string[] | null;
+  mode?: UpscaleMode;
+  spliceSummary?: SpliceAssemblySummary | null;
   onSettingsChange: (settings: OutputSettings) => void;
   onBrowseOutputRoot?: () => void;
   onBrowseTempRoot?: () => void;
@@ -19,6 +39,8 @@ export function OutputPreflightPanel({
   settings,
   preflightChecks,
   availableVideoEncoders = null,
+  mode,
+  spliceSummary = null,
   onSettingsChange,
   onBrowseOutputRoot,
   onBrowseTempRoot,
@@ -30,6 +52,10 @@ export function OutputPreflightPanel({
     (settings as OutputSettingsExt).encoder_preference === 'nvenc' || (settings as OutputSettingsExt).encoder_preference === 'cpu'
       ? ((settings as OutputSettingsExt).encoder_preference as OutputEncoderPreference)
       : 'auto';
+  const spliceMode: SpliceMode = settings.splice_mode && SPLICE_MODES.includes(settings.splice_mode)
+    ? settings.splice_mode
+    : 'auto';
+  const spliceModeNote = getSpliceModeNote(mode);
   const applyOutputProfile = (profile: Pick<OutputSettings, 'container' | 'codec' | 'quality'>) => {
     onSettingsChange({ ...settings, ...profile });
   };
@@ -169,7 +195,56 @@ export function OutputPreflightPanel({
               <option value="replace">Replace explicitly</option>
             </select>
           </label>
+          <label className="nirmal-upscale-field" htmlFor="nirmal-splice-mode">
+            <span>Smart Splicing</span>
+            <select
+              id="nirmal-splice-mode"
+              value={spliceMode}
+              aria-describedby="nirmal-splice-mode-help"
+              onChange={(event) => update('splice_mode', event.currentTarget.value as SpliceMode)}
+            >
+              <option value="auto">Auto (Smart GOP with safe fallback)</option>
+              <option value="smart_gop">Smart GOP only (fail if ineligible)</option>
+              <option value="full_reencode">Full re-encode</option>
+            </select>
+          </label>
         </div>
+        <p id="nirmal-splice-mode-help" className="nirmal-upscale-hint">{SPLICE_HELPER_COPY}</p>
+        {spliceModeNote && (
+          <p className="nirmal-upscale-hint" role="note" style={{ color: 'var(--nrm-text-primary)' }}>
+            {spliceModeNote}
+          </p>
+        )}
+        {spliceSummary && (
+          <section
+            aria-label="Clean packet-copy summary"
+            style={{
+              display: 'grid',
+              gap: '4px',
+              padding: '8px 10px',
+              border: '1px solid var(--nrm-border)',
+              borderRadius: 'var(--nrm-radius-sm)',
+              background: 'var(--nrm-bg-panel)',
+              fontSize: '0.75rem',
+              color: 'var(--nrm-text-muted)',
+              fontVariantNumeric: 'tabular-nums',
+            }}
+          >
+            <strong style={{ color: 'var(--nrm-text-primary)' }}>
+              {spliceSummary.clean_passthrough_packet_copied === true
+                ? 'Bit-exact packet copy'
+                : spliceSummary.clean_passthrough_packet_copied === false
+                  ? 'Re-encoded output'
+                  : 'Packet-copy status not reported'}
+            </strong>
+            <span>
+              Packet-copied frames: {spliceSummary.packet_copied_frame_count ?? '—'} · Re-encoded frames: {spliceSummary.reencoded_frame_count ?? '—'}
+            </span>
+            {spliceSummary.fallback_reasons.length > 0 && (
+              <span>Fallback reasons: {spliceSummary.fallback_reasons.join(', ')}</span>
+            )}
+          </section>
+        )}
         <p className="nirmal-upscale-hint">Automatic container selection uses MKV when needed for supported subtitle or attachment streams. Output collisions are resolved before jobs start with deterministic names. Encoding prefers NVIDIA NVENC hardware acceleration with automatic CPU software fallback (<code>libx264</code> / <code>libx265</code> / <code>libsvtav1</code>) when unavailable.</p>
 
         <section className="nirmal-upscale-color-policy" aria-labelledby="nirmal-upscale-color-title">
