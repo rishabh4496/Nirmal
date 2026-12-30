@@ -1,0 +1,1405 @@
+"""Sequential routing for mixed restoration regions.
+
+The module keeps its optional detector and model imports lazy.  The public
+orchestrator accepts small duck-typed adapters so the scanner and specialist
+lanes can be developed independently while sharing one frame and ROI contract.
+"""
+
+from __future__ import annotations
+
+import gc
+import hashlib
+import importlib
+import inspect
+import json
+import math
+import os
+import tempfile
+import time
+import uuid
+from dataclasses import asdict, dataclass, field, replace
+from fractions import Fraction
+from pathlib import Path
+from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
+
+
+SpanKind = Literal[
+    "face_mosaic",
+    "localized_blur",
+    "mosaic_ltx",
+    "prior_demosaic_rescue",
+    "clean_passthrough",
+]
+PositiveSpanKind = Literal[
+    "face_mosaic", "localized_blur", "mosaic_ltx", "prior_demosaic_rescue"
+]
+Box = tuple[int, int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class RegionPlan:
+    """One typed, half-open ROI on one frame.
+
+    ``feather_px`` expands the protection mask around the ROI.  An explicit
+    full-frame boolean ``mask`` may be supplied by a detector that has a
+    non-rectangular or feathered support mask; the rectangular box remains the
+    portable sidecar representation.
+    """
+
+    kind: PositiveSpanKind
+    box: Box
+    confidence: float = 1.0
+    feather_px: int = 0
+    mask: Any = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.kind not in {
+            "face_mosaic", "localized_blur", "mosaic_ltx", "prior_demosaic_rescue"
+        }:
+            raise ValueError(f"unsupported restoration kind: {self.kind!r}")
+        if len(self.box) != 4 or any(type(value) is not int for value in self.box):
+            raise TypeError("box must contain four integer half-open coordinates")
+        x0, y0, x1, y1 = self.box
+        if x0 < 0 or y0 < 0 or x1 <= x0 or y1 <= y0:
+            raise ValueError("box must have positive area and non-negative coordinates")
+        if not math.isfinite(float(self.confidence)) or not 0.0 <= self.confidence <= 1.0:
+            raise ValueError("confidence must be finite and in [0, 1]")
+        if type(self.feather_px) is not int or self.feather_px < 0:
+            raise ValueError("feather_px must be a non-negative integer")
+
+
+@dataclass(frozen=True, slots=True)
+class FrameRegions:
+    """All typed ROI plans for one frame, ordered by source pixel position."""
+
+    frame_index: int
+    regions: tuple[RegionPlan, ...] = ()
+    shot_index: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.frame_index) is not int or self.frame_index < 0:
+            raise ValueError("frame_index must be a non-negative integer")
+        if type(self.shot_index) is not int or self.shot_index < 0:
+            raise ValueError("shot_index must be a non-negative integer")
+        if not all(isinstance(region, RegionPlan) for region in self.regions):
+            raise TypeError("regions must contain RegionPlan values")
+
+    @property
+    def by_kind(self) -> Mapping[PositiveSpanKind, tuple[RegionPlan, ...]]:
+        grouped: dict[PositiveSpanKind, list[RegionPlan]] = {}
+        for region in self.regions:
+            grouped.setdefault(region.kind, []).append(region)
+        return {kind: tuple(values) for kind, values in grouped.items()}
+
+
+def union_mask_for_frame(
+    width: int,
+    height: int,
+    regions: FrameRegions | Sequence[RegionPlan] | Mapping[Any, Any],
+):
+    """Return the union of active ROI support as a ``height x width`` bool array."""
+
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        raise ValueError("width and height must be positive integers")
+    import numpy as np
+
+    mask = np.zeros((height, width), dtype=np.bool_)
+    if isinstance(regions, FrameRegions):
+        values: list[RegionPlan] = list(regions.regions)
+    elif isinstance(regions, Mapping):
+        values = []
+        for grouped_kind, grouped_values in regions.items():
+            if isinstance(grouped_values, RegionPlan):
+                values.append(grouped_values)
+                continue
+            if isinstance(grouped_values, Mapping) and "box" in grouped_values:
+                grouped_values = (grouped_values,)
+            for item in grouped_values:
+                if isinstance(item, RegionPlan):
+                    values.append(item)
+                elif isinstance(item, Mapping) and "box" in item:
+                    values.append(
+                        RegionPlan(
+                            _kind_value(item.get("kind", grouped_kind)),
+                            tuple(int(value) for value in item["box"]),
+                            float(item.get("confidence", item.get("score", 1.0))),
+                            int(item.get("feather_px", 0)),
+                            item.get("mask"),
+                        )
+                    )
+    else:
+        values = list(regions)
+
+    for region in values:
+        if not isinstance(region, RegionPlan):
+            continue
+        x0, y0, x1, y1 = region.box
+        pad = region.feather_px
+        x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
+        x1, y1 = min(width, x1 + pad), min(height, y1 + pad)
+        if x1 > x0 and y1 > y0:
+            mask[y0:y1, x0:x1] = True
+        if region.mask is not None:
+            explicit = np.asarray(region.mask, dtype=np.bool_)
+            if explicit.shape != (height, width):
+                raise ValueError("explicit ROI mask must match frame height and width")
+            mask |= explicit
+    return mask
+
+
+@dataclass(frozen=True, slots=True)
+class MultiSpecialistConfig:
+    body_mosaic_model: Literal["kiyo-v4", "kiyo-ltx-v1.2"] = "kiyo-v4"
+    face_backend: Literal["auto", "codeformer", "gfpgan", "off"] = "auto"
+    blur_backend: Literal[
+        "auto", "restormer_defocus", "restormer_motion", "off"
+    ] = "auto"
+    preserve_outside_mask_exact: bool = True
+    emit_sidecar_json: bool = True
+    device: str = "cuda"
+    temporal_batch_frames: int = 8
+
+    def __post_init__(self) -> None:
+        if self.body_mosaic_model not in {"kiyo-v4", "kiyo-ltx-v1.2"}:
+            raise ValueError("unsupported body_mosaic_model")
+        if self.face_backend not in {"auto", "codeformer", "gfpgan", "off"}:
+            raise ValueError("unsupported face_backend")
+        if self.blur_backend not in {
+            "auto", "restormer_defocus", "restormer_motion", "off"
+        }:
+            raise ValueError("unsupported blur_backend")
+        if type(self.preserve_outside_mask_exact) is not bool:
+            raise TypeError("preserve_outside_mask_exact must be bool")
+        if type(self.emit_sidecar_json) is not bool:
+            raise TypeError("emit_sidecar_json must be bool")
+        if not isinstance(self.device, str) or not self.device.strip():
+            raise ValueError("device must be a non-empty string")
+        if type(self.temporal_batch_frames) is not int or self.temporal_batch_frames < 1:
+            raise ValueError("temporal_batch_frames must be a positive integer")
+
+
+class FrameBatchRestorer(Protocol):
+    """Duck-typed stage interface used by face and blur specialist clients."""
+
+    def restore_batch(
+        self,
+        frames: Sequence[Any],
+        regions: Sequence[FrameRegions],
+        *,
+        kind: PositiveSpanKind,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> Sequence[Any]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class StageMetrics:
+    name: str
+    elapsed_seconds: float
+    fps: float
+    peak_vram_bytes: int | None
+    frames_processed: int
+
+
+@dataclass(frozen=True, slots=True)
+class MultiSpecialistReport:
+    output_path: str
+    sidecar_path: str | None
+    frame_count: int
+    stages: tuple[StageMetrics, ...]
+    face_mosaic_frames: int
+    localized_blur_frames: int
+    mosaic_ltx_frames: int
+    prior_demosaic_rescue_frames: int
+    clean_passthrough_frames: int
+    frame_pts_preserved: bool
+    color_metadata_preserved: bool
+    color_matrix_adapted_for_rgb: bool
+    audio_packet_digest_equal: bool
+    outside_mask_max_abs_diff: int
+
+    @property
+    def stage_elapsed_seconds(self) -> Mapping[str, float]:
+        return {stage.name: stage.elapsed_seconds for stage in self.stages}
+
+    @property
+    def stage_fps(self) -> Mapping[str, float]:
+        return {stage.name: stage.fps for stage in self.stages}
+
+    @property
+    def stage_peak_vram_bytes(self) -> Mapping[str, int | None]:
+        return {stage.name: stage.peak_vram_bytes for stage in self.stages}
+
+
+class RestorationCancelledError(RuntimeError):
+    """Raised when cancellation is observed at a safe frame or batch boundary."""
+
+
+@dataclass(frozen=True, slots=True)
+class _MediaInfo:
+    video_stream_index: int
+    width: int
+    height: int
+    frame_rate: Any
+    stream_time_base: Any
+    color_metadata: Mapping[str, Any]
+
+
+class MultiSpecialistOrchestrator:
+    """Run scan, body, face, blur, and verified mux stages in sequence.
+
+    Adapters may implement ``restore_batch(frames, regions, kind=...)`` and
+    return full-size RGB uint8 frames.  The existing Kiyo clients are also
+    supported through their ``restore(crops, ...)`` byte-buffer interface.
+    """
+
+    def __init__(
+        self,
+        config: MultiSpecialistConfig = MultiSpecialistConfig(),
+        *,
+        scanner: Any = None,
+        body_restorer: Any = None,
+        face_restorer: Any = None,
+        blur_restorer: Any = None,
+        memory_cleanup_hook: Callable[[], Any] | None = None,
+    ) -> None:
+        self.config = config
+        self.scanner = scanner
+        self.body_restorer = body_restorer
+        self.face_restorer = face_restorer
+        self.blur_restorer = blur_restorer
+        self._memory_cleanup_hook = memory_cleanup_hook or _release_gpu_memory
+
+    def run(
+        self,
+        input_path: str | Path,
+        output_path: str | Path,
+        *,
+        scan_result: Any = None,
+        regions: Sequence[FrameRegions] | Mapping[int, Any] | None = None,
+        hard_cut_frames: Sequence[int] = (),
+        job_id: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[Mapping[str, Any]], Any] | None = None,
+    ) -> MultiSpecialistReport:
+        """Restore ``input_path`` to a new output and verify media invariants."""
+
+        np = _require_numpy()
+        av = _require_av()
+        source = Path(input_path).resolve(strict=True)
+        destination = Path(output_path).resolve()
+        if source == destination:
+            raise ValueError("input_path and output_path must be different files")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        sidecar = Path(str(destination) + ".nirmal-proof.json")
+        if destination.exists():
+            raise FileExistsError(f"refusing to overwrite existing output: {destination}")
+        if self.config.emit_sidecar_json and sidecar.exists():
+            raise FileExistsError(f"refusing to overwrite existing proof sidecar: {sidecar}")
+
+        _check_cancel(cancel_check, "probe")
+        media_info = _probe_video(av, source)
+        temp_root = tempfile.TemporaryDirectory(prefix="nirmal-multispecialist-")
+        temp_dir = Path(temp_root.name)
+        original_path = temp_dir / "source.rgb"
+        try:
+            original_pts = _decode_to_rgb_spool(av, source, media_info, original_path, cancel_check)
+        except BaseException:
+            temp_root.cleanup()
+            raise
+        frame_count = len(original_pts)
+        if not frame_count:
+            temp_root.cleanup()
+            raise ValueError("input video contains no decodable video frames")
+        original = np.memmap(
+            original_path, mode="r", dtype=np.uint8,
+            shape=(frame_count, media_info.height, media_info.width, 3),
+        )
+
+        cuts = tuple(sorted({int(value) for value in hard_cut_frames}))
+        if any(value < 0 or value >= frame_count for value in cuts):
+            _close_memmap(original)
+            temp_root.cleanup()
+            raise ValueError("hard-cut frame index is outside the source video")
+
+        stages: list[StageMetrics] = []
+        try:
+            _reset_peak_vram(self.config.device)
+            scan_started = time.perf_counter()
+            _progress(progress_callback, "scan", 0, frame_count)
+            if regions is None:
+                if scan_result is None:
+                    scan_result = self._scan(
+                        source,
+                        job_id=job_id or uuid.uuid4().hex,
+                        cancel_check=cancel_check,
+                        progress_callback=progress_callback,
+                    )
+                cuts = tuple(sorted(set(cuts) | set(_extract_hard_cuts(scan_result))))
+                normalized_regions = _normalize_regions(
+                    regions=_extract_region_source(scan_result),
+                    frame_count=frame_count,
+                    width=media_info.width,
+                    height=media_info.height,
+                    hard_cut_frames=cuts,
+                )
+            else:
+                normalized_regions = _normalize_regions(
+                    regions=regions,
+                    frame_count=frame_count,
+                    width=media_info.width,
+                    height=media_info.height,
+                    hard_cut_frames=cuts,
+                )
+            scan_elapsed = time.perf_counter() - scan_started
+            stages.append(self._stage_metrics("scan_route", scan_elapsed, frame_count))
+            _progress(progress_callback, "scan_route", frame_count, frame_count)
+            self._cleanup_between_stages()
+
+            current_path = original_path
+            for name, kinds, restorer in (
+                (
+                    "body_mosaic",
+                    ("mosaic_ltx", "prior_demosaic_rescue"),
+                    self._resolve_body_restorer,
+                ),
+                ("face_mosaic", ("face_mosaic",), self._resolve_face_restorer),
+                ("localized_blur", ("localized_blur",), self._resolve_blur_restorer),
+            ):
+                _check_cancel(cancel_check, name)
+                started = time.perf_counter()
+                _reset_peak_vram(self.config.device)
+                active_frames = sum(
+                    1 for item in normalized_regions
+                    if any(region.kind in kinds for region in item.regions)
+                )
+                model = restorer() if active_frames else None
+                if name == "face_mosaic" and self.config.face_backend == "off":
+                    model = None
+                if name == "localized_blur" and self.config.blur_backend == "off":
+                    model = None
+                if model is None:
+                    frames_done = active_frames if name != "body_mosaic" else 0
+                    elapsed = time.perf_counter() - started
+                    stages.append(self._stage_metrics(name, elapsed, frames_done))
+                    _progress(progress_callback, name, frame_count, frame_count)
+                    self._cleanup_between_stages()
+                    continue
+
+                next_path = temp_dir / f"{name}.rgb"
+                try:
+                    frames_done = self._run_specialist_stage(
+                        np=np,
+                        input_path=current_path,
+                        output_path=next_path,
+                        original=original,
+                        regions=normalized_regions,
+                        kinds=kinds,
+                        restorer=model,
+                        cancel_check=cancel_check,
+                        progress_callback=progress_callback,
+                        stage_name=name,
+                    )
+                finally:
+                    _release_component(model)
+                    del model
+                    self._cleanup_between_stages()
+                current_path = next_path
+                elapsed = time.perf_counter() - started
+                stages.append(self._stage_metrics(name, elapsed, frames_done))
+        except BaseException:
+            try:
+                self._cleanup_between_stages()
+            except Exception:
+                pass
+            _close_memmap(original)
+            temp_root.cleanup()
+            raise
+
+        _check_cancel(cancel_check, "verified_mux")
+        _reset_peak_vram(self.config.device)
+        mux_started = time.perf_counter()
+        final_map = np.memmap(
+            current_path, mode="r", dtype=np.uint8,
+            shape=(frame_count, media_info.height, media_info.width, 3),
+        )
+        try:
+            if self.config.preserve_outside_mask_exact:
+                protected_path = temp_dir / "protected.rgb"
+                protected = np.memmap(
+                    protected_path, mode="w+", dtype=np.uint8,
+                    shape=(frame_count, media_info.height, media_info.width, 3),
+                )
+                try:
+                    for frame_index, item in enumerate(normalized_regions):
+                        _check_cancel(cancel_check, "exact_pixel_protection")
+                        active_mask = union_mask_for_frame(media_info.width, media_info.height, item)
+                        result = np.asarray(final_map[frame_index]).copy()
+                        result[~active_mask] = original[frame_index][~active_mask]
+                        protected[frame_index] = result
+                    protected.flush()
+                finally:
+                    _close_memmap(protected)
+                _close_memmap(final_map)
+                del final_map
+                current_path = protected_path
+                final_map = np.memmap(
+                    current_path, mode="r", dtype=np.uint8,
+                    shape=(frame_count, media_info.height, media_info.width, 3),
+                )
+        except BaseException:
+            _close_memmap(final_map)
+            _close_memmap(original)
+            temp_root.cleanup()
+            raise
+
+        temp_output = destination.parent / f".{destination.stem}.{uuid.uuid4().hex}{destination.suffix}"
+        try:
+            mux_proof = _mux_and_verify(
+                av=av,
+                source=source,
+                temp_output=temp_output,
+                media_info=media_info,
+                restored_frames=final_map,
+                original_frames=original,
+                frame_regions=normalized_regions,
+                expected_pts=original_pts,
+                preserve_exact=self.config.preserve_outside_mask_exact,
+                cancel_check=cancel_check,
+            )
+            os.replace(temp_output, destination)
+        except BaseException:
+            if temp_output.exists():
+                temp_output.unlink()
+            _close_memmap(final_map)
+            _close_memmap(original)
+            temp_root.cleanup()
+            raise
+        mux_elapsed = time.perf_counter() - mux_started
+        stages.append(self._stage_metrics("verified_mux", mux_elapsed, frame_count))
+        _progress(progress_callback, "verified_mux", frame_count, frame_count)
+
+        per_kind = {
+            kind: sum(
+                1 for item in normalized_regions
+                if any(region.kind == kind for region in item.regions)
+            )
+            for kind in (
+                "face_mosaic", "localized_blur", "mosaic_ltx", "prior_demosaic_rescue"
+            )
+        }
+        clean_count = sum(1 for item in normalized_regions if not item.regions)
+        sidecar_path: str | None = None
+        report = MultiSpecialistReport(
+            output_path=str(destination),
+            sidecar_path=str(sidecar) if self.config.emit_sidecar_json else None,
+            frame_count=frame_count,
+            stages=tuple(stages),
+            face_mosaic_frames=per_kind["face_mosaic"],
+            localized_blur_frames=per_kind["localized_blur"],
+            mosaic_ltx_frames=per_kind["mosaic_ltx"],
+            prior_demosaic_rescue_frames=per_kind["prior_demosaic_rescue"],
+            clean_passthrough_frames=clean_count,
+            frame_pts_preserved=mux_proof["frame_pts_preserved"],
+            color_metadata_preserved=mux_proof["color_metadata_preserved"],
+            color_matrix_adapted_for_rgb=mux_proof["color_matrix_adapted_for_rgb"],
+            audio_packet_digest_equal=mux_proof["audio_packet_digest_equal"],
+            outside_mask_max_abs_diff=mux_proof["outside_mask_max_abs_diff"],
+        )
+        _close_memmap(final_map)
+        _close_memmap(original)
+        temp_root.cleanup()
+        if self.config.emit_sidecar_json:
+            proof = _sidecar_payload(
+                report=report,
+                input_path=source,
+                output_path=destination,
+                regions=normalized_regions,
+                stage_metrics=stages,
+                mux_proof=mux_proof,
+                width=media_info.width,
+                height=media_info.height,
+            )
+            sidecar.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            sidecar_path = str(sidecar)
+            report = replace(report, sidecar_path=sidecar_path)
+        _progress(progress_callback, "done", frame_count, frame_count)
+        return report
+
+    def restore_video(self, *args: Any, **kwargs: Any) -> MultiSpecialistReport:
+        """Alias for callers that prefer a descriptive pipeline method name."""
+
+        return self.run(*args, **kwargs)
+
+    def _scan(
+        self,
+        source: Path,
+        *,
+        job_id: str,
+        cancel_check: Callable[[], bool] | None,
+        progress_callback: Callable[[Mapping[str, Any]], Any] | None,
+    ) -> Any:
+        scanner = self.scanner or _load_default_scanner(self.config.device)
+        method = getattr(scanner, "scan", None) or getattr(scanner, "scan_video", None)
+        if method is None and callable(scanner):
+            method = scanner
+        if method is None:
+            raise TypeError("scanner must be callable or expose scan()/scan_video()")
+        try:
+            return _invoke_supported(
+                method,
+                (source,),
+                {
+                    "job_id": job_id,
+                    "device": self.config.device,
+                    "cancel_check": cancel_check,
+                    "control_callback": cancel_check,
+                    "progress_callback": progress_callback,
+                    "respect_hard_cuts": True,
+                },
+            )
+        finally:
+            _release_component(scanner)
+
+    def _resolve_body_restorer(self) -> Any:
+        if self.body_restorer is not None:
+            return self.body_restorer
+        return _load_default_body_restorer(self.config)
+
+    def _resolve_face_restorer(self) -> Any:
+        if self.face_restorer is not None:
+            return self.face_restorer
+        if self.config.face_backend == "off":
+            return None
+        return _load_default_face_restorer(self.config)
+
+    def _resolve_blur_restorer(self) -> Any:
+        if self.blur_restorer is not None:
+            return self.blur_restorer
+        if self.config.blur_backend == "off":
+            return None
+        return _load_default_blur_restorer(self.config)
+
+    def _run_specialist_stage(
+        self,
+        *,
+        np: Any,
+        input_path: Path,
+        output_path: Path,
+        original: Any,
+        regions: tuple[FrameRegions, ...],
+        kinds: tuple[PositiveSpanKind, ...],
+        restorer: Any,
+        cancel_check: Callable[[], bool] | None,
+        progress_callback: Callable[[Mapping[str, Any]], Any] | None,
+        stage_name: str,
+    ) -> int:
+        frame_count = len(regions)
+        input_frames = np.memmap(
+            input_path, mode="r", dtype=np.uint8,
+            shape=(frame_count, original.shape[1], original.shape[2], 3),
+        )
+        output_frames = np.memmap(
+            output_path, mode="w+", dtype=np.uint8,
+            shape=(frame_count, original.shape[1], original.shape[2], 3),
+        )
+        try:
+            for index in range(frame_count):
+                output_frames[index] = input_frames[index]
+
+            batches = _temporal_batches(regions, kinds, self.config.temporal_batch_frames)
+            total_active = sum(len(batch) for batch in batches)
+            processed = 0
+            for batch_indices in batches:
+                _check_cancel(cancel_check, stage_name)
+                source_batch = [np.asarray(input_frames[index]).copy() for index in batch_indices]
+                batch_regions = tuple(
+                    FrameRegions(
+                        frame_index=index,
+                        shot_index=regions[index].shot_index,
+                        regions=tuple(
+                            region for region in regions[index].regions if region.kind in kinds
+                        ),
+                    )
+                    for index in batch_indices
+                )
+                restored_batch = _restore_batch(
+                    restorer,
+                    source_batch,
+                    batch_regions,
+                    kind=kinds[0] if len(kinds) == 1 else "mosaic_ltx",
+                    cancel_check=cancel_check,
+                )
+                if len(restored_batch) != len(batch_indices):
+                    raise ValueError(f"{stage_name} restorer returned a different frame count")
+                for frame_index, before, after, plan in zip(
+                    batch_indices, source_batch, restored_batch, batch_regions, strict=True
+                ):
+                    image = np.asarray(after)
+                    if image.shape != before.shape or image.dtype != np.uint8:
+                        raise ValueError(
+                            f"{stage_name} restorer must return same-size RGB uint8 frames"
+                        )
+                    stage_mask = union_mask_for_frame(image.shape[1], image.shape[0], plan)
+                    composite = np.ascontiguousarray(image).copy()
+                    composite[~stage_mask] = before[~stage_mask]
+                    output_frames[frame_index] = composite
+                    processed += 1
+                    _progress(progress_callback, stage_name, processed, total_active)
+            output_frames.flush()
+            return processed
+        finally:
+            try:
+                output_frames.flush()
+            except Exception:
+                pass
+            _close_memmap(output_frames)
+            _close_memmap(input_frames)
+
+    def _cleanup_between_stages(self) -> None:
+        self._memory_cleanup_hook()
+
+    def _stage_metrics(self, name: str, elapsed: float, frames: int) -> StageMetrics:
+        vram: int | None = None
+        try:
+            torch = importlib.import_module("torch")
+            if torch.cuda.is_available():
+                vram = int(torch.cuda.max_memory_reserved(self.config.device))
+        except Exception:
+            vram = None
+        return StageMetrics(
+            name=name,
+            elapsed_seconds=max(0.0, float(elapsed)),
+            fps=(float(frames) / elapsed) if elapsed > 0 and frames > 0 else 0.0,
+            peak_vram_bytes=vram,
+            frames_processed=frames,
+        )
+
+
+def _require_numpy() -> Any:
+    try:
+        return importlib.import_module("numpy")
+    except ImportError as exc:
+        raise RuntimeError("NumPy is required by the multi-specialist pipeline") from exc
+
+
+def _require_av() -> Any:
+    try:
+        return importlib.import_module("av")
+    except ImportError as exc:
+        raise RuntimeError("PyAV is required for multi-specialist video processing") from exc
+
+
+def _release_gpu_memory() -> None:
+    gc.collect()
+    try:
+        torch = importlib.import_module("torch")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        # CPU-only unit tests and installations without torch still collect Python
+        # objects.  Real CUDA workers load torch in their own stage runtime.
+        pass
+
+
+def _reset_peak_vram(device: str) -> None:
+    try:
+        torch = importlib.import_module("torch")
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(device)
+    except Exception:
+        pass
+
+
+def _close_memmap(value: Any) -> None:
+    mapping = getattr(value, "_mmap", None)
+    if mapping is not None:
+        try:
+            mapping.close()
+        except (BufferError, OSError, ValueError):
+            pass
+
+
+def _release_component(component: Any) -> None:
+    """Ask a stage client to free owned model/process resources, if supported."""
+
+    for method_name in ("release", "unload", "close"):
+        method = getattr(component, method_name, None)
+        if callable(method):
+            method()
+            return
+
+
+def _check_cancel(cancel_check: Callable[[], bool] | None, stage: str) -> None:
+    if cancel_check is not None and cancel_check():
+        raise RestorationCancelledError(f"multi-specialist run cancelled during {stage}")
+
+
+def _progress(
+    callback: Callable[[Mapping[str, Any]], Any] | None,
+    stage: str,
+    completed: int,
+    total: int,
+) -> None:
+    if callback is not None:
+        callback({"stage": stage, "completed": int(completed), "total": int(total)})
+
+
+def _probe_video(av: Any, path: Path) -> _MediaInfo:
+    with av.open(str(path), mode="r") as container:
+        stream = next((item for item in container.streams if item.type == "video"), None)
+        if stream is None:
+            raise ValueError("input media has no video stream")
+        context = stream.codec_context
+        color = {
+            name: getattr(context, name, None)
+            for name in ("colorspace", "color_primaries", "color_trc", "color_range", "chroma_location")
+        }
+        return _MediaInfo(
+            video_stream_index=int(stream.index),
+            width=int(context.width or stream.width),
+            height=int(context.height or stream.height),
+            frame_rate=stream.average_rate or stream.base_rate or stream.guessed_rate,
+            stream_time_base=stream.time_base,
+            color_metadata=color,
+        )
+
+
+def _decode_to_rgb_spool(
+    av: Any,
+    path: Path,
+    info: _MediaInfo,
+    spool_path: Path,
+    cancel_check: Callable[[], bool] | None,
+) -> tuple[Fraction | None, ...]:
+    pts: list[Fraction | None] = []
+    with av.open(str(path), mode="r") as container, spool_path.open("wb") as raw:
+        stream = next((item for item in container.streams if item.index == info.video_stream_index), None)
+        if stream is None:
+            raise ValueError("video stream disappeared while decoding input")
+        for frame in container.decode(streams=stream.index):
+            _check_cancel(cancel_check, "source_decode")
+            if frame.width != info.width or frame.height != info.height:
+                raise ValueError("variable frame dimensions are unsupported by the RGB spool")
+            rgb = frame.to_ndarray(format="rgb24")
+            raw.write(rgb.tobytes(order="C"))
+            time_base = frame.time_base or stream.time_base
+            pts.append(Fraction(int(frame.pts) * time_base) if frame.pts is not None and time_base else None)
+    return tuple(pts)
+
+
+def _extract_hard_cuts(scan_result: Any) -> tuple[int, ...]:
+    if scan_result is None:
+        return ()
+    values = getattr(scan_result, "hard_cut_frames", ())
+    return tuple(int(value) for value in values)
+
+
+def _extract_region_source(scan_result: Any) -> Any:
+    if scan_result is None:
+        return ()
+    direct = getattr(scan_result, "regions", None)
+    if direct is not None:
+        return direct
+    manifest = getattr(scan_result, "manifest", None)
+    if manifest is not None and getattr(manifest, "spans", None) is not None:
+        return manifest.spans
+    return scan_result
+
+
+def _kind_value(value: Any) -> str:
+    return str(getattr(value, "value", value))
+
+
+def _box_tuple(box: Any, width: int, height: int) -> Box:
+    if hasattr(box, "x0"):
+        raw = (box.x0, box.y0, box.x1, box.y1)
+    elif isinstance(box, Mapping):
+        raw = (box["x0"], box["y0"], box["x1"], box["y1"])
+    else:
+        raw = tuple(box)
+    if len(raw) != 4:
+        raise ValueError("detector ROI must have four coordinates")
+    x0 = max(0, min(width, math.floor(float(raw[0]))))
+    y0 = max(0, min(height, math.floor(float(raw[1]))))
+    x1 = max(0, min(width, math.ceil(float(raw[2]))))
+    y1 = max(0, min(height, math.ceil(float(raw[3]))))
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("detector ROI does not intersect the source frame")
+    return (x0, y0, x1, y1)
+
+
+def _region_from(value: Any, default_kind: str, width: int, height: int) -> RegionPlan:
+    if isinstance(value, RegionPlan):
+        box = _box_tuple(value.box, width, height)
+        return RegionPlan(value.kind, box, value.confidence, value.feather_px, value.mask)
+    if isinstance(value, Mapping):
+        kind = _kind_value(value.get("kind", default_kind))
+        box_value = value.get("box", value)
+        confidence = float(value.get("confidence", value.get("score", 1.0)))
+        feather = int(value.get("feather_px", 0))
+        mask = value.get("mask")
+    else:
+        kind = _kind_value(getattr(value, "kind", default_kind))
+        box_value = getattr(value, "box", value)
+        confidence = float(getattr(value, "confidence", getattr(value, "score", 1.0)))
+        feather = int(getattr(value, "feather_px", 0))
+        mask = getattr(value, "mask", None)
+    if kind == "clean_passthrough":
+        raise ValueError("clean_passthrough is represented by an empty FrameRegions")
+    return RegionPlan(kind, _box_tuple(box_value, width, height), confidence, feather, mask)
+
+
+def _normalize_regions(
+    *,
+    regions: Any,
+    frame_count: int,
+    width: int,
+    height: int,
+    hard_cut_frames: Sequence[int],
+) -> tuple[FrameRegions, ...]:
+    per_frame: list[list[RegionPlan]] = [[] for _ in range(frame_count)]
+    if isinstance(regions, Mapping):
+        for raw_index, value in regions.items():
+            frame_index = int(raw_index)
+            if not 0 <= frame_index < frame_count:
+                raise ValueError(f"region frame index {frame_index} is outside the source")
+            candidates = value.regions if isinstance(value, FrameRegions) else value
+            if isinstance(candidates, Mapping):
+                grouped: list[Any] = []
+                for kind, group_values in candidates.items():
+                    if isinstance(group_values, RegionPlan):
+                        group_values = (group_values,)
+                    elif isinstance(group_values, Mapping) and "box" in group_values:
+                        group_values = (group_values,)
+                    for group_value in group_values:
+                        if isinstance(group_value, Mapping):
+                            grouped.append({"kind": _kind_value(kind), **group_value})
+                        else:
+                            grouped.append({"kind": _kind_value(kind), "box": group_value})
+                candidates = grouped
+            if isinstance(candidates, RegionPlan):
+                candidates = (candidates,)
+            for candidate in candidates:
+                per_frame[frame_index].append(_region_from(candidate, "mosaic_ltx", width, height))
+    else:
+        values = tuple(regions or ())
+        if values and all(isinstance(item, FrameRegions) for item in values):
+            for item in values:
+                if item.frame_index >= frame_count:
+                    raise ValueError("FrameRegions index is outside the source")
+                per_frame[item.frame_index].extend(
+                    _region_from(region, "mosaic_ltx", width, height) for region in item.regions
+                )
+        else:
+            for span in values:
+                kind = _kind_value(getattr(span, "kind", "mosaic_ltx"))
+                confidence = float(getattr(span, "confidence", 1.0))
+                feather_px = int(getattr(span, "feather_px", 0))
+                if kind == "clean_passthrough":
+                    continue
+                rois = getattr(span, "rois", None)
+                if rois is None and isinstance(span, Mapping):
+                    rois = span.get("rois", ())
+                    kind = _kind_value(span.get("kind", kind))
+                    confidence = float(span.get("confidence", span.get("score", confidence)))
+                    feather_px = int(span.get("feather_px", feather_px))
+                for roi_item in rois or ():
+                    if isinstance(roi_item, tuple) and len(roi_item) == 2:
+                        frame_index, box = roi_item
+                    elif isinstance(roi_item, Mapping):
+                        frame_index = roi_item.get("frame_index", roi_item.get("frame"))
+                        box = roi_item.get("box", roi_item)
+                    else:
+                        frame_index = getattr(roi_item, "frame_index", getattr(roi_item, "frame", None))
+                        box = getattr(roi_item, "box", roi_item)
+                    if frame_index is None:
+                        raise ValueError("span ROI is missing its frame index")
+                    frame_index = int(frame_index)
+                    if not 0 <= frame_index < frame_count:
+                        raise ValueError("span ROI frame index is outside the source")
+                    per_frame[frame_index].append(
+                        _region_from(
+                            {
+                                "kind": kind,
+                                "box": box,
+                                "confidence": confidence,
+                                "feather_px": feather_px,
+                            },
+                            kind,
+                            width,
+                            height,
+                        )
+                    )
+                if not rois:
+                    start = int(getattr(span, "start_frame", -1))
+                    end = int(getattr(span, "end_frame", -1))
+                    if isinstance(span, Mapping):
+                        start = int(span.get("start_frame", start))
+                        end = int(span.get("end_frame", end))
+                    if start >= 0 and end >= start and kind in {
+                        "face_mosaic", "localized_blur", "mosaic_ltx", "prior_demosaic_rescue"
+                    }:
+                        raise ValueError(f"positive span {start}:{end} has no per-frame ROI boxes")
+
+    cuts = tuple(sorted(set(int(value) for value in hard_cut_frames)))
+    normalized: list[FrameRegions] = []
+    for frame_index, frame_regions in enumerate(per_frame):
+        ordered = tuple(sorted(
+            frame_regions,
+            key=lambda item: (item.kind, item.box[1], item.box[0], item.box[3], item.box[2]),
+        ))
+        shot_index = sum(1 for cut in cuts if cut <= frame_index)
+        normalized.append(FrameRegions(frame_index, ordered, shot_index))
+    return tuple(normalized)
+
+
+def _temporal_batches(
+    regions: Sequence[FrameRegions],
+    kinds: Sequence[PositiveSpanKind],
+    batch_size: int,
+) -> tuple[tuple[int, ...], ...]:
+    batches: list[tuple[int, ...]] = []
+    active: list[int] = []
+    active_shot: int | None = None
+    for item in regions:
+        has_kind = any(region.kind in kinds for region in item.regions)
+        if not has_kind:
+            if active:
+                batches.extend(tuple(active[i : i + batch_size]) for i in range(0, len(active), batch_size))
+                active = []
+            active_shot = None
+            continue
+        if active and (item.shot_index != active_shot or item.frame_index != active[-1] + 1):
+            batches.extend(tuple(active[i : i + batch_size]) for i in range(0, len(active), batch_size))
+            active = []
+        active_shot = item.shot_index
+        active.append(item.frame_index)
+    if active:
+        batches.extend(tuple(active[i : i + batch_size]) for i in range(0, len(active), batch_size))
+    return tuple(batches)
+
+
+def _invoke_supported(function: Callable[..., Any], positional: tuple[Any, ...], kwargs: Mapping[str, Any]) -> Any:
+    try:
+        signature = inspect.signature(function)
+    except (TypeError, ValueError):
+        return function(*positional, **dict(kwargs))
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in signature.parameters.values()):
+        return function(*positional, **dict(kwargs))
+    accepted = {key: value for key, value in kwargs.items() if key in signature.parameters}
+    return function(*positional, **accepted)
+
+
+def _restore_batch(
+    restorer: Any,
+    frames: Sequence[Any],
+    regions: Sequence[FrameRegions],
+    *,
+    kind: PositiveSpanKind,
+    cancel_check: Callable[[], bool] | None,
+) -> list[Any]:
+    method = (
+        getattr(restorer, "restore_batch", None)
+        or getattr(restorer, "process_batch", None)
+        or getattr(restorer, "restore_regions", None)
+    )
+    kwargs = {"regions": regions, "frame_regions": regions, "kind": kind, "cancel_check": cancel_check}
+    if method is not None:
+        result = _invoke_supported(method, (frames,), kwargs)
+    else:
+        method = getattr(restorer, "restore_frame", None)
+        if method is not None:
+            return [
+                _invoke_supported(method, (frame,), {"regions": plan, "frame_regions": plan, "kind": kind, "cancel_check": cancel_check})
+                for frame, plan in zip(frames, regions, strict=True)
+            ]
+        method = getattr(restorer, "restore", None)
+        if method is None:
+            if callable(restorer):
+                method = restorer
+            else:
+                raise TypeError("specialist must expose restore_batch(), restore_frame(), restore(), or be callable")
+        try:
+            signature = inspect.signature(method)
+            parameters = signature.parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "crops" in parameters:
+            return _restore_kiyo_crops(method, frames, regions, kind, cancel_check)
+        if "frames" in parameters:
+            result = _invoke_supported(method, (), {"frames": frames, **kwargs})
+        else:
+            result = _invoke_supported(method, (frames,), kwargs)
+    return _as_frame_list(result, len(frames))
+
+
+def _restore_kiyo_crops(
+    method: Callable[..., Any],
+    frames: Sequence[Any],
+    regions: Sequence[FrameRegions],
+    kind: PositiveSpanKind,
+    cancel_check: Callable[[], bool] | None,
+) -> list[Any]:
+    np = _require_numpy()
+    output = [np.asarray(frame).copy() for frame in frames]
+    slot_count = max((sum(1 for region in item.regions if region.kind == kind) for item in regions), default=0)
+    for slot in range(slot_count):
+        crops: list[Any] = []
+        targets: list[tuple[int, RegionPlan]] = []
+        for local_index, (frame, item) in enumerate(zip(frames, regions, strict=True)):
+            candidates = [region for region in item.regions if region.kind == kind]
+            if slot >= len(candidates):
+                continue
+            plan = candidates[slot]
+            x0, y0, x1, y1 = plan.box
+            crops.append(_resize_nearest(np.asarray(frame)[y0:y1, x0:x1], 256, 256))
+            targets.append((local_index, plan))
+        for indices in _contiguous_target_groups(targets):
+            batch_crops = np.ascontiguousarray(np.stack([crops[index] for index in indices]))
+            _check_cancel(cancel_check, "body_mosaic")
+            result = _invoke_supported(
+                method,
+                (batch_crops,),
+                {
+                    "crops_shape": tuple(int(value) for value in batch_crops.shape),
+                    "crops_dtype": "uint8",
+                    "input_color_order": "RGB",
+                    "output_color_order": "RGB",
+                    "cancel_check": cancel_check,
+                },
+            )
+            restored = _as_frame_list(result, len(indices))
+            for crop_index, target_index in enumerate(indices):
+                local_index, plan = targets[target_index]
+                x0, y0, x1, y1 = plan.box
+                patch = _resize_nearest(restored[crop_index], y1 - y0, x1 - x0)
+                output[local_index][y0:y1, x0:x1] = patch
+    return output
+
+
+def _contiguous_target_groups(targets: Sequence[tuple[int, RegionPlan]]) -> tuple[tuple[int, ...], ...]:
+    groups: list[tuple[int, ...]] = []
+    current: list[int] = []
+    previous_local = -2
+    for target_index, (local_index, _) in enumerate(targets):
+        if current and local_index != previous_local + 1:
+            groups.append(tuple(current))
+            current = []
+        current.append(target_index)
+        previous_local = local_index
+    if current:
+        groups.append(tuple(current))
+    return tuple(groups)
+
+
+def _resize_nearest(image: Any, height: int, width: int) -> Any:
+    np = _require_numpy()
+    source = np.asarray(image)
+    if source.shape[:2] == (height, width):
+        return np.ascontiguousarray(source)
+    yi = np.minimum((np.arange(height, dtype=np.float64) * source.shape[0] / height).astype(np.int64), source.shape[0] - 1)
+    xi = np.minimum((np.arange(width, dtype=np.float64) * source.shape[1] / width).astype(np.int64), source.shape[1] - 1)
+    return np.ascontiguousarray(source[yi[:, None], xi[None, :]])
+
+
+def _as_frame_list(value: Any, expected_count: int) -> list[Any]:
+    np = _require_numpy()
+    if hasattr(value, "data") and hasattr(value, "shape"):
+        shape = tuple(int(item) for item in value.shape)
+        array = np.frombuffer(value.data, dtype=np.uint8).reshape(shape)
+        if getattr(value, "color_order", "RGB") == "BGR":
+            array = array[..., ::-1]
+        value = array
+    if isinstance(value, np.ndarray):
+        if value.ndim == 3 and expected_count == 1:
+            values = [value]
+        elif value.ndim == 4:
+            values = [value[index] for index in range(value.shape[0])]
+        else:
+            raise ValueError("specialist output must be an RGB frame or frame batch")
+    else:
+        values = list(value)
+    if len(values) != expected_count:
+        raise ValueError("specialist output frame count does not match its input")
+    return [np.ascontiguousarray(item) for item in values]
+
+
+def _load_default_scanner(device: str) -> Any:
+    module = importlib.import_module("nirmal.scanner.multi_pattern")
+    for name in ("MultiPatternScanner", "MultiPatternDetector", "Scanner"):
+        factory = getattr(module, name, None)
+        if factory is not None:
+            return _construct_with_supported_kwargs(factory, {"device": device})
+    factory = getattr(module, "scan_video", None)
+    if factory is not None:
+        return factory
+    raise RuntimeError("nirmal.scanner.multi_pattern has no supported scanner entry point")
+
+
+def _load_default_body_restorer(config: MultiSpecialistConfig) -> Any:
+    if config.body_mosaic_model == "kiyo-v4":
+        module = importlib.import_module("nirmal.engines.kiyo_v4_engine")
+        factory = getattr(module, "KiyoV4WorkerClient")
+    else:
+        module = importlib.import_module("nirmal.engines.kiyo_v4_engine")
+        factory = getattr(module, "KiyoLtxWorkerClient", None)
+        if factory is None:
+            ltx_module = importlib.import_module("nirmal.engines.ltx_worker")
+            factory = getattr(ltx_module, "KiyoLtxWorkerClient", None)
+        if factory is None:
+            raise RuntimeError("KiyoLtxWorkerClient is not available in this build")
+    return _construct_with_supported_kwargs(factory, {"device": config.device})
+
+
+def _load_default_face_restorer(config: MultiSpecialistConfig) -> Any:
+    module = importlib.import_module("nirmal.engines.face_restorer")
+    factory = getattr(module, "FaceRestorerClient")
+    return _construct_with_supported_kwargs(
+        factory, {"device": config.device, "backend": config.face_backend}
+    )
+
+
+def _load_default_blur_restorer(config: MultiSpecialistConfig) -> Any:
+    module = importlib.import_module("nirmal.engines.blur_restorer")
+    factory = getattr(module, "BlurRestorerClient")
+    return _construct_with_supported_kwargs(
+        factory, {"device": config.device, "backend": config.blur_backend}
+    )
+
+
+def _construct_with_supported_kwargs(factory: Callable[..., Any], kwargs: Mapping[str, Any]) -> Any:
+    try:
+        signature = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return factory(**dict(kwargs))
+    accepted = {
+        key: value for key, value in kwargs.items()
+        if key in signature.parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in signature.parameters.values()
+        )
+    }
+    return factory(**accepted)
+
+
+def _mux_and_verify(
+    *,
+    av: Any,
+    source: Path,
+    temp_output: Path,
+    media_info: _MediaInfo,
+    restored_frames: Any,
+    original_frames: Any,
+    frame_regions: Sequence[FrameRegions],
+    expected_pts: Sequence[Fraction | None],
+    preserve_exact: bool,
+    cancel_check: Callable[[], bool] | None,
+) -> dict[str, Any]:
+    np = _require_numpy()
+    source_audio_hash = hashlib.sha256()
+    source_audio_packets = 0
+    with av.open(str(source), mode="r") as input_container:
+        input_video = next(item for item in input_container.streams if item.index == media_info.video_stream_index)
+        audio_streams = [item for item in input_container.streams if item.type == "audio"]
+        with av.open(str(temp_output), mode="w", format=Path(temp_output).suffix.lstrip(".") or None) as output_container:
+            output_container.metadata.update(dict(input_container.metadata))
+            rate = media_info.frame_rate or Fraction(30, 1)
+            output_video = output_container.add_stream(
+                "libx264rgb", rate=rate, options={"crf": "0", "preset": "ultrafast"}
+            )
+            output_video.codec_context.width = media_info.width
+            output_video.codec_context.height = media_info.height
+            output_video.codec_context.pix_fmt = "rgb24"
+            if media_info.stream_time_base is not None:
+                output_video.time_base = media_info.stream_time_base
+            # x264 RGB carries an RGB matrix in its bitstream.  Applying a YUV
+            # BT.601/709 matrix tag to that RGB payload changes decoded pixels;
+            # primaries, transfer and source range remain copied verbatim.
+            for name, value in media_info.color_metadata.items():
+                if name != "colorspace" and name != "chroma_location" and value is not None:
+                    with _suppress_attribute_error():
+                        setattr(output_video.codec_context, name, value)
+            output_video.metadata.update(dict(input_video.metadata))
+            audio_outputs: dict[int, Any] = {}
+            for audio in audio_streams:
+                audio_outputs[int(audio.index)] = output_container.add_stream_from_template(audio)
+
+            decoded_index = 0
+            for packet in input_container.demux([input_video, *audio_streams]):
+                _check_cancel(cancel_check, "verified_mux")
+                if packet.stream.type == "audio":
+                    if packet.size:
+                        payload = bytes(packet)
+                        source_audio_hash.update(payload)
+                        source_audio_packets += 1
+                        packet.stream = audio_outputs[int(packet.stream.index)]
+                        output_container.mux(packet)
+                    continue
+                if packet.stream.type != "video":
+                    continue
+                for source_frame in packet.decode():
+                    if decoded_index >= len(expected_pts):
+                        raise ValueError("input decoded more frames during mux than during scan")
+                    _check_cancel(cancel_check, "verified_mux")
+                    output_frame = av.VideoFrame.from_ndarray(
+                        np.ascontiguousarray(restored_frames[decoded_index]), format="rgb24"
+                    )
+                    output_frame.pts = source_frame.pts
+                    output_frame.time_base = source_frame.time_base or input_video.time_base
+                    for name in ("color_primaries", "color_trc", "color_range"):
+                        value = getattr(source_frame, name, None)
+                        if value is not None:
+                            with _suppress_attribute_error():
+                                setattr(output_frame, name, value)
+                    for encoded in output_video.encode(output_frame):
+                        output_container.mux(encoded)
+                    decoded_index += 1
+            for encoded in output_video.encode(None):
+                output_container.mux(encoded)
+            if decoded_index != len(expected_pts):
+                raise ValueError("input frame count changed between probe and mux")
+
+    output_pts: list[Fraction | None] = []
+    output_audio_hash = hashlib.sha256()
+    output_audio_packets = 0
+    max_outside_diff = 0
+    output_color: dict[str, Any] = {}
+    decoded_output = 0
+    with av.open(str(temp_output), mode="r") as output_container:
+        output_video = next(item for item in output_container.streams if item.type == "video")
+        output_context = output_video.codec_context
+        output_color = {
+            name: getattr(output_context, name, None)
+            for name in ("colorspace", "color_primaries", "color_trc", "color_range", "chroma_location")
+        }
+        output_audio_streams = [item for item in output_container.streams if item.type == "audio"]
+        for packet in output_container.demux([output_video, *output_audio_streams]):
+            if packet.stream.type == "audio":
+                if packet.size:
+                    output_audio_hash.update(bytes(packet))
+                    output_audio_packets += 1
+                continue
+            if packet.stream.type != "video":
+                continue
+            for frame in packet.decode():
+                if decoded_output >= len(expected_pts):
+                    raise ValueError("output contains more decoded frames than the source")
+                time_base = frame.time_base or output_video.time_base
+                output_pts.append(Fraction(int(frame.pts) * time_base) if frame.pts is not None and time_base else None)
+                if preserve_exact:
+                    rendered = frame.to_ndarray(format="rgb24")
+                    active = union_mask_for_frame(
+                        media_info.width, media_info.height, frame_regions[decoded_output]
+                    )
+                    delta = np.abs(
+                        rendered[~active].astype(np.int16)
+                        - original_frames[decoded_output][~active].astype(np.int16)
+                    )
+                    if delta.size:
+                        max_outside_diff = max(max_outside_diff, int(delta.max()))
+                decoded_output += 1
+    if decoded_output != len(expected_pts):
+        raise ValueError("output frame count does not match the source")
+    pts_preserved = tuple(output_pts) == tuple(expected_pts)
+    # RGB output uses the RGB matrix by definition.  The source matrix is
+    # recorded below as an adaptation; the display primaries/transfer/range
+    # tags are checked byte-for-byte where they apply to RGB samples.
+    color_preserved = all(
+        output_color.get(name) == value
+        for name, value in media_info.color_metadata.items()
+        if name in {"color_primaries", "color_trc", "color_range"} and value is not None
+    )
+    audio_equal = (
+        source_audio_packets == output_audio_packets
+        and source_audio_hash.digest() == output_audio_hash.digest()
+    )
+    if not pts_preserved:
+        raise ValueError("verified mux did not preserve exact video presentation timestamps")
+    if not color_preserved:
+        raise ValueError("verified mux did not preserve source video color metadata")
+    if not audio_equal:
+        raise ValueError("verified mux did not preserve the source audio packet payloads")
+    if preserve_exact and max_outside_diff != 0:
+        raise ValueError(f"outside-mask pixel verification failed (max_abs_diff={max_outside_diff})")
+    return {
+        "frame_pts_preserved": pts_preserved,
+        "color_metadata_preserved": color_preserved,
+        "audio_packet_digest_equal": audio_equal,
+        "audio_packet_count": source_audio_packets,
+        "audio_packet_sha256": source_audio_hash.hexdigest(),
+        "outside_mask_max_abs_diff": max_outside_diff,
+        "source_color_metadata": _jsonable(media_info.color_metadata),
+        "output_color_metadata": _jsonable(output_color),
+        "color_matrix_adapted_for_rgb": media_info.color_metadata.get("colorspace") not in (None, 0),
+    }
+
+
+class _suppress_attribute_error:
+    """Tiny context manager avoiding optional PyAV attribute setter failures."""
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
+        return exc_type is AttributeError
+
+
+def _sidecar_payload(
+    *,
+    report: MultiSpecialistReport,
+    input_path: Path,
+    output_path: Path,
+    regions: Sequence[FrameRegions],
+    stage_metrics: Sequence[StageMetrics],
+    mux_proof: Mapping[str, Any],
+    width: int,
+    height: int,
+) -> dict[str, Any]:
+    frames = []
+    for item in regions:
+        frame_mask = union_mask_for_frame(width, height, item)
+        frames.append({
+            "frame_index": item.frame_index,
+            "shot_index": item.shot_index,
+            "clean_passthrough": not item.regions,
+            "mosaic_mask_sha256": hashlib.sha256(frame_mask.tobytes()).hexdigest(),
+            "regions": [
+                {
+                    "kind": region.kind,
+                    "box": list(region.box),
+                    "confidence": region.confidence,
+                    "feather_px": region.feather_px,
+                }
+                for region in item.regions
+            ],
+        })
+    return {
+        "schema_version": 1,
+        "input_path": str(input_path),
+        "output_path": str(output_path),
+        "frame_count": report.frame_count,
+        "counts": {
+            "face_mosaic": report.face_mosaic_frames,
+            "localized_blur": report.localized_blur_frames,
+            "mosaic_ltx": report.mosaic_ltx_frames,
+            "prior_demosaic_rescue": report.prior_demosaic_rescue_frames,
+            "clean_passthrough": report.clean_passthrough_frames,
+        },
+        "frames": frames,
+        "stages": [asdict(metric) for metric in stage_metrics],
+        "verification": dict(mux_proof),
+    }
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, Fraction):
+        return {"numerator": value.numerator, "denominator": value.denominator}
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if hasattr(value, "name") and not isinstance(value, (str, bytes)):
+        return str(value.name)
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
