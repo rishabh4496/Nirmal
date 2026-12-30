@@ -1320,10 +1320,10 @@ impl Drop for WindowsJob {
 mod tests {
     use super::{
         configure_packaged_environment, health_request, is_packaged_environment_denied,
-        is_supported_python_version, packaged_core_payload_hash, parse_ready, project_root,
-        resolve_core_directory, run_command_with_timeout, sanitized_packaged_environment,
-        sha256_file, verify_packaged_payload, CoreRuntime, PACKAGED_ENV_DENYLIST,
-        PACKAGED_ENV_PREFIX_DENYLIST, WINDOWS_CREATE_NO_WINDOW,
+        is_supported_python_version, packaged_core_payload_hash, packaged_core_payload_hash_for,
+        parse_ready, project_root, resolve_core_directory, run_command_with_timeout,
+        sanitized_packaged_environment, sha256_file, verify_packaged_payload, CoreRuntime,
+        PACKAGED_ENV_DENYLIST, PACKAGED_ENV_PREFIX_DENYLIST, WINDOWS_CREATE_NO_WINDOW,
     };
     #[cfg(windows)]
     use super::{copy_staged_core_to_build, packaged_uv_command};
@@ -1408,6 +1408,67 @@ mod tests {
             verify_packaged_payload(&stage.0, &lock_hash, &payload_hash)
                 .expect_err("modified lock must be rejected"),
             "The packaged Nirmal Core uv.lock file failed its SHA-256 integrity check. Repair or reinstall Nirmal Studio."
+        );
+    }
+
+    #[test]
+    fn packaged_payload_hash_uses_ordinal_path_order_for_mixed_case_and_punctuation() {
+        use sha2::{Digest, Sha256};
+
+        let stage = TestStage::new();
+        let core_root = stage.0.join("nirmal-core");
+        let setup_script = stage.0.join("scripts/setup_core.ps1");
+        let files = [
+            ("nirmal/api/z_last.py", "last file\n"),
+            ("nirmal/api/a_under.py", "under file\n"),
+            ("nirmal/api/App_extra.py", "upper app\n"),
+            ("uv.lock", "lock fixture\n"),
+            ("nirmal/__init__.py", "package fixture\n"),
+            ("nirmal/api/app.py", "lower app\n"),
+            ("pyproject.toml", "pyproject fixture\n"),
+            ("nirmal/api/a-dash.py", "dash file\n"),
+        ];
+        for (relative_path, contents) in files {
+            let path = core_root.join(relative_path);
+            fs::create_dir_all(path.parent().expect("fixture file parent"))
+                .expect("create fixture directory");
+            fs::write(path, contents.as_bytes()).expect("write fixture file");
+        }
+        fs::create_dir_all(setup_script.parent().expect("setup script parent"))
+            .expect("create setup script directory");
+        fs::write(&setup_script, b"setup fixture\n").expect("write setup script");
+
+        // Independent ordinal sort expectation matching PowerShell [System.StringComparer]::Ordinal
+        // ('-' < '_' < 'A' < 'a' in ASCII/UTF-16 ordinal order) and canonical sha256sum line format.
+        let mut expected_entries: Vec<(String, String)> = files
+            .iter()
+            .map(|(rel, body)| {
+                let mut h = Sha256::new();
+                h.update(body.as_bytes());
+                let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                (format!("nirmal-core/{rel}"), digest)
+            })
+            .collect();
+        let mut setup_h = Sha256::new();
+        setup_h.update(b"setup fixture\n");
+        let setup_digest: String = setup_h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        expected_entries.push(("scripts/setup_core.ps1".to_owned(), setup_digest));
+        expected_entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+
+        let mut expected_manifest = Sha256::new();
+        for (rel, digest) in expected_entries {
+            expected_manifest.update(format!("{digest}  {rel}\n").as_bytes());
+        }
+        let expected_hex: String = expected_manifest
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        assert_eq!(
+            packaged_core_payload_hash_for(&core_root, &setup_script)
+                .expect("hash ordinally sorted payload"),
+            expected_hex
         );
     }
 
