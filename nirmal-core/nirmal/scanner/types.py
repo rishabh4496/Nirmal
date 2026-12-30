@@ -12,8 +12,25 @@ from fractions import Fraction
 from typing import Literal
 
 
-SpanKind = Literal["clean_passthrough", "mosaic_ltx", "prior_demosaic_rescue"]
-PositiveSpanKind = Literal["mosaic_ltx", "prior_demosaic_rescue"]
+SpanKind = Literal[
+    "clean_passthrough",
+    "mosaic_ltx",
+    "prior_demosaic_rescue",
+    "face_mosaic",
+    "localized_blur",
+]
+PositiveSpanKind = Literal[
+    "mosaic_ltx",
+    "prior_demosaic_rescue",
+    "face_mosaic",
+    "localized_blur",
+]
+POSITIVE_SPAN_KINDS = frozenset({
+    "mosaic_ltx",
+    "prior_demosaic_rescue",
+    "face_mosaic",
+    "localized_blur",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,14 +64,14 @@ class Box:
 @dataclass(frozen=True, slots=True)
 class Detection:
     frame_index: int
-    kind: Literal["mosaic_ltx", "prior_demosaic_rescue"]
+    kind: PositiveSpanKind
     score: float
     box: Box
 
     def __post_init__(self) -> None:
         if type(self.frame_index) is not int or self.frame_index < 0:
             raise ValueError("frame_index must be a non-negative integer")
-        if self.kind not in {"mosaic_ltx", "prior_demosaic_rescue"}:
+        if self.kind not in POSITIVE_SPAN_KINDS:
             raise ValueError("kind must be a supported positive span kind")
         if isinstance(self.score, bool) or not math.isfinite(self.score) or not 0.0 <= self.score <= 1.0:
             raise ValueError("score must be finite and in [0, 1]")
@@ -73,7 +90,7 @@ class ManualROI:
     def __post_init__(self) -> None:
         if self.start_frame < 0 or self.end_frame < self.start_frame:
             raise ValueError("manual ROI frame range must be non-negative and inclusive")
-        if self.forced_kind not in {"mosaic_ltx", "prior_demosaic_rescue"}:
+        if self.forced_kind not in POSITIVE_SPAN_KINDS:
             raise ValueError("manual ROI must force a positive span kind")
 
 

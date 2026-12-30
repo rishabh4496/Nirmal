@@ -56,6 +56,8 @@ class SpanKind(str, Enum):
     CLEAN_PASSTHROUGH = "clean_passthrough"
     MOSAIC_LTX = "mosaic_ltx"
     PRIOR_DEMOSAIC_RESCUE = "prior_demosaic_rescue"
+    FACE_MOSAIC = "face_mosaic"
+    LOCALIZED_BLUR = "localized_blur"
 
 
 class SpanState(str, Enum):
