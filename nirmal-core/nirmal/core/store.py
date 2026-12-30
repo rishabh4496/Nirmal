@@ -586,6 +586,7 @@ class JobStore:
         upscale = request.get("upscale")
         restoration_settings = request.get("restoration_settings")
         subtitle = request.get("subtitle")
+        convert = request.get("convert")
         segmentation = request.get("segmentation") or (upscale.get("segmentation") if isinstance(upscale, dict) else None) or {
             "enabled": "auto", "target_part_duration_seconds": 300, "hard_cut_snap_tolerance_seconds": 30, "keep_parts": True,
         }
@@ -598,10 +599,19 @@ class JobStore:
         counts = self._v2_counts(frozen_manifest)
         batch_state = "queued" if counts["queued"] > 0 else "no_work"
         with self._tx() as (connection, _emitted):
+            batch_settings: dict[str, Any] = {
+                "mode": request.get("mode"),
+                "restoration_settings": restoration_settings,
+                "upscale": upscale,
+                "subtitle": subtitle,
+                "segmentation": segmentation,
+            }
+            if convert is not None:
+                batch_settings["convert"] = convert
             connection.execute(
                 "INSERT INTO v2_batches(batch_id,created_at,settings_revision,settings_json,output_json,sources_json,expansion_json,manifest_json,counts_json,state) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (batch_id, at, 1, _json({"mode": request.get("mode"), "restoration_settings": restoration_settings, "upscale": upscale, "subtitle": subtitle, "segmentation": segmentation}), _json(output), _json(sources), _json(expansion), _json(frozen_manifest), _json(counts), batch_state),
+                (batch_id, at, 1, _json(batch_settings), _json(output), _json(sources), _json(expansion), _json(frozen_manifest), _json(counts), batch_state),
             )
             for ordinal, item in enumerate(prepared_items):
                 job_id = item.get("job_id")
@@ -622,6 +632,8 @@ class JobStore:
                     # "generate" or "preserve_existing" for subtitle modes; None otherwise.
                     "subtitle_action": item.get("subtitle_action"),
                 }
+                if convert is not None:
+                    job_request["convert"] = convert
                 output_path = str(item["output_path"])
                 plan = _segment_plan(item.get("probe"), segmentation)
                 connection.execute(
@@ -637,6 +649,9 @@ class JobStore:
                     # Subtitles read the original source; the mux input is that source.
                     skipped = {"scan", "restore", "verify", "upscale"}
                     skipped_reason = "standalone_subtitles"
+                elif mode in {"convert_only", "convert_and_subtitle"}:
+                    skipped = {"scan", "restore", "verify", "upscale"}
+                    skipped_reason = "standalone_convert"
                 elif mode in {"restore_only", "restore_only_and_subtitle"}:
                     skipped = {"upscale"}
                     skipped_reason = "restore_only"
@@ -706,8 +721,8 @@ class JobStore:
             if mode in {"restore_only", "restore_only_and_subtitle"}:
                 target_geometry = {"width": probe.get("width"), "height": probe.get("height")} if probe else None
                 selected_model = (request.get("restoration_settings") or {}).get("model_id")
-            elif mode == "subtitle_only":
-                # Output geometry equals the source; the subtitle checkpoint is not a registry model id.
+            elif mode in {"subtitle_only", "convert_only", "convert_and_subtitle"}:
+                # Output geometry equals the source; neither subtitles nor converter uses a registry model id.
                 target_geometry = {"width": probe.get("width"), "height": probe.get("height")} if probe else None
                 selected_model = None
             elif isinstance(upscale, dict):

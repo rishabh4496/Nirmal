@@ -37,6 +37,7 @@ import ctypes
 import datetime as dt
 import io
 import json
+import math
 import multiprocessing
 import os
 import platform
@@ -57,6 +58,8 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORE_ROOT = REPO_ROOT / "nirmal-core"
+if str(CORE_ROOT) not in sys.path:
+    sys.path.insert(0, str(CORE_ROOT))
 
 SCHEMA = "nirmal.converter_verify/1"
 FPS = 24
@@ -267,7 +270,7 @@ def list_mp4_top_level_boxes(stream: BinaryIO) -> list[tuple[str, int, int]]:
             total = file_size - offset
         else:
             total = size32
-        if total < header_len:
+        if total < header_len or offset + total > file_size:
             raise ValueError(f"invalid box size {total} for {kind!r} at offset {offset}")
         boxes.append((kind, offset, total))
         offset += total
@@ -290,7 +293,7 @@ def _moov_before_mdat(stream: BinaryIO) -> bool:
     if moov_index is None:
         return False
     mdat_index = next((i for i, (kind, _, _) in enumerate(boxes) if kind == "mdat"), None)
-    return mdat_index is None or moov_index < mdat_index
+    return mdat_index is not None and moov_index < mdat_index
 
 
 # ---------------------------------------------------------------------------
@@ -373,26 +376,38 @@ def _last_match(pattern: re.Pattern[str], text: str) -> re.Match[str] | None:
     return matches[-1] if matches else None
 
 
+def _finite_float(raw: str) -> float | None:
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
 def parse_vmaf(stderr: str) -> float | None:
     match = _last_match(_VMAF_RE, stderr)
-    return float(match.group(1)) if match else None
+    return _finite_float(match.group(1)) if match else None
 
 
 def parse_xpsnr(stderr: str) -> dict[str, float] | None:
     match = _last_match(_XPSNR_RE, stderr)
     if not match:
         return None
-    return {"xpsnr_y": float(match.group(1)), "xpsnr_min": float(match.group(2))}
+    y = _finite_float(match.group(1))
+    m = _finite_float(match.group(2))
+    if y is None or m is None:
+        return None
+    return {"xpsnr_y": y, "xpsnr_min": m}
 
 
 def parse_ssim(stderr: str) -> float | None:
     match = _last_match(_SSIM_RE, stderr)
-    return float(match.group(1)) if match else None
+    return _finite_float(match.group(1)) if match else None
 
 
 def parse_psnr(stderr: str) -> float | None:
     match = _last_match(_PSNR_RE, stderr)
-    return float(match.group(1)) if match else None
+    return _finite_float(match.group(1)) if match else None
 
 
 # ---------------------------------------------------------------------------
@@ -431,24 +446,78 @@ def equal_vmaf_search(
     return low, score(low), sorted(cache.items()), True
 
 
-def build_encoder_args(encoder: str, quality: int) -> list[str]:
-    """Video encoder flags for a 10-bit UHQ/high-efficiency encode, without input or output."""
-    q = str(int(quality))
+def _encoder_settings_dict(encoder: str, quality: int) -> dict[str, Any]:
     if encoder == "libsvtav1":
-        return ["-c:v", "libsvtav1", "-crf", q, "-preset", "6", "-pix_fmt", "yuv420p10le", "-tag:v", "av01"]
+        return {
+            "preset": "custom",
+            "codec": "av1",
+            "bit_depth": 10,
+            "rate_mode": "crf",
+            "crf": int(quality),
+            "encoder_preference": "cpu",
+            "audio_mode": "copy",
+            "faststart": True,
+        }
     if encoder == "av1_nvenc":
-        return [
-            "-c:v", "av1_nvenc", "-preset", "p7", "-tune", "uhq", "-rc", "vbr", "-cq", q, "-b:v", "0",
-            "-pix_fmt", "p010le", "-tag:v", "av01",
-        ]  # fmt: skip
+        return {
+            "preset": "custom",
+            "codec": "av1",
+            "bit_depth": 10,
+            "rate_mode": "crf",
+            "crf": int(quality),
+            "encoder_preference": "nvenc",
+            "audio_mode": "copy",
+            "faststart": True,
+        }
     if encoder == "hevc_nvenc":
-        return [
-            "-c:v", "hevc_nvenc", "-preset", "p7", "-tune", "uhq", "-rc", "vbr", "-cq", q, "-b:v", "0",
-            "-pix_fmt", "p010le", "-tag:v", "hvc1",
-        ]  # fmt: skip
+        return {
+            "preset": "custom",
+            "codec": "hevc",
+            "bit_depth": 10,
+            "rate_mode": "crf",
+            "crf": int(quality),
+            "encoder_preference": "nvenc",
+            "audio_mode": "copy",
+            "faststart": True,
+        }
     if encoder == "libx265":
-        return ["-c:v", "libx265", "-crf", q, "-preset", "medium", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"]
+        return {
+            "preset": "custom",
+            "codec": "hevc",
+            "bit_depth": 10,
+            "rate_mode": "crf",
+            "crf": int(quality),
+            "encoder_preference": "cpu",
+            "audio_mode": "copy",
+            "faststart": True,
+        }
     raise ValueError(f"unknown encoder {encoder!r}; allowed: {list(ENCODERS)}")
+
+
+def build_encoder_args(encoder: str, quality: int) -> list[str]:
+    """Video encoder flags derived directly from nirmal.convert.encoder.resolve_convert_plan."""
+    settings_dict = _encoder_settings_dict(encoder, quality)
+    from nirmal.convert.encoder import resolve_convert_plan
+    from nirmal.core.models_v2 import ConvertSettings
+
+    plan = resolve_convert_plan(
+        ConvertSettings.model_validate(settings_dict),
+        available_encoders={encoder},
+        available_filters=set(),
+        container="mp4",
+    )
+    q = str(int(quality))
+    return [
+        "-c:v",
+        plan.encoder,
+        *plan.video_args,
+        quality_flag(encoder),
+        q,
+        "-pix_fmt",
+        plan.pixel_format,
+        "-tag:v",
+        plan.codec_tag,
+    ]
 
 
 def quality_flag(encoder: str) -> str:
@@ -1050,9 +1119,25 @@ def verify_encoder(
 
         output = run_dir / f"out_{encoder}_{resolution}.mp4"
         baseline_vram = _nvidia_smi_used_mb()
-        final_cmd = [ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-y", "-i", str(source),
-                     "-map", "0:v:0", "-map", "0:a:0", *build_encoder_args(encoder, best_q), *COLOR_OUTPUT_ARGS,
-                     "-c:a", "copy", "-movflags", "+faststart", str(output)]  # fmt: skip
+        settings_json = json.dumps(_encoder_settings_dict(encoder, best_q))
+        helper_code = (
+            "import json, sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(CORE_ROOT)!r}); "
+            "from nirmal.core.models_v2 import ConvertSettings; "
+            "from nirmal.convert.encoder import run_convert_encode; "
+            "cfg = ConvertSettings.model_validate(json.loads(sys.argv[1])); "
+            "run_convert_encode(Path(sys.argv[2]), Path(sys.argv[3]), cfg, "
+            "container='mp4', color_policy='preserve_source', workdir=Path(sys.argv[4]))"
+        )
+        final_cmd = [
+            sys.executable,
+            "-c",
+            helper_code,
+            settings_json,
+            str(source),
+            str(output),
+            str(run_dir),
+        ]
         run = _run_encode(final_cmd, log_path=run_dir / f"out_{encoder}_{resolution}.log", sample=True)
         if run["returncode"] != 0:
             raise HarnessError(f"final encode {encoder} exited {run['returncode']}: {run['log_tail']}")
@@ -1141,11 +1226,11 @@ def verify_encoder(
 
 
 def probe_convert_backend() -> dict[str, str]:
-    """The built-in equal-VMAF search is always the active backend in this worktree."""
+    """Report the active production converter backend."""
     module_file = CORE_ROOT / "nirmal" / "convert" / "encoder.py"
     return {
-        "backend": "builtin_equal_vmaf",
-        "nirmal_convert_encoder": "present_unwired" if module_file.exists() else "absent",
+        "backend": "nirmal_convert_encoder",
+        "nirmal_convert_encoder": "active" if module_file.exists() else "absent",
     }
 
 

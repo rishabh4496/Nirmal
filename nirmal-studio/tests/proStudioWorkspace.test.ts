@@ -740,10 +740,10 @@ describe('ProStudioWorkspace SSR markup', () => {
     assert.doesNotMatch(markup, /Delete profile Standalone/)
   })
 
-  it('renders exactly three mix-and-match switches, with all on for the full suite', async () => {
+  it('renders four mix-and-match switches (Demosaic, Upscale, Subtitles, Convert & Compress)', async () => {
     const fourX = { ...createDefaultUpscaleSettings(), scale: { kind: 'factor' as const, value: 4.0 as const } }
     const markup = await render(propsFor({ sources: [source], mode: 'restore_then_upscale_and_subtitle', upscaleSettings: fourX }))
-    assert.equal(markup.match(/role="switch"/g)?.length, 3)
+    assert.equal(markup.match(/role="switch"/g)?.length, 4)
     assert.equal(markup.match(/aria-checked="true"/g)?.length, 3)
     assert.match(markup, /aria-label="Demosaic strategy"/)
     assert.match(markup, /aria-label="Upscale scale"/)

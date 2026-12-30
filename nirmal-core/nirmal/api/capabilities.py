@@ -21,7 +21,7 @@ SUBTITLE_CHECKPOINTS = [
     "faster-whisper-large-v3-turbo",
 ]
 
-CONVERTER_ENCODERS = {"libsvtav1", "av1_nvenc", "hevc_nvenc", "libx265", "libx264"}
+CONVERTER_ENCODERS = {"libsvtav1", "av1_nvenc", "hevc_nvenc", "h264_nvenc", "libx265", "libx264"}
 CONVERTER_AUDIO_ENCODERS = {"libopus", "aac"}
 CONVERTER_FILTERS = {"libvmaf", "xpsnr", "deband", "nlmeans_vulkan"}
 
@@ -82,11 +82,15 @@ def _run(command: list[str], timeout: float = PROBE_TIMEOUT_SECONDS) -> subproce
     try:
         return subprocess.run(
             command,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
             shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -323,7 +327,9 @@ def probe_capabilities(runtime: Any | None = None, *, executor_bound: bool = Tru
                 if len(fields) >= 2 and len(fields[0]) == 3:
                     observed_filters.add(fields[1])
             ffmpeg_features["converter_filters"] = sorted(observed_filters & CONVERTER_FILTERS)
-        ffmpeg_features["converter_ready"] = bool(ffmpeg["available"] and ffprobe["available"])
+        ffmpeg_features["converter_ready"] = bool(
+            ffmpeg["available"] and ffprobe["available"] and ffmpeg_features["converter_encoders"]
+        )
         ffmpeg_features["verified"] = bool(hwaccels and hwaccels.returncode == 0 and encoders and encoders.returncode == 0)
 
     return {

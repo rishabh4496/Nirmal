@@ -159,6 +159,7 @@ def _media_metadata(path: Path) -> dict[str, Any]:
                 "codec": getattr(context, "name", None),
                 "has_audio": bool(container.streams.audio),
                 "pixel_format": pixel_format,
+                "size_bytes": path.stat().st_size,
             }
     except _PreviewFault:
         raise
@@ -610,13 +611,18 @@ def _render_frame(
             ) from exc
         try:
             with tempfile.TemporaryDirectory(prefix="nirmal-convert-preview-") as workdir:
-                converted, estimate = preview_convert_frame(
+                payload = preview_convert_frame(
                     path,
                     selected_index,
                     convert_settings,
                     workdir=Path(workdir),
                 )
-            image_data_url = _png_data_url(converted)
+            if not isinstance(payload, dict):
+                raise RuntimeError("Conversion preview returned an unexpected payload.")
+            png_bytes = payload.get("png_bytes")
+            if not isinstance(png_bytes, (bytes, bytearray)) or not png_bytes:
+                raise RuntimeError("Conversion preview returned empty PNG bytes.")
+            image_data_url = "data:image/png;base64," + base64.b64encode(bytes(png_bytes)).decode("ascii")
             estimate_fields = (
                 "estimated_bytes",
                 "estimated_ratio",
@@ -624,15 +630,9 @@ def _render_frame(
                 "estimated_xpsnr",
                 "chosen_crf",
                 "encoder",
+                "vmaf_floor_warning",
             )
-            convert_estimate = {
-                field: (
-                    estimate.get(field)
-                    if isinstance(estimate, dict)
-                    else getattr(estimate, field, None)
-                )
-                for field in estimate_fields
-            }
+            convert_estimate = {field: payload.get(field) for field in estimate_fields}
             result.update(
                 rendered_data_url=image_data_url,
                 image_data_url=image_data_url,

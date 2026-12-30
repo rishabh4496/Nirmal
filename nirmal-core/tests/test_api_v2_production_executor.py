@@ -152,6 +152,8 @@ def test_executor_accepts_complete_snapshots_for_all_seven_modes(tmp_path: Path)
             if mode in SUBTITLE_MODES:
                 request["subtitle"] = {"checkpoint": "faster-whisper-small", "device": "cpu"}
                 request["subtitle_action"] = "generate"
+            if mode in {"convert_only", "convert_and_subtitle"}:
+                request["convert"] = {"preset": "cinema_projector", "codec": "av1", "bit_depth": 10}
             await executor.submit(
                 str(uuid.uuid4()),
                 {"request": request, "output_path": str(tmp_path / f"{mode}.mkv")},

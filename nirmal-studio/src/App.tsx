@@ -16,6 +16,7 @@ import {
   mergeJobSnapshotIntoBatch,
 } from './components/upscale/v2QueueState'
 import {
+  createDefaultConvertSettings,
   createDefaultOutputSettings,
   createDefaultSubtitleWorkflowSettings,
   createDefaultUpscaleSettings,
@@ -30,6 +31,7 @@ import {
 } from './components/upscale/subtitleWorkflow'
 import type {
   BatchSummaryView,
+  ConvertSettings,
   DraftSourceItem,
   OutputSettings,
   StreamStatusView,
@@ -268,6 +270,8 @@ export default function App({
   }))
   const [subtitleWorkflow, setSubtitleWorkflow] = useState<SubtitleWorkflowSettings>(createDefaultSubtitleWorkflowSettings)
   const [outputSettings, setOutputSettings] = useState<OutputSettings>(createDefaultOutputSettings)
+  const [convertEnabled, setConvertEnabled] = useState(false)
+  const [convertSettings, setConvertSettings] = useState<ConvertSettings>(createDefaultConvertSettings)
   const [draftSources, setDraftSources] = useState<DraftSourceItem[]>([])
   const draftSourcesRef = useRef<DraftSourceItem[]>([])
   useEffect(() => {
@@ -736,14 +740,48 @@ export default function App({
       restorationSettings,
       subtitleWorkflow,
       outputSettings,
+      convertSettings,
     })
     setUpscaleMode(next.mode)
     setUpscaleSettings(next.upscaleSettings)
     setRestorationSettings(next.restorationSettings)
     setSubtitleWorkflow(next.subtitleWorkflow)
     setOutputSettings(next.outputSettings)
+    const enableConvert = Boolean(profile.stages.convert || next.mode === 'convert_only' || next.mode === 'convert_and_subtitle')
+    setConvertEnabled(enableConvert)
+    if (next.convertSettings) {
+      setConvertSettings(next.convertSettings)
+    }
     setUpscaleIntakeMessage(`Applied profile "${profile.name}".`)
-  }, [outputSettings, restorationSettings, subtitleWorkflow, upscaleMode, upscaleSettings])
+  }, [convertSettings, outputSettings, restorationSettings, subtitleWorkflow, upscaleMode, upscaleSettings])
+
+  const handleSendToConverter = useCallback((validatedOutputPath: string) => {
+    const trimmed = validatedOutputPath.trim()
+    if (
+      trimmed.length === 0
+      || trimmed.includes('\0')
+      || trimmed.startsWith('\\\\')
+      || trimmed.startsWith('//')
+      || trimmed.split(/[\\/]/).some((segment) => segment === '..')
+    ) {
+      setUpscaleIntakeMessage('Cannot load that output path into Convert & Compress.')
+      return
+    }
+    const id = `upscale-source-${++nextSourceId.current}`
+    setDraftSources([{
+      id,
+      kind: 'file',
+      path: trimmed,
+      localCheck: { status: 'exists', message: 'Completed job output loaded for conversion.' },
+    }])
+    setUpscaleSubmitError(null)
+    setUpscaleActionError(null)
+    setConvertEnabled(true)
+    setUpscaleMode('convert_only')
+    setOutputSettings((current) => ({ ...current, color_policy: 'preserve_source' }))
+    setActiveTab('overview')
+    setUpscaleIntakeMessage(`Loaded ${extractBaseName(trimmed) || trimmed} into Convert & Compress.`)
+  }, [])
 
   async function addUpscaleFiles(preferOverwriteScan = false) {
     const result = await pickUpscaleFiles('Add video files')
@@ -812,12 +850,15 @@ export default function App({
     setUpscaleSubmitError(null)
     setUpscaleActionError(null)
     void unloadPreviewModels(connection)
+    const includeConvert = upscaleMode !== 'subtitle_only'
+      && (convertEnabled || upscaleMode === 'convert_only' || upscaleMode === 'convert_and_subtitle')
     const draftPayload = buildModeRequestDraft({
       mode: upscaleMode,
       upscale: upscaleSettings,
       subtitleWorkflow,
       output: outputSettings,
       restorationSettings,
+      convertSettings: includeConvert ? convertSettings : null,
     })
     try {
       if (kind === 'batch') {
@@ -829,6 +870,7 @@ export default function App({
           restoration_settings: draftPayload.restoration_settings,
           upscale: draftPayload.upscale,
           subtitle: draftPayload.subtitle,
+          ...(draftPayload.convert ? { convert: draftPayload.convert } : {}),
           output: draftPayload.output,
         })
         if (!result.ok) {
@@ -863,6 +905,7 @@ export default function App({
         restoration_settings: draftPayload.restoration_settings,
         upscale: draftPayload.upscale,
         subtitle: draftPayload.subtitle,
+        ...(draftPayload.convert ? { convert: draftPayload.convert } : {}),
         output: draftPayload.output,
       })
       if (!result.ok) {
@@ -1258,6 +1301,11 @@ export default function App({
                         restorationSettings={restorationSettings}
                         subtitleWorkflow={subtitleWorkflow}
                         outputSettings={outputSettings}
+                        convertEnabled={convertEnabled || upscaleMode === 'convert_only' || upscaleMode === 'convert_and_subtitle'}
+                        convertSettings={convertSettings}
+                        availableVideoEncoders={capabilitiesProbe.state === 'loaded'
+                          ? capabilitiesProbe.value.media_tools.ffmpeg_features.video_encoders
+                          : null}
                         connection={connection}
                         canSubmit={canSubmitFromWorkflow}
                         submitBlocker={workflowSubmitBlocker}
@@ -1272,6 +1320,8 @@ export default function App({
                         onRestorationSettingsChange={setRestorationSettings}
                         onSubtitleWorkflowChange={setSubtitleWorkflow}
                         onOutputSettingsChange={setOutputSettings}
+                        onConvertToggle={setConvertEnabled}
+                        onConvertSettingsChange={setConvertSettings}
                         onBrowseOutputRoot={() => void browseOutputDirectory('output_root')}
                         onStartSingle={() => void submitUpscale('single')}
                         onSubmitBatch={() => void submitUpscale('batch')}
@@ -1571,7 +1621,12 @@ export default function App({
                                 && capabilitiesProbe.value.pipeline?.available === true
                                 && healthProbe.kind === 'valid'
                                 && healthProbe.processingWorkersReady === true}
-                              onModeChange={setUpscaleMode}
+                              onModeChange={(nextMode) => {
+                                setUpscaleMode(nextMode)
+                                if (nextMode === 'subtitle_only') {
+                                  setConvertEnabled(false)
+                                }
+                              }}
                               onSettingsChange={setUpscaleSettings}
                               onRestorationSettingsChange={setRestorationSettings}
                             />
@@ -1595,6 +1650,9 @@ export default function App({
                               output={outputSettings}
                               onApply={(template) => {
                                 setUpscaleMode(template.mode)
+                                setConvertEnabled(
+                                  template.mode === 'convert_only' || template.mode === 'convert_and_subtitle',
+                                )
                                 setUpscaleSettings(template.upscale)
                                 if (template.restorationSettings) {
                                   setRestorationSettings(template.restorationSettings)
@@ -1696,6 +1754,7 @@ export default function App({
                           onResumeItem={apiV2Client ? (jobId) => void controlJob(jobId, 'resume') : undefined}
                           onStopItem={apiV2Client ? (jobId) => void controlJob(jobId, 'stop') : undefined}
                           onOpenOutputFile={onOpenOutputFile}
+                          onSendToConverter={handleSendToConverter}
                         />
                       </Suspense>
                     </motion.div>

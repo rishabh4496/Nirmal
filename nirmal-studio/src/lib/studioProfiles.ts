@@ -401,7 +401,10 @@ export function buildProfileFromDraft(input: BuildProfileInput): StudioProfile {
     description: input.description ?? 'Saved from Pro Studio',
     builtin: false,
     createdAt: input.createdAt,
-    stages: togglesFromMode(draft.mode),
+    stages: {
+      ...togglesFromMode(draft.mode),
+      ...(draft.convertSettings ? { convert: true } : {}),
+    },
     restorationModelId,
     rescueMode: draft.restorationSettings.rescue_mode,
     sensitivity: draft.restorationSettings.sensitivity,

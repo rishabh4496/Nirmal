@@ -374,13 +374,15 @@ def test_convert_preview_delegates_and_returns_png_and_estimate(api, generated_v
             workdir=workdir,
             workdir_exists=workdir.is_dir(),
         )
-        return np.full((4, 6, 3), 127, dtype=np.uint8), {
+        return {
+            "png_bytes": b"\x89PNG\r\n\x1a\nfake-png-payload",
             "estimated_bytes": 1200,
             "estimated_ratio": 2.5,
             "estimated_vmaf": 96.1,
             "estimated_xpsnr": 42.5,
             "chosen_crf": 24,
             "encoder": "libsvtav1",
+            "vmaf_floor_warning": False,
         }
 
     convert_package = ModuleType("nirmal.convert")
@@ -409,11 +411,43 @@ def test_convert_preview_delegates_and_returns_png_and_estimate(api, generated_v
         "estimated_xpsnr": 42.5,
         "chosen_crf": 24,
         "encoder": "libsvtav1",
+        "vmaf_floor_warning": False,
     }
     assert captured["source_path"] == generated_videos["mp4"].resolve()
     assert captured["frame_index"] == 2
     assert captured["settings"].codec == "av1"
     assert captured["workdir_exists"] is True
+
+
+def test_convert_preview_real_end_to_end_route(api, generated_videos) -> None:
+    """Hit /api/v1/preview/frame with the real nirmal.convert.encoder (no mocks)."""
+    response = api.post(
+        "/api/v1/preview/frame",
+        headers=_auth(),
+        json={
+            "path": str(generated_videos["mp4"]),
+            "frame_index": 2,
+            "render_mode": "convert",
+            "convert_settings": {
+                "preset": "custom",
+                "codec": "h264",
+                "bit_depth": 8,
+                "rate_mode": "crf",
+                "crf": 24,
+                "encoder_preference": "cpu",
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["render_available"] is True
+    assert body["rendered_data_url"].startswith("data:image/png;base64,")
+    assert body["image_data_url"] == body["rendered_data_url"]
+    est = body["convert_estimate"]
+    assert est["encoder"] == "libx264"
+    assert est["estimated_bytes"] > 0
+    assert est["estimated_ratio"] > 0
+    assert isinstance(est["vmaf_floor_warning"], bool)
 
 
 def test_convert_preview_returns_typed_503_when_engine_is_missing(api, generated_videos, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -75,6 +75,8 @@ export type BatchQueuePanelProps = {
   onStopItem?: (jobId: string) => void;
   /** Optional desktop file opener; called only after lexical + non-following shell validation passes. */
   onOpenOutputFile?: (validatedPath: string) => void | Promise<void>;
+  /** Optional 1-click route to load a completed output into Convert & Compress. */
+  onSendToConverter?: (validatedPath: string) => void;
 };
 
 function isKnownItemState(state: string): state is BatchItemState {
@@ -381,6 +383,7 @@ function ItemCard({
   onResumeItem,
   onStopItem,
   onOpenOutputFile,
+  onSendToConverter,
 }: {
   item: BatchItemView;
   busy: boolean;
@@ -389,6 +392,7 @@ function ItemCard({
   onResumeItem?: (jobId: string) => void;
   onStopItem?: (jobId: string) => void;
   onOpenOutputFile?: (validatedPath: string) => void | Promise<void>;
+  onSendToConverter?: (validatedPath: string) => void;
 }) {
   const label = fileNameFromPath(item.input);
   const stateKnown = isKnownItemState(item.state);
@@ -562,6 +566,16 @@ function ItemCard({
             lexicalReason={finalOutputValidation.valid ? undefined : finalOutputValidation.reason}
             onOpenOutputFile={onOpenOutputFile}
           />
+          {onSendToConverter && finalOutputValidation.valid && (
+            <button
+              type="button"
+              className="nirmal-upscale-button nirmal-upscale-button-small nirmal-upscale-button-secondary"
+              onClick={() => onSendToConverter(finalOutputValidation.normalizedPath)}
+              aria-label={`Send ${label} output to Converter`}
+            >
+              Send to Converter
+            </button>
+          )}
         </div>
       )}
 
@@ -754,6 +768,7 @@ export function BatchQueuePanel({
   onResumeItem,
   onStopItem,
   onOpenOutputFile,
+  onSendToConverter,
 }: BatchQueuePanelProps) {
   const [manualPath, setManualPath] = useState('');
   const [manualKind, setManualKind] = useState<'file' | 'directory'>('file');
@@ -1057,6 +1072,7 @@ export function BatchQueuePanel({
                       onResumeItem={onResumeItem}
                       onStopItem={onStopItem}
                       onOpenOutputFile={onOpenOutputFile}
+                      onSendToConverter={onSendToConverter}
                     />
                   );
                 })

@@ -66,6 +66,7 @@ class ConvertOutcome:
     output_path: Path
     encoder: str
     codec: str
+    bit_depth: int
     output_bytes: int
     duration_seconds: float
     chosen_crf: int
@@ -229,6 +230,7 @@ def build_filter_chain(
     pixel_format: str | None = None,
     available_filters: set[str] | None = None,
     vulkan_available: bool = False,
+    color_params: dict[str, str | None] | None = None,
 ) -> str:
     """Build a deterministic filter chain with the working pixel depth at its head."""
     filters = available_filters
@@ -243,6 +245,8 @@ def build_filter_chain(
         if filters is not None and "hqdn3d" not in filters:
             raise ValueError("The requested hqdn3d filter is unavailable in this FFmpeg build.")
     elif settings.denoise == "vulkan_nlmeans":
+        # Vulkan nlmeans requires an explicit hwupload/hwdownload graph; keep the safe CPU
+        # nlmeans filter unless a caller explicitly opts into a pre-verified Vulkan pipeline.
         if vulkan_available and filters is not None and "nlmeans_vulkan" in filters:
             requested.append("nlmeans_vulkan=s=1.2:p=5:r=9")
         else:
@@ -254,6 +258,20 @@ def build_filter_chain(
         if filters is not None and "cas" not in filters:
             raise ValueError("The requested CAS sharpen filter is unavailable in this FFmpeg build.")
     chain.extend(requested)
+    if color_params and (filters is None or "setparams" in filters):
+        setparams_parts: list[str] = []
+        mapping = (
+            ("color_primaries", "color_primaries"),
+            ("color_transfer", "color_trc"),
+            ("color_space", "colorspace"),
+            ("color_range", "range"),
+        )
+        for source_key, filter_key in mapping:
+            val = color_params.get(source_key)
+            if isinstance(val, str) and val:
+                setparams_parts.append(f"{filter_key}={val}")
+        if setparams_parts:
+            chain.append("setparams=" + ":".join(setparams_parts))
     output_format = pixel_format or ("yuv420p10le" if settings.bit_depth == 10 else "yuv420p")
     if output_format != chain[0].removeprefix("format="):
         chain.append(f"format={output_format}")
@@ -307,14 +325,18 @@ def resolve_convert_plan(
     else:
         nvenc_name = {"av1": "av1_nvenc", "hevc": "hevc_nvenc", "h264": "h264_nvenc"}[codec]
         cpu_name = {"av1": "libsvtav1", "hevc": "libx265", "h264": "libx264"}[codec]
-        if settings.encoder_preference == "nvenc":
+        if settings.encoder_preference == "cpu":
+            preferred_encoder = cpu_name
+        elif settings.encoder_preference == "nvenc":
+            preferred_encoder = nvenc_name
+        elif nvenc_name in available_encoders:
             preferred_encoder = nvenc_name
         else:
             preferred_encoder = cpu_name
         profile = "main10" if codec == "hevc" and bit_depth == 10 else None
 
     if preferred_encoder not in available_encoders:
-        if preset == "rtx_turbo_gpu" and settings.encoder_preference != "nvenc":
+        if preset in {"rtx_turbo_gpu", "custom"} and settings.encoder_preference != "nvenc":
             fallback = {"av1": "libsvtav1", "hevc": "libx265", "h264": "libx264"}[codec]
             if fallback in available_encoders:
                 preferred_encoder = fallback
@@ -337,12 +359,12 @@ def resolve_convert_plan(
     if preferred_encoder == "libsvtav1":
         video_args = ["-preset", "5" if preset in {"cinema_projector", "max_compress_5x"} else "8"]
         svt_params = ["tune=0", "enable-variance-boost=1"]
-        if preset == "max_compress_5x" and settings.film_grain > 0:
+        if settings.film_grain > 0:
             svt_params.append(f"film-grain={settings.film_grain}")
         video_args += ["-svtav1-params", ":".join(svt_params)]
     elif preferred_encoder == "libx265":
         video_args = ["-preset", "medium", "-x265-params", "aq-mode=3:sao=0:deblock=-1,-1"]
-    elif preferred_encoder in {"av1_nvenc", "hevc_nvenc", "h264_nvenc"}:
+    elif preferred_encoder in {"av1_nvenc", "hevc_nvenc"}:
         video_args = [
             "-preset",
             "p7",
@@ -363,6 +385,25 @@ def resolve_convert_plan(
             "-b_ref_mode",
             "middle",
         ]
+    elif preferred_encoder == "h264_nvenc":
+        video_args = [
+            "-preset",
+            "p7",
+            "-tune",
+            "hq",
+            "-rc",
+            "vbr",
+            "-b:v",
+            "0",
+            "-multipass",
+            "fullres",
+            "-spatial-aq",
+            "1",
+            "-temporal-aq",
+            "1",
+            "-rc-lookahead",
+            "32",
+        ]
     else:
         video_args = ["-preset", "medium"]
     if profile:
@@ -379,7 +420,10 @@ def resolve_convert_plan(
             raise ValueError("The requested libopus audio encoder is unavailable.")
         audio_args = ("-c:a", "libopus", "-b:a", "128k")
 
-    mux_args = ("-tag:v", codec_tag) + (("-movflags", "+faststart") if settings.faststart and container == "mp4" else ())
+    mux_args = (
+        (("-tag:v", codec_tag) if container == "mp4" else ())
+        + (("-movflags", "+faststart") if settings.faststart and container == "mp4" else ())
+    )
     filter_chain = build_filter_chain(settings.model_copy(update={"bit_depth": bit_depth}), pixel_format=pixel_format, available_filters=available_filters)
     return ResolvedConvertPlan(
         encoder=preferred_encoder,
@@ -616,7 +660,7 @@ def _measure_quality(
                     "-i",
                     str(reference_path),
                     "-filter_complex",
-                    f"[0:v:0][1:v:0]{filter_name}"
+                    f"[0:v:0]setpts=PTS-STARTPTS[d];[1:v:0]setpts=PTS-STARTPTS[r];[d][r]{filter_name}"
                     + ("=n_threads=2" if filter_name == "libvmaf" else ""),
                     "-f",
                     "null",
@@ -624,6 +668,8 @@ def _measure_quality(
                 ],
                 cancel_check=cancel_check,
             )
+        except ConversionCancelled:
+            raise
         except ConvertExecutionError:
             if name == "vmaf":
                 continue
@@ -728,9 +774,7 @@ def search_optimal_crf(
         if chosen not in results:
             evaluate(chosen)
         predicted, estimated_vmaf, estimated_xpsnr, metric = results[chosen]
-        floor_warning = plan.rate_mode == "target_size" and (
-            estimated_vmaf is None or estimated_vmaf < settings.min_vmaf_floor
-        )
+        floor_warning = estimated_vmaf is None or estimated_vmaf < settings.min_vmaf_floor
         return SampleSearchResult(
             chosen_crf=chosen,
             predicted_bytes=predicted,
@@ -751,6 +795,40 @@ def _decode_verify(path: Path, *, cancel_check: Callable[[], bool] | None = None
     )
 
 
+def _color_params_for_policy(source: _MediaProbe, color_policy: str) -> dict[str, str | None]:
+    if color_policy == "preserve_source":
+        return dict(source.color)
+    return {
+        "color_primaries": "bt709",
+        "color_transfer": "bt709",
+        "color_space": "bt709",
+        "color_range": "tv",
+    }
+
+
+def _video_args_with_color(plan: ResolvedConvertPlan, color_params: dict[str, str | None]) -> list[str]:
+    args = list(plan.video_args)
+    if plan.encoder != "libx265":
+        return args
+    x265_extra: list[str] = []
+    if color_params.get("color_primaries"):
+        x265_extra.append(f"colorprim={color_params['color_primaries']}")
+    if color_params.get("color_transfer"):
+        x265_extra.append(f"transfer={color_params['color_transfer']}")
+    if color_params.get("color_space"):
+        x265_extra.append(f"colormatrix={color_params['color_space']}")
+    if color_params.get("color_range") in {"tv", "pc"}:
+        x265_extra.append("range=" + ("limited" if color_params["color_range"] == "tv" else "full"))
+    if not x265_extra:
+        return args
+    if "-x265-params" in args:
+        idx = args.index("-x265-params") + 1
+        args[idx] = args[idx] + ":" + ":".join(x265_extra)
+    else:
+        args += ["-x265-params", ":".join(x265_extra)]
+    return args
+
+
 def run_convert_encode(
     source_path: Path,
     output_path: Path,
@@ -768,12 +846,72 @@ def run_convert_encode(
     if container not in {"mp4", "mkv"}:
         raise ValueError("Conversion output must use an MP4 or MKV container.")
     workdir.mkdir(parents=True, exist_ok=True)
+    encoders = _available_encoders()
     filters = _available_filters()
-    plan = resolve_convert_plan(settings, available_encoders=_available_encoders(), available_filters=filters, container=container)
+    plan = resolve_convert_plan(settings, available_encoders=encoders, available_filters=filters, container=container)
     source = _probe(source_path, cancel_check=cancel_check)
     if color_policy == "preserve_source" and _pixel_bit_depth(source.pixel_format) >= 10 and plan.bit_depth < 10:
         raise ValueError("preserve_source requires a 10-bit output for a 10-bit source.")
 
+    try:
+        return _execute_convert_encode(
+            source_path=source_path,
+            output_path=output_path,
+            settings=settings,
+            plan=plan,
+            source=source,
+            container=container,
+            color_policy=color_policy,
+            filters=filters,
+            cancel_check=cancel_check,
+            progress_callback=progress_callback,
+            workdir=workdir,
+        )
+    except ConversionCancelled:
+        with contextlib.suppress(OSError):
+            output_path.unlink(missing_ok=True)
+        raise
+    except ConvertExecutionError:
+        with contextlib.suppress(OSError):
+            output_path.unlink(missing_ok=True)
+        if plan.encoder.endswith("_nvenc") and settings.encoder_preference == "auto":
+            cpu_settings = settings.model_copy(update={"encoder_preference": "cpu"})
+            cpu_plan = resolve_convert_plan(
+                cpu_settings,
+                available_encoders=encoders,
+                available_filters=filters,
+                container=container,
+            )
+            return _execute_convert_encode(
+                source_path=source_path,
+                output_path=output_path,
+                settings=cpu_settings,
+                plan=cpu_plan,
+                source=source,
+                container=container,
+                color_policy=color_policy,
+                filters=filters,
+                cancel_check=cancel_check,
+                progress_callback=progress_callback,
+                workdir=workdir,
+            )
+        raise
+
+
+def _execute_convert_encode(
+    *,
+    source_path: Path,
+    output_path: Path,
+    settings: ConvertSettings,
+    plan: ResolvedConvertPlan,
+    source: _MediaProbe,
+    container: str,
+    color_policy: str,
+    filters: set[str],
+    cancel_check: Callable[[], bool] | None,
+    progress_callback: Callable[[dict[str, Any]], None] | None,
+    workdir: Path,
+) -> ConvertOutcome:
     sample: SampleSearchResult | None = None
     quality = min(settings.crf, _quality_parameter_max(plan)) if plan.rate_mode == "crf" and settings.crf is not None else None
     if plan.rate_mode != "crf":
@@ -788,6 +926,15 @@ def run_convert_encode(
         quality = sample.chosen_crf
     if quality is None:
         raise ValueError("A conversion CRF/CQ value could not be resolved.")
+
+    color_params = _color_params_for_policy(source, color_policy)
+    filter_chain = build_filter_chain(
+        settings.model_copy(update={"bit_depth": plan.bit_depth}),
+        pixel_format=plan.pixel_format,
+        available_filters=filters,
+        color_params=color_params,
+    )
+    video_args = _video_args_with_color(plan, color_params)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     command = [
@@ -807,14 +954,14 @@ def run_convert_encode(
         "-map",
         "0:a?",
         "-vf",
-        plan.filter_chain,
+        filter_chain,
         "-fps_mode",
         "passthrough",
         "-c:v",
         plan.encoder,
         "-pix_fmt",
         plan.pixel_format,
-        *plan.video_args,
+        *video_args,
         *_quality_args(plan.encoder, quality),
         *plan.audio_args,
         *plan.mux_args,
@@ -826,30 +973,43 @@ def run_convert_encode(
     else:
         command += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
     command += ["-f", "matroska" if container == "mkv" else "mp4", str(output_path)]
-    _run_command(
-        command,
-        cancel_check=cancel_check,
-        progress_callback=progress_callback,
-        duration_seconds=source.duration,
-    )
-    if not output_path.is_file() or output_path.stat().st_size <= 0:
-        raise ConvertExecutionError("FFmpeg produced no output file.")
-    _decode_verify(output_path, cancel_check=cancel_check)
-    faststart_verified = check_mp4_faststart(output_path) if container == "mp4" else True
-    if container == "mp4" and settings.faststart and not faststart_verified:
-        raise ConvertExecutionError("The MP4 moov atom does not precede mdat.")
+    try:
+        _run_command(
+            command,
+            cancel_check=cancel_check,
+            progress_callback=progress_callback,
+            duration_seconds=source.duration,
+        )
+        if not output_path.is_file() or output_path.stat().st_size <= 0:
+            raise ConvertExecutionError("FFmpeg produced no output file.")
+        _decode_verify(output_path, cancel_check=cancel_check)
+        faststart_verified = check_mp4_faststart(output_path) if container == "mp4" else True
+        if container == "mp4" and settings.faststart and not faststart_verified:
+            raise ConvertExecutionError("The MP4 moov atom does not precede mdat.")
 
-    measured_vmaf = measured_xpsnr = None
-    quality_metric = sample.quality_metric if sample else None
-    if sample is not None:
-        measured_vmaf, measured_xpsnr = _measure_quality(output_path, source_path, filters, cancel_check=cancel_check)
-    estimated_bytes = sample.predicted_bytes if sample else output_path.stat().st_size
-    estimated_ratio = sample.predicted_ratio if sample else source.size_bytes / max(1, output_path.stat().st_size)
+        measured_vmaf = measured_xpsnr = None
+        quality_metric = sample.quality_metric if sample else None
+        if sample is not None:
+            measured_vmaf, measured_xpsnr = _measure_quality(output_path, source_path, filters, cancel_check=cancel_check)
+    except Exception:
+        with contextlib.suppress(OSError):
+            output_path.unlink(missing_ok=True)
+        raise
+
+    output_bytes = output_path.stat().st_size
+    estimated_bytes = sample.predicted_bytes if sample else output_bytes
+    estimated_ratio = sample.predicted_ratio if sample else source.size_bytes / max(1, output_bytes)
+    effective_vmaf = measured_vmaf if measured_vmaf is not None else (sample.estimated_vmaf if sample else None)
+    vmaf_floor_warning = bool(
+        (sample.vmaf_floor_warning if sample else False)
+        or (effective_vmaf is not None and effective_vmaf < settings.min_vmaf_floor)
+    )
     return ConvertOutcome(
         output_path=output_path,
         encoder=plan.encoder,
         codec=plan.codec,
-        output_bytes=output_path.stat().st_size,
+        bit_depth=plan.bit_depth,
+        output_bytes=output_bytes,
         duration_seconds=source.duration,
         chosen_crf=int(quality),
         estimated_bytes=estimated_bytes,
@@ -859,12 +1019,14 @@ def run_convert_encode(
         measured_vmaf=measured_vmaf,
         measured_xpsnr=measured_xpsnr,
         quality_metric=quality_metric,
-        vmaf_floor_warning=sample.vmaf_floor_warning if sample else False,
+        vmaf_floor_warning=vmaf_floor_warning,
         faststart_verified=faststart_verified,
     )
 
 
 def _pixel_bit_depth(pixel_format: str) -> int:
+    if re.search(r"(?:p0?16(?:le|be)?|(?:yuv|gbr)\d+p16(?:le|be)?|gray16(?:le|be)?|rgb48(?:le|be)?|rgba64(?:le|be)?)$", pixel_format):
+        return 16
     if re.search(r"(?:p0?12(?:le|be)?|(?:yuv|gbr)\d+p12(?:le|be)?|gray12(?:le|be)?)$", pixel_format):
         return 12
     if re.search(r"(?:p0?10(?:le|be)?|(?:yuv|gbr)\d+p10(?:le|be)?|gray10(?:le|be)?)$", pixel_format):
@@ -1002,14 +1164,21 @@ def preview_convert_frame(
         sampled_seconds = max(0.1, timestamps[last] - timestamps[first] + 1 / max(1.0, len(timestamps) / source.duration))
         estimated_bytes = sample.predicted_bytes if sample else _predict_size(source, [encoded], ((0.0, sampled_seconds),), settings)
         estimated_ratio = sample.predicted_ratio if sample else source.size_bytes / estimated_bytes
+        estimated_vmaf = sample.estimated_vmaf if sample and sample.estimated_vmaf is not None else measured_vmaf
+        estimated_xpsnr = sample.estimated_xpsnr if sample and sample.estimated_xpsnr is not None else measured_xpsnr
+        vmaf_floor_warning = bool(
+            (sample.vmaf_floor_warning if sample else False)
+            or (estimated_vmaf is None or estimated_vmaf < settings.min_vmaf_floor)
+        )
         return {
             "png_bytes": png,
             "estimated_bytes": estimated_bytes,
             "estimated_ratio": estimated_ratio,
-            "estimated_vmaf": sample.estimated_vmaf if sample and sample.estimated_vmaf is not None else measured_vmaf,
-            "estimated_xpsnr": sample.estimated_xpsnr if sample and sample.estimated_xpsnr is not None else measured_xpsnr,
+            "estimated_vmaf": estimated_vmaf,
+            "estimated_xpsnr": estimated_xpsnr,
             "chosen_crf": int(chosen),
             "encoder": plan.encoder,
+            "vmaf_floor_warning": vmaf_floor_warning,
         }
 
 

@@ -1048,7 +1048,11 @@ class ProductionV2Executor:
         elif mode in CONVERT_MODES:
             if not isinstance(request.get("convert"), dict):
                 raise V2WorkerUnavailable("The frozen conversion settings are unavailable.")
-            if mode == "convert_and_subtitle" and not isinstance(request.get("subtitle"), dict):
+            if (
+                mode == "convert_and_subtitle"
+                and request.get("subtitle_action") != "preserve_existing"
+                and not isinstance(request.get("subtitle"), dict)
+            ):
                 raise V2WorkerUnavailable("The frozen subtitle selection is unavailable.")
         else:
             raise V2WorkerUnavailable("Unsupported v2 job mode.")
@@ -1479,10 +1483,30 @@ class ProductionV2Executor:
                 if ctx.control.stop_requested():
                     raise _StopRequested() from None
                 raise _ExecutionError("convert_cancelled", "The conversion process ended unexpectedly.", stage="assemble") from None
+            input_bytes = ctx.source.stat().st_size if ctx.source.is_file() else None
+            actual_ratio = (
+                round(input_bytes / max(1, convert_outcome.output_bytes), 4)
+                if input_bytes is not None
+                else round(convert_outcome.estimated_ratio, 4)
+            )
+            vmaf_score = (
+                convert_outcome.measured_vmaf
+                if convert_outcome.measured_vmaf is not None
+                else convert_outcome.estimated_vmaf
+            )
+            xpsnr_score = (
+                convert_outcome.measured_xpsnr
+                if convert_outcome.measured_xpsnr is not None
+                else convert_outcome.estimated_xpsnr
+            )
             ctx.metrics["convert"] = {
                 "encoder": convert_outcome.encoder,
+                "encoder_used": convert_outcome.encoder,
                 "codec": convert_outcome.codec,
+                "bit_depth": convert_outcome.bit_depth,
+                "input_bytes": input_bytes,
                 "output_bytes": convert_outcome.output_bytes,
+                "compression_ratio": actual_ratio,
                 "duration_seconds": round(convert_outcome.duration_seconds, 6),
                 "chosen_crf": convert_outcome.chosen_crf,
                 "estimated_bytes": convert_outcome.estimated_bytes,
@@ -1491,10 +1515,13 @@ class ProductionV2Executor:
                 "estimated_xpsnr": convert_outcome.estimated_xpsnr,
                 "measured_vmaf": convert_outcome.measured_vmaf,
                 "measured_xpsnr": convert_outcome.measured_xpsnr,
+                "vmaf_score": vmaf_score,
+                "xpsnr": xpsnr_score,
                 "quality_metric": convert_outcome.quality_metric,
                 "vmaf_floor_warning": convert_outcome.vmaf_floor_warning,
                 "faststart_verified": convert_outcome.faststart_verified,
             }
+            smart_splice_details = None
             video_destination = conversion_destination
         subtitle_result: dict[str, Any] | None = None
         sidecar_candidate: Path | None = None
@@ -2655,7 +2682,7 @@ class ProductionV2Executor:
         check("audio_stream_count", output_info.audio_stream_count == source_info.audio_stream_count, output_info.audio_stream_count, source_info.audio_stream_count)
         if source_info.audio_stream_count:
             convert_settings = getattr(ctx, "request", {}).get("convert")
-            audio_transcoded = isinstance(convert_settings, dict) and convert_settings.get("audio_mode", "copy") != "copy"
+            audio_transcoded = isinstance(convert_settings, dict) and convert_settings.get("audio_mode", "aac_192k") != "copy"
             payload_match = len(source_audio) == len(output_audio) and all(
                 left[:2] == right[:2] for left, right in zip(source_audio, output_audio)
             )

@@ -16,6 +16,8 @@ import type { RestorationSettingsSubset } from '../lib/upscaleApiV2'
 import {
   PRESET_FAMILY_MAP,
   SPLICE_MODES,
+  createDefaultConvertSettings,
+  type ConvertSettings,
   type DraftSourceItem,
   type OutputSettings,
   type SpliceMode,
@@ -25,6 +27,7 @@ import {
 } from './upscale/types'
 import { extractBaseName, extractVideoExtension } from './MediaDropzone'
 import {
+  BUILTIN_CONVERT_PROFILES,
   BUILTIN_STUDIO_PROFILES,
   OUTPUT_CODECS,
   OUTPUT_CONTAINERS,
@@ -39,6 +42,7 @@ import {
   createStudioProfileId,
   deleteCustomProfile,
   loadCustomProfiles,
+  resolveModeFromToggles,
   saveCustomProfile,
   togglesFromMode,
   toggleStageInMode,
@@ -48,10 +52,12 @@ import {
 import {
   probeVideoPreview,
   renderPreviewFrame,
+  type PreviewConvertEstimate,
   type PreviewDemosaicParams,
   type PreviewUpscaleParams,
   type PreviewVideoInfo,
 } from '../lib/previewClient'
+import { ConvertStageCard, formatBytes } from './ConvertStageCard'
 import { MosaicSpanTrack } from './MosaicSpanTrack'
 
 const AUTO_RENDER_DEBOUNCE_MS = 350
@@ -76,6 +82,9 @@ export interface ProStudioWorkspaceProps {
   restorationSettings: RestorationSettingsSubset
   subtitleWorkflow: SubtitleWorkflowSettings
   outputSettings: OutputSettings
+  convertEnabled?: boolean
+  convertSettings?: ConvertSettings
+  availableVideoEncoders?: string[] | null
   connection: CoreConnection
   canSubmit: boolean
   submitBlocker: string | null
@@ -90,6 +99,8 @@ export interface ProStudioWorkspaceProps {
   onRestorationSettingsChange: (settings: RestorationSettingsSubset) => void
   onSubtitleWorkflowChange: (settings: SubtitleWorkflowSettings) => void
   onOutputSettingsChange: (settings: OutputSettings) => void
+  onConvertToggle?: (enabled: boolean) => void
+  onConvertSettingsChange?: (settings: ConvertSettings) => void
   onBrowseOutputRoot: () => void
   onStartSingle: () => void
   onSubmitBatch: () => void
@@ -113,6 +124,7 @@ interface FrameState {
   rendered: string | null
   renderMs: number | null
   activeModelId: string | null
+  convertEstimate: PreviewConvertEstimate | null
   /** Render settings key the rendered frame was produced with, used to flag stale renders. */
   renderedKey: string | null
   message: string | null
@@ -132,6 +144,7 @@ const EMPTY_FRAME: FrameState = {
   rendered: null,
   renderMs: null,
   activeModelId: null,
+  convertEstimate: null,
   renderedKey: null,
   message: null,
 }
@@ -228,6 +241,9 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     restorationSettings,
     subtitleWorkflow,
     outputSettings,
+    convertEnabled: convertEnabledProp,
+    convertSettings: convertSettingsProp,
+    availableVideoEncoders = null,
     connection,
     canSubmit,
     submitBlocker,
@@ -242,6 +258,8 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     onRestorationSettingsChange,
     onSubtitleWorkflowChange,
     onOutputSettingsChange,
+    onConvertToggle,
+    onConvertSettingsChange,
     onBrowseOutputRoot,
     onStartSingle,
     onSubmitBatch,
@@ -341,10 +359,18 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     }
   }, [browserUrl])
 
+  const [localConvertSettings, setLocalConvertSettings] = useState<ConvertSettings>(createDefaultConvertSettings)
+  const convertSettings = convertSettingsProp ?? localConvertSettings
+  const handleConvertSettingsChange = (next: ConvertSettings) => {
+    setLocalConvertSettings(next)
+    onConvertSettingsChange?.(next)
+  }
   const primarySource = sources.find((item) => item.kind === 'file') ?? null
   const primaryPath = primarySource?.path ?? null
   const stages = useMemo(() => togglesFromMode(mode), [mode])
-  const hasVisualStage = stages.demosaic || stages.upscale
+  const convertActive = Boolean(convertEnabledProp ?? stages.convert ?? (mode === 'convert_only' || mode === 'convert_and_subtitle'))
+  const convertOnlyVisual = convertActive && !stages.demosaic && !stages.upscale
+  const hasVisualStage = stages.demosaic || stages.upscale || convertOnlyVisual
   const info = probe.status === 'ready' ? probe.info : null
   const coreReady = connection.connected && info !== null
   const maxFrame = info ? Math.max(0, info.frameCount - 1) : 0
@@ -382,7 +408,8 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
       modelId: stages.upscale ? upscaleSettings.model_id : null,
       scaleFactor: stages.upscale ? scaleFactor : null,
     },
-  }), [stages.demosaic, restorationSettings.model_id, stages.upscale, upscaleSettings.model_id, scaleFactor])
+    convert: convertOnlyVisual ? convertSettings : null,
+  }), [stages.demosaic, restorationSettings.model_id, stages.upscale, upscaleSettings.model_id, scaleFactor, convertOnlyVisual, convertSettings])
   const renderedStale = frame.rendered !== null && frame.renderedKey !== renderKey
 
   // Probe the primary file whenever the core connection or the source path changes.
@@ -433,6 +460,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
         render: render && hasVisualStage,
         demosaic: demosaicParams,
         upscale: upscaleParams,
+        ...(convertOnlyVisual ? { convert_settings: convertSettings } : {}),
       },
       { signal: controller.signal },
     )
@@ -445,6 +473,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
         rendered: result.value.renderedDataUrl,
         renderMs: result.value.renderMs,
         activeModelId: result.value.activeModelId,
+        convertEstimate: result.value.convert_estimate ?? null,
         renderedKey: result.value.renderedDataUrl ? renderKey : null,
         message: null,
       })
@@ -549,8 +578,29 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   }
 
   const handleStageToggle = (stage: StudioStageId) => {
-    const next = toggleStageInMode(mode, stage)
+    const nextToggles = {
+      demosaic: stage === 'demosaic' ? !stages.demosaic : stages.demosaic,
+      upscale: stage === 'upscale' ? !stages.upscale : stages.upscale,
+      subtitles: stage === 'subtitles' ? !stages.subtitles : stages.subtitles,
+      convert: convertActive,
+    }
+    const next = resolveModeFromToggles(nextToggles) ?? toggleStageInMode(mode, stage)
     if (next) onModeChange(next)
+  }
+
+  const handleConvertToggle = (enabled: boolean) => {
+    onConvertToggle?.(enabled)
+    const next = resolveModeFromToggles({
+      demosaic: stages.demosaic,
+      upscale: stages.upscale,
+      subtitles: stages.subtitles,
+      convert: enabled,
+    })
+    if (next && next !== mode) {
+      onModeChange(next)
+    } else if (!enabled && (mode === 'convert_only' || mode === 'convert_and_subtitle')) {
+      onModeChange(stages.subtitles ? 'subtitle_only' : 'upscale_only')
+    }
   }
 
   const handleSaveProfile = (event: FormEvent) => {
@@ -564,7 +614,14 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
       id: createStudioProfileId(),
       name,
       createdAt: new Date().toISOString(),
-      draft: { mode, upscaleSettings, restorationSettings, subtitleWorkflow, outputSettings },
+      draft: {
+        mode,
+        upscaleSettings,
+        restorationSettings,
+        subtitleWorkflow,
+        outputSettings,
+        ...(convertActive ? { convertSettings } : {}),
+      },
     })
     const result = saveCustomProfile(profile)
     setCustomProfiles(result.profiles)
@@ -606,7 +663,10 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     setSplitPercent(wipePercentRef.current)
   }, [])
 
-  const profiles = useMemo<StudioProfile[]>(() => [...BUILTIN_STUDIO_PROFILES, ...customProfiles], [customProfiles])
+  const profiles = useMemo<StudioProfile[]>(
+    () => [...BUILTIN_STUDIO_PROFILES, ...BUILTIN_CONVERT_PROFILES, ...customProfiles],
+    [customProfiles],
+  )
   const startDisabled = !canSubmit || sources.length !== 1 || primarySource === null
   const hint = submitBlocker
     ?? (sources.length === 0
@@ -741,6 +801,12 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 <span className="pro-hud-pill">{info ? formatFps(info.fps) : '— fps'}</span>
                 <span className="pro-hud-pill">{modelText}</span>
                 <span className="pro-hud-pill">{frame.renderMs !== null ? `${Math.round(frame.renderMs)} ms` : '— ms'}</span>
+                {frame.convertEstimate?.estimated_bytes ? (
+                  <span className="pro-hud-pill">
+                    Est. {formatBytes(frame.convertEstimate.estimated_bytes)}
+                    {frame.convertEstimate.estimated_vmaf !== null ? ` · VMAF ${frame.convertEstimate.estimated_vmaf.toFixed(1)}` : ''}
+                  </span>
+                ) : null}
               </div>
               <div className="pro-view-switch" role="group" aria-label="View mode">
                 {VIEW_MODES.map((option) => (
@@ -1198,6 +1264,35 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               <span>Save .srt sidecar</span>
             </label>
           </StageCard>
+
+          <ConvertStageCard
+            enabled={convertActive}
+            onToggle={handleConvertToggle}
+            settings={convertSettings}
+            onChange={handleConvertSettingsChange}
+            sourceSizeBytes={info?.sizeBytes ?? null}
+            estimate={
+              frame.convertEstimate
+              && frame.convertEstimate.estimated_bytes !== null
+              && frame.convertEstimate.estimated_ratio !== null
+                ? {
+                    estimated_bytes: frame.convertEstimate.estimated_bytes,
+                    estimated_ratio: frame.convertEstimate.estimated_ratio,
+                    estimated_vmaf: frame.convertEstimate.estimated_vmaf,
+                    estimated_xpsnr: frame.convertEstimate.estimated_xpsnr,
+                    chosen_crf: frame.convertEstimate.chosen_crf,
+                    encoder: frame.convertEstimate.encoder ?? convertSettings.codec,
+                    vmaf_floor_warning: frame.convertEstimate.vmaf_floor_warning ?? null,
+                  }
+                : null
+            }
+            availableEncoders={availableVideoEncoders}
+            postProcessContext={
+              convertActive && (stages.demosaic || stages.upscale)
+                ? 'Compresses output after Demosaic / Upscale'
+                : null
+            }
+          />
         </div>
 
         <section className="pro-output-row" aria-label="Output settings">
@@ -1433,6 +1528,10 @@ export function pipelineModeLabel(mode: UpscaleMode, scaleFactor: number): strin
       return `${upscale} + Subtitles`
     case 'restore_then_upscale_and_subtitle':
       return `Demosaic + ${upscale} + Subtitles`
+    case 'convert_only':
+      return 'Convert & Compress'
+    case 'convert_and_subtitle':
+      return 'Convert & Compress + Subtitles'
   }
 }
 

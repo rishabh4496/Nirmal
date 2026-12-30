@@ -191,6 +191,8 @@ export function resolveQuickWorkflow(
     restore_only_and_subtitle: 'Restore + English Subtitles',
     upscale_only_and_subtitle: 'Upscale + English Subtitles',
     restore_then_upscale_and_subtitle: 'Restore → Upscale + English Subtitles',
+    convert_only: 'Convert & Compress',
+    convert_and_subtitle: 'Convert & Compress + English Subtitles',
   }
 
   return {

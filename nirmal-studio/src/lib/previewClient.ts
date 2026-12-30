@@ -18,6 +18,7 @@ export interface PreviewConvertEstimate {
   estimated_xpsnr: number | null
   chosen_crf: number | null
   encoder: string | null
+  vmaf_floor_warning?: string | null
 }
 
 export const PREVIEW_TOKEN_HEADER = 'Authorization'
@@ -50,6 +51,7 @@ export interface PreviewVideoInfo {
   frameCount: number
   durationSeconds: number
   codec: string
+  sizeBytes?: number | null
 }
 
 export interface PreviewDemosaicParams {
@@ -181,15 +183,24 @@ export function buildPreviewFrameBody(request: PreviewFrameRequest): Record<stri
 
 export function parseProbeResponse(payload: unknown): PreviewResult<PreviewVideoInfo> {
   if (!isRecord(payload)) return invalidResponse()
-  const { width, height, fps, frame_count: frameCount, duration_seconds: duration, codec } = payload
+  const { width, height, fps, frame_count: frameCount, duration_seconds: duration, codec, size_bytes: sizeBytes } = payload
   if (!isPositiveInteger(width) || !isPositiveInteger(height)) return invalidResponse()
   if (typeof fps !== 'number' || !Number.isFinite(fps) || fps <= 0) return invalidResponse()
   if (!isPositiveInteger(frameCount)) return invalidResponse()
   if (typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) return invalidResponse()
   if (typeof codec !== 'string' || codec.length === 0 || codec.length > 32) return invalidResponse()
+  if (sizeBytes !== undefined && sizeBytes !== null && !isNonNegativeInteger(sizeBytes)) return invalidResponse()
   return {
     ok: true,
-    value: { width, height, fps, frameCount, durationSeconds: duration, codec },
+    value: {
+      width,
+      height,
+      fps,
+      frameCount,
+      durationSeconds: duration,
+      codec,
+      ...(typeof sizeBytes === 'number' ? { sizeBytes } : {}),
+    },
   }
 }
 
@@ -218,6 +229,7 @@ export function parseFrameResponse(payload: unknown): PreviewResult<PreviewFrame
         estimated_xpsnr = null,
         chosen_crf = null,
         encoder = null,
+        vmaf_floor_warning: rawFloorWarning = null,
       } = rawEst
       if (
         !isNullableNonNegativeNumber(estimated_bytes)
@@ -226,9 +238,15 @@ export function parseFrameResponse(payload: unknown): PreviewResult<PreviewFrame
         || !isNullableNonNegativeNumber(estimated_xpsnr)
         || !isNullableNonNegativeNumber(chosen_crf)
         || !isNullableString(encoder)
+        || (rawFloorWarning !== null && typeof rawFloorWarning !== 'boolean' && typeof rawFloorWarning !== 'string')
       ) {
         return invalidResponse()
       }
+      const floorWarning = typeof rawFloorWarning === 'string'
+        ? (rawFloorWarning.trim() || null)
+        : rawFloorWarning === true
+          ? 'Estimated VMAF is below the minimum quality floor.'
+          : null
       convertEstimate = {
         estimated_bytes,
         estimated_ratio,
@@ -236,6 +254,7 @@ export function parseFrameResponse(payload: unknown): PreviewResult<PreviewFrame
         estimated_xpsnr,
         chosen_crf,
         encoder,
+        ...(Object.hasOwn(rawEst, 'vmaf_floor_warning') ? { vmaf_floor_warning: floorWarning } : {}),
       }
     } else {
       return invalidResponse()

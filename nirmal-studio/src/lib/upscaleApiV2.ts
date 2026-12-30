@@ -1734,10 +1734,16 @@ const CONVERT_SUMMARY_KEYS = [
   'input_bytes',
   'output_bytes',
   'compression_ratio',
+  'estimated_ratio',
   'chosen_crf',
   'vmaf_score',
+  'measured_vmaf',
+  'estimated_vmaf',
   'xpsnr',
+  'measured_xpsnr',
+  'estimated_xpsnr',
   'encoder_used',
+  'encoder',
   'bit_depth',
   'faststart_verified',
   'vmaf_floor_warning',
@@ -1764,14 +1770,30 @@ export function parseConvertResultSummary(payload: unknown): ConvertResultSummar
     if (typeof value !== 'string') throw new Error(`${field} must be a string or null.`)
     return value
   }
+  const rawRatio = payload.compression_ratio !== undefined && payload.compression_ratio !== null
+    ? payload.compression_ratio
+    : payload.estimated_ratio
+  const rawVmaf = payload.vmaf_score !== undefined && payload.vmaf_score !== null
+    ? payload.vmaf_score
+    : payload.measured_vmaf !== undefined && payload.measured_vmaf !== null
+      ? payload.measured_vmaf
+      : payload.estimated_vmaf
+  const rawXpsnr = payload.xpsnr !== undefined && payload.xpsnr !== null
+    ? payload.xpsnr
+    : payload.measured_xpsnr !== undefined && payload.measured_xpsnr !== null
+      ? payload.measured_xpsnr
+      : payload.estimated_xpsnr
+  const rawEncoder = payload.encoder_used !== undefined && payload.encoder_used !== null
+    ? payload.encoder_used
+    : payload.encoder
   return {
     input_bytes: numOrNull(payload.input_bytes, 'convert_summary.input_bytes'),
     output_bytes: numOrNull(payload.output_bytes, 'convert_summary.output_bytes'),
-    compression_ratio: numOrNull(payload.compression_ratio, 'convert_summary.compression_ratio'),
+    compression_ratio: numOrNull(rawRatio, 'convert_summary.compression_ratio'),
     chosen_crf: numOrNull(payload.chosen_crf, 'convert_summary.chosen_crf'),
-    vmaf_score: numOrNull(payload.vmaf_score, 'convert_summary.vmaf_score'),
-    xpsnr: numOrNull(payload.xpsnr, 'convert_summary.xpsnr'),
-    encoder_used: strOrNull(payload.encoder_used, 'convert_summary.encoder_used'),
+    vmaf_score: numOrNull(rawVmaf, 'convert_summary.vmaf_score'),
+    xpsnr: numOrNull(rawXpsnr, 'convert_summary.xpsnr'),
+    encoder_used: strOrNull(rawEncoder, 'convert_summary.encoder_used'),
     bit_depth: numOrNull(payload.bit_depth, 'convert_summary.bit_depth'),
     faststart_verified: boolOrNull(payload.faststart_verified, 'convert_summary.faststart_verified'),
     vmaf_floor_warning: boolOrNull(payload.vmaf_floor_warning, 'convert_summary.vmaf_floor_warning'),

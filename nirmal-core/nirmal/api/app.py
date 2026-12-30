@@ -1008,7 +1008,7 @@ def _build_v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dic
         subtitle_action: str | None = None
         convert_audio_mode = (
             body.convert.audio_mode
-            if body.mode in CONVERT_MODES and body.convert is not None
+            if body.convert is not None
             else None
         )
         requested_container = body.output.container
@@ -1390,6 +1390,7 @@ def create_app(
                     if (
                         body.mode == "convert_and_subtitle"
                         and item.get("subtitle_action") != "preserve_existing"
+                        and "subtitle engine" in reason.casefold()
                     ):
                         raise _ApiFault(
                             409,
