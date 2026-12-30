@@ -19,6 +19,8 @@ export type UpscaleMode =
   | 'restore_only_and_subtitle'
   | 'upscale_only_and_subtitle'
   | 'restore_then_upscale_and_subtitle'
+  | 'convert_only'
+  | 'convert_and_subtitle'
 export const SUBTITLE_CHECKPOINT = 'faster-whisper-small' as const
 export const SUPPORTED_SUBTITLE_CHECKPOINTS = [
   'faster-whisper-tiny',
@@ -50,7 +52,124 @@ export type OutputContainer = 'auto' | 'mp4' | 'mkv'
 export type OutputCodec = 'h264' | 'hevc' | 'av1'
 export type OutputQuality = 'same_as_source' | 'higher'
 export type OverwritePolicy = 'reject' | 'replace'
-export type ColorPolicy = 'sdr_bt709_only'
+export type ColorPolicy = 'sdr_bt709_only' | 'preserve_source'
+export type ConvertPreset =
+  | 'cinema_projector'
+  | 'max_compress_5x'
+  | 'universal_tv_mobile'
+  | 'rtx_turbo_gpu'
+  | 'custom'
+export type ConvertRateMode = 'target_vmaf' | 'target_size' | 'crf'
+export type ConvertEncoderPreference = 'auto' | 'nvenc' | 'cpu'
+export type ConvertAudioMode = 'copy' | 'aac_192k' | 'opus_128k'
+export type ConvertDenoiseMode = 'off' | 'light_hqdn3d' | 'vulkan_nlmeans'
+
+export interface ConvertSettings {
+  preset: ConvertPreset
+  codec: 'av1' | 'hevc' | 'h264'
+  bit_depth: 8 | 10
+  rate_mode: ConvertRateMode
+  target_vmaf: number
+  target_size_mb: number | null
+  target_size_percent: number | null
+  crf: number | null
+  min_vmaf_floor: number
+  encoder_preference: ConvertEncoderPreference
+  audio_mode: ConvertAudioMode
+  deband: boolean
+  denoise: ConvertDenoiseMode
+  film_grain: number
+  sharpen: number
+  faststart: boolean
+}
+
+export interface ConvertResultSummary {
+  input_bytes: number | null
+  output_bytes: number | null
+  compression_ratio: number | null
+  chosen_crf: number | null
+  vmaf_score: number | null
+  xpsnr: number | null
+  encoder_used: string | null
+  bit_depth: number | null
+  faststart_verified: boolean | null
+  vmaf_floor_warning: boolean | null
+}
+
+export const CONVERT_PRESET_DEFAULTS: Record<Exclude<ConvertPreset, 'custom'>, ConvertSettings> = {
+  cinema_projector: {
+    preset: 'cinema_projector',
+    codec: 'av1',
+    bit_depth: 10,
+    rate_mode: 'target_vmaf',
+    target_vmaf: 95.0,
+    target_size_mb: null,
+    target_size_percent: null,
+    crf: null,
+    min_vmaf_floor: 93.0,
+    encoder_preference: 'auto',
+    audio_mode: 'aac_192k',
+    deband: false,
+    denoise: 'off',
+    film_grain: 0,
+    sharpen: 0,
+    faststart: true,
+  },
+  max_compress_5x: {
+    preset: 'max_compress_5x',
+    codec: 'av1',
+    bit_depth: 10,
+    rate_mode: 'target_size',
+    target_vmaf: 95.0,
+    target_size_mb: null,
+    target_size_percent: 20,
+    crf: null,
+    min_vmaf_floor: 93.0,
+    encoder_preference: 'auto',
+    audio_mode: 'aac_192k',
+    deband: true,
+    denoise: 'off',
+    film_grain: 8,
+    sharpen: 0,
+    faststart: true,
+  },
+  universal_tv_mobile: {
+    preset: 'universal_tv_mobile',
+    codec: 'hevc',
+    bit_depth: 10,
+    rate_mode: 'target_vmaf',
+    target_vmaf: 95.0,
+    target_size_mb: null,
+    target_size_percent: null,
+    crf: null,
+    min_vmaf_floor: 93.0,
+    encoder_preference: 'auto',
+    audio_mode: 'aac_192k',
+    deband: false,
+    denoise: 'off',
+    film_grain: 0,
+    sharpen: 0,
+    faststart: true,
+  },
+  rtx_turbo_gpu: {
+    preset: 'rtx_turbo_gpu',
+    codec: 'av1',
+    bit_depth: 10,
+    rate_mode: 'target_vmaf',
+    target_vmaf: 94.0,
+    target_size_mb: null,
+    target_size_percent: null,
+    crf: null,
+    min_vmaf_floor: 93.0,
+    encoder_preference: 'nvenc',
+    audio_mode: 'aac_192k',
+    deband: false,
+    denoise: 'off',
+    film_grain: 0,
+    sharpen: 0,
+    faststart: true,
+  },
+}
 export const SPLICE_MODES = ['auto', 'smart_gop', 'full_reencode'] as const
 export type SpliceMode = typeof SPLICE_MODES[number]
 export type UpscaleSource = { kind: 'file' | 'directory'; path: string }
@@ -189,6 +308,7 @@ export interface CreateBatchRequest {
   restoration_settings: RestorationSettingsSubset | null
   upscale: UpscaleSettings | null
   subtitle?: SubtitleSettings | null
+  convert?: ConvertSettings | null
   segmentation?: SegmentationSettings | null
   output: OutputSettings
 }
@@ -202,6 +322,7 @@ export interface SerializedCreateBatchRequest {
   restoration_settings: RestorationSettingsSubset | null
   upscale: SerializedUpscaleSettings | null
   subtitle?: SubtitleSettings | null
+  convert?: ConvertSettings
   segmentation?: SerializedSegmentationSettings | null
   output: OutputSettings
 }
@@ -212,6 +333,7 @@ export interface CreateJobRequest {
   restoration_settings: RestorationSettingsSubset | null
   upscale: UpscaleSettings | null
   subtitle?: SubtitleSettings | null
+  convert?: ConvertSettings | null
   segmentation?: SegmentationSettings | null
   output: OutputSettings
 }
@@ -222,6 +344,7 @@ export interface SerializedCreateJobRequest {
   restoration_settings: RestorationSettingsSubset | null
   upscale: SerializedUpscaleSettings | null
   subtitle?: SubtitleSettings | null
+  convert?: ConvertSettings
   segmentation?: SerializedSegmentationSettings | null
   output: OutputSettings
 }
@@ -349,6 +472,7 @@ export interface JobSnapshotV2 {
   clean_passthrough_packet_copied?: boolean | null
   fallback_reasons?: string[]
   splice_summary?: SpliceAssemblySummary | null
+  convert_summary?: ConvertResultSummary | null
 }
 
 export interface HealthV2Response {
@@ -826,7 +950,39 @@ const VALID_MODES: readonly UpscaleMode[] = [
   'restore_only_and_subtitle',
   'upscale_only_and_subtitle',
   'restore_then_upscale_and_subtitle',
+  'convert_only',
+  'convert_and_subtitle',
 ]
+const VALID_COLOR_POLICIES: readonly ColorPolicy[] = ['sdr_bt709_only', 'preserve_source']
+const VALID_CONVERT_PRESETS: readonly ConvertPreset[] = [
+  'cinema_projector',
+  'max_compress_5x',
+  'universal_tv_mobile',
+  'rtx_turbo_gpu',
+  'custom',
+]
+const VALID_CONVERT_RATE_MODES: readonly ConvertRateMode[] = ['target_vmaf', 'target_size', 'crf']
+const VALID_CONVERT_AUDIO_MODES: readonly ConvertAudioMode[] = ['copy', 'aac_192k', 'opus_128k']
+const VALID_CONVERT_DENOISE_MODES: readonly ConvertDenoiseMode[] = ['off', 'light_hqdn3d', 'vulkan_nlmeans']
+const VALID_ENCODER_PREFERENCES: readonly ConvertEncoderPreference[] = ['auto', 'nvenc', 'cpu']
+const CONVERT_ALLOWED_KEYS = new Set([
+  'preset',
+  'codec',
+  'bit_depth',
+  'rate_mode',
+  'target_vmaf',
+  'target_size_mb',
+  'target_size_percent',
+  'crf',
+  'min_vmaf_floor',
+  'encoder_preference',
+  'audio_mode',
+  'deband',
+  'denoise',
+  'film_grain',
+  'sharpen',
+  'faststart',
+])
 const VALID_SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = SUPPORTED_SUBTITLE_CHECKPOINTS
 const VALID_SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu']
 const VALID_BATCH_ITEM_STATES: readonly BatchItemState[] = [
@@ -918,6 +1074,107 @@ export function validateUpscaleSettings(settings: UpscaleSettings): ApiV2Error[]
   return errors
 }
 
+export function validateConvertSettings(
+  settings: ConvertSettings,
+  fieldPrefix = 'convert',
+): ApiV2Error[] {
+  const errors: ApiV2Error[] = []
+  if (!isRecord(settings)) {
+    errors.push(validationError(fieldPrefix, 'convert settings must be an object.'))
+    return errors
+  }
+  for (const key of Object.keys(settings)) {
+    if (!CONVERT_ALLOWED_KEYS.has(key)) {
+      errors.push(validationError(`${fieldPrefix}.${key}`, 'field is not accepted by API v2 ConvertSettings.'))
+    }
+  }
+  if (!VALID_CONVERT_PRESETS.includes(settings.preset)) {
+    errors.push(validationError(`${fieldPrefix}.preset`, 'preset is not supported.'))
+  }
+  if (!VALID_CODECS.includes(settings.codec)) {
+    errors.push(validationError(`${fieldPrefix}.codec`, 'codec must be av1, hevc, or h264.'))
+  }
+  if (settings.bit_depth !== 8 && settings.bit_depth !== 10) {
+    errors.push(validationError(`${fieldPrefix}.bit_depth`, 'bit_depth must be 8 or 10.'))
+  }
+  if (!VALID_CONVERT_RATE_MODES.includes(settings.rate_mode)) {
+    errors.push(validationError(`${fieldPrefix}.rate_mode`, 'rate_mode must be target_vmaf, target_size, or crf.'))
+  }
+  const inRange = (value: unknown, min: number, max: number): boolean => (
+    typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max
+  )
+  if (!inRange(settings.target_vmaf, 80.0, 99.5)) {
+    errors.push(validationError(`${fieldPrefix}.target_vmaf`, 'target_vmaf must be a finite number from 80.0 to 99.5.'))
+  }
+  if (settings.target_size_mb !== null && !(typeof settings.target_size_mb === 'number' && Number.isFinite(settings.target_size_mb) && settings.target_size_mb > 0 && settings.target_size_mb <= 1_000_000)) {
+    errors.push(validationError(`${fieldPrefix}.target_size_mb`, 'target_size_mb must be null or a finite number in (0, 1000000].'))
+  }
+  if (settings.target_size_percent !== null && !inRange(settings.target_size_percent, 5.0, 95.0)) {
+    errors.push(validationError(`${fieldPrefix}.target_size_percent`, 'target_size_percent must be null or a finite number from 5.0 to 95.0.'))
+  }
+  if (settings.crf !== null && (!Number.isInteger(settings.crf) || settings.crf < 8 || settings.crf > 55)) {
+    errors.push(validationError(`${fieldPrefix}.crf`, 'crf must be null or an integer from 8 to 55.'))
+  }
+  if (!inRange(settings.min_vmaf_floor, 75.0, 99.0)) {
+    errors.push(validationError(`${fieldPrefix}.min_vmaf_floor`, 'min_vmaf_floor must be a finite number from 75.0 to 99.0.'))
+  }
+  if (!VALID_ENCODER_PREFERENCES.includes(settings.encoder_preference)) {
+    errors.push(validationError(`${fieldPrefix}.encoder_preference`, 'encoder_preference must be auto, nvenc, or cpu.'))
+  }
+  if (!VALID_CONVERT_AUDIO_MODES.includes(settings.audio_mode)) {
+    errors.push(validationError(`${fieldPrefix}.audio_mode`, 'audio_mode must be copy, aac_192k, or opus_128k.'))
+  }
+  if (typeof settings.deband !== 'boolean') {
+    errors.push(validationError(`${fieldPrefix}.deband`, 'deband must be a boolean.'))
+  }
+  if (!VALID_CONVERT_DENOISE_MODES.includes(settings.denoise)) {
+    errors.push(validationError(`${fieldPrefix}.denoise`, 'denoise must be off, light_hqdn3d, or vulkan_nlmeans.'))
+  }
+  if (!Number.isInteger(settings.film_grain) || settings.film_grain < 0 || settings.film_grain > 50) {
+    errors.push(validationError(`${fieldPrefix}.film_grain`, 'film_grain must be an integer from 0 to 50.'))
+  }
+  if (!inRange(settings.sharpen, 0.0, 1.0)) {
+    errors.push(validationError(`${fieldPrefix}.sharpen`, 'sharpen must be a finite number from 0.0 to 1.0.'))
+  }
+  if (typeof settings.faststart !== 'boolean') {
+    errors.push(validationError(`${fieldPrefix}.faststart`, 'faststart must be a boolean.'))
+  }
+  if (settings.bit_depth === 10 && settings.codec === 'h264') {
+    errors.push(validationError(`${fieldPrefix}.bit_depth`, '10-bit output requires av1 or hevc; h264 uses 8-bit High profile.'))
+  }
+  if (typeof settings.film_grain === 'number' && settings.film_grain > 0 && settings.codec !== 'av1') {
+    errors.push(validationError(`${fieldPrefix}.film_grain`, 'film_grain synthesis is only supported for av1.'))
+  }
+  if (settings.rate_mode === 'target_size' && settings.target_size_mb === null && settings.target_size_percent === null) {
+    errors.push(validationError(`${fieldPrefix}.rate_mode`, 'target_size mode requires target_size_mb or target_size_percent.'))
+  }
+  if (settings.rate_mode === 'crf' && settings.crf === null) {
+    errors.push(validationError(`${fieldPrefix}.crf`, 'crf is required when rate_mode is crf.'))
+  }
+  return errors
+}
+
+export function serializeConvertSettings(settings: ConvertSettings): ConvertSettings {
+  return {
+    preset: settings.preset,
+    codec: settings.codec,
+    bit_depth: settings.bit_depth,
+    rate_mode: settings.rate_mode,
+    target_vmaf: settings.target_vmaf,
+    target_size_mb: settings.target_size_mb,
+    target_size_percent: settings.target_size_percent,
+    crf: settings.crf,
+    min_vmaf_floor: settings.min_vmaf_floor,
+    encoder_preference: settings.encoder_preference,
+    audio_mode: settings.audio_mode,
+    deband: settings.deband,
+    denoise: settings.denoise,
+    film_grain: settings.film_grain,
+    sharpen: settings.sharpen,
+    faststart: settings.faststart,
+  }
+}
+
 export function validateOutputSettings(settings: OutputSettings): ApiV2Error[] {
   const errors: ApiV2Error[] = []
   if (!isValidLocalAbsolutePath(settings.output_root)) errors.push(validationError('output.output_root', 'output_root must be an absolute local path.'))
@@ -928,7 +1185,7 @@ export function validateOutputSettings(settings: OutputSettings): ApiV2Error[] {
   if (!VALID_CODECS.includes(settings.codec)) errors.push(validationError('output.codec', 'codec is not supported.'))
   if (!VALID_QUALITIES.includes(settings.quality)) errors.push(validationError('output.quality', 'quality is not supported.'))
   if (!VALID_OVERWRITE.includes(settings.overwrite)) errors.push(validationError('output.overwrite', 'overwrite is not supported.'))
-  if (settings.color_policy !== 'sdr_bt709_only') errors.push(validationError('output.color_policy', 'color_policy must be sdr_bt709_only.'))
+  if (!VALID_COLOR_POLICIES.includes(settings.color_policy)) errors.push(validationError('output.color_policy', 'color_policy must be sdr_bt709_only or preserve_source.'))
   if (settings.encoder_preference !== undefined && !['auto', 'nvenc', 'cpu'].includes(settings.encoder_preference)) {
     errors.push(validationError('output.encoder_preference', 'encoder_preference must be auto, nvenc, or cpu.'))
   }
@@ -954,7 +1211,7 @@ export function validateCreateBatchRequest(request: CreateBatchRequest): ApiV2Er
   }
   if (typeof request.recursive !== 'boolean') errors.push(validationError('recursive', 'recursive must be a boolean.'))
   if (request.on_error !== 'continue') errors.push(validationError('on_error', 'on_error must be continue.'))
-  errors.push(...validateModeSettings(request.mode, request.profile_id ?? null, request.restoration_settings, request.upscale, request.subtitle ?? null, true))
+  errors.push(...validateModeSettings(request.mode, request.profile_id ?? null, request.restoration_settings, request.upscale, request.subtitle ?? null, request.convert ?? null, true))
   errors.push(...validateTopLevelSegmentation(request.segmentation, request.upscale))
   errors.push(...validateOutputSettings(request.output))
   return errors
@@ -973,7 +1230,7 @@ export function validateCreateJobRequest(request: CreateJobRequest): ApiV2Error[
     if (request.source.kind !== 'file') errors.push(validationError('source.kind', 'source.kind must be file for POST /api/v2/jobs.'))
     if (!isValidLocalAbsolutePath(request.source.path)) errors.push(validationError('source.path', 'source.path must be an absolute local file path.'))
   }
-  errors.push(...validateModeSettings(request.mode, null, request.restoration_settings, request.upscale, request.subtitle ?? null, false))
+  errors.push(...validateModeSettings(request.mode, null, request.restoration_settings, request.upscale, request.subtitle ?? null, request.convert ?? null, false))
   errors.push(...validateTopLevelSegmentation(request.segmentation, request.upscale))
   errors.push(...validateOutputSettings(request.output))
   return errors
@@ -1092,6 +1349,9 @@ export function serializeCreateBatchRequest(request: CreateBatchRequest): Serial
   if (request.subtitle !== undefined) {
     base.subtitle = request.subtitle === null ? null : serializeSubtitleSettings(request.subtitle)
   }
+  if (request.convert !== undefined && request.convert !== null) {
+    base.convert = serializeConvertSettings(request.convert)
+  }
   if (request.segmentation !== undefined) {
     base.segmentation = request.segmentation === null ? null : serializeSegmentationSettings(request.segmentation)
   }
@@ -1108,6 +1368,9 @@ export function serializeCreateJobRequest(request: CreateJobRequest): Serialized
   }
   if (request.subtitle !== undefined) {
     base.subtitle = request.subtitle === null ? null : serializeSubtitleSettings(request.subtitle)
+  }
+  if (request.convert !== undefined && request.convert !== null) {
+    base.convert = serializeConvertSettings(request.convert)
   }
   if (request.segmentation !== undefined) {
     base.segmentation = request.segmentation === null ? null : serializeSegmentationSettings(request.segmentation)
@@ -1467,6 +1730,54 @@ export function parseSpliceAssemblySummary(payload: unknown): SpliceAssemblySumm
   }
 }
 
+const CONVERT_SUMMARY_KEYS = [
+  'input_bytes',
+  'output_bytes',
+  'compression_ratio',
+  'chosen_crf',
+  'vmaf_score',
+  'xpsnr',
+  'encoder_used',
+  'bit_depth',
+  'faststart_verified',
+  'vmaf_floor_warning',
+] as const
+
+function hasConvertSummaryFields(record: Record<string, unknown>): boolean {
+  return CONVERT_SUMMARY_KEYS.some((key) => Object.hasOwn(record, key))
+}
+
+export function parseConvertResultSummary(payload: unknown): ConvertResultSummary | null {
+  if (!isRecord(payload) || !hasConvertSummaryFields(payload)) return null
+  const numOrNull = (value: unknown, field: string): number | null => {
+    if (value === undefined || value === null) return null
+    if (!isFiniteNumber(value)) throw new Error(`${field} must be a finite number or null.`)
+    return value
+  }
+  const boolOrNull = (value: unknown, field: string): boolean | null => {
+    if (value === undefined || value === null) return null
+    if (typeof value !== 'boolean') throw new Error(`${field} must be a boolean or null.`)
+    return value
+  }
+  const strOrNull = (value: unknown, field: string): string | null => {
+    if (value === undefined || value === null) return null
+    if (typeof value !== 'string') throw new Error(`${field} must be a string or null.`)
+    return value
+  }
+  return {
+    input_bytes: numOrNull(payload.input_bytes, 'convert_summary.input_bytes'),
+    output_bytes: numOrNull(payload.output_bytes, 'convert_summary.output_bytes'),
+    compression_ratio: numOrNull(payload.compression_ratio, 'convert_summary.compression_ratio'),
+    chosen_crf: numOrNull(payload.chosen_crf, 'convert_summary.chosen_crf'),
+    vmaf_score: numOrNull(payload.vmaf_score, 'convert_summary.vmaf_score'),
+    xpsnr: numOrNull(payload.xpsnr, 'convert_summary.xpsnr'),
+    encoder_used: strOrNull(payload.encoder_used, 'convert_summary.encoder_used'),
+    bit_depth: numOrNull(payload.bit_depth, 'convert_summary.bit_depth'),
+    faststart_verified: boolOrNull(payload.faststart_verified, 'convert_summary.faststart_verified'),
+    vmaf_floor_warning: boolOrNull(payload.vmaf_floor_warning, 'convert_summary.vmaf_floor_warning'),
+  }
+}
+
 export function parseJobSnapshotV2(payload: unknown): JobSnapshotV2 {
   if (!isRecord(payload)) throw new Error('Expected JSON object for job snapshot.')
   if (!isNonEmptyString(payload.job_id)) throw new Error('job_id must be a non-empty string.')
@@ -1483,11 +1794,18 @@ export function parseJobSnapshotV2(payload: unknown): JobSnapshotV2 {
             ? payload.splice_summary
             : null
   const spliceSummary = spliceSource === null ? null : parseSpliceAssemblySummary(spliceSource)
+  const convertSource = isRecord(payload.metrics) && isRecord(payload.metrics.convert) && hasConvertSummaryFields(payload.metrics.convert)
+    ? payload.metrics.convert
+    : isRecord(payload.convert_summary) && hasConvertSummaryFields(payload.convert_summary)
+      ? payload.convert_summary
+      : null
+  const convertSummary = convertSource === null ? null : parseConvertResultSummary(convertSource)
   return {
     ...(payload as Record<string, unknown>),
     job_id: payload.job_id,
     state: payload.state,
     ...(spliceSummary === null ? {} : { splice_summary: spliceSummary }),
+    ...(convertSummary === null ? {} : { convert_summary: convertSummary }),
   }
 }
 
@@ -2255,6 +2573,7 @@ function validateModeSettings(
   restorationSettings: RestorationSettingsSubset | null,
   upscale: UpscaleSettings | null,
   subtitle: SubtitleSettings | null,
+  convert: ConvertSettings | null,
   allowProfileId: boolean,
 ): ApiV2Error[] {
   const errors: ApiV2Error[] = []
@@ -2275,6 +2594,8 @@ function validateModeSettings(
     || mode === 'restore_only_and_subtitle'
     || mode === 'upscale_only_and_subtitle'
     || mode === 'restore_then_upscale_and_subtitle'
+    || mode === 'convert_and_subtitle'
+  const modeRequiresConvert = mode === 'convert_only' || mode === 'convert_and_subtitle'
 
   if (allowProfileId && modeRequiresSubtitle && profileId !== null) {
     errors.push(validationError('profile_id', `${mode} requires profile_id to be null.`))
@@ -2290,6 +2611,14 @@ function validateModeSettings(
     else errors.push(...validateUpscaleSettings(upscale))
   } else if (upscale !== null) {
     errors.push(validationError('upscale', `${mode} requires upscale to be null.`))
+  }
+  if (modeRequiresConvert) {
+    if (convert === null) errors.push(validationError('convert', `${mode} requires convert settings.`))
+    else errors.push(...validateConvertSettings(convert))
+  } else if (mode === 'subtitle_only' && convert !== null) {
+    errors.push(validationError('convert', 'subtitle_only requires convert to be null.'))
+  } else if (convert !== null) {
+    errors.push(...validateConvertSettings(convert))
   }
   errors.push(...validateSubtitleSettings(subtitle, modeRequiresSubtitle))
   if (!modeRequiresSubtitle && subtitle !== null) {

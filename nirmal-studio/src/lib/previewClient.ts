@@ -6,8 +6,19 @@
  * server text echoed into an error message is redacted before it is returned.
  */
 import type { CoreConnection } from './coreClient'
-import type { QualityPreset, UpscaleFamily } from '../components/upscale/types'
+import type { ConvertSettings, QualityPreset, UpscaleFamily } from '../components/upscale/types'
 import type { Quantization, RescueMode, Sensitivity } from './studioProfiles'
+
+export type PreviewRenderMode = 'original' | 'demosaic' | 'upscale' | 'demosaic_and_upscale' | 'convert'
+
+export interface PreviewConvertEstimate {
+  estimated_bytes: number | null
+  estimated_ratio: number | null
+  estimated_vmaf: number | null
+  estimated_xpsnr: number | null
+  chosen_crf: number | null
+  encoder: string | null
+}
 
 export const PREVIEW_TOKEN_HEADER = 'Authorization'
 export const PREVIEW_PROBE_PATH = '/api/v1/preview/probe'
@@ -64,6 +75,7 @@ export interface PreviewFrameRequest {
   render: boolean
   demosaic: PreviewDemosaicParams
   upscale: PreviewUpscaleParams
+  convert_settings?: ConvertSettings
 }
 
 export interface PreviewFrameResult {
@@ -72,6 +84,7 @@ export interface PreviewFrameResult {
   renderedDataUrl: string | null
   renderMs: number | null
   activeModelId: string | null
+  convert_estimate?: PreviewConvertEstimate | null
 }
 
 export interface PreviewRequestOptions {
@@ -137,7 +150,7 @@ export async function unloadPreviewModels(
 
 /** Snake-case wire body for POST /api/v1/preview/frame matching nirmal-core preview.py. */
 export function buildPreviewFrameBody(request: PreviewFrameRequest): Record<string, unknown> {
-  let renderMode: 'original' | 'demosaic' | 'upscale' | 'demosaic_and_upscale' = 'original'
+  let renderMode: PreviewRenderMode = 'original'
   if (request.render) {
     if (request.demosaic.enabled && request.upscale.enabled) {
       renderMode = 'demosaic_and_upscale'
@@ -145,6 +158,8 @@ export function buildPreviewFrameBody(request: PreviewFrameRequest): Record<stri
       renderMode = 'demosaic'
     } else if (request.upscale.enabled) {
       renderMode = 'upscale'
+    } else if (request.convert_settings !== undefined) {
+      renderMode = 'convert'
     }
   }
   const restorationModelId = request.demosaic.modelId === 'kiyo-ltx-v1.2' ? 'kiyo-ltx-v1.2' : 'kiyo-v4'
@@ -160,6 +175,7 @@ export function buildPreviewFrameBody(request: PreviewFrameRequest): Record<stri
     ...(request.upscale.enabled && [1.5, 2.0, 4.0].includes(request.upscale.scaleFactor)
       ? { scale_factor: request.upscale.scaleFactor }
       : {}),
+    ...(request.convert_settings !== undefined ? { convert_settings: request.convert_settings } : {}),
   }
 }
 
@@ -189,6 +205,42 @@ export function parseFrameResponse(payload: unknown): PreviewResult<PreviewFrame
   if (!isNullableImageDataUrl(renderedDataUrl)) return invalidResponse()
   if (!isNullableNonNegativeNumber(renderMs)) return invalidResponse()
   if (!isNullableString(activeModelId)) return invalidResponse()
+  let convertEstimate: PreviewConvertEstimate | null | undefined
+  if (Object.hasOwn(payload, 'convert_estimate')) {
+    const rawEst = payload.convert_estimate
+    if (rawEst === null) {
+      convertEstimate = null
+    } else if (isRecord(rawEst)) {
+      const {
+        estimated_bytes = null,
+        estimated_ratio = null,
+        estimated_vmaf = null,
+        estimated_xpsnr = null,
+        chosen_crf = null,
+        encoder = null,
+      } = rawEst
+      if (
+        !isNullableNonNegativeNumber(estimated_bytes)
+        || !isNullableNonNegativeNumber(estimated_ratio)
+        || !isNullableNonNegativeNumber(estimated_vmaf)
+        || !isNullableNonNegativeNumber(estimated_xpsnr)
+        || !isNullableNonNegativeNumber(chosen_crf)
+        || !isNullableString(encoder)
+      ) {
+        return invalidResponse()
+      }
+      convertEstimate = {
+        estimated_bytes,
+        estimated_ratio,
+        estimated_vmaf,
+        estimated_xpsnr,
+        chosen_crf,
+        encoder,
+      }
+    } else {
+      return invalidResponse()
+    }
+  }
   return {
     ok: true,
     value: {
@@ -197,6 +249,7 @@ export function parseFrameResponse(payload: unknown): PreviewResult<PreviewFrame
       renderedDataUrl,
       renderMs,
       activeModelId,
+      ...(convertEstimate === undefined ? {} : { convert_estimate: convertEstimate }),
     },
   }
 }

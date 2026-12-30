@@ -6,6 +6,12 @@
  * corrupt or unavailable storage falls back to an empty custom list.
  */
 import type {
+  ConvertAudioMode,
+  ConvertDenoiseMode,
+  ConvertEncoderPreference,
+  ConvertPreset,
+  ConvertRateMode,
+  ConvertSettings,
   OutputCodec,
   OutputContainer,
   OutputSettings,
@@ -43,12 +49,24 @@ export const SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu
 export const OUTPUT_CONTAINERS: readonly OutputContainer[] = ['auto', 'mkv', 'mp4']
 export const OUTPUT_CODECS: readonly OutputCodec[] = ['h264', 'hevc', 'av1']
 export const SPLICE_MODES: readonly SpliceMode[] = ['auto', 'smart_gop', 'full_reencode']
+const CONVERT_PRESETS: readonly ConvertPreset[] = [
+  'cinema_projector',
+  'max_compress_5x',
+  'universal_tv_mobile',
+  'rtx_turbo_gpu',
+  'custom',
+]
+const CONVERT_RATE_MODES: readonly ConvertRateMode[] = ['target_vmaf', 'target_size', 'crf']
+const CONVERT_ENCODER_PREFS: readonly ConvertEncoderPreference[] = ['auto', 'nvenc', 'cpu']
+const CONVERT_AUDIO_MODES: readonly ConvertAudioMode[] = ['copy', 'aac_192k', 'opus_128k']
+const CONVERT_DENOISE_MODES: readonly ConvertDenoiseMode[] = ['off', 'light_hqdn3d', 'vulkan_nlmeans']
 
-/** The three independent mix-and-match switches. Their combination determines the UpscaleMode. */
+/** The independent mix-and-match switches. Their combination determines the UpscaleMode. */
 export interface StudioProfileStages {
   demosaic: boolean
   upscale: boolean
   subtitles: boolean
+  convert?: boolean
 }
 
 export type StudioStageId = keyof StudioProfileStages
@@ -74,6 +92,8 @@ export interface StudioProfile {
   codec: OutputCodec
   /** Optional so legacy saved profiles omitting spliceMode continue to load and default to 'auto'. */
   spliceMode?: SpliceMode
+  /** Optional perceptual converter settings; legacy profiles omit this field. */
+  convertSettings?: ConvertSettings
 }
 
 /** Draft state owned by App.tsx that a profile reads from and writes to. */
@@ -83,6 +103,7 @@ export interface StudioDraftSnapshot {
   restorationSettings: RestorationSettingsSubset
   subtitleWorkflow: SubtitleWorkflowSettings
   outputSettings: OutputSettings
+  convertSettings?: ConvertSettings
 }
 
 const TOGGLES_BY_MODE: Readonly<Record<UpscaleMode, StudioProfileStages>> = {
@@ -93,22 +114,27 @@ const TOGGLES_BY_MODE: Readonly<Record<UpscaleMode, StudioProfileStages>> = {
   restore_only_and_subtitle: { demosaic: true, upscale: false, subtitles: true },
   upscale_only_and_subtitle: { demosaic: false, upscale: true, subtitles: true },
   restore_then_upscale_and_subtitle: { demosaic: true, upscale: true, subtitles: true },
+  convert_only: { demosaic: false, upscale: false, subtitles: false, convert: true },
+  convert_and_subtitle: { demosaic: false, upscale: false, subtitles: true, convert: true },
 }
 
 /**
- * Maps the three switches to the exact UpscaleMode. Returns null when every switch is off,
- * because no pipeline mode exists for an empty selection.
+ * Maps the stage switches to the exact UpscaleMode. Returns null when every switch is off.
+ * Pairing convert with demosaic/upscale preserves the primary mode so convert attaches as post-compression.
  */
 export function resolveModeFromToggles(stages: StudioProfileStages): UpscaleMode | null {
-  const { demosaic, upscale, subtitles } = stages
-  if (!demosaic && !upscale && !subtitles) return null
+  const { demosaic, upscale, subtitles, convert = false } = stages
+  if (!demosaic && !upscale && !subtitles && !convert) return null
   if (demosaic) {
     if (upscale) return subtitles ? 'restore_then_upscale_and_subtitle' : 'restore_then_upscale'
     return subtitles ? 'restore_only_and_subtitle' : 'restore_only'
   }
   if (upscale) return subtitles ? 'upscale_only_and_subtitle' : 'upscale_only'
+  if (convert) return subtitles ? 'convert_and_subtitle' : 'convert_only'
   return 'subtitle_only'
 }
+
+export const resolveModeFromStages = resolveModeFromToggles
 
 /** Reverse of resolveModeFromToggles: the switch state implied by a pipeline mode. */
 export function togglesFromMode(mode: UpscaleMode): StudioProfileStages {
@@ -200,8 +226,126 @@ export const BUILTIN_STUDIO_PROFILES: readonly StudioProfile[] = [
   ),
 ]
 
+/**
+ * Built-in perceptual converter profiles. Kept separate from BUILTIN_STUDIO_PROFILES so
+ * existing consumers/tests expecting the 5 restoration/upscale/subtitle entries stay intact.
+ */
+export const BUILTIN_CONVERT_PROFILES: readonly StudioProfile[] = [
+  builtinProfile(
+    'cinema-projector-av1',
+    'Cinema Projector (AV1 10-bit)',
+    'convert_only · AV1 10-bit · VMAF 95.0 · faststart',
+    { demosaic: false, upscale: false, subtitles: false, convert: true },
+    {
+      codec: 'av1',
+      convertSettings: {
+        preset: 'cinema_projector',
+        codec: 'av1',
+        bit_depth: 10,
+        rate_mode: 'target_vmaf',
+        target_vmaf: 95.0,
+        target_size_mb: null,
+        target_size_percent: null,
+        crf: null,
+        min_vmaf_floor: 93.0,
+        encoder_preference: 'auto',
+        audio_mode: 'aac_192k',
+        deband: false,
+        denoise: 'off',
+        film_grain: 0,
+        sharpen: 0,
+        faststart: true,
+      },
+    },
+  ),
+  builtinProfile(
+    'max-compress-5x',
+    'Max Compress 5× (AV1 10-bit)',
+    'convert_only · AV1 10-bit · 20% target size · deband + film grain 8',
+    { demosaic: false, upscale: false, subtitles: false, convert: true },
+    {
+      codec: 'av1',
+      convertSettings: {
+        preset: 'max_compress_5x',
+        codec: 'av1',
+        bit_depth: 10,
+        rate_mode: 'target_size',
+        target_vmaf: 95.0,
+        target_size_mb: null,
+        target_size_percent: 20,
+        crf: null,
+        min_vmaf_floor: 93.0,
+        encoder_preference: 'auto',
+        audio_mode: 'aac_192k',
+        deband: true,
+        denoise: 'off',
+        film_grain: 8,
+        sharpen: 0,
+        faststart: true,
+      },
+    },
+  ),
+  builtinProfile(
+    'universal-tv-mobile-hevc',
+    'Universal TV & Mobile (HEVC 10-bit)',
+    'convert_only · HEVC 10-bit (hvc1) · VMAF 95.0 · faststart',
+    { demosaic: false, upscale: false, subtitles: false, convert: true },
+    {
+      codec: 'hevc',
+      convertSettings: {
+        preset: 'universal_tv_mobile',
+        codec: 'hevc',
+        bit_depth: 10,
+        rate_mode: 'target_vmaf',
+        target_vmaf: 95.0,
+        target_size_mb: null,
+        target_size_percent: null,
+        crf: null,
+        min_vmaf_floor: 93.0,
+        encoder_preference: 'auto',
+        audio_mode: 'aac_192k',
+        deband: false,
+        denoise: 'off',
+        film_grain: 0,
+        sharpen: 0,
+        faststart: true,
+      },
+    },
+  ),
+  builtinProfile(
+    'rtx-turbo-gpu',
+    'RTX Turbo GPU (AV1 NVENC)',
+    'convert_only · AV1 10-bit · NVENC · VMAF 94.0',
+    { demosaic: false, upscale: false, subtitles: false, convert: true },
+    {
+      codec: 'av1',
+      convertSettings: {
+        preset: 'rtx_turbo_gpu',
+        codec: 'av1',
+        bit_depth: 10,
+        rate_mode: 'target_vmaf',
+        target_vmaf: 94.0,
+        target_size_mb: null,
+        target_size_percent: null,
+        crf: null,
+        min_vmaf_floor: 93.0,
+        encoder_preference: 'nvenc',
+        audio_mode: 'aac_192k',
+        deband: false,
+        denoise: 'off',
+        film_grain: 0,
+        sharpen: 0,
+        faststart: true,
+      },
+    },
+  ),
+]
+
 /** Applies a profile to the current draft. Settings the profile does not own are preserved. */
 export function applyProfileToDraft(profile: StudioProfile, draft: StudioDraftSnapshot): StudioDraftSnapshot {
+  const nextConvertSettings = profile.convertSettings
+    ? { ...profile.convertSettings }
+    : draft.convertSettings
   return {
     mode: resolveModeFromToggles(profile.stages) ?? draft.mode,
     upscaleSettings: {
@@ -228,6 +372,7 @@ export function applyProfileToDraft(profile: StudioProfile, draft: StudioDraftSn
       codec: profile.codec,
       splice_mode: isOneOf(SPLICE_MODES, profile.spliceMode) ? profile.spliceMode : 'auto',
     },
+    ...(nextConvertSettings === undefined ? {} : { convertSettings: nextConvertSettings }),
   }
 }
 
@@ -269,6 +414,7 @@ export function buildProfileFromDraft(input: BuildProfileInput): StudioProfile {
     container: draft.outputSettings.container,
     codec: draft.outputSettings.codec,
     spliceMode: isOneOf(SPLICE_MODES, draft.outputSettings.splice_mode) ? draft.outputSettings.splice_mode : 'auto',
+    ...(draft.convertSettings === undefined ? {} : { convertSettings: { ...draft.convertSettings } }),
   }
 }
 
@@ -378,7 +524,10 @@ export function isStudioProfile(value: unknown, requireCustom: boolean): value i
   if (typeof stages.demosaic !== 'boolean' || typeof stages.upscale !== 'boolean' || typeof stages.subtitles !== 'boolean') {
     return false
   }
-  if (!stages.demosaic && !stages.upscale && !stages.subtitles) return false
+  if (stages.convert !== undefined && typeof stages.convert !== 'boolean') {
+    return false
+  }
+  if (!stages.demosaic && !stages.upscale && !stages.subtitles && !stages.convert) return false
   return isBoundedText(value.id, LIMITS.id, 1)
     && isBoundedText(value.name, LIMITS.name, 1)
     && value.name.trim().length > 0
@@ -397,6 +546,28 @@ export function isStudioProfile(value: unknown, requireCustom: boolean): value i
     && isOneOf(OUTPUT_CONTAINERS, value.container)
     && isOneOf(OUTPUT_CODECS, value.codec)
     && (value.spliceMode === undefined || isOneOf(SPLICE_MODES, value.spliceMode))
+    && (value.convertSettings === undefined || isConvertSettings(value.convertSettings))
+}
+
+function isConvertSettings(value: unknown): value is ConvertSettings {
+  if (!isRecord(value)) return false
+  const isNullableFinite = (v: unknown): boolean => v === null || (typeof v === 'number' && Number.isFinite(v))
+  return isOneOf(CONVERT_PRESETS, value.preset)
+    && isOneOf(OUTPUT_CODECS, value.codec)
+    && (value.bit_depth === 8 || value.bit_depth === 10)
+    && isOneOf(CONVERT_RATE_MODES, value.rate_mode)
+    && typeof value.target_vmaf === 'number' && Number.isFinite(value.target_vmaf)
+    && isNullableFinite(value.target_size_mb)
+    && isNullableFinite(value.target_size_percent)
+    && (value.crf === null || Number.isInteger(value.crf))
+    && typeof value.min_vmaf_floor === 'number' && Number.isFinite(value.min_vmaf_floor)
+    && isOneOf(CONVERT_ENCODER_PREFS, value.encoder_preference)
+    && isOneOf(CONVERT_AUDIO_MODES, value.audio_mode)
+    && typeof value.deband === 'boolean'
+    && isOneOf(CONVERT_DENOISE_MODES, value.denoise)
+    && Number.isInteger(value.film_grain)
+    && typeof value.sharpen === 'number' && Number.isFinite(value.sharpen)
+    && typeof value.faststart === 'boolean'
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

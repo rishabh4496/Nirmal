@@ -19,6 +19,7 @@ import {
 import { SUPPORTED_SUBTITLE_CHECKPOINTS } from './types.ts';
 import type {
   BackendAvailability,
+  ConvertSettings,
   OutputContainer,
   OutputSettings,
   PreflightCheck,
@@ -57,6 +58,8 @@ export const MODE_LABELS: Record<UpscaleMode, string> = {
   restore_only_and_subtitle: 'Standalone demosaic + subtitles',
   upscale_only_and_subtitle: 'Upscale + subtitles',
   restore_then_upscale_and_subtitle: 'Restore + upscale + subtitles',
+  convert_only: 'Convert & Compress',
+  convert_and_subtitle: 'Convert & Compress + Subtitles',
 };
 
 export const SUBTITLE_WORKFLOW_POLICIES = {
@@ -126,6 +129,7 @@ export interface ModeRequestDraft {
   restoration_settings: RestorationSettingsSubset | null;
   upscale: UpscaleSettings | null;
   subtitle: SubtitleSettings | null;
+  convert?: ConvertSettings | null;
   output: OutputSettings;
   queueSettings: BatchQueueModeSummary;
 }
@@ -135,7 +139,12 @@ export const SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = [NIR013_PINNE
 const SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu'];
 
 export function isSubtitleMode(mode: UpscaleMode): mode is SubtitleMode {
-  return (SUBTITLE_MODES as readonly string[]).includes(mode);
+  // Check convert_and_subtitle explicitly to keep legacy SUBTITLE_MODES array shape unchanged.
+  return (SUBTITLE_MODES as readonly string[]).includes(mode) || mode === 'convert_and_subtitle';
+}
+
+export function modeNeedsConvert(mode: UpscaleMode): boolean {
+  return mode === 'convert_only' || mode === 'convert_and_subtitle';
 }
 
 export function isNir014ContractSubtitleMode(mode: UpscaleMode): boolean {
@@ -248,14 +257,17 @@ export function buildModeRequestDraft(params: {
   subtitleWorkflow: SubtitleWorkflowSettings;
   output: OutputSettings;
   restorationSettings?: RestorationSettingsSubset;
+  convertSettings?: ConvertSettings | null;
 }): ModeRequestDraft {
-  const { mode, upscale, subtitleWorkflow, output, restorationSettings = DEFAULT_RESTORATION_SETTINGS_V2 } = params;
+  const { mode, upscale, subtitleWorkflow, output, restorationSettings = DEFAULT_RESTORATION_SETTINGS_V2, convertSettings } = params;
+  const includeConvert = modeNeedsConvert(mode) || (convertSettings !== undefined && convertSettings !== null);
   return {
     mode,
     profile_id: null,
     restoration_settings: modeNeedsRestoration(mode) ? restorationSettings : null,
     upscale: modeNeedsUpscale(mode) ? upscale : null,
     subtitle: isSubtitleMode(mode) ? toSubtitleWireSettings(subtitleWorkflow) : null,
+    ...(includeConvert ? { convert: convertSettings ?? null } : {}),
     output,
     queueSettings: buildBatchQueueModeSummary(mode, subtitleWorkflow, output.container),
   };
@@ -555,6 +567,26 @@ function pipelineReadinessCheck(capabilities: CapabilitiesProbe | undefined): Pr
   };
 }
 
+function muxerReadinessCheck(capabilities: CapabilitiesProbe | undefined): PreflightCheck {
+  const base = { id: 'muxer-readiness', label: 'Muxer / encoder readiness' };
+  if (!capabilities || capabilities.state === 'pending') {
+    return { ...base, status: 'pending', detail: 'Checking GET /api/v2/capabilities for muxer readiness.' };
+  }
+  if (capabilities.state === 'failed') {
+    return { ...base, status: 'blocked', detail: `Capabilities probe unavailable: ${capabilities.message}` };
+  }
+  const muxer = capabilities.value.pipeline.components.muxer;
+  if (!muxer) {
+    return { ...base, status: 'blocked', detail: 'Capabilities response did not report muxer readiness.' };
+  }
+  if (muxer.ready && muxer.v2_bound) {
+    return { ...base, status: 'ready', detail: 'Muxer and encoder runtime (FFmpeg/ffprobe) is ready for conversion.' };
+  }
+  const codePart = muxer.reason_code ? ` (${muxer.reason_code})` : '';
+  const reasonPart = muxer.reason ? ` ${muxer.reason}` : '';
+  return { ...base, status: 'blocked', detail: `Muxer runtime is not ready${codePart}.${reasonPart}`.trim() };
+}
+
 export function buildApiV2Readiness(
   health: HealthProbe,
   models: ModelsProbe,
@@ -571,7 +603,8 @@ export function buildApiV2Readiness(
   restorationSettings: RestorationSettingsSubset = DEFAULT_RESTORATION_SETTINGS_V2,
 ): ApiV2Readiness {
   const route = routeCheck(health);
-  const pipelineCheck = pipelineReadinessCheck(capabilities);
+  const convertMode = modeNeedsConvert(mode);
+  const pipelineCheck = convertMode ? muxerReadinessCheck(capabilities) : pipelineReadinessCheck(capabilities);
   const restoration = restorationSettingsCheck(mode, restorationSettings);
   const restorationModel = modeNeedsRestoration(mode) ? restorationModelCheck(restorationSettings, mode, capabilities) : null;
   const needsUpscaleModel = modeNeedsUpscale(mode);
@@ -603,9 +636,11 @@ export function buildApiV2Readiness(
     summary: ready
       ? isSubtitleMode(mode)
         ? 'Subtitle engine, pipeline, and processing-worker readiness were verified.'
-        : needsUpscaleModel
-          ? 'API v2 preflight passed: pipeline and processing workers are ready, and the selected model is selectable.'
-          : 'API v2 preflight passed: pipeline and processing workers are ready for restoration.'
+        : convertMode
+          ? 'API v2 preflight passed: muxer and processing workers are ready for conversion.'
+          : needsUpscaleModel
+            ? 'API v2 preflight passed: pipeline and processing workers are ready, and the selected model is selectable.'
+            : 'API v2 preflight passed: pipeline and processing workers are ready for restoration.'
       : `Submission blocked. ${firstIssue ? `${firstIssue.label}: ${firstIssue.detail}` : 'Preflight has not reported.'}`,
     checks,
     backendAvailability: {

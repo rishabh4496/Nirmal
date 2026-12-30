@@ -5,12 +5,15 @@ export type UpscaleMode =
   | 'subtitle_only'
   | 'restore_only_and_subtitle'
   | 'upscale_only_and_subtitle'
-  | 'restore_then_upscale_and_subtitle';
+  | 'restore_then_upscale_and_subtitle'
+  | 'convert_only'
+  | 'convert_and_subtitle';
 export type SubtitleMode =
   | 'subtitle_only'
   | 'restore_only_and_subtitle'
   | 'upscale_only_and_subtitle'
-  | 'restore_then_upscale_and_subtitle';
+  | 'restore_then_upscale_and_subtitle'
+  | 'convert_and_subtitle';
 export const SUPPORTED_SUBTITLE_CHECKPOINTS = [
   'faster-whisper-tiny',
   'faster-whisper-base',
@@ -53,7 +56,130 @@ export type OutputContainer = 'auto' | 'mp4' | 'mkv';
 export type OutputCodec = 'h264' | 'hevc' | 'av1';
 export type OutputQuality = 'same_as_source' | 'higher';
 export type OverwritePolicy = 'reject' | 'replace';
-export type ColorPolicy = 'sdr_bt709_only';
+export type ColorPolicy = 'sdr_bt709_only' | 'preserve_source';
+export type ConvertPreset =
+  | 'cinema_projector'
+  | 'max_compress_5x'
+  | 'universal_tv_mobile'
+  | 'rtx_turbo_gpu'
+  | 'custom';
+export type ConvertRateMode = 'target_vmaf' | 'target_size' | 'crf';
+export type ConvertEncoderPreference = 'auto' | 'nvenc' | 'cpu';
+export type ConvertAudioMode = 'copy' | 'aac_192k' | 'opus_128k';
+export type ConvertDenoiseMode = 'off' | 'light_hqdn3d' | 'vulkan_nlmeans';
+
+export interface ConvertSettings {
+  preset: ConvertPreset;
+  codec: 'av1' | 'hevc' | 'h264';
+  bit_depth: 8 | 10;
+  rate_mode: ConvertRateMode;
+  target_vmaf: number;
+  target_size_mb: number | null;
+  target_size_percent: number | null;
+  crf: number | null;
+  min_vmaf_floor: number;
+  encoder_preference: ConvertEncoderPreference;
+  audio_mode: ConvertAudioMode;
+  deband: boolean;
+  denoise: ConvertDenoiseMode;
+  film_grain: number;
+  sharpen: number;
+  faststart: boolean;
+}
+
+export interface ConvertResultSummary {
+  input_bytes: number | null;
+  output_bytes: number | null;
+  compression_ratio: number | null;
+  chosen_crf: number | null;
+  vmaf_score: number | null;
+  xpsnr: number | null;
+  encoder_used: string | null;
+  bit_depth: number | null;
+  faststart_verified: boolean | null;
+  vmaf_floor_warning: boolean | null;
+}
+
+export const CONVERT_PRESET_DEFAULTS: Record<Exclude<ConvertPreset, 'custom'>, ConvertSettings> = {
+  cinema_projector: {
+    preset: 'cinema_projector',
+    codec: 'av1',
+    bit_depth: 10,
+    rate_mode: 'target_vmaf',
+    target_vmaf: 95.0,
+    target_size_mb: null,
+    target_size_percent: null,
+    crf: null,
+    min_vmaf_floor: 93.0,
+    encoder_preference: 'auto',
+    audio_mode: 'aac_192k',
+    deband: false,
+    denoise: 'off',
+    film_grain: 0,
+    sharpen: 0,
+    faststart: true,
+  },
+  max_compress_5x: {
+    preset: 'max_compress_5x',
+    codec: 'av1',
+    bit_depth: 10,
+    rate_mode: 'target_size',
+    target_vmaf: 95.0,
+    target_size_mb: null,
+    target_size_percent: 20,
+    crf: null,
+    min_vmaf_floor: 93.0,
+    encoder_preference: 'auto',
+    audio_mode: 'aac_192k',
+    deband: true,
+    denoise: 'off',
+    film_grain: 8,
+    sharpen: 0,
+    faststart: true,
+  },
+  universal_tv_mobile: {
+    preset: 'universal_tv_mobile',
+    codec: 'hevc',
+    bit_depth: 10,
+    rate_mode: 'target_vmaf',
+    target_vmaf: 95.0,
+    target_size_mb: null,
+    target_size_percent: null,
+    crf: null,
+    min_vmaf_floor: 93.0,
+    encoder_preference: 'auto',
+    audio_mode: 'aac_192k',
+    deband: false,
+    denoise: 'off',
+    film_grain: 0,
+    sharpen: 0,
+    faststart: true,
+  },
+  rtx_turbo_gpu: {
+    preset: 'rtx_turbo_gpu',
+    codec: 'av1',
+    bit_depth: 10,
+    rate_mode: 'target_vmaf',
+    target_vmaf: 94.0,
+    target_size_mb: null,
+    target_size_percent: null,
+    crf: null,
+    min_vmaf_floor: 93.0,
+    encoder_preference: 'nvenc',
+    audio_mode: 'aac_192k',
+    deband: false,
+    denoise: 'off',
+    film_grain: 0,
+    sharpen: 0,
+    faststart: true,
+  },
+};
+
+export function createDefaultConvertSettings(
+  preset: Exclude<ConvertPreset, 'custom'> = 'cinema_projector',
+): ConvertSettings {
+  return { ...CONVERT_PRESET_DEFAULTS[preset] };
+}
 export const SPLICE_MODES = ['auto', 'smart_gop', 'full_reencode'] as const;
 export type SpliceMode = typeof SPLICE_MODES[number];
 export type SegmentationEnabled = 'auto' | 'true' | 'false';
