@@ -117,6 +117,7 @@ describe('Studio workspace tabs and preserved controls', () => {
       assert.deepEqual(optionValues, expectedModes)
       assert.match(selectMatch[1]!, /value="restore_then_upscale"[^>]*>Restore \+ upscale \(unavailable\)/)
       assert.match(selectMatch[1]!, /value="restore_then_upscale_and_subtitle"[^>]*>Restore \+ upscale \+ subtitles \(unavailable\)/)
+      assert.match(selectMatch[1]!, /value="restore_only"[^>]*>Standalone demosaic \(restore only\)/)
       assert.match(html, /No model descriptors are available\./)
     })
   })
