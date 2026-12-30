@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import gc
+import importlib
 import json
 import os
 import re
 import struct
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -18,7 +20,9 @@ from typing import Any, Literal
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from nirmal.core.models_v2 import ConvertSettings
 
 from .model_hub import DEFAULT_MODELS_ROOT, MANIFEST_NAME, LocalModelManifest, LocalRuntime
 
@@ -43,7 +47,10 @@ class _ProbeBody(_PreviewBody):
 class _FrameBody(_PreviewBody):
     frame_index: int | None = Field(default=None, ge=0)
     timestamp_seconds: float | None = Field(default=None, ge=0)
-    render_mode: Literal["original", "demosaic", "upscale", "demosaic_and_upscale"] = "original"
+    render_mode: Literal[
+        "original", "demosaic", "upscale", "demosaic_and_upscale", "convert"
+    ] = "original"
+    convert_settings: dict[str, Any] | None = None
     restoration_model_id: Literal["kiyo-v4", "kiyo-ltx-v1.2"] = "kiyo-v4"
     non_commercial_accepted: bool = False
     upscale_model_id: Literal[
@@ -553,6 +560,13 @@ def _render_frame(
     *,
     manifest_path: str | Path | None = None,
 ) -> dict[str, Any]:
+    convert_settings: ConvertSettings | None = None
+    if body.render_mode == "convert":
+        try:
+            convert_settings = ConvertSettings.model_validate(body.convert_settings or {})
+        except ValidationError as exc:
+            raise _PreviewFault(422, "validation_error", "Invalid convert_settings.") from exc
+
     av = _require_av()
     try:
         import numpy as np
@@ -584,6 +598,65 @@ def _render_frame(
         return result
 
     started = time.perf_counter()
+    if body.render_mode == "convert":
+        try:
+            encoder = importlib.import_module("nirmal.convert.encoder")
+            preview_convert_frame = encoder.preview_convert_frame
+        except (ImportError, AttributeError) as exc:
+            raise _PreviewFault(
+                503,
+                "convert_engine_unavailable",
+                "The local conversion preview engine is not available.",
+            ) from exc
+        try:
+            with tempfile.TemporaryDirectory(prefix="nirmal-convert-preview-") as workdir:
+                converted, estimate = preview_convert_frame(
+                    path,
+                    selected_index,
+                    convert_settings,
+                    workdir=Path(workdir),
+                )
+            image_data_url = _png_data_url(converted)
+            estimate_fields = (
+                "estimated_bytes",
+                "estimated_ratio",
+                "estimated_vmaf",
+                "estimated_xpsnr",
+                "chosen_crf",
+                "encoder",
+            )
+            convert_estimate = {
+                field: (
+                    estimate.get(field)
+                    if isinstance(estimate, dict)
+                    else getattr(estimate, field, None)
+                )
+                for field in estimate_fields
+            }
+            result.update(
+                rendered_data_url=image_data_url,
+                image_data_url=image_data_url,
+                convert_estimate=convert_estimate,
+                render_available=True,
+                render_error=None,
+                render_error_code=None,
+                render_ms=max(0, round((time.perf_counter() - started) * 1000)),
+                model_used=convert_estimate["encoder"],
+            )
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+            result.update(
+                rendered_data_url=None,
+                image_data_url=None,
+                convert_estimate=None,
+                render_available=False,
+                render_error=error,
+                render_error_code="convert_preview_failed",
+                render_ms=max(0, round((time.perf_counter() - started) * 1000)),
+                model_used=None,
+            )
+        return result
+
     try:
         if _ltx_acceptance_required(body) and not _persisted_non_commercial_acceptance(manifest_path):
             raise RuntimeError(

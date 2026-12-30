@@ -48,6 +48,7 @@ from nirmal.core import (
     ValidationFailure,
 )
 from nirmal.core.models_v2 import (
+    CONVERT_MODES,
     RESTORATION_MODES,
     SUBTITLE_MODES,
     UNSUPPORTED_V2_MODES,
@@ -991,7 +992,7 @@ def _build_v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dic
         except (ValueError, OSError):
             rejected(path, "Input could not be probed.", metadata=metadata)
             continue
-        if body.mode != "subtitle_only":
+        if body.mode != "subtitle_only" and body.output.color_policy == "sdr_bt709_only":
             try:
                 verdict = package.classify_color(probe)
             except (ValueError, OSError):
@@ -1005,6 +1006,14 @@ def _build_v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dic
         subtitle_count = int(getattr(probe, "subtitle_stream_count", 0) or 0)
         audio_count = int(getattr(probe, "audio_stream_count", 0) or 0)
         subtitle_action: str | None = None
+        convert_audio_mode = (
+            body.convert.audio_mode
+            if body.mode in CONVERT_MODES and body.convert is not None
+            else None
+        )
+        requested_container = body.output.container
+        if requested_container == "auto" and convert_audio_mode == "opus_128k":
+            requested_container = "mkv"
         if body.mode in SUBTITLE_MODES:
             if body.mode == "subtitle_only" and subtitle_count > 0:
                 # subtitle_only generates nothing; a source that already has subtitles is an explicit no-op.
@@ -1034,19 +1043,39 @@ def _build_v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dic
                     continue
             else:
                 subtitle_action = "generate"
-            container = resolve_subtitle_container(body.output.container, existing_codecs)
+            container = resolve_subtitle_container(requested_container, existing_codecs)
             if container is None:
                 # No allowed container can stream-copy the existing tracks: reject before dispatch.
                 rejected(
                     path,
                     "Existing subtitle tracks cannot be kept in the requested container.",
-                    details={"reason_code": "subtitle_container_incompatible", "codecs": _safe_codec_names(existing_codecs), "container": body.output.container},
+                    details={"reason_code": "subtitle_container_incompatible", "codecs": _safe_codec_names(existing_codecs), "container": requested_container},
+                    metadata=metadata,
+                )
+                manifest[-1]["error"]["code"] = "subtitle_container_incompatible"
+                continue
+        elif body.mode in CONVERT_MODES and subtitle_count > 0:
+            try:
+                existing_codecs = _existing_subtitle_codecs(path)
+            except (ValueError, OSError):
+                rejected(path, "Input could not be probed.", metadata=metadata)
+                continue
+            container = resolve_subtitle_container(requested_container, existing_codecs)
+            if container is None:
+                rejected(
+                    path,
+                    "Existing subtitle tracks cannot be kept in the requested container.",
+                    details={
+                        "reason_code": "subtitle_container_incompatible",
+                        "codecs": _safe_codec_names(existing_codecs),
+                        "container": requested_container,
+                    },
                     metadata=metadata,
                 )
                 manifest[-1]["error"]["code"] = "subtitle_container_incompatible"
                 continue
         else:
-            container = body.output.container
+            container = requested_container
             if container == "auto":
                 if subtitle_count > 0:
                     try:
@@ -1056,12 +1085,27 @@ def _build_v2_manifest(body: BatchCreateRequest, package: Any) -> tuple[list[dic
                         container = "mkv"
                 else:
                     container = "mp4"
+        if convert_audio_mode == "opus_128k" and container != "mkv":
+            rejected(
+                path,
+                "The opus_128k audio mode requires an MKV output container.",
+                details={
+                    "reason_code": "audio_container_incompatible",
+                    "audio_mode": convert_audio_mode,
+                    "container": container,
+                },
+                metadata=metadata,
+            )
+            manifest[-1]["error"]["code"] = "audio_container_incompatible"
+            continue
         extension = ".mkv" if container == "mkv" else ".mp4"
         output_label = {
             "restore_only": "restored",
             "upscale_only": "upscaled",
             "restore_then_upscale": "restored-upscaled",
             "subtitle_only": "subtitled",
+            "convert_only": "converted",
+            "convert_and_subtitle": "converted-subtitled",
             "restore_only_and_subtitle": "restored-subtitled",
             "upscale_only_and_subtitle": "upscaled-subtitled",
             "restore_then_upscale_and_subtitle": "restored-upscaled-subtitled",
@@ -1139,9 +1183,7 @@ def create_app(
     capability_cache = CapabilityCache(runtime=runtime, executor_bound=production_executor_bound)
 
     def default_model_is_selectable() -> bool:
-        # A v2 video job is dispatchable when the bound executor implements
-        # video modes and at least one verified video model (upscaler or the
-        # restoration stack) has its runtime on this machine.
+        # AI video modes need a verified model; conversion modes use muxer readiness.
         modes = getattr(production_v2_executor, "supported_modes", None)
         if not modes or not set(modes) & VIDEO_REQUIRED_MODES:
             return False
@@ -1331,6 +1373,31 @@ def create_app(
                     "This build has no connected subtitle processing worker, so the batch cannot be queued.",
                     retryable=True,
                 )
+        elif body.mode in CONVERT_MODES:
+            for item in manifest:
+                if item.get("state") != "queued":
+                    continue
+                ready, reason = v2_dispatcher.mode_ready_for(
+                    {
+                        "request": {
+                            "mode": body.mode,
+                            "subtitle": body.subtitle.model_dump(mode="json") if body.subtitle is not None else None,
+                            "subtitle_action": item.get("subtitle_action"),
+                        }
+                    }
+                )
+                if not ready:
+                    if (
+                        body.mode == "convert_and_subtitle"
+                        and item.get("subtitle_action") != "preserve_existing"
+                    ):
+                        raise _ApiFault(
+                            409,
+                            "subtitle_engine_not_available",
+                            "The selected local subtitle engine is not available.",
+                            details={"reason_code": "subtitle_engine_unavailable"},
+                        )
+                    raise _ApiFault(503, "workers_not_ready", reason, retryable=True)
         elif body.mode != "subtitle_only" and not v2_dispatcher.processing_workers_ready:
             raise _ApiFault(
                 503,
@@ -1511,6 +1578,7 @@ def create_app(
             "restoration_settings": body.restoration_settings.model_dump(mode="json", exclude_unset=True) if body.restoration_settings else None,
             "upscale": body.upscale.model_dump(mode="json") if body.upscale else None,
             "subtitle": body.subtitle.model_dump(mode="json") if body.subtitle else None,
+            "convert": body.convert.model_dump(mode="json") if body.convert else None,
             "segmentation": body.segmentation.model_dump(mode="json") if body.segmentation else None,
             "output": body.output.model_dump(mode="json"),
         }))

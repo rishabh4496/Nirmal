@@ -21,6 +21,10 @@ SUBTITLE_CHECKPOINTS = [
     "faster-whisper-large-v3-turbo",
 ]
 
+CONVERTER_ENCODERS = {"libsvtav1", "av1_nvenc", "hevc_nvenc", "libx265", "libx264"}
+CONVERTER_AUDIO_ENCODERS = {"libopus", "aac"}
+CONVERTER_FILTERS = {"libvmaf", "xpsnr", "deband", "nlmeans_vulkan"}
+
 PROBE_TIMEOUT_SECONDS = 1.5
 CACHE_SECONDS = 5.0
 
@@ -282,26 +286,44 @@ def probe_capabilities(runtime: Any | None = None, *, executor_bound: bool = Tru
         "hwaccels": [],
         "video_encoders": [],
         "nvenc_encoders": [],
+        "converter_encoders": [],
+        "converter_audio_encoders": [],
+        "converter_filters": [],
+        "converter_ready": False,
         "verified": False,
     }
     if ffmpeg["available"] and ffmpeg["path"]:
         hwaccels = _run([str(ffmpeg["path"]), "-hide_banner", "-hwaccels"])
         encoders = _run([str(ffmpeg["path"]), "-hide_banner", "-encoders"])
+        filters = _run([str(ffmpeg["path"]), "-hide_banner", "-filters"])
         if hwaccels and hwaccels.returncode == 0:
             ffmpeg_features["hwaccels"] = [line.strip() for line in hwaccels.stdout.splitlines() if line.strip() and not line.startswith("Hardware acceleration methods:")]
         if encoders and encoders.returncode == 0:
             video_encoders: list[str] = []
+            audio_encoders: list[str] = []
             for line in encoders.stdout.splitlines():
                 fields = line.split()
                 # FFmpeg's encoder listing starts video rows with a V flag. Keep
                 # the observed executable names, not guessed availability by GPU.
                 if len(fields) >= 2 and len(fields[0]) == 6 and fields[0][0] == "V":
                     video_encoders.append(fields[1])
+                elif len(fields) >= 2 and len(fields[0]) == 6 and fields[0][0] == "A":
+                    audio_encoders.append(fields[1])
             ffmpeg_features["video_encoders"] = sorted(set(video_encoders))
             ffmpeg_features["nvenc_encoders"] = [
                 encoder for encoder in ffmpeg_features["video_encoders"]
                 if encoder.endswith("_nvenc")
             ]
+            ffmpeg_features["converter_encoders"] = sorted(set(video_encoders) & CONVERTER_ENCODERS)
+            ffmpeg_features["converter_audio_encoders"] = sorted(set(audio_encoders) & CONVERTER_AUDIO_ENCODERS)
+        if filters and filters.returncode == 0:
+            observed_filters = set()
+            for line in filters.stdout.splitlines():
+                fields = line.split()
+                if len(fields) >= 2 and len(fields[0]) == 3:
+                    observed_filters.add(fields[1])
+            ffmpeg_features["converter_filters"] = sorted(observed_filters & CONVERTER_FILTERS)
+        ffmpeg_features["converter_ready"] = bool(ffmpeg["available"] and ffprobe["available"])
         ffmpeg_features["verified"] = bool(hwaccels and hwaccels.returncode == 0 and encoders and encoders.returncode == 0)
 
     return {
@@ -429,9 +451,10 @@ def _pipeline_readiness(runtime: Any | None = None, *, executor_bound: bool = Tr
         "executor": component(
             True,
             None if executor_bound else "executor_not_bound",
-            "The production v2 executor binds all seven modes: subtitle_only, restore_only, upscale_only, "
+            "The production v2 executor binds all nine modes: subtitle_only, restore_only, upscale_only, "
             "restore_only_and_subtitle, upscale_only_and_subtitle, restore_then_upscale, and "
-            "restore_then_upscale_and_subtitle. Each mode still runs only when its stage runtimes are ready.",
+            "restore_then_upscale_and_subtitle, convert_only, and convert_and_subtitle. "
+            "Each mode still runs only when its stage runtimes are ready.",
         ),
         "scanner": component(
             bool(facts["detector_ready"]),
@@ -502,6 +525,8 @@ def _pipeline_readiness(runtime: Any | None = None, *, executor_bound: bool = Tr
         "upscale_only_and_subtitle": mode("upscale", "subtitles"),
         "restore_then_upscale": restore_mode("scanner", "restore", "verifier", "upscale"),
         "restore_then_upscale_and_subtitle": restore_mode("scanner", "restore", "verifier", "upscale", "subtitles"),
+        "convert_only": mode(),
+        "convert_and_subtitle": mode("subtitles"),
     }
     available = bool(executor_bound and muxer_ready and (upscale_ready or restore_ready))
     if available:

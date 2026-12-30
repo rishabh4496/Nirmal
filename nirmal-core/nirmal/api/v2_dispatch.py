@@ -11,6 +11,7 @@ probe cannot make processing look ready.
 from __future__ import annotations
 
 import asyncio
+import shutil
 import threading
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
@@ -18,6 +19,7 @@ from typing import Any, Protocol
 from nirmal.core import JobStore
 from nirmal.core.models_v2 import (
     COMBINED_SUBTITLE_MODES,
+    CONVERT_MODES,
     SUBTITLE_MODES,
     UNSUPPORTED_V2_MODES,
     VIDEO_ONLY_MODES,
@@ -98,6 +100,10 @@ class V2JobDispatcher:
         except Exception:  # noqa: BLE001 - readiness is fail-closed
             return False
 
+    @staticmethod
+    def _muxer_ready() -> bool:
+        return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
     @property
     def processing_workers_ready(self) -> bool:
         """Whether this instance has a usable v2 video worker and verified model.
@@ -139,7 +145,9 @@ class V2JobDispatcher:
         mode = request.get("mode")
         if mode not in SUBTITLE_MODES:
             return True
-        if mode in COMBINED_SUBTITLE_MODES and request.get("subtitle_action") == "preserve_existing":
+        if (
+            mode in COMBINED_SUBTITLE_MODES or mode == "convert_and_subtitle"
+        ) and request.get("subtitle_action") == "preserve_existing":
             return True
         return self.subtitle_engine_ready_for_settings(request.get("subtitle"))
 
@@ -147,12 +155,24 @@ class V2JobDispatcher:
         """Evaluate per-mode readiness against one job's frozen request snapshot."""
         if self._closed:
             return False, "The v2 dispatcher is shutting down."
-        if not self._executor_ready():
-            return False, "No usable v2 processing worker is bound."
         request = snapshot.get("request") or {}
         mode = request.get("mode")
         if mode in UNSUPPORTED_V2_MODES:
             return False, f"{mode} is not supported until a v2 executor implements it."
+        if mode in CONVERT_MODES:
+            if not self._executor_ready():
+                return False, "No usable v2 processing worker is bound."
+            if not self._muxer_ready():
+                return False, "FFmpeg and ffprobe are required for conversion."
+            if (
+                mode == "convert_and_subtitle"
+                and request.get("subtitle_action") != "preserve_existing"
+                and not self.subtitle_engine_ready_for_settings(request.get("subtitle"))
+            ):
+                return False, "The subtitle engine is not available for this job's selected checkpoint and device."
+            return True, ""
+        if not self._executor_ready():
+            return False, "No usable v2 processing worker is bound."
         if mode in VIDEO_ONLY_MODES:
             if not self._video_model_ready():
                 return False, "No usable v2 processing worker and verified selectable model are bound."
