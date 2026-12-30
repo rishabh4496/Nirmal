@@ -330,6 +330,8 @@ def _readiness_inputs(runtime: Any) -> dict[str, Any]:
         "restore_ready": False,
         "restore_reason": "restoration_engine_unavailable",
         "ltx_ready": False,
+        "v4_ready": False,
+        "restoration_models_ready": [],
         "detector_ready": False,
         "detector_reason": "detector_missing",
         "ffmpeg": shutil.which("ffmpeg") is not None,
@@ -360,6 +362,13 @@ def _readiness_inputs(runtime: Any) -> dict[str, Any]:
         facts["restore_ready"] = bool(restoration.ready)
         facts["restore_reason"] = None if restoration.ready else _safe_reason(restoration.reason_code, "restoration_engine_unavailable")
         facts["ltx_ready"] = bool(restoration.ltx_ready)
+        facts["v4_ready"] = bool(getattr(restoration, "v4_ready", False))
+        ltx_model_ready = bool(getattr(restoration, "ltx_model_ready", facts["ltx_ready"]))
+        facts["restoration_models_ready"] = [
+            model_id
+            for model_id, ready in (("kiyo-v4", facts["v4_ready"]), ("kiyo-ltx-v1.2", ltx_model_ready))
+            if ready
+        ]
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -421,7 +430,9 @@ def _pipeline_readiness(runtime: Any | None = None, *, executor_bound: bool = Tr
         "restore": component(
             restore_ready,
             facts["restore_reason"] if facts["restore_reason"] else ("muxer_runtime_missing" if not muxer_ready else None),
-            "Stage 2 restores detected spans through the isolated LTX worker (optional single custom LoRA) and needs the verified detector, worker interpreter, and read-only weights.",
+            "Stage 2 restores detected spans through the ready local restoration model(s): "
+            + (", ".join(facts["restoration_models_ready"]) if facts["restoration_models_ready"] else "none")
+            + ". Kiyo v4 uses the native in-process PyTorch worker; Kiyo LTX v1.2 uses the isolated LTX worker.",
         ),
         "upscale": component(
             upscale_ready,
@@ -453,8 +464,9 @@ def _pipeline_readiness(runtime: Any | None = None, *, executor_bound: bool = Tr
         ),
         "ltx_worker": component(
             bool(facts["ltx_ready"]),
-            facts["restore_reason"] if not facts["ltx_ready"] else None,
+            facts["restore_reason"] if not facts["ltx_ready"] and not facts["v4_ready"] else ("native_kiyo_v4_ready" if facts["v4_ready"] and not facts["ltx_ready"] else None),
             "The isolated LTX subprocess needs NIRMAL_LTX_WORKER_PYTHON (or an adopted Kukkiri interpreter) and the matching read-only ltx-v1.2 weights.",
+            required=not facts["v4_ready"],
         ),
     }
     if upscale_ready:
@@ -464,14 +476,21 @@ def _pipeline_readiness(runtime: Any | None = None, *, executor_bound: bool = Tr
         blocking = [name for name in ("executor", "muxer", *needs) if not components[name]["ready"]]
         return {"available": not blocking, "blocking_components": blocking}
 
+    restore_worker_requirement = () if facts["v4_ready"] else ("ltx_worker",)
+
+    def restore_mode(*other_needs: str) -> dict[str, Any]:
+        result = mode(*other_needs, *restore_worker_requirement)
+        result["restoration_models_ready"] = list(facts["restoration_models_ready"])
+        return result
+
     modes = {
         "subtitle_only": mode("subtitles"),
-        "restore_only": mode("scanner", "restore", "verifier", "ltx_worker"),
+        "restore_only": restore_mode("scanner", "restore", "verifier"),
         "upscale_only": mode("upscale"),
-        "restore_only_and_subtitle": mode("scanner", "restore", "verifier", "ltx_worker", "subtitles"),
+        "restore_only_and_subtitle": restore_mode("scanner", "restore", "verifier", "subtitles"),
         "upscale_only_and_subtitle": mode("upscale", "subtitles"),
-        "restore_then_upscale": mode("scanner", "restore", "verifier", "ltx_worker", "upscale"),
-        "restore_then_upscale_and_subtitle": mode("scanner", "restore", "verifier", "ltx_worker", "upscale", "subtitles"),
+        "restore_then_upscale": restore_mode("scanner", "restore", "verifier", "upscale"),
+        "restore_then_upscale_and_subtitle": restore_mode("scanner", "restore", "verifier", "upscale", "subtitles"),
     }
     available = bool(executor_bound and muxer_ready and (upscale_ready or restore_ready))
     if available:

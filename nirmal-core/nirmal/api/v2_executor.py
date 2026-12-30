@@ -4,7 +4,7 @@ Modes and their real stage bindings:
 
 * ``subtitle_only``: pinned local faster-whisper engine -> verified subtitle mux.
 * ``restore_only`` (+ ``_and_subtitle``): Stage 1 RF-DETR scan -> Stage 2 isolated
-  LTX restore (optional single custom LoRA) -> Stage 3 residual verification ->
+  LTX or native Kiyo v4 restore -> Stage 3 residual verification ->
   Stage 4 verified frame-replacement assembly (audio stream-copied).
 * ``upscale_only`` (+ ``_and_subtitle``): verified Spandrel ``.safetensors``
   model over PyAV decode -> lossless-quality verified parts -> FFmpeg final mux
@@ -26,6 +26,7 @@ import asyncio
 import contextlib
 import gc
 import hashlib
+import importlib
 import json
 import logging
 import math
@@ -180,7 +181,7 @@ class V2StageBindings:
 
     load_detector: Callable[[str, str, str | None], Any] = _default_load_detector
     load_verification_detector: Callable[[dict[str, Any], str, str, str | None], Any] = _default_load_verification_detector
-    create_restore_worker: Callable[[str, str], Any] | None = None
+    create_restore_worker: Callable[..., Any] | None = None
     create_upscaler: Callable[[str, str | None, Any], Any] = _default_create_upscaler
     generate_subtitles: Callable[..., Any] = generate_subtitles
     scan_video: Callable[..., Any] = field(default_factory=lambda: _lazy("nirmal.scanner", "scan_video"))
@@ -1287,6 +1288,27 @@ class ProductionV2Executor:
 
     # -- restoration (Stage 1-3) ---------------------------------------------
 
+    def _create_restore_worker(self, settings: dict[str, Any], status: Any, device: str) -> Any:
+        """Create the selected local restoration client without importing it at startup."""
+        model_id = settings.get("model_id", "kiyo-ltx-v1.2")
+        if model_id == "kiyo-v4":
+            if self._bindings.create_restore_worker is not None:
+                return self._bindings.create_restore_worker(status.weights_root, device=device)
+            try:
+                engine = importlib.import_module("nirmal.engines.kiyo_v4_engine")
+                client_type = getattr(engine, "KiyoV4WorkerClient")
+            except (ImportError, AttributeError) as exc:
+                raise _ExecutionError(
+                    "restoration_engine_not_installed",
+                    "The native Kiyo v4 restoration worker is unavailable in this Nirmal environment.",
+                    stage="restore",
+                    remediation="Install or merge the local kiyo_v4_engine worker module.",
+                    recoverable=True,
+                ) from exc
+            return client_type(status.weights_root, device=device)
+        create_worker = self._bindings.create_restore_worker or self._runtime.ltx_client
+        return create_worker(status.weights_root, status.python_executable)
+
     def _run_restoration(self, ctx: _JobContext, source_info: _MediaInfo) -> _RestoreOutcome:
         from nirmal.api.jobs import _resolve_scan_device
         from nirmal.core.models import SourceMedia, SpanKind, SpanManifest, SpanRecord, SpanROI, SpanState
@@ -1296,17 +1318,25 @@ class ProductionV2Executor:
         from nirmal.scanner.manifest import sha256_file
 
         settings = dict(ctx.request["restoration_settings"])
+        model_id = settings.get("model_id", "kiyo-ltx-v1.2")
+        uses_kiyo_v4 = model_id == "kiyo-v4"
         status = self._runtime.restoration_status(settings)
-        if not status.ready or status.weights_root is None or status.python_executable is None:
+        if not status.ready or status.weights_root is None or (not uses_kiyo_v4 and status.python_executable is None):
+            if uses_kiyo_v4:
+                message = "The verified Kiyo v4 restoration stack (licensed detector, native worker, and weights) is not ready."
+                remediation = "Configure a restoration weights root with the pinned v4 restorer and RF-DETR detector artifacts, and install the local PyTorch/safetensors runtime."
+            else:
+                message = "The verified restoration stack (licensed detector, LTX worker, weights) is not ready."
+                remediation = "Configure NIRMAL_LTX_WORKER_PYTHON and a weights root, or adopt Kukkiri weights in the Model Hub."
             raise _ExecutionError(
                 status.reason_code or "restoration_engine_unavailable",
-                "The verified restoration stack (licensed detector, LTX worker, weights) is not ready.",
+                message,
                 stage="scan",
-                remediation="Configure NIRMAL_LTX_WORKER_PYTHON and a weights root, or adopt Kukkiri weights in the Model Hub.",
+                remediation=remediation,
                 recoverable=True,
             )
         if settings.get("full_frame") is True:
-            raise _ExecutionError("full_frame_unsupported", "Full-frame restoration is unavailable in the LTX worker contract.", stage="scan")
+            raise _ExecutionError("full_frame_unsupported", "Full-frame restoration is unavailable in the selected worker contract.", stage="scan")
         if settings.get("respect_hard_cuts", True) is not True:
             raise _ExecutionError("hard_cut_protection_required", "Stage 1 requires hard-cut protection to remain enabled.", stage="scan")
 
@@ -1423,8 +1453,7 @@ class ProductionV2Executor:
             crop_align_multiple=32,
             adapter_path=lora_paths[0] if len(lora_paths) == 1 else None,
         )
-        create_worker = self._bindings.create_restore_worker or self._runtime.ltx_client
-        worker = create_worker(status.weights_root, status.python_executable)
+        worker = self._create_restore_worker(settings, status, device)
         replacements = ReplacementFrameStore(expected_hw=(height, width), spill_dir=ctx.workdir / "replacements", max_memory_frames=16)
         cancel_event = threading.Event()
 

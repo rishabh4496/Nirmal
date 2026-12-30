@@ -47,6 +47,7 @@ DEFAULT_MODELS_ROOT = CORE_ROOT / "models"
 MANIFEST_NAME = "model-hub.json"
 DOCUMENTED_KUKKIRI_MODELS_ROOT = Path("F:/kukkiri/models")
 RESTORATION_MODEL_ID = "kiyo-ltx-v1.2"
+KIYO_V4_MODEL_ID = "kiyo-v4"
 RESTORATION_WEIGHTS_VERSION = "ltx-v1.2"
 SUBTITLE_CHECKPOINT = "faster-whisper-small"
 CATEGORIES = ("restoration", "detector", "upscale", "subtitle", "lora")
@@ -59,6 +60,9 @@ _TRANSFER_CHUNK = 1024 * 1024
 _MAX_LORA_BYTES = 32 * 1024**3
 _MAX_SAFETENSORS_HEADER = 100 * 1024 * 1024
 _REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_PINNED_CATALOG_IDS = frozenset({"rfdetr-seg-medium", KIYO_V4_MODEL_ID, "flashvsr-plus", "seedvr2-3b"})
+_CATALOG_PIN_CACHE: dict[tuple[Any, ...], bool] = {}
+_CATALOG_PIN_CACHE_LOCK = threading.Lock()
 # Subtitle engine reason codes produced before checkpoint bytes are verified.
 _SUBTITLE_ARTIFACT_REASONS = frozenset({
     "model_missing",
@@ -171,6 +175,59 @@ def _sha256_file(path: Path, cancel_event: threading.Event | None = None) -> str
     return digest.hexdigest()
 
 
+def _catalog_artifacts(model: Any) -> tuple[Any, ...]:
+    """Return the files that make each fast-catalog model actually usable."""
+    artifacts = tuple(model.artifacts)
+    if model.model_id == "rfdetr-seg-medium":
+        return tuple(artifact for artifact in artifacts if artifact.name in {"detector.safetensors", "detector.json"})
+    if model.model_id == KIYO_V4_MODEL_ID:
+        return tuple(artifact for artifact in artifacts if artifact.name in {"restorer.safetensors", "detector.safetensors", "detector.json"})
+    return artifacts
+
+
+def _cached_registry_pin_matches(path: Path, artifact: Any) -> bool:
+    """Check a pinned file once per path and stable file metadata.
+
+    Large diffusion checkpoints are only rehashed when their size or timestamp
+    changes, keeping subsequent Model Hub catalog reads independent of weight
+    file size.
+    """
+    expected_bytes = getattr(artifact, "expected_bytes", None)
+    expected_sha256 = str(getattr(artifact, "sha256", "") or "").lower()
+    if type(expected_bytes) is not int or expected_bytes <= 0 or not _SHA256.fullmatch(expected_sha256):
+        return False
+    try:
+        metadata = path.stat()
+        if not path.is_file() or metadata.st_size != expected_bytes:
+            return False
+        normalized_path = os.path.normcase(str(path.resolve(strict=False)))
+        key = (
+            normalized_path,
+            metadata.st_size,
+            metadata.st_mtime_ns,
+            getattr(metadata, "st_ctime_ns", None),
+            getattr(metadata, "st_ino", None),
+            expected_bytes,
+            expected_sha256,
+        )
+    except OSError:
+        return False
+    with _CATALOG_PIN_CACHE_LOCK:
+        cached = _CATALOG_PIN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        actual_sha256 = _sha256_file(path)
+    except OSError:
+        return False
+    matched = hmac.compare_digest(actual_sha256.lower(), expected_sha256)
+    with _CATALOG_PIN_CACHE_LOCK:
+        _CATALOG_PIN_CACHE[key] = matched
+        if len(_CATALOG_PIN_CACHE) > 4096:
+            _CATALOG_PIN_CACHE.pop(next(iter(_CATALOG_PIN_CACHE)))
+    return matched
+
+
 # ---------------------------------------------------------------------------
 # Durable local manifest (adopted roots, interpreter, registered LoRAs)
 # ---------------------------------------------------------------------------
@@ -276,6 +333,8 @@ class RestorationStatus:
     ltx_ready: bool = False
     detector_ready: bool = False
     adapter_path: str | None = None
+    v4_ready: bool = False
+    ltx_model_ready: bool = False
 
 
 @dataclass(frozen=True)
@@ -427,16 +486,34 @@ class LocalRuntime:
         )
 
     def restoration_status(self, settings: Mapping[str, Any] | None = None) -> RestorationStatus:
+        aggregate = settings is None
         settings = dict(settings or {})
-        model_id = settings.get("model_id", RESTORATION_MODEL_ID)
+        model_id = "__any_restoration__" if aggregate else settings.get("model_id", RESTORATION_MODEL_ID)
         raw_loras = settings.get("lora_paths") or []
         loras = [str(item) for item in raw_loras] if isinstance(raw_loras, list) else []
-        python = self.ltx_python()
+        python = self.ltx_python() if model_id in {RESTORATION_MODEL_ID, "__any_restoration__"} else None
         roots = self.restoration_roots()
         key = ("restoration", model_id, tuple(loras), python, tuple(str(root) for root in roots))
         return self._cache.get(key, lambda: self._restoration_status(model_id, loras, python, roots))
 
     def _restoration_status(self, model_id: Any, loras: list[str], python: str | None, roots: list[Path]) -> RestorationStatus:
+        if model_id == "__any_restoration__":
+            ltx = self._restoration_status(RESTORATION_MODEL_ID, loras, python, roots)
+            v4 = self._restoration_status(KIYO_V4_MODEL_ID, [], None, roots)
+            selected = ltx if ltx.ready else v4
+            return RestorationStatus(
+                ready=bool(ltx.ready or v4.ready),
+                reason_code=None if ltx.ready or v4.ready else (ltx.reason_code or v4.reason_code),
+                weights_root=selected.weights_root,
+                python_executable=ltx.python_executable if ltx.ready else None,
+                ltx_ready=ltx.ltx_ready,
+                detector_ready=selected.detector_ready,
+                adapter_path=ltx.adapter_path if ltx.ready else None,
+                v4_ready=v4.ready,
+                ltx_model_ready=ltx.ready,
+            )
+        if model_id == KIYO_V4_MODEL_ID:
+            return self._kiyo_v4_status(loras, roots)
         if model_id != RESTORATION_MODEL_ID:
             return RestorationStatus(False, "model_unsupported")
         if len(loras) > 1:
@@ -462,8 +539,40 @@ class LocalRuntime:
             if detector_reason is not None:
                 reasons.append(detector_reason)
                 continue
-            return RestorationStatus(True, None, str(root), python, True, True, adapter)
+            return RestorationStatus(True, None, str(root), python, True, True, adapter, False, True)
         return RestorationStatus(False, reasons[0] if reasons else "weights_unavailable", None, python, ltx_seen, False, adapter)
+
+    @staticmethod
+    def _kiyo_v4_status(loras: list[str], roots: list[Path]) -> RestorationStatus:
+        if loras:
+            return RestorationStatus(False, "lora_unsupported")
+        if not roots:
+            return RestorationStatus(False, "weights_root_unconfigured")
+        try:
+            engine = importlib.import_module("nirmal.engines.kiyo_v4_engine")
+        except ImportError:
+            return RestorationStatus(False, "restoration_engine_not_installed")
+        checker = getattr(engine, "check_kiyo_v4_availability", None)
+        if not callable(checker):
+            return RestorationStatus(False, "restoration_engine_unavailable")
+
+        reasons: list[str] = []
+        for root in roots:
+            detector_reason = detector_reason_for_root(root)
+            if detector_reason is not None:
+                reasons.append(detector_reason)
+                continue
+            try:
+                availability = checker(root)
+            except Exception:  # noqa: BLE001 - optional engine probe fails closed
+                reasons.append("restoration_engine_unavailable")
+                continue
+            if not bool(getattr(availability, "available", False)):
+                code = getattr(availability, "reason_code", None) or getattr(availability, "code", None)
+                reasons.append(_safe_code(code, "restoration_engine_unavailable"))
+                continue
+            return RestorationStatus(True, None, str(root), None, False, True, None, True)
+        return RestorationStatus(False, reasons[0] if reasons else "weights_unavailable")
 
     # -- upscale -----------------------------------------------------------
 
@@ -1252,39 +1361,59 @@ class ModelHub:
 
         roots = self.runtime.display_roots()
         restoration = self.runtime.restoration_status()
-        executable_roots = {os.path.normcase(str(root)) for root in self.runtime.restoration_roots()}
+        restoration_roots = self.runtime.restoration_roots()
+        executable_roots = {os.path.normcase(str(root)) for root in restoration_roots}
         result: list[dict[str, Any]] = []
         for model in REGISTRY:
             category = "detector" if model.model_id in DETECTOR_IDS else "restoration"
+            artifacts = _catalog_artifacts(model)
+            model_roots = restoration_roots if model.model_id in _PINNED_CATALOG_IDS else roots
             found_root: Path | None = None
             size = 0
-            if model.artifacts:
-                for root in roots:
-                    paths = [root / artifact.relative_path for artifact in model.artifacts]
+            if artifacts:
+                for root in model_roots:
+                    paths = [root / artifact.relative_path for artifact in artifacts]
                     if all(path.is_file() for path in paths):
                         found_root = root
                         size = sum(path.stat().st_size for path in paths)
                         break
             sizes_match = found_root is not None and all(
                 artifact.expected_bytes is None or (found_root / artifact.relative_path).stat().st_size == artifact.expected_bytes
-                for artifact in model.artifacts
+                for artifact in artifacts
             )
             verified_paths = {
                 str(record.get("artifact_path", "")).replace("\\", "/").casefold()
                 for record in stored_artifacts
                 if record.get("model_id") == model.model_id and record.get("verification_state") == "verified"
             }
-            verified = bool(model.artifacts) and model.license_status == "verified" and all(
-                any(path.endswith("/" + artifact.relative_path.casefold()) for path in verified_paths) for artifact in model.artifacts
-            )
+            if model.model_id in _PINNED_CATALOG_IDS:
+                verified = bool(artifacts) and model.license_status == "verified" and found_root is not None and all(
+                    _cached_registry_pin_matches(found_root / artifact.relative_path, artifact) for artifact in artifacts
+                )
+            else:
+                verified = bool(model.artifacts) and model.license_status == "verified" and all(
+                    any(path.endswith("/" + artifact.relative_path.casefold()) for path in verified_paths) for artifact in model.artifacts
+                )
             if category == "detector":
-                detector_reason = detector_reason_for_root(found_root) if found_root is not None else "detector_missing"
-                ready = detector_reason is None and found_root is not None and os.path.normcase(str(found_root)) in executable_roots
-                verified = verified or detector_reason is None
+                detector_reason = None if verified else ("detector_missing" if found_root is None else "detector_unverified")
+                ready = verified and detector_reason is None and found_root is not None and os.path.normcase(str(found_root)) in executable_roots
                 reason = detector_reason or (None if ready else "root_not_adopted")
             elif model.model_id == RESTORATION_MODEL_ID:
                 ready = restoration.ready
                 reason = restoration.reason_code
+            elif model.model_id == KIYO_V4_MODEL_ID:
+                v4_status = self.runtime.restoration_status({"model_id": KIYO_V4_MODEL_ID})
+                ready = bool(
+                    verified
+                    and v4_status.ready
+                    and found_root is not None
+                    and v4_status.weights_root is not None
+                    and os.path.normcase(str(found_root)) == os.path.normcase(str(v4_status.weights_root))
+                )
+                reason = None if ready else (v4_status.reason_code or ("artifact_hash_mismatch" if found_root is not None and not verified else "weights_unavailable"))
+            elif model.model_id in {"flashvsr-plus", "seedvr2-3b"}:
+                ready = False
+                reason = "diffusion_runtime_not_installed"
             else:
                 ready = False
                 reason = "no_pinned_artifacts" if not model.artifacts else "no_v2_runtime_binding"
@@ -1292,6 +1421,8 @@ class ModelHub:
                 reason = "not_installed"
             if found_root is not None and not sizes_match:
                 reason = "size_mismatch"
+            if found_root is not None and sizes_match and model.model_id in _PINNED_CATALOG_IDS and not verified:
+                reason = "artifact_hash_mismatch"
             if found_root is not None and os.path.normcase(str(found_root)) not in executable_roots and reason in {None, "worker_disabled", "weights_root_unconfigured"}:
                 reason = "discovered_in_unadopted_root"
             target = self.downloads.target(model.model_id)
