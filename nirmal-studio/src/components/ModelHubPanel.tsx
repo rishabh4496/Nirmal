@@ -3,6 +3,44 @@ import { FxSurface3D } from './FxSurface3D'
 
 export type ModelCategory = 'all' | 'restoration' | 'detector' | 'upscale' | 'subtitle' | 'lora'
 
+export interface BackendDownloadState {
+  state?: string | null
+  bytes_done?: number | null
+  bytes_total?: number | null
+  percent?: number | null
+  reason_code?: string | null
+  reason?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+}
+
+export interface RawHubModelItem {
+  model_id: string
+  display_name?: string | null
+  category?: string | null
+  license_id?: string | null
+  license_label?: string | null
+  license_status?: string | null
+  installed?: boolean | null
+  verified?: boolean | null
+  ready?: boolean | null
+  requires_hf_token?: boolean | null
+  size_label?: string | null
+  size_bytes?: number | null
+  vram_badge?: HubModelEntry['vram_badge'] | null
+  sha256_badge?: string | null
+  sha256?: string | null
+  local_path?: string | null
+  download_supported?: boolean | null
+  download?: BackendDownloadState | null
+  download_state?: string | BackendDownloadState | null
+  download_percent?: number | null
+  download_id?: string | null
+  description?: string | null
+  reason_code?: string | null
+  reason?: string | null
+}
+
 export interface HubModelEntry {
   model_id: string
   display_name: string
@@ -21,9 +59,237 @@ export interface HubModelEntry {
   download_supported: boolean
   download_state: string
   download_percent: number
+  download_bytes_done?: number | null
+  download_bytes_total?: number | null
   download_id?: string | null
   description: string
+  reason_code?: string | null
   reason?: string | null
+}
+
+const VALID_CATEGORIES = new Set<Exclude<ModelCategory, 'all'>>([
+  'restoration',
+  'detector',
+  'upscale',
+  'subtitle',
+  'lora',
+])
+
+function normalizeCategory(
+  rawCategory: string | null | undefined,
+  fallback: Exclude<ModelCategory, 'all'>,
+): Exclude<ModelCategory, 'all'> {
+  const normalized = (rawCategory ?? '').trim().toLowerCase()
+  switch (normalized) {
+    case 'restoration':
+    case 'restore':
+    case 'demosaic':
+    case 'de-mosaic':
+      return 'restoration'
+    case 'detector':
+    case 'detectors':
+      return 'detector'
+    case 'upscale':
+    case 'upscaler':
+    case 'upscalers':
+      return 'upscale'
+    case 'subtitle':
+    case 'subtitles':
+      return 'subtitle'
+    case 'lora':
+    case 'loras':
+      return 'lora'
+    default:
+      return VALID_CATEGORIES.has(fallback) ? fallback : 'restoration'
+  }
+}
+
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let value = bytes
+  let unitIndex = 0
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024
+    unitIndex += 1
+  }
+  const rounded = unitIndex === 0 ? Math.round(value).toString() : value.toFixed(value >= 100 ? 0 : 1)
+  return `${rounded} ${units[unitIndex]}`
+}
+
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.round(Math.min(100, Math.max(0, value)) * 100) / 100
+}
+
+function extractDownloadSnapshot(
+  incoming: RawHubModelItem,
+  existing?: HubModelEntry,
+): {
+  state: string
+  percent: number
+  bytesDone: number | null
+  bytesTotal: number | null
+  reasonCode: string | null
+  reason: string | null
+} {
+  const nested =
+    incoming.download && typeof incoming.download === 'object'
+      ? incoming.download
+      : incoming.download_state && typeof incoming.download_state === 'object'
+        ? incoming.download_state
+        : null
+
+  if (nested) {
+    const state =
+      typeof nested.state === 'string' && nested.state.trim()
+        ? nested.state.trim().toLowerCase()
+        : existing?.download_state ?? 'idle'
+    const bytesDone = typeof nested.bytes_done === 'number' && Number.isFinite(nested.bytes_done)
+      ? nested.bytes_done
+      : null
+    const bytesTotal = typeof nested.bytes_total === 'number' && Number.isFinite(nested.bytes_total)
+      ? nested.bytes_total
+      : null
+    let percent = 0
+    if (typeof nested.percent === 'number' && Number.isFinite(nested.percent)) {
+      percent = clampPercent(nested.percent)
+    } else if (bytesTotal !== null && bytesTotal > 0 && bytesDone !== null) {
+      percent = clampPercent((bytesDone / bytesTotal) * 100)
+    } else if (typeof incoming.download_percent === 'number' && Number.isFinite(incoming.download_percent)) {
+      percent = clampPercent(incoming.download_percent)
+    } else if (state === 'completed') {
+      percent = 100
+    }
+    return {
+      state,
+      percent,
+      bytesDone,
+      bytesTotal,
+      reasonCode: typeof nested.reason_code === 'string' ? nested.reason_code : null,
+      reason: typeof nested.reason === 'string' ? nested.reason : null,
+    }
+  }
+
+  const state =
+    typeof incoming.download_state === 'string' && incoming.download_state.trim()
+      ? incoming.download_state.trim().toLowerCase()
+      : existing?.download_state ?? 'idle'
+  const percent =
+    typeof incoming.download_percent === 'number' && Number.isFinite(incoming.download_percent)
+      ? clampPercent(incoming.download_percent)
+      : state === 'completed'
+        ? 100
+        : existing?.download_percent ?? 0
+
+  return {
+    state,
+    percent,
+    bytesDone: existing?.download_bytes_done ?? null,
+    bytesTotal: existing?.download_bytes_total ?? null,
+    reasonCode: null,
+    reason: null,
+  }
+}
+
+export function normalizeHubItem(
+  incoming: RawHubModelItem,
+  existing?: HubModelEntry,
+): HubModelEntry {
+  const category = normalizeCategory(incoming.category, existing?.category ?? 'restoration')
+  const download = extractDownloadSnapshot(incoming, existing)
+  const displayName =
+    typeof incoming.display_name === 'string' && incoming.display_name.trim()
+      ? incoming.display_name
+      : existing?.display_name ?? incoming.model_id
+  const licenseLabel =
+    typeof incoming.license_label === 'string' && incoming.license_label.trim()
+      ? incoming.license_label
+      : existing?.license_label ?? 'Unverified'
+  const sizeLabel =
+    typeof incoming.size_label === 'string' && incoming.size_label.trim()
+      ? incoming.size_label
+      : existing?.size_label ??
+        (typeof incoming.size_bytes === 'number' && incoming.size_bytes > 0
+          ? formatByteSize(incoming.size_bytes)
+          : 'Verified Artifact')
+  const sha256Badge =
+    typeof incoming.sha256_badge === 'string' && incoming.sha256_badge.trim()
+      ? incoming.sha256_badge
+      : existing?.sha256_badge ??
+        (typeof incoming.sha256 === 'string' && incoming.sha256.trim().length >= 12
+          ? `SHA-256 ${incoming.sha256.slice(0, 8)}…${incoming.sha256.slice(-4)}`
+          : 'Pending verification')
+
+  return {
+    model_id: incoming.model_id,
+    display_name: displayName,
+    category,
+    license_id:
+      incoming.license_id !== undefined ? incoming.license_id : (existing?.license_id ?? null),
+    license_label: licenseLabel,
+    license_status:
+      typeof incoming.license_status === 'string' && incoming.license_status.trim()
+        ? incoming.license_status
+        : existing?.license_status ?? 'unverified',
+    installed:
+      typeof incoming.installed === 'boolean' ? incoming.installed : (existing?.installed ?? false),
+    verified:
+      typeof incoming.verified === 'boolean' ? incoming.verified : (existing?.verified ?? false),
+    ready: typeof incoming.ready === 'boolean' ? incoming.ready : (existing?.ready ?? false),
+    requires_hf_token:
+      typeof incoming.requires_hf_token === 'boolean'
+        ? incoming.requires_hf_token
+        : (existing?.requires_hf_token ?? false),
+    size_label: sizeLabel,
+    vram_badge: incoming.vram_badge ?? existing?.vram_badge ?? '6 GB Safe',
+    sha256_badge: sha256Badge,
+    local_path:
+      incoming.local_path !== undefined ? incoming.local_path : (existing?.local_path ?? null),
+    download_supported:
+      typeof incoming.download_supported === 'boolean'
+        ? incoming.download_supported
+        : (existing?.download_supported ?? true),
+    download_state: download.state,
+    download_percent: download.percent,
+    download_bytes_done: download.bytesDone,
+    download_bytes_total: download.bytesTotal,
+    download_id:
+      incoming.download_id !== undefined ? incoming.download_id : (existing?.download_id ?? null),
+    description:
+      typeof incoming.description === 'string' && incoming.description.trim()
+        ? incoming.description
+        : existing?.description ?? '',
+    reason_code:
+      incoming.reason_code !== undefined
+        ? incoming.reason_code
+        : (download.reasonCode ?? existing?.reason_code ?? null),
+    reason:
+      incoming.reason !== undefined
+        ? incoming.reason
+        : (download.reason ?? existing?.reason ?? null),
+  }
+}
+
+export function getModelStatusBadge(
+  model: Pick<HubModelEntry, 'installed' | 'verified' | 'ready' | 'download_state'>,
+): { label: string; tone: 'ready' | 'primary' | 'warning' | 'neutral' } {
+  if (model.download_state === 'downloading') {
+    return { label: 'Downloading…', tone: 'primary' }
+  }
+  if (model.download_state === 'verifying') {
+    return { label: 'Verifying SHA-256…', tone: 'primary' }
+  }
+  if (model.ready) {
+    return { label: '● Ready', tone: 'ready' }
+  }
+  if (model.verified) {
+    return { label: '◐ Verified (Runtime Needed)', tone: 'warning' }
+  }
+  if (model.installed) {
+    return { label: '◐ Downloaded', tone: 'primary' }
+  }
+  return { label: '○ Not Installed', tone: 'neutral' }
 }
 
 export interface CustomLoraItem {
@@ -362,15 +628,41 @@ html[data-nirmal-theme="paper"] .m3-hub-scope {
   color: var(--m3-on-primary);
 }
 
+.m3-hub-filter-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 280px;
+  justify-content: flex-end;
+}
+
 .m3-hub-search {
-  flex: 1 1 240px;
-  max-width: 340px;
+  flex: 1 1 220px;
+  max-width: 320px;
   padding: 9px 14px;
   border-radius: 999px;
   border: 1px solid var(--m3-outline);
   background: var(--m3-input-bg);
   color: var(--m3-on-surface);
   font-size: 0.84rem;
+}
+
+.m3-model-reason {
+  margin: 0 0 8px;
+  font-size: 0.74rem;
+  color: var(--m3-on-warning-container);
+  background: var(--m3-warning-container);
+  padding: 4px 10px;
+  border-radius: 10px;
+}
+
+.m3-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.72rem;
+  color: var(--m3-on-surface-variant);
+  margin-bottom: 4px;
 }
 
 .m3-hub-search:focus {
@@ -594,8 +886,10 @@ export function ModelHubPanel({
   const [hfTokenInput, setHfTokenInput] = useState('')
   const [hfTokenSaved, setHfTokenSaved] = useState(false)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
   const [busyModelId, setBusyModelId] = useState<string | null>(null)
-  const [activeDownloads, setActiveDownloads] = useState<Record<string, string | null>>({})
+  const modelsRef = useRef<HubModelEntry[]>(models)
+  modelsRef.current = models
   const abortControllersRef = useRef<Record<string, AbortController>>({})
   const [loraPathInput, setLoraPathInput] = useState('')
   const [customLoras, setCustomLoras] = useState<CustomLoraItem[]>([
@@ -608,6 +902,15 @@ export function ModelHubPanel({
     },
   ])
 
+  useEffect(() => {
+    const controllers = abortControllersRef.current
+    return () => {
+      for (const controller of Object.values(controllers)) {
+        controller.abort()
+      }
+    }
+  }, [])
+
   const authHeaders = useMemo(
     () =>
       sessionToken
@@ -619,14 +922,20 @@ export function ModelHubPanel({
     [sessionToken],
   )
 
-  const refreshHub = useCallback(async () => {
-    if (!coreConnected || !coreBaseUrl || !authHeaders) return
+  const refreshHub = useCallback(async (options?: { announce?: boolean }) => {
+    if (!coreConnected || !coreBaseUrl || !authHeaders) {
+      if (options?.announce) {
+        setStatusMessage('Core runtime is not connected. Showing built-in catalog metadata.')
+      }
+      return
+    }
+    setRefreshing(true)
     try {
       const response = await fetch(`${coreBaseUrl}/api/v1/models/hub`, { headers: authHeaders })
       if (response.ok) {
         const payload = (await response.json()) as {
-          items?: Partial<HubModelEntry>[]
-          models?: Partial<HubModelEntry>[]
+          items?: RawHubModelItem[]
+          models?: RawHubModelItem[]
         }
         const incomingModels = Array.isArray(payload.items)
           ? payload.items
@@ -634,6 +943,8 @@ export function ModelHubPanel({
             ? payload.models
             : []
         if (incomingModels.length > 0) {
+          let readyCount = 0
+          let syncedCount = 0
           setModels((prev) => {
             const byId = new Map(prev.map((m) => [m.model_id, m]))
             const merged = new Map<string, HubModelEntry>()
@@ -641,60 +952,139 @@ export function ModelHubPanel({
               merged.set(base.model_id, base)
             }
             for (const incoming of incomingModels) {
-              if (!incoming.model_id) continue
-              const existing = byId.get(incoming.model_id)
-              merged.set(incoming.model_id, {
-                ...(existing ?? {
-                  model_id: incoming.model_id,
-                  display_name: incoming.model_id,
-                  category: 'restoration',
-                  license_id: null,
-                  license_label: 'Unverified',
-                  license_status: 'unverified',
-                  installed: false,
-                  verified: false,
-                  ready: false,
-                  requires_hf_token: false,
-                  size_label: 'Verified Artifact',
-                  vram_badge: '6 GB Safe',
-                  sha256_badge: 'Pending verification',
-                  local_path: null,
-                  download_supported: true,
-                  download_state: 'idle',
-                  download_percent: 0,
-                  description: '',
-                }),
-                ...incoming,
-                size_label: incoming.size_label ?? existing?.size_label ?? 'Verified Artifact',
-                vram_badge: incoming.vram_badge ?? existing?.vram_badge ?? '6 GB Safe',
-                sha256_badge: incoming.sha256_badge ?? existing?.sha256_badge ?? 'Pin verified on fetch',
-                description: incoming.description ?? existing?.description ?? '',
-              })
+              if (!incoming?.model_id) continue
+              const normalized = normalizeHubItem(incoming, byId.get(incoming.model_id))
+              merged.set(normalized.model_id, normalized)
+              syncedCount += 1
+              if (normalized.ready) readyCount += 1
             }
             return [...merged.values()]
           })
+          if (options?.announce) {
+            setStatusMessage(`Synced ${syncedCount} model(s) from Nirmal Core (${readyCount} ready).`)
+          }
+        } else if (options?.announce) {
+          setStatusMessage('Nirmal Core returned an empty model hub catalog.')
         }
+      } else if (options?.announce) {
+        setStatusMessage(`Failed to refresh model hub (HTTP ${response.status}).`)
       }
     } catch {
-      // Keep local catalog view when disconnected
+      if (options?.announce) {
+        setStatusMessage('Could not reach Nirmal Core to refresh the model hub.')
+      }
     }
 
     try {
       const loraRes = await fetch(`${coreBaseUrl}/api/v1/models/lora`, { headers: authHeaders })
       if (loraRes.ok) {
-        const loraPayload = (await loraRes.json()) as { loras?: CustomLoraItem[] }
+        type RawLoraItem = Partial<CustomLoraItem> & { registered?: boolean; verified?: boolean }
+        const loraPayload = (await loraRes.json()) as {
+          loras?: RawLoraItem[]
+        }
         if (Array.isArray(loraPayload.loras) && loraPayload.loras.length > 0) {
-          setCustomLoras(loraPayload.loras)
+          setCustomLoras((prev) => {
+            const existingByPath = new Map(prev.map((item) => [item.path.toLowerCase(), item]))
+            return loraPayload.loras!
+              .filter(
+                (item): item is RawLoraItem & { path: string } =>
+                  typeof item.path === 'string' && item.path.length > 0,
+              )
+              .map((item) => {
+                const prior = existingByPath.get(item.path.toLowerCase())
+                return {
+                  name: item.name ?? prior?.name ?? item.path.split(/[\\/]/).pop() ?? item.path,
+                  path: item.path,
+                  weight: typeof item.weight === 'number' ? item.weight : (prior?.weight ?? 1.0),
+                  enabled:
+                    typeof item.enabled === 'boolean'
+                      ? item.enabled
+                      : (prior?.enabled ?? Boolean(item.registered && item.verified)),
+                  sha256: item.sha256 ?? prior?.sha256 ?? null,
+                }
+              })
+          })
         }
       }
     } catch {
       // Keep local LoRA stack when endpoint is unavailable
+    } finally {
+      setRefreshing(false)
     }
   }, [authHeaders, coreBaseUrl, coreConnected])
 
   useEffect(() => {
     void refreshHub()
   }, [refreshHub])
+
+  const activePollingIds = useMemo(
+    () =>
+      models
+        .filter((m) => m.download_state === 'downloading' || m.download_state === 'verifying')
+        .map((m) => m.model_id),
+    [models],
+  )
+  const activePollingKey = activePollingIds.join('|')
+
+  useEffect(() => {
+    if (!coreConnected || !coreBaseUrl || !authHeaders || activePollingIds.length === 0) return
+    let cancelled = false
+
+    const pollOnce = async () => {
+      let needsHubRefresh = false
+      for (const modelId of activePollingIds) {
+        try {
+          const res = await fetch(
+            `${coreBaseUrl}/api/v1/models/${encodeURIComponent(modelId)}/download`,
+            { headers: authHeaders },
+          )
+          if (!res.ok || cancelled) continue
+          const data = (await res.json().catch(() => ({}))) as {
+            model_id?: string
+            download?: BackendDownloadState
+            download_state?: string | BackendDownloadState
+          }
+          const incomingState = data.download ?? data.download_state
+          if (!incomingState) continue
+          const current = modelsRef.current.find((m) => m.model_id === modelId)
+          const updated = normalizeHubItem(
+            {
+              model_id: modelId,
+              download: typeof incomingState === 'object' ? incomingState : undefined,
+              download_state: incomingState,
+            },
+            current,
+          )
+          setModels((prev) =>
+            prev.map((m) => (m.model_id === modelId ? updated : m)),
+          )
+          if (updated.download_state !== 'downloading' && updated.download_state !== 'verifying') {
+            needsHubRefresh = true
+            const terminalReason = updated.reason ?? updated.reason_code ?? null
+            setStatusMessage(
+              updated.download_state === 'completed'
+                ? `Completed download & SHA-256 verification for ${modelId}.`
+                : `Download for ${modelId} ended with status: ${updated.download_state}${terminalReason ? ` (${terminalReason})` : ''}.`,
+            )
+          }
+        } catch {
+          // Retry on next poll interval
+        }
+      }
+      if (needsHubRefresh && !cancelled) {
+        await refreshHub()
+      }
+    }
+
+    const timer = setInterval(() => {
+      void pollOnce()
+    }, 1200)
+
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [activePollingIds, activePollingKey, authHeaders, coreBaseUrl, coreConnected, refreshHub])
 
   const handleDownloadModel = useCallback(
     async (modelId: string) => {
@@ -707,11 +1097,10 @@ export function ModelHubPanel({
       const controller = new AbortController()
       abortControllersRef.current[modelId] = controller
       setBusyModelId(modelId)
-      setActiveDownloads((prev) => ({ ...prev, [modelId]: null }))
       setModels((prev) =>
         prev.map((m) =>
           m.model_id === modelId
-            ? { ...m, download_state: 'downloading', download_percent: Math.max(m.download_percent, 5) }
+            ? { ...m, download_state: 'downloading', download_percent: Math.max(m.download_percent, 0) }
             : m,
         ),
       )
@@ -726,11 +1115,9 @@ export function ModelHubPanel({
         const data = (await res.json().catch(() => ({}))) as {
           message?: string
           status?: string
-          download_id?: string
+          download?: BackendDownloadState
+          download_state?: string | BackendDownloadState
           error?: { message?: string }
-        }
-        if (data.download_id) {
-          setActiveDownloads((prev) => ({ ...prev, [modelId]: data.download_id ?? null }))
         }
         if (!res.ok) {
           setModels((prev) =>
@@ -740,6 +1127,23 @@ export function ModelHubPanel({
           )
           setStatusMessage(data.error?.message ?? `Download request failed (${res.status}) for ${modelId}.`)
         } else {
+          const snapshot = data.download ?? data.download_state
+          if (snapshot) {
+            setModels((prev) =>
+              prev.map((m) =>
+                m.model_id === modelId
+                  ? normalizeHubItem(
+                      {
+                        model_id: modelId,
+                        download: typeof snapshot === 'object' ? snapshot : undefined,
+                        download_state: snapshot,
+                      },
+                      m,
+                    )
+                  : m,
+              ),
+            )
+          }
           setStatusMessage(data.message ?? `Download ${data.status ?? 'started'} for ${modelId}.`)
           await refreshHub()
         }
@@ -769,31 +1173,31 @@ export function ModelHubPanel({
         controller.abort()
         delete abortControllersRef.current[modelId]
       }
-      const downloadId = activeDownloads[modelId]
-      if (downloadId && coreConnected && coreBaseUrl && authHeaders) {
+      if (coreConnected && coreBaseUrl && authHeaders) {
         try {
-          await fetch(`${coreBaseUrl}/api/v1/model-downloads/${encodeURIComponent(downloadId)}`, {
-            method: 'DELETE',
-            headers: authHeaders,
-          })
+          await fetch(
+            `${coreBaseUrl}/api/v1/models/${encodeURIComponent(modelId)}/download/cancel`,
+            {
+              method: 'POST',
+              headers: authHeaders,
+            },
+          )
         } catch {
           // Best-effort cancellation
         }
       }
-      setActiveDownloads((prev) => {
-        const next = { ...prev }
-        delete next[modelId]
-        return next
-      })
       setBusyModelId((cur) => (cur === modelId ? null : cur))
       setModels((prev) =>
         prev.map((m) =>
-          m.model_id === modelId ? { ...m, download_state: 'idle', download_percent: 0 } : m,
+          m.model_id === modelId ? { ...m, download_state: 'cancelled', download_percent: 0 } : m,
         ),
       )
       setStatusMessage(`Cancelled active download for ${modelId}.`)
+      if (coreConnected && coreBaseUrl && authHeaders) {
+        await refreshHub()
+      }
     },
-    [activeDownloads, authHeaders, coreBaseUrl, coreConnected],
+    [authHeaders, coreBaseUrl, coreConnected, refreshHub],
   )
 
   const handleImportKukkiri = useCallback(async () => {
@@ -808,11 +1212,30 @@ export function ModelHubPanel({
         headers: authHeaders,
         body: JSON.stringify({ root_path: kukkiriRoot }),
       })
-      const data = (await res.json().catch(() => ({}))) as { matched_count?: number; error?: { message?: string } }
+      const data = (await res.json().catch(() => ({}))) as {
+        matched_count?: number
+        summary?: {
+          files?: number
+          sha256_matched_registry_pins?: number
+          restoration_ready?: boolean
+          restoration_reason_code?: string | null
+        }
+        error?: { message?: string }
+      }
       if (!res.ok) {
         setStatusMessage(data.error?.message ?? `Kukkiri import failed (${res.status}).`)
       } else {
-        setStatusMessage(`Adopted Kukkiri weights read-only from ${kukkiriRoot} (${data.matched_count ?? 11} SHA-256 pins verified).`)
+        const matchedPins = data.summary?.sha256_matched_registry_pins ?? data.matched_count ?? 0
+        const readyNote = data.summary
+          ? data.summary.restoration_ready
+            ? ' Restoration runtime ready.'
+            : data.summary.restoration_reason_code
+              ? ` Runtime needed: ${data.summary.restoration_reason_code}.`
+              : ''
+          : ''
+        setStatusMessage(
+          `Adopted Kukkiri weights read-only from ${kukkiriRoot} (${matchedPins} SHA-256 pin(s) verified).${readyNote}`,
+        )
         await refreshHub()
       }
     } catch (err) {
@@ -861,10 +1284,16 @@ export function ModelHubPanel({
           body: JSON.stringify({ path: trimmed }),
         })
         if (res.ok) {
-          const data = (await res.json()) as { sha256?: string }
+          const data = (await res.json()) as { sha256?: string; lora?: { sha256?: string } }
           setCustomLoras((prev) => [
             ...prev,
-            { name, path: trimmed, weight: 1.0, enabled: true, sha256: data.sha256 ?? null },
+            {
+              name,
+              path: trimmed,
+              weight: 1.0,
+              enabled: true,
+              sha256: data.lora?.sha256 ?? data.sha256 ?? null,
+            },
           ])
           setLoraPathInput('')
           setStatusMessage(`Registered custom LoRA ${name} with SHA-256 verification.`)
@@ -997,14 +1426,24 @@ export function ModelHubPanel({
             )
           })}
         </div>
-        <input
-          type="search"
-          className="m3-hub-search"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search models, VRAM, license…"
-          aria-label="Search AI models"
-        />
+        <div className="m3-hub-filter-controls">
+          <input
+            type="search"
+            className="m3-hub-search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search models, VRAM, license…"
+            aria-label="Search AI models"
+          />
+          <button
+            type="button"
+            className="m3-hub-btn"
+            disabled={refreshing}
+            onClick={() => void refreshHub({ announce: true })}
+          >
+            {refreshing ? 'Refreshing…' : 'Refresh Hub'}
+          </button>
+        </div>
       </div>
 
       {/* Model Cards Grid */}
@@ -1016,7 +1455,18 @@ export function ModelHubPanel({
         <div className="nle-model-grid">
           {filteredModels.map((model) => {
             const isDownloading =
-              model.download_state === 'downloading' || busyModelId === model.model_id
+              model.download_state === 'downloading' ||
+              model.download_state === 'verifying' ||
+              busyModelId === model.model_id
+            const statusBadge = getModelStatusBadge(model)
+            const statusToneClass =
+              statusBadge.tone === 'ready'
+                ? 'm3-tonal-ready'
+                : statusBadge.tone === 'warning'
+                  ? 'm3-tonal-warning'
+                  : statusBadge.tone === 'primary'
+                    ? 'm3-tonal-primary'
+                    : 'm3-tonal-neutral'
             const accent =
               model.category === 'restoration'
                 ? 'cyan'
@@ -1034,8 +1484,8 @@ export function ModelHubPanel({
                 data-model-id={model.model_id}
               >
                 <div className="m3-hub-card-badges">
-                  <span className={`m3-tonal-pill ${model.ready ? 'm3-tonal-ready' : 'm3-tonal-neutral'}`}>
-                    {model.ready ? '● Verified & Ready' : model.installed ? '◐ Installed' : '○ Downloadable'}
+                  <span className={`m3-tonal-pill ${statusToneClass}`}>
+                    {statusBadge.label}
                   </span>
                   <span
                     className={`m3-tonal-pill ${
@@ -1051,14 +1501,37 @@ export function ModelHubPanel({
                 <h4 className="nle-model-title">{model.display_name}</h4>
                 <p className="nle-model-desc">{model.description}</p>
 
+                {!model.ready && (model.reason || model.reason_code) ? (
+                  <p className="m3-model-reason">
+                    Status note: {model.reason ?? model.reason_code}
+                  </p>
+                ) : null}
+
                 <div className="nle-model-meta">
                   <span>Size: <strong>{model.size_label}</strong></span>
                   <span>ID: <code>{model.model_id}</code></span>
                 </div>
 
-                {model.download_state === 'downloading' ? (
-                  <div className="nle-progress-track" role="progressbar" aria-valuenow={model.download_percent} aria-valuemin={0} aria-valuemax={100}>
-                    <div className="nle-progress-fill" style={{ width: `${model.download_percent}%` }} />
+                {model.download_state === 'downloading' || model.download_state === 'verifying' ? (
+                  <div>
+                    <div className="m3-progress-meta">
+                      <span>{model.download_state === 'verifying' ? 'Verifying SHA-256…' : 'Downloading…'}</span>
+                      <span>
+                        {model.download_percent.toFixed(0)}%
+                        {model.download_bytes_total
+                          ? ` (${formatByteSize(model.download_bytes_done ?? 0)} / ${formatByteSize(model.download_bytes_total)})`
+                          : ''}
+                      </span>
+                    </div>
+                    <div
+                      className="nle-progress-track"
+                      role="progressbar"
+                      aria-valuenow={model.download_percent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div className="nle-progress-fill" style={{ width: `${model.download_percent}%` }} />
+                    </div>
                   </div>
                 ) : null}
 
@@ -1067,16 +1540,20 @@ export function ModelHubPanel({
                     <button
                       type="button"
                       className={`m3-hub-btn${model.ready ? '' : ' m3-hub-btn-primary'}`}
-                      disabled={isDownloading}
+                      disabled={isDownloading || (!model.download_supported && !model.ready)}
                       onClick={() => handleDownloadModel(model.model_id)}
                     >
                       {isDownloading
-                        ? 'Downloading…'
+                        ? model.download_state === 'verifying'
+                          ? 'Verifying…'
+                          : 'Downloading…'
                         : model.ready
                           ? 'Re-Verify SHA-256'
-                          : model.requires_hf_token && !hfTokenSaved
-                            ? 'Download & Verify (HF_TOKEN)'
-                            : 'Download & Verify (SHA-256)'}
+                          : !model.download_supported
+                            ? 'Download Unavailable'
+                            : model.requires_hf_token && !hfTokenSaved
+                              ? 'Download & Verify (HF_TOKEN)'
+                              : 'Download & Verify (SHA-256)'}
                     </button>
                     {isDownloading ? (
                       <button
@@ -1089,8 +1566,11 @@ export function ModelHubPanel({
                     ) : null}
                   </div>
                   {model.local_path ? (
-                    <span className="m3-tonal-pill m3-tonal-ready" title={model.local_path}>
-                      Local PIN OK
+                    <span
+                      className={`m3-tonal-pill ${model.verified ? 'm3-tonal-ready' : 'm3-tonal-primary'}`}
+                      title={model.local_path}
+                    >
+                      {model.verified ? 'Local PIN OK' : 'Local File'}
                     </span>
                   ) : null}
                 </div>

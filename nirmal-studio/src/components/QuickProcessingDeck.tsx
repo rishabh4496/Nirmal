@@ -26,12 +26,23 @@ export interface QuickQualityProfile {
   teaCache: string
 }
 
+export interface QuickProfileModels {
+  profileId: QuickQualityPresetId
+  restorationModelId: 'kiyo-v4' | 'kiyo-ltx-v1.2'
+  restorationLabel: string
+  upscalerModelId: 'fast.span' | 'fast.realplksr' | 'fast.realesrgan-x4plus'
+  upscalerLabel: string
+  rescueModel: string
+  subtitleModel: string
+  guidedReAnchor: boolean
+}
+
 export const QUICK_QUALITY_PROFILES: readonly QuickQualityProfile[] = [
   {
     id: 'fast_3060_safe',
     label: 'Fast 3060 Safe',
     vramBadge: '6 GB Safe · INT8',
-    summary: 'kiyo-v4 / INT8 offload · 4xNomosUni SPAN · TeaCache ON · 1080p safe cap.',
+    summary: 'kiyo-v4 (BasicVSR++ Fast · ~150 MB VRAM) · fast.span 4x · TeaCache ON · 1080p safe cap.',
     demosaicModel: 'kiyo-v4',
     rescueModel: 'seedvr2-3b (INT8)',
     upscalerModel: 'fast.span',
@@ -43,10 +54,10 @@ export const QUICK_QUALITY_PROFILES: readonly QuickQualityProfile[] = [
     id: 'balanced_4070_fp8',
     label: 'Balanced 4070 FP8',
     vramBadge: '12 GB FP8',
-    summary: 'kiyo-ltx-v1.2 FP8 · Real-ESRGAN x4plus · Guided Re-Anchor · TeaCache ON.',
+    summary: 'kiyo-ltx-v1.2 (LTX-2.5 22B) · fast.realplksr 4x · Guided Re-Anchor · TeaCache ON.',
     demosaicModel: 'kiyo-ltx-v1.2',
     rescueModel: 'kiyo-ltx-v1.2 (Re-Anchor)',
-    upscalerModel: 'fast.realesrgan-x4plus',
+    upscalerModel: 'fast.realplksr',
     subtitleModel: 'faster-whisper-small (CUDA)',
     quantization: 'FP8 Ada',
     teaCache: 'ON (0.15)',
@@ -55,10 +66,10 @@ export const QUICK_QUALITY_PROFILES: readonly QuickQualityProfile[] = [
     id: 'max_two_stage',
     label: 'Max 2-Stage',
     vramBadge: '12 GB Archival',
-    summary: 'LTX-2.5 → SeedVR2-3B polish · 4x WebPhoto RealPLKSR · 3 auto-retries.',
-    demosaicModel: 'kiyo-ltx-v1.2 + seedvr2-3b',
+    summary: 'kiyo-ltx-v1.2 + Guided Re-Anchor · fast.realesrgan-x4plus 4x · 3 auto-retries.',
+    demosaicModel: 'kiyo-ltx-v1.2',
     rescueModel: 'LTX-2.5 → SeedVR2-3B',
-    upscalerModel: 'fast.realplksr',
+    upscalerModel: 'fast.realesrgan-x4plus',
     subtitleModel: 'faster-whisper-small (Beam 5)',
     quantization: 'FP8 / FP16 Polish',
     teaCache: 'Balanced (0.10)',
@@ -110,22 +121,63 @@ export function resolveQuickQualitySummary(
   )
 }
 
+export function resolveQuickProfileModels(
+  profileId: QuickQualityPresetId,
+): QuickProfileModels {
+  const profile = resolveQuickQualitySummary(profileId)
+  if (profile.id === 'fast_3060_safe') {
+    return {
+      profileId: 'fast_3060_safe',
+      restorationModelId: 'kiyo-v4',
+      restorationLabel: 'kiyo-v4 (BasicVSR++ Fast · ~150 MB VRAM)',
+      upscalerModelId: 'fast.span',
+      upscalerLabel: 'fast.span 4x',
+      rescueModel: profile.rescueModel,
+      subtitleModel: profile.subtitleModel,
+      guidedReAnchor: false,
+    }
+  }
+  if (profile.id === 'max_two_stage') {
+    return {
+      profileId: 'max_two_stage',
+      restorationModelId: 'kiyo-ltx-v1.2',
+      restorationLabel: 'kiyo-ltx-v1.2 + Guided Re-Anchor',
+      upscalerModelId: 'fast.realesrgan-x4plus',
+      upscalerLabel: 'fast.realesrgan-x4plus 4x',
+      rescueModel: profile.rescueModel,
+      subtitleModel: profile.subtitleModel,
+      guidedReAnchor: true,
+    }
+  }
+  return {
+    profileId: 'balanced_4070_fp8',
+    restorationModelId: 'kiyo-ltx-v1.2',
+    restorationLabel: 'kiyo-ltx-v1.2 (LTX-2.5 22B)',
+    upscalerModelId: 'fast.realplksr',
+    upscalerLabel: 'fast.realplksr 4x',
+    rescueModel: profile.rescueModel,
+    subtitleModel: profile.subtitleModel,
+    guidedReAnchor: true,
+  }
+}
+
 export function resolveQuickWorkflow(
   stages: QuickStageSelection,
   qualityId: QuickQualityPresetId,
 ): ResolvedQuickWorkflow {
   const mode = resolveWorkflowModeFromStages(stages)
   const profile = resolveQuickQualitySummary(qualityId)
+  const profileModels = resolveQuickProfileModels(qualityId)
   const selectedModels: Array<{ stage: string; model: string }> = []
 
   if (stages.demosaic) {
-    selectedModels.push({ stage: 'De-Mosaic', model: profile.demosaicModel })
+    selectedModels.push({ stage: 'De-Mosaic', model: profileModels.restorationLabel })
   }
   if (stages.rescue) {
     selectedModels.push({ stage: 'Rescue', model: profile.rescueModel })
   }
   if (stages.upscale) {
-    selectedModels.push({ stage: 'Upscale', model: profile.upscalerModel })
+    selectedModels.push({ stage: 'Upscale', model: profileModels.upscalerLabel })
   }
   if (stages.subtitles) {
     selectedModels.push({ stage: 'Subtitles', model: profile.subtitleModel })

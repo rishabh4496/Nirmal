@@ -265,6 +265,127 @@ describe('ModelHubPanel (11 AI models, search, badges & LoRA stacker)', () => {
       )
       assert.ok(searchHtml.includes('data-model-id="seedvr2-3b"'))
       assert.ok(!searchHtml.includes('data-model-id="kiyo-v4"'))
+      assert.match(searchHtml, /Refresh Hub/)
+    })
+  })
+
+  it('normalizes GET /api/v1/models/hub items including nested download progress and truthful status badges', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const { BUILTIN_MODEL_CATALOG, normalizeHubItem, getModelStatusBadge } = mod
+
+      const byId = new Map(
+        BUILTIN_MODEL_CATALOG.map((item: { model_id: string }) => [item.model_id, item]),
+      )
+
+      // Nested `download` object + plural category normalization + UI metadata preservation
+      const whisperExisting = byId.get('faster-whisper-small')
+      const whisperNormalized = normalizeHubItem(
+        {
+          model_id: 'faster-whisper-small',
+          display_name: 'faster-whisper small',
+          category: 'subtitles',
+          installed: false,
+          verified: false,
+          ready: false,
+          download_supported: true,
+          local_path: null,
+          license_id: 'MIT',
+          license_label: 'MIT',
+          license_status: 'declared_upstream',
+          requires_hf_token: false,
+          reason_code: 'model_missing',
+          reason: 'model_missing',
+          download: {
+            state: 'downloading',
+            bytes_done: 125,
+            bytes_total: 500,
+          },
+        },
+        whisperExisting,
+      )
+      assert.equal(whisperNormalized.category, 'subtitle')
+      assert.equal(whisperNormalized.download_state, 'downloading')
+      assert.equal(whisperNormalized.download_percent, 25)
+      assert.equal(whisperNormalized.download_bytes_done, 125)
+      assert.equal(whisperNormalized.download_bytes_total, 500)
+      assert.equal(whisperNormalized.vram_badge, whisperExisting.vram_badge)
+      assert.equal(whisperNormalized.sha256_badge, whisperExisting.sha256_badge)
+      assert.equal(whisperNormalized.size_label, whisperExisting.size_label)
+      assert.equal(whisperNormalized.description, whisperExisting.description)
+      assert.equal(whisperNormalized.reason_code, 'model_missing')
+
+      // Category normalization for plural aliases
+      assert.equal(
+        normalizeHubItem({ model_id: 'custom-det', category: 'detectors' }).category,
+        'detector',
+      )
+      assert.equal(
+        normalizeHubItem({ model_id: 'custom-up', category: 'upscalers' }).category,
+        'upscale',
+      )
+
+      // flashvsr-plus: verified bytes on disk, runtime binding still needed
+      const flashExisting = byId.get('flashvsr-plus')
+      const flashNormalized = normalizeHubItem(
+        {
+          model_id: 'flashvsr-plus',
+          category: 'upscalers',
+          installed: true,
+          verified: true,
+          ready: false,
+          local_path: 'F:\\nirmal\\models\\upscale\\flashvsr-plus',
+          download_state: {
+            state: 'verifying',
+            bytes_done: 7300,
+            bytes_total: 7300,
+            percent: 100,
+          },
+          reason: 'no_v2_runtime_binding',
+        },
+        flashExisting,
+      )
+      assert.equal(flashNormalized.category, 'upscale')
+      assert.equal(flashNormalized.installed, true)
+      assert.equal(flashNormalized.verified, true)
+      assert.equal(flashNormalized.ready, false)
+      assert.equal(flashNormalized.download_state, 'verifying')
+      assert.equal(flashNormalized.download_percent, 100)
+      assert.equal(flashNormalized.vram_badge, flashExisting.vram_badge)
+      assert.equal(flashNormalized.description, flashExisting.description)
+      assert.equal(getModelStatusBadge({ ...flashNormalized, download_state: 'idle' }).label, '◐ Verified (Runtime Needed)')
+
+      // kiyo-v4: fully ready
+      const kiyoExisting = byId.get('kiyo-v4')
+      const kiyoNormalized = normalizeHubItem(
+        {
+          model_id: 'kiyo-v4',
+          category: 'restoration',
+          installed: true,
+          verified: true,
+          ready: true,
+          local_path: 'F:\\kukkiri\\models\\ltx-v1.2\\restorer.safetensors',
+          download: { state: 'completed', bytes_done: 39, bytes_total: 39 },
+          reason: null,
+        },
+        kiyoExisting,
+      )
+      assert.equal(kiyoNormalized.category, 'restoration')
+      assert.equal(kiyoNormalized.ready, true)
+      assert.equal(kiyoNormalized.download_percent, 100)
+      assert.equal(kiyoNormalized.reason, null)
+      assert.equal(kiyoNormalized.vram_badge, kiyoExisting.vram_badge)
+      assert.equal(getModelStatusBadge(kiyoNormalized).label, '● Ready')
+
+      // Truthful Downloaded & Not Installed badges
+      assert.equal(
+        getModelStatusBadge({ installed: true, verified: false, ready: false, download_state: 'idle' }).label,
+        '◐ Downloaded',
+      )
+      assert.equal(
+        getModelStatusBadge({ installed: false, verified: false, ready: false, download_state: 'idle' }).label,
+        '○ Not Installed',
+      )
     })
   })
 })
@@ -425,6 +546,61 @@ describe('QuickProcessingDeck (stage combinations & Quick Quality profiles)', ()
       assert.match(emptyHtml, /v2 Mode: none/)
       assert.match(emptyHtml, /Select at least one stage to configure a workflow/)
       assert.match(emptyHtml, /<button[^>]*class="m3-deck-launch"[^>]*disabled=""[^>]*>Launch Workflow<\/button>/)
+    })
+  })
+
+  it('resolves exact restoration and upscaler model IDs via resolveQuickProfileModels', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/QuickProcessingDeck.tsx')
+      const { QuickProcessingDeck, resolveQuickProfileModels } = mod
+
+      const fast = resolveQuickProfileModels('fast_3060_safe')
+      assert.equal(fast.restorationModelId, 'kiyo-v4')
+      assert.equal(fast.upscalerModelId, 'fast.span')
+      assert.match(fast.restorationLabel, /BasicVSR\+\+ Fast · ~150 MB VRAM/)
+      assert.equal(fast.upscalerLabel, 'fast.span 4x')
+      assert.equal(fast.guidedReAnchor, false)
+
+      const balanced = resolveQuickProfileModels('balanced_4070_fp8')
+      assert.equal(balanced.restorationModelId, 'kiyo-ltx-v1.2')
+      assert.equal(balanced.upscalerModelId, 'fast.realplksr')
+      assert.match(balanced.restorationLabel, /LTX-2\.5 22B/)
+      assert.equal(balanced.upscalerLabel, 'fast.realplksr 4x')
+      assert.equal(balanced.guidedReAnchor, true)
+
+      const max = resolveQuickProfileModels('max_two_stage')
+      assert.equal(max.restorationModelId, 'kiyo-ltx-v1.2')
+      assert.equal(max.upscalerModelId, 'fast.realesrgan-x4plus')
+      assert.match(max.restorationLabel, /Guided Re-Anchor/)
+      assert.equal(max.upscalerLabel, 'fast.realesrgan-x4plus 4x')
+      assert.equal(max.guidedReAnchor, true)
+
+      const fastHtml = renderToStaticMarkup(
+        createElement(QuickProcessingDeck, {
+          initialStages: { demosaic: true, rescue: false, upscale: true, subtitles: false },
+          initialQuality: 'fast_3060_safe',
+        }),
+      )
+      assert.ok(fastHtml.includes('kiyo-v4 (BasicVSR++ Fast · ~150 MB VRAM)'))
+      assert.ok(fastHtml.includes('fast.span 4x'))
+
+      const balancedHtml = renderToStaticMarkup(
+        createElement(QuickProcessingDeck, {
+          initialStages: { demosaic: true, rescue: false, upscale: true, subtitles: false },
+          initialQuality: 'balanced_4070_fp8',
+        }),
+      )
+      assert.ok(balancedHtml.includes('kiyo-ltx-v1.2 (LTX-2.5 22B)'))
+      assert.ok(balancedHtml.includes('fast.realplksr 4x'))
+
+      const maxHtml = renderToStaticMarkup(
+        createElement(QuickProcessingDeck, {
+          initialStages: { demosaic: true, rescue: false, upscale: true, subtitles: false },
+          initialQuality: 'max_two_stage',
+        }),
+      )
+      assert.ok(maxHtml.includes('kiyo-ltx-v1.2 + Guided Re-Anchor'))
+      assert.ok(maxHtml.includes('fast.realesrgan-x4plus 4x'))
     })
   })
 })
