@@ -762,6 +762,11 @@ def _subtitle_engine_status(settings: SubtitleSettings | None) -> Any | None:
     }
     if model_root:
         kwargs["model_root"] = Path(model_root)
+    try:
+        if "use_cache" in inspect.signature(engine.engine_status).parameters:
+            kwargs["use_cache"] = True
+    except (TypeError, ValueError):
+        pass
     return engine.engine_status(**kwargs)
 
 

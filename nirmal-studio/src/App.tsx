@@ -190,7 +190,7 @@ function StudioTabIcon({ id }: { id: StudioTabId }) {
 
 const initialStatus: ShellStatus = {
   appName: 'Nirmal Studio',
-  appVersion: '1.3.0',
+  appVersion: '1.3.1',
   stage: 'Stage 1',
   protocolVersion: 1,
   coreRuntimePresent: true,

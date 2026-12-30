@@ -685,6 +685,11 @@ class LocalRuntime:
         if root is not None:
             kwargs["model_root"] = root
         try:
+            if "use_cache" in inspect.signature(engine.engine_status).parameters:
+                kwargs["use_cache"] = True
+        except (TypeError, ValueError):
+            pass
+        try:
             status = engine.engine_status(**kwargs)
         except Exception:  # noqa: BLE001
             return SubtitleStatus(False, "subtitle_engine_unavailable", str(root) if root else None)
