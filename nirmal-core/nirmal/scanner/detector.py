@@ -12,7 +12,7 @@ from typing import Any, Mapping
 
 from .manifest import sha256_file
 from .frequency import Sensitivity, assess_prior_demosaic
-from .types import Box, Detection, SpanKind
+from .types import Box, Detection, POSITIVE_SPAN_KINDS, SpanKind
 
 
 class DetectorGateError(RuntimeError):
@@ -165,7 +165,7 @@ class RfdetrDetector:
         self._model = model
         self.detector_id = detector_id
         requested_mapping = (
-            {"mosaic": "mosaic_ltx", "face_mosaic": "mosaic_ltx"}
+            {"mosaic": "mosaic_ltx", "face_mosaic": "face_mosaic"}
             if class_to_kind is None
             else class_to_kind
         )
@@ -176,7 +176,7 @@ class RfdetrDetector:
             normalized_name = class_name.casefold()
             if normalized_name == "genital":
                 raise ValueError("the genital target-localizer class must use the frequency evidence gate")
-            if kind not in ("mosaic_ltx", "prior_demosaic_rescue"):
+            if not isinstance(kind, str) or kind not in POSITIVE_SPAN_KINDS:
                 raise ValueError("detector class mappings must use a supported positive span kind")
             if normalized_name in normalized_mapping:
                 raise ValueError("detector class mapping contains duplicate case-insensitive class names")

@@ -1,0 +1,723 @@
+"""CPU-friendly mosaic, localized-blur, and face-aware detection primitives.
+
+No OpenCV APIs are used here. NumPy is the only required image dependency;
+SciPy accelerates the morphology and connected-component operations when it is
+installed, and ONNX Runtime is optional for YuNet face proposals.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+import numpy as np
+
+from .types import Box, Detection
+
+try:  # pragma: no cover - availability is environment-specific
+    from scipy import ndimage as _ndi
+except ImportError:  # pragma: no cover - exercised only in minimal installs
+    _ndi = None
+
+
+@dataclass(frozen=True, slots=True)
+class MosaicCandidate:
+    box: Box
+    block_w: int
+    block_h: int
+    confidence: float
+
+    def __post_init__(self) -> None:
+        if self.block_w < 1 or self.block_h < 1:
+            raise ValueError("mosaic block dimensions must be positive")
+        if not math.isfinite(self.confidence) or not 0.0 <= self.confidence <= 1.0:
+            raise ValueError("mosaic confidence must be in [0, 1]")
+
+
+@dataclass(frozen=True, slots=True)
+class BlurCandidate:
+    box: Box
+    confidence: float
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.confidence) or not 0.0 <= self.confidence <= 1.0:
+            raise ValueError("blur confidence must be in [0, 1]")
+
+
+def _rgb_array(image_rgb: Any) -> np.ndarray:
+    image = np.asarray(image_rgb)
+    if image.ndim != 3 or image.shape[2] != 3 or image.shape[0] < 3 or image.shape[1] < 3:
+        raise ValueError("image_rgb must be an H x W x 3 RGB array")
+    if not np.issubdtype(image.dtype, np.number) or not np.isfinite(image).all():
+        raise ValueError("image_rgb must contain finite numeric values")
+    return np.asarray(np.clip(image, 0, 255), dtype=np.float32)
+
+
+def _gray(image: np.ndarray) -> np.ndarray:
+    return image[..., 0] * 0.299 + image[..., 1] * 0.587 + image[..., 2] * 0.114
+
+
+def _period_ratio_x(gradient: np.ndarray, period: int) -> tuple[np.ndarray, np.ndarray]:
+    width = gradient.shape[1]
+    usable = width - period
+    if usable <= 0:
+        return np.empty((gradient.shape[0], 0), dtype=np.float32), np.empty((gradient.shape[0], 0), dtype=np.float32)
+    prefix = np.pad(np.cumsum(gradient, axis=1, dtype=np.float64), ((0, 0), (1, 0)))
+    starts = np.arange(usable)
+    interior = (prefix[:, starts + period] - prefix[:, starts + 1]) / max(1, period - 1)
+    repeated_edge = np.minimum(gradient[:, :usable], gradient[:, period:period + usable])
+    ratio = repeated_edge / (interior + 2.0)
+    return ratio.astype(np.float32), repeated_edge.astype(np.float32)
+
+
+def _period_ratio_y(gradient: np.ndarray, period: int) -> tuple[np.ndarray, np.ndarray]:
+    height = gradient.shape[0]
+    usable = height - period
+    if usable <= 0:
+        shape = (0, gradient.shape[1])
+        return np.empty(shape, dtype=np.float32), np.empty(shape, dtype=np.float32)
+    prefix = np.pad(np.cumsum(gradient, axis=0, dtype=np.float64), ((1, 0), (0, 0)))
+    starts = np.arange(usable)
+    interior = (prefix[starts + period, :] - prefix[starts + 1, :]) / max(1, period - 1)
+    repeated_edge = np.minimum(gradient[:usable, :], gradient[period:period + usable, :])
+    ratio = repeated_edge / (interior + 2.0)
+    return ratio.astype(np.float32), repeated_edge.astype(np.float32)
+
+
+def _period_support(ratio: np.ndarray, edge: np.ndarray) -> float:
+    if ratio.size == 0:
+        return 0.0
+    supported = (ratio >= 3.2) & (edge >= 8.0)
+    if not supported.any():
+        return 0.0
+    # The square root keeps a very small, strongly pixelated face competitive
+    # with larger, lower-contrast regions when choosing candidate periods.
+    return float(np.sqrt(np.count_nonzero(supported)) * np.mean(np.minimum(ratio[supported], 12.0)))
+
+
+def _dilate_axis(values: np.ndarray, size: int, axis: int) -> np.ndarray:
+    if values.size == 0:
+        return values
+    if _ndi is not None:
+        return _ndi.maximum_filter1d(values, size=max(1, size), axis=axis, mode="nearest")
+    radius = max(0, size // 2)
+    output = np.zeros_like(values)
+    for offset in range(-radius, radius + 1):
+        shifted = np.roll(values, offset, axis=axis)
+        if offset < 0:
+            slices = [slice(None)] * values.ndim
+            slices[axis] = slice(offset, None)
+            shifted[tuple(slices)] = 0
+        elif offset > 0:
+            slices = [slice(None)] * values.ndim
+            slices[axis] = slice(None, offset)
+            shifted[tuple(slices)] = 0
+        output = np.maximum(output, shifted)
+    return output
+
+
+def _component_boxes(mask: np.ndarray) -> list[tuple[int, int, int, int, float]]:
+    """Return half-open (x0, y0, x1, y1, fill) component bounds."""
+
+    if _ndi is not None:
+        labels, _ = _ndi.label(mask)
+        objects = _ndi.find_objects(labels)
+        output: list[tuple[int, int, int, int, float]] = []
+        for label_id, region in enumerate(objects, start=1):
+            if region is None:
+                continue
+            ys, xs = region
+            area = int(np.count_nonzero(labels[region] == label_id))
+            box_area = (xs.stop - xs.start) * (ys.stop - ys.start)
+            output.append((xs.start, ys.start, xs.stop, ys.stop, area / max(1, box_area)))
+        return output
+
+    # Small pure-NumPy fallback. A four-connected flood fill is sufficient for
+    # these masks because one period of morphology has already joined blocks.
+    seen = np.zeros(mask.shape, dtype=bool)
+    output = []
+    height, width = mask.shape
+    for y, x in np.argwhere(mask):
+        if seen[y, x]:
+            continue
+        stack = [(int(y), int(x))]
+        seen[y, x] = True
+        xs, ys = [int(x)], [int(y)]
+        while stack:
+            cy, cx = stack.pop()
+            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                if 0 <= ny < height and 0 <= nx < width and mask[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    stack.append((ny, nx))
+                    xs.append(nx)
+                    ys.append(ny)
+        x0, x1, y0, y1 = min(xs), max(xs) + 1, min(ys), max(ys) + 1
+        output.append((x0, y0, x1, y1, len(xs) / max(1, (x1 - x0) * (y1 - y0))))
+    return output
+
+
+def _box_iou(left: Box, right: Box) -> float:
+    x0, y0 = max(left.x0, right.x0), max(left.y0, right.y0)
+    x1, y1 = min(left.x1, right.x1), min(left.y1, right.y1)
+    inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    union = left.area + right.area - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _dedupe_mosaics(candidates: Iterable[MosaicCandidate]) -> list[MosaicCandidate]:
+    result: list[MosaicCandidate] = []
+    for item in sorted(candidates, key=lambda candidate: (-candidate.confidence, candidate.box.area)):
+        if any(_box_iou(item.box, prior.box) >= 0.48 for prior in result):
+            continue
+        result.append(item)
+    return result
+
+
+def detect_mosaic_blocks(
+    image_rgb: Any,
+    *,
+    min_block: int = 4,
+    max_block: int = 64,
+    min_area_percent: float = 0.25,
+) -> list[MosaicCandidate]:
+    """Find locally repeated horizontal/vertical step lattices.
+
+    Periods are estimated independently on each axis, so rectangular grids such
+    as 33x19 are supported. A local block-interior flatness ratio rejects most
+    natural texture that happens to contain repeated edges.
+    """
+
+    if type(min_block) is not int or type(max_block) is not int or min_block < 2 or max_block < min_block:
+        raise ValueError("block range must contain positive integer periods")
+    if not math.isfinite(min_area_percent) or not 0.0 <= min_area_percent <= 100.0:
+        raise ValueError("min_area_percent must be in [0, 100]")
+    image = _rgb_array(image_rgb)
+    gray = _gray(image)
+    height, width = gray.shape
+    gx = np.abs(np.diff(gray, axis=1))
+    gy = np.abs(np.diff(gray, axis=0))
+
+    x_periods: list[tuple[float, int]] = []
+    y_periods: list[tuple[float, int]] = []
+    # Period ranking only needs a representative set of scan lines. Full-size
+    # maps are built below for the selected periods and final box extraction.
+    rank_gx = gx[::2, :]
+    rank_gy = gy[:, ::2]
+    for period in range(min_block, min(max_block, width - 2) + 1):
+        ratio, edge = _period_ratio_x(rank_gx, period)
+        support = _period_support(ratio, edge)
+        if support:
+            x_periods.append((support, period))
+    for period in range(min_block, min(max_block, height - 2) + 1):
+        ratio, edge = _period_ratio_y(rank_gy, period)
+        support = _period_support(ratio, edge)
+        if support:
+            y_periods.append((support, period))
+    if not x_periods or not y_periods:
+        return []
+
+    # Keep the strongest distinct lattice periods. Aliased divisors are useful
+    # in some content, but nearby values add cost without adding localization.
+    x_periods.sort(reverse=True)
+    y_periods.sort(reverse=True)
+    x_selected: list[int] = []
+    y_selected: list[int] = []
+    for _, period in x_periods:
+        if all(abs(period - prior) > 1 for prior in x_selected):
+            x_selected.append(period)
+        if len(x_selected) >= 9:
+            break
+    for _, period in y_periods:
+        if all(abs(period - prior) > 1 for prior in y_selected):
+            y_selected.append(period)
+        if len(y_selected) >= 9:
+            break
+
+    minimum_area = width * height * min_area_percent / 100.0
+    candidates: list[MosaicCandidate] = []
+    x_maps: dict[int, np.ndarray] = {}
+    y_maps: dict[int, np.ndarray] = {}
+    for block_w in x_selected:
+        x_ratio, x_edge = _period_ratio_x(gx, block_w)
+        x_support = np.where((x_ratio >= 3.2) & (x_edge >= 8.0), np.minimum(x_ratio / 5.0, 2.2), 0.0)
+        x_support = np.pad(x_support, ((0, 0), (0, block_w + 1)))[:, :width]
+        x_maps[block_w] = _dilate_axis(x_support, block_w, axis=1)
+    for block_h in y_selected:
+        y_ratio, y_edge = _period_ratio_y(gy, block_h)
+        y_support = np.where((y_ratio >= 3.2) & (y_edge >= 8.0), np.minimum(y_ratio / 5.0, 2.2), 0.0)
+        y_support = np.pad(y_support, ((0, block_h + 1), (0, 0)))[:height, :]
+        y_maps[block_h] = _dilate_axis(y_support, block_h, axis=0)
+    for block_w, x_support in x_maps.items():
+        for block_h, y_support in y_maps.items():
+            # Vertical and horizontal lattice evidence is usually strongest on
+            # different pixels of the same grid. Their dilated union retains a
+            # tiny face mosaic with only one or two internal edges per axis.
+            grid_score = np.maximum(x_support, y_support)
+            mask = grid_score >= 0.78
+            if _ndi is not None:
+                mask = _ndi.binary_closing(mask, structure=np.ones((3, 3), dtype=bool))
+            for x0, y0, x1, y1, fill in _component_boxes(mask):
+                area = (x1 - x0) * (y1 - y0)
+                if area < minimum_area or fill < 0.22:
+                    continue
+                region_score = float(np.mean(grid_score[y0:y1, x0:x1]))
+                confidence = float(np.clip((region_score - 0.52) / 1.35, 0.0, 1.0))
+                if confidence < 0.12:
+                    continue
+                pad_x, pad_y = block_w // 2, block_h // 2
+                box = Box(
+                    float(max(0, x0 - pad_x)),
+                    float(max(0, y0 - pad_y)),
+                    float(min(width, x1 + pad_x)),
+                    float(min(height, y1 + pad_y)),
+                )
+                candidates.append(MosaicCandidate(box, block_w, block_h, confidence))
+    return _dedupe_mosaics(candidates)[:32]
+
+
+def _uniform(array: np.ndarray, size: int) -> np.ndarray:
+    if _ndi is not None:
+        return _ndi.uniform_filter(array, size=size, mode="reflect")
+    radius = max(1, size // 2)
+    padded = np.pad(array, radius, mode="reflect")
+    summed = np.pad(padded, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    span = radius * 2 + 1
+    return (summed[span:, span:] - summed[:-span, span:] - summed[span:, :-span] + summed[:-span, :-span]) / (span * span)
+
+
+def _overlap_fraction(inner: Box, outer: Box) -> float:
+    x0, y0 = max(inner.x0, outer.x0), max(inner.y0, outer.y0)
+    x1, y1 = min(inner.x1, outer.x1), min(inner.y1, outer.y1)
+    intersection = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    return intersection / min(inner.area, outer.area) if min(inner.area, outer.area) > 0 else 0.0
+
+
+def detect_localized_blur(
+    image_rgb: Any,
+    *,
+    exclude_boxes: Sequence[Box] = (),
+    min_area_percent: float = 1.0,
+) -> list[BlurCandidate]:
+    """Detect abrupt, spatially bounded reductions in high-frequency detail."""
+
+    if not math.isfinite(min_area_percent) or not 0.0 <= min_area_percent <= 100.0:
+        raise ValueError("min_area_percent must be in [0, 100]")
+    image = _rgb_array(image_rgb)
+    gray = _gray(image)
+    height, width = gray.shape
+    gx = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+    gy = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+    gradient = np.hypot(gx, gy)
+    laplacian = np.abs(
+        4.0 * gray
+        - np.roll(gray, 1, axis=0)
+        - np.roll(gray, -1, axis=0)
+        - np.roll(gray, 1, axis=1)
+        - np.roll(gray, -1, axis=1)
+    )
+    laplacian[0, :] = laplacian[-1, :] = 0.0
+    laplacian[:, 0] = laplacian[:, -1] = 0.0
+
+    gradient_scales = [_uniform(gradient, size) for size in (7, 15, 31)]
+    lap_scales = [np.sqrt(np.maximum(0.0, _uniform(laplacian * laplacian, size))) for size in (7, 15, 31)]
+    gradient_reference = max(float(np.median(value)) for value in gradient_scales)
+    lap_reference = max(float(np.median(value)) for value in lap_scales)
+    if gradient_reference < 1.0 or lap_reference < 1.0:
+        return []
+
+    # A candidate must be weak at more than one support scale. This keeps single
+    # smooth gradients and isolated texture holes from becoming blur boxes.
+    grad_norm = np.median(np.stack([value / gradient_reference for value in gradient_scales]), axis=0)
+    lap_norm = np.median(np.stack([value / lap_reference for value in lap_scales]), axis=0)
+    detail = np.sqrt(np.maximum(0.0, grad_norm * lap_norm))
+    frame_median = float(np.median(detail))
+    local_context = _uniform(detail, max(31, (min(height, width) // 12) | 1))
+    low_detail = (detail < max(0.035, frame_median * 0.38)) & (detail < np.maximum(frame_median * 0.50, local_context * 0.50))
+
+    excluded = np.zeros((height, width), dtype=bool)
+    for box in exclude_boxes:
+        try:
+            clipped = box.clamped(width, height)
+        except ValueError:
+            continue
+        x0, y0, x1, y1 = map(int, (clipped.x0, clipped.y0, clipped.x1, clipped.y1))
+        excluded[y0:y1, x0:x1] = True
+    low_detail[excluded] = False
+    if _ndi is not None:
+        low_detail = _ndi.binary_opening(low_detail, structure=np.ones((3, 3), dtype=bool))
+        low_detail = _ndi.binary_closing(low_detail, structure=np.ones((9, 9), dtype=bool))
+    minimum_area = width * height * min_area_percent / 100.0
+    candidates: list[BlurCandidate] = []
+    for x0, y0, x1, y1, fill in _component_boxes(low_detail):
+        box_area = (x1 - x0) * (y1 - y0)
+        if box_area < minimum_area or fill < 0.58:
+            continue
+        pad = max(8, int(min(24, min(x1 - x0, y1 - y0) * 0.08)))
+        ox0, oy0 = max(0, x0 - pad), max(0, y0 - pad)
+        ox1, oy1 = min(width, x1 + pad), min(height, y1 + pad)
+        outer_values = detail[oy0:oy1, ox0:ox1]
+        ring_mask = np.ones(outer_values.shape, dtype=bool)
+        ring_mask[y0 - oy0:y1 - oy0, x0 - ox0:x1 - ox0] = False
+        if excluded[oy0:oy1, ox0:ox1].any():
+            ring_mask &= ~excluded[oy0:oy1, ox0:ox1]
+        inside = detail[y0:y1, x0:x1]
+        if ring_mask.any():
+            outside_energy = float(np.median(outer_values[ring_mask]))
+        else:
+            outside_energy = 0.0
+        inside_energy = float(np.median(inside))
+        if outside_energy < max(frame_median * 0.62, inside_energy * 1.75):
+            continue
+
+        # A censor blur usually has at least two sides where sharp context meets
+        # a uniformly soft interior. Natural bokeh tends to have a curved or
+        # gradual boundary and fails this side-wise contrast check.
+        strip = max(2, min(8, pad))
+        side_contrasts = []
+        for side in (
+            detail[max(0, y0 - strip):min(height, y0 + strip), x0:x1],
+            detail[max(0, y1 - strip):min(height, y1 + strip), x0:x1],
+            detail[y0:y1, max(0, x0 - strip):min(width, x0 + strip)],
+            detail[y0:y1, max(0, x1 - strip):min(width, x1 + strip)],
+        ):
+            if side.size:
+                side_contrasts.append(float(np.median(side)))
+        strong_sides = sum(value >= max(inside_energy * 1.55, frame_median * 0.32) for value in side_contrasts)
+        if strong_sides < 2:
+            continue
+
+        confidence = float(np.clip((outside_energy / max(inside_energy, 0.015) - 1.35) / 3.0, 0.0, 1.0))
+        candidates.append(BlurCandidate(Box(float(x0), float(y0), float(x1), float(y1)), confidence))
+
+    # Overlapping components can result from the several analysis scales.
+    result: list[BlurCandidate] = []
+    for item in sorted(candidates, key=lambda candidate: (-candidate.confidence, -candidate.box.area)):
+        if any(_box_iou(item.box, prior.box) >= 0.50 for prior in result):
+            continue
+        result.append(item)
+    return result
+
+
+def _sigmoid(values: np.ndarray) -> np.ndarray:
+    clipped = np.clip(values, -40.0, 40.0)
+    return 1.0 / (1.0 + np.exp(-clipped))
+
+
+def _nms(boxes: list[Box], scores: list[float], threshold: float = 0.35) -> list[int]:
+    order = sorted(range(len(boxes)), key=lambda index: (-scores[index], boxes[index].x0, boxes[index].y0))
+    keep: list[int] = []
+    while order:
+        current = order.pop(0)
+        keep.append(current)
+        order = [index for index in order if _box_iou(boxes[current], boxes[index]) <= threshold]
+    return keep
+
+
+class YuNetFaceRouter:
+    """CPU-only YuNet face proposals with a small-box head geometry fallback."""
+
+    def __init__(self, model_path: str | Path | None = None, *, score_threshold: float = 0.25) -> None:
+        if not math.isfinite(score_threshold) or not 0.0 <= score_threshold <= 1.0:
+            raise ValueError("score_threshold must be in [0, 1]")
+        self.score_threshold = score_threshold
+        self.model_path = Path(model_path) if model_path is not None else self._default_model_path()
+        self._session: Any | None = None
+        self._input_name: str | None = None
+        self._input_shape: tuple[Any, ...] = ()
+        self._load_error: str | None = None
+        try:
+            if self.model_path.is_file():
+                import onnxruntime as ort
+
+                self._session = ort.InferenceSession(os.fspath(self.model_path), providers=["CPUExecutionProvider"])
+                input_meta = self._session.get_inputs()[0]
+                self._input_name = input_meta.name
+                self._input_shape = tuple(input_meta.shape)
+        except Exception as exc:  # corrupted/missing optional model fails closed
+            self._load_error = type(exc).__name__
+            self._session = None
+
+    @staticmethod
+    def _default_model_path() -> Path:
+        filename = "face_detection_yunet_2023mar.onnx"
+        local = Path(__file__).resolve().parents[2] / "models" / "restoration" / filename
+        if local.is_file():
+            return local
+        configured = os.environ.get("NIRMAL_YUNET_MODEL")
+        if configured:
+            return Path(configured)
+        return Path(r"F:\Nirmal\nirmal-core\models\restoration") / filename
+
+    @property
+    def available(self) -> bool:
+        return self._session is not None
+
+    def _input_tensor(self, image: np.ndarray) -> tuple[np.ndarray, float, float]:
+        shape = self._input_shape
+        layout_nchw = len(shape) == 4 and shape[1] in (1, 3, "1", "3")
+        if layout_nchw:
+            target_h = shape[2] if isinstance(shape[2], int) else 640
+            target_w = shape[3] if isinstance(shape[3], int) else 640
+        else:
+            target_h = shape[1] if len(shape) == 4 and isinstance(shape[1], int) else 640
+            target_w = shape[2] if len(shape) == 4 and isinstance(shape[2], int) else 640
+        target_h, target_w = max(32, int(target_h)), max(32, int(target_w))
+        source_h, source_w = image.shape[:2]
+        ys = np.minimum((np.arange(target_h) * source_h / target_h).astype(int), source_h - 1)
+        xs = np.minimum((np.arange(target_w) * source_w / target_w).astype(int), source_w - 1)
+        resized = image[ys[:, None], xs[None, :], :][:, :, ::-1]  # YuNet's training input is BGR.
+        tensor = resized - np.asarray((104.0, 117.0, 123.0), dtype=np.float32)
+        if layout_nchw:
+            tensor = np.transpose(tensor, (2, 0, 1))
+        tensor = tensor[None, ...].astype(np.float32, copy=False)
+        return tensor, source_w / target_w, source_h / target_h
+
+    @staticmethod
+    def _as_nhwc(output: np.ndarray, channels: int) -> np.ndarray:
+        value = np.asarray(output)
+        if value.ndim == 4 and value.shape[1] == channels:
+            value = np.transpose(value, (0, 2, 3, 1))
+        if value.ndim == 4:
+            value = value[0]
+        if value.ndim == 3 and value.shape[-1] == channels:
+            return value
+        return np.empty((0, 0, channels), dtype=np.float32)
+
+    def _decode_outputs(self, outputs: Sequence[np.ndarray], names: Sequence[str], scale_x: float, scale_y: float, width: int, height: int) -> list[tuple[Box, float]]:
+        proposals: list[tuple[Box, float]] = []
+        name_values = {name.casefold(): np.asarray(value) for name, value in zip(names, outputs)}
+        for name, cls_value in name_values.items():
+            match = re.search(r"(?:cls|class)[^0-9]*(8|16|32)", name)
+            if not match:
+                continue
+            stride = int(match.group(1))
+            stem = name[:match.start()] + "obj" + name[match.end():]
+            obj_name = next((key for key in name_values if key == stem or ("obj" in key and str(stride) in key)), None)
+            bbox_name = next((key for key in name_values if "bbox" in key and str(stride) in key), None)
+            if obj_name is None or bbox_name is None:
+                continue
+            cls_map = self._as_nhwc(cls_value, 1)[..., 0]
+            obj_map = self._as_nhwc(name_values[obj_name], 1)[..., 0]
+            bbox_map = self._as_nhwc(name_values[bbox_name], 4)
+            if cls_map.size == 0 or obj_map.shape != cls_map.shape or bbox_map.shape[:2] != cls_map.shape:
+                continue
+            cls_scores = cls_map if float(np.nanmin(cls_map)) >= 0 and float(np.nanmax(cls_map)) <= 1 else _sigmoid(cls_map)
+            obj_scores = obj_map if float(np.nanmin(obj_map)) >= 0 and float(np.nanmax(obj_map)) <= 1 else _sigmoid(obj_map)
+            scores = cls_scores * obj_scores
+            for row, col in np.argwhere(scores >= self.score_threshold):
+                dx, dy, dw, dh = (float(value) for value in bbox_map[row, col, :4])
+                cx, cy = (col + dx) * stride, (row + dy) * stride
+                box_w, box_h = math.exp(min(8.0, dw)) * stride, math.exp(min(8.0, dh)) * stride
+                x0, y0 = max(0.0, (cx - box_w / 2) * scale_x), max(0.0, (cy - box_h / 2) * scale_y)
+                x1, y1 = min(float(width), (cx + box_w / 2) * scale_x), min(float(height), (cy + box_h / 2) * scale_y)
+                if x1 > x0 and y1 > y0:
+                    proposals.append((Box(x0, y0, x1, y1), float(scores[row, col])))
+
+        if not proposals and len(outputs) == 1:
+            raw = np.asarray(outputs[0])
+            if raw.ndim == 3 and raw.shape[-1] >= 5:
+                for row in raw.reshape(-1, raw.shape[-1]):
+                    score = float(row[-1])
+                    if score < self.score_threshold:
+                        continue
+                    raw_x0, raw_y0, box_w, box_h = (float(value) for value in row[:4])
+                    if box_w <= 0 or box_h <= 0:
+                        continue
+                    # OpenCV zoo's postprocessed YuNet matrix is x/y/width/height.
+                    x0, y0 = raw_x0 * scale_x, raw_y0 * scale_y
+                    x1, y1 = (raw_x0 + box_w) * scale_x, (raw_y0 + box_h) * scale_y
+                    x0, y0, x1, y1 = max(0.0, x0), max(0.0, y0), min(float(width), x1), min(float(height), y1)
+                    if x1 > x0 and y1 > y0:
+                        proposals.append((Box(x0, y0, x1, y1), score))
+        if not proposals:
+            return []
+        boxes = [item[0] for item in proposals]
+        scores = [item[1] for item in proposals]
+        return [(boxes[index], scores[index]) for index in _nms(boxes, scores)]
+
+    @staticmethod
+    def _skin_fraction(image: np.ndarray, box: Box) -> float:
+        height, width = image.shape[:2]
+        clipped = box.clamped(width, height)
+        x0, y0, x1, y1 = map(int, (clipped.x0, clipped.y0, clipped.x1, clipped.y1))
+        rgb = image[y0:y1, x0:x1]
+        red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+        skin = (red > 92) & (green > 38) & (blue > 18) & (red > green * 1.04) & (red - green > 8) & (np.maximum.reduce((red, green, blue)) - np.minimum.reduce((red, green, blue)) > 15)
+        return float(np.mean(skin)) if skin.size else 0.0
+
+    def _head_geometry(self, image: np.ndarray, candidates: Sequence[Box]) -> list[Box]:
+        height, width = image.shape[:2]
+        result: list[Box] = []
+        for box in candidates:
+            clipped = box.clamped(width, height)
+            box_w, box_h = clipped.x1 - clipped.x0, clipped.y1 - clipped.y0
+            area_ratio = clipped.area / (width * height)
+            aspect = box_w / max(1.0, box_h)
+            center_x = (clipped.x0 + clipped.x1) / (2.0 * width)
+            center_y = (clipped.y0 + clipped.y1) / (2.0 * height)
+            if not 0.58 <= aspect <= 1.62 or not 0.0012 <= area_ratio <= 0.045:
+                continue
+            skin_fraction = self._skin_fraction(image, clipped)
+            portrait_position = center_y <= 0.43 and abs(center_x - 0.5) <= 0.40
+            upper_body_position = center_y <= 0.61 and skin_fraction >= 0.12
+            if portrait_position or upper_body_position:
+                result.append(clipped)
+        return result
+
+    def detect_faces(self, image_rgb: Any, *, candidate_boxes: Sequence[Box] = ()) -> tuple[Box, ...]:
+        image = _rgb_array(image_rgb)
+        height, width = image.shape[:2]
+        proposals: list[Box] = []
+        if self._session is not None and self._input_name is not None:
+            try:
+                tensor, scale_x, scale_y = self._input_tensor(image)
+                outputs = self._session.run(None, {self._input_name: tensor})
+                names = [value.name for value in self._session.get_outputs()]
+                proposals.extend(box for box, _ in self._decode_outputs(outputs, names, scale_x, scale_y, width, height))
+            except Exception:
+                # Inference errors are fail-closed; use only the explicit
+                # geometry fallback below and never fabricate a full-frame face.
+                proposals.clear()
+        for box in self._head_geometry(image, candidate_boxes):
+            if not any(_overlap_fraction(box, prior) > 0.55 for prior in proposals):
+                proposals.append(box)
+        return tuple(proposals)
+
+
+@dataclass(slots=True)
+class _Track:
+    kind: str
+    box: Box
+    score: float
+    last_frame: int
+
+
+def _smoothed_box(previous: Box, current: Box, alpha: float = 0.38) -> Box:
+    values = tuple((1.0 - alpha) * left + alpha * right for left, right in zip(
+        (previous.x0, previous.y0, previous.x1, previous.y1),
+        (current.x0, current.y0, current.x1, current.y1),
+    ))
+    if values[2] <= values[0] or values[3] <= values[1]:
+        return current
+    return Box(*values)
+
+
+class MultiPatternScanner:
+    """Combine RF-DETR, image-space patterns, and face-aware temporal routing."""
+
+    def __init__(
+        self,
+        rfdetr_detector: Any | None = None,
+        *,
+        face_router: YuNetFaceRouter | None = None,
+        mosaic_min_area_percent: float = 0.25,
+        blur_min_area_percent: float = 1.0,
+        hysteresis_frames: int = 2,
+        match_iou: float = 0.12,
+    ) -> None:
+        if hysteresis_frames < 0:
+            raise ValueError("hysteresis_frames must be non-negative")
+        if not 0.0 <= match_iou <= 1.0:
+            raise ValueError("match_iou must be in [0, 1]")
+        self.rfdetr_detector = rfdetr_detector
+        self.face_router = face_router or YuNetFaceRouter()
+        self.mosaic_min_area_percent = mosaic_min_area_percent
+        self.blur_min_area_percent = blur_min_area_percent
+        self.hysteresis_frames = hysteresis_frames
+        self.match_iou = match_iou
+        self._tracks: list[_Track] = []
+        self._last_frame: int | None = None
+
+    def _temporal_smooth(self, detections: Sequence[Detection], frame_index: int, width: int, height: int) -> tuple[Detection, ...]:
+        if self._last_frame is not None and frame_index <= self._last_frame:
+            self._tracks.clear()
+        active_tracks = [track for track in self._tracks if frame_index - track.last_frame <= self.hysteresis_frames + 1]
+        unmatched_tracks = set(range(len(active_tracks)))
+        output: list[Detection] = []
+        current = sorted(detections, key=lambda item: (-item.score, item.kind, item.box.x0, item.box.y0))
+        updated: list[_Track] = []
+        for detection in current:
+            options = [
+                (_box_iou(detection.box, active_tracks[index].box), index)
+                for index in unmatched_tracks
+                if active_tracks[index].kind == detection.kind
+            ]
+            overlap, track_index = max(options, default=(0.0, -1))
+            if track_index >= 0 and overlap >= self.match_iou:
+                prior = active_tracks[track_index]
+                unmatched_tracks.remove(track_index)
+                box = _smoothed_box(prior.box, detection.box)
+                score = max(detection.score, prior.score * 0.86)
+            else:
+                box, score = detection.box, detection.score
+            box = box.clamped(width, height)
+            output.append(Detection(frame_index, detection.kind, float(np.clip(score, 0.0, 1.0)), box))
+            updated.append(_Track(detection.kind, box, score, frame_index))
+        for track_index in sorted(unmatched_tracks):
+            prior = active_tracks[track_index]
+            age = frame_index - prior.last_frame
+            if age <= self.hysteresis_frames:
+                score = prior.score * (0.72 ** age)
+                box = prior.box.clamped(width, height)
+                output.append(Detection(frame_index, prior.kind, float(np.clip(score, 0.0, 1.0)), box))
+                # Keep the last observed frame so a bridge cannot renew itself
+                # forever when the detector stays silent.
+                updated.append(_Track(prior.kind, box, prior.score, prior.last_frame))
+        self._tracks = updated
+        self._last_frame = frame_index
+        return tuple(sorted(output, key=lambda item: (item.kind, item.box.x0, item.box.y0, -item.score)))
+
+    def detect(self, frame_index: int, image_rgb: Any, *, threshold: float = 0.35) -> tuple[Detection, ...]:
+        if type(frame_index) is not int or frame_index < 0:
+            raise ValueError("frame_index must be a non-negative integer")
+        image = _rgb_array(image_rgb)
+        height, width = image.shape[:2]
+        raw: list[Detection] = []
+        if self.rfdetr_detector is not None:
+            result = self.rfdetr_detector.detect(frame_index, image, threshold=threshold)
+            raw.extend(result or ())
+
+        mosaic_candidates = detect_mosaic_blocks(
+            image,
+            min_area_percent=self.mosaic_min_area_percent,
+        )
+        explicit_face_boxes = [item.box for item in raw if item.kind == "face_mosaic"]
+        mosaic_boxes = [item.box for item in raw if item.kind == "mosaic_ltx"]
+        candidate_boxes = [item.box for item in mosaic_candidates] + mosaic_boxes + explicit_face_boxes
+        face_boxes = list(self.face_router.detect_faces(image, candidate_boxes=candidate_boxes))
+        face_boxes.extend(explicit_face_boxes)
+
+        combined: list[Detection] = []
+        for item in raw:
+            if item.kind == "mosaic_ltx" and any(_overlap_fraction(item.box, face) >= 0.15 for face in face_boxes):
+                combined.append(Detection(frame_index, "face_mosaic", item.score, item.box))
+            else:
+                combined.append(item)
+        for candidate in mosaic_candidates:
+            is_face = any(_overlap_fraction(candidate.box, face) >= 0.15 for face in face_boxes)
+            combined.append(Detection(
+                frame_index,
+                "face_mosaic" if is_face else "mosaic_ltx",
+                candidate.confidence,
+                candidate.box,
+            ))
+        blur_candidates = detect_localized_blur(
+            image,
+            exclude_boxes=tuple(face_boxes),
+            min_area_percent=self.blur_min_area_percent,
+        )
+        for candidate in blur_candidates:
+            combined.append(Detection(frame_index, "localized_blur", candidate.confidence, candidate.box))
+
+        # Keep the strongest evidence for near-identical boxes of one semantic
+        # kind; distinct classes intentionally remain distinct for grouping.
+        deduped: list[Detection] = []
+        for item in sorted(combined, key=lambda value: (-value.score, value.kind, value.box.area)):
+            if any(prior.kind == item.kind and _box_iou(prior.box, item.box) >= 0.70 for prior in deduped):
+                continue
+            deduped.append(item)
+        return self._temporal_smooth(deduped, frame_index, width, height)

@@ -8,11 +8,17 @@ import uuid
 from collections import defaultdict
 from typing import Iterable, Sequence
 
-from .types import Box, Detection, PositiveSpanKind, ScanSpan
+from .types import Box, Detection, POSITIVE_SPAN_KINDS, PositiveSpanKind, ScanSpan
 
 
 _SPAN_NAMESPACE = uuid.UUID("8c51de2f-83f3-4b37-8e9c-246c4bdbd46c")
-_POSITIVE_KINDS: tuple[PositiveSpanKind, ...] = ("mosaic_ltx", "prior_demosaic_rescue")
+_POSITIVE_KINDS: tuple[PositiveSpanKind, ...] = (
+    "mosaic_ltx",
+    "prior_demosaic_rescue",
+    "face_mosaic",
+    "localized_blur",
+)
+assert frozenset(_POSITIVE_KINDS) == POSITIVE_SPAN_KINDS
 
 
 def _span_id(kind: str, shot_id: int, start: int, end: int) -> str:
