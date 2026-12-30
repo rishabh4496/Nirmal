@@ -47,8 +47,10 @@ from nirmal.core import (
     ValidationFailure,
 )
 from nirmal.core.models_v2 import (
+    RESTORATION_MODES,
     SUBTITLE_MODES,
     UNSUPPORTED_V2_MODES,
+    VIDEO_REQUIRED_MODES,
     BatchCreateRequest,
     DiscardRequest,
     JobCreateV2Request,
@@ -64,6 +66,7 @@ from nirmal.muxer.subtitles import resolve_subtitle_container
 from .capabilities import CapabilityCache
 from .jobs import GpuWorkGate, ScanJobDispatcher, _restore_worker
 from .lora import create_lora_router
+from .model_hub import DEFAULT_MODELS_ROOT, ModelHub, ModelHubError, autodiscovery_enabled, create_model_hub_router, detector_reason_for_root
 from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, artifact_license_is_verified, model_descriptor
 from .v2_dispatch import V2Executor, V2JobDispatcher, V2SubmissionFailed, V2WorkerUnavailable
 from .v2_executor import ProductionV2Executor
@@ -621,6 +624,18 @@ def _weight_root_candidates() -> list[str]:
     return list(dict.fromkeys(roots))
 
 
+def _upscale_root_candidates() -> list[Path]:
+    """Read-only upscaler roots: explicit upscale root, shared weight roots, then ``<core>/models/upscale``."""
+    roots = [Path(part) for part in os.environ.get("NIRMAL_UPSCALE_MODEL_ROOT", "").split(os.pathsep) if part]
+    roots.extend(Path(root) for root in _weight_root_candidates())
+    if autodiscovery_enabled():
+        roots.append(DEFAULT_MODELS_ROOT / "upscale")
+    unique: dict[str, Path] = {}
+    for root in roots:
+        unique.setdefault(os.path.normcase(str(root)), root)
+    return [root for root in unique.values() if root.is_dir()]
+
+
 def _upscale_engine_status(package: Any, model_id: str) -> Any:
     """Best registry status across configured roots; an ``available`` result wins.
 
@@ -628,7 +643,7 @@ def _upscale_engine_status(package: Any, model_id: str) -> Any:
     each root and hashes it. A matching file never makes an unverified entry available,
     because the registry requires a pinned SHA-256 and license evidence first.
     """
-    roots = [Path(root) for root in _weight_root_candidates() if Path(root).is_dir()]
+    roots = _upscale_root_candidates()
     if not roots:
         return package.engine_status(model_id)
     statuses = [package.engine_status(model_id, weights_root=root) for root in roots]
@@ -693,7 +708,12 @@ def _restoration_engine_reason(settings: RestorationSettings) -> str | None:
             worker = _restore_worker({"model_id": settings.model_id, "weights_root": root, "lora_paths": settings.lora_paths})
             status = worker.check_availability(adapter_path=adapter)
             if status.available:
-                return None
+                # Stage 1 and Stage 3 also need the registry-licensed RF-DETR detector.
+                detector_reason = detector_reason_for_root(root) if root is not None else "detector_missing"
+                if detector_reason is None:
+                    return None
+                reasons.append(detector_reason)
+                continue
             code = status.code if isinstance(status.code, str) and re.fullmatch(r"[a-z0-9_.-]{1,80}", status.code) else None
             reasons.append(code or "restoration_engine_unavailable")
         return reasons[0] if reasons else "restoration_engine_unavailable"
@@ -1056,8 +1076,12 @@ def create_app(
     is never used for inference, checkpoint validation, or output publication.
     """
     allowed_origins = _parse_allowed_origins(os.environ.get("NIRMAL_ALLOWED_ORIGIN"))
-    capability_cache = CapabilityCache()
     credentials: dict[str, str | None] = {"huggingface": None}
+    model_hub = ModelHub.for_store_dir(
+        store.db_path.parent,
+        hf_token_provider=lambda: credentials["huggingface"],
+    )
+    runtime = model_hub.runtime
     import_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nirmal-model-import")
     import_stop = threading.Event()
     import_lock = asyncio.Lock()
@@ -1070,13 +1094,35 @@ def create_app(
         gpu_gate=gpu_work_gate,
     )
     owned_v2_executor = v2_executor is None
-    production_v2_executor = v2_executor if v2_executor is not None else ProductionV2Executor(store)
+    production_v2_executor = (
+        v2_executor
+        if v2_executor is not None
+        else ProductionV2Executor(store, runtime=runtime, gpu_gate=gpu_work_gate)
+    )
+    production_executor_bound = isinstance(production_v2_executor, ProductionV2Executor)
+    capability_cache = CapabilityCache(runtime=runtime, executor_bound=production_executor_bound)
+
+    def default_model_is_selectable() -> bool:
+        # A v2 video job is dispatchable when the bound executor implements
+        # video modes and at least one verified video model (upscaler or the
+        # restoration stack) has its runtime on this machine.
+        modes = getattr(production_v2_executor, "supported_modes", None)
+        if not modes or not set(modes) & VIDEO_REQUIRED_MODES:
+            return False
+        return runtime.video_ready()
+
+    def restoration_reason(settings: RestorationSettings) -> str | None:
+        reason = _restoration_engine_reason(settings)
+        if reason is None:
+            return None
+        # Kukkiri weights and interpreter adopted through the Model Hub also count.
+        status = runtime.restoration_status(settings.model_dump(mode="json"))
+        return None if status.ready else reason
+
     v2_dispatcher = V2JobDispatcher(
         store,
         executor=production_v2_executor,
-        # The production executor currently binds subtitle-only jobs. No v2
-        # video model selector is wired, even when a v1 registry has a model.
-        model_is_selectable=v2_model_is_selectable or (lambda: False),
+        model_is_selectable=v2_model_is_selectable or default_model_is_selectable,
         subtitle_engine_is_ready=lambda subtitle: _subtitle_worker_reason(SubtitleSettings.model_validate(subtitle)) is None,
     )
     def has_active_video_work() -> bool:
@@ -1116,6 +1162,7 @@ def create_app(
             if callable(close_v2_executor):
                 await close_v2_executor()
         await scan_dispatcher.close()
+        await asyncio.to_thread(model_hub.close)
         await asyncio.to_thread(nemo_run_manager.close)
         await asyncio.to_thread(store.close)
 
@@ -1136,6 +1183,16 @@ def create_app(
         max_body_bytes=max_body_bytes,
     )
     app.include_router(lora_router)
+    app.include_router(
+        create_model_hub_router(
+            hub=model_hub,
+            list_stored_artifacts=lambda: [_artifact_record_dump(record) for record in store.list_model_artifacts()],
+        )
+    )
+
+    @app.exception_handler(ModelHubError)
+    async def model_hub_error(_: Request, exc: ModelHubError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status, content=_error_content(exc.code, exc.message, exc.retryable, exc.details))
 
     @app.exception_handler(RequestValidationError)
     async def request_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -1205,13 +1262,13 @@ def create_app(
         if body.mode == "restore_only_and_subtitle" and body.restoration_settings is not None:
             # Subtitle modes that include restoration must not be accepted unless
             # the selected restoration worker reports ready now.
-            restoration_reason = await asyncio.to_thread(_restoration_engine_reason, body.restoration_settings)
-            if restoration_reason is not None:
+            restoration_reason_code = await asyncio.to_thread(restoration_reason, body.restoration_settings)
+            if restoration_reason_code is not None:
                 raise _ApiFault(
                     409,
                     "engine_not_available",
                     "The selected engine is not available.",
-                    details={"model_id": body.restoration_settings.model_id, "reason_code": restoration_reason},
+                    details={"model_id": body.restoration_settings.model_id, "reason_code": restoration_reason_code},
                 )
         if body.upscale is not None:
             package = _validate_upscale_engine(body.upscale, engine_status_provider)
@@ -1253,6 +1310,22 @@ def create_app(
                 "This build has no connected video processing worker, so the batch cannot be queued.",
                 retryable=True,
             )
+        if (
+            production_executor_bound
+            and body.mode in RESTORATION_MODES
+            and body.mode != "restore_only_and_subtitle"
+            and body.restoration_settings is not None
+        ):
+            # The production executor runs restoration on this machine's local
+            # stack, so a restoration mode is only accepted when that stack is ready.
+            restoration_reason_code = await asyncio.to_thread(restoration_reason, body.restoration_settings)
+            if restoration_reason_code is not None:
+                raise _ApiFault(
+                    409,
+                    "engine_not_available",
+                    "The selected engine is not available.",
+                    details={"model_id": body.restoration_settings.model_id, "reason_code": restoration_reason_code},
+                )
         if not persist_no_work and not any(item.get("state") == "queued" for item in manifest):
             # Single-job callers get an error without persisting an orphan v2_batches row.
             item = manifest[0]
@@ -1296,9 +1369,9 @@ def create_app(
     @app.get("/api/v2/health")
     async def health_v2() -> dict[str, Any]:
         # ``state`` means the HTTP/WebSocket service is up. It does not imply that
-        # video processing workers or models are ready. The production v2 executor
-        # currently binds subtitle-only jobs after the per-selection engine gate;
-        # no v2 video model selector is wired.
+        # video processing workers or models are ready. ``processing_workers_ready``
+        # is true only when the bound executor implements video modes and at least
+        # one verified video model has its runtime on this machine.
         return {
             "protocol_version": 2,
             "session_id": session_id,
@@ -1558,12 +1631,6 @@ def create_app(
         import_tasks.add(task)
         task.add_done_callback(import_tasks.discard)
         return JSONResponse(status_code=202, content={"operation_id": operation_id})
-
-    @app.post("/api/v1/models/{model_id}/download", status_code=409)
-    async def download_model(model_id: str) -> JSONResponse:
-        if model_id not in BY_ID:
-            raise _ApiFault(404, "not_found", "The requested model was not found.")
-        raise _ApiFault(409, "prerequisite_unavailable", "Model downloads are unavailable because this build has no downloader.")
 
     @app.get("/api/v1/model-downloads/{download_id}")
     async def get_download(download_id: str) -> None:

@@ -11,8 +11,9 @@ from nirmal.core import JobCreateRequest, JobSettings, JobStore, WholeSelection
 
 
 class _FixedCapabilities:
-    def __init__(self) -> None:
-        pass
+    def __init__(self, runtime=None, *, executor_bound: bool = True) -> None:
+        self.runtime = runtime
+        self.executor_bound = executor_bound
 
     async def get(self, huggingface_token_configured: bool) -> dict[str, object]:
         return {

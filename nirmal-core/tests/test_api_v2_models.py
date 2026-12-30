@@ -36,7 +36,7 @@ def _restore_only_body() -> dict:
 def _upscale_settings() -> dict:
     return {
         "family": "fast",
-        "model_id": "fast-model",
+        "model_id": "fast.span",
         "scale": {"kind": "factor", "value": 2.0},
         "temporal_stability": "off",
         "detail_synthesis": "balanced",
@@ -214,10 +214,9 @@ def test_v2_http_validation_is_422_and_does_not_reach_engine(tmp_path):
         assert response.json()["error"]["code"] == "validation_error"
 
         response = client.post("/api/v2/batches", headers=headers, json={**_restore_only_body(), "mode": "restore_then_upscale", "upscale": _upscale_settings()})
-        # Combined mode is structurally valid and reaches the explicit slice gate.
-        assert response.status_code == 422
-        assert response.json()["error"]["code"] == "unsupported_mode"
-        assert response.json()["error"]["details"] == {"field": "mode"}
+        # Combined mode is structurally valid and reaches normal readiness preflight.
+        assert response.status_code in {409, 503}, response.text
+        assert response.json()["error"]["code"] in {"engine_not_available", "workers_not_ready"}
 
         subtitle = {"checkpoint": "faster-whisper-small", "device": "cpu"}
         combined_sub_batch = {
@@ -227,9 +226,8 @@ def test_v2_http_validation_is_422_and_does_not_reach_engine(tmp_path):
             "subtitle": subtitle,
         }
         response = client.post("/api/v2/batches", headers=headers, json=combined_sub_batch)
-        assert response.status_code == 422
-        assert response.json()["error"]["code"] == "unsupported_mode"
-        assert response.json()["error"]["details"] == {"field": "mode"}
+        assert response.status_code in {409, 503}, response.text
+        assert response.json()["error"]["code"] in {"engine_not_available", "workers_not_ready"}
 
         combined_sub_job = {
             "source": {"kind": "file", "path": "C:\\media\\clip.mkv"},
@@ -240,9 +238,8 @@ def test_v2_http_validation_is_422_and_does_not_reach_engine(tmp_path):
             "output": _restore_only_body()["output"],
         }
         response = client.post("/api/v2/jobs", headers=headers, json=combined_sub_job)
-        assert response.status_code == 422
-        assert response.json()["error"]["code"] == "unsupported_mode"
-        assert response.json()["error"]["details"] == {"field": "mode"}
+        assert response.status_code in {409, 503}, response.text
+        assert response.json()["error"]["code"] in {"engine_not_available", "workers_not_ready"}
 
         # Subtitle modes with profile_id fail with 422 and report field=profile_id.
         for payload in (

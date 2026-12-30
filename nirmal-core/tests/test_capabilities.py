@@ -6,6 +6,7 @@ import builtins
 import importlib.machinery
 import importlib.util
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -93,6 +94,7 @@ def test_configured_python_probes_are_top_level_and_exclude_rtx_video_sdk() -> N
 @pytest.mark.parametrize("system_name", ["Windows", "Linux"])
 def test_unavailable_backends_when_specs_missing(monkeypatch: pytest.MonkeyPatch, system_name: str) -> None:
     _stub_host_probes(monkeypatch, system_name)
+    monkeypatch.setattr(capabilities.shutil, "which", lambda _name: None)
     probed: list[str] = []
 
     def fake_find_spec(name: str):
@@ -101,18 +103,21 @@ def test_unavailable_backends_when_specs_missing(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
 
-    result = capabilities.probe_capabilities()
+    runtime = SimpleNamespace(
+        subtitle_status=lambda: SimpleNamespace(available=False, reason_code="model_missing"),
+        verified_upscale_models=lambda: [],
+        restoration_status=lambda: SimpleNamespace(ready=False, reason_code="worker_disabled", ltx_ready=False),
+        restoration_roots=lambda: [],
+    )
+    result = capabilities.probe_capabilities(runtime)
     backends = result["optional_backends"]
 
     assert result["pipeline"]["available"] is False
     assert result["pipeline"]["reason_code"] == "v2_video_workers_unavailable"
-    assert "Stage 1 detector scans run through the v1 job API" in result["pipeline"]["reason"]
-    assert "Video processing remains unavailable" in result["pipeline"]["reason"]
-    assert "restore_then_upscale" in result["pipeline"]["reason"]
-    assert "restore_then_upscale_and_subtitle" in result["pipeline"]["reason"]
+    assert "No verified video model is ready" in result["pipeline"]["reason"]
     components = result["pipeline"]["components"]
     assert result["pipeline"]["blocking_components"] == [
-        name for name in components if name not in {"executor"}
+        name for name, item in components.items() if item["required"] and not item["ready"]
     ]
     assert set(components) == {
         "executor",
@@ -128,22 +133,24 @@ def test_unavailable_backends_when_specs_missing(monkeypatch: pytest.MonkeyPatch
     assert components["executor"]["implemented"] is True
     assert components["executor"]["v2_bound"] is True
     assert components["executor"]["ready"] is True
-    assert components["executor"]["reason_code"] == "subtitle_only_executor"
+    assert components["executor"]["reason_code"] == "ready"
     assert components["executor"]["reason"]
-    assert all(component["ready"] is False for name, component in components.items() if name not in {"executor"})
-    assert all(component["v2_bound"] is False for name, component in components.items() if name not in {"executor", "subtitles", "muxer"})
-    assert components["scanner"]["reason_code"] == "v1_request_schema_only"
-    assert components["restore"]["reason_code"] == "v1_restore_binding_only"
-    assert components["upscale"]["reason_code"] == "no_verified_selectable_model"
-    assert components["subtitles"]["reason_code"] == "subtitle_runtime_and_checkpoint_required"
+    assert all(component["ready"] is False for name, component in components.items() if name != "executor")
+    assert all(component["v2_bound"] is True for name, component in components.items() if name != "scheduler")
+    assert components["scanner"]["reason_code"] == "detector_missing"
+    assert components["restore"]["reason_code"] == "worker_disabled"
+    assert components["upscale"]["reason_code"] == "spandrel_runtime_missing"
+    assert components["subtitles"]["reason_code"] == "model_missing"
     assert components["subtitles"]["v2_bound"] is True
-    assert components["verifier"]["reason_code"] == "verification_thresholds_uncalibrated"
-    assert components["muxer"]["reason_code"] == "subtitle_mux_runtime_required"
+    assert components["verifier"]["reason_code"] == "detector_missing"
+    assert components["muxer"]["reason_code"] == "muxer_runtime_missing"
     assert components["muxer"]["v2_bound"] is True
     assert components["scheduler"]["reason_code"] == "scheduler_not_connected_to_v2"
-    assert components["ltx_worker"]["reason_code"] == "isolated_runtime_and_weights_required"
+    assert components["scheduler"]["required"] is False
+    assert components["ltx_worker"]["reason_code"] == "worker_disabled"
+    assert all(not mode["available"] for mode in result["pipeline"]["modes"].values())
     assert set(backends) == EXPECTED_BACKEND_KEYS
-    assert set(probed) == set(capabilities.OPTIONAL_BACKENDS.values())
+    assert set(probed) == set(capabilities.OPTIONAL_BACKENDS.values()) | {"spandrel"}
     assert "rtx_video_sdk" not in probed
     assert "nvidia_vfx" not in probed
 
@@ -156,6 +163,29 @@ def test_unavailable_backends_when_specs_missing(monkeypatch: pytest.MonkeyPatch
         assert entry["module"] == module
         assert entry["probe_method"] == "find_spec"
         assert entry["platform_supported"] is True
+
+
+def test_pipeline_mode_readiness_is_independent_and_does_not_overstate_restoration(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_host_probes(monkeypatch, "Windows")
+    monkeypatch.setattr(capabilities.shutil, "which", lambda name: f"C:\\tools\\{name}.exe")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: _fake_spec(name))
+    runtime = SimpleNamespace(
+        subtitle_status=lambda: SimpleNamespace(available=True, reason_code=None),
+        verified_upscale_models=lambda: ["fast.span"],
+        restoration_status=lambda: SimpleNamespace(ready=False, reason_code="worker_disabled", ltx_ready=False),
+        restoration_roots=lambda: [],
+    )
+
+    pipeline = capabilities.probe_capabilities(runtime)["pipeline"]
+
+    assert pipeline["available"] is True
+    assert pipeline["components"]["upscale"]["ready"] is True
+    assert pipeline["modes"]["upscale_only"]["available"] is True
+    assert pipeline["modes"]["upscale_only_and_subtitle"]["available"] is True
+    assert pipeline["modes"]["restore_only"]["available"] is False
+    assert pipeline["modes"]["restore_then_upscale"]["available"] is False
+    assert "restore" in pipeline["modes"]["restore_then_upscale"]["blocking_components"]
+    assert pipeline["components"]["scheduler"]["ready"] is False
 
 
 @pytest.mark.parametrize("exc_type", [ImportError, ValueError, AttributeError, OSError])
@@ -324,7 +354,7 @@ def test_platform_restricted_backends_skip_probe_on_unsupported_os(
         assert entry["probe_method"] == "find_spec"
         assert entry["platform_supported"] is True
 
-    assert set(probed) == {capabilities.OPTIONAL_BACKENDS[name] for name in cross_platform}
+    assert set(probed) == {capabilities.OPTIONAL_BACKENDS[name] for name in cross_platform} | {"spandrel"}
 
 
 def test_dotted_module_name_is_not_passed_to_find_spec(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -264,7 +264,7 @@ def _optional_backend(
     }
 
 
-def probe_capabilities() -> dict[str, Any]:
+def probe_capabilities(runtime: Any | None = None, *, executor_bound: bool = True) -> dict[str, Any]:
     current_system = platform.system()
     ffmpeg = _tool_version("ffmpeg")
     ffprobe = _tool_version("ffprobe")
@@ -310,147 +310,224 @@ def probe_capabilities() -> dict[str, Any]:
             )
             for name, spec in OPTIONAL_BACKEND_SPECS.items()
         },
-        "pipeline": _pipeline_readiness(),
+        "pipeline": _pipeline_readiness(runtime, executor_bound=executor_bound),
     }
 
 
-def _pipeline_readiness() -> dict[str, Any]:
-    """Describe which production v2 job operations have complete bindings.
+def _safe_reason(value: Any, default: str) -> str:
+    import re
 
-    This is an architectural readiness report, not a claim that locally
-    configured optional workers or weights are absent. The status for each
-    component separates code that exists from an executable v2 binding.
+    return value if isinstance(value, str) and re.fullmatch(r"[a-z0-9_.-]{1,80}", value) else default
+
+
+def _readiness_inputs(runtime: Any) -> dict[str, Any]:
+    """Gather live, fail-closed stage readiness facts from a ``LocalRuntime``-like object."""
+    facts: dict[str, Any] = {
+        "subtitle_ready": False,
+        "subtitle_reason": "subtitle_engine_unavailable",
+        "upscale_models": [],
+        "upscale_reason": "no_verified_selectable_model",
+        "restore_ready": False,
+        "restore_reason": "restoration_engine_unavailable",
+        "ltx_ready": False,
+        "detector_ready": False,
+        "detector_reason": "detector_missing",
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "ffprobe": shutil.which("ffprobe") is not None,
+        "spandrel": False,
+    }
+    try:
+        facts["spandrel"] = importlib.util.find_spec("spandrel") is not None
+    except (ImportError, ValueError, AttributeError, OSError):
+        facts["spandrel"] = False
+    try:
+        subtitle = runtime.subtitle_status()
+        facts["subtitle_ready"] = bool(subtitle.available)
+        facts["subtitle_reason"] = None if subtitle.available else _safe_reason(subtitle.reason_code, "subtitle_engine_unavailable")
+    except Exception:  # noqa: BLE001 - readiness is fail-closed
+        pass
+    try:
+        models = list(runtime.verified_upscale_models())
+        facts["upscale_models"] = models
+        if models:
+            facts["upscale_reason"] = None
+        elif not facts["spandrel"]:
+            facts["upscale_reason"] = "spandrel_runtime_missing"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        restoration = runtime.restoration_status()
+        facts["restore_ready"] = bool(restoration.ready)
+        facts["restore_reason"] = None if restoration.ready else _safe_reason(restoration.reason_code, "restoration_engine_unavailable")
+        facts["ltx_ready"] = bool(restoration.ltx_ready)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from .model_hub import detector_reason_for_root
+
+        reasons = [detector_reason_for_root(root) for root in runtime.restoration_roots()]
+        if any(reason is None for reason in reasons):
+            facts["detector_ready"], facts["detector_reason"] = True, None
+        elif reasons:
+            facts["detector_reason"] = _safe_reason(reasons[0], "detector_unverified")
+    except Exception:  # noqa: BLE001
+        pass
+    return facts
+
+
+def _pipeline_readiness(runtime: Any | None = None, *, executor_bound: bool = True) -> dict[str, Any]:
+    """Describe live production v2 readiness on this machine.
+
+    Every component reports whether code exists (``implemented``), whether the
+    production v2 executor binds it (``v2_bound``), and whether its runtime and
+    verified weights are present right now (``ready``). Stages fail closed
+    independently; ``available`` is true only when the executor is bound, the
+    muxer runtime exists, and at least one verified video model (upscaler or
+    restorer) is genuinely ready.
     """
+    if runtime is None:
+        from .model_hub import LocalRuntime
+
+        runtime = LocalRuntime()
+    facts = _readiness_inputs(runtime)
+    muxer_ready = bool(facts["ffmpeg"] and facts["ffprobe"])
+    upscale_ready = bool(facts["upscale_models"])
+    restore_ready = bool(facts["restore_ready"]) and muxer_ready
+    subtitle_ready = bool(facts["subtitle_ready"]) and muxer_ready
+
+    def component(ready: bool, reason_code: str | None, reason: str, *, required: bool = True, bound: bool = True) -> dict[str, Any]:
+        return {
+            "implemented": True,
+            "v2_bound": bool(executor_bound and bound),
+            "ready": bool(executor_bound and ready),
+            "required": required,
+            "reason_code": "ready" if executor_bound and ready else (reason_code or "executor_not_bound"),
+            "reason": reason,
+        }
+
     components: dict[str, dict[str, Any]] = {
-        "executor": {
-            "implemented": True,
-            "v2_bound": True,
-            "ready": True,
-            "reason_code": "subtitle_only_executor",
-            "reason": (
-                "A production v2 executor binds generated subtitle-only jobs to the pinned "
-                "local subtitle engine and verified subtitle muxer. It does not implement "
-                "restoration, upscale, or combined video jobs."
-            ),
-        },
-        "scanner": {
-            "implemented": True,
-            "v2_bound": False,
-            "ready": False,
-            "reason_code": "v1_request_schema_only",
-            "reason": (
-                "The real scanner runs through ScanJobDispatcher using v1 JobStore requests "
-                "(input and settings); no v2 request-to-scan binding exists. The RF-DETR "
-                "loader also requires verified local detector artifacts."
-            ),
-        },
-        "restore": {
-            "implemented": True,
-            "v2_bound": False,
-            "ready": False,
-            "reason_code": "v1_restore_binding_only",
-            "reason": (
-                "The restore stage and isolated LTX client are called by the v1 scan dispatcher, "
-                "not by a v2 executor. The LTX worker separately requires a configured worker "
-                "interpreter and matching read-only weights."
-            ),
-        },
-        "upscale": {
-            "implemented": True,
-            "v2_bound": False,
-            "ready": False,
-            "reason_code": "no_verified_selectable_model",
-            "reason": (
-                "The Spandrel adapter and media path exist, but the current registry has no "
-                "verified selectable model. The Real-ESRGAN candidate lacks pinned artifact "
-                "identity and its .pth file is refused by the loader."
-            ),
-        },
-        "subtitles": {
-            "implemented": True,
-            "v2_bound": True,
-            "ready": False,
-            "reason_code": "subtitle_runtime_and_checkpoint_required",
-            "reason": (
-                "Standalone subtitle-only jobs use the real v2 executor, but each selected "
-                "job still requires the pinned local checkpoint, compatible faster-whisper "
-                "runtime, media dependencies, and requested device to pass preflight."
-            ),
-        },
-        "verifier": {
-            "implemented": True,
-            "v2_bound": False,
-            "ready": False,
-            "reason_code": "verification_thresholds_uncalibrated",
-            "reason": (
-                "The verification stage and RF-DETR residual adapter exist, but verification "
-                "reports thresholds_calibrated=false and requires a verified detector; it is "
-                "not an evidence-backed production acceptance gate."
-            ),
-        },
-        "muxer": {
-            "implemented": True,
-            "v2_bound": True,
-            "ready": False,
-            "reason_code": "subtitle_mux_runtime_required",
-            "reason": (
-                "The v2 subtitle-only path uses the existing stream-copy muxer, which needs "
-                "FFmpeg and ffprobe on the host. Verified frame assembly for restoration and "
-                "upscale outputs is still not connected to a v2 executor."
-            ),
-        },
-        "scheduler": {
-            "implemented": True,
-            "v2_bound": False,
-            "ready": False,
-            "reason_code": "scheduler_not_connected_to_v2",
-            "reason": (
-                "GPU scheduler and v1 GPU reservation primitives exist, but no v2 stage "
-                "handlers are registered with a production executor."
-            ),
-        },
-        "ltx_worker": {
-            "implemented": True,
-            "v2_bound": False,
-            "ready": False,
-            "reason_code": "isolated_runtime_and_weights_required",
-            "reason": (
-                "The isolated LTX subprocess boundary is implemented, but it is opt-in and "
-                "requires NIRMAL_LTX_WORKER_PYTHON plus the matching external read-only "
-                "weights tree; the v2 API does not bind it."
-            ),
-        },
-    }
-    return {
-        "available": False,
-        "reason_code": "v2_video_workers_unavailable",
-        "reason": (
-            "Generated subtitle-only jobs have a production v2 executor binding and run only "
-            "when their selected local engine passes preflight. Video processing remains "
-            "unavailable: Stage 1 detector scans run through the v1 job API, and v2 processing "
-            "submissions are rejected for video jobs because restoration and verification do "
-            "not have complete verified v2 bindings and the upscaler registry has no verified "
-            "selectable model. Combined modes restore_then_upscale and "
-            "restore_then_upscale_and_subtitle remain unavailable. See components for the "
-            "stage-specific blockers."
+        "executor": component(
+            True,
+            None if executor_bound else "executor_not_bound",
+            "The production v2 executor binds all seven modes: subtitle_only, restore_only, upscale_only, "
+            "restore_only_and_subtitle, upscale_only_and_subtitle, restore_then_upscale, and "
+            "restore_then_upscale_and_subtitle. Each mode still runs only when its stage runtimes are ready.",
         ),
+        "scanner": component(
+            bool(facts["detector_ready"]),
+            facts["detector_reason"],
+            "Stage 1 uses the real RF-DETR scanner and requires a registry-licensed detector artifact in a configured or adopted weights root.",
+        ),
+        "restore": component(
+            restore_ready,
+            facts["restore_reason"] if facts["restore_reason"] else ("muxer_runtime_missing" if not muxer_ready else None),
+            "Stage 2 restores detected spans through the isolated LTX worker (optional single custom LoRA) and needs the verified detector, worker interpreter, and read-only weights.",
+        ),
+        "upscale": component(
+            upscale_ready,
+            facts["upscale_reason"],
+            "Upscaling runs verified Spandrel .safetensors models over PyAV decode/encode; the registry must pin artifact size, SHA-256, revision, and licenses.",
+        ),
+        "subtitles": component(
+            subtitle_ready,
+            facts["subtitle_reason"] if facts["subtitle_reason"] else ("muxer_runtime_missing" if not muxer_ready else None),
+            "Subtitle generation uses the pinned local faster-whisper checkpoint and the verified subtitle muxer.",
+            required=False,
+        ),
+        "verifier": component(
+            bool(facts["detector_ready"]),
+            facts["detector_reason"],
+            "Stage 3 verifies restored spans with the RF-DETR residual detector; verification thresholds remain provisional (thresholds_calibrated=false) and are reported with each result.",
+        ),
+        "muxer": component(
+            muxer_ready,
+            None if muxer_ready else "muxer_runtime_missing",
+            "Stage 4 verified assembly and final muxing require FFmpeg and ffprobe; audio is stream-copied and verified bit-exact.",
+        ),
+        "scheduler": component(
+            False,
+            "scheduler_not_connected_to_v2",
+            "v2 video jobs are serialized through the process GPU work gate shared with v1 scans and LoRA training; the multi-GPU scheduler is not used by v2.",
+            required=False,
+            bound=False,
+        ),
+        "ltx_worker": component(
+            bool(facts["ltx_ready"]),
+            facts["restore_reason"] if not facts["ltx_ready"] else None,
+            "The isolated LTX subprocess needs NIRMAL_LTX_WORKER_PYTHON (or an adopted Kukkiri interpreter) and the matching read-only ltx-v1.2 weights.",
+        ),
+    }
+    if upscale_ready:
+        components["upscale"]["verified_models"] = list(facts["upscale_models"])
+
+    def mode(*needs: str) -> dict[str, Any]:
+        blocking = [name for name in ("executor", "muxer", *needs) if not components[name]["ready"]]
+        return {"available": not blocking, "blocking_components": blocking}
+
+    modes = {
+        "subtitle_only": mode("subtitles"),
+        "restore_only": mode("scanner", "restore", "verifier", "ltx_worker"),
+        "upscale_only": mode("upscale"),
+        "restore_only_and_subtitle": mode("scanner", "restore", "verifier", "ltx_worker", "subtitles"),
+        "upscale_only_and_subtitle": mode("upscale", "subtitles"),
+        "restore_then_upscale": mode("scanner", "restore", "verifier", "ltx_worker", "upscale"),
+        "restore_then_upscale_and_subtitle": mode("scanner", "restore", "verifier", "ltx_worker", "upscale", "subtitles"),
+    }
+    available = bool(executor_bound and muxer_ready and (upscale_ready or restore_ready))
+    if available:
+        reason_code = "v2_video_workers_ready"
+        ready_video = [name for name, ready in (("upscale", upscale_ready), ("restore", restore_ready)) if ready]
+        reason = (
+            "The production v2 executor is bound and verified video stages are ready: "
+            + ", ".join(ready_video)
+            + ". Modes whose other stages are not ready stay unavailable; see modes."
+        )
+    else:
+        reason_code = "v2_video_workers_unavailable" if executor_bound else "executor_not_bound"
+        reason = (
+            "No verified video model is ready on this machine: the upscaler registry has no verified, loadable "
+            "artifact in a configured root and/or the restoration stack (licensed detector, LTX worker, weights) "
+            "is not ready. Subtitle-only jobs can still run when the subtitle engine is ready. See components."
+        )
+    return {
+        "available": available,
+        "reason_code": reason_code,
+        "reason": reason,
         "components": components,
-        "blocking_components": [name for name, component in components.items() if not component["ready"]],
+        "modes": modes,
+        "blocking_components": [
+            name for name, item in components.items() if item["required"] and not item["ready"]
+        ],
     }
 
 
 class CapabilityCache:
-    def __init__(self, ttl_seconds: float = CACHE_SECONDS) -> None:
+    def __init__(
+        self,
+        ttl_seconds: float = CACHE_SECONDS,
+        *,
+        runtime: Any | None = None,
+        executor_bound: bool = True,
+    ) -> None:
         self._ttl = ttl_seconds
         self._expires_at = 0.0
         self._value: dict[str, Any] | None = None
         self._lock = asyncio.Lock()
+        self._runtime = runtime
+        self._executor_bound = executor_bound
+
+    def invalidate(self) -> None:
+        self._expires_at = 0.0
 
     async def get(self, huggingface_token_configured: bool) -> dict[str, Any]:
         async with self._lock:
             now = time.monotonic()
             if self._value is None or now >= self._expires_at:
-                self._value = await asyncio.to_thread(probe_capabilities)
+                self._value = await asyncio.to_thread(
+                    probe_capabilities,
+                    self._runtime,
+                    executor_bound=self._executor_bound,
+                )
                 self._expires_at = time.monotonic() + self._ttl
             result = dict(self._value)
             result["credentials"] = {"huggingface_token_configured": huggingface_token_configured}

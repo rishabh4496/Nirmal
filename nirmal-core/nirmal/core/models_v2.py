@@ -55,10 +55,34 @@ COMBINED_SUBTITLE_MODES = frozenset({
 })
 VIDEO_ONLY_MODES = frozenset({"restore_only", "upscale_only", "restore_then_upscale"})
 VIDEO_REQUIRED_MODES = VIDEO_ONLY_MODES | COMBINED_SUBTITLE_MODES
-UNSUPPORTED_V2_MODES = frozenset({
+RESTORATION_MODES = frozenset({
+    "restore_only",
     "restore_then_upscale",
+    "restore_only_and_subtitle",
     "restore_then_upscale_and_subtitle",
 })
+UPSCALE_MODES = frozenset({
+    "upscale_only",
+    "restore_then_upscale",
+    "upscale_only_and_subtitle",
+    "restore_then_upscale_and_subtitle",
+})
+ALL_V2_MODES = VIDEO_REQUIRED_MODES | SUBTITLE_MODES
+# Every v2 mode now has a production executor binding. Per-mode admission is
+# decided by live runtime readiness (verified weights, worker runtimes), never
+# by a static slice gate, so this set is intentionally empty.
+UNSUPPORTED_V2_MODES: frozenset[str] = frozenset()
+# Ordered executor stages per mode. ``assemble`` includes subtitle generation
+# and muxing; ``output_verify`` is the final verified publication gate.
+V2_MODE_STAGES: dict[str, tuple[str, ...]] = {
+    "subtitle_only": ("assemble", "output_verify"),
+    "restore_only": ("scan", "restore", "verify", "assemble", "output_verify"),
+    "upscale_only": ("upscale", "assemble", "output_verify"),
+    "restore_only_and_subtitle": ("scan", "restore", "verify", "assemble", "output_verify"),
+    "upscale_only_and_subtitle": ("upscale", "assemble", "output_verify"),
+    "restore_then_upscale": ("scan", "restore", "verify", "upscale", "assemble", "output_verify"),
+    "restore_then_upscale_and_subtitle": ("scan", "restore", "verify", "upscale", "assemble", "output_verify"),
+}
 SUBTITLE_CHECKPOINT = "faster-whisper-small"
 
 

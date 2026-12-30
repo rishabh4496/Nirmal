@@ -16,9 +16,9 @@ from fastapi.testclient import TestClient
 
 from nirmal.api.app import create_app
 from nirmal.api.v2_dispatch import V2WorkerUnavailable
-from nirmal.api.v2_executor import ProductionV2Executor
+from nirmal.api.v2_executor import ProductionV2Executor, _media_info
 from nirmal.core import JobStore
-from nirmal.core.models_v2 import SubtitleSettings
+from nirmal.core.models_v2 import ALL_V2_MODES, RESTORATION_MODES, SUBTITLE_MODES, UPSCALE_MODES, V2_MODE_STAGES, SubtitleSettings
 from nirmal.subtitles.engine import engine_status
 
 TOKEN = "production-v2-executor-integration-token"
@@ -83,22 +83,85 @@ def _subtitle_batch(source: Path, output_root: Path) -> dict:
     }
 
 
-def test_default_executor_keeps_video_modes_blocked(tmp_path: Path) -> None:
+def test_default_executor_advertises_all_seven_modes_and_rejects_incomplete_snapshots(tmp_path: Path) -> None:
     store = JobStore(tmp_path / "blocked.sqlite3")
     store.initialize()
     executor = ProductionV2Executor(store)
 
     async def reject_modes() -> None:
-        for mode in ("restore_only", "upscale_only", "restore_then_upscale", "restore_only_and_subtitle"):
+        assert executor.supported_modes == ALL_V2_MODES
+        assert set(V2_MODE_STAGES) == set(ALL_V2_MODES)
+        for mode in ALL_V2_MODES:
+            assert "assemble" in V2_MODE_STAGES[mode]
+            assert "output_verify" in V2_MODE_STAGES[mode]
             with pytest.raises(V2WorkerUnavailable):
                 await executor.submit(
                     str(uuid.uuid4()),
-                    {"request": {"mode": mode, "subtitle_action": "generate"}},
+                    {
+                        "request": {
+                            "mode": mode,
+                            "source": {"path": str(tmp_path / "source.mkv")},
+                            "subtitle_action": "generate",
+                        },
+                        "output_path": str(tmp_path / "out.mkv"),
+                    },
                     lambda _job_id: asyncio.sleep(0),
                 )
 
     try:
         asyncio.run(reject_modes())
+
+        async def reject_subtitle_missing_output() -> None:
+            with pytest.raises(V2WorkerUnavailable, match="output path"):
+                await executor.submit(
+                    str(uuid.uuid4()),
+                    {
+                        "request": {
+                            "mode": "subtitle_only",
+                            "source": {"path": str(tmp_path / "source.mkv")},
+                            "subtitle": {"checkpoint": "faster-whisper-small", "device": "cpu"},
+                            "subtitle_action": "generate",
+                        }
+                    },
+                    lambda _job_id: asyncio.sleep(0),
+                )
+
+        asyncio.run(reject_subtitle_missing_output())
+    finally:
+        store.close()
+
+
+def test_executor_accepts_complete_snapshots_for_all_seven_modes(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "accepted.sqlite3")
+    store.initialize()
+    executor = ProductionV2Executor(store)
+    accepted: list[str] = []
+
+    async def capture_run(job_id, snapshot, on_finished, stop_event) -> None:  # type: ignore[no-untyped-def]
+        accepted.append(snapshot["request"]["mode"])
+
+    executor._run = capture_run  # type: ignore[method-assign]
+
+    async def submit_all() -> None:
+        for mode in ALL_V2_MODES:
+            request = {"mode": mode, "source": {"path": str(tmp_path / "source.mkv")}}
+            if mode in RESTORATION_MODES:
+                request["restoration_settings"] = {"model_id": "kiyo-ltx-v1.2"}
+            if mode in UPSCALE_MODES:
+                request["upscale"] = {"model_id": "fast.span"}
+            if mode in SUBTITLE_MODES:
+                request["subtitle"] = {"checkpoint": "faster-whisper-small", "device": "cpu"}
+                request["subtitle_action"] = "generate"
+            await executor.submit(
+                str(uuid.uuid4()),
+                {"request": request, "output_path": str(tmp_path / f"{mode}.mkv")},
+                lambda _job_id: asyncio.sleep(0),
+            )
+        await asyncio.gather(*tuple(executor._tasks.values()))
+
+    try:
+        asyncio.run(submit_all())
+        assert set(accepted) == set(ALL_V2_MODES)
     finally:
         store.close()
 
@@ -139,6 +202,40 @@ def test_default_api_blocks_subtitles_without_a_pinned_local_checkpoint(tmp_path
             assert connection.execute("SELECT COUNT(*) FROM v2_jobs").fetchone()[0] == 0
 
     store.close()
+
+
+def test_output_verification_checks_real_frame_timestamps_audio_duration_and_color_metadata(tmp_path: Path) -> None:
+    pytest.importorskip("av")
+    source = tmp_path / "measured-source.mkv"
+    _write_audio_video(source)
+    info = _media_info(source)
+
+    class _Control:
+        @staticmethod
+        def stop_requested() -> bool:
+            return False
+
+    class _Telemetry:
+        @staticmethod
+        def report(*_args, **_kwargs) -> None:  # type: ignore[no-untyped-def]
+            return None
+
+    executor = ProductionV2Executor(None)  # type: ignore[arg-type]
+    context = type("Context", (), {
+        "control": _Control(),
+        "telemetry": _Telemetry(),
+        "source": source,
+        "output": source,
+        "request": {},
+    })()
+    result = executor._verify_output(context, source, info, (info.width, info.height), None)
+
+    assert result["verdict"] == "pass", result
+    checks = {item["name"]: item for item in result["checks"]}
+    assert checks["video_timestamps"]["verdict"] == "pass"
+    assert checks["audio_bitexact"]["verdict"] == "pass"
+    assert checks["audio_duration"]["verdict"] == "pass"
+    assert checks["color_range"]["verdict"] == "pass"
 
 
 @pytest.mark.skipif(

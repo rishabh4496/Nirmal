@@ -93,7 +93,7 @@ COMBINED_SUBTITLE_MODES = [
     "restore_only_and_subtitle",
     "upscale_only_and_subtitle",
 ]
-UNSUPPORTED_MODES = [
+COMBINED_VIDEO_MODES = [
     "restore_then_upscale",
     "restore_then_upscale_and_subtitle",
 ]
@@ -481,9 +481,9 @@ def test_dispatcher_batch_resume_ignores_terminal_batches(tmp_path, terminal_sta
     assert store.get_v2_job(job_id)["state"] == terminal_state
 
 
-@pytest.mark.parametrize("mode", UNSUPPORTED_MODES)
+@pytest.mark.parametrize("mode", COMBINED_VIDEO_MODES)
 @pytest.mark.parametrize("subtitle_action", [None, "generate", "preserve_existing"])
-def test_unsupported_combined_modes_stay_undispatchable_even_when_all_ready(
+def test_combined_video_modes_dispatch_when_all_ready(
     tmp_path, mode: str, subtitle_action: str | None
 ) -> None:
     subtitle = {"checkpoint": "faster-whisper-small", "device": "cpu"} if mode.endswith("_subtitle") else None
@@ -498,26 +498,11 @@ def test_unsupported_combined_modes_stay_undispatchable_even_when_all_ready(
     )
 
     ready, reason = dispatcher.mode_ready_for(store.get_v2_job(job_id))
-    assert ready is False
-    assert mode in reason
-
-    report = asyncio.run(dispatcher.startup())
-    assert job_id in report["queued"]
-    assert executor.submitted == []
-
-    with pytest.raises(V2WorkerUnavailable, match=mode):
-        asyncio.run(dispatcher.submit(job_id))
-    assert executor.submitted == []
+    assert ready is True, reason
+    asyncio.run(dispatcher.submit(job_id))
+    assert executor.submitted == [job_id]
+    assert job_id in dispatcher._active_jobs
     assert store.get_v2_job(job_id)["state"] == "queued"
-
-    store.control_v2_job(job_id, "pause")
-    with pytest.raises(V2WorkerUnavailable, match=mode):
-        asyncio.run(dispatcher.control_job(job_id, "resume"))
-    assert store.get_v2_job(job_id)["state"] == "paused"
-    with pytest.raises(V2WorkerUnavailable, match=mode):
-        asyncio.run(dispatcher.control_batch(batch_id, "resume"))
-    assert store.get_v2_job(job_id)["state"] == "paused"
-    assert executor.submitted == []
 
 
 @pytest.mark.parametrize("stop_via", ["job", "batch", "store"])
