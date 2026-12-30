@@ -522,8 +522,19 @@ class KiyoV4WorkerClient:
         self.model_config = dict(model_config or {})
         self.chunk_frames = chunk_frames
         self.overlap_frames = overlap_frames
+        from nirmal.engines.ltx_protocol import LtxBounds
+        from types import SimpleNamespace
 
-    def check_availability(self) -> KiyoV4Availability:
+        self.config = SimpleNamespace(bounds=LtxBounds())
+
+    def check_availability(self, *, adapter_path: str | Path | None = None) -> KiyoV4Availability:
+        if adapter_path is not None:
+            return KiyoV4Availability(
+                False,
+                str(self.weights_path) if self.weights_path is not None else None,
+                "invalid_request",
+                "Kiyo v4 does not accept LoRA adapter paths.",
+            )
         if self.weights_path is not None:
             try:
                 _, digest = _verify_weights(self.weights_path)
