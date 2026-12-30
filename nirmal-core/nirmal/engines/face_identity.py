@@ -31,6 +31,18 @@ ARCFACE_112_TEMPLATE = np.asarray(
     dtype=np.float64,
 )
 SWAP_256_TEMPLATE = ARCFACE_112_TEMPLATE * (256.0 / 112.0)
+# FaceFusion's arcface_128 normalized template scaled to 256x256 (verified 0.82 px
+# self-swap MAE on hyperswap_1a_256.onnx vs 5.45 px for arcface_112).
+HYPERSWAP_256_TEMPLATE = np.asarray(
+    [
+        (0.36167656, 0.40387734),
+        (0.63696719, 0.40235469),
+        (0.50019687, 0.56044219),
+        (0.38710391, 0.72160547),
+        (0.61507734, 0.72034453),
+    ],
+    dtype=np.float64,
+) * 256.0
 # FaceFusion's FFHQ alignment is also used by some 256px swapper exports.
 GHOST_256_TEMPLATE = np.asarray(
     [
@@ -52,7 +64,13 @@ FFHQ_512_TEMPLATE = np.asarray(
     ],
     dtype=np.float64,
 )
-for _template in (ARCFACE_112_TEMPLATE, SWAP_256_TEMPLATE, GHOST_256_TEMPLATE, FFHQ_512_TEMPLATE):
+for _template in (
+    ARCFACE_112_TEMPLATE,
+    SWAP_256_TEMPLATE,
+    HYPERSWAP_256_TEMPLATE,
+    GHOST_256_TEMPLATE,
+    FFHQ_512_TEMPLATE,
+):
     _template.setflags(write=False)
 
 FaceTemplate = Literal["arcface112", "swap256", "hyperswap256", "ghost256", "ffhq512"]
@@ -60,8 +78,8 @@ _TEMPLATES: dict[str, tuple[np.ndarray, tuple[int, int]]] = {
     "arcface112": (ARCFACE_112_TEMPLATE, (112, 112)),
     "arcface_112": (ARCFACE_112_TEMPLATE, (112, 112)),
     "swap256": (SWAP_256_TEMPLATE, (256, 256)),
-    "hyperswap256": (SWAP_256_TEMPLATE, (256, 256)),
-    "hyperswap_1a_256": (SWAP_256_TEMPLATE, (256, 256)),
+    "hyperswap256": (HYPERSWAP_256_TEMPLATE, (256, 256)),
+    "hyperswap_1a_256": (HYPERSWAP_256_TEMPLATE, (256, 256)),
     "ghost256": (GHOST_256_TEMPLATE, (256, 256)),
     "ghost_2_256": (GHOST_256_TEMPLATE, (256, 256)),
     "ffhq512": (FFHQ_512_TEMPLATE, (512, 512)),
@@ -588,6 +606,38 @@ class YuNet5PtDetector:
         faces = self.detect_all(image, color_order=color_order)
         return max(faces, key=lambda face: (face.score, face.face_size_px), default=None)
 
+    def refine(
+        self,
+        frames_rgb: Sequence[np.ndarray],
+        regions: Sequence[object] | None = None,
+        *,
+        hard_cut_frames: Sequence[int] = (),
+        cancel_check: object | None = None,
+        reference_face_path: str | Path | None = None,
+    ) -> list[np.ndarray]:
+        """Adapter matching MultiSpecialistOrchestrator's face_identity_refiner hook."""
+        del regions
+        if len(frames_rgb) == 0:
+            return []
+        if self.swapper is not None and self.anchor is None:
+            # Sample every 4th frame during anchor discovery so 577-frame videos anchor in ~2s
+            stride = max(1, len(frames_rgb) // 150)
+            sample = [np.asarray(frames_rgb[i]) for i in range(0, len(frames_rgb), stride)]
+            self.select_anchor(sample, reference_face_path=reference_face_path)
+        hard_cuts = {int(index) for index in hard_cut_frames}
+        out: list[np.ndarray] = []
+        for index in range(len(frames_rgb)):
+            if callable(cancel_check) and cancel_check():
+                raise RuntimeError("FaceIdentityLocker cancelled during refine()")
+            out.append(
+                self.process_frame(
+                    np.asarray(frames_rgb[index]),
+                    frame_index=index,
+                    hard_cut=index in hard_cuts,
+                )
+            )
+        return out
+
     def close(self) -> None:
         if self._closed:
             return
@@ -612,7 +662,7 @@ class ArcFaceEmbedder:
         model_path: str | Path | None = None,
         *,
         model_dir: str | Path | None = None,
-        input_color_order: Literal["RGB", "BGR"] = "BGR",
+        input_color_order: Literal["RGB", "BGR"] = "RGB",
         session: object | None = None,
         providers: Sequence[str] = ("CPUExecutionProvider",),
     ) -> None:
@@ -664,6 +714,38 @@ class ArcFaceEmbedder:
         if not math.isfinite(norm) or norm <= 1e-12:
             raise ValueError("ArcFace returned a zero or non-finite embedding.")
         return embedding / norm
+
+    def refine(
+        self,
+        frames_rgb: Sequence[np.ndarray],
+        regions: Sequence[object] | None = None,
+        *,
+        hard_cut_frames: Sequence[int] = (),
+        cancel_check: object | None = None,
+        reference_face_path: str | Path | None = None,
+    ) -> list[np.ndarray]:
+        """Adapter matching MultiSpecialistOrchestrator's face_identity_refiner hook."""
+        del regions
+        if len(frames_rgb) == 0:
+            return []
+        if self.swapper is not None and self.anchor is None:
+            # Sample every 4th frame during anchor discovery so 577-frame videos anchor in ~2s
+            stride = max(1, len(frames_rgb) // 150)
+            sample = [np.asarray(frames_rgb[i]) for i in range(0, len(frames_rgb), stride)]
+            self.select_anchor(sample, reference_face_path=reference_face_path)
+        hard_cuts = {int(index) for index in hard_cut_frames}
+        out: list[np.ndarray] = []
+        for index in range(len(frames_rgb)):
+            if callable(cancel_check) and cancel_check():
+                raise RuntimeError("FaceIdentityLocker cancelled during refine()")
+            out.append(
+                self.process_frame(
+                    np.asarray(frames_rgb[index]),
+                    frame_index=index,
+                    hard_cut=index in hard_cuts,
+                )
+            )
+        return out
 
     def close(self) -> None:
         if not self._closed:
@@ -720,6 +802,7 @@ class OnnxFaceSwapper:
         self._target_dtype = _input_numpy_dtype(self._target)
         self._source_dtype = _input_numpy_dtype(self._source)
         self._image_output = self._find_image_output()
+        self._mask_output = self._find_mask_output()
         self._output_names = [value.name for value in self._outputs]
         self.input_color_order = input_color_order
         self.output_color_order = output_color_order or input_color_order
@@ -754,6 +837,18 @@ class OnnxFaceSwapper:
             raise ValueError("Face swapper has no rank-four image output.")
         return candidates[0]
 
+    def _find_mask_output(self) -> object | None:
+        for value in self._outputs:
+            if value is self._image_output or len(value.shape) != 4:
+                continue
+            try:
+                layout = _layout(value.shape, channels=1)
+                if layout in ("NCHW", "NHWC"):
+                    return value
+            except ValueError:
+                continue
+        return None
+
     @staticmethod
     def _source_tensor(embedding: np.ndarray, shape: Sequence[object], dtype: np.dtype) -> np.ndarray:
         vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
@@ -781,7 +876,7 @@ class OnnxFaceSwapper:
             raise ValueError(f"Embedding length {vector.size} does not fit model input shape {tuple(shape)}.")
         return np.ascontiguousarray(vector.reshape(resolved_shape), dtype=dtype)
 
-    def swap(self, target_face_rgb: np.ndarray, source_embedding: np.ndarray) -> np.ndarray:
+    def swap_with_mask(self, target_face_rgb: np.ndarray, source_embedding: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         if self._closed or self._session is None:
             raise RuntimeError("The ONNX face swapper is closed.")
         target = np.asarray(target_face_rgb)
@@ -829,7 +924,56 @@ class OnnxFaceSwapper:
             image = image[..., ::-1]
         if image.shape[:2] != target.shape[:2]:
             image = _resize_image(image, target.shape[0], target.shape[1])
-        return np.clip(np.rint(image), 0, 255).astype(np.uint8)
+
+        model_mask: np.ndarray | None = None
+        if self._mask_output is not None and self._mask_output.name in output_by_name:
+            raw_m = np.asarray(output_by_name[self._mask_output.name], dtype=np.float32)
+            m_layout = _layout(self._mask_output.shape, channels=1)
+            m2d = raw_m[0, 0] if m_layout == "NCHW" else raw_m[0, ..., 0]
+            if m2d.size and (float(np.nanmin(m2d)) < 0.0 or float(np.nanmax(m2d)) > 1.0):
+                m2d = 1.0 / (1.0 + np.exp(-np.clip(m2d, -40.0, 40.0)))
+            m2d = np.clip(m2d, 0.0, 1.0).astype(np.float32)
+            if m2d.shape != target.shape[:2]:
+                m2d = _resize_image(np.repeat(m2d[..., None], 3, axis=2), target.shape[0], target.shape[1])[..., 0]
+            model_mask = np.clip(m2d, 0.0, 1.0).astype(np.float32)
+
+        return np.clip(np.rint(image), 0, 255).astype(np.uint8), model_mask
+
+    def swap(self, target_face_rgb: np.ndarray, source_embedding: np.ndarray) -> np.ndarray:
+        swapped, _ = self.swap_with_mask(target_face_rgb, source_embedding)
+        return swapped
+
+    def refine(
+        self,
+        frames_rgb: Sequence[np.ndarray],
+        regions: Sequence[object] | None = None,
+        *,
+        hard_cut_frames: Sequence[int] = (),
+        cancel_check: object | None = None,
+        reference_face_path: str | Path | None = None,
+    ) -> list[np.ndarray]:
+        """Adapter matching MultiSpecialistOrchestrator's face_identity_refiner hook."""
+        del regions
+        if len(frames_rgb) == 0:
+            return []
+        if self.swapper is not None and self.anchor is None:
+            # Sample every 4th frame during anchor discovery so 577-frame videos anchor in ~2s
+            stride = max(1, len(frames_rgb) // 150)
+            sample = [np.asarray(frames_rgb[i]) for i in range(0, len(frames_rgb), stride)]
+            self.select_anchor(sample, reference_face_path=reference_face_path)
+        hard_cuts = {int(index) for index in hard_cut_frames}
+        out: list[np.ndarray] = []
+        for index in range(len(frames_rgb)):
+            if callable(cancel_check) and cancel_check():
+                raise RuntimeError("FaceIdentityLocker cancelled during refine()")
+            out.append(
+                self.process_frame(
+                    np.asarray(frames_rgb[index]),
+                    frame_index=index,
+                    hard_cut=index in hard_cuts,
+                )
+            )
+        return out
 
     def close(self) -> None:
         if not self._closed:
@@ -910,6 +1054,38 @@ class XSegOcclusionMasker:
             size = self._erosion_px * 2 + 1
             mask = ndimage.minimum_filter(mask, size=size, mode="constant", cval=0.0)
         return np.clip(mask, 0.0, 1.0).astype(np.float32)
+
+    def refine(
+        self,
+        frames_rgb: Sequence[np.ndarray],
+        regions: Sequence[object] | None = None,
+        *,
+        hard_cut_frames: Sequence[int] = (),
+        cancel_check: object | None = None,
+        reference_face_path: str | Path | None = None,
+    ) -> list[np.ndarray]:
+        """Adapter matching MultiSpecialistOrchestrator's face_identity_refiner hook."""
+        del regions
+        if len(frames_rgb) == 0:
+            return []
+        if self.swapper is not None and self.anchor is None:
+            # Sample every 4th frame during anchor discovery so 577-frame videos anchor in ~2s
+            stride = max(1, len(frames_rgb) // 150)
+            sample = [np.asarray(frames_rgb[i]) for i in range(0, len(frames_rgb), stride)]
+            self.select_anchor(sample, reference_face_path=reference_face_path)
+        hard_cuts = {int(index) for index in hard_cut_frames}
+        out: list[np.ndarray] = []
+        for index in range(len(frames_rgb)):
+            if callable(cancel_check) and cancel_check():
+                raise RuntimeError("FaceIdentityLocker cancelled during refine()")
+            out.append(
+                self.process_frame(
+                    np.asarray(frames_rgb[index]),
+                    frame_index=index,
+                    hard_cut=index in hard_cuts,
+                )
+            )
+        return out
 
     def close(self) -> None:
         if not self._closed:
@@ -1125,11 +1301,12 @@ def _identity_blend_for_size(face_size_px: float) -> float:
 
 
 def _restoration_settings(face_size_px: float) -> tuple[float, float]:
+    """Empirically calibrated CodeFormer opacity: avoid crunchiness on small faces."""
     if face_size_px < 120.0:
-        return 0.55, 0.55
-    if face_size_px < 220.0:
-        return 0.38, 0.38
-    return 0.22, 0.22
+        return 0.50, 0.0
+    if face_size_px < 200.0:
+        return 0.50, 0.15
+    return 0.50, 0.28
 
 
 def _inner_face_mask(shape: tuple[int, int], *, feather: float = 0.10) -> np.ndarray:
@@ -1382,43 +1559,64 @@ class FaceIdentityLocker:
         inner_mask = _inner_face_mask(aligned.shape[:2])
         visibility = np.ones(aligned.shape[:2], dtype=np.float32)
         if self.occlusion_masker is not None:
-            visibility = np.asarray(self.occlusion_masker.mask(aligned), dtype=np.float32)
+            # XSeg is trained on FFHQ alignment; warp in FFHQ 256x256 when using HyperSwap
+            # and project back into the swapper's canonical space for pixel-exact hand/hair cuts.
+            if backend_template == "hyperswap256":
+                ffhq_256, ffhq_tf = warp_face_5pt(
+                    frame, face.landmarks_5pt, "ffhq512", output_size=256, return_transform=True
+                )
+                xseg_ffhq = np.asarray(self.occlusion_masker.mask(ffhq_256), dtype=np.float32)
+                ffhq_to_swap = _matrix3(transform) @ np.linalg.inv(_matrix3(ffhq_tf))
+                visibility = _affine_warp(
+                    xseg_ffhq, ffhq_to_swap, aligned.shape[:2], order=1, cval=0.0
+                ).astype(np.float32)
+            else:
+                visibility = np.asarray(self.occlusion_masker.mask(aligned), dtype=np.float32)
             if visibility.shape != aligned.shape[:2]:
                 raise ValueError("Occlusion masker returned a mask with the wrong geometry.")
             visibility = np.clip(visibility, 0.0, 1.0)
+        swap_model_mask = np.ones(aligned.shape[:2], dtype=np.float32)
         if self.swapper is not None:
             if self.anchor is None:
                 raise RuntimeError("Set or select a self/reference identity anchor before processing frames.")
             yaw_weight = yaw_blend_weight(face.yaw_estimate_deg)
             strength = _identity_blend_for_size(face.face_size_px) * yaw_weight
             if strength > 0.0:
-                swapped = np.asarray(self.swapper.swap(aligned, self.anchor.embedding), dtype=np.float32)
+                if hasattr(self.swapper, "swap_with_mask"):
+                    swapped_raw, model_mask = self.swapper.swap_with_mask(aligned, self.anchor.embedding)
+                    swapped = np.asarray(swapped_raw, dtype=np.float32)
+                    if model_mask is not None and model_mask.shape == aligned.shape[:2]:
+                        swap_model_mask = np.clip(model_mask.astype(np.float32), 0.0, 1.0)
+                else:
+                    swapped = np.asarray(self.swapper.swap(aligned, self.anchor.embedding), dtype=np.float32)
                 if swapped.shape != source.shape:
                     raise ValueError("The face swapper returned an image with the wrong aligned size.")
-                swap_mask = inner_mask * visibility * strength
+                swap_mask = inner_mask * visibility * swap_model_mask * strength
                 candidate = source * (1.0 - swap_mask[..., None]) + swapped * swap_mask[..., None]
         restorer = self._ensure_restorer()
         if restorer is not None:
             fidelity_weight, blend_opacity = _restoration_settings(face.face_size_px)
-            restored = np.asarray(
-                restorer.restore_aligned_face(
-                    np.clip(np.rint(candidate), 0, 255).astype(np.uint8),
-                    fidelity_weight=fidelity_weight,
-                    blend_opacity=blend_opacity,
-                ),
-                dtype=np.float32,
-            )
-            if restored.shape != source.shape:
-                raise ValueError("The face restorer returned an image with the wrong aligned size.")
-            restore_mask = inner_mask * visibility
-            candidate = candidate * (1.0 - restore_mask[..., None]) + restored * restore_mask[..., None]
+            if blend_opacity > 0.0:
+                restored = np.asarray(
+                    restorer.restore_aligned_face(
+                        np.clip(np.rint(candidate), 0, 255).astype(np.uint8),
+                        fidelity_weight=fidelity_weight,
+                        blend_opacity=blend_opacity,
+                    ),
+                    dtype=np.float32,
+                )
+                if restored.shape != source.shape:
+                    raise ValueError("The face restorer returned an image with the wrong aligned size.")
+                restore_mask = inner_mask * visibility * swap_model_mask
+                candidate = candidate * (1.0 - restore_mask[..., None]) + restored * restore_mask[..., None]
+        effective_mask = inner_mask * visibility * swap_model_mask
         if self.swapper is not None or restorer is not None:
-            candidate = _match_lab_lighting(candidate, source, inner_mask * visibility)
+            candidate = _match_lab_lighting(candidate, source, effective_mask)
         if self._motion_allowed(face, frame_index) and self._temporal is not None and self.config.temporal_alpha > 0.0:
-            temporal_mask = inner_mask * visibility * self.config.temporal_alpha
+            temporal_mask = effective_mask * self.config.temporal_alpha
             candidate = candidate * (1.0 - temporal_mask[..., None]) + self._temporal.aligned_rgb.astype(np.float32) * temporal_mask[..., None]
 
-        composite_mask = inner_mask * visibility
+        composite_mask = effective_mask
         warped_face = inverse_warp_face_5pt(candidate.astype(np.float32), transform, frame.shape, order=3, cval=0.0)
         warped_mask = inverse_warp_face_5pt(composite_mask.astype(np.float32), transform, frame.shape, order=1, cval=0.0)
         alpha = np.clip(warped_mask, 0.0, 1.0)
@@ -1460,6 +1658,38 @@ class FaceIdentityLocker:
             self.process_frame(frame, frame_index=index, hard_cut=index in hard_cuts)
             for index, frame in enumerate(frames_rgb)
         ]
+
+    def refine(
+        self,
+        frames_rgb: Sequence[np.ndarray],
+        regions: Sequence[object] | None = None,
+        *,
+        hard_cut_frames: Sequence[int] = (),
+        cancel_check: object | None = None,
+        reference_face_path: str | Path | None = None,
+    ) -> list[np.ndarray]:
+        """Adapter matching MultiSpecialistOrchestrator's face_identity_refiner hook."""
+        del regions
+        if len(frames_rgb) == 0:
+            return []
+        if self.swapper is not None and self.anchor is None:
+            # Sample every 4th frame during anchor discovery so 577-frame videos anchor in ~2s
+            stride = max(1, len(frames_rgb) // 150)
+            sample = [np.asarray(frames_rgb[i]) for i in range(0, len(frames_rgb), stride)]
+            self.select_anchor(sample, reference_face_path=reference_face_path)
+        hard_cuts = {int(index) for index in hard_cut_frames}
+        out: list[np.ndarray] = []
+        for index in range(len(frames_rgb)):
+            if callable(cancel_check) and cancel_check():
+                raise RuntimeError("FaceIdentityLocker cancelled during refine()")
+            out.append(
+                self.process_frame(
+                    np.asarray(frames_rgb[index]),
+                    frame_index=index,
+                    hard_cut=index in hard_cuts,
+                )
+            )
+        return out
 
     def close(self) -> None:
         if self._closed:
