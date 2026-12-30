@@ -1,0 +1,248 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from threading import RLock
+
+import numpy as np
+import pytest
+
+from nirmal.engines.face_restorer import (
+    FaceRestoreConfig,
+    FaceRestorerClient,
+)
+
+
+def _client_with_model(config: FaceRestoreConfig, model: object) -> FaceRestorerClient:
+    torch = pytest.importorskip("torch")
+    client = object.__new__(FaceRestorerClient)
+    client.config = config
+    client._torch = torch
+    client._descriptor = None
+    client._model = model
+    client._model_kwargs = {}
+    client._backend = "codeformer"
+    client._checkpoint = None
+    client._closed = False
+    client._lock = RLock()
+    client._checkpoint_dir = None
+    return client
+
+
+class _IdentityModel:
+    def __init__(self) -> None:
+        self.last_input: object | None = None
+        self.kwargs: list[dict[str, float]] = []
+
+    def __call__(self, image: object, **kwargs: float) -> object:
+        self.last_input = image.detach().clone()
+        self.kwargs.append(dict(kwargs))
+        return image
+
+
+class _AlternatingModel:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, image: object, **kwargs: float) -> object:
+        torch = pytest.importorskip("torch")
+        value = 0.8 if self.calls % 2 == 0 else 0.2
+        self.calls += 1
+        return torch.full_like(image, value)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"weight": 0.63}, {"weight": 0.63}),
+        ({"w": 0.63}, {"w": 0.63}),
+        ({}, {}),
+    ],
+)
+def test_codeformer_fidelity_argument_is_detected_by_signature(
+    kwargs: dict[str, float], expected: dict[str, float]
+) -> None:
+    class Model:
+        def forward(self, image: object, **kwargs: float) -> object:
+            return image
+
+    class WeightModel:
+        def forward(self, image: object, weight: float = 0.5) -> object:
+            return image
+
+    class WModel:
+        def forward(self, image: object, w: float = 0.5) -> object:
+            return image
+
+    model: object
+    if "weight" in kwargs:
+        model = WeightModel()
+        actual = FaceRestorerClient._fidelity_kwargs(model, "codeformer", kwargs["weight"])
+    elif "w" in kwargs:
+        model = WModel()
+        actual = FaceRestorerClient._fidelity_kwargs(model, "codeformer", kwargs["w"])
+    else:
+        model = Model()
+        actual = FaceRestorerClient._fidelity_kwargs(model, "gfpgan", 0.63)
+    assert actual == expected
+
+
+def test_config_rejects_invalid_parameters() -> None:
+    with pytest.raises(ValueError, match="fidelity_weight"):
+        FaceRestoreConfig(fidelity_weight=1.1)
+    with pytest.raises(ValueError, match="context_expand"):
+        FaceRestoreConfig(context_expand=0.9)
+    with pytest.raises(ValueError, match="temporal_blend_alpha"):
+        FaceRestoreConfig(temporal_blend_alpha=-0.1)
+
+
+def test_context_crop_is_square_centered_and_pads_at_frame_edges() -> None:
+    frame = np.arange(80 * 100 * 3, dtype=np.uint8).reshape(80, 100, 3)
+    bounds = FaceRestorerClient._expand_box_to_square((40, 20, 60, 50), frame.shape, 1.65)
+    assert bounds == (25, 10, 75, 60)
+    assert bounds[2] - bounds[0] == bounds[3] - bounds[1]
+
+    edge_bounds = FaceRestorerClient._expand_box_to_square((0, 0, 10, 10), frame.shape, 1.65)
+    assert edge_bounds[0] < 0 and edge_bounds[1] < 0
+    padded = FaceRestorerClient._extract_square_crop(frame, edge_bounds)
+    assert padded.shape == (17, 17, 3)
+    assert np.array_equal(padded[4:14, 4:14], frame[:10, :10])
+
+
+def test_pre_antialiasing_changes_only_the_mosaic_rectangle() -> None:
+    yy, xx = np.mgrid[:80, :90]
+    checker = ((xx + yy) % 2 * 255).astype(np.uint8)
+    crop = np.repeat(checker[..., None], 3, axis=2).astype(np.float32)
+    box = (20, 15, 65, 63)
+    antialiased = FaceRestorerClient._antialias_mosaic(crop, box, (33, 19), None)
+    outside = np.ones(crop.shape[:2], dtype=bool)
+    outside[box[1] : box[3], box[0] : box[2]] = False
+    assert np.array_equal(antialiased[outside], crop[outside])
+    assert not np.array_equal(antialiased[box[1] : box[3], box[0] : box[2]], crop[box[1] : box[3], box[0] : box[2]])
+
+
+def test_elliptical_cosine_feather_is_smooth_and_zero_outside_ellipse() -> None:
+    mask = FaceRestorerClient._feather_mask((101, 101))
+    assert mask[50, 50] == pytest.approx(1.0)
+    assert mask[50, 100] == 0.0
+    assert mask[100, 100] == 0.0
+    assert np.all((mask >= 0.0) & (mask <= 1.0))
+    edge_profile = mask[50, 50:101]
+    assert np.all(np.diff(edge_profile) <= 1e-6)
+    assert np.max(np.abs(np.diff(edge_profile))) < 0.3
+
+
+def test_compositor_leaves_every_zero_mask_pixel_bit_identical() -> None:
+    frame = np.full((100, 100, 3), 37, dtype=np.uint8)
+    bounds = (20, 20, 80, 80)
+    mask = FaceRestorerClient._feather_mask((60, 60))
+    restored = np.full((60, 60, 3), 220, dtype=np.float32)
+    output = FaceRestorerClient._composite_crop(frame, restored, mask, bounds)
+
+    within = output[20:80, 20:80]
+    assert np.array_equal(within[mask == 0.0], frame[20:80, 20:80][mask == 0.0])
+    assert np.array_equal(output[:20], frame[:20])
+    assert np.array_equal(output[:, :20], frame[:, :20])
+    assert np.all(output[50, 50] > frame[50, 50])
+
+
+def test_color_matching_aligns_border_channel_statistics() -> None:
+    source = np.full((64, 64, 3), (122, 147, 169), dtype=np.uint8)
+    restored = np.full((64, 64, 3), (40, 60, 80), dtype=np.float32)
+    matched = FaceRestorerClient._color_match_border(restored, source)
+    assert np.allclose(matched[:8, :, :].mean(axis=(0, 1)), source[:8, :, :].mean(axis=(0, 1)), atol=1.0)
+    assert np.allclose(matched[0, 0], source[0, 0], atol=1.0)
+
+
+def test_model_input_is_rgb_float32_in_zero_to_one_range_and_carries_fidelity() -> None:
+    pytest.importorskip("torch")
+    model = _IdentityModel()
+    client = _client_with_model(FaceRestoreConfig(device="cpu", fidelity_weight=0.63), model)
+    client._model_kwargs = {"weight": client.config.fidelity_weight}
+    crop = np.zeros((16, 24, 3), dtype=np.uint8)
+    crop[..., 0] = np.arange(24, dtype=np.uint8)[None, :] * 10
+    result = client.restore_face_crop(crop, block_size=(8, 6))
+
+    captured = model.last_input
+    assert captured is not None
+    assert tuple(captured.shape) == (1, 3, 512, 512)
+    assert str(captured.dtype).endswith("float32")
+    assert float(captured.min()) >= 0.0
+    assert float(captured.max()) <= 1.0
+    assert model.kwargs == [{"weight": 0.63}]
+    assert result.shape == crop.shape and result.dtype == np.uint8
+    client.close()
+
+
+def test_sequence_temporal_blending_reduces_frame_to_frame_restoration_changes() -> None:
+    pytest.importorskip("torch")
+    frame = np.full((80, 80, 3), 80, dtype=np.uint8)
+    frames = [frame.copy(), frame.copy()]
+    boxes = [(30, 30, 50, 50), (30, 30, 50, 50)]
+
+    unstable = _client_with_model(
+        FaceRestoreConfig(device="cpu", temporal_blend_alpha=0.0, color_match_border=False),
+        _AlternatingModel(),
+    )
+    stabilized = _client_with_model(
+        FaceRestoreConfig(device="cpu", temporal_blend_alpha=0.5, color_match_border=False),
+        _AlternatingModel(),
+    )
+    raw_outputs = unstable.restore_face_sequence(frames, boxes)
+    stable_outputs = stabilized.restore_face_sequence(frames, boxes)
+    raw_delta = np.abs(raw_outputs[0].astype(np.int16) - raw_outputs[1].astype(np.int16)).mean()
+    stable_delta = np.abs(stable_outputs[0].astype(np.int16) - stable_outputs[1].astype(np.int16)).mean()
+    assert stable_delta < raw_delta
+    unstable.close()
+    stabilized.close()
+
+
+def test_sequence_restoration_preserves_zero_mask_pixels_exactly() -> None:
+    pytest.importorskip("torch")
+    frame = np.full((90, 90, 3), 41, dtype=np.uint8)
+    client = _client_with_model(
+        FaceRestoreConfig(device="cpu", temporal_blend_alpha=0.0, color_match_border=False),
+        _IdentityModel(),
+    )
+    output = client.restore_face_sequence([frame], [(35, 35, 55, 55)])[0]
+    bounds = FaceRestorerClient._expand_box_to_square((35, 35, 55, 55), frame.shape, 1.65)
+    mask = FaceRestorerClient._feather_mask((bounds[3] - bounds[1], bounds[2] - bounds[0]))
+    crop_before = frame[bounds[1] : bounds[3], bounds[0] : bounds[2]]
+    crop_after = output[bounds[1] : bounds[3], bounds[0] : bounds[2]]
+    assert np.array_equal(crop_after[mask == 0.0], crop_before[mask == 0.0])
+    client.close()
+
+
+def _real_checkpoint_dir() -> Path | None:
+    candidates = [
+        Path(__file__).resolve().parents[2] / "models" / "restoration" / "specialists",
+        Path(r"F:\Nirmal\nirmal-core\models\restoration\specialists"),
+    ]
+    configured = os.environ.get("NIRMAL_RESTORATION_MODEL_DIR")
+    if configured:
+        candidates.insert(0, Path(configured))
+    for directory in candidates:
+        if any((directory / name).is_file() for name in ("codeformer.pth", "GFPGANv1.4.pth")):
+            return directory
+    return None
+
+
+def test_real_spandrel_face_checkpoint_smoke_when_present() -> None:
+    checkpoint_dir = _real_checkpoint_dir()
+    if checkpoint_dir is None:
+        pytest.skip("No local CodeFormer or GFPGAN v1.4 checkpoint is present.")
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("spandrel")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    config = FaceRestoreConfig(backend="auto", device=device)
+    with FaceRestorerClient(config, checkpoint_dir=checkpoint_dir) as client:
+        source = np.full((512, 512, 3), 112, dtype=np.uint8)
+        source[96:416, 126:386] = np.linspace(35, 205, 260, dtype=np.uint8)[None, :, None]
+        restored = client.restore_face_crop(source, block_size=(33, 19))
+        assert client.backend in {"codeformer", "gfpgan"}
+        assert client.checkpoint is not None and client.checkpoint.is_file()
+        assert restored.shape == source.shape
+        assert restored.dtype == np.uint8
+        assert np.isfinite(restored).all()
+
+\n
