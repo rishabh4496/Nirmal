@@ -68,8 +68,12 @@ import {
 import { FxSurface3D, StudioVisualFxContext, type StudioVisualFxState } from './components/FxSurface3D'
 import { MaterialRippleButton } from './components/MaterialRippleButton'
 import { ModelHubPanel } from './components/ModelHubPanel'
+import { MosaicSpanTrack } from './components/MosaicSpanTrack'
 import { ProStudioWorkspace } from './components/ProStudioWorkspace'
 import { RuntimeSetupCard } from './components/RuntimeSetupCard'
+import { IconBolt, IconMoon, IconSun, IconUpload } from './components/StudioIcons'
+import { TopBarGpuPill } from './components/TopBarGpuPill'
+import { TopBarModelPopover } from './components/TopBarModelPopover'
 import { applyProfileToDraft, type StudioProfile } from './lib/studioProfiles'
 import { unloadPreviewModels } from './lib/previewClient'
 import {
@@ -107,12 +111,12 @@ export interface StudioTabDescriptor {
 }
 
 export const STUDIO_TABS: readonly StudioTabDescriptor[] = [
-  { id: 'overview', label: 'Overview', description: '3D pipeline view and live Stage 1 telemetry' },
-  { id: 'scan', label: 'Scan', description: 'Launch Stage 1 detector scan and watch progress' },
+  { id: 'overview', label: 'Studio', description: 'Reference preview monitor, saved profiles, and pipeline controls' },
+  { id: 'scan', label: 'Scan', description: 'Launch Stage 1 detector scan and inspect detected mosaic spans' },
   { id: 'workflow', label: 'Workflow', description: 'Mode, quality, templates, subtitles, and preflight plan' },
   { id: 'queue', label: 'Queue', description: 'Draft sources, batch submissions, and live job controls' },
-  { id: 'adapters', label: 'Adapters', description: 'Optional LoRA adapter readiness and verification' },
-  { id: 'system', label: 'System', description: 'Desktop shell and core runtime connection status' },
+  { id: 'adapters', label: 'Models', description: 'Verified AI models, Kukkiri import, and LoRA adapters' },
+  { id: 'system', label: 'System', description: 'Local GPU setup, Python runtime, and core connection status' },
 ] as const
 
 export function resolveNextTabId(current: StudioTabId, key: string): StudioTabId | null {
@@ -186,7 +190,7 @@ function StudioTabIcon({ id }: { id: StudioTabId }) {
 
 const initialStatus: ShellStatus = {
   appName: 'Nirmal Studio',
-  appVersion: '0.1.0',
+  appVersion: '1.3.0',
   stage: 'Stage 1',
   protocolVersion: 1,
   coreRuntimePresent: true,
@@ -289,7 +293,6 @@ export default function App({
   const [effectiveMotion, setEffectiveMotion] = useState<EffectiveMotion>(() =>
     resolveEffectiveMotion(loadStudioPreferences().animation, readOsPrefersReducedMotion()),
   )
-  const [simulateProcessingSaver, setSimulateProcessingSaver] = useState(false)
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -970,11 +973,36 @@ export default function App({
 
   const queueBadgeCount = batches.length > 0 ? batches.length : draftSources.length
   const processingActive = jobStatus === 'running' || hasActiveBatches
-  const gpuSaverActive = processingActive || simulateProcessingSaver
+  const gpuSaverActive = processingActive
   const suspendWebgl = liteMode || gpuSaverActive || effectiveMotion !== 'full'
   const animateTabs = !liteMode && !gpuSaverActive && effectiveMotion === 'full'
   const isLightTheme = theme === 'paper'
   const coreBaseUrl = connection.connected && connection.port !== null ? `http://127.0.0.1:${connection.port}` : null
+  const topBarHealth = useMemo<Record<string, unknown> | null>(() => (
+    healthProbe.kind === 'valid'
+      ? {
+        http_ready: true,
+        processing_workers_ready: healthProbe.processingWorkersReady,
+        core_version: healthProbe.coreVersion,
+      }
+      : null
+  ), [healthProbe])
+  const topBarCapabilities = useMemo<Record<string, unknown> | null>(() => (
+    capabilitiesProbe.state === 'loaded'
+      ? (capabilitiesProbe.value as unknown as Record<string, unknown>)
+      : null
+  ), [capabilitiesProbe])
+  const activeTelemetryFps = processingActive && telemetry?.throughput && typeof telemetry.throughput.value === 'number'
+    ? telemetry.throughput.value
+    : null
+  const refreshApiV2Now = useCallback(() => {
+    if (!apiV2Client) return
+    void probeApiV2(apiV2Client).then((probe) => {
+      if (apiV2ClientRef.current === apiV2Client) {
+        setApiV2Probe({ client: apiV2Client, ...probe })
+      }
+    })
+  }, [apiV2Client])
   const workflowSubmitBlocker = useMemo(() => {
     if (!apiV2Readiness.ready) return apiV2Readiness.summary
     if (draftSources.length === 0) return 'Upload or drop at least one video file to start.'
@@ -1012,18 +1040,10 @@ export default function App({
       <MotionConfig reducedMotion={suspendWebgl ? 'always' : 'user'}>
         <motion.main
           className="studio-frame m3-studio-frame pro-studio-shell"
-          initial={suspendWebgl ? false : { opacity: 0, y: 14 }}
+          initial={false}
           animate={{ opacity: 1, y: 0 }}
-          transition={suspendWebgl ? { duration: 0 } : { type: 'spring', stiffness: 100, damping: 22, mass: 0.85 }}
+          transition={{ duration: 0 }}
         >
-          {!suspendWebgl ? (
-            <div className="nle-aurora-backdrop" aria-hidden="true">
-              <div className="nle-aurora-orb nle-aurora-orb-1" />
-              <div className="nle-aurora-orb nle-aurora-orb-2" />
-              <div className="nle-aurora-orb nle-aurora-orb-3" />
-            </div>
-          ) : null}
-
           <div className="m3-workspace-shell">
             {/* Material Design 3 Navigation Rail (desktop left rail -> responsive bottom bar) */}
             <aside className="m3-nav-rail" aria-label="Workspace navigation rail">
@@ -1102,7 +1122,7 @@ export default function App({
                   title={connection.connected ? 'Local core connected' : 'Local core disconnected'}
                   aria-hidden="true"
                 />
-                <span className="m3-rail-status-text">{connection.connected ? 'LIVE' : 'IDLE'}</span>
+                <span className="m3-rail-status-text">{connection.connected ? 'Ready' : 'Offline'}</span>
               </div>
             </aside>
 
@@ -1122,7 +1142,6 @@ export default function App({
                     <span className="brand-mark" aria-hidden="true">N</span>
                     <span className="nle-brand-title">{status.appName}</span>
                   </a>
-                  <span className="nle-brand-badge">M3 Expressive · 2027 Pro NLE</span>
                 </div>
 
                 <div className="nle-command-controls">
@@ -1138,10 +1157,27 @@ export default function App({
                         setActiveTab('workflow')
                       }
                     }}
-                    title="Upload or browse video files from disk"
+                    title="Add or browse video files from disk"
                   >
-                    <span>＋ Upload Video</span>
+                    <IconUpload size={15} />
+                    <span>Add Video</span>
                   </MaterialRippleButton>
+
+                  <TopBarGpuPill
+                    connection={connection}
+                    health={topBarHealth}
+                    capabilities={topBarCapabilities}
+                    activeFps={activeTelemetryFps}
+                    isProcessing={processingActive}
+                    onOpenSystem={() => setActiveTab('system')}
+                    onVramUnloaded={() => setMessage('GPU preview VRAM cache released.')}
+                  />
+
+                  <TopBarModelPopover
+                    connection={connection}
+                    onOpenModelsTab={() => setActiveTab('adapters')}
+                    onModelsChanged={refreshApiV2Now}
+                  />
 
                   <MaterialRippleButton
                     variant="pill"
@@ -1149,25 +1185,12 @@ export default function App({
                     active={isLightTheme}
                     className={`nle-fx-toggle m3-theme-switch${isLightTheme ? ' m3-theme-switch-light' : ' m3-theme-switch-dark'}`}
                     aria-pressed={isLightTheme}
-                    aria-label={isLightTheme ? 'Light mode active — switch to dark mode' : 'Dark mode active — switch to light mode'}
+                    aria-label={isLightTheme ? 'Light theme active — switch to dark theme' : 'Dark theme active — switch to light theme'}
                     onClick={toggleTheme}
-                    title={isLightTheme ? 'Light Mode (Material You Daylight) — click for Dark Mode' : 'Dark Mode (Material 3 Obsidian) — click for Light Mode'}
+                    title={isLightTheme ? 'Light palette — click for Dark palette' : 'Dark palette — click for Light palette'}
                   >
-                    <span className="m3-chip-glyph" aria-hidden="true">{isLightTheme ? '☀' : '🌙'}</span>
+                    {isLightTheme ? <IconSun size={15} /> : <IconMoon size={15} />}
                     <span>{isLightTheme ? 'Light' : 'Dark'}</span>
-                  </MaterialRippleButton>
-
-                  <MaterialRippleButton
-                    variant="pill"
-                    accent="cyan"
-                    active={hoverFxEnabled && !suspendWebgl}
-                    className={`nle-fx-toggle${hoverFxEnabled && !suspendWebgl ? ' nle-fx-toggle-on' : ''}`}
-                    aria-pressed={hoverFxEnabled}
-                    onClick={toggleHoverFx}
-                    disabled={liteMode || gpuSaverActive}
-                    title="Toggle 3D perspective tilt, cursor spotlight, inner parallax, and neon border hover effects"
-                  >
-                    <span>✦ 3D Hover FX: {hoverFxEnabled && !suspendWebgl ? 'ON' : 'OFF'}</span>
                   </MaterialRippleButton>
 
                   <MaterialRippleButton
@@ -1177,23 +1200,10 @@ export default function App({
                     className={`nle-fx-toggle${liteMode ? ' nle-fx-toggle-lite-on' : ''}`}
                     aria-pressed={liteMode}
                     onClick={toggleLiteMode}
-                    title="Lite Mode disables all 3D WebGL, blur, and motion for zero GPU overhead"
+                    title="Lite Mode disables blur, shadows, and motion for minimum UI overhead"
                   >
-                    <span>⚡ Lite Mode: {liteMode ? 'ON' : 'OFF'}</span>
-                  </MaterialRippleButton>
-
-                  <MaterialRippleButton
-                    variant="pill"
-                    accent={gpuSaverActive ? 'amber' : 'emerald'}
-                    active={gpuSaverActive}
-                    className={`nle-gpu-saver-pill${gpuSaverActive ? ' nle-gpu-saver-pill-active' : ''}`}
-                    aria-pressed={gpuSaverActive}
-                    onClick={() => setSimulateProcessingSaver((prev) => !prev)}
-                    title="Automatically suspends 3D & FX whenever CUDA processing starts (click when idle to preview GPU Saver)"
-                  >
-                    {gpuSaverActive
-                      ? '● GPU Saver: Active (Zero-GPU)'
-                      : '○ Auto GPU Saver: Armed'}
+                    <IconBolt size={15} />
+                    <span>Lite</span>
                   </MaterialRippleButton>
 
                   <div className="topbar-meta">
@@ -1268,6 +1278,7 @@ export default function App({
                         onOpenQueue={() => setActiveTab('queue')}
                         onOpenScan={() => setActiveTab('scan')}
                         onOpenModels={() => setActiveTab('adapters')}
+                        activeScanJobId={activeJobId}
                       />
 
                       <details className="pro-advanced-disclosure">
@@ -1486,6 +1497,15 @@ export default function App({
                       </section>
 
                       <ProcessingTelemetryPanel telemetry={telemetry} />
+
+                      <section className="panel" aria-label="Detected mosaic spans">
+                        <MosaicSpanTrack
+                          connection={connection}
+                          jobId={activeJobId}
+                          totalFrames={telemetry?.total ?? 0}
+                          currentFrame={telemetry?.lastProcessedFrame ?? telemetry?.processed ?? 0}
+                        />
+                      </section>
                     </motion.div>
                   )}
                 </AnimatePresence>
@@ -1772,7 +1792,7 @@ export default function App({
               <footer className="stage-note">
                 <span className="note-marker" aria-hidden="true">01</span>
                 <p>
-                  This workspace reports live Stage 1 scan events and verified API v2 snapshots only. Visual 3D FX automatically pause whenever CUDA processing starts or Lite Mode is enabled.
+                  Live Stage 1 telemetry and verified API v2 snapshots only. Visual effects suspend automatically when processing starts or Lite Mode is enabled.
                 </p>
               </footer>
             </div>

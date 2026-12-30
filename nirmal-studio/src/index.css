@@ -502,7 +502,28 @@
     background: var(--nrm-control-hover);
   }
 
-  .m3-topbar-upload-btn,
+  .m3-btn-content {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  .m3-topbar-upload-btn {
+    border-color: var(--nrm-accent);
+    background: var(--nrm-accent);
+    color: var(--nrm-on-accent);
+    font-weight: 600;
+  }
+
+  .m3-topbar-upload-btn:hover {
+    border-color: var(--nrm-accent);
+    background: var(--nrm-accent);
+    color: var(--nrm-on-accent);
+    opacity: 0.92;
+  }
+
   .nrm-gpu-pill[data-state='ready'],
   .nle-gpu-saver-pill-active {
     border-color: var(--nrm-border-strong);
@@ -1285,14 +1306,15 @@
 
   .pro-drop-canvas {
     display: grid;
-    min-height: 280px;
+    flex: 1 1 auto;
+    min-height: 500px;
     place-content: center;
     justify-items: center;
     gap: var(--nrm-space-3);
-    padding: var(--nrm-space-5);
+    padding: var(--nrm-space-6);
     border: 1px dashed var(--nrm-border-strong);
     border-radius: var(--nrm-radius-md);
-    background: var(--nrm-bg-panel);
+    background: var(--nrm-bg-app);
     text-align: center;
   }
 
@@ -1640,24 +1662,35 @@
   }
 
   .nirmal-prefs-root {
+    position: fixed;
+    z-index: 50;
+    bottom: 52px;
+    left: 8px;
     color: var(--nrm-text-primary);
   }
 
   .nirmal-prefs-trigger {
     display: inline-flex;
-    min-height: var(--nrm-control-height);
+    width: 48px;
+    min-height: 44px;
+    flex-direction: column;
     align-items: center;
-    gap: var(--nrm-space-2);
-    padding: 0 var(--nrm-space-3);
-    border: 1px solid var(--nrm-control-border);
+    justify-content: center;
+    gap: 3px;
+    padding: 4px 2px;
+    border: 1px solid transparent;
     border-radius: var(--nrm-radius-sm);
-    background: var(--nrm-control-bg);
-    color: var(--nrm-text-primary);
+    background: transparent;
+    color: var(--nrm-text-muted);
+    font-size: 0.6875rem;
+    font-weight: 500;
+    line-height: 1.1;
   }
 
   .nirmal-prefs-trigger:hover {
-    border-color: var(--nrm-accent);
+    border-color: var(--nrm-border);
     background: var(--nrm-control-hover);
+    color: var(--nrm-text-primary);
   }
 
   .nirmal-prefs-backdrop {

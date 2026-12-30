@@ -50,6 +50,7 @@ import {
   type PreviewUpscaleParams,
   type PreviewVideoInfo,
 } from '../lib/previewClient'
+import { MosaicSpanTrack } from './MosaicSpanTrack'
 
 const AUTO_RENDER_DEBOUNCE_MS = 350
 const ORIGINAL_DEBOUNCE_MS = 150
@@ -843,11 +844,20 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 </p>
               </div>
             </div>
-            {spanTrackSlot != null && (
-              <div className="pro-span-track-slot">
-                {spanTrackSlot}
-              </div>
-            )}
+            <div className="pro-span-track-slot">
+              {spanTrackSlot !== undefined ? spanTrackSlot : (
+                <MosaicSpanTrack
+                  connection={connection}
+                  jobId={activeScanJobId ?? null}
+                  totalFrames={info?.frameCount ?? 0}
+                  currentFrame={frameIndex}
+                  onSeekFrame={(targetFrame) => {
+                    setPlaying(false)
+                    setFrameIndex(clampFrame(targetFrame, maxFrame))
+                  }}
+                />
+              )}
+            </div>
           </>
         )}
         {primarySource === null && sourceStrip}
