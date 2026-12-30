@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
@@ -32,6 +33,8 @@ class _SpandrelFrameAdapter:
         spec: ModelSpec,
         descriptor: object,
         input_geometry: StreamGeometry,
+        device: str | None = None,
+        precision: Literal["auto", "fp16", "fp32"] = "auto",
     ) -> None:
         import torch
         from spandrel import ImageModelDescriptor
@@ -53,15 +56,51 @@ class _SpandrelFrameAdapter:
                 "unsupported_channels",
                 "SpandrelFrameAdapter requires three-channel RGB input and output.",
             )
+        if precision not in ("auto", "fp16", "fp32"):
+            raise ModelLoadError("unsupported_precision", f"Unsupported Spandrel precision {precision!r}.")
 
         parameter = next(descriptor.model.parameters())
+        selected_device = torch.device(device) if device is not None else descriptor.device
+        descriptor_device = torch.device(descriptor.device)
+        if (
+            selected_device.type != descriptor_device.type
+            or (
+                selected_device.index is not None
+                and selected_device.index != descriptor_device.index
+            )
+        ):
+            raise ModelLoadError(
+                "device_mismatch",
+                f"Spandrel descriptor was loaded on {descriptor_device}, not requested device {selected_device}.",
+            )
+        model_dtype = parameter.dtype
+        if precision == "fp32" or (selected_device.type == "cpu" and precision in ("auto", "fp16")):
+            descriptor.model.to(dtype=torch.float32)
+            model_dtype = torch.float32
+
         self._torch = torch
         self._spec = spec
         self._descriptor = descriptor
         self._input_geometry = input_geometry
-        self._device = descriptor.device
-        self._dtype = parameter.dtype
+        self._device = selected_device
+        self._model_dtype = model_dtype
+        self._autocast_fp16 = self._should_use_fp16(precision, selected_device, torch)
+        self._precision = "fp16" if self._autocast_fp16 else str(model_dtype).removeprefix("torch.")
         self._scale = int(descriptor.scale)
+
+    @staticmethod
+    def _should_use_fp16(precision: str, device: object, torch: object) -> bool:
+        if getattr(device, "type", None) != "cuda" or precision == "fp32":
+            return False
+        if not callable(getattr(torch, "autocast", None)):
+            return False
+        if precision == "fp16":
+            return True
+        try:
+            major, minor = torch.cuda.get_device_capability(device)
+            return (major, minor) >= (5, 3)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return False
 
     def capabilities(self) -> AdapterCapabilities:
         """Return runtime facts from the loaded descriptor and registry record."""
@@ -70,7 +109,7 @@ class _SpandrelFrameAdapter:
             scale_factors=(float(self._scale),),
             temporal_context=self._spec.temporal_context,
             tile_support=self._spec.tile_support,
-            precision=str(self._dtype).removeprefix("torch."),
+            precision=self._precision,
             device=str(self._device),
             generative=self._spec.generative,
             peak_memory_bytes_measured=None,
@@ -102,7 +141,7 @@ class _SpandrelFrameAdapter:
             color_primaries=self._input_geometry.color_primaries,
             color_transfer=self._input_geometry.color_transfer,
             color_space=self._input_geometry.color_space,
-            color_range="jpeg",
+            color_range=self._input_geometry.color_range,
             fps_num=self._input_geometry.fps_num,
             fps_den=self._input_geometry.fps_den,
             frame_count=self._input_geometry.frame_count,
@@ -119,14 +158,29 @@ class _SpandrelFrameAdapter:
             ):
                 raise ValueError("SpandrelFrameAdapter expects uint8 HWC RGB frames matching input geometry.")
 
+            autocast_fp16 = bool(getattr(self, "_autocast_fp16", False))
+            model_dtype = getattr(self, "_model_dtype", getattr(self, "_dtype", self._torch.float32))
             image = self._torch.from_numpy(np.array(array, copy=True, order="C"))
             image = image.permute(2, 0, 1).unsqueeze(0).to(
                 device=self._device,
-                dtype=self._dtype,
+                dtype=self._torch.float32 if autocast_fp16 else model_dtype,
             )
             image = image.div(255.0)
             with self._torch.inference_mode():
-                result = self._descriptor(image)
+                if autocast_fp16:
+                    try:
+                        with self._torch.autocast(device_type="cuda", dtype=self._torch.float16):
+                            result = self._descriptor(image)
+                    except (NotImplementedError, RuntimeError, TypeError) as exc:
+                        if not self._is_dtype_error(exc):
+                            raise
+                        self._autocast_fp16 = False
+                        self._descriptor.model.to(dtype=self._torch.float32)
+                        self._model_dtype = self._torch.float32
+                        self._precision = "fp32"
+                        result = self._descriptor(image.to(dtype=self._torch.float32))
+                else:
+                    result = self._descriptor(image)
             if not bool(self._torch.isfinite(result).all()):
                 raise ValueError("Spandrel descriptor returned non-finite output (NaN or Inf).")
             result_array = (
@@ -153,14 +207,37 @@ class _SpandrelFrameAdapter:
             outputs.append(FrameOutput(identity, result_array, output_geometry))
         return outputs
 
+    @staticmethod
+    def _is_dtype_error(error: BaseException) -> bool:
+        message = str(error).casefold()
+        return any(
+            marker in message
+            for marker in (
+                "dtype",
+                "half",
+                "float16",
+                "autocast",
+                "expected scalar type",
+                "not implemented for",
+            )
+        )
+
 
 def create_spandrel_adapter(
     model_id: str,
     weights_root: str | Path | None,
     input_geometry: StreamGeometry,
+    device: str | None = None,
+    precision: Literal["auto", "fp16", "fp32"] = "auto",
 ) -> EngineAdapter:
     """Create an inference adapter only from a fully verified registry load."""
-    loaded = load_verified_model(model_id, Path(weights_root) if weights_root is not None else None)
+    if precision not in ("auto", "fp16", "fp32"):
+        raise ModelLoadError("unsupported_precision", f"Unsupported Spandrel precision {precision!r}.")
+    loaded = load_verified_model(
+        model_id,
+        Path(weights_root) if weights_root is not None else None,
+        device=device,
+    )
     if not loaded.status.available or loaded.spec is None or loaded.descriptor is None:
         raise ModelLoadError(loaded.status.reason_code, loaded.status.reason)
-    return _SpandrelFrameAdapter(loaded.spec, loaded.descriptor, input_geometry)
+    return _SpandrelFrameAdapter(loaded.spec, loaded.descriptor, input_geometry, device, precision)

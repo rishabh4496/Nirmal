@@ -6,6 +6,7 @@ They never instantiate a model or run inference.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import hmac
 import importlib.metadata
@@ -13,6 +14,8 @@ import json
 import math
 import os
 import stat
+import threading
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Literal
@@ -50,6 +53,124 @@ _PINNED_FILE_SHA256: tuple[tuple[str, str], ...] = (
         "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913",
     ),
 )
+
+
+@dataclass(frozen=True)
+class SubtitleCheckpointSpec:
+    """Pinned metadata for one locally runnable faster-whisper checkpoint."""
+
+    checkpoint_id: str
+    source_repository: str
+    revision: str
+    license: str
+    file_sha256: tuple[tuple[str, str], ...]
+    file_sizes: tuple[tuple[str, int], ...]
+    needs_pin_verification: bool = False
+
+
+# Each revision and file size came from the Hugging Face model API; SHA-256 pins
+# for non-LFS support files were calculated from the bytes at those revisions.
+SUPPORTED_SUBTITLE_CHECKPOINTS: tuple[SubtitleCheckpointSpec, ...] = (
+    SubtitleCheckpointSpec(
+        checkpoint_id="faster-whisper-tiny",
+        source_repository="Systran/faster-whisper-tiny",
+        revision="d90ca5fe260221311c53c58e660288d3deb8d356",
+        license="MIT",
+        file_sha256=(
+            ("README.md", "29fb8444a02c1f133ab7e538525aa478ff68845964f21cf42500842b0e4a7b20"),
+            ("config.json", "a73a28cdfe1c43ccc7202fa333d1f89c202477271407ae9a7f19afa52039cac8"),
+            ("model.bin", "dcb76c6586fc06cbdac6dd21f14cfd129cc4cdd9dce19bf4ffa62e59cbe6e6d1"),
+            ("tokenizer.json", "fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab"),
+            ("vocabulary.txt", "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913"),
+        ),
+        file_sizes=(
+            ("README.md", 1991),
+            ("config.json", 2249),
+            ("model.bin", 75538270),
+            ("tokenizer.json", 2203239),
+            ("vocabulary.txt", 459861),
+        ),
+    ),
+    SubtitleCheckpointSpec(
+        checkpoint_id="faster-whisper-base",
+        source_repository="Systran/faster-whisper-base",
+        revision="ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
+        license="MIT",
+        file_sha256=(
+            ("README.md", "b922acef3616e27b1d416260b63ba7114c732f0315012006781af2da69cd1ebf"),
+            ("config.json", "56a6d8110d311f19c8f0471e562832c7527f146b567275bfca59fcf7c184da9a"),
+            ("model.bin", "d01c3014881c9c6f3133c182f3d2887eb6ca1c789a7538c5c007196857a0a6a9"),
+            ("tokenizer.json", "fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab"),
+            ("vocabulary.txt", "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913"),
+        ),
+        file_sizes=(
+            ("README.md", 1991),
+            ("config.json", 2309),
+            ("model.bin", 145217532),
+            ("tokenizer.json", 2203239),
+            ("vocabulary.txt", 459861),
+        ),
+    ),
+    SubtitleCheckpointSpec(
+        checkpoint_id=CHECKPOINT,
+        source_repository=UPSTREAM_REPOSITORY,
+        revision=UPSTREAM_REVISION,
+        license=MODEL_LICENSE,
+        file_sha256=_PINNED_FILE_SHA256,
+        file_sizes=(
+            ("README.md", 1998),
+            ("config.json", 2370),
+            ("model.bin", 483546902),
+            ("tokenizer.json", 2203239),
+            ("vocabulary.txt", 459861),
+        ),
+    ),
+    SubtitleCheckpointSpec(
+        checkpoint_id="faster-whisper-medium",
+        source_repository="Systran/faster-whisper-medium",
+        revision="08e178d48790749d25932bbc082711ddcfdfbc4f",
+        license="MIT",
+        file_sha256=(
+            ("README.md", "a30144a6232423e5e4e9e17952b5a543a506dc0cb9de02fd9d875d7ec40fef83"),
+            ("config.json", "3622a2ddc41ec0e0fd4e68c13c6830f03b90c38d89aaad184de02c8c642cf807"),
+            ("model.bin", "9b45e1009dcc4ab601eff815b61d80e60ce3fd8c74c1a14f4a282258286b51ae"),
+            ("tokenizer.json", "fb7b63191e9bb045082c79fd742a3106a12c99513ab30df4a0d47fa6cb6fd0ab"),
+            ("vocabulary.txt", "34ce3fe1c5041027b3f8d42912270993f986dbc4bb34cf27f951e34a1e453913"),
+        ),
+        file_sizes=(
+            ("README.md", 2005),
+            ("config.json", 2257),
+            ("model.bin", 1527906378),
+            ("tokenizer.json", 2203239),
+            ("vocabulary.txt", 459861),
+        ),
+    ),
+    SubtitleCheckpointSpec(
+        checkpoint_id="faster-whisper-large-v3-turbo",
+        source_repository="mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+        revision="0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+        license="MIT",
+        file_sha256=(
+            ("README.md", "b3068692728faed23580cce5cd569fc47ff76c690c032b2641ffd5554ea64d8f"),
+            ("config.json", "b0253ea6c0d3bea6b1e19e91a02acfd3b53f4467362efcb5a3e6b16c9b3a9b7e"),
+            ("model.bin", "e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da"),
+            ("preprocessor_config.json", "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"),
+            ("tokenizer.json", "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd"),
+            ("vocabulary.json", "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"),
+        ),
+        file_sizes=(
+            ("README.md", 1445),
+            ("config.json", 2263),
+            ("model.bin", 1617884929),
+            ("preprocessor_config.json", 340),
+            ("tokenizer.json", 2710337),
+            ("vocabulary.json", 1068114),
+        ),
+    ),
+)
+_CHECKPOINT_BY_ID: dict[str, SubtitleCheckpointSpec] = {
+    model.checkpoint_id: model for model in SUPPORTED_SUBTITLE_CHECKPOINTS
+}
 _VALID_DEVICES = frozenset({"auto", "cpu", "cuda"})
 _PINNED_CHECKPOINT_FILES = frozenset(filename for filename, _ in _PINNED_FILE_SHA256)
 _ALLOWED_CHECKPOINT_ENTRIES = _PINNED_CHECKPOINT_FILES | frozenset(
@@ -125,13 +246,14 @@ def _unavailable(
     faster_version: str | None = None,
     ctranslate2_version: str | None = None,
 ) -> SubtitleEngineStatus:
+    model = _CHECKPOINT_BY_ID.get(checkpoint_name)
     return SubtitleEngineStatus(
         available=False,
         state="unavailable",
         reason_code=reason_code,
         reason=reason,
         checkpoint=checkpoint_name,
-        revision=UPSTREAM_REVISION,
+        revision=model.revision if model is not None else UPSTREAM_REVISION,
         device=requested_device,
         model_path=model_path,
         faster_whisper_version=faster_version,
@@ -172,6 +294,41 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+_HASH_CACHE_LOCK = threading.RLock()
+_HASH_CACHE: dict[tuple[object, ...], str] = {}
+
+
+def _cached_sha256(path: Path) -> str:
+    """Reuse a verified digest until the local file size or mtime changes."""
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise OSError(f"Pinned checkpoint artifact is not a regular file: {path.name}")
+    key = (
+        os.path.normcase(str(path.resolve(strict=False))),
+        int(before.st_size),
+        int(before.st_mtime_ns),
+        int(before.st_dev),
+        int(before.st_ino),
+    )
+    with _HASH_CACHE_LOCK:
+        cached = _HASH_CACHE.get(key)
+    if cached is not None:
+        after_cache_hit = path.lstat()
+        if not _same_open_file(before, after_cache_hit):
+            raise _ArtifactChangedError(f"File changed while checking cached digest: {path}")
+        return cached
+
+    digest = _sha256(path)
+    after = path.lstat()
+    if not _same_open_file(before, after):
+        raise _ArtifactChangedError(f"File changed while hashing: {path}")
+    with _HASH_CACHE_LOCK:
+        _HASH_CACHE[key] = digest
+        if len(_HASH_CACHE) > 256:
+            _HASH_CACHE.pop(next(iter(_HASH_CACHE)))
+    return digest
+
+
 def _same_open_file(left: os.stat_result, right: os.stat_result) -> bool:
     """Compare descriptor/path identity without Windows ctime's API mismatch."""
     return (
@@ -191,8 +348,17 @@ def _regular_file(path: Path) -> bool:
         return False
 
 
-def _validate_local_checkpoint(model_path: Path) -> tuple[str, str] | None:
+def _validate_local_checkpoint(
+    model_path: Path,
+    checkpoint_spec: SubtitleCheckpointSpec | None = None,
+) -> tuple[str, str] | None:
     """Return the first local artifact error, or ``None`` when all hashes match."""
+    if checkpoint_spec is None:
+        checkpoint_spec = _CHECKPOINT_BY_ID.get(model_path.name, _CHECKPOINT_BY_ID[CHECKPOINT])
+    pins = _PINNED_FILE_SHA256 if checkpoint_spec.checkpoint_id == CHECKPOINT else checkpoint_spec.file_sha256
+    allowed_entries = frozenset(filename for filename, _ in pins) | frozenset(
+        {"nirmal-revision.txt", ".gitattributes"}
+    )
     if not model_path.is_dir() or model_path.is_symlink():
         return "model_missing", f"Pinned checkpoint directory is missing: {model_path}"
 
@@ -200,7 +366,7 @@ def _validate_local_checkpoint(model_path: Path) -> tuple[str, str] | None:
         entries = {entry.name for entry in model_path.iterdir()}
     except OSError as exc:
         return "artifact_directory_unreadable", f"Could not inspect pinned checkpoint directory: {exc}"
-    unmanifested = sorted(entries - _ALLOWED_CHECKPOINT_ENTRIES)
+    unmanifested = sorted(entries - allowed_entries)
     if unmanifested:
         return (
             "unmanifested_artifact",
@@ -214,27 +380,26 @@ def _validate_local_checkpoint(model_path: Path) -> tuple[str, str] | None:
     if not _regular_file(marker):
         return (
             "revision_marker_missing",
-            f"Pinned checkpoint needs a regular nirmal-revision.txt containing {UPSTREAM_REVISION}.",
+            "Pinned checkpoint needs a regular nirmal-revision.txt containing "
+            f"{checkpoint_spec.revision}.",
         )
     try:
         local_revision = marker.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError) as exc:
         return "revision_marker_unreadable", f"Could not read local checkpoint revision marker: {exc}"
-    if local_revision != UPSTREAM_REVISION:
+    if local_revision != checkpoint_spec.revision:
         return (
             "revision_mismatch",
-            f"Local checkpoint revision {local_revision!r} does not match pinned revision {UPSTREAM_REVISION}.",
+            f"Local checkpoint revision {local_revision!r} does not match pinned revision "
+            f"{checkpoint_spec.revision}.",
         )
 
-    for filename, expected_hash in _PINNED_FILE_SHA256:
+    for filename, expected_hash in pins:
         artifact = model_path / filename
         if not _regular_file(artifact):
             return "artifact_missing", f"Pinned checkpoint file is missing or not a regular file: {filename}"
         try:
-            # Rehash on every readiness check. Metadata-only cache keys can be
-            # unchanged for in-place rewrites on Windows when a timestamp is
-            # restored, which would otherwise accept bytes different from the pin.
-            actual_hash = _sha256(artifact)
+            actual_hash = _cached_sha256(artifact)
         except _ArtifactChangedError as exc:
             return "artifact_changed", f"Pinned checkpoint file changed while validating {filename}: {exc}"
         except OSError as exc:
@@ -268,10 +433,13 @@ def engine_status(
 ) -> SubtitleEngineStatus:
     """Check local model/package/device readiness without loading or running a model."""
     requested_device = str(device).strip().lower()
-    if checkpoint != CHECKPOINT:
+    checkpoint_spec = _CHECKPOINT_BY_ID.get(checkpoint)
+    if checkpoint_spec is None:
         return _unavailable(
             "unknown_checkpoint",
-            f"Only the reviewed checkpoint {CHECKPOINT!r} is supported.",
+            "Checkpoint is not in the reviewed subtitle catalog; supported checkpoints are "
+            + ", ".join(model.checkpoint_id for model in SUPPORTED_SUBTITLE_CHECKPOINTS)
+            + ".",
             checkpoint_name=str(checkpoint),
             requested_device=requested_device,
             model_path=None,
@@ -295,8 +463,8 @@ def engine_status(
             requested_device=requested_device,
             model_path=None,
         )
-    model_path = root / CHECKPOINT
-    artifact_error = _validate_local_checkpoint(model_path)
+    model_path = root / checkpoint_spec.checkpoint_id
+    artifact_error = _validate_local_checkpoint(model_path, checkpoint_spec)
     if artifact_error is not None:
         reason_code, reason = artifact_error
         return _unavailable(
@@ -384,11 +552,21 @@ def engine_status(
         reason_code="ready",
         reason="Pinned local checkpoint and faster-whisper runtime are available.",
         checkpoint=checkpoint,
-        revision=UPSTREAM_REVISION,
+        revision=checkpoint_spec.revision,
         device=requested_device,
         model_path=model_path,
         faster_whisper_version=faster_version,
         ctranslate2_version=ctranslate2_version,
+    )
+
+
+def list_subtitle_model_statuses(
+    model_root: str | os.PathLike[str] = local_model_root,
+) -> tuple[SubtitleEngineStatus, ...]:
+    """Return local readiness for every reviewed subtitle checkpoint."""
+    return tuple(
+        engine_status(model_root=model_root, checkpoint=model.checkpoint_id)
+        for model in SUPPORTED_SUBTITLE_CHECKPOINTS
     )
 
 
@@ -457,17 +635,66 @@ def format_srt(cues: Iterable[SubtitleCue]) -> str:
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
+def _write_srt_sidecar(path: Path, content: str) -> None:
+    """Write a UTF-8 SRT beside its output with an atomic same-directory replace."""
+    if path.suffix.casefold() != ".srt":
+        raise SubtitleEngineError("invalid_sidecar_path", "Subtitle sidecar path must end with .srt.")
+    if not path.parent.is_dir():
+        raise SubtitleEngineError(
+            "sidecar_directory_missing",
+            f"Subtitle sidecar directory does not exist: {path.parent}",
+        )
+
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(content)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+    except OSError as exc:
+        raise SubtitleEngineError(
+            "sidecar_write_failed",
+            f"Could not atomically write subtitle sidecar {path}: {exc}",
+        ) from exc
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
 def generate_subtitles(
     source: str | os.PathLike[str],
     model_root: str | os.PathLike[str] = local_model_root,
     checkpoint: str = checkpoint,
     device: str = device,
+    *,
+    vad_filter: bool = False,
+    source_language: str = "auto",
+    task: Literal["auto", "transcribe", "translate"] = "auto",
+    sidecar_srt_path: Path | None = None,
 ) -> SubtitleJobResult:
     """Generate timed English SRT locally, or skip when any subtitle stream exists.
 
     ``.srt`` contains SRT text rather than a path. The caller owns output and mux
-    placement. This adapter never downloads model files or writes source media.
+    placement unless ``sidecar_srt_path`` is explicitly supplied. This adapter
+    never downloads model files or writes source media.
     """
+    if task not in ("auto", "transcribe", "translate"):
+        raise ValueError("task must be 'auto', 'transcribe', or 'translate'.")
+    sidecar_path = Path(sidecar_srt_path).expanduser() if sidecar_srt_path is not None else None
     try:
         source_path = Path(source).expanduser().resolve(strict=True)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
@@ -494,6 +721,7 @@ def generate_subtitles(
             f"Could not import the pinned faster-whisper runtime: {exc}",
         ) from exc
 
+    model = None
     try:
         model = WhisperModel(
             str(status.model_path),
@@ -501,41 +729,50 @@ def generate_subtitles(
             compute_type="default",
             local_files_only=True,
         )
-        # Decode once, detect language from those samples, then choose the
-        # correct Whisper task. Passing the language explicitly prevents a
-        # second detection pass inside transcribe; retain the first detector's
-        # confidence because faster-whisper reports 1.0 for explicit language.
         audio = decode_audio(str(source_path))
-        detected_language, language_probability, _language_probabilities = model.detect_language(audio=audio)
-        source_language = _normalize_language(detected_language)
-        if source_language is None:
-            raise SubtitleEngineError(
-                "language_detection_failed",
-                "faster-whisper did not return a source-language code.",
-            )
-        task = task_for_language(source_language)
+        language_probability: float | None
+        requested_language = _normalize_language(source_language)
+        if requested_language is not None and requested_language != "auto":
+            resolved_language = requested_language
+            language_probability = None
+        else:
+            detected_language, language_probability, _language_probabilities = model.detect_language(audio=audio)
+            resolved_language = _normalize_language(detected_language)
+            if resolved_language is None:
+                raise SubtitleEngineError(
+                    "language_detection_failed",
+                    "faster-whisper did not return a source-language code.",
+                )
+        selected_task = task_for_language(resolved_language) if task == "auto" else task
         segments, _info = model.transcribe(
             audio,
-            language=source_language,
-            task=task,
+            language=resolved_language,
+            task=selected_task,
+            vad_filter=vad_filter,
         )
 
         cues = (
             SubtitleCue(start=segment.start, end=segment.end, text=segment.text)
             for segment in segments
         )
+        srt = format_srt(cues)
+        if sidecar_path is not None:
+            _write_srt_sidecar(sidecar_path, srt)
         return SubtitleJobResult(
             status="generated",
-            srt=format_srt(cues),
-            source_language=source_language,
+            srt=srt,
+            source_language=resolved_language,
             language_probability=language_probability,
-            translated_to_english=task == "translate",
+            translated_to_english=selected_task == "translate",
         )
     except SubtitleEngineError:
         raise
     except Exception as exc:
-        reason_code = "cuda_runtime_error" if str(device).strip().lower() == "cuda" else "inference_failed"
+        reason_code = "cuda_runtime_error" if str(device).strip().lower().startswith("cuda") else "inference_failed"
         raise SubtitleEngineError(
             reason_code,
             f"Local faster-whisper subtitle generation failed on device {device!r}: {exc}",
         ) from exc
+    finally:
+        del model
+        gc.collect()

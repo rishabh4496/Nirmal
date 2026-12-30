@@ -137,7 +137,7 @@ _MODELS: tuple[ModelSpec, ...] = (
             "eb7c9845fb088203dcc9b5d94735c2a5f6b6213a. Compact 4x SPAN safetensors checkpoint "
             "for fast tiled single-frame super-resolution via Spandrel."
         ),
-        supported_scales=(4.0,),
+        supported_scales=(1.5, 2.0, 4.0),
         temporal_stability_modes=("off",),
         detail_levels=("conservative", "balanced", "high"),
     ),
@@ -162,7 +162,7 @@ _MODELS: tuple[ModelSpec, ...] = (
             "78bd813463479cd151a078d60474ebc11d837cab. 4x RealPLKSR safetensors checkpoint "
             "for tiled single-frame photo and video upscaling via Spandrel."
         ),
-        supported_scales=(4.0,),
+        supported_scales=(1.5, 2.0, 4.0),
         temporal_stability_modes=("off",),
         detail_levels=("conservative", "balanced", "high"),
     ),
@@ -188,7 +188,7 @@ _MODELS: tuple[ModelSpec, ...] = (
             "of RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4) "
             "for tiled single-frame super-resolution via Spandrel."
         ),
-        supported_scales=(4.0,),
+        supported_scales=(1.5, 2.0, 4.0),
         temporal_stability_modes=("off",),
         detail_levels=("conservative", "balanced", "high"),
     ),
@@ -336,7 +336,11 @@ def _snapshot_artifact(source: Path, snapshot: Path, spec: ModelSpec) -> tuple[s
     return digest.hexdigest(), byte_count
 
 
-def load_verified_model(model_id: str, weights_root: Path | None = None) -> EngineLoadResult:
+def load_verified_model(
+    model_id: str,
+    weights_root: Path | None = None,
+    device: str | None = None,
+) -> EngineLoadResult:
     """Load one model only after complete provenance, size, and hash checks."""
     spec = get_model(model_id)
     if spec is None:
@@ -444,7 +448,7 @@ def load_verified_model(model_id: str, weights_root: Path | None = None) -> Engi
 
             artifact = _VerifiedArtifact(spec, snapshot_path, _VERIFIED_ARTIFACT_SEAL)
             try:
-                descriptor = load_model(artifact)
+                descriptor = load_model(artifact) if device is None else load_model(artifact, device=device)
             except ImportError as exc:
                 return EngineLoadResult(
                     EngineStatus(

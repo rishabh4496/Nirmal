@@ -125,11 +125,12 @@ def download_checkpoint(
     model_root: str | os.PathLike[str] = engine.local_model_root,
     *,
     checkpoint: str = engine.CHECKPOINT,
+    checkpoint_id: str | None = None,
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
     opener: Opener | None = None,
 ) -> CheckpointDownloadResult:
-    """Install the pinned subtitle checkpoint under ``model_root``.
+    """Install a cataloged pinned subtitle checkpoint under ``model_root``.
 
     Returns ``already_installed`` without any request when the destination is a
     ready checkpoint. Returns ``failed`` without touching an existing destination
@@ -143,18 +144,27 @@ def download_checkpoint(
     model_path: Path | None = None
     staging: Path | None = None
     try:
-        if checkpoint != engine.CHECKPOINT:
+        if checkpoint_id is not None and checkpoint != engine.CHECKPOINT and checkpoint != checkpoint_id:
             raise _Failure(
                 "unknown_checkpoint",
-                f"Only the reviewed checkpoint {engine.CHECKPOINT!r} is supported.",
+                "Pass either checkpoint or checkpoint_id, not two different checkpoint ids.",
             )
-        pins = _validated_pins()
+        selected_checkpoint = checkpoint_id if checkpoint_id is not None else checkpoint
+        checkpoint_spec = engine._CHECKPOINT_BY_ID.get(selected_checkpoint)
+        if checkpoint_spec is None:
+            raise _Failure(
+                "unknown_checkpoint",
+                "Checkpoint is not in the reviewed subtitle catalog; supported checkpoints are "
+                + ", ".join(model.checkpoint_id for model in engine.SUPPORTED_SUBTITLE_CHECKPOINTS)
+                + ".",
+            )
+        pins = _validated_pins(selected_checkpoint)
         root = _resolve_model_root(model_root)
-        model_path = root / engine.CHECKPOINT
+        model_path = root / selected_checkpoint
         _raise_if_cancelled(cancel_event)
 
         if os.path.lexists(model_path):
-            error = engine._validate_local_checkpoint(model_path)
+            error = engine._validate_local_checkpoint(model_path, checkpoint_spec)
             if error is None:
                 return CheckpointDownloadResult(
                     status="already_installed",
@@ -170,7 +180,12 @@ def download_checkpoint(
                 "The existing destination was left unchanged.",
             )
 
-        candidate_staging = root / f"{STAGING_PREFIX}{secrets.token_hex(8)}"
+        staging_prefix = (
+            STAGING_PREFIX
+            if selected_checkpoint == engine.CHECKPOINT
+            else f".{selected_checkpoint}.download-"
+        )
+        candidate_staging = root / f"{staging_prefix}{secrets.token_hex(8)}"
         candidate_staging.mkdir()
         staging = candidate_staging
         written = _stage_pinned_files(
@@ -179,11 +194,12 @@ def download_checkpoint(
             progress=progress,
             cancel_event=cancel_event,
             opener=opener or _open_https,
+            checkpoint_id=selected_checkpoint,
         )
         _raise_if_cancelled(cancel_event)
-        _write_revision_marker(staging)
+        _write_revision_marker(staging, selected_checkpoint)
         _emit(progress, "installing", REVISION_MARKER, len(pins), len(pins), 0, None)
-        error = engine._validate_local_checkpoint(staging)
+        error = engine._validate_local_checkpoint(staging, checkpoint_spec)
         if error is not None:
             code, message = error
             raise _Failure(code, f"Staged checkpoint failed readiness validation: {message}")
@@ -230,12 +246,19 @@ def download_checkpoint(
             shutil.rmtree(staging, ignore_errors=True)
 
 
-def _validated_pins() -> tuple[tuple[str, str], ...]:
-    if not _REPOSITORY_RE.fullmatch(engine.UPSTREAM_REPOSITORY):
+def _validated_pins(checkpoint_id: str = engine.CHECKPOINT) -> tuple[tuple[str, str], ...]:
+    checkpoint_spec = engine._CHECKPOINT_BY_ID.get(checkpoint_id)
+    if checkpoint_spec is None:
+        raise _Failure("unknown_checkpoint", f"Unknown subtitle checkpoint {checkpoint_id!r}.")
+    if not _REPOSITORY_RE.fullmatch(checkpoint_spec.source_repository):
         raise _Failure("invalid_pin", "Pinned repository identifier is malformed.")
-    if not _REVISION_RE.fullmatch(engine.UPSTREAM_REVISION):
+    if not _REVISION_RE.fullmatch(checkpoint_spec.revision):
         raise _Failure("invalid_pin", "Pinned revision must be a 40-character lowercase commit hash.")
-    pins = tuple(engine._PINNED_FILE_SHA256)
+    pins = (
+        tuple(engine._PINNED_FILE_SHA256)
+        if checkpoint_spec.checkpoint_id == engine.CHECKPOINT
+        else tuple(checkpoint_spec.file_sha256)
+    )
     if not pins:
         raise _Failure("invalid_pin", "No pinned checkpoint files are declared.")
     seen: set[str] = set()
@@ -266,8 +289,12 @@ def _names(pins: Sequence[tuple[str, str]]) -> tuple[str, ...]:
     return tuple(filename for filename, _ in pins)
 
 
-def _pinned_url(filename: str) -> str:
-    return f"{HF_ORIGIN}/{engine.UPSTREAM_REPOSITORY}/resolve/{engine.UPSTREAM_REVISION}/{filename}"
+def _pinned_url(filename: str, checkpoint_id: str = engine.CHECKPOINT) -> str:
+    checkpoint_spec = engine._CHECKPOINT_BY_ID[checkpoint_id]
+    return (
+        f"{HF_ORIGIN}/{checkpoint_spec.source_repository}/resolve/"
+        f"{checkpoint_spec.revision}/{filename}"
+    )
 
 
 def _describe(url: str) -> str:
@@ -423,12 +450,13 @@ def _stage_pinned_files(
     progress: ProgressCallback | None,
     cancel_event: threading.Event | None,
     opener: Opener,
+    checkpoint_id: str = engine.CHECKPOINT,
 ) -> int:
     file_count = len(pins)
     written = 0
     for index, (filename, expected_sha256) in enumerate(pins, start=1):
         _raise_if_cancelled(cancel_event)
-        response = _open_response(opener, _pinned_url(filename))
+        response = _open_response(opener, _pinned_url(filename, checkpoint_id))
         try:
             total = _content_length(response)
             if total is not None and total > _MAX_FILE_BYTES:
@@ -487,9 +515,10 @@ def _stage_pinned_files(
     return written
 
 
-def _write_revision_marker(staging: Path) -> None:
+def _write_revision_marker(staging: Path, checkpoint_id: str = engine.CHECKPOINT) -> None:
+    checkpoint_spec = engine._CHECKPOINT_BY_ID[checkpoint_id]
     with open(staging / REVISION_MARKER, "x", encoding="utf-8", newline="\n") as marker:
-        marker.write(f"{engine.UPSTREAM_REVISION}\n")
+        marker.write(f"{checkpoint_spec.revision}\n")
 
 
 def _emit(

@@ -15,7 +15,11 @@ class ModelLoadError(ValueError):
         self.reason_code = reason_code
 
 
-def load_model(artifact: object, artifact_path: Path | None = None) -> object:
+def load_model(
+    artifact: object,
+    artifact_path: Path | None = None,
+    device: str | None = None,
+) -> object:
     """Load a fast single-frame RGB safetensors model on CUDA when available.
 
     PyTorch and Spandrel imports stay inside this function so importing
@@ -45,8 +49,29 @@ def load_model(artifact: object, artifact_path: Path | None = None) -> object:
     import torch
     from spandrel import ImageModelDescriptor, ModelLoader
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    descriptor = ModelLoader(device=device).load_from_file(artifact_path)
+    requested_device = device.strip() if isinstance(device, str) else None
+    if device is not None and not requested_device:
+        raise ModelLoadError("unsupported_device", "The requested Spandrel device cannot be empty.")
+    try:
+        selected_device = torch.device(
+            requested_device or ("cuda" if torch.cuda.is_available() else "cpu")
+        )
+    except (TypeError, RuntimeError, ValueError) as exc:
+        raise ModelLoadError("unsupported_device", f"The requested Spandrel device is invalid: {exc}") from exc
+    if selected_device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise ModelLoadError(
+                "device_unavailable",
+                f"The requested Spandrel device {selected_device} is unavailable because CUDA is not available.",
+            )
+        device_index = selected_device.index
+        if device_index is not None and device_index >= torch.cuda.device_count():
+            raise ModelLoadError(
+                "device_unavailable",
+                f"The requested Spandrel device {selected_device} is not present.",
+            )
+
+    descriptor = ModelLoader(device=selected_device).load_from_file(artifact_path)
     if not isinstance(descriptor, ImageModelDescriptor):
         raise ModelLoadError(
             "unsupported_descriptor",
