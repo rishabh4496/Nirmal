@@ -16,6 +16,9 @@ from nirmal.restore.multi_specialist import (  # noqa: E402
     MultiSpecialistConfig,
     MultiSpecialistOrchestrator,
     RegionPlan,
+    _clamped_aligned_dims,
+    _effective_expanded_box,
+    _select_ltx_seam_cut,
     union_mask_for_frame,
 )
 
@@ -329,8 +332,10 @@ def test_union_mask_clips_feathered_roi_to_source_geometry() -> None:
 
 
 class _FakeUnifiedLtxClient:
-    def __init__(self) -> None:
+    def __init__(self, colors: tuple[int, ...] = (180,), events: list[str] | None = None) -> None:
         self.calls: list[dict[str, object]] = []
+        self.colors = colors
+        self.events = events
 
     def restore(
         self,
@@ -346,15 +351,50 @@ class _FakeUnifiedLtxClient:
         output_color_order="RGB",
         strength=1.05,
     ):
+        if self.events is not None:
+            self.events.append("ltx")
+        call_index = len(self.calls)
         self.calls.append(
             {
                 "shape": tuple(crops.shape),
                 "has_lead": lead is not None,
                 "lead_shape": tuple(lead.shape) if lead is not None else None,
+                "lead": np.asarray(lead).copy() if lead is not None else None,
                 "strength": strength,
             }
         )
-        return np.full_like(crops, 180)
+        return np.full_like(crops, self.colors[min(call_index, len(self.colors) - 1)])
+
+
+def test_ltx_seam_cut_uses_midpoint_for_short_overlaps_and_minimum_score() -> None:
+    source = np.zeros((6, 2, 2, 3), dtype=np.uint8)
+    source[1:] = 80
+    previous = {index: np.zeros((2, 2, 3), dtype=np.uint8) for index in range(1, 5)}
+    current = {index: np.full((2, 2, 3), 20, dtype=np.uint8) for index in range(1, 5)}
+    current[3].fill(0)
+
+    assert _select_ltx_seam_cut(
+        (1, 2), source_frames=source, previous_restored=previous, current_restored=current
+    ) == 2
+    assert _select_ltx_seam_cut(
+        (1, 2, 3, 4),
+        source_frames=source,
+        previous_restored=previous,
+        current_restored=current,
+    ) == 3
+
+
+def test_ltx_crop_dims_preserve_native_size_and_downscale_to_even_dimensions() -> None:
+    assert MultiSpecialistConfig().ltx_max_crop_dim == 832
+    assert MultiSpecialistConfig().ltx_seam_mode == "single_owner"
+    assert _clamped_aligned_dims(720, 736, max_dim=832) == (720, 736)
+    height, width = _clamped_aligned_dims(900, 1200, max_dim=832)
+    assert (height, width) == (624, 832)
+    assert height % 2 == width % 2 == 0
+
+
+def test_effective_expanded_box_clips_padding_and_feather() -> None:
+    assert _effective_expanded_box((4, 8, 20, 24), 32, 30, 12, 6) == (0, 0, 32, 30)
 
 
 def test_unified_ltx_subject_windows_respect_hard_cuts_lead_and_playable_h264(tmp_path: Path) -> None:
@@ -394,10 +434,9 @@ def test_unified_ltx_subject_windows_respect_hard_cuts_lead_and_playable_h264(tm
     assert client.calls[1]["has_lead"] is True
     assert client.calls[1]["lead_shape"][0] == 2
     assert client.calls[2]["has_lead"] is False
-    # All crops are 32px-aligned spatially
-    for call in client.calls:
-        _, ch, cw, _ = call["shape"]
-        assert ch % 32 == 0 and cw % 32 == 0
+    # The worker pads and trims internally, so native crop pixels stay unresampled.
+    assert client.calls[0]["shape"][1:3] == (48, 64)
+    assert np.array_equal(client.calls[1]["lead"], np.full((2, 48, 64, 3), 180, dtype=np.uint8))
 
     assert report.frame_count == 16
     assert report.audio_packet_digest_equal is True
@@ -407,6 +446,13 @@ def test_unified_ltx_subject_windows_respect_hard_cuts_lead_and_playable_h264(tm
     assert "face_mosaic" in proof["regions"]
     assert "torso_blur" in proof["regions"]
     assert proof["expected_color"] == "bt601"
+    assert proof["effective_mask_expand_px"] == 16
+    assert len(proof["ltx_windows"]) == 3
+    assert proof["ltx_windows"][0]["crop_box"] == [0, 0, 64, 48]
+    assert proof["ltx_windows"][0]["scale_hw"] == [48, 64]
+    assert proof["ltx_windows"][0]["scale_x"] == proof["ltx_windows"][0]["scale_y"] == 1.0
+    assert proof["ltx_windows"][0]["cutover_frame"] is None
+    assert proof["ltx_windows"][1]["cutover_frame"] in (8, 9)
     assert proof["regions"]["face_mosaic"]["kind"] == "mosaic"
     assert proof["regions"]["torso_blur"]["kind"] == "blur"
     assert len(proof["regions"]["face_mosaic"]["per_frame"]) == 16
@@ -421,3 +467,77 @@ def test_unified_ltx_subject_windows_respect_hard_cuts_lead_and_playable_h264(tm
     norm = normalize_regions(proof["regions"])
     assert norm["face_mosaic"]["kind"] == "mosaic"
     assert norm["torso_blur"]["kind"] == "blur"
+
+
+def test_unified_ltx_single_owner_cut_has_no_blended_overlap_frames(tmp_path: Path) -> None:
+    source = tmp_path / "source-seam.mp4"
+    _make_clip(source, frame_count=12)
+    plans = _plans(
+        12,
+        {i: (RegionPlan("mosaic_ltx", (16, 4, 36, 20)),) for i in range(12)},
+    )
+    client = _FakeUnifiedLtxClient(colors=(100, 200))
+    cfg = MultiSpecialistConfig(
+        body_mosaic_model="kiyo-ltx-v1.2",
+        ltx_window_frames=9,
+        ltx_overlap_frames=3,
+        ltx_crop_margin_px=8,
+        ltx_feather_px=4,
+    )
+    output = tmp_path / "restored-seam.mp4"
+    report = MultiSpecialistOrchestrator(
+        cfg, body_restorer=client, memory_cleanup_hook=lambda: None
+    ).run(source, output, regions=plans)
+
+    rendered, _ = _decode_rgb(output)
+    proof = json.loads(Path(report.sidecar_path or "").read_text(encoding="utf-8"))
+    cutover = proof["ltx_windows"][1]["cutover_frame"]
+    assert cutover in (6, 7, 8)
+    for frame_index in (6, 7, 8):
+        value = int(rendered[frame_index][10, 24, 0])
+        assert value in (100, 200)
+        assert value == (100 if frame_index < cutover else 200)
+
+
+def test_face_identity_lock_runs_after_ltx_cleanup_and_releases_refiner(tmp_path: Path) -> None:
+    source = tmp_path / "source-identity.mp4"
+    _make_clip(source, frame_count=4)
+    plans = _plans(4, {i: (RegionPlan("face_mosaic", (16, 4, 36, 20)),) for i in range(4)})
+    events: list[str] = []
+    client = _FakeUnifiedLtxClient(events=events)
+
+    class _Refiner:
+        def refine(self, frames, regions, *, hard_cut_frames, cancel_check=None):
+            events.append("refine")
+            self.received = (len(frames), regions, tuple(hard_cut_frames), cancel_check)
+            return [np.asarray(frame).copy() for frame in frames]
+
+        def release(self):
+            events.append("release")
+
+    refiner = _Refiner()
+    report = MultiSpecialistOrchestrator(
+        MultiSpecialistConfig(
+            body_mosaic_model="kiyo-ltx-v1.2",
+            enable_face_identity_lock=True,
+            ltx_window_frames=9,
+            ltx_overlap_frames=2,
+            ltx_crop_margin_px=8,
+            ltx_feather_px=4,
+        ),
+        body_restorer=client,
+        face_identity_refiner=refiner,
+        memory_cleanup_hook=lambda: events.append("cleanup"),
+    ).run(source, tmp_path / "restored-identity.mp4", regions=plans, hard_cut_frames=(2,))
+
+    assert [stage.name for stage in report.stages][-2:] == [
+        "face_identity_lock", "verified_mux"
+    ]
+    assert refiner.received[0] == 4
+    assert tuple(item.frame_index for item in refiner.received[1]) == (0, 1, 2, 3)
+    assert refiner.received[2] == (2,)
+    ltx_index = events.index("ltx")
+    refine_index = events.index("refine")
+    release_index = events.index("release")
+    assert events.index("cleanup", ltx_index) < refine_index < release_index
+    assert events.index("cleanup", release_index) > release_index

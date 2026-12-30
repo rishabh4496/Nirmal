@@ -162,10 +162,12 @@ class MultiSpecialistConfig:
     unified_ltx_subject: bool = True
     ltx_window_frames: int = 65
     ltx_overlap_frames: int = 9
+    ltx_seam_mode: Literal["single_owner", "cosine_blend"] = "single_owner"
     ltx_crop_margin_px: int = 64
     ltx_feather_px: int = 24
     ltx_strength: float = 1.05
-    ltx_max_crop_dim: int = 768
+    ltx_max_crop_dim: int = 832
+    enable_face_identity_lock: bool = False
 
     def __post_init__(self) -> None:
         if self.body_mosaic_model not in {"kiyo-v4", "kiyo-ltx-v1.2"}:
@@ -188,6 +190,10 @@ class MultiSpecialistConfig:
             raise ValueError("unsupported output_encoding")
         if type(self.unified_ltx_subject) is not bool:
             raise TypeError("unified_ltx_subject must be bool")
+        if self.ltx_seam_mode not in {"single_owner", "cosine_blend"}:
+            raise ValueError("unsupported ltx_seam_mode")
+        if type(self.enable_face_identity_lock) is not bool:
+            raise TypeError("enable_face_identity_lock must be bool")
         if type(self.ltx_window_frames) is not int or self.ltx_window_frames < 9:
             raise ValueError("ltx_window_frames must be an integer >= 9")
         if (
@@ -288,6 +294,7 @@ class MultiSpecialistOrchestrator:
         body_restorer: Any = None,
         face_restorer: Any = None,
         blur_restorer: Any = None,
+        face_identity_refiner: Any = None,
         memory_cleanup_hook: Callable[[], Any] | None = None,
     ) -> None:
         self.config = config
@@ -295,6 +302,7 @@ class MultiSpecialistOrchestrator:
         self.body_restorer = body_restorer
         self.face_restorer = face_restorer
         self.blur_restorer = blur_restorer
+        self.face_identity_refiner = face_identity_refiner
         self._memory_cleanup_hook = memory_cleanup_hook or _release_gpu_memory
 
     def run(
@@ -311,6 +319,10 @@ class MultiSpecialistOrchestrator:
     ) -> MultiSpecialistReport:
         """Restore ``input_path`` to a new output and verify media invariants."""
 
+        if self.config.enable_face_identity_lock and self.face_identity_refiner is None:
+            raise ValueError(
+                "enable_face_identity_lock requires a face_identity_refiner instance"
+            )
         np = _require_numpy()
         av = _require_av()
         source = Path(input_path).resolve(strict=True)
@@ -392,6 +404,7 @@ class MultiSpecialistOrchestrator:
             )
             any_positive_frames = sum(1 for item in normalized_regions if item.regions)
             used_unified_ltx = False
+            ltx_windows: list[dict[str, Any]] = []
             if (
                 self.config.body_mosaic_model == "kiyo-ltx-v1.2"
                 and self.config.unified_ltx_subject
@@ -405,7 +418,7 @@ class MultiSpecialistOrchestrator:
                     used_unified_ltx = True
                     next_path = temp_dir / "unified_ltx_subject.rgb"
                     try:
-                        frames_done = self._run_unified_ltx_stage(
+                        frames_done, ltx_windows = self._run_unified_ltx_stage(
                             np=np,
                             input_path=current_path,
                             output_path=next_path,
@@ -478,6 +491,34 @@ class MultiSpecialistOrchestrator:
                     current_path = next_path
                     elapsed = time.perf_counter() - started
                     stages.append(self._stage_metrics(name, elapsed, frames_done))
+
+            if self.face_identity_refiner is not None or self.config.enable_face_identity_lock:
+                _check_cancel(cancel_check, "face_identity_lock")
+                started = time.perf_counter()
+                _reset_peak_vram(self.config.device)
+                refiner = self.face_identity_refiner
+                next_path = temp_dir / "face_identity_lock.rgb"
+                try:
+                    frames_done = self._run_face_identity_stage(
+                        np=np,
+                        input_path=current_path,
+                        output_path=next_path,
+                        frame_count=frame_count,
+                        height=media_info.height,
+                        width=media_info.width,
+                        regions=normalized_regions,
+                        hard_cut_frames=cuts,
+                        refiner=refiner,
+                        cancel_check=cancel_check,
+                    )
+                finally:
+                    try:
+                        _release_component(refiner)
+                    finally:
+                        self._cleanup_between_stages()
+                current_path = next_path
+                elapsed = time.perf_counter() - started
+                stages.append(self._stage_metrics("face_identity_lock", elapsed, frames_done))
         except BaseException:
             try:
                 self._cleanup_between_stages()
@@ -536,6 +577,8 @@ class MultiSpecialistOrchestrator:
                 frame_regions=normalized_regions,
                 expected_pts=original_pts,
                 preserve_exact=self.config.preserve_outside_mask_exact and self.config.output_encoding == "lossless_rgb",
+                ltx_effective_mask=used_unified_ltx,
+                ltx_feather_px=self.config.ltx_feather_px,
                 output_encoding=self.config.output_encoding,
                 cancel_check=cancel_check,
             )
@@ -591,6 +634,9 @@ class MultiSpecialistOrchestrator:
                 mux_proof=mux_proof,
                 width=media_info.width,
                 height=media_info.height,
+                effective_mask_expand_px=12 + self.config.ltx_feather_px,
+                ltx_feather_px=self.config.ltx_feather_px,
+                ltx_windows=ltx_windows,
             )
             sidecar.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             sidecar_path = str(sidecar)
@@ -739,7 +785,7 @@ class MultiSpecialistOrchestrator:
         restorer: Any,
         cancel_check: Callable[[], bool] | None,
         progress_callback: Callable[[Mapping[str, Any]], Any] | None,
-    ) -> int:
+    ) -> tuple[int, list[dict[str, Any]]]:
         """Run unified, hard-cut-protected, lead-conditioned LTX windows over all degraded ROIs."""
         frame_count = len(regions)
         height, width = int(original.shape[1]), int(original.shape[2])
@@ -782,8 +828,9 @@ class MultiSpecialistOrchestrator:
             max_dim = self.config.ltx_max_crop_dim
             total_active = sum(len(seg) for seg in segments)
             processed_frames: set[int] = set()
+            ltx_windows: list[dict[str, Any]] = []
 
-            for segment in segments:
+            for segment_index, segment in enumerate(segments):
                 windows: list[list[int]] = []
                 pos = 0
                 while pos < len(segment):
@@ -807,6 +854,7 @@ class MultiSpecialistOrchestrator:
                     crop_w, crop_h = cx1 - cx0, cy1 - cy0
                     scale_h, scale_w = _clamped_aligned_dims(crop_h, crop_w, max_dim=max_dim, align=32)
 
+                    overlap_indices = [fi for fi in win_indices if fi in prev_restored_full]
                     src_crops = [
                         _resize_lanczos(np.asarray(input_frames[fi][cy0:cy1, cx0:cx1]), scale_h, scale_w)
                         for fi in win_indices
@@ -814,7 +862,6 @@ class MultiSpecialistOrchestrator:
                     crop_stack = np.ascontiguousarray(np.stack(src_crops))
 
                     lead_stack = None
-                    overlap_indices = [fi for fi in win_indices if fi in prev_restored_full]
                     if win_idx > 0 and overlap_indices:
                         lead_crops = [
                             _resize_lanczos(
@@ -840,15 +887,54 @@ class MultiSpecialistOrchestrator:
                     )
                     restored_list = _as_frame_list(result, len(win_indices))
 
-                    next_restored_full: dict[int, Any] = {}
-                    n_overlap = len(overlap_indices)
+                    raw_restored_full: dict[int, Any] = {}
                     for local_i, fi in enumerate(win_indices):
                         patch = _resize_lanczos(restored_list[local_i], crop_h, crop_w)
                         full_restored = np.asarray(input_frames[fi]).copy()
                         full_restored[cy0:cy1, cx0:cx1] = patch
+                        raw_restored_full[fi] = full_restored
 
-                        if fi in prev_restored_full and n_overlap > 0:
-                            # Smooth raised-cosine temporal blend across overlapping frames
+                    cutover_frame = (
+                        _select_ltx_seam_cut(
+                            overlap_indices,
+                            source_frames=input_frames,
+                            previous_restored=prev_restored_full,
+                            current_restored=raw_restored_full,
+                        )
+                        if self.config.ltx_seam_mode == "single_owner"
+                        else None
+                    )
+                    ltx_windows.append({
+                        "segment_index": segment_index,
+                        "window_index": win_idx,
+                        "frame_indices": list(win_indices),
+                        "crop_box": list(crop_box),
+                        "scale_hw": [scale_h, scale_w],
+                        "scale_x": float(scale_w) / float(crop_w),
+                        "scale_y": float(scale_h) / float(crop_h),
+                        "cutover_frame": cutover_frame,
+                        "seam_mode": self.config.ltx_seam_mode,
+                    })
+
+                    next_restored_full: dict[int, Any] = {}
+                    n_overlap = len(overlap_indices)
+                    for local_i, fi in enumerate(win_indices):
+                        full_restored = raw_restored_full[fi]
+
+                        if (
+                            self.config.ltx_seam_mode == "single_owner"
+                            and fi in prev_restored_full
+                            and cutover_frame is not None
+                            and fi < cutover_frame
+                        ):
+                            # One whole window owns each frame; never double-expose a seam.
+                            full_restored = prev_restored_full[fi]
+                        elif (
+                            self.config.ltx_seam_mode == "cosine_blend"
+                            and fi in prev_restored_full
+                            and n_overlap > 0
+                        ):
+                            # Explicit compatibility mode for the former cosine seam.
                             ov_pos = overlap_indices.index(fi)
                             alpha_t = 0.5 - 0.5 * math.cos(math.pi * (ov_pos + 0.5) / n_overlap)
                             blended_full = (
@@ -875,7 +961,8 @@ class MultiSpecialistOrchestrator:
                             composited[active] = np.clip(np.rint(mix[active]), 0, 255).astype(np.uint8)
 
                         output_frames[fi] = composited
-                        next_restored_full[fi] = composited
+                        # The next window's lead must be raw LTX output, before mask feathering.
+                        next_restored_full[fi] = raw_restored_full[fi]
                         processed_frames.add(fi)
                         _progress(progress_callback, "unified_ltx_subject", len(processed_frames), total_active)
 
@@ -884,7 +971,70 @@ class MultiSpecialistOrchestrator:
                     prev_restored_full = {k: v for k, v in next_restored_full.items() if k in tail_keep}
 
             output_frames.flush()
-            return len(processed_frames)
+            return len(processed_frames), ltx_windows
+        finally:
+            try:
+                output_frames.flush()
+            except Exception:
+                pass
+            _close_memmap(output_frames)
+            _close_memmap(input_frames)
+
+    def _run_face_identity_stage(
+        self,
+        *,
+        np: Any,
+        input_path: Path,
+        output_path: Path,
+        frame_count: int,
+        height: int,
+        width: int,
+        regions: tuple[FrameRegions, ...],
+        hard_cut_frames: Sequence[int],
+        refiner: Any,
+        cancel_check: Callable[[], bool] | None,
+    ) -> int:
+        """Run the optional identity refiner in its own sequential frame stage."""
+        input_frames = np.memmap(
+            input_path, mode="r", dtype=np.uint8,
+            shape=(frame_count, height, width, 3),
+        )
+        output_frames = np.memmap(
+            output_path, mode="w+", dtype=np.uint8,
+            shape=(frame_count, height, width, 3),
+        )
+        try:
+            method = (
+                getattr(refiner, "refine", None)
+                or getattr(refiner, "restore", None)
+                or (refiner if callable(refiner) else None)
+            )
+            if method is None:
+                raise TypeError(
+                    "face_identity_refiner must be callable or expose refine()/restore()"
+                )
+            refined = _invoke_supported(
+                method,
+                (input_frames, regions),
+                {
+                    "hard_cut_frames": tuple(hard_cut_frames),
+                    "cancel_check": cancel_check,
+                },
+            )
+            if refined is None or len(refined) != frame_count:
+                raise ValueError(
+                    "face_identity_refiner must return one RGB frame per input frame"
+                )
+            for frame_index, value in enumerate(refined):
+                _check_cancel(cancel_check, "face_identity_lock")
+                frame = np.asarray(value)
+                if frame.shape != (height, width, 3) or frame.dtype != np.uint8:
+                    raise ValueError(
+                        "face_identity_refiner must return same-size RGB uint8 frames"
+                    )
+                output_frames[frame_index] = frame
+            output_frames.flush()
+            return frame_count
         finally:
             try:
                 output_frames.flush()
@@ -1452,15 +1602,54 @@ def _window_aligned_crop_box(
     return (ax0, ay0, ax1, ay1)
 
 
-def _clamped_aligned_dims(height: int, width: int, *, max_dim: int = 768, align: int = 32) -> tuple[int, int]:
-    if max(height, width) > max_dim:
-        scale = float(max_dim) / float(max(height, width))
-        nh = max(align, int(round(height * scale / align)) * align)
-        nw = max(align, int(round(width * scale / align)) * align)
-        return min(max_dim, nh), min(max_dim, nw)
-    nh = max(align, min(max_dim, ((height + align - 1) // align) * align))
-    nw = max(align, min(max_dim, ((width + align - 1) // align) * align))
+def _clamped_aligned_dims(height: int, width: int, *, max_dim: int = 832, align: int = 32) -> tuple[int, int]:
+    """Keep native dimensions unless a crop exceeds the model's maximum size.
+
+    The LTX worker reflect-pads dimensions to its model alignment and trims them
+    after inference, so host-side upscaling to an aligned size is unnecessary.
+    ``align`` remains in the signature for callers, while downscaled dimensions
+    are snapped to even pixels to preserve aspect ratio without a second resize.
+    """
+    del align
+    if height <= max_dim and width <= max_dim:
+        return height, width
+
+    scale = float(max_dim) / float(max(height, width))
+    nh = max(2, int(round((height * scale) / 2.0)) * 2)
+    nw = max(2, int(round((width * scale) / 2.0)) * 2)
+    if nh > max_dim:
+        nh = max_dim - (max_dim % 2)
+    if nw > max_dim:
+        nw = max_dim - (max_dim % 2)
     return nh, nw
+
+
+def _select_ltx_seam_cut(
+    overlap_indices: Sequence[int],
+    *,
+    source_frames: Any,
+    previous_restored: Mapping[int, Any],
+    current_restored: Mapping[int, Any],
+) -> int | None:
+    """Choose one deterministic frame where ownership changes between LTX windows."""
+    indices = tuple(int(index) for index in overlap_indices)
+    if not indices:
+        return None
+    if len(indices) <= 2:
+        return indices[len(indices) // 2]
+
+    scored: list[tuple[float, int]] = []
+    for frame_index in indices:
+        source_motion = 0.0
+        if frame_index > 0:
+            before = source_frames[frame_index - 1].astype("int16")
+            after = source_frames[frame_index].astype("int16")
+            source_motion = float(abs(after - before).mean())
+        previous = previous_restored[frame_index].astype("int16")
+        current = current_restored[frame_index].astype("int16")
+        candidate_disagreement = float(abs(current - previous).mean())
+        scored.append((source_motion + 0.5 * candidate_disagreement, frame_index))
+    return min(scored, key=lambda value: (value[0], value[1]))[1]
 
 
 def _resize_lanczos(image: Any, height: int, width: int) -> Any:
@@ -1495,6 +1684,13 @@ def _soft_union_mask_for_frame(
     for reg in frame_regions.regions:
         rx0, ry0, rx1, ry1 = reg.box
         fpx = max(feather_px, int(reg.feather_px))
+        effective_box = _effective_expanded_box(
+            reg.box,
+            width,
+            height,
+            expand_px=expand_px,
+            feather_px=fpx,
+        )
         ex0 = max(0, rx0 - expand_px)
         ey0 = max(0, ry0 - expand_px)
         ex1 = min(width, rx1 + expand_px)
@@ -1523,7 +1719,55 @@ def _soft_union_mask_for_frame(
             wy[bottom] = 0.5 - 0.5 * np.cos(np.pi * phase)
 
         reg_mask = wy[:, None] * wx[None, :]
+        sx0, sy0, sx1, sy1 = effective_box
+        reg_mask[:sy0] = 0.0
+        reg_mask[sy1:] = 0.0
+        reg_mask[:, :sx0] = 0.0
+        reg_mask[:, sx1:] = 0.0
         mask = np.maximum(mask, reg_mask)
+    return mask
+
+
+def _effective_expanded_box(
+    box: Box,
+    width: int,
+    height: int,
+    expand_px: int,
+    feather_px: int,
+) -> Box:
+    """Return the clipped pixel support of a padded, feathered ROI."""
+    x0, y0, x1, y1 = box
+    total = max(0, int(expand_px)) + max(0, int(feather_px))
+    return (
+        max(0, x0 - total),
+        max(0, y0 - total),
+        min(width, x1 + total),
+        min(height, y1 + total),
+    )
+
+
+def _effective_union_mask_for_frame(
+    *,
+    np: Any,
+    width: int,
+    height: int,
+    frame_regions: FrameRegions,
+    expand_px: int = 12,
+    feather_px: int = 24,
+) -> Any:
+    """Return the binary support shared by LTX compositing and proof checks."""
+    mask = np.zeros((height, width), dtype=np.bool_)
+    for region in frame_regions.regions:
+        effective_box = _effective_expanded_box(
+            region.box,
+            width,
+            height,
+            expand_px=expand_px,
+            feather_px=max(feather_px, region.feather_px),
+        )
+        x0, y0, x1, y1 = effective_box
+        if x1 > x0 and y1 > y0:
+            mask[y0:y1, x0:x1] = True
     return mask
 
 
@@ -1596,6 +1840,8 @@ def _mux_and_verify(
     frame_regions: Sequence[FrameRegions],
     expected_pts: Sequence[Fraction | None],
     preserve_exact: bool,
+    ltx_effective_mask: bool = False,
+    ltx_feather_px: int = 24,
     output_encoding: Literal["lossless_rgb", "playable_h264"] = "lossless_rgb",
     cancel_check: Callable[[], bool] | None,
 ) -> dict[str, Any]:
@@ -1711,9 +1957,19 @@ def _mux_and_verify(
                 output_pts.append(Fraction(int(frame.pts) * time_base) if frame.pts is not None and time_base else None)
                 if preserve_exact:
                     rendered = frame.to_ndarray(format="rgb24")
-                    active = union_mask_for_frame(
-                        media_info.width, media_info.height, frame_regions[decoded_output]
-                    )
+                    if ltx_effective_mask:
+                        active = _effective_union_mask_for_frame(
+                            np=np,
+                            width=media_info.width,
+                            height=media_info.height,
+                            frame_regions=frame_regions[decoded_output],
+                            expand_px=12,
+                            feather_px=ltx_feather_px,
+                        )
+                    else:
+                        active = union_mask_for_frame(
+                            media_info.width, media_info.height, frame_regions[decoded_output]
+                        )
                     delta = np.abs(
                         rendered[~active].astype(np.int16)
                         - original_frames[decoded_output][~active].astype(np.int16)
@@ -1804,9 +2060,13 @@ def _sidecar_payload(
     mux_proof: Mapping[str, Any],
     width: int,
     height: int,
+    effective_mask_expand_px: int = 36,
+    ltx_feather_px: int = 24,
+    ltx_windows: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     frames = []
     proof_regions: dict[str, dict[str, Any]] = {}
+    np = _require_numpy()
     kind_to_proof = {
         "face_mosaic": ("face_mosaic", "mosaic"),
         "localized_blur": ("torso_blur", "blur"),
@@ -1814,7 +2074,17 @@ def _sidecar_payload(
         "prior_demosaic_rescue": ("body_mosaic", "mosaic"),
     }
     for item in regions:
-        frame_mask = union_mask_for_frame(width, height, item)
+        if ltx_windows:
+            frame_mask = _effective_union_mask_for_frame(
+                np=np,
+                width=width,
+                height=height,
+                frame_regions=item,
+                expand_px=12,
+                feather_px=ltx_feather_px,
+            )
+        else:
+            frame_mask = union_mask_for_frame(width, height, item)
         frames.append({
             "frame_index": item.frame_index,
             "shot_index": item.shot_index,
@@ -1858,6 +2128,8 @@ def _sidecar_payload(
         "frame_count": report.frame_count,
         "frames_total": report.frame_count,
         "expected_color": expected_color,
+        "effective_mask_expand_px": int(effective_mask_expand_px),
+        "ltx_windows": [_jsonable(window) for window in ltx_windows],
         "counts": {
             "face_mosaic": report.face_mosaic_frames,
             "localized_blur": report.localized_blur_frames,
