@@ -174,6 +174,34 @@ def test_model_input_is_rgb_float32_in_zero_to_one_range_and_carries_fidelity() 
     client.close()
 
 
+def test_aligned_restore_uses_per_call_fidelity_and_blend_opacity() -> None:
+    pytest.importorskip("torch")
+    model = _IdentityModel()
+    client = _client_with_model(FaceRestoreConfig(device="cpu", fidelity_weight=0.63), model)
+    client._model_kwargs = {"weight": client.config.fidelity_weight}
+    crop = np.full((32, 32, 3), (40, 90, 150), dtype=np.uint8)
+
+    result = client.restore_aligned_face(crop, fidelity_weight=0.21, blend_opacity=0.35)
+
+    assert result.shape == crop.shape and result.dtype == np.uint8
+    assert np.array_equal(result, crop)
+    assert model.kwargs == [{"weight": 0.21}]
+    assert client.config.fidelity_weight == 0.63
+    client.close()
+
+
+def test_aligned_restore_rejects_invalid_per_call_parameters() -> None:
+    pytest.importorskip("torch")
+    client = _client_with_model(FaceRestoreConfig(device="cpu"), _IdentityModel())
+    face = np.zeros((16, 16, 3), dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="fidelity_weight"):
+        client.restore_aligned_face(face, fidelity_weight=1.1)
+    with pytest.raises(ValueError, match="blend_opacity"):
+        client.restore_aligned_face(face, blend_opacity=-0.1)
+    client.close()
+
+
 def test_sequence_temporal_blending_reduces_frame_to_frame_restoration_changes() -> None:
     pytest.importorskip("torch")
     frame = np.full((80, 80, 3), 80, dtype=np.uint8)

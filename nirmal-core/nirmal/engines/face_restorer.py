@@ -468,7 +468,12 @@ class FaceRestorerClient:
             )
         return np.clip(matched, 0.0, 255.0)
 
-    def _run_model(self, crop_rgb: np.ndarray) -> np.ndarray:
+    def _run_model(
+        self,
+        crop_rgb: np.ndarray,
+        *,
+        fidelity_weight: float | None = None,
+    ) -> np.ndarray:
         self._ensure_open()
         image = np.asarray(crop_rgb, dtype=np.float32)
         if image.shape != (512, 512, 3):
@@ -486,8 +491,14 @@ class FaceRestorerClient:
         tensor = tensor / 255.0
         if uses_signed_range:
             tensor = tensor * 2.0 - 1.0
+        model_kwargs = self._model_kwargs
+        if fidelity_weight is not None:
+            if not math.isfinite(fidelity_weight) or not 0.0 <= fidelity_weight <= 1.0:
+                raise ValueError("fidelity_weight must be finite and in [0, 1].")
+            if self._backend is not None:
+                model_kwargs = self._fidelity_kwargs(self._model, self._backend, fidelity_weight)
         with torch.inference_mode():
-            output = self._model(tensor, **self._model_kwargs)
+            output = self._model(tensor, **model_kwargs)
         if isinstance(output, (tuple, list)):
             if not output:
                 raise ValueError("The face model returned an empty output sequence.")
@@ -509,6 +520,37 @@ class FaceRestorerClient:
             .numpy()
             .copy()
         )
+
+    def restore_aligned_face(
+        self,
+        aligned_rgb: np.ndarray,
+        *,
+        fidelity_weight: float | None = None,
+        blend_opacity: float = 1.0,
+    ) -> np.ndarray:
+        """Restore an already aligned face, preserving its size and blending gently.
+
+        The per-call fidelity setting is applied only to this inference and never
+        mutates the client's configured default or a concurrent request's settings.
+        """
+        face = self._validate_rgb(aligned_rgb, name="aligned_rgb")
+        if fidelity_weight is not None and (
+            not math.isfinite(fidelity_weight) or not 0.0 <= fidelity_weight <= 1.0
+        ):
+            raise ValueError("fidelity_weight must be finite and in [0, 1].")
+        if not math.isfinite(blend_opacity) or not 0.0 <= blend_opacity <= 1.0:
+            raise ValueError("blend_opacity must be finite and in [0, 1].")
+        with self._lock:
+            self._ensure_open()
+            model_face = self._resize_rgb(face, 512, 512)
+            restored = self._run_model(model_face, fidelity_weight=fidelity_weight)
+            native = self._resize_rgb(restored, face.shape[0], face.shape[1])
+            if blend_opacity < 1.0:
+                native = (
+                    face.astype(np.float32) * (1.0 - blend_opacity)
+                    + native * blend_opacity
+                )
+            return np.clip(np.rint(native), 0, 255).astype(np.uint8)
 
     def restore_face_crop(
         self,
