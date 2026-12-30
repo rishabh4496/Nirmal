@@ -6,10 +6,6 @@ import {
   bootstrapStudioPreferences,
 } from './components/StudioPreferencesPanel'
 import './index.css'
-import './studio-preferences.css'
-import './studio-2027.css'
-import './studio-tabs-polish.css'
-import './studio-pro-theme.css'
 
 const rootElement = document.getElementById('root')
 
