@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::env;
@@ -6,7 +6,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Prefix;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::thread;
@@ -18,6 +20,7 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_CAPTURED_OUTPUT: usize = 64 * 1024;
+const USER_RUNTIME_CONFIG_FILE: &str = "runtime_config.json";
 const PACKAGED_ENV_DENYLIST: &[&str] = &[
     "NIRMAL_CORE_DIR",
     "NIRMAL_CORE_PYTHON",
@@ -46,6 +49,22 @@ pub struct CoreConnection {
     pub status_message: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UserRuntimeConfig {
+    pub python_executable: Option<String>,
+    pub weights_roots: Vec<String>,
+    pub ltx_worker_python: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeConfigSnapshot {
+    pub config: UserRuntimeConfig,
+    pub active_python_executable: Option<String>,
+    pub active_weights_roots: Vec<String>,
+}
+
 struct CoreSession {
     child: Child,
     port: u16,
@@ -69,32 +88,116 @@ impl Drop for CoreSession {
 struct RuntimeInner {
     session: Option<CoreSession>,
     status_message: String,
+    config: UserRuntimeConfig,
+    active_python: Option<PathBuf>,
+    active_weights_roots: Vec<String>,
 }
 
 pub struct CoreRuntime {
     inner: Mutex<RuntimeInner>,
     runtime_present: bool,
+    resource_dir: Option<PathBuf>,
+    app_data_dir: Option<PathBuf>,
 }
 
 impl CoreRuntime {
     pub fn start(resource_dir: Option<PathBuf>, app_data_dir: Option<PathBuf>) -> Self {
         let runtime_present = runtime_source_present(resource_dir.as_deref());
-        match start_session(resource_dir.as_deref(), app_data_dir.as_deref()) {
-            Ok(session) => Self {
+        let (config, config_warning) = match load_runtime_config_file(app_data_dir.as_deref()) {
+            Ok(Some(config)) => (config, None),
+            Ok(None) => (UserRuntimeConfig::default(), None),
+            Err(message) => (UserRuntimeConfig::default(), Some(message)),
+        };
+        match start_session(resource_dir.as_deref(), app_data_dir.as_deref(), &config) {
+            Ok((session, location)) => Self {
                 inner: Mutex::new(RuntimeInner {
                     session: Some(session),
-                    status_message: "Connected to the local Nirmal core runtime.".to_owned(),
+                    status_message: config_warning.unwrap_or_else(|| {
+                        "Connected to the local Nirmal core runtime.".to_owned()
+                    }),
+                    config,
+                    active_python: Some(location.python),
+                    active_weights_roots: location.weights_roots,
                 }),
                 runtime_present: true,
+                resource_dir,
+                app_data_dir,
             },
             Err(message) => Self {
                 inner: Mutex::new(RuntimeInner {
                     session: None,
-                    status_message: message,
+                    status_message: config_warning
+                        .map_or(message.clone(), |warning| format!("{warning} {message}")),
+                    config,
+                    active_python: None,
+                    active_weights_roots: Vec::new(),
                 }),
                 runtime_present,
+                resource_dir,
+                app_data_dir,
             },
         }
+    }
+
+    pub fn runtime_config_snapshot(&self) -> RuntimeConfigSnapshot {
+        let Ok(inner) = self.inner.lock() else {
+            return RuntimeConfigSnapshot {
+                config: UserRuntimeConfig::default(),
+                active_python_executable: None,
+                active_weights_roots: Vec::new(),
+            };
+        };
+        RuntimeConfigSnapshot {
+            config: inner.config.clone(),
+            active_python_executable: inner
+                .active_python
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            active_weights_roots: inner.active_weights_roots.clone(),
+        }
+    }
+
+    pub fn save_runtime_config(&self, config: UserRuntimeConfig) -> Result<CoreConnection, String> {
+        validate_user_runtime_config(&config)?;
+        let app_data_dir = self.app_data_dir.as_deref().ok_or_else(|| {
+            "Nirmal Studio could not locate its private application data directory.".to_owned()
+        })?;
+        write_runtime_config_file(app_data_dir, &config)?;
+        self.restart_with_config(config)
+    }
+
+    pub fn reset_runtime_config(&self) -> Result<CoreConnection, String> {
+        let app_data_dir = self.app_data_dir.as_deref().ok_or_else(|| {
+            "Nirmal Studio could not locate its private application data directory.".to_owned()
+        })?;
+        remove_runtime_config_file(app_data_dir)?;
+        self.restart_with_config(UserRuntimeConfig::default())
+    }
+
+    fn restart_with_config(&self, config: UserRuntimeConfig) -> Result<CoreConnection, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "Core runtime state is unavailable.".to_owned())?;
+        inner.session.take();
+        inner.active_python = None;
+        inner.active_weights_roots.clear();
+        inner.config = config.clone();
+        match start_session(
+            self.resource_dir.as_deref(),
+            self.app_data_dir.as_deref(),
+            &config,
+        ) {
+            Ok((session, location)) => {
+                inner.session = Some(session);
+                inner.status_message = "Connected to the local Nirmal core runtime.".to_owned();
+                inner.active_python = Some(location.python);
+                inner.active_weights_roots = location.weights_roots;
+            }
+            Err(message) => inner.status_message = message,
+        }
+        drop(inner);
+        Ok(self.connection())
     }
 
     pub fn connection(&self) -> CoreConnection {
@@ -144,13 +247,24 @@ fn disconnected(message: &str) -> CoreConnection {
 fn start_session(
     resource_dir: Option<&Path>,
     app_data_dir: Option<&Path>,
-) -> Result<CoreSession, String> {
-    let runtime = runtime_location(resource_dir, app_data_dir)?;
+    config: &UserRuntimeConfig,
+) -> Result<(CoreSession, RuntimeLocation), String> {
+    validate_user_runtime_config(config)?;
+    let runtime = runtime_location(resource_dir, app_data_dir, config)?;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
     let mut command = Command::new(&runtime.python);
     if runtime.packaged {
         configure_packaged_environment(&mut command);
+    }
+    if let Some(python_path) = &runtime.python_path {
+        command.env("PYTHONPATH", python_path);
+    }
+    if !runtime.weights_roots.is_empty() {
+        command.env("NIRMAL_WEIGHTS_ROOTS", runtime.weights_roots.join(";"));
+    }
+    if let Some(ltx_worker_python) = &runtime.ltx_worker_python {
+        command.env("NIRMAL_LTX_WORKER_PYTHON", ltx_worker_python);
     }
     command
         .args([
@@ -247,29 +361,252 @@ fn start_session(
         );
     }
 
-    Ok(CoreSession {
-        child,
-        port: ready.port,
-        token,
-        #[cfg(windows)]
-        job,
-    })
+    Ok((
+        CoreSession {
+            child,
+            port: ready.port,
+            token,
+            #[cfg(windows)]
+            job,
+        },
+        runtime,
+    ))
 }
 
 struct RuntimeLocation {
     python: PathBuf,
     working_dir: PathBuf,
     packaged: bool,
+    python_path: Option<PathBuf>,
+    weights_roots: Vec<String>,
+    ltx_worker_python: Option<PathBuf>,
+}
+
+pub fn validate_user_runtime_config(config: &UserRuntimeConfig) -> Result<(), String> {
+    if let Some(python) = &config.python_executable {
+        let path = Path::new(python);
+        validate_local_path(path, LocalPathKind::File, "Python executable")?;
+        if !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("python.exe"))
+        {
+            return Err("The configured Python executable must end in python.exe.".to_owned());
+        }
+        probe_supported_python_version(path)?;
+    }
+
+    for root in &config.weights_roots {
+        if root.contains(';') {
+            return Err("A weights folder path cannot contain a semicolon.".to_owned());
+        }
+        validate_local_path(Path::new(root), LocalPathKind::Directory, "Weights root")?;
+    }
+
+    if let Some(python) = &config.ltx_worker_python {
+        let path = Path::new(python);
+        validate_local_path(path, LocalPathKind::File, "LTX worker Python executable")?;
+        if !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("python.exe"))
+        {
+            return Err("The LTX worker Python executable must end in python.exe.".to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum LocalPathKind {
+    File,
+    Directory,
+}
+
+fn validate_local_path(path: &Path, kind: LocalPathKind, label: &str) -> Result<(), String> {
+    if !is_absolute_local_path(path) {
+        return Err(format!("{label} must be an absolute local path."));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(format!("{label} cannot contain relative path components."));
+    }
+    reject_reparse_point_traversal(path, label)?;
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| format!("{label} does not exist or cannot be inspected."))?;
+    if is_reparse_point(&metadata) {
+        return Err(format!("{label} cannot be a reparse point."));
+    }
+    let correct_kind = match kind {
+        LocalPathKind::File => metadata.is_file(),
+        LocalPathKind::Directory => metadata.is_dir(),
+    };
+    if !correct_kind {
+        return Err(match kind {
+            LocalPathKind::File => format!("{label} must be an existing file."),
+            LocalPathKind::Directory => format!("{label} must be an existing directory."),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_absolute_local_path(path: &Path) -> bool {
+    path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+        )
+}
+
+#[cfg(not(windows))]
+fn is_absolute_local_path(path: &Path) -> bool {
+    path.is_absolute() && !path.as_os_str().to_string_lossy().starts_with("//")
+}
+
+fn reject_reparse_point_traversal(path: &Path, label: &str) -> Result<(), String> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::Normal(part) => {
+                current.push(part);
+                let metadata = fs::symlink_metadata(&current)
+                    .map_err(|_| format!("{label} does not exist or cannot be inspected."))?;
+                if is_reparse_point(&metadata) {
+                    return Err(format!(
+                        "{label} cannot traverse a symbolic link or reparse point."
+                    ));
+                }
+            }
+            Component::CurDir | Component::ParentDir => {
+                return Err(format!("{label} cannot contain relative path components."));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn probe_supported_python_version(executable: &Path) -> Result<(), String> {
+    let mut command = Command::new(executable);
+    command.args([
+        "-c",
+        "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')",
+    ]);
+    configure_packaged_environment(&mut command);
+    let output = run_command_with_timeout(&mut command, SUBPROCESS_TIMEOUT)
+        .map_err(|_| "The configured Python executable could not be started.".to_owned())?;
+    if output.timed_out || !output.status.success() {
+        return Err("The configured Python executable failed its version check.".to_owned());
+    }
+    if !is_supported_python_version(&String::from_utf8_lossy(&output.stdout)) {
+        return Err("Nirmal requires Python 3.12 for the verified local runtime.".to_owned());
+    }
+    Ok(())
+}
+
+fn runtime_config_path(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join(USER_RUNTIME_CONFIG_FILE)
+}
+
+fn load_runtime_config_file(
+    app_data_dir: Option<&Path>,
+) -> Result<Option<UserRuntimeConfig>, String> {
+    let Some(app_data_dir) = app_data_dir else {
+        return Ok(None);
+    };
+    let path = runtime_config_path(app_data_dir);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("The saved runtime configuration could not be inspected.".to_owned()),
+    };
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        return Err("The saved runtime configuration is not a regular local file.".to_owned());
+    }
+    let bytes = fs::read(&path)
+        .map_err(|_| "The saved runtime configuration could not be read.".to_owned())?;
+    let config: UserRuntimeConfig = serde_json::from_slice(&bytes)
+        .map_err(|_| "The saved runtime configuration is invalid JSON.".to_owned())?;
+    validate_user_runtime_config(&config)?;
+    Ok(Some(config))
+}
+
+fn write_runtime_config_file(
+    app_data_dir: &Path,
+    config: &UserRuntimeConfig,
+) -> Result<(), String> {
+    fs::create_dir_all(app_data_dir).map_err(|_| {
+        "Nirmal Studio could not create its private application data directory.".to_owned()
+    })?;
+    reject_reparse_point_traversal(app_data_dir, "Application data directory")?;
+
+    let path = runtime_config_path(app_data_dir);
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        if !metadata.is_file() || is_reparse_point(&metadata) {
+            return Err("The saved runtime configuration is not a regular local file.".to_owned());
+        }
+    }
+    let temporary_path = app_data_dir.join(format!(
+        ".{USER_RUNTIME_CONFIG_FILE}.{}.tmp",
+        Uuid::new_v4().simple()
+    ));
+    let serialized = serde_json::to_vec_pretty(config)
+        .map_err(|_| "The runtime configuration could not be serialized.".to_owned())?;
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
+            .map_err(|_| "The runtime configuration could not be written.".to_owned())?;
+        file.write_all(&serialized)
+            .map_err(|_| "The runtime configuration could not be written.".to_owned())?;
+        file.sync_all()
+            .map_err(|_| "The runtime configuration could not be flushed.".to_owned())?;
+        fs::rename(&temporary_path, &path)
+            .map_err(|_| "The runtime configuration could not be saved.".to_owned())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary_path);
+    }
+    result
+}
+
+fn remove_runtime_config_file(app_data_dir: &Path) -> Result<(), String> {
+    let path = runtime_config_path(app_data_dir);
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("The saved runtime configuration could not be removed.".to_owned()),
+    }
 }
 
 fn runtime_location(
     resource_dir: Option<&Path>,
     app_data_dir: Option<&Path>,
+    config: &UserRuntimeConfig,
 ) -> Result<RuntimeLocation, String> {
     if let Some(payload_dir) = packaged_payload_directory(resource_dir) {
         #[cfg(windows)]
         {
-            return packaged_runtime_location(&payload_dir, app_data_dir);
+            return packaged_runtime_location(&payload_dir, app_data_dir, config);
         }
         #[cfg(not(windows))]
         {
@@ -286,11 +623,19 @@ fn runtime_location(
 
     let project_root = project_root()?;
     let core_root = core_directory(&project_root)?;
-    let python = python_executable(&project_root, &core_root)?;
+    let python = config
+        .python_executable
+        .as_ref()
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(|| python_executable(&project_root, &core_root))?;
     Ok(RuntimeLocation {
+        python_path: config.python_executable.as_ref().map(|_| core_root.clone()),
         python,
         working_dir: core_root,
         packaged: false,
+        weights_roots: config.weights_roots.clone(),
+        ltx_worker_python: config.ltx_worker_python.as_ref().map(PathBuf::from),
     })
 }
 
@@ -316,6 +661,7 @@ fn runtime_source_present(resource_dir: Option<&Path>) -> bool {
 fn packaged_runtime_location(
     payload_dir: &Path,
     app_data_dir: Option<&Path>,
+    config: &UserRuntimeConfig,
 ) -> Result<RuntimeLocation, String> {
     let core_root = payload_dir.join("nirmal-core");
     if !is_core_directory(&core_root)
@@ -371,6 +717,18 @@ fn packaged_runtime_location(
     }
     verify_packaged_payload(payload_dir, lock_hash, payload_hash)?;
 
+    if let Some(python) = &config.python_executable {
+        let python = PathBuf::from(python);
+        return Ok(RuntimeLocation {
+            python,
+            working_dir: core_root.clone(),
+            packaged: true,
+            python_path: Some(core_root),
+            weights_roots: config.weights_roots.clone(),
+            ltx_worker_python: config.ltx_worker_python.as_ref().map(PathBuf::from),
+        });
+    }
+
     let runtime_root = app_data_dir.join("core-runtime").join(format!(
         "{core_version}-{}-{}",
         &lock_hash[..16],
@@ -401,6 +759,9 @@ fn packaged_runtime_location(
         python,
         working_dir: runtime_root,
         packaged: true,
+        python_path: None,
+        weights_roots: config.weights_roots.clone(),
+        ltx_worker_python: config.ltx_worker_python.as_ref().map(PathBuf::from),
     })
 }
 
@@ -1320,10 +1681,12 @@ impl Drop for WindowsJob {
 mod tests {
     use super::{
         configure_packaged_environment, health_request, is_packaged_environment_denied,
-        is_supported_python_version, packaged_core_payload_hash, packaged_core_payload_hash_for,
-        parse_ready, project_root, resolve_core_directory, run_command_with_timeout,
-        sanitized_packaged_environment, sha256_file, verify_packaged_payload, CoreRuntime,
-        PACKAGED_ENV_DENYLIST, PACKAGED_ENV_PREFIX_DENYLIST, WINDOWS_CREATE_NO_WINDOW,
+        is_supported_python_version, load_runtime_config_file, packaged_core_payload_hash,
+        packaged_core_payload_hash_for, parse_ready, project_root, remove_runtime_config_file,
+        resolve_core_directory, run_command_with_timeout, sanitized_packaged_environment,
+        sha256_file, validate_user_runtime_config, verify_packaged_payload,
+        write_runtime_config_file, CoreRuntime, UserRuntimeConfig, PACKAGED_ENV_DENYLIST,
+        PACKAGED_ENV_PREFIX_DENYLIST, WINDOWS_CREATE_NO_WINDOW,
     };
     #[cfg(windows)]
     use super::{copy_staged_core_to_build, packaged_uv_command};
@@ -1359,6 +1722,73 @@ mod tests {
         assert!(!is_supported_python_version("3.14.0\n"));
         assert!(!is_supported_python_version("3.15.0\n"));
         assert!(!is_supported_python_version("Python 3.12.10\n"));
+    }
+
+    #[test]
+    fn user_runtime_config_rejects_unc_relative_and_missing_paths() {
+        for python in [
+            r"\\server\share\python.exe".to_owned(),
+            r"relative\python.exe".to_owned(),
+            std::env::temp_dir()
+                .join("nirmal-missing-runtime-python")
+                .join("python.exe")
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            let config = UserRuntimeConfig {
+                python_executable: Some(python),
+                ..UserRuntimeConfig::default()
+            };
+            assert!(validate_user_runtime_config(&config).is_err());
+        }
+
+        for root in [
+            r"\\server\share\models".to_owned(),
+            r"relative\models".to_owned(),
+            std::env::temp_dir()
+                .join("nirmal-missing-runtime-models")
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            let config = UserRuntimeConfig {
+                weights_roots: vec![root],
+                ..UserRuntimeConfig::default()
+            };
+            assert!(validate_user_runtime_config(&config).is_err());
+        }
+    }
+
+    #[test]
+    fn user_runtime_config_saves_loads_and_resets() {
+        let stage = TestStage::new();
+        let app_data = stage.0.join("app-data");
+        let weights_root = stage.0.join("models");
+        fs::create_dir_all(&weights_root).expect("create weights root");
+        let config = UserRuntimeConfig {
+            python_executable: None,
+            weights_roots: vec![weights_root.to_string_lossy().into_owned()],
+            ltx_worker_python: None,
+        };
+
+        write_runtime_config_file(&app_data, &config).expect("write runtime configuration");
+        assert_eq!(
+            load_runtime_config_file(Some(&app_data)).expect("load runtime configuration"),
+            Some(config.clone())
+        );
+
+        let updated_config = UserRuntimeConfig::default();
+        write_runtime_config_file(&app_data, &updated_config)
+            .expect("replace runtime configuration");
+        assert_eq!(
+            load_runtime_config_file(Some(&app_data)).expect("load replaced configuration"),
+            Some(updated_config)
+        );
+
+        remove_runtime_config_file(&app_data).expect("remove runtime configuration");
+        assert_eq!(
+            load_runtime_config_file(Some(&app_data)).expect("load reset configuration"),
+            None
+        );
     }
 
     #[test]
@@ -1451,7 +1881,11 @@ mod tests {
             .collect();
         let mut setup_h = Sha256::new();
         setup_h.update(b"setup fixture\n");
-        let setup_digest: String = setup_h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let setup_digest: String = setup_h
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         expected_entries.push(("scripts/setup_core.ps1".to_owned(), setup_digest));
         expected_entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
 
