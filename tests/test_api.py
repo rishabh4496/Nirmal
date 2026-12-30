@@ -68,7 +68,7 @@ def test_health_authentication_host_and_error_envelope(api):
         "protocol_version": 1,
         "session_id": health.json()["session_id"],
         "state": "ready",
-        "core_version": "1.1.1",
+        "core_version": "1.2.0",
     }
 
     unknown = client.get("/api/v1/no-such-route", headers=auth())

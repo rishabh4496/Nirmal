@@ -1727,7 +1727,16 @@ export default function App({
                       exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
                       transition={tabSpring}
                     >
-                      <RuntimeSetupCard capabilities={capabilitiesProbe} />
+                      <RuntimeSetupCard
+                        capabilities={capabilitiesProbe}
+                        onRuntimeChanged={() => {
+                          void Promise.all([loadShellStatus(), loadCoreConnection()]).then(([nextStatus, nextConnection]) => {
+                            setStatus(nextStatus)
+                            setConnection(nextConnection)
+                            setMessage(nextConnection.statusMessage)
+                          })
+                        }}
+                      />
 
                       <section className="status-panel" aria-labelledby="status-title">
                         <div className="panel-heading">

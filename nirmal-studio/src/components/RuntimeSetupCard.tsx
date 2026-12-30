@@ -43,14 +43,40 @@ export const EMPTY_RUNTIME_CONFIG: RuntimeConfig = {
 
 const BASE_MODE_LABEL = 'Base Mode — Connect CUDA Python & Models to enable GPU processing'
 
+function normalizeRuntimeSnapshot(raw: unknown): RuntimeConfigSnapshot {
+  if (!raw || typeof raw !== 'object') return EMPTY_RUNTIME_CONFIG
+  const obj = raw as Record<string, unknown>
+  const nested = obj.config && typeof obj.config === 'object' ? (obj.config as Record<string, unknown>) : obj
+  const roots = Array.isArray(nested.weights_roots)
+    ? nested.weights_roots.filter((r): r is string => typeof r === 'string')
+    : []
+  const activeRoots = Array.isArray(obj.active_weights_roots)
+    ? obj.active_weights_roots.filter((r): r is string => typeof r === 'string')
+    : undefined
+  return {
+    python_executable: typeof nested.python_executable === 'string' ? nested.python_executable : null,
+    weights_roots: roots,
+    ltx_worker_python: typeof nested.ltx_worker_python === 'string' ? nested.ltx_worker_python : null,
+    active_python: typeof obj.active_python_executable === 'string'
+      ? obj.active_python_executable
+      : typeof obj.active_python === 'string'
+        ? obj.active_python
+        : null,
+    active_weights_roots: activeRoots,
+  }
+}
+
 export async function getRuntimeConfig(): Promise<RuntimeConfigSnapshot> {
   if (!isTauri()) throw new Error('Runtime setup is available in the Nirmal Studio desktop app.')
-  return invoke<RuntimeConfigSnapshot>('get_runtime_config')
+  const raw = await invoke<unknown>('get_runtime_config')
+  return normalizeRuntimeSnapshot(raw)
 }
 
 export async function saveRuntimeConfig(config: RuntimeConfig): Promise<SaveRuntimeConfigResponse> {
   if (!isTauri()) throw new Error('Runtime setup is available in the Nirmal Studio desktop app.')
-  return invoke<SaveRuntimeConfigResponse>('save_runtime_config', { config })
+  await invoke<unknown>('save_runtime_config', { config })
+  const refreshed = await getRuntimeConfig()
+  return { config: refreshed }
 }
 
 export async function resetRuntimeConfig(): Promise<void> {
@@ -125,9 +151,10 @@ const styles = `
 
 export interface RuntimeSetupCardProps {
   capabilities?: CapabilitiesProbe
+  onRuntimeChanged?: () => void
 }
 
-export function RuntimeSetupCard({ capabilities }: RuntimeSetupCardProps) {
+export function RuntimeSetupCard({ capabilities, onRuntimeChanged }: RuntimeSetupCardProps) {
   const desktopApp = isTauri()
   const [config, setConfig] = useState<RuntimeConfigSnapshot | null>(null)
   const [loading, setLoading] = useState(desktopApp)
@@ -190,7 +217,8 @@ export function RuntimeSetupCard({ capabilities }: RuntimeSetupCardProps) {
       }
       const response = await saveRuntimeConfig(nextConfig)
       setConfig(response.config)
-      setMessage('Setup saved. The core restart has been requested.')
+      onRuntimeChanged?.()
+      setMessage('Setup saved. Core restarted with your local GPU environment.')
       setMessageKind('info')
     } catch (error) {
       setMessage('Setup could not be saved. Check the paths and try again.')
@@ -208,6 +236,7 @@ export function RuntimeSetupCard({ capabilities }: RuntimeSetupCardProps) {
     try {
       await resetRuntimeConfig()
       setConfig(EMPTY_RUNTIME_CONFIG)
+      onRuntimeChanged?.()
       setMessage('Setup has been reset to the default configuration.')
       setMessageKind('info')
     } catch (error) {
