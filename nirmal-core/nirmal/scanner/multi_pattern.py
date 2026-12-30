@@ -958,10 +958,98 @@ class MultiPatternScanner:
                 frame_count += 1
                 if progress_callback is not None and frame_count % 24 == 0:
                     progress_callback({"stage": "scan", "completed": frame_count, "total": frame_count})
+
+        consolidated = _consolidate_shot_tracks(
+            regions,
+            frame_count=frame_count,
+            width=width,
+            height=height,
+            hard_cut_frames=tuple(hard_cuts),
+            max_gap_frames=max(24, sample_stride * 3),
+        )
         return MultiPatternScanResult(
             frame_count=frame_count,
             width=width,
             height=height,
-            regions=regions,
+            regions=consolidated,
             hard_cut_frames=tuple(hard_cuts),
         )
+
+
+def _consolidate_shot_tracks(
+    regions: dict[int, tuple[Detection, ...]],
+    *,
+    frame_count: int,
+    width: int,
+    height: int,
+    hard_cut_frames: tuple[int, ...],
+    max_gap_frames: int = 24,
+) -> dict[int, tuple[Detection, ...]]:
+    """Prune transient far-from-subject false positives and bridge short within-shot gaps."""
+    if frame_count <= 0:
+        return regions
+    boundaries = sorted({0, *(c for c in hard_cut_frames if 0 < c < frame_count), frame_count})
+    out: dict[int, list[Detection]] = {fi: [] for fi in range(frame_count)}
+
+    for s_start, s_end in zip(boundaries[:-1], boundaries[1:]):
+        shot_frames = range(s_start, s_end)
+        # Estimate shot-level face anchor if face_mosaic appears in >= 25% of the shot
+        face_centers: list[float] = []
+        face_widths: list[float] = []
+        for fi in shot_frames:
+            for d in regions.get(fi, ()):
+                if d.kind == "face_mosaic":
+                    face_centers.append(0.5 * (d.box.x0 + d.box.x1))
+                    face_widths.append(d.box.x1 - d.box.x0)
+        has_face_anchor = len(face_centers) >= max(2, int(0.25 * (s_end - s_start)))
+        anchor_cx = float(np.median(face_centers)) if has_face_anchor else None
+        anchor_fw = float(np.median(face_widths)) if has_face_anchor else None
+
+        # Step 1: filter isolated outlier detections far outside the subject column
+        shot_by_kind: dict[str, dict[int, list[Detection]]] = {}
+        for fi in shot_frames:
+            for d in regions.get(fi, ()):
+                if has_face_anchor and anchor_cx is not None and anchor_fw is not None:
+                    dcx = 0.5 * (d.box.x0 + d.box.x1)
+                    max_dist = max(220.0, anchor_fw * 1.35)
+                    if d.kind in ("localized_blur", "mosaic_ltx", "face_mosaic") and abs(dcx - anchor_cx) > max_dist:
+                        continue
+                shot_by_kind.setdefault(d.kind, {}).setdefault(fi, []).append(d)
+
+        # Step 2: bridge short detection dropouts within the same shot by linear interpolation
+        for kind, by_frame in shot_by_kind.items():
+            # Keep strongest/union box per frame for gap bridging
+            present = sorted(by_frame.keys())
+            if not present:
+                continue
+            for fi in present:
+                out[fi].extend(by_frame[fi])
+            for left_f, right_f in zip(present[:-1], present[1:]):
+                gap = right_f - left_f - 1
+                if gap <= 0 or gap > max_gap_frames:
+                    continue
+                lb = _union_box([d.box for d in by_frame[left_f]])
+                rb = _union_box([d.box for d in by_frame[right_f]])
+                lscore = max(d.score for d in by_frame[left_f])
+                rscore = max(d.score for d in by_frame[right_f])
+                for step_i in range(1, gap + 1):
+                    t = step_i / float(gap + 1)
+                    interp_box = Box(
+                        lb.x0 * (1.0 - t) + rb.x0 * t,
+                        lb.y0 * (1.0 - t) + rb.y0 * t,
+                        lb.x1 * (1.0 - t) + rb.x1 * t,
+                        lb.y1 * (1.0 - t) + rb.y1 * t,
+                    ).clamped(width, height)
+                    interp_score = float(np.clip((lscore * (1.0 - t) + rscore * t) * 0.9, 0.0, 1.0))
+                    out[left_f + step_i].append(Detection(left_f + step_i, kind, interp_score, interp_box))
+
+    return {fi: tuple(dets) for fi, dets in out.items() if dets}
+
+
+def _union_box(boxes: Sequence[Box]) -> Box:
+    return Box(
+        min(b.x0 for b in boxes),
+        min(b.y0 for b in boxes),
+        max(b.x1 for b in boxes),
+        max(b.y1 for b in boxes),
+    )

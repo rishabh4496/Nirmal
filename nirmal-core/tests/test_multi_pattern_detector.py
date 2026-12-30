@@ -206,3 +206,31 @@ def test_detect_subject_torso_blur_recovers_torso_blur_below_face() -> None:
 
     assert candidates
     assert max(_overlap(c.box, torso) for c in candidates) >= 0.65
+
+
+def test_consolidate_shot_tracks_bridges_short_gaps_and_prunes_far_outliers_without_crossing_cuts() -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    regions = {
+        0: (Detection(0, "face_mosaic", 0.9, Box(500, 60, 660, 220)),),
+        1: (Detection(1, "face_mosaic", 0.9, Box(504, 60, 664, 220)), Detection(1, "localized_blur", 0.3, Box(20, 400, 120, 560))),
+        # Frames 2..4 missing face_mosaic inside shot 0 -> should interpolate
+        5: (Detection(5, "face_mosaic", 0.9, Box(520, 60, 680, 220)),),
+        # Hard cut at frame 6 -> gap 5..8 must NOT bridge across cut!
+        8: (Detection(8, "face_mosaic", 0.9, Box(420, 80, 580, 240)),),
+    }
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=10,
+        width=1280,
+        height=720,
+        hard_cut_frames=(6,),
+        max_gap_frames=8,
+    )
+    # Gap 2,3,4 bridged smoothly inside shot 0
+    for fi in (2, 3, 4):
+        assert any(d.kind == "face_mosaic" for d in consolidated[fi])
+    # Far outlier at x=20..120 pruned
+    assert not any(d.kind == "localized_blur" for d in consolidated[1])
+    # Hard cut respected: frames 6 and 7 NOT bridged from shot 0
+    assert 6 not in consolidated and 7 not in consolidated
