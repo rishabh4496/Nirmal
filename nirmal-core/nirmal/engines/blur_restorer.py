@@ -471,6 +471,14 @@ class BlurRestorerClient:
             previous_output = output
         return outputs
 
+    def __enter__(self) -> BlurRestorerClient:
+        if getattr(self, "_descriptor", None) is None:
+            raise RuntimeError("BlurRestorerClient is closed")
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        self.close()
+
     def close(self) -> None:
         """Drop model references and release cached CUDA allocations."""
         if getattr(self, "_descriptor", None) is None:

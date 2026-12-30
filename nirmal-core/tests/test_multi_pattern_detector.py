@@ -191,3 +191,18 @@ def test_grouping_keeps_all_positive_kinds_as_separate_spans() -> None:
 
     assert len(spans) == 4
     assert {span.kind for span in spans} == {item.kind for item in detections}
+
+
+def test_detect_subject_torso_blur_recovers_torso_blur_below_face() -> None:
+    from nirmal.scanner.multi_pattern import detect_subject_torso_blur
+
+    image = _texture(512, 512, seed=123)
+    face_box = Box(200.0, 40.0, 312.0, 152.0)
+    torso = (185, 165, 325, 360)
+    blurred = gaussian_filter(image[torso[1]:torso[3], torso[0]:torso[2]].astype(np.float32), sigma=(14, 14, 0))
+    image[torso[1]:torso[3], torso[0]:torso[2]] = np.asarray(blurred, dtype=np.uint8)
+
+    candidates = detect_subject_torso_blur(image, [face_box])
+
+    assert candidates
+    assert max(_overlap(c.box, torso) for c in candidates) >= 0.65

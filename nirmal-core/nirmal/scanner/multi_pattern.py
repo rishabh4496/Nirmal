@@ -258,6 +258,8 @@ def detect_mosaic_blocks(
             # tiny face mosaic with only one or two internal edges per axis.
             grid_score = np.maximum(x_support, y_support)
             mask = grid_score >= 0.78
+            if not mask.any():
+                continue
             if _ndi is not None:
                 mask = _ndi.binary_closing(mask, structure=np.ones((3, 3), dtype=bool))
             for x0, y0, x1, y1, fill in _component_boxes(mask):
@@ -335,8 +337,10 @@ def detect_localized_blur(
     lap_norm = np.median(np.stack([value / lap_reference for value in lap_scales]), axis=0)
     detail = np.sqrt(np.maximum(0.0, grad_norm * lap_norm))
     frame_median = float(np.median(detail))
-    local_context = _uniform(detail, max(31, (min(height, width) // 12) | 1))
-    low_detail = (detail < max(0.035, frame_median * 0.38)) & (detail < np.maximum(frame_median * 0.50, local_context * 0.50))
+    local_context = _uniform(detail, max(31, (min(height, width) // 10) | 1))
+    global_low = (detail < max(0.035, frame_median * 0.42)) & (detail < np.maximum(frame_median * 0.52, local_context * 0.55))
+    local_low = (detail < local_context * 0.52) & (local_context >= max(0.15, frame_median * 0.85)) & (detail < max(0.65, frame_median * 0.72))
+    low_detail = global_low | local_low
 
     excluded = np.zeros((height, width), dtype=bool)
     for box in exclude_boxes:
@@ -354,9 +358,9 @@ def detect_localized_blur(
     candidates: list[BlurCandidate] = []
     for x0, y0, x1, y1, fill in _component_boxes(low_detail):
         box_area = (x1 - x0) * (y1 - y0)
-        if box_area < minimum_area or fill < 0.58:
+        if box_area < minimum_area or fill < 0.48:
             continue
-        pad = max(8, int(min(24, min(x1 - x0, y1 - y0) * 0.08)))
+        pad = max(8, int(min(28, min(x1 - x0, y1 - y0) * 0.10)))
         ox0, oy0 = max(0, x0 - pad), max(0, y0 - pad)
         ox1, oy1 = min(width, x1 + pad), min(height, y1 + pad)
         outer_values = detail[oy0:oy1, ox0:ox1]
@@ -370,7 +374,7 @@ def detect_localized_blur(
         else:
             outside_energy = 0.0
         inside_energy = float(np.median(inside))
-        if outside_energy < max(frame_median * 0.62, inside_energy * 1.75):
+        if outside_energy < max(frame_median * 0.55, inside_energy * 1.55):
             continue
 
         # A censor blur usually has at least two sides where sharp context meets
@@ -386,11 +390,11 @@ def detect_localized_blur(
         ):
             if side.size:
                 side_contrasts.append(float(np.median(side)))
-        strong_sides = sum(value >= max(inside_energy * 1.55, frame_median * 0.32) for value in side_contrasts)
+        strong_sides = sum(value >= max(inside_energy * 1.45, frame_median * 0.30) for value in side_contrasts)
         if strong_sides < 2:
             continue
 
-        confidence = float(np.clip((outside_energy / max(inside_energy, 0.015) - 1.35) / 3.0, 0.0, 1.0))
+        confidence = float(np.clip((outside_energy / max(inside_energy, 0.015) - 1.30) / 3.0, 0.0, 1.0))
         candidates.append(BlurCandidate(Box(float(x0), float(y0), float(x1), float(y1)), confidence))
 
     # Overlapping components can result from the several analysis scales.
@@ -444,13 +448,19 @@ class YuNetFaceRouter:
     @staticmethod
     def _default_model_path() -> Path:
         filename = "face_detection_yunet_2023mar.onnx"
-        local = Path(__file__).resolve().parents[2] / "models" / "restoration" / filename
-        if local.is_file():
-            return local
         configured = os.environ.get("NIRMAL_YUNET_MODEL")
         if configured:
             return Path(configured)
-        return Path(r"F:\Nirmal\nirmal-core\models\restoration") / filename
+        models_root = Path(__file__).resolve().parents[2] / "models" / "restoration"
+        for candidate in (
+            models_root / "specialists" / filename,
+            models_root / filename,
+            Path(r"F:\Nirmal\nirmal-core\models\restoration\specialists") / filename,
+            Path(r"F:\Nirmal\nirmal-core\models\restoration") / filename,
+        ):
+            if candidate.is_file():
+                return candidate
+        return models_root / "specialists" / filename
 
     @property
     def available(self) -> bool:
@@ -588,6 +598,117 @@ class YuNetFaceRouter:
         return tuple(proposals)
 
 
+def detect_subject_torso_blur(
+    image_rgb: Any,
+    face_boxes: Sequence[Box],
+    *,
+    exclude_boxes: Sequence[Box] = (),
+    min_area_percent: float = 0.40,
+) -> list[BlurCandidate]:
+    """Detect localized soft blur in the anatomical torso zone below a detected face.
+
+    In shallow-depth-of-field / bokeh scenes, global contrast thresholds miss
+    torso censor blur because the background is also soft. Checking the torso
+    band directly below a detected face against its sharp collar, shoulder,
+    hair, and arm edges recovers torso blur while ignoring outer bokeh.
+    """
+    if not face_boxes:
+        return []
+    image = _rgb_array(image_rgb)
+    gray = _gray(image)
+    height, width = gray.shape
+    lap = np.abs(
+        4.0 * gray
+        - np.roll(gray, 1, axis=0)
+        - np.roll(gray, -1, axis=0)
+        - np.roll(gray, 1, axis=1)
+        - np.roll(gray, -1, axis=1)
+    )
+    lap[0, :] = lap[-1, :] = 0.0
+    lap[:, 0] = lap[:, -1] = 0.0
+    lap_rms = np.sqrt(np.maximum(0.0, _uniform(lap * lap, 15)))
+
+    excluded = np.zeros((height, width), dtype=bool)
+    for box in (*face_boxes, *exclude_boxes):
+        try:
+            clipped = box.clamped(width, height)
+        except ValueError:
+            continue
+        x0, y0, x1, y1 = map(int, (clipped.x0, clipped.y0, clipped.x1, clipped.y1))
+        excluded[y0:y1, x0:x1] = True
+
+    min_area = width * height * min_area_percent / 100.0
+    results: list[BlurCandidate] = []
+    for face in face_boxes:
+        try:
+            f = face.clamped(width, height)
+        except ValueError:
+            continue
+        fw = f.x1 - f.x0
+        fh = f.y1 - f.y0
+        if fw < 24 or fh < 24:
+            continue
+        cx = 0.5 * (f.x0 + f.x1)
+        sy0 = min(height - 1, int(round(f.y1 + fh * 0.05)))
+        sy1 = min(height, int(round(f.y1 + fh * 2.85)))
+        sx0 = max(0, int(round(cx - fw * 1.15)))
+        sx1 = min(width, int(round(cx + fw * 1.15)))
+        if sy1 - sy0 < 32 or sx1 - sx0 < 32:
+            continue
+
+        # Reference sharpness from sharp collar/hair/shoulders/arms surrounding the torso
+        ref_x0 = max(0, int(round(cx - fw * 1.65)))
+        ref_x1 = min(width, int(round(cx + fw * 1.65)))
+        ref_y0 = max(0, int(round(f.y0)))
+        ref_y1 = sy1
+        ref_patch = lap_rms[ref_y0:ref_y1, ref_x0:ref_x1]
+        ref_valid = ~excluded[ref_y0:ref_y1, ref_x0:ref_x1]
+        if not np.any(ref_valid):
+            continue
+        sharp_ref = float(np.percentile(ref_patch[ref_valid], 82))
+        if sharp_ref < 3.0:
+            continue
+
+        sub_lap = lap_rms[sy0:sy1, sx0:sx1]
+        sub_excl = excluded[sy0:sy1, sx0:sx1]
+        low = (sub_lap < sharp_ref * 0.48) & (~sub_excl)
+        if _ndi is not None:
+            low = _ndi.binary_opening(low, structure=np.ones((5, 5), dtype=bool))
+            low = _ndi.binary_closing(low, structure=np.ones((15, 15), dtype=bool))
+        for bx0, by0, bx1, by1, fill in _component_boxes(low):
+            area = (bx1 - bx0) * (by1 - by0)
+            if area < min_area or fill < 0.42:
+                continue
+            gx0, gy0, gx1, gy1 = sx0 + bx0, sy0 + by0, sx0 + bx1, sy0 + by1
+            inside_med = float(np.median(lap_rms[gy0:gy1, gx0:gx1]))
+            # Verify the candidate is centered under the face (not an unrelated corner)
+            bcx = 0.5 * (gx0 + gx1)
+            if abs(bcx - cx) > fw * 0.90:
+                continue
+            ratio = sharp_ref / max(inside_med, 0.25)
+            if ratio < 1.95:
+                continue
+            conf = float(np.clip((ratio - 1.65) / 3.5, 0.25, 1.0))
+            results.append(BlurCandidate(Box(float(gx0), float(gy0), float(gx1), float(gy1)), conf))
+    deduped: list[BlurCandidate] = []
+    for item in sorted(results, key=lambda c: (-c.confidence, -c.box.area)):
+        if any(_box_iou(item.box, prior.box) >= 0.45 for prior in deduped):
+            continue
+        deduped.append(item)
+    return deduped
+
+
+@dataclass(frozen=True, slots=True)
+class MultiPatternScanResult:
+    """Video-level scan output compatible with MultiSpecialistOrchestrator."""
+
+    frame_count: int
+    width: int
+    height: int
+    regions: dict[int, tuple[Detection, ...]]
+    hard_cut_frames: tuple[int, ...] = ()
+
+
 @dataclass(slots=True)
 class _Track:
     kind: str
@@ -711,13 +832,136 @@ class MultiPatternScanner:
             min_area_percent=self.blur_min_area_percent,
         )
         for candidate in blur_candidates:
+            # Suppress weak outer-border bokeh false positives when a subject face is present.
+            if face_boxes and candidate.confidence < 0.40:
+                touches_edge = (
+                    candidate.box.x0 <= 12
+                    or candidate.box.x1 >= width - 12
+                    or candidate.box.y0 <= 12
+                )
+                if touches_edge:
+                    continue
             combined.append(Detection(frame_index, "localized_blur", candidate.confidence, candidate.box))
 
-        # Keep the strongest evidence for near-identical boxes of one semantic
-        # kind; distinct classes intentionally remain distinct for grouping.
-        deduped: list[Detection] = []
-        for item in sorted(combined, key=lambda value: (-value.score, value.kind, value.box.area)):
-            if any(prior.kind == item.kind and _box_iou(prior.box, item.box) >= 0.70 for prior in deduped):
-                continue
-            deduped.append(item)
-        return self._temporal_smooth(deduped, frame_index, width, height)
+        detected_face_boxes = [item.box for item in combined if item.kind == "face_mosaic"]
+        detected_body_boxes = [item.box for item in combined if item.kind == "mosaic_ltx"]
+        torso_blurs = detect_subject_torso_blur(
+            image,
+            detected_face_boxes,
+            exclude_boxes=tuple(detected_body_boxes),
+        )
+        for candidate in torso_blurs:
+            combined.append(Detection(frame_index, "localized_blur", candidate.confidence, candidate.box))
+
+        # Consolidate overlapping/contained same-kind proposals (for example,
+        # multi-period lattice fragments across a single face or body mosaic)
+        # into one unified box per connected region while keeping distinct
+        # semantic classes completely separate.
+        consolidated: list[Detection] = []
+        by_kind: dict[str, list[Detection]] = {}
+        for item in combined:
+            by_kind.setdefault(item.kind, []).append(item)
+        for kind, items in by_kind.items():
+            gap = 16.0 if kind == "face_mosaic" else 12.0
+            clusters: list[list[Detection]] = []
+            for item in sorted(items, key=lambda value: (-value.score, -value.box.area)):
+                matched_indices: list[int] = []
+                for idx, cluster in enumerate(clusters):
+                    for member in cluster:
+                        near = (
+                            item.box.x0 <= member.box.x1 + gap
+                            and member.box.x0 <= item.box.x1 + gap
+                            and item.box.y0 <= member.box.y1 + gap
+                            and member.box.y0 <= item.box.y1 + gap
+                        )
+                        if near or _overlap_fraction(item.box, member.box) >= 0.20 or _box_iou(item.box, member.box) >= 0.12:
+                            matched_indices.append(idx)
+                            break
+                if not matched_indices:
+                    clusters.append([item])
+                else:
+                    primary = matched_indices[0]
+                    clusters[primary].append(item)
+                    for extra in reversed(matched_indices[1:]):
+                        clusters[primary].extend(clusters.pop(extra))
+            for cluster in clusters:
+                ux0 = min(member.box.x0 for member in cluster)
+                uy0 = min(member.box.y0 for member in cluster)
+                ux1 = max(member.box.x1 for member in cluster)
+                uy1 = max(member.box.y1 for member in cluster)
+                best_score = max(member.score for member in cluster)
+                consolidated.append(
+                    Detection(frame_index, kind, best_score, Box(ux0, uy0, ux1, uy1).clamped(width, height))
+                )
+        return self._temporal_smooth(consolidated, frame_index, width, height)
+
+    def reset_tracks(self) -> None:
+        """Clear temporal hysteresis tracks (for example, at a hard shot cut)."""
+        self._tracks.clear()
+        self._last_frame = None
+
+    def scan_video(
+        self,
+        video_path: str | Path,
+        *,
+        threshold: float = 0.35,
+        sample_stride: int = 1,
+        hard_cut_mad_threshold: float = 26.0,
+        cancel_check: Any | None = None,
+        progress_callback: Any | None = None,
+    ) -> MultiPatternScanResult:
+        """Scan a video file frame-by-frame with hard-cut detection and per-shot tracking."""
+        import av
+
+        if sample_stride < 1:
+            raise ValueError("sample_stride must be >= 1")
+        path = Path(video_path)
+        self.reset_tracks()
+        regions: dict[int, tuple[Detection, ...]] = {}
+        hard_cuts: list[int] = []
+        width = height = 0
+        frame_count = 0
+        prev_thumb: np.ndarray | None = None
+        last_dets: tuple[Detection, ...] = ()
+
+        with av.open(str(path), mode="r") as container:
+            stream = next((s for s in container.streams if s.type == "video"), None)
+            if stream is None:
+                raise ValueError(f"No video stream in {path}")
+            for idx, frame in enumerate(container.decode(streams=stream.index)):
+                if cancel_check is not None and cancel_check():
+                    raise RuntimeError("MultiPatternScanner cancelled during scan_video")
+                rgb = frame.to_ndarray(format="rgb24")
+                if frame_count == 0:
+                    height, width = rgb.shape[:2]
+                thumb = _gray(rgb[::8, ::8].astype(np.float32))
+                is_cut = False
+                if prev_thumb is not None:
+                    mad = float(np.mean(np.abs(thumb - prev_thumb)))
+                    if mad >= hard_cut_mad_threshold:
+                        is_cut = True
+                        hard_cuts.append(idx)
+                        self.reset_tracks()
+                        last_dets = ()
+                prev_thumb = thumb
+
+                if idx % sample_stride == 0 or is_cut:
+                    dets = self.detect(idx, rgb, threshold=threshold)
+                    last_dets = dets
+                else:
+                    dets = tuple(
+                        Detection(idx, d.kind, d.score, d.box)
+                        for d in last_dets
+                    )
+                if dets:
+                    regions[idx] = dets
+                frame_count += 1
+                if progress_callback is not None and frame_count % 24 == 0:
+                    progress_callback({"stage": "scan", "completed": frame_count, "total": frame_count})
+        return MultiPatternScanResult(
+            frame_count=frame_count,
+            width=width,
+            height=height,
+            regions=regions,
+            hard_cut_frames=tuple(hard_cuts),
+        )

@@ -326,3 +326,98 @@ def test_union_mask_clips_feathered_roi_to_source_geometry() -> None:
         {"face_mosaic": (RegionPlan("face_mosaic", (6, 1, 8, 4)),)},
     )
     assert grouped[:, 6:].any()
+
+
+class _FakeUnifiedLtxClient:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def restore(
+        self,
+        crops,
+        *,
+        crops_shape=None,
+        crops_dtype="uint8",
+        input_color_order="RGB",
+        lead=None,
+        lead_shape=None,
+        lead_dtype=None,
+        lead_color_order=None,
+        output_color_order="RGB",
+        strength=1.05,
+    ):
+        self.calls.append(
+            {
+                "shape": tuple(crops.shape),
+                "has_lead": lead is not None,
+                "lead_shape": tuple(lead.shape) if lead is not None else None,
+                "strength": strength,
+            }
+        )
+        return np.full_like(crops, 180)
+
+
+def test_unified_ltx_subject_windows_respect_hard_cuts_lead_and_playable_h264(tmp_path: Path) -> None:
+    source = tmp_path / "source-ltx.mp4"
+    _make_clip(source, frame_count=16, with_audio=True)
+    plans = _plans(
+        16,
+        {
+            i: (
+                RegionPlan("face_mosaic", (16, 4, 36, 20)),
+                RegionPlan("localized_blur", (14, 20, 42, 40)),
+            )
+            for i in range(16)
+        },
+    )
+    client = _FakeUnifiedLtxClient()
+    cfg = MultiSpecialistConfig(
+        body_mosaic_model="kiyo-ltx-v1.2",
+        unified_ltx_subject=True,
+        ltx_window_frames=10,
+        ltx_overlap_frames=2,
+        ltx_crop_margin_px=8,
+        ltx_feather_px=4,
+        output_encoding="playable_h264",
+    )
+    output = tmp_path / "restored-ltx.mp4"
+    report = MultiSpecialistOrchestrator(
+        cfg,
+        body_restorer=client,
+        memory_cleanup_hook=lambda: None,
+    ).run(source, output, regions=plans, hard_cut_frames=(12,))
+
+    # Shot 0 (0..11, 12 frames) -> window 1 (0..9, no lead) + window 2 (8..11, with 2-frame lead)
+    # Shot 1 (12..15, 4 frames) -> window 3 (12..15, NO lead across hard cut!)
+    assert len(client.calls) == 3
+    assert client.calls[0]["has_lead"] is False
+    assert client.calls[1]["has_lead"] is True
+    assert client.calls[1]["lead_shape"][0] == 2
+    assert client.calls[2]["has_lead"] is False
+    # All crops are 32px-aligned spatially
+    for call in client.calls:
+        _, ch, cw, _ = call["shape"]
+        assert ch % 32 == 0 and cw % 32 == 0
+
+    assert report.frame_count == 16
+    assert report.audio_packet_digest_equal is True
+    assert report.color_metadata_preserved is True
+    assert report.frame_pts_preserved is True
+    proof = json.loads(Path(report.sidecar_path or "").read_text(encoding="utf-8"))
+    assert "face_mosaic" in proof["regions"]
+    assert "torso_blur" in proof["regions"]
+    assert proof["expected_color"] == "bt601"
+    assert proof["regions"]["face_mosaic"]["kind"] == "mosaic"
+    assert proof["regions"]["torso_blur"]["kind"] == "blur"
+    assert len(proof["regions"]["face_mosaic"]["per_frame"]) == 16
+    assert len(proof["regions"]["torso_blur"]["per_frame"]) == 16
+    assert all(b is not None for b in proof["regions"]["face_mosaic"]["per_frame"])
+    assert all(b is not None for b in proof["regions"]["torso_blur"]["per_frame"])
+    # Verify proof_real sidecar discovery & normalize_regions accept our emitted sidecar directly!
+    from scripts.proof.detectors import normalize_regions
+    from scripts.proof.proof_real import resolve_sidecar
+
+    assert resolve_sidecar(output, None) == Path(report.sidecar_path or "")
+    norm = normalize_regions(proof["regions"])
+    assert norm["face_mosaic"]["kind"] == "mosaic"
+    assert norm["torso_blur"]["kind"] == "blur"

@@ -244,5 +244,3 @@ def test_real_spandrel_face_checkpoint_smoke_when_present() -> None:
         assert restored.shape == source.shape
         assert restored.dtype == np.uint8
         assert np.isfinite(restored).all()
-
-\n

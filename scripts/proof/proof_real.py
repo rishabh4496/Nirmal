@@ -506,8 +506,13 @@ def _fidelity_check(fid: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, A
 def resolve_sidecar(restored: Path, explicit: Path | None) -> Path | None:
     if explicit is not None:
         return Path(explicit)
-    candidate = restored.with_name(restored.stem + SIDECAR_SUFFIX)
-    return candidate if candidate.exists() else None
+    for candidate in (
+        restored.with_name(restored.stem + SIDECAR_SUFFIX),
+        restored.with_name(restored.name + SIDECAR_SUFFIX),
+    ):
+        if candidate.exists():
+            return candidate
+    return None
 
 
 def _frame_stream(path: Path) -> Iterator[np.ndarray]:
@@ -534,7 +539,13 @@ def evaluate(
     raw_regions: dict[str, Any] = data.get("regions", {}) or {}
     regions = normalize_regions(raw_regions)
     expected_color = data.get("expected_color")
-    expected_frames = data.get("frames")
+    raw_frames = data.get("frames")
+    if isinstance(raw_frames, int) and not isinstance(raw_frames, bool):
+        expected_frames = raw_frames
+    elif isinstance(data.get("frame_count"), int) and not isinstance(data.get("frame_count"), bool):
+        expected_frames = data["frame_count"]
+    else:
+        expected_frames = None
 
     media = media_contract(source, restored, expected_frames=expected_frames, expected_color=expected_color)
     pixels = evaluate_pixels(_frame_stream(source), _frame_stream(restored), regions, sample_stride=sample_stride)

@@ -29,7 +29,7 @@ class FaceRestoreConfig:
     backend: BackendName = "auto"
     fidelity_weight: float = 0.45
     pre_antialias_sigma: float | None = None
-    context_expand: float = 1.65
+    context_expand: float = 1.35
     temporal_blend_alpha: float = 0.35
     color_match_border: bool = True
     device: str = "cuda"
@@ -348,22 +348,38 @@ class FaceRestorerClient:
         )
 
     @staticmethod
-    def _gaussian_blur_region(region: np.ndarray, sigma: float) -> np.ndarray:
-        radius = max(1, int(math.ceil(3.0 * sigma)))
-        positions = np.arange(-radius, radius + 1, dtype=np.float32)
-        kernel = np.exp(-(positions * positions) / (2.0 * sigma * sigma))
-        kernel /= kernel.sum()
+    def _gaussian_blur_region(
+        region: np.ndarray,
+        sigma: float | tuple[float, float],
+    ) -> np.ndarray:
+        if isinstance(sigma, tuple):
+            sigma_x, sigma_y = float(sigma[0]), float(sigma[1])
+        else:
+            sigma_x = sigma_y = float(sigma)
         result = np.asarray(region, dtype=np.float32)
         mode = "reflect" if result.shape[0] > 1 and result.shape[1] > 1 else "edge"
-        padded_y = np.pad(result, ((radius, radius), (0, 0), (0, 0)), mode=mode)
-        filtered_y = np.zeros_like(result)
-        for offset, weight in enumerate(kernel):
-            filtered_y += padded_y[offset : offset + result.shape[0]] * weight
-        padded_x = np.pad(filtered_y, ((0, 0), (radius, radius), (0, 0)), mode=mode)
-        filtered_x = np.zeros_like(result)
-        for offset, weight in enumerate(kernel):
-            filtered_x += padded_x[:, offset : offset + result.shape[1]] * weight
-        return filtered_x
+        if sigma_y > 0.0:
+            ry = max(1, int(math.ceil(3.0 * sigma_y)))
+            py = np.arange(-ry, ry + 1, dtype=np.float32)
+            ky = np.exp(-(py * py) / (2.0 * sigma_y * sigma_y))
+            ky /= ky.sum()
+            padded_y = np.pad(result, ((ry, ry), (0, 0), (0, 0)), mode=mode)
+            filtered_y = np.zeros_like(result)
+            for offset, weight in enumerate(ky):
+                filtered_y += padded_y[offset : offset + result.shape[0]] * weight
+        else:
+            filtered_y = result
+        if sigma_x > 0.0:
+            rx = max(1, int(math.ceil(3.0 * sigma_x)))
+            px = np.arange(-rx, rx + 1, dtype=np.float32)
+            kx = np.exp(-(px * px) / (2.0 * sigma_x * sigma_x))
+            kx /= kx.sum()
+            padded_x = np.pad(filtered_y, ((0, 0), (rx, rx), (0, 0)), mode=mode)
+            filtered_x = np.zeros_like(filtered_y)
+            for offset, weight in enumerate(kx):
+                filtered_x += padded_x[:, offset : offset + filtered_y.shape[1]] * weight
+            return filtered_x
+        return filtered_y
 
     @classmethod
     def _antialias_mosaic(
@@ -372,6 +388,8 @@ class FaceRestorerClient:
         mosaic_box: tuple[int, int, int, int],
         block_size: tuple[int, int] | None,
         configured_sigma: float | None,
+        *,
+        crop_scale: float = 1.0,
     ) -> np.ndarray:
         result = np.asarray(crop_rgb, dtype=np.float32).copy()
         x1, y1, x2, y2 = mosaic_box
@@ -380,12 +398,15 @@ class FaceRestorerClient:
         if x2 <= x1 or y2 <= y1:
             return result
         if configured_sigma is not None:
-            sigma = configured_sigma
+            sigma: float | tuple[float, float] = configured_sigma
         elif block_size is None:
             sigma = 2.0
         else:
             block_width, block_height = (max(1, int(value)) for value in block_size)
-            sigma = float(np.clip(0.055 * math.sqrt(block_width * block_height), 1.5, 2.5))
+            scale = max(0.25, float(crop_scale))
+            sigma_x = float(np.clip(0.32 * block_width * scale, 1.5, 9.0))
+            sigma_y = float(np.clip(0.32 * block_height * scale, 1.5, 9.0))
+            sigma = (sigma_x, sigma_y)
         result[y1:y2, x1:x2] = cls._gaussian_blur_region(result[y1:y2, x1:x2], sigma)
         return result
 
@@ -438,7 +459,8 @@ class FaceRestorerClient:
         actual_std = actual.std(axis=0)
         target_std = target.std(axis=0)
         safe_std = np.maximum(actual_std, 1.0)
-        matched = (restored - actual_mean) * (target_std / safe_std) + target_mean
+        gain = np.clip(target_std / safe_std, 0.70, 1.40)
+        matched = (restored - actual_mean) * gain + target_mean
         constant_channels = actual_std < 1.0
         if np.any(constant_channels):
             matched[..., constant_channels] = restored[..., constant_channels] + (
@@ -457,7 +479,13 @@ class FaceRestorerClient:
             device=self.config.device,
             dtype=torch.float32,
         )
+        # Official CodeFormer and GFPGAN checkpoints are trained on [-1, 1] RGB inputs
+        # and produce [-1, 1] outputs. Only normalize real Spandrel models (fake test
+        # stubs operating in [0, 1] remain compatible when _descriptor is None).
+        uses_signed_range = self._descriptor is not None and self._backend in {"codeformer", "gfpgan"}
         tensor = tensor / 255.0
+        if uses_signed_range:
+            tensor = tensor * 2.0 - 1.0
         with torch.inference_mode():
             output = self._model(tensor, **self._model_kwargs)
         if isinstance(output, (tuple, list)):
@@ -469,11 +497,13 @@ class FaceRestorerClient:
             raise ValueError(f"The face model returned shape {shape}; expected (1, 3, 512, 512).")
         if not bool(torch.isfinite(output).all()):
             raise ValueError("The face model returned NaN or Inf values.")
+        out_cpu = output[0].detach().to(device="cpu", dtype=torch.float32)
+        if uses_signed_range:
+            out_cpu = (out_cpu.clamp(-1.0, 1.0) + 1.0) * 0.5
+        else:
+            out_cpu = out_cpu.clamp(0.0, 1.0)
         return (
-            output[0]
-            .detach()
-            .to(device="cpu", dtype=torch.float32)
-            .clamp(0.0, 1.0)
+            out_cpu
             .mul(255.0)
             .permute(1, 2, 0)
             .numpy()
@@ -532,6 +562,7 @@ class FaceRestorerClient:
                     mosaic_rect,
                     block_size,
                     self.config.pre_antialias_sigma,
+                    crop_scale=512.0 / max(1, crop.shape[0]),
                 )
                 restored = self._run_model(antialiased)
                 if self.config.color_match_border:
@@ -547,7 +578,35 @@ class FaceRestorerClient:
                 previous_input = model_crop
                 previous_restored = restored
                 native_restored = self._resize_rgb(restored, crop.shape[0], crop.shape[1])
-                mask = self._feather_mask(crop.shape[:2])
+                # Composite tightly inside the detected mosaic box (plus a soft feather
+                # margin) so surrounding hair, shoulders, and background stay 100% untouched.
+                bx1, by1, bx2, by2 = bounds
+                fx1, fy1, fx2, fy2 = face_box
+                pad_x = max(6, int(round((fx2 - fx1) * 0.12)))
+                pad_y = max(6, int(round((fy2 - fy1) * 0.12)))
+                local_x1 = max(0, (fx1 - bx1) - pad_x)
+                local_y1 = max(0, (fy1 - by1) - pad_y)
+                local_x2 = min(crop.shape[1], (fx2 - bx1) + pad_x)
+                local_y2 = min(crop.shape[0], (fy2 - by1) + pad_y)
+                mask = np.zeros(crop.shape[:2], dtype=np.float32)
+                if local_x2 > local_x1 and local_y2 > local_y1:
+                    sub_h = local_y2 - local_y1
+                    sub_w = local_x2 - local_x1
+                    feath_x = max(2, int(round(sub_w * 0.14)))
+                    feath_y = max(2, int(round(sub_h * 0.14)))
+                    yy = np.arange(sub_h, dtype=np.float32)
+                    xx = np.arange(sub_w, dtype=np.float32)
+                    wy = np.minimum(
+                        np.clip(yy / feath_y, 0.0, 1.0),
+                        np.clip((sub_h - 1 - yy) / feath_y, 0.0, 1.0),
+                    )
+                    wx = np.minimum(
+                        np.clip(xx / feath_x, 0.0, 1.0),
+                        np.clip((sub_w - 1 - xx) / feath_x, 0.0, 1.0),
+                    )
+                    wy = 0.5 - 0.5 * np.cos(np.pi * wy)
+                    wx = 0.5 - 0.5 * np.cos(np.pi * wx)
+                    mask[local_y1:local_y2, local_x1:local_x2] = wy[:, None] * wx[None, :]
                 restored_frames.append(self._composite_crop(frame, native_restored, mask, bounds))
         return restored_frames
 
@@ -687,5 +746,3 @@ class FaceRestorerClient:
             gc.collect()
             if torch is not None and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-
-\n
