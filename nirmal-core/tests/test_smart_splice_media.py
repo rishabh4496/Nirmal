@@ -259,5 +259,3 @@ def test_r5_zero_dirty_frames_are_pure_packet_copy(tmp_path: Path) -> None:
     assert result.clean_passthrough_packet_copied is True
     assert result.fallback_reasons == ()
     assert publish_checks == ["checked"]
-
-\n

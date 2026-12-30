@@ -62,13 +62,15 @@ def test_health_authentication_host_and_error_envelope(api):
     unauthenticated = client.get("/api/v1/health")
     assert_error_envelope(unauthenticated, 401, "unauthorized")
 
+    from nirmal import __version__ as core_version
+
     health = client.get("/api/v1/health", headers=auth())
     assert health.status_code == 200
     assert health.json() == {
         "protocol_version": 1,
         "session_id": health.json()["session_id"],
         "state": "ready",
-        "core_version": "1.2.0",
+        "core_version": core_version,
     }
 
     unknown = client.get("/api/v1/no-such-route", headers=auth())

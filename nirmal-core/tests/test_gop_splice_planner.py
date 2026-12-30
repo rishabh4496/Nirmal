@@ -230,5 +230,3 @@ def test_u29_mux_contract_has_defaulted_truthful_splice_fields() -> None:
     )
     assert failed.packet_copied_frame_count == failed.reencoded_frame_count == 0
     assert failed.fallback_reasons == ()
-
-\n

@@ -1610,6 +1610,7 @@ export default function App({
                               availableVideoEncoders={capabilitiesProbe.state === 'loaded'
                                 ? capabilitiesProbe.value.media_tools.ffmpeg_features.video_encoders
                                 : null}
+                              mode={upscaleMode}
                               onSettingsChange={setOutputSettings}
                               onBrowseOutputRoot={() => void browseOutputDirectory('output_root')}
                               onBrowseTempRoot={() => void browseOutputDirectory('temp_root')}

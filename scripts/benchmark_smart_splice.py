@@ -94,8 +94,8 @@ DEFAULT_KUKKIRI_ROOT = Path(r"F:\kukkiri")
 UNSUPPORTED_REASON = "smart_splice_unsupported: this worktree's FrameMuxConfig has no splice_mode field"
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]{1,31}://")
 _START_CODE_RE = re.compile(rb"\x00\x00\x01")
-_H264_STRIP_TYPES = frozenset({6, 7, 8, 9})  # SEI, SPS, PPS, AUD
-_HEVC_STRIP_TYPES = frozenset({32, 33, 34, 35, 39, 40})  # VPS, SPS, PPS, AUD, SEI
+_H264_STRIP_TYPES = frozenset({6, 7, 8, 9, 12})  # SEI, SPS, PPS, AUD, filler
+_HEVC_STRIP_TYPES = frozenset({32, 33, 34, 35, 38, 39, 40})  # VPS, SPS, PPS, AUD, FD, SEI
 _GATE_KEYS = ("frame_count", "audio", "packet_identity", "seam_decode")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -217,7 +217,12 @@ def is_path_within(candidate: str | Path, root: str | Path) -> bool:
 
 
 def default_forbidden_roots(repo_root: Path = REPO_ROOT) -> tuple[Path, ...]:
-    return (DEFAULT_KUKKIRI_ROOT, repo_root / "nirmal-core" / "models", repo_root / "models")
+    return (
+        DEFAULT_KUKKIRI_ROOT,
+        repo_root / "nirmal-core" / "models",
+        repo_root / "models",
+        repo_root / "reference" / "kukkiri",
+    )
 
 
 def _validate_local_path(raw: str | Path, *, label: str, forbidden_roots: Sequence[str | Path]) -> Path:
@@ -932,16 +937,20 @@ def run_mux_once(
 
     details = dict(result.details or {})
     total = int(result.total_video_frames)
+    top_copied = getattr(result, "packet_copied_frame_count", None)
+    top_reencoded = getattr(result, "reencoded_frame_count", None)
+    top_reasons = getattr(result, "fallback_reasons", None)
+    reasons_raw = list(top_reasons) if top_reasons else list(details.get("fallback_reasons", []))
     record.update(
         status="completed" if result.status is FrameMuxStatus.COMPLETED else result.status.value,
         error_code=result.error_code,
         error_message=result.error_message,
         output_frame_count=total,
         replaced_frame_count=int(result.replaced_frame_count),
-        packet_copied_frame_count=int(details.get("packet_copied_frame_count", 0)),
-        reencoded_frame_count=int(details.get("reencoded_frame_count", total if result.video_reencoded else 0)),
+        packet_copied_frame_count=int(top_copied if top_copied is not None else details.get("packet_copied_frame_count", 0)),
+        reencoded_frame_count=int(top_reencoded if top_reencoded is not None else details.get("reencoded_frame_count", total if result.video_reencoded else 0)),
         clean_passthrough_packet_copied=bool(result.clean_passthrough_packet_copied),
-        fallback_reasons=[str(r) for r in details.get("fallback_reasons", [])],
+        fallback_reasons=[str(r) for r in reasons_raw],
         video_reencoded=bool(result.video_reencoded),
     )
     return record
@@ -1021,7 +1030,8 @@ def scan_packets(path: Path, *, video_codec: str) -> dict[str, list[_PacketStat]
             data = bytes(packet)
             time_base = packet.time_base
             time_s = float(packet.pts * time_base)
-            end_s = float((packet.pts + (packet.duration or 0)) * time_base)
+            dur_s = float(packet.duration * time_base) if packet.duration else (1.0 / FPS if packet.stream.type == "video" else 0.0)
+            end_s = time_s + dur_s
             if packet.stream.type == "video":
                 normalized = normalized_digest(data, codec=video_codec, length_size=length_size)
                 video.append(_PacketStat(round(time_s * FPS), time_s, end_s, raw_digest(data), normalized))

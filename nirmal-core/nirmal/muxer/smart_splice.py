@@ -8,6 +8,7 @@ publishes only after both FFmpeg decode and packet identity checks pass.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import shutil
 import subprocess
@@ -16,6 +17,11 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterable, Literal
+
+logger = logging.getLogger(__name__)
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_H264_PARAM_TYPES = frozenset({7, 8})
+_HEVC_PARAM_TYPES = frozenset({32, 33, 34})
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,16 +118,16 @@ def _codec_family(codec_name: str | None) -> str | None:
 
 def _annexb_units(payload: bytes) -> tuple[bytes, ...]:
     starts: list[tuple[int, int]] = []
-    index = 0
-    while index + 3 <= len(payload):
-        if payload[index:index + 4] == b"\x00\x00\x00\x01":
-            starts.append((index, 4))
-            index += 4
-        elif payload[index:index + 3] == b"\x00\x00\x01":
-            starts.append((index, 3))
-            index += 3
+    cursor = 0
+    while True:
+        found = payload.find(b"\x00\x00\x01", cursor)
+        if found < 0:
+            break
+        if found > 0 and payload[found - 1] == 0 and (not starts or found - 1 >= starts[-1][0] + starts[-1][1]):
+            starts.append((found - 1, 4))
         else:
-            index += 1
+            starts.append((found, 3))
+        cursor = found + 3
     if not starts:
         raise ValueError("Annex-B packet contains no start code")
     units: list[bytes] = []
@@ -135,37 +141,42 @@ def _annexb_units(payload: bytes) -> tuple[bytes, ...]:
     return tuple(units)
 
 
-def _split_nal_units(payload: bytes, *, is_annexb: bool, nal_length_size: int) -> tuple[bytes, ...]:
-    if not payload:
-        raise ValueError("packet payload is empty")
-    if is_annexb:
-        return _annexb_units(payload)
+def _split_length_prefixed(payload: bytes, nal_length_size: int) -> tuple[bytes, ...]:
     if nal_length_size < 1 or nal_length_size > 4:
         raise ValueError(f"invalid NAL length size {nal_length_size}")
     units: list[bytes] = []
     offset = 0
-    try:
-        while offset < len(payload):
-            if offset + nal_length_size > len(payload):
-                raise ValueError("truncated NAL length")
-            size = int.from_bytes(payload[offset:offset + nal_length_size], "big")
-            offset += nal_length_size
-            if size <= 0 or offset + size > len(payload):
-                raise ValueError("invalid or truncated NAL payload")
-            units.append(payload[offset:offset + size])
-            offset += size
-    except ValueError:
-        if payload.startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01")):
-            return _annexb_units(payload)
-        raise
+    total = len(payload)
+    while offset < total:
+        if offset + nal_length_size > total:
+            raise ValueError("truncated NAL length")
+        size = int.from_bytes(payload[offset:offset + nal_length_size], "big")
+        offset += nal_length_size
+        if size <= 0 or offset + size > total:
+            raise ValueError("invalid or truncated NAL payload")
+        units.append(payload[offset:offset + size])
+        offset += size
     if not units:
         raise ValueError("packet contains no NAL units")
     return tuple(units)
 
 
+def _split_nal_units(payload: bytes, *, is_annexb: bool, nal_length_size: int) -> tuple[bytes, ...]:
+    if not payload:
+        raise ValueError("packet payload is empty")
+    if is_annexb:
+        return _annexb_units(payload)
+    try:
+        return _split_length_prefixed(payload, nal_length_size)
+    except ValueError:
+        if payload.startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01")):
+            return _annexb_units(payload)
+        raise
+
+
 def _payload_is_annexb(payload: bytes, nal_length_size: int) -> bool:
     try:
-        _split_nal_units(payload, is_annexb=False, nal_length_size=nal_length_size)
+        _split_length_prefixed(payload, nal_length_size)
         return False
     except ValueError:
         return payload.startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01"))
@@ -358,15 +369,44 @@ def _scan_video_gops(
         stream_tb = Fraction(stream.time_base) if stream.time_base is not None else None
         packets: list[_PacketInfo] = []
         random_access: list[tuple[int, str]] = []
+        is_matroska = "matroska" in container_name.casefold() or "webm" in container_name.casefold()
+        raw_packets: list[tuple[int, int | None, int, bytes]] = []
         packet_annexb: bool | None = None
         for packet in container.demux(stream):
             if packet.size <= 0:
                 continue
-            if packet.pts is None or packet.dts is None:
+            if packet.pts is None or (packet.dts is None and not is_matroska):
                 reasons.append("missing_timestamps")
                 continue
-            payload = bytes(packet)
-            info = _PacketInfo(int(packet.pts), int(packet.dts), int(packet.duration or 0), payload, len(packets))
+            raw_packets.append((int(packet.pts), int(packet.dts) if packet.dts is not None else None, int(packet.duration or 0), bytes(packet)))
+
+        if raw_packets and any(dts is None for _, dts, _, _ in raw_packets):
+            # Matroska omits negative DTS on leading B-frame reorder packets; reconstruct monotonically from known DTS/step.
+            rate_obj = stream.average_rate or stream.guessed_rate
+            if rate_obj is not None and stream_tb is not None and float(rate_obj) > 0:
+                est_step = max(1, int(round(float(Fraction(1, 1) / (Fraction(rate_obj) * stream_tb)))))
+            else:
+                known_durs = [dur for _, _, dur, _ in raw_packets if dur > 0]
+                est_step = known_durs[0] if known_durs else 1
+            first_known = next(((i, dts) for i, (_, dts, _, _) in enumerate(raw_packets) if dts is not None), None)
+            filled: list[tuple[int, int, int, bytes]] = []
+            prev_dts: int | None = None
+            for i, (pts, dts, dur, payload) in enumerate(raw_packets):
+                if dts is None:
+                    if first_known is not None and i < first_known[0]:
+                        dts = first_known[1] - (first_known[0] - i) * est_step
+                    elif prev_dts is not None:
+                        dts = prev_dts + est_step
+                    else:
+                        dts = pts
+                prev_dts = dts
+                filled.append((pts, dts, dur, payload))
+            resolved_raw = filled
+        else:
+            resolved_raw = [(pts, int(dts), dur, payload) for pts, dts, dur, payload in raw_packets if dts is not None]
+
+        for pts, dts, dur, payload in resolved_raw:
+            info = _PacketInfo(pts, dts, dur, payload, len(packets))
             packets.append(info)
             if packet_annexb is None:
                 packet_annexb = _payload_is_annexb(payload, nal_length_size)
@@ -584,7 +624,11 @@ def _reformat_rgb_frame(av: Any, rgb: Any, *, pix_fmt: str, source_color: tuple[
     dst_space = source_color[2]
     src_range = av.video.reformatter.ColorRange.JPEG
     dst_range_value = source_color[3]
-    dst_range = av.video.reformatter.ColorRange(dst_range_value) if dst_range_value is not None else av.video.reformatter.ColorRange.MPEG
+    dst_range = (
+        av.video.reformatter.ColorRange(dst_range_value)
+        if dst_range_value not in (None, 0)
+        else av.video.reformatter.ColorRange.MPEG
+    )
     if pix_fmt == "rgb24":
         return frame
     return frame.reformat(
@@ -602,6 +646,10 @@ def _decode_gop_frames(path: Path, inspection: _Inspection, span: GopSpan) -> di
     result: dict[int, Any] = {}
     with av.open(str(path), mode="r") as container:
         stream = next(item for item in container.streams.video if item.index == inspection.video_stream_index)
+        try:
+            stream.codec_context.thread_type = "AUTO"
+        except (AttributeError, TypeError, ValueError):
+            pass
         container.seek(span.start_dts, stream=stream, backward=True, any_frame=False)
         for frame in container.decode(stream):
             if frame.pts is None:
@@ -614,6 +662,23 @@ def _decode_gop_frames(path: Path, inspection: _Inspection, span: GopSpan) -> di
     return result
 
 
+def _merge_colon_params(existing: str | None, required: tuple[tuple[str, str], ...]) -> str:
+    merged: dict[str, str] = {}
+    if existing:
+        for item in existing.split(":"):
+            part = item.strip()
+            if not part:
+                continue
+            if "=" in part:
+                k, v = part.split("=", 1)
+                merged[k.strip()] = v.strip()
+            else:
+                merged[part] = ""
+    for k, v in required:
+        merged[k] = v
+    return ":".join(f"{k}={v}" if v != "" else k for k, v in merged.items())
+
+
 def _encode_dirty_gop(
     av: Any,
     *,
@@ -622,14 +687,20 @@ def _encode_dirty_gop(
     span: GopSpan,
     replacements: Any,
     config: Any,
-) -> tuple[tuple[tuple[int, bytes], ...], bytes, tuple[bytes, ...]]:
+    stream_max_b_frames: int | None = None,
+) -> tuple[tuple[tuple[int, int | None, bytes], ...], bytes, tuple[bytes, ...]]:
     family = _codec_family(inspection.codec_name) or "h264"
-    frames = _decode_gop_frames(Path(inspection.source_path), inspection, span)
     expected = span.end_display_idx - span.start_display_idx + 1
-    if len(frames) != expected:
+    needs_source_decode = any(
+        display_idx not in replacements
+        for display_idx in range(span.start_display_idx, span.end_display_idx + 1)
+    )
+    frames = _decode_gop_frames(Path(inspection.source_path), inspection, span) if needs_source_decode else {}
+    if needs_source_decode and len(frames) != expected:
         raise ValueError("dirty_gop_decode_incomplete")
 
     codec_name = config.video_codec
+    is_nvenc = codec_name.casefold().endswith("_nvenc")
     encoder = av.CodecContext.create(codec_name, "w")
     encoder.width = inspection.width
     encoder.height = inspection.height
@@ -637,30 +708,57 @@ def _encode_dirty_gop(
     if inspection.rate is not None:
         encoder.framerate = inspection.rate
     encoder.time_base = inspection.time_base
+    if inspection.color[4] is not None:
+        try:
+            encoder.sample_aspect_ratio = Fraction(inspection.color[4][0], inspection.color[4][1])
+        except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+            pass
     encoder.flags |= av.codec.context.Flags.global_header
     encoder.options = {key: value for key, value in config.codec_options}
     gop_size = expected
-    decode_display_indices = [
-        inspection.pts_to_display[inspection.packet_info[index].pts]
-        for index in range(span.start_packet_index, span.end_packet_index + 1)
-    ]
-    max_b_frames = max(
-        (display_idx - (packet_index - span.start_packet_index) for packet_index, display_idx in enumerate(decode_display_indices)),
-        default=0,
-    )
-    max_b_frames = max(0, max_b_frames)
+    if stream_max_b_frames is not None:
+        max_b_frames = max(0, int(stream_max_b_frames))
+    else:
+        decode_display_indices = [
+            inspection.pts_to_display[inspection.packet_info[index].pts]
+            for index in range(span.start_packet_index, span.end_packet_index + 1)
+        ]
+        max_b_frames = max(
+            (display_idx - (span.start_display_idx + slot) for slot, display_idx in enumerate(decode_display_indices)),
+            default=0,
+        )
+        max_b_frames = max(0, max_b_frames)
     try:
         encoder.gop_size = gop_size
         encoder.max_b_frames = max_b_frames
     except (AttributeError, TypeError, ValueError):
         pass
     encoder.options["bf"] = str(max_b_frames)
-    if family == "h264":
-        params = f"open-gop=0:repeat-headers=1:keyint={gop_size}:min-keyint={gop_size}:scenecut=0"
-        encoder.options["x264-params"] = params
+    if is_nvenc:
+        encoder.options["forced-idr"] = "1"
+        encoder.options["no-scenecut"] = "1"
+    elif family == "h264":
+        encoder.options["x264-params"] = _merge_colon_params(
+            encoder.options.get("x264-params"),
+            (
+                ("open-gop", "0"),
+                ("repeat-headers", "1"),
+                ("keyint", str(gop_size)),
+                ("min-keyint", str(gop_size)),
+                ("scenecut", "0"),
+            ),
+        )
     else:
-        params = f"open-gop=0:repeat-headers=1:keyint={gop_size}:min-keyint={gop_size}:scenecut=0:pools=1:frame-threads=1"
-        encoder.options["x265-params"] = params
+        encoder.options["x265-params"] = _merge_colon_params(
+            encoder.options.get("x265-params"),
+            (
+                ("open-gop", "0"),
+                ("repeat-headers", "1"),
+                ("keyint", str(gop_size)),
+                ("min-keyint", str(gop_size)),
+                ("scenecut", "0"),
+            ),
+        )
     try:
         profile = source_stream.codec_context.profile
         if profile:
@@ -675,7 +773,7 @@ def _encode_dirty_gop(
             except (AttributeError, TypeError, ValueError):
                 pass
     encoder.open()
-    encoded_in_decode_order: list[tuple[int, bytes]] = []
+    encoded_in_decode_order: list[tuple[int, int | None, bytes]] = []
     for display_idx in range(span.start_display_idx, span.end_display_idx + 1):
         if display_idx in replacements:
             rgb = replacements.get(display_idx)
@@ -689,21 +787,61 @@ def _encode_dirty_gop(
         for packet in encoder.encode(out_frame):
             if packet.pts is None:
                 raise ValueError("dirty_packet_missing_pts")
-            encoded_in_decode_order.append((int(packet.pts), bytes(packet)))
+            encoded_in_decode_order.append((int(packet.pts), int(packet.dts) if packet.dts is not None else None, bytes(packet)))
     for packet in encoder.encode(None):
         if packet.pts is None:
             raise ValueError("dirty_packet_missing_pts")
-        encoded_in_decode_order.append((int(packet.pts), bytes(packet)))
+        encoded_in_decode_order.append((int(packet.pts), int(packet.dts) if packet.dts is not None else None, bytes(packet)))
     expected_pts = {inspection.display_pts[index] for index in range(span.start_display_idx, span.end_display_idx + 1)}
-    if {pts for pts, _ in encoded_in_decode_order} != expected_pts or len(encoded_in_decode_order) != expected:
+    if {pts for pts, _, _ in encoded_in_decode_order} != expected_pts or len(encoded_in_decode_order) != expected:
         raise ValueError("dirty_packet_timestamps_mismatch")
     extradata = bytes(encoder.extradata or b"")
     _, parameter_sets = _nal_config(extradata, family)
     return tuple(encoded_in_decode_order), extradata, parameter_sets
 
 
-def _packet_hash(payload: bytes) -> str:
-    return hashlib.sha256(payload).hexdigest()
+def _strip_parameter_nals(nals: Iterable[bytes], family: str) -> list[bytes]:
+    param_types = _H264_PARAM_TYPES if family == "h264" else _HEVC_PARAM_TYPES
+    kept: list[bytes] = []
+    for nal in nals:
+        if not nal:
+            continue
+        nal_type = (nal[0] & 0x1F) if family == "h264" else ((nal[0] >> 1) & 0x3F)
+        if nal_type not in param_types:
+            kept.append(nal)
+    return kept
+
+
+def _resolve_dirty_group_dts(
+    encoded_group: tuple[tuple[int, int | None, bytes], ...],
+    source_group: tuple[_PacketInfo, ...],
+    *,
+    prev_emitted_dts: int | None,
+    next_gop_start_dts: int | None,
+) -> list[int] | None:
+    if len(encoded_group) != len(source_group):
+        return None
+    raw_dts = [dts for _, dts, _ in encoded_group]
+    if all(dts is not None for dts in raw_dts):
+        enc_dts = [int(dts) for dts in raw_dts if dts is not None]
+        shift = 0
+        if next_gop_start_dts is not None and enc_dts[-1] >= next_gop_start_dts:
+            shift = source_group[0].dts - enc_dts[0]
+        elif prev_emitted_dts is not None and enc_dts[0] <= prev_emitted_dts:
+            shift = source_group[0].dts - enc_dts[0]
+        candidate = [dts + shift for dts in enc_dts]
+    else:
+        candidate = [pkt.dts for pkt in source_group]
+    for idx, (dts, (pts, _, _)) in enumerate(zip(candidate, encoded_group)):
+        if dts > pts:
+            return None
+        if idx > 0 and dts <= candidate[idx - 1]:
+            return None
+    if prev_emitted_dts is not None and candidate[0] <= prev_emitted_dts:
+        return None
+    if next_gop_start_dts is not None and candidate[-1] >= next_gop_start_dts:
+        return None
+    return candidate
 
 
 def _stream_color_signature(stream: Any) -> tuple[int | None, int | None, int | None, int | None, tuple[int, int] | None]:
@@ -734,12 +872,19 @@ def _verify_spliced_output(
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         return ("ffmpeg_unavailable",), 0, 0, 0, 0, False
-    check = subprocess.run(
-        [ffmpeg, "-v", "error", "-xerror", "-i", str(output_path), "-f", "null", "-"],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    try:
+        check = subprocess.run(
+            [ffmpeg, "-v", "error", "-xerror", "-i", str(output_path), "-f", "null", "-"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            creationflags=_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return ("ffmpeg_decode_timeout",), 0, 0, 0, 0, False
     if check.returncode != 0 or check.stderr:
         detail = check.stderr.strip().replace("\r", " ").replace("\n", " ")[:500]
         return tuple(item for item in ("ffmpeg_decode_failed", detail) if item), 0, 0, 0, 0, False
@@ -752,6 +897,7 @@ def _verify_spliced_output(
     out_color: tuple[int | None, int | None, int | None, int | None, tuple[int, int] | None] | None = None
     out_time_base: Fraction | None = None
     out_dimensions: tuple[int, int] | None = None
+    out_nal_length_size = inspection.nal_length_size
     with av.open(str(output_path), mode="r") as container:
         out_metadata = {str(k): str(v) for k, v in dict(container.metadata or {}).items()}
         videos = list(container.streams.video)
@@ -762,6 +908,8 @@ def _verify_spliced_output(
         out_time_base = Fraction(out_video.time_base) if out_video.time_base is not None else None
         out_dimensions = (int(out_video.codec_context.width or 0), int(out_video.codec_context.height or 0))
         out_stream_metadata = {str(k): str(v) for k, v in dict(out_video.metadata or {}).items()}
+        output_family = _codec_family(str(out_video.codec_context.name or inspection.codec_name)) or "h264"
+        out_nal_length_size = _nal_config(bytes(out_video.codec_context.extradata or b""), output_family)[0]
         audio_streams = list(container.streams.audio) if preserve_audio else []
         subtitle_streams = list(container.streams.subtitles) if preserve_subtitles else []
         output_audio = [[] for _ in audio_streams]
@@ -817,8 +965,9 @@ def _verify_spliced_output(
             source_normalized = normalize_packet_payload_sha256(
                 output_family, packet.payload, is_annexb=inspection.packet_annexb, nal_length_size=inspection.nal_length_size,
             )
+            out_annexb = _payload_is_annexb(output_payload, out_nal_length_size)
             output_normalized = normalize_packet_payload_sha256(
-                output_family, output_payload, is_annexb=inspection.packet_annexb, nal_length_size=inspection.nal_length_size,
+                output_family, output_payload, is_annexb=out_annexb, nal_length_size=out_nal_length_size,
             )
         except ValueError:
             continue
@@ -853,6 +1002,10 @@ def _verify_spliced_output(
     output_times: list[Fraction] = []
     with av.open(str(output_path), mode="r") as container:
         stream = container.streams.video[0]
+        try:
+            stream.codec_context.thread_type = "AUTO"
+        except (AttributeError, TypeError, ValueError):
+            pass
         for frame in container.decode(stream):
             if frame.pts is None:
                 problems.append("decoded_frame_missing_pts")
@@ -940,12 +1093,36 @@ def execute_smart_gop_splice(
             for span in plan.gops
             if any(span.start_display_idx <= index <= span.end_display_idx for index in plan.dirty_frame_indices)
         }
-        encoded_packets: dict[int, tuple[tuple[int, bytes], ...]] = {}
-        encoder_extradata: bytes | None = None
-        encoder_parameter_sets: tuple[bytes, ...] = ()
+        encoded_packets: dict[int, tuple[tuple[int, int | None, bytes], ...]] = {}
+        dirty_extradata_by_gop: dict[int, bytes] = {}
+        dirty_parameter_sets_by_gop: dict[int, tuple[bytes, ...]] = {}
         source_family = _codec_family(inspection.codec_name) or "h264"
+        stream_max_b_frames = max(
+            (
+                inspection.pts_to_display[inspection.packet_info[pkt_idx].pts] - (span.start_display_idx + slot)
+                for span in plan.gops
+                for slot, pkt_idx in enumerate(range(span.start_packet_index, span.end_packet_index + 1))
+            ),
+            default=0,
+        )
+        stream_max_b_frames = max(0, stream_max_b_frames)
         with av.open(str(source), mode="r") as input_container:
+            if len(input_container.streams.video) > 1 and not config.allow_multiple_video_streams:
+                return None, ("multiple_video_streams_unsupported",)
             input_video = next(stream for stream in input_container.streams.video if stream.index == inspection.video_stream_index)
+            pre_audio = list(input_container.streams.audio) if config.preserve_audio else []
+            pre_sub = list(input_container.streams.subtitles) if config.preserve_subtitles else []
+            pre_handled = {input_video.index, *(stream.index for stream in pre_audio), *(stream.index for stream in pre_sub)}
+            if config.fail_on_unsupported_streams:
+                unsupported = [
+                    (stream.index, stream.type)
+                    for stream in input_container.streams
+                    if stream.index not in pre_handled
+                    and not (stream.type == "audio" and not config.preserve_audio)
+                    and not (stream.type == "subtitle" and not config.preserve_subtitles)
+                ]
+                if unsupported:
+                    return None, ("unsupported_stream_type",)
             for span in plan.gops:
                 if span.index not in dirty_gops:
                     continue
@@ -955,25 +1132,26 @@ def execute_smart_gop_splice(
                     by_pts, dirty_extradata, dirty_parameter_sets = _encode_dirty_gop(
                         av, source_stream=input_video, inspection=inspection, span=span,
                         replacements=replacements, config=config,
+                        stream_max_b_frames=stream_max_b_frames,
                     )
                 except Exception as exc:
-                    return None, (str(exc) if str(exc) else "dirty_gop_encode_failed",)
+                    logger.warning("Dirty GOP %s encode failed in smart_splice", span.index, exc_info=True)
+                    detail = f"{type(exc).__name__}:{str(exc)[:160]}" if str(exc) else f"dirty_gop_encode_failed:{type(exc).__name__}"
+                    return None, (detail,)
                 encoded_packets[span.index] = by_pts
-                if encoder_extradata is None:
-                    encoder_extradata = dirty_extradata
-                    encoder_parameter_sets = dirty_parameter_sets
-                elif encoder_extradata != dirty_extradata:
-                    return None, ("dirty_gop_encoder_extradata_changed",)
+                dirty_extradata_by_gop[span.index] = dirty_extradata
+                dirty_parameter_sets_by_gop[span.index] = dirty_parameter_sets
 
-        extradata_differs = encoder_extradata is not None and encoder_extradata != inspection.extradata
+        extradata_differs = any(ed != inspection.extradata for ed in dirty_extradata_by_gop.values())
         _, source_parameter_sets = _nal_config(inspection.extradata, source_family)
-        if extradata_differs and (not source_parameter_sets or not encoder_parameter_sets):
+        if extradata_differs and (
+            not source_parameter_sets
+            or any(not sets for sets in dirty_parameter_sets_by_gop.values())
+        ):
             return None, ("parameter_set_mismatch",)
 
         partial = _partial_sibling(output)
         packet_copied = 0
-        audio_copied = 0
-        subtitle_copied = 0
         dirty_to_clean_idr_pts = {
             inspection.packet_info[span.start_packet_index].pts
             for span in plan.gops
@@ -988,6 +1166,8 @@ def execute_smart_gop_splice(
         }
         source_packet_by_pts = {packet.pts: packet for packet in inspection.packet_info}
         emitted_dirty_gops: set[int] = set()
+        last_emitted_video_dts: int | None = None
+        from av import Packet
         open_kwargs: dict[str, Any] = {"mode": "w"}
         if config.output_format is not None:
             open_kwargs["format"] = config.output_format
@@ -1006,17 +1186,6 @@ def execute_smart_gop_splice(
                     input_video = next(stream for stream in input_container.streams.video if stream.index == inspection.video_stream_index)
                     audio_streams = list(input_container.streams.audio) if config.preserve_audio else []
                     subtitle_streams = list(input_container.streams.subtitles) if config.preserve_subtitles else []
-                    if len(input_container.streams.video) > 1 and not config.allow_multiple_video_streams:
-                        return None, ("multiple_video_streams_unsupported",)
-                    handled_indexes = {input_video.index, *(stream.index for stream in audio_streams), *(stream.index for stream in subtitle_streams)}
-                    if config.fail_on_unsupported_streams:
-                        unsupported = [
-                            (stream.index, stream.type)
-                            for stream in input_container.streams
-                            if stream.index not in handled_indexes
-                        ]
-                        if unsupported:
-                            return None, ("unsupported_stream_type",)
                     output_video = output_container.add_stream_from_template(input_video)
                     output_video.time_base = input_video.time_base
                     if input_video_metadata:
@@ -1045,9 +1214,15 @@ def execute_smart_gop_splice(
                         if packet.size <= 0:
                             continue
                         if packet.stream.index == input_video.index:
-                            if packet.pts is None or packet.dts is None:
+                            if packet.pts is None:
                                 return None, ("missing_timestamps",)
                             src_pts = int(packet.pts)
+                            src_info = source_packet_by_pts.get(src_pts)
+                            if src_info is None:
+                                return None, ("packet_display_index_missing",)
+                            if packet.dts is None and "matroska" not in (inspection.container_name or "").casefold() and "webm" not in (inspection.container_name or "").casefold():
+                                return None, ("missing_timestamps",)
+                            src_dts = int(packet.dts) if packet.dts is not None else src_info.dts
                             display_idx = inspection.pts_to_display.get(src_pts)
                             if display_idx is None:
                                 return None, ("packet_display_index_missing",)
@@ -1058,44 +1233,52 @@ def execute_smart_gop_splice(
                                     source_group = inspection.packet_info[span.start_packet_index:span.end_packet_index + 1]
                                     if len(encoded_group) != len(source_group):
                                         return None, ("dirty_packet_count_mismatch",)
-                                    for slot, (encoded_pts, encoded_payload) in enumerate(encoded_group):
-                                        encoder_nal_length = _nal_config(encoder_extradata or b"", source_family)[0]
-                                        encoder_annexb = _payload_is_annexb(encoded_payload, encoder_nal_length)
+                                    next_gop_start_dts = (
+                                        plan.gops[span.index + 1].start_dts
+                                        if span.index + 1 < len(plan.gops)
+                                        else None
+                                    )
+                                    resolved_dts = _resolve_dirty_group_dts(
+                                        encoded_group,
+                                        source_group,
+                                        prev_emitted_dts=last_emitted_video_dts,
+                                        next_gop_start_dts=next_gop_start_dts,
+                                    )
+                                    if resolved_dts is None:
+                                        return None, ("dirty_packet_dts_order_mismatch",)
+                                    gop_nal_length = _nal_config(dirty_extradata_by_gop.get(span.index, b""), source_family)[0]
+                                    gop_param_sets = dirty_parameter_sets_by_gop.get(span.index, ())
+                                    for slot, (encoded_pts, _raw_dts, encoded_payload) in enumerate(encoded_group):
+                                        encoder_annexb = _payload_is_annexb(encoded_payload, gop_nal_length)
                                         try:
                                             encoded_nals = _split_nal_units(
                                                 encoded_payload,
                                                 is_annexb=encoder_annexb,
-                                                nal_length_size=encoder_nal_length,
+                                                nal_length_size=gop_nal_length,
                                             )
-                                            clean_source_nals = _split_nal_units(
-                                                source_packet_by_pts[encoded_pts].payload,
-                                                is_annexb=inspection.packet_annexb,
-                                                nal_length_size=inspection.nal_length_size,
-                                            ) if encoded_pts in dirty_to_clean_idr_pts else ()
-                                        except (KeyError, ValueError):
+                                        except ValueError:
                                             return None, ("dirty_packet_nal_parse_failed",)
                                         is_dirty_idr = any(
                                             ((nal[0] & 0x1F) == 5 if source_family == "h264" else ((nal[0] >> 1) & 0x3F) == 20)
                                             for nal in encoded_nals
                                         )
-                                        payload_nals = encoded_nals
+                                        payload_nals: list[bytes] = list(encoded_nals)
                                         if extradata_differs and is_dirty_idr:
-                                            payload_nals = list(encoder_parameter_sets) + list(encoded_nals)
-                                        if extradata_differs and encoded_pts in dirty_to_clean_idr_pts:
-                                            payload_nals = list(source_parameter_sets) + list(clean_source_nals)
+                                            payload_nals = list(gop_param_sets) + _strip_parameter_nals(encoded_nals, source_family)
                                         payload = _pack_nal_units(
                                             payload_nals,
                                             is_annexb=inspection.packet_annexb,
                                             nal_length_size=inspection.nal_length_size,
                                         )
-                                        from av import Packet
                                         outgoing = Packet(payload)
                                         outgoing.stream = output_video
                                         outgoing.pts = encoded_pts
-                                        outgoing.dts = source_group[slot].dts
+                                        outgoing.dts = resolved_dts[slot]
                                         outgoing.duration = source_packet_by_pts[encoded_pts].duration
                                         outgoing.time_base = input_video.time_base
+                                        outgoing.is_keyframe = is_dirty_idr
                                         output_container.mux(outgoing)
+                                        last_emitted_video_dts = resolved_dts[slot]
                                     emitted_dirty_gops.add(span.index)
                                 continue
                             packet.stream = output_video
@@ -1108,22 +1291,25 @@ def execute_smart_gop_splice(
                                         nal_length_size=inspection.nal_length_size,
                                     )
                                     seam_payload = _pack_nal_units(
-                                        (*source_parameter_sets, *source_nals),
+                                        (*source_parameter_sets, *_strip_parameter_nals(source_nals, source_family)),
                                         is_annexb=inspection.packet_annexb,
                                         nal_length_size=inspection.nal_length_size,
                                     )
                                 except ValueError:
                                     return None, ("source_seam_nal_parse_failed",)
-                                from av import Packet
                                 outgoing = Packet(seam_payload)
                                 outgoing.stream = output_video
                                 outgoing.pts = packet.pts
-                                outgoing.dts = packet.dts
+                                outgoing.dts = src_dts
                                 outgoing.duration = packet.duration
                                 outgoing.time_base = packet.time_base
+                                outgoing.is_keyframe = bool(packet.is_keyframe)
                                 output_container.mux(outgoing)
                             else:
+                                if packet.dts is None:
+                                    packet.dts = src_dts
                                 output_container.mux(packet)
+                            last_emitted_video_dts = src_dts
                             packet_copied += 1
                         else:
                             mapped = stream_map.get(packet.stream.index)
@@ -1198,6 +1384,6 @@ def execute_smart_gop_splice(
             if partial.exists():
                 partial.unlink(missing_ok=True)
     except Exception as exc:
-        return None, (f"smart_splice_failed:{type(exc).__name__}",)
-
-\n
+        logger.warning("Closed-GOP smart splice failed unexpectedly", exc_info=True)
+        detail = f"smart_splice_failed:{type(exc).__name__}:{str(exc)[:160]}" if str(exc) else f"smart_splice_failed:{type(exc).__name__}"
+        return None, (detail,)

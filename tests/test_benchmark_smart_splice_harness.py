@@ -448,7 +448,13 @@ def test_tiny_real_ffmpeg_smoke_run_exits_zero_and_writes_valid_json(tmp_path: P
         assert report["speedup_ratio"] is None
         assert report["overall"] == "FAILED"
     else:
+        assert report["overall"] == "PASSED", report.get("overall_reasons")
         assert report["speedup_ratio"] is not None
+        assert report["smart"]["cold"]["packet_copied_frame_count"] == 24
+        assert report["smart"]["cold"]["reencoded_frame_count"] == 24
+        assert report["smart"]["cold"]["clean_passthrough_packet_copied"] is True
+        assert report["verification"]["packet_identity"]["normalized_clean_packet_match_ratio"] == 1.0
+        assert report["verification"]["seam_decode"]["passed"] is True
 
     assert report["environment"]["python"]
     assert not any(work_dir.glob("smart_splice_*")), "run work dir must be cleaned up"

@@ -117,7 +117,7 @@ def test_assemble_restored_preserves_packet_copy_and_reports_splice_metrics(
     assert assembly["clean_passthrough_packet_copied"] is clean_packets_copied
     assert assembly["packet_copied_frame_count"] == 3
     assert assembly["reencoded_frame_count"] == 1
-    assert assembly["fallback_reasons"] == ("test fallback",)
+    assert assembly["fallback_reasons"] == ["test fallback"]
     assert assembly["smart_splice"]["clean_gop_ranges"] == ((0, 2),)
     assert ctx.metrics["assembly"] == assembly
 
@@ -537,17 +537,15 @@ def test_packet_payload_normalizer_falls_back_when_smart_splice_helper_is_absent
 
 
 def test_packet_payload_normalizer_uses_smart_splice_helper_when_importable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import nirmal.muxer.smart_splice as smart_splice_module
+
     seen: dict[str, object] = {}
 
     def normalize(codec_name, payload, *, is_annexb, nal_length_size):
         seen.update(codec_name=codec_name, payload=payload, is_annexb=is_annexb, nal_length_size=nal_length_size)
         return "normalized-hash"
 
-    monkeypatch.setattr(
-        executor_module.importlib,
-        "import_module",
-        lambda _module: SimpleNamespace(normalize_packet_payload_sha256=normalize),
-    )
+    monkeypatch.setattr(smart_splice_module, "normalize_packet_payload_sha256", normalize)
 
     result = executor_module._normalized_packet_payload_sha256(b"packet", "hevc", is_annexb=True, nal_length_size=2)
 

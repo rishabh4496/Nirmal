@@ -1475,11 +1475,13 @@ export function parseJobSnapshotV2(payload: unknown): JobSnapshotV2 {
     ? payload
     : isRecord(payload.assembly) && hasSpliceSummaryFields(payload.assembly)
       ? payload.assembly
-      : isRecord(payload.metrics) && hasSpliceSummaryFields(payload.metrics)
-        ? payload.metrics
-        : isRecord(payload.splice_summary) && hasSpliceSummaryFields(payload.splice_summary)
-          ? payload.splice_summary
-          : null
+      : isRecord(payload.metrics) && isRecord(payload.metrics.assembly) && hasSpliceSummaryFields(payload.metrics.assembly)
+        ? payload.metrics.assembly
+        : isRecord(payload.metrics) && hasSpliceSummaryFields(payload.metrics)
+          ? payload.metrics
+          : isRecord(payload.splice_summary) && hasSpliceSummaryFields(payload.splice_summary)
+            ? payload.splice_summary
+            : null
   const spliceSummary = spliceSource === null ? null : parseSpliceAssemblySummary(spliceSource)
   return {
     ...(payload as Record<string, unknown>),

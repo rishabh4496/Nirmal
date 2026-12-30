@@ -294,93 +294,56 @@ def _normalized_packet_payload_sha256(
     is_annexb: bool = False,
     nal_length_size: int = 4,
 ) -> str:
-    """Hash NAL units without depending on Annex B or length-prefix framing."""
-    try:
-        normalizer = getattr(importlib.import_module("nirmal.muxer.smart_splice"), "normalize_packet_payload_sha256")
-    except (ImportError, AttributeError):
-        normalizer = None
-    if normalizer is not None:
-        try:
-            return str(normalizer(codec_name, payload, is_annexb=is_annexb, nal_length_size=nal_length_size))
-        except TypeError:
-            pass
+    """Delegate packet slice normalization directly to ``nirmal.muxer.smart_splice``."""
+    from nirmal.muxer.smart_splice import normalize_packet_payload_sha256
 
-    units: list[bytes] = []
-    cursor = 0
-    while cursor < len(payload):
-        if payload[cursor:cursor + 4] == b"\x00\x00\x00\x01":
-            prefix = 4
-        elif payload[cursor:cursor + 3] == b"\x00\x00\x01":
-            prefix = 3
-        else:
-            break
-        start = cursor + prefix
-        next_four = payload.find(b"\x00\x00\x00\x01", start)
-        next_three = payload.find(b"\x00\x00\x01", start)
-        candidates = [index for index in (next_four, next_three) if index >= 0]
-        end = min(candidates) if candidates else len(payload)
-        unit = payload[start:end].rstrip(b"\x00")
-        if not unit:
-            units = []
-            break
-        units.append(unit)
-        cursor = end
-
-    if not units:
-        for length_size in (4, 2, 1):
-            cursor = 0
-            candidate_units: list[bytes] = []
-            while cursor + length_size <= len(payload):
-                length = int.from_bytes(payload[cursor:cursor + length_size], "big")
-                cursor += length_size
-                if length <= 0 or cursor + length > len(payload):
-                    candidate_units = []
-                    break
-                candidate_units.append(payload[cursor:cursor + length])
-                cursor += length
-            if candidate_units and cursor == len(payload):
-                units = candidate_units
-                break
-    if not units:
-        units = [payload]
-
-    digest = hashlib.sha256()
-    for unit in units:
-        digest.update(len(unit).to_bytes(4, "big"))
-        digest.update(unit)
-    return digest.hexdigest()
+    return str(normalize_packet_payload_sha256(codec_name, payload, is_annexb=is_annexb, nal_length_size=nal_length_size))
 
 
-def _clean_gop_packet_digests(path: Path, info: _MediaInfo, ranges: tuple[tuple[int, int], ...]) -> tuple[tuple[str, ...], ...]:
+def _clean_gop_packet_digests(
+    path: Path,
+    info: _MediaInfo,
+    ranges: tuple[tuple[int, int], ...],
+    *,
+    time_shift_seconds: float = 0.0,
+) -> tuple[tuple[str, ...], ...]:
     import av
 
-    frame_times = {Fraction(pts) * info.time_base: index for index, pts in enumerate(info.frame_pts)}
+    from nirmal.muxer.smart_splice import _codec_family, _nal_config, _payload_is_annexb
+
+    frame_times_exact = {Fraction(pts) * info.time_base: index for index, pts in enumerate(info.frame_pts)}
+    frame_times_sorted = [(float(Fraction(pts) * info.time_base), index) for index, pts in enumerate(info.frame_pts)]
+    tolerance_s = max(float(info.time_base), 0.002)
     grouped: list[list[tuple[int, str]]] = [[] for _ in ranges]
     with av.open(str(path), mode="r") as container:
         stream = container.streams.video[0]
         codec_name = str(stream.codec_context.name or "h264")
+        family = _codec_family(codec_name) or codec_name
         extradata = bytes(stream.codec_context.extradata or b"")
+        nal_length_size = _nal_config(extradata, family)[0]
         for packet in container.demux(stream):
             if packet.size <= 0 or packet.pts is None:
                 continue
             time_base = Fraction(packet.time_base or stream.time_base)
-            frame_index = frame_times.get(Fraction(int(packet.pts)) * time_base)
+            pkt_time = Fraction(int(packet.pts)) * time_base
+            frame_index = frame_times_exact.get(pkt_time)
+            if frame_index is None:
+                adjusted_s = float(pkt_time) - time_shift_seconds
+                for target_s, idx in frame_times_sorted:
+                    if abs(adjusted_s - target_s) <= tolerance_s:
+                        frame_index = idx
+                        break
             if frame_index is None:
                 continue
             for range_index, (start, end) in enumerate(ranges):
                 if start <= frame_index <= end:
                     payload = bytes(packet)
-                    is_annexb = payload.startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01"))
-                    nal_length_size = 4
-                    if not is_annexb and codec_name.casefold() in {"h264", "avc"} and len(extradata) > 4 and extradata[0] == 1:
-                        nal_length_size = (extradata[4] & 3) + 1
-                    elif not is_annexb and codec_name.casefold() in {"hevc", "h265"} and len(extradata) > 21 and extradata[0] == 1:
-                        nal_length_size = (extradata[21] & 3) + 1
+                    is_annexb = _payload_is_annexb(payload, nal_length_size)
                     grouped[range_index].append((
                         frame_index,
                         _normalized_packet_payload_sha256(
                             payload,
-                            codec_name,
+                            family,
                             is_annexb=is_annexb,
                             nal_length_size=nal_length_size,
                         ),
@@ -1460,7 +1423,10 @@ class ProductionV2Executor:
         elif restore.has_replacements:
             assembly_result = self._assemble_restored(ctx, source_info, restore, video_destination, intermediate_output=False, stage="assemble")
             details = assembly_result.get("smart_splice")
-            smart_splice_details = details if isinstance(details, Mapping) else None
+            if isinstance(details, Mapping):
+                smart_splice_details = details
+            elif assembly_result.get("clean_passthrough_packet_copied"):
+                smart_splice_details = {"clean_passthrough_packet_copied": True}
             expected_geometry = (source_info.width, source_info.height)
         else:
             self._remux_source(ctx, source_info, video_destination, include_subtitles=not subtitle_mode)
@@ -2001,7 +1967,11 @@ class ProductionV2Executor:
         if not result.ok:
             if result.status is FrameMuxStatus.CANCELLED:
                 raise _StopRequested()
-            raise _ExecutionError(result.error_code or "frame_mux_failed", "Verified frame assembly failed.", stage=stage)
+            reasons = list(getattr(result, "fallback_reasons", ()))
+            detail = result.error_message or "Verified frame assembly failed."
+            if reasons:
+                detail = f"{detail} ({', '.join(str(r) for r in reasons)})"
+            raise _ExecutionError(result.error_code or "frame_mux_failed", detail, stage=stage)
         if not intermediate_output and not bool(getattr(result, "clean_passthrough_packet_copied", False)):
             encoder_args = self._encoder_args(ctx, stage=stage)
             if any(value.endswith("_nvenc") for value in encoder_args):
@@ -2041,7 +2011,7 @@ class ProductionV2Executor:
             "clean_passthrough_packet_copied": bool(getattr(result, "clean_passthrough_packet_copied", False)),
             "packet_copied_frame_count": int(getattr(result, "packet_copied_frame_count", 0)),
             "reencoded_frame_count": int(getattr(result, "reencoded_frame_count", result.replaced_frame_count)),
-            "fallback_reasons": tuple(getattr(result, "fallback_reasons", ())),
+            "fallback_reasons": list(getattr(result, "fallback_reasons", ())),
             "smart_splice": smart_splice,
         }
         ctx.metrics["assembly" if not intermediate_output else "restored_intermediate"] = assembly
@@ -2236,12 +2206,17 @@ class ProductionV2Executor:
 
     @staticmethod
     def _reclaim_spilled_restore_replacements(replacements: Any, start_frame: int, end_frame: int) -> None:
+        discard_range = getattr(replacements, "discard_range", None)
+        if callable(discard_range):
+            discard_range(start_frame, end_frame)
+            return
         spilled = getattr(replacements, "_spilled", None)
         if not isinstance(spilled, dict):
             return
         for frame_index, entry in tuple(spilled.items()):
             if start_frame <= frame_index <= end_frame:
-                entry.path.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    entry.path.unlink(missing_ok=True)
                 del spilled[frame_index]
 
     @staticmethod
@@ -2656,7 +2631,12 @@ class ProductionV2Executor:
                 if not clean_ranges:
                     raise ValueError("packet-copy details do not include clean GOP ranges")
                 source_packets = _clean_gop_packet_digests(source_info.path, source_info, tuple(clean_ranges))
-                output_packets = _clean_gop_packet_digests(candidate, output_info, tuple(clean_ranges))
+                output_packets = _clean_gop_packet_digests(
+                    candidate,
+                    output_info,
+                    tuple(clean_ranges),
+                    time_shift_seconds=expected_shift,
+                )
                 passed = source_packets == output_packets and all(source_packets)
                 check(
                     "clean_gop_packets_preserved",

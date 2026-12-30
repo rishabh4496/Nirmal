@@ -225,6 +225,25 @@ describe('splice_mode serialization and validation', () => {
       fallback_reasons: ['codec_mismatch'],
     })
 
+    const nestedMetricsAssembly = parseJobSnapshotV2({
+      job_id: 'job-metrics-assembly',
+      state: 'completed',
+      metrics: {
+        assembly: {
+          packet_copied_frame_count: 192,
+          reencoded_frame_count: 48,
+          clean_passthrough_packet_copied: true,
+          fallback_reasons: [],
+        },
+      },
+    })
+    assert.deepEqual(nestedMetricsAssembly.splice_summary, {
+      packet_copied_frame_count: 192,
+      reencoded_frame_count: 48,
+      clean_passthrough_packet_copied: true,
+      fallback_reasons: [],
+    })
+
     const parseSplice = (upscaleApiV2 as Record<string, unknown>).parseSpliceAssemblySummary
     assert.equal(typeof parseSplice, 'function')
     assert.throws(

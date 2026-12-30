@@ -19,7 +19,7 @@ function isUpscalingMode(mode: UpscaleMode | undefined): boolean {
 function getSpliceModeNote(mode: UpscaleMode | undefined): string | null {
   if (!isUpscalingMode(mode)) return null;
   if (mode === 'restore_then_upscale' || mode === 'restore_then_upscale_and_subtitle') {
-    return 'Zero-Intermediate Direct RGB24 Feed (zero intermediate encode); final 4× output encodes at target resolution.';
+    return 'Zero-Intermediate Direct RGB24 Feed (zero intermediate encode); final upscaled output encodes at target resolution.';
   }
   return 'Upscaling encodes at target resolution (no packet copy); restore_then_upscale uses Zero-Intermediate Direct RGB24 Feed (zero intermediate encode).';
 }

@@ -421,6 +421,24 @@ class ReplacementFrameStore:
                 entry.path.unlink(missing_ok=True)
         raise KeyError(idx)
 
+    def discard_range(self, start_frame: int, end_frame: int) -> int:
+        """Release cached and spilled replacements in ``[start_frame, end_frame]`` inclusive."""
+        if self._closed or end_frame < start_frame:
+            return 0
+        removed = 0
+        for idx in [k for k in self._memory if start_frame <= k <= end_frame]:
+            arr = self._memory.pop(idx)
+            self._memory_bytes -= int(arr.nbytes)
+            removed += 1
+        for idx in [k for k in self._spilled if start_frame <= k <= end_frame]:
+            entry = self._spilled.pop(idx)
+            try:
+                entry.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            removed += 1
+        return removed
+
     def close(self, *, preserve_spill_files: bool = False) -> None:
         """Clear memory cache and remove indexed spills unless preservation is requested.
 
