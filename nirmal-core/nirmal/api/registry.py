@@ -243,6 +243,8 @@ def _kukkiri_artifact(
     expected_bytes: int,
     sha256: str,
     license: ArtifactLicense,
+    *,
+    source_path: str | None = None,
 ) -> ArtifactSpec:
     return _artifact(
         name,
@@ -252,7 +254,7 @@ def _kukkiri_artifact(
         license,
         source_repository=KUKKIRI_HF_REPO,
         pinned_revision=KUKKIRI_HF_REVISION,
-        source_path=relative_path,
+        source_path=source_path or relative_path,
     )
 
 
@@ -263,6 +265,7 @@ _RESTORE_DETECTOR_V2 = (
         141176868,
         "7b312f555dbe758cd97dfb7ee2ca3dc13b3c4017aa3138509ab944eb5c3e2ee4",
         KUKKIRI_GPL_ARTIFACT_LICENSE,
+        source_path="detectors/detector-v2/kiyo-detector-v2-detector.safetensors",
     ),
     _kukkiri_artifact(
         "detector-restore.json",
@@ -270,6 +273,7 @@ _RESTORE_DETECTOR_V2 = (
         2552,
         "8243d669afe2c1930f6f78347c1071aefe81cdf7c4196c229ffbfd3d991029a8",
         KUKKIRI_GPL_ARTIFACT_LICENSE,
+        source_path="detectors/detector-v2/kiyo-detector-v2-detector.json",
     ),
     _kukkiri_artifact(
         "detector-restore-b32-fp16.onnx",
@@ -277,6 +281,7 @@ _RESTORE_DETECTOR_V2 = (
         65103632,
         "72aa2d0c42accca5a5fa16b1e2e4a237b1dccd654c139aec10af92628681b51a",
         KUKKIRI_GPL_ARTIFACT_LICENSE,
+        source_path="detectors/detector-v2/kiyo-detector-v2-rfdetr-seg-medium.h16.onnx",
     ),
 )
 
@@ -288,6 +293,7 @@ _V4 = (
         141176868,
         "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327",
         KUKKIRI_GPL_ARTIFACT_LICENSE,
+        source_path="v4/kiyo-v4-detector.safetensors",
     ),
     _kukkiri_artifact(
         "detector.json",
@@ -295,6 +301,7 @@ _V4 = (
         2326,
         "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429",
         KUKKIRI_GPL_ARTIFACT_LICENSE,
+        source_path="v4/kiyo-v4-detector.json",
     ),
     _kukkiri_artifact(
         "restorer.safetensors",
@@ -302,6 +309,7 @@ _V4 = (
         39085084,
         "c7480977eb35246682fe6256959f7afe79f6db1f17ae8f6c2c16488a5fc6f766",
         KUKKIRI_GPL_ARTIFACT_LICENSE,
+        source_path="v4/kiyo-v4-restorer.safetensors",
     ),
     _kukkiri_artifact(
         "detector-b32-fp16.onnx",
@@ -309,6 +317,7 @@ _V4 = (
         65103632,
         "a9371a3a7899cc22e6be127cb1fb7b61e7cc79e2eeb5523a3eb13afbd2c107e0",
         KUKKIRI_GPL_ARTIFACT_LICENSE,
+        source_path="v4/kiyo-v4-detector-b32-fp16.onnx",
     ),
     *_RESTORE_DETECTOR_V2,
 )
@@ -320,6 +329,7 @@ _LTX_V12 = (
         141176868,
         "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327",
         KUKKIRI_GPL_ARTIFACT_LICENSE,
+        source_path="ltx-v1/kiyo-ltx-v1-detector.safetensors",
     ),
     _kukkiri_artifact(
         "detector.json",
@@ -327,6 +337,7 @@ _LTX_V12 = (
         2326,
         "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429",
         KUKKIRI_GPL_ARTIFACT_LICENSE,
+        source_path="ltx-v1/kiyo-ltx-v1-detector.json",
     ),
     _kukkiri_artifact(
         "restorer.safetensors",
@@ -334,6 +345,7 @@ _LTX_V12 = (
         39085084,
         "c7480977eb35246682fe6256959f7afe79f6db1f17ae8f6c2c16488a5fc6f766",
         KUKKIRI_GPL_ARTIFACT_LICENSE,
+        source_path="ltx-v1/kiyo-ltx-v1-restorer.safetensors",
     ),
     _kukkiri_artifact(
         "transformer.safetensors",
@@ -341,6 +353,7 @@ _LTX_V12 = (
         13364075432,
         "43e7d04bb8778f608971062a01217f75e638fe2b9f49505fbcd8e9f0986bfb09",
         KUKKIRI_LTX_ARTIFACT_LICENSE,
+        source_path="shared/ltx-2.5-22b-distilled/ltx-2.5-22b-distilled-transformer-int8.safetensors",
     ),
     _kukkiri_artifact(
         "vae.safetensors",
@@ -348,6 +361,7 @@ _LTX_V12 = (
         1452269922,
         "685b06ee3d9b2039647698fc4ea33175112462fc374e2777312c907897dfce8d",
         KUKKIRI_LTX_ARTIFACT_LICENSE,
+        source_path="ltx-v1/kiyo-ltx-v1-vae.safetensors",
     ),
     _kukkiri_artifact(
         "prompt.safetensors",
@@ -355,6 +369,7 @@ _LTX_V12 = (
         8388704,
         "46f8652e075d12b501f6a21bda80e373dd956aa0f1ce897ca0c82ff7b21af511",
         KUKKIRI_LTX_ARTIFACT_LICENSE,
+        source_path="ltx-v1/kiyo-ltx-v1-prompt.safetensors",
     ),
     _kukkiri_artifact(
         "lora.safetensors",
@@ -362,6 +377,7 @@ _LTX_V12 = (
         1308756368,
         "78a98c2f09f7069ada663d5105ec0a8a6b6896d002cf65026b3e723efa3c23b4",
         KUKKIRI_LTX_ARTIFACT_LICENSE,
+        source_path="ltx-v1.2/kiyo-ltx-v1.2-lora.safetensors",
     ),
     _kukkiri_artifact(
         "detector-b32-fp16.onnx",
@@ -369,6 +385,7 @@ _LTX_V12 = (
         65103632,
         "a9371a3a7899cc22e6be127cb1fb7b61e7cc79e2eeb5523a3eb13afbd2c107e0",
         KUKKIRI_GPL_ARTIFACT_LICENSE,
+        source_path="ltx-v1/kiyo-ltx-v1-detector-b32-fp16.onnx",
     ),
     *_RESTORE_DETECTOR_V2,
 )

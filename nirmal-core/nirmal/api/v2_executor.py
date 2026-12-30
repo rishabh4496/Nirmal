@@ -1420,6 +1420,7 @@ class ProductionV2Executor:
             strength=float(strength) if isinstance(strength, (int, float)) and not isinstance(strength, bool) else 1.05,
             window_frames=window_frames if isinstance(window_frames, int) and not isinstance(window_frames, bool) else 96,
             seam_overlap_frames=overlap_frames if isinstance(overlap_frames, int) and not isinstance(overlap_frames, bool) else 12,
+            crop_align_multiple=32,
             adapter_path=lora_paths[0] if len(lora_paths) == 1 else None,
         )
         create_worker = self._bindings.create_restore_worker or self._runtime.ltx_client
@@ -1524,16 +1525,28 @@ class ProductionV2Executor:
                     for index in range(span.start_frame, span.end_frame + 1):
                         yield replacements.get(index)
 
-                result = self._bindings.verify_frame_pairs(
-                    source_frames(),
-                    restored_frames(),
-                    detector=detector,
-                    rois=tuple(rois),
-                    start_frame=span.start_frame,
-                    source_sha256=source_sha,
-                    retries_used=span.retry_count,
-                    settings=verification_settings,
-                )
+                verify_kwargs: dict[str, Any] = {
+                    "detector": detector,
+                    "rois": tuple(rois),
+                    "start_frame": span.start_frame,
+                    "source_sha256": source_sha,
+                    "retries_used": span.retry_count,
+                    "settings": verification_settings,
+                    "span_kind": str(getattr(span.kind, "value", span.kind)),
+                }
+                try:
+                    result = self._bindings.verify_frame_pairs(
+                        source_frames(),
+                        restored_frames(),
+                        **verify_kwargs,
+                    )
+                except TypeError:
+                    verify_kwargs.pop("span_kind", None)
+                    result = self._bindings.verify_frame_pairs(
+                        source_frames(),
+                        restored_frames(),
+                        **verify_kwargs,
+                    )
                 results.append(result)
                 verified_frames += result.frame_count
                 ctx.telemetry.report("verify", verified_frames, total_frames, extra={"span_status": result.status.value, "thresholds_calibrated": result.thresholds_calibrated})

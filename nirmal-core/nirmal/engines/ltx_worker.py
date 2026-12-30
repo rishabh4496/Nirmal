@@ -85,7 +85,7 @@ class LtxWorkerConfig:
     temp_root: str | Path | None = None
     device: str = "cuda"
     compile: bool = False
-    timeout_seconds: float = 300.0
+    timeout_seconds: float = 1200.0
     runtime_probe_timeout_seconds: float = 60.0
     kill_grace_seconds: float = 5.0
     forbidden_write_roots: tuple[str | Path, ...] = DEFAULT_FORBIDDEN_WRITE_ROOTS

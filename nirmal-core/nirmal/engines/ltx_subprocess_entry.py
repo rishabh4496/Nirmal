@@ -333,6 +333,40 @@ def _run_request(request_path: Path) -> int:
         crops_bgr = _to_bgr(np, crops_bytes, crops_desc)
         lead_bgr = _to_bgr(np, lead_bytes, lead_desc) if lead_desc is not None and lead_bytes is not None else None
 
+        # Auto-size transformer block streaming for <=24 GB CUDA GPUs (e.g. RTX 4070 12 GB,
+        # RTX 3060 6 GB) when the caller did not pin resident_blocks, preventing Windows WDDM
+        # shared-RAM VRAM spillover.
+        if device.startswith("cuda") and resident_blocks is None:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    total_vram_gb = torch.cuda.get_device_properties(0).total_memory / float(1024**3)
+                    if total_vram_gb < 31.0:
+                        resident_blocks = max(0, min(48, int(3 * (total_vram_gb - 16.0))))
+                    if total_vram_gb < 8.5 and not low_memory:
+                        low_memory = True
+                    runtime["auto_vram_gb"] = round(total_vram_gb, 2)
+                    runtime["resolved_resident_blocks"] = resident_blocks
+                    runtime["resolved_low_memory"] = low_memory
+            except Exception:
+                pass
+
+        # LTX-2.5 Video VAE uses 32x spatial downsampling; reflect-pad non-32-multiple crops
+        # and trim back to the exact requested (N, H, W, 3) output geometry.
+        orig_h, orig_w = int(crops_bgr.shape[1]), int(crops_bgr.shape[2])
+        pad_h = (32 - (orig_h % 32)) % 32
+        pad_w = (32 - (orig_w % 32)) % 32
+        if pad_h or pad_w:
+            pad_mode = "reflect" if (orig_h > pad_h and orig_w > pad_w) else "edge"
+            crops_bgr = np.ascontiguousarray(
+                np.pad(crops_bgr, ((0, 0), (0, pad_h), (0, pad_w), (0, 0)), mode=pad_mode)
+            )
+            if lead_bgr is not None:
+                lead_bgr = np.ascontiguousarray(
+                    np.pad(lead_bgr, ((0, 0), (0, pad_h), (0, pad_w), (0, 0)), mode=pad_mode)
+                )
+
         try:
             restorer = LtxRestorer(
                 weights_dir=weights_dir,
@@ -354,6 +388,9 @@ def _run_request(request_path: Path) -> int:
                 f"LtxRestorer failed ({type(exc).__name__}): {exc}",
                 exit_code=5,
             ) from exc
+
+        if isinstance(output_bgr, np.ndarray) and (pad_h or pad_w):
+            output_bgr = np.ascontiguousarray(output_bgr[:, :orig_h, :orig_w, :])
 
         if not isinstance(output_bgr, np.ndarray):
             raise _WorkerFailure(

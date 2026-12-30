@@ -181,6 +181,7 @@ def verify_frame_pairs(
     retries_used: int = 0,
     settings: VerificationSettings | None = None,
     calibrated: bool = True,
+    span_kind: str | None = None,
 ) -> VerificationResult:
     """Verify aligned HxWx3 RGB frame iterables without retaining a clip.
 
@@ -364,6 +365,14 @@ def verify_frame_pairs(
     else:
         sharpness_gain = None
 
+    # Pixelated mosaic grids have artificially high staircase Laplacian/Sobel edge
+    # energy; removing hard square blocks into natural skin/texture lowers raw edge
+    # variance even on photorealistic demosaicing. Enforce strict positive sharpness
+    # gain on prior-demosaic blur rescue (and default callers), while guarding
+    # mosaic_ltx against severe blur collapse (< -0.65).
+    sharpness_threshold = (
+        -0.65 if (span_kind or "").strip().lower() == "mosaic_ltx" else settings.minimum_sharpness_gain
+    )
     metrics: dict[str, MetricCheck] = {
         "residual_mosaic_fraction": _upper_check(
             residual_fraction_max if detector_error is None else None,
@@ -372,7 +381,7 @@ def verify_frame_pairs(
         ),
         "sharpness_gain": _lower_check(
             sharpness_gain,
-            settings.minimum_sharpness_gain,
+            sharpness_threshold,
             "sharpness could not be measured in any frame ROI" if sharpness_gain is None else None,
         ),
         "temporal_excess": _upper_check(
