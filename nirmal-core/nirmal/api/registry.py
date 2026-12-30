@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
+from pathlib import Path
 
 HF_ORIGIN = "https://huggingface.co"
 KUKKIRI_HF_REPO = "treehog/kukkiri"
@@ -208,6 +210,49 @@ LTX25_COMMUNITY_LICENSE = ArtifactLicense(
     (
         "Verified from Lightricks/LTX-2.5 gated Hugging Face repository (HF_TOKEN required): "
         "LTX-2.5 IC-LoRA weights are distributed under the LTX-2.x Community License (Non-Commercial)."
+    ),
+)
+
+YUNET_MIT_LICENSE = ArtifactLicense(
+    "MIT",
+    "MIT",
+    "verified",
+    (
+        "Verified from OpenCV Zoo's face_detection_yunet model directory LICENSE: the YuNet model "
+        "files are covered by MIT. Source: "
+        "https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet."
+    ),
+)
+
+CODEFORMER_NTU_S_LAB_LICENSE = ArtifactLicense(
+    "NTU-S-Lab-1.0",
+    "NTU-S-Lab-1.0 (non-commercial research)",
+    "verified",
+    (
+        "Verified from the official sczhou/CodeFormer LICENSE and README: CodeFormer is licensed "
+        "under NTU S-Lab License 1.0, for non-commercial research use. Source: "
+        "https://github.com/sczhou/CodeFormer."
+    ),
+)
+
+GFPGAN_APACHE_LICENSE = ArtifactLicense(
+    "Apache-2.0-with-third-party-exceptions",
+    "Apache-2.0 with third-party exceptions",
+    "verified",
+    (
+        "Verified from the official TencentARC/GFPGAN LICENSE: GFPGAN is under Apache License 2.0 "
+        "except for the third-party components listed there. Source: "
+        "https://github.com/TencentARC/GFPGAN/blob/master/LICENSE."
+    ),
+)
+
+RESTORMER_MIT_LICENSE = ArtifactLicense(
+    "MIT",
+    "MIT",
+    "verified",
+    (
+        "Verified from the official swz30/Restormer LICENSE.md, which declares MIT. Source: "
+        "https://github.com/swz30/Restormer/blob/main/LICENSE.md."
     ),
 )
 
@@ -533,6 +578,148 @@ REGISTRY: tuple[ModelSpec, ...] = (
 BY_ID = {model.model_id: model for model in REGISTRY}
 DETECTOR_IDS = frozenset({"rfdetr-seg-medium"})
 RESTORATION_MODEL_IDS = frozenset(BY_ID) - DETECTOR_IDS
+
+
+SPECIALIST_MODELS: tuple[ModelSpec, ...] = (
+    ModelSpec(
+        "yunet-face-router",
+        "YuNet Face Router",
+        "2023mar",
+        ("cpu", "vram=0mb"),
+        (
+            _artifact(
+                "face_detection_yunet_2023mar.onnx",
+                "restoration/specialists/face_detection_yunet_2023mar.onnx",
+                232589,
+                "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+                YUNET_MIT_LICENSE,
+                source_repository="opencv/opencv_zoo",
+                source_path="models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+            ),
+        ),
+        (
+            "OpenCV Zoo YuNet face detector used for CPU face routing. The locally installed ONNX "
+            "checkpoint is pinned by exact byte size and SHA-256."
+        ),
+    ),
+    ModelSpec(
+        "codeformer-face",
+        "CodeFormer Face",
+        None,
+        None,
+        (
+            _artifact(
+                "codeformer.pth",
+                "restoration/specialists/codeformer.pth",
+                376637898,
+                "1009e537e0c2a07d4cabce6355f53cb66767cd4b4297ec7a4a64ca4b8a5684b7",
+                CODEFORMER_NTU_S_LAB_LICENSE,
+                source_repository="sczhou/CodeFormer",
+                source_path="weights/CodeFormer/codeformer.pth",
+            ),
+        ),
+        (
+            "CodeFormer face depixelation and restoration checkpoint. The locally installed "
+            "checkpoint is pinned by exact byte size and SHA-256."
+        ),
+    ),
+    ModelSpec(
+        "gfpgan-v1.4",
+        "GFPGAN v1.4",
+        "v1.4",
+        None,
+        (
+            _artifact(
+                "GFPGANv1.4.pth",
+                "restoration/specialists/GFPGANv1.4.pth",
+                348632874,
+                "e2cd4703ab14f4d01fd1383a8a8b266f9a5833dacee8e6a79d3bf21a1b6be5ad",
+                GFPGAN_APACHE_LICENSE,
+                source_repository="TencentARC/GFPGAN",
+                source_path="experiments/pretrained_models/GFPGANv1.4.pth",
+            ),
+        ),
+        (
+            "TencentARC GFPGAN v1.4 face restoration checkpoint. The locally installed checkpoint "
+            "is pinned by exact byte size and SHA-256."
+        ),
+    ),
+    ModelSpec(
+        "restormer-defocus",
+        "Restormer Defocus Deblurring",
+        None,
+        None,
+        (
+            _artifact(
+                "single_image_defocus_deblurring.pth",
+                "restoration/specialists/single_image_defocus_deblurring.pth",
+                104700429,
+                "7dce451f33f8f5e0faf7c4e3996e5dcc1bd425ecd1ada99b0f9750e490fd4c9e",
+                RESTORMER_MIT_LICENSE,
+                source_repository="swz30/Restormer",
+                source_path="Defocus_Deblurring/pretrained_models/single_image_defocus_deblurring.pth",
+            ),
+        ),
+        (
+            "Restormer single-image defocus deblurring checkpoint. The locally installed checkpoint "
+            "is pinned by exact byte size and SHA-256."
+        ),
+    ),
+    ModelSpec(
+        "restormer-motion",
+        "Restormer Motion Deblurring",
+        None,
+        None,
+        (
+            _artifact(
+                "motion_deblurring.pth",
+                "restoration/specialists/motion_deblurring.pth",
+                104700429,
+                "194e38fb5b607c9dc5a5b3e08e65b2e79ee2bf0ef5048e0612f6b2ff2f79da31",
+                RESTORMER_MIT_LICENSE,
+                source_repository="swz30/Restormer",
+                source_path="Motion_Deblurring/pretrained_models/motion_deblurring.pth",
+            ),
+        ),
+        (
+            "Restormer motion deblurring checkpoint. The locally installed checkpoint is pinned by "
+            "exact byte size and SHA-256."
+        ),
+    ),
+)
+SPECIALIST_BY_ID = {model.model_id: model for model in SPECIALIST_MODELS}
+
+
+def verify_specialist_artifact(specialist_id: str, root: str | Path) -> bool:
+    """Verify a specialist's pinned artifact under a models root.
+
+    ``root`` is the models directory containing ``restoration/specialists``. Unknown
+    IDs, incomplete pins, missing files, paths that resolve outside the root, size
+    mismatches, and SHA-256 mismatches all fail closed.
+    """
+    model = SPECIALIST_BY_ID.get(specialist_id)
+    if model is None or len(model.artifacts) != 1:
+        return False
+
+    artifact = model.artifacts[0]
+    if artifact.expected_bytes is None or not artifact.sha256:
+        return False
+
+    try:
+        resolved_root = Path(root).resolve(strict=True)
+        artifact_path = (resolved_root / artifact.relative_path).resolve(strict=True)
+        artifact_path.relative_to(resolved_root)
+        if not artifact_path.is_file() or artifact_path.stat().st_size != artifact.expected_bytes:
+            return False
+
+        digest = hashlib.sha256()
+        with artifact_path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+    return digest.hexdigest() == artifact.sha256.casefold()
 
 
 def _license_status_for_display(license: ArtifactLicense) -> str:
