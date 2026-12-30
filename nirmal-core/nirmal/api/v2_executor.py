@@ -11,6 +11,8 @@ Modes and their real stage bindings:
   with source audio stream-copied and source color tags.
 * ``restore_then_upscale`` (+ ``_and_subtitle``): verified restoration RGB24
   frames and decoded clean source frames feed the upscaler directly.
+* ``convert_only`` (+ ``_and_subtitle``): local perceptual FFmpeg conversion,
+  optional subtitle mux, then the same output-verification publication gate.
 
 Every job ends in an output-verification gate (decoded frame count, duration,
 A/V offset, bit-exact audio packets, color tags, geometry, subtitle streams);
@@ -51,12 +53,15 @@ from nirmal.core import JobStore
 from nirmal.core.models_v2 import (
     ALL_V2_MODES,
     COMBINED_SUBTITLE_MODES,
+    CONVERT_MODES,
+    ConvertSettings,
     RESTORATION_MODES,
     SUBTITLE_MODES,
     UPSCALE_MODES,
     V2_MODE_STAGES,
     VIDEO_REQUIRED_MODES,
 )
+from nirmal.convert.encoder import ConversionCancelled, _pixel_bit_depth, _terminate_process_tree, run_convert_encode
 from nirmal.muxer.subtitles import (
     SubtitleMuxError,
     mux_generated_english_subtitles,
@@ -404,6 +409,7 @@ class _MediaInfo:
     path: Path
     width: int
     height: int
+    pixel_format: str
     fps: Fraction
     time_base: Fraction
     frame_pts: tuple[int, ...]
@@ -482,6 +488,7 @@ def _media_info(path: Path, stop: Callable[[], bool] | None = None) -> _MediaInf
         path=path,
         width=width,
         height=height,
+        pixel_format=str(video.get("pix_fmt") or "unknown"),
         fps=fps,
         time_base=time_base,
         frame_pts=tuple(pts),
@@ -973,7 +980,7 @@ class _JobContext:
 
 
 class ProductionV2Executor:
-    """Run real v2 jobs for all seven modes through verified local stages.
+    """Run real v2 jobs through verified local stages.
 
     Submission returns once a background task owns the job. Stage work runs on
     a worker thread; Stop and Pause are honored only at work boundaries (scan
@@ -1026,6 +1033,8 @@ class ProductionV2Executor:
             if not isinstance(request.get("subtitle"), dict):
                 raise V2WorkerUnavailable("The frozen subtitle selection is unavailable.")
         elif mode in VIDEO_REQUIRED_MODES:
+            if request.get("convert") is not None and not isinstance(request.get("convert"), dict):
+                raise V2WorkerUnavailable("The frozen conversion settings are unavailable.")
             if mode in RESTORATION_MODES and not isinstance(request.get("restoration_settings"), dict):
                 raise V2WorkerUnavailable("The frozen restoration settings are unavailable.")
             if mode in UPSCALE_MODES and not isinstance(request.get("upscale"), dict):
@@ -1036,6 +1045,11 @@ class ProductionV2Executor:
                     raise V2WorkerUnavailable("The frozen subtitle action is unavailable.")
                 if action == "generate" and not isinstance(request.get("subtitle"), dict):
                     raise V2WorkerUnavailable("The frozen subtitle selection is unavailable.")
+        elif mode in CONVERT_MODES:
+            if not isinstance(request.get("convert"), dict):
+                raise V2WorkerUnavailable("The frozen conversion settings are unavailable.")
+            if mode == "convert_and_subtitle" and not isinstance(request.get("subtitle"), dict):
+                raise V2WorkerUnavailable("The frozen subtitle selection is unavailable.")
         else:
             raise V2WorkerUnavailable("Unsupported v2 job mode.")
         if self._closed:
@@ -1411,13 +1425,17 @@ class ProductionV2Executor:
 
         ctx.control.boundary("assemble")
         subtitle_mode = ctx.mode in SUBTITLE_MODES
+        convert_settings_data = ctx.request.get("convert")
+        needs_conversion = isinstance(convert_settings_data, dict)
         final_candidate = ctx.output.with_name(f".{ctx.output.stem}.nirmal-{uuid.uuid4().hex}.candidate{ctx.output.suffix}")
         ctx.output.parent.mkdir(parents=True, exist_ok=True)
         ctx.candidates.append(final_candidate)
-        video_destination = ctx.workdir / f"video{ctx.output.suffix}" if subtitle_mode else final_candidate
+        video_destination = ctx.workdir / f"video{ctx.output.suffix}" if subtitle_mode or needs_conversion else final_candidate
         assembly_result: dict[str, Any] | None = None
         smart_splice_details: Mapping[str, Any] | None = None
-        if upscaled is not None:
+        if ctx.mode in CONVERT_MODES:
+            expected_geometry = (source_info.width, source_info.height)
+        elif upscaled is not None:
             self._final_mux_upscaled(ctx, upscaled, source_info, video_destination, include_subtitles=not subtitle_mode)
             expected_geometry = (upscaled.width, upscaled.height)
         elif restore.has_replacements:
@@ -1431,6 +1449,53 @@ class ProductionV2Executor:
         else:
             self._remux_source(ctx, source_info, video_destination, include_subtitles=not subtitle_mode)
             expected_geometry = (source_info.width, source_info.height)
+        if needs_conversion:
+            conversion_source = ctx.source if ctx.mode in CONVERT_MODES else video_destination
+            conversion_destination = ctx.workdir / f"converted{ctx.output.suffix}" if subtitle_mode else final_candidate
+            output_settings = ctx.request.get("output") or {}
+            convert_settings = ConvertSettings.model_validate(convert_settings_data)
+
+            def conversion_progress(progress: dict[str, Any]) -> None:
+                done = progress.get("frames_done")
+                ctx.telemetry.report(
+                    "assemble",
+                    min(int(done), source_info.frame_count) if isinstance(done, int) and not isinstance(done, bool) else 0,
+                    source_info.frame_count,
+                    extra={"operation": str(progress.get("operation") or "convert_encode")},
+                )
+
+            try:
+                convert_outcome = run_convert_encode(
+                    conversion_source,
+                    conversion_destination,
+                    convert_settings,
+                    container=str(output_settings.get("container") or ctx.output.suffix.lstrip(".")),
+                    color_policy=str(output_settings.get("color_policy") or "sdr_bt709_only"),
+                    cancel_check=ctx.control.stop_requested,
+                    progress_callback=conversion_progress,
+                    workdir=ctx.workdir,
+                )
+            except ConversionCancelled:
+                if ctx.control.stop_requested():
+                    raise _StopRequested() from None
+                raise _ExecutionError("convert_cancelled", "The conversion process ended unexpectedly.", stage="assemble") from None
+            ctx.metrics["convert"] = {
+                "encoder": convert_outcome.encoder,
+                "codec": convert_outcome.codec,
+                "output_bytes": convert_outcome.output_bytes,
+                "duration_seconds": round(convert_outcome.duration_seconds, 6),
+                "chosen_crf": convert_outcome.chosen_crf,
+                "estimated_bytes": convert_outcome.estimated_bytes,
+                "estimated_ratio": round(convert_outcome.estimated_ratio, 4),
+                "estimated_vmaf": convert_outcome.estimated_vmaf,
+                "estimated_xpsnr": convert_outcome.estimated_xpsnr,
+                "measured_vmaf": convert_outcome.measured_vmaf,
+                "measured_xpsnr": convert_outcome.measured_xpsnr,
+                "quality_metric": convert_outcome.quality_metric,
+                "vmaf_floor_warning": convert_outcome.vmaf_floor_warning,
+                "faststart_verified": convert_outcome.faststart_verified,
+            }
+            video_destination = conversion_destination
         subtitle_result: dict[str, Any] | None = None
         sidecar_candidate: Path | None = None
         if subtitle_mode:
@@ -2419,7 +2484,16 @@ class ProductionV2Executor:
                 args += [option, value]
         return args
 
-    def _run_ffmpeg(self, ctx: _JobContext, command: list[str], *, stage: str, total_frames: int, label: str) -> None:
+    def _run_ffmpeg(
+        self,
+        ctx: _JobContext,
+        command: list[str],
+        *,
+        stage: str,
+        total_frames: int,
+        label: str,
+        timeout_seconds: float = 24 * 60 * 60,
+    ) -> None:
         process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
@@ -2448,19 +2522,20 @@ class ProductionV2Executor:
         readers = [threading.Thread(target=read_progress, daemon=True), threading.Thread(target=read_errors, daemon=True)]
         for reader in readers:
             reader.start()
+        started = time.monotonic()
         try:
             while process.poll() is None:
                 if ctx.control.stop_requested():
-                    process.kill()
-                    process.wait(timeout=30)
+                    _terminate_process_tree(process)
                     raise _StopRequested()
+                if time.monotonic() - started > timeout_seconds:
+                    _terminate_process_tree(process)
+                    raise _ExecutionError("ffmpeg_timeout", f"FFmpeg {label} exceeded its time limit.", stage=stage)
                 ctx.telemetry.report(stage, min(latest["frame"], total_frames), total_frames, extra={"operation": label})
                 time.sleep(0.25)
         finally:
             if process.poll() is None:
-                process.kill()
-                with contextlib.suppress(Exception):
-                    process.wait(timeout=30)
+                _terminate_process_tree(process)
             for reader in readers:
                 reader.join(timeout=5)
         if process.returncode != 0:
@@ -2579,11 +2654,17 @@ class ProductionV2Executor:
         check("geometry", (output_info.width, output_info.height) == geometry, f"{output_info.width}x{output_info.height}", f"{geometry[0]}x{geometry[1]}")
         check("audio_stream_count", output_info.audio_stream_count == source_info.audio_stream_count, output_info.audio_stream_count, source_info.audio_stream_count)
         if source_info.audio_stream_count:
+            convert_settings = getattr(ctx, "request", {}).get("convert")
+            audio_transcoded = isinstance(convert_settings, dict) and convert_settings.get("audio_mode", "copy") != "copy"
             payload_match = len(source_audio) == len(output_audio) and all(
                 left[:2] == right[:2] for left, right in zip(source_audio, output_audio)
             )
-            check("audio_bitexact", payload_match, [item[0] for item in output_audio], [item[0] for item in source_audio], "Audio packets must be stream-copied byte for byte.")
-            audio_dur_tolerance = 0.05 if (is_mp4_to_mkv and payload_match) else 0.0
+            if not audio_transcoded:
+                check("audio_bitexact", payload_match, [item[0] for item in output_audio], [item[0] for item in source_audio], "Audio packets must be stream-copied byte for byte.")
+            audio_dur_tolerance = max(
+                0.05 if audio_transcoded or (is_mp4_to_mkv and payload_match) else 0.0,
+                float(source_info.frame_duration) if audio_transcoded else 0.0,
+            )
             duration_match = len(source_audio) == len(output_audio) and all(
                 left[3] is not None
                 and right[3] is not None
@@ -2595,17 +2676,24 @@ class ProductionV2Executor:
                 duration_match,
                 [round(item[3], 6) if item[3] is not None else None for item in output_audio],
                 [round(item[3], 6) if item[3] is not None else None for item in source_audio],
-                "Copied audio packet timelines must retain each stream's measured duration within one timestamp tick.",
+                "Audio packet timelines must retain each stream's measured duration within one timestamp tick or one video frame after transcoding.",
             )
             if source_info.video_start_seconds is not None and source_info.audio_start_seconds is not None and output_info.video_start_seconds is not None and output_info.audio_start_seconds is not None:
                 source_offset = source_info.video_start_seconds - source_info.audio_start_seconds
                 output_offset = (output_info.video_start_seconds - expected_shift) - output_info.audio_start_seconds
-                check("av_sync_offset", abs(output_offset - source_offset) <= frame_seconds + 1e-6, round(output_offset, 6), round(source_offset, 6), "Video/audio start offset must match within one frame.")
+                sync_tolerance = max(frame_seconds, 0.05 if audio_transcoded else 0.0)
+                check("av_sync_offset", abs(output_offset - source_offset) <= sync_tolerance + 1e-6, round(output_offset, 6), round(source_offset, 6), "Video/audio start offset must match within one frame.")
+        preserve_source = (getattr(ctx, "request", {}).get("output") or {}).get("color_policy") == "preserve_source"
         for key in ("color_primaries", "color_transfer", "color_space", "color_range"):
             expected = source_info.color.get(key)
             measured = output_info.color.get(key)
             defaults = {None, "tv"} if key == "color_range" else {None, "bt709"}
-            check(key, measured == expected if expected else measured in defaults, measured, expected)
+            passed = measured == expected if preserve_source or expected else measured in defaults
+            check(key, passed, measured, expected)
+        if preserve_source:
+            source_depth = _pixel_bit_depth(source_info.pixel_format)
+            output_depth = _pixel_bit_depth(output_info.pixel_format)
+            check("bit_depth", output_depth >= source_depth, output_depth, f">={source_depth}")
         if subtitle_result is not None:
             expected_subtitles = len(source_info.subtitle_codecs) + (1 if subtitle_result.get("generated_subtitle_codec") else 0)
             check("subtitle_stream_count", len(output_info.subtitle_codecs) == expected_subtitles, len(output_info.subtitle_codecs), expected_subtitles)
