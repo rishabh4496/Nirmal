@@ -482,7 +482,33 @@ def _infer_num_blocks(state: Mapping[str, Any]) -> int:
     return max(indexes) + 1 if indexes else 7
 
 
-def _chunk_plan(frame_count: int, height: int, width: int, device: str, total_vram_bytes: int | None) -> tuple[int, int]:
+def _chunk_plan(
+    frame_count: int,
+    height: int,
+    width: int,
+    device: str,
+    total_vram_bytes: int | None,
+    gpu_memory_cap_percent: int | None = None,
+    vram_cap_bytes: int | None = None,
+) -> tuple[int, int]:
+    if gpu_memory_cap_percent is not None and (
+        type(gpu_memory_cap_percent) is not int or not 1 <= gpu_memory_cap_percent <= 100
+    ):
+        raise ValueError("gpu_memory_cap_percent must be an integer between 1 and 100")
+    if vram_cap_bytes is not None and (type(vram_cap_bytes) is not int or vram_cap_bytes <= 0):
+        raise ValueError("vram_cap_bytes must be a positive integer")
+
+    effective_vram_bytes = total_vram_bytes
+    if gpu_memory_cap_percent is not None and total_vram_bytes is not None:
+        percent_cap = total_vram_bytes * gpu_memory_cap_percent // 100
+        effective_vram_bytes = min(effective_vram_bytes, percent_cap)
+    if vram_cap_bytes is not None:
+        effective_vram_bytes = (
+            min(effective_vram_bytes, vram_cap_bytes)
+            if effective_vram_bytes is not None
+            else vram_cap_bytes
+        )
+
     area = height * width
     if area <= 256 * 256:
         chunk = 16
@@ -494,7 +520,7 @@ def _chunk_plan(frame_count: int, height: int, width: int, device: str, total_vr
         chunk = 2
     else:
         chunk = 1
-    if device.startswith("cuda") and total_vram_bytes is not None and total_vram_bytes < 8 * 1024**3:
+    if device.startswith("cuda") and effective_vram_bytes is not None and effective_vram_bytes < 8 * 1024**3:
         if area > 256 * 256:
             chunk = max(1, chunk // 2)
     elif device == "cpu":
@@ -563,6 +589,8 @@ class KiyoV4WorkerClient:
         timeout_seconds: float | None = None,
         cancel_event: Any = None,
         request_id: str | None = None,
+        gpu_memory_cap_percent: int | None = None,
+        vram_cap_bytes: int | None = None,
         **_: Any,
     ) -> Any:
         del resident_blocks, map_blocks, low_memory
@@ -635,9 +663,21 @@ class KiyoV4WorkerClient:
             total_vram_bytes = None
             if device.type == "cuda":
                 total_vram_bytes = int(torch.cuda.get_device_properties(device).total_memory)
-            chunk_frames, overlap = _chunk_plan(len(model_bgr), padded_h, padded_w, str(device), total_vram_bytes)
+            chunk_frames, overlap = _chunk_plan(
+                len(model_bgr),
+                padded_h,
+                padded_w,
+                str(device),
+                total_vram_bytes,
+                gpu_memory_cap_percent=gpu_memory_cap_percent,
+                vram_cap_bytes=vram_cap_bytes,
+            )
             if self.chunk_frames is not None:
-                chunk_frames = max(1, min(16, int(self.chunk_frames)))
+                requested_chunk = max(1, min(16, int(self.chunk_frames)))
+                if gpu_memory_cap_percent is not None or vram_cap_bytes is not None:
+                    chunk_frames = min(requested_chunk, chunk_frames)
+                else:
+                    chunk_frames = requested_chunk
             if self.overlap_frames is not None:
                 overlap = max(0, min(chunk_frames - 1, int(self.overlap_frames)))
             stride = max(1, chunk_frames - overlap)

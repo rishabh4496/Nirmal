@@ -1,4 +1,4 @@
-"""Bounded-memory, fail-closed, calibrated Stage 3 verification of paired RGB frames.
+"""Bounded-memory, fail-closed Stage 3 verification of paired RGB frames.
 
 Implements:
 - Real Residual Block Check (via caller-supplied ``ResidualBlockDetector``, e.g.
@@ -180,7 +180,7 @@ def verify_frame_pairs(
     source_sha256: str | None = None,
     retries_used: int = 0,
     settings: VerificationSettings | None = None,
-    calibrated: bool = True,
+    calibrated: bool = False,
     span_kind: str | None = None,
 ) -> VerificationResult:
     """Verify aligned HxWx3 RGB frame iterables without retaining a clip.
@@ -438,7 +438,11 @@ def plan_verification_escalation(
             next_strength=float(current_strength),
             next_rescue_mode=current_rescue_mode,
             flagged=False,
-            reason="Stage 3 verification passed all calibrated gates.",
+            reason=(
+                "Stage 3 verification passed all calibrated gates."
+                if result.thresholds_calibrated
+                else "Stage 3 verification passed, but the thresholds lack calibration evidence."
+            ),
         )
 
     if result.status is VerificationStatus.UNAVAILABLE:

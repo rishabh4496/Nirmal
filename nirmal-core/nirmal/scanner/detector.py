@@ -50,28 +50,57 @@ def _find_artifact(root: Path, relative_path: str, fallback_names: tuple[str, ..
     return next((path.resolve(strict=True) for path in candidates if path.is_file()), None)
 
 
-def inspect_rfdetr_artifact(weights_root: str | Path) -> DetectorArtifact:
-    """Verify the fine-tuned RF-DETR file against Nirmal's licensed registry row."""
+def inspect_rfdetr_artifact(
+    weights_root: str | Path,
+    *,
+    detector_id: str = "rfdetr-seg-medium",
+) -> DetectorArtifact:
+    """Verify a fine-tuned RF-DETR artifact against its licensed registry row.
+
+    ``detector-v2`` is the separately pinned detector bundle nested in the Kiyo
+    v4 model root. The stable ``rfdetr-seg-medium`` selector keeps its existing
+    v4/LTX-compatible lookup behavior.
+    """
 
     from nirmal.api.registry import BY_ID
 
-    model = BY_ID.get("rfdetr-seg-medium")
+    if detector_id == "detector-v2":
+        model = BY_ID.get("kiyo-v4")
+        weight_name = "detector-restore.safetensors"
+        metadata_name = "detector-restore.json"
+        weight_fallbacks = (
+            "detectors/detector-v2/detector.safetensors",
+            "detector-v2/detector.safetensors",
+            "detector.safetensors",
+        )
+        metadata_fallbacks = (
+            "detectors/detector-v2/detector.json",
+            "detector-v2/detector.json",
+        )
+    elif detector_id == "rfdetr-seg-medium":
+        model = BY_ID.get("rfdetr-seg-medium")
+        weight_name = "detector.safetensors"
+        metadata_name = "detector.json"
+        weight_fallbacks = ("ltx-v1.2/detector.safetensors",)
+        metadata_fallbacks = ("ltx-v1.2/detector.json",)
+    else:
+        raise DetectorGateError(f"unsupported RF-DETR detector ID: {detector_id}")
     if model is None:
-        raise DetectorGateError("rfdetr-seg-medium is missing from the model registry")
+        raise DetectorGateError(f"the {detector_id} detector registry row is missing")
     if model.license_status != "verified" or not model.license_id:
         raise DetectorGateError("RF-DETR fine-tuned weight license is not verified: " + model.license_evidence)
-    weights_spec = next((artifact for artifact in model.artifacts if artifact.name == "detector.safetensors"), None)
-    metadata_spec = next((artifact for artifact in model.artifacts if artifact.name == "detector.json"), None)
+    weights_spec = next((artifact for artifact in model.artifacts if artifact.name == weight_name), None)
+    metadata_spec = next((artifact for artifact in model.artifacts if artifact.name == metadata_name), None)
     if not weights_spec or not metadata_spec or not weights_spec.expected_bytes or not weights_spec.sha256:
         raise DetectorGateError("registry does not contain complete detector weight identity evidence")
     root = Path(weights_root).resolve(strict=True)
-    weights_path = _find_artifact(root, weights_spec.relative_path, ("ltx-v1.2/detector.safetensors",))
+    weights_path = _find_artifact(root, weights_spec.relative_path, weight_fallbacks)
     if weights_path is None:
         raise DetectorGateError("the registered fine-tuned RF-DETR safetensors artifact was not found")
     metadata_path = _find_artifact(
         root,
         metadata_spec.relative_path,
-        ("ltx-v1.2/detector.json", str(weights_path.parent / "detector.json")),
+        (*metadata_fallbacks, str(weights_path.parent / "detector.json")),
     )
     if metadata_path is None:
         raise DetectorGateError("the matching RF-DETR detector.json metadata was not found")
@@ -130,9 +159,11 @@ class RfdetrDetector:
         model: Any,
         *,
         class_to_kind: Mapping[str, SpanKind] | None = None,
+        detector_id: str = "rfdetr-seg-medium",
     ) -> None:
         self.artifact = artifact
         self._model = model
+        self.detector_id = detector_id
         requested_mapping = (
             {"mosaic": "mosaic_ltx", "face_mosaic": "mosaic_ltx"}
             if class_to_kind is None
@@ -160,8 +191,9 @@ class RfdetrDetector:
         device: str = "cuda",
         temp_dir: str | Path | None = None,
         class_to_kind: Mapping[str, SpanKind] | None = None,
+        detector_id: str = "rfdetr-seg-medium",
     ) -> "RfdetrDetector":
-        artifact = inspect_rfdetr_artifact(weights_root)
+        artifact = inspect_rfdetr_artifact(weights_root, detector_id=detector_id)
         try:
             import torch
             from safetensors.torch import load_file
@@ -200,7 +232,7 @@ class RfdetrDetector:
         model_names = tuple(getattr(model, "class_names", ()))
         if model_names and model_names != artifact.class_names:
             raise DetectorGateError("loaded RF-DETR class names differ from the verified detector metadata")
-        return cls(artifact, model, class_to_kind=class_to_kind)
+        return cls(artifact, model, class_to_kind=class_to_kind, detector_id=detector_id)
 
     def predict_raw(self, frame_index: int, image_rgb, *, threshold: float = 0.35) -> tuple[RawPrediction, ...]:
         if frame_index < 0 or not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:

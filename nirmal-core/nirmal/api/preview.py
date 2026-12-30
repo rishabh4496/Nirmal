@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import gc
+import json
 import os
 import re
 import struct
@@ -19,7 +20,7 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .model_hub import DEFAULT_MODELS_ROOT
+from .model_hub import DEFAULT_MODELS_ROOT, MANIFEST_NAME, LocalModelManifest, LocalRuntime
 
 
 class _PreviewFault(Exception):
@@ -44,9 +45,11 @@ class _FrameBody(_PreviewBody):
     timestamp_seconds: float | None = Field(default=None, ge=0)
     render_mode: Literal["original", "demosaic", "upscale", "demosaic_and_upscale"] = "original"
     restoration_model_id: Literal["kiyo-v4", "kiyo-ltx-v1.2"] = "kiyo-v4"
+    non_commercial_accepted: bool = False
     upscale_model_id: Literal[
         "auto", "fast.span", "fast.realplksr", "fast.realesrgan-x4plus"
     ] = "fast.span"
+    scale_factor: Literal[1.5, 2.0, 4.0] | None = None
     max_preview_edge: int = 1280
 
     @model_validator(mode="after")
@@ -300,6 +303,54 @@ def _root_candidates(variable_names: tuple[str, ...], default: Path) -> list[Pat
     return unique
 
 
+def _model_hub_manifest_path(path: str | Path | None = None) -> Path | None:
+    """Resolve the same persisted Model Hub manifest used by the API runtime."""
+    if path is not None:
+        candidate = Path(path)
+    else:
+        configured = os.environ.get("NIRMAL_MODEL_HUB_MANIFEST")
+        if configured:
+            candidate = Path(configured)
+        else:
+            data_dir = os.environ.get("NIRMAL_DATA_DIR")
+            if data_dir:
+                candidate = Path(data_dir) / MANIFEST_NAME
+            else:
+                app_data = os.environ.get("LOCALAPPDATA")
+                if app_data:
+                    candidate = Path(app_data) / "Nirmal" / "core" / MANIFEST_NAME
+                else:
+                    candidate = Path.home() / "AppData" / "Local" / "Nirmal" / "core" / MANIFEST_NAME
+    if candidate.is_dir():
+        candidate = candidate / MANIFEST_NAME
+    return candidate
+
+
+def _local_model_runtime(manifest_path: str | Path | None = None) -> LocalRuntime:
+    path = _model_hub_manifest_path(manifest_path)
+    manifest = LocalModelManifest(path) if path is not None else LocalModelManifest(None)
+    return LocalRuntime(manifest, models_root=DEFAULT_MODELS_ROOT)
+
+
+def _persisted_non_commercial_acceptance(manifest_path: str | Path | None = None) -> bool:
+    path = _model_hub_manifest_path(manifest_path)
+    if path is None or not path.is_file():
+        return False
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(value, dict) and value.get("non_commercial_accepted") is True
+
+
+def _ltx_acceptance_required(body: _FrameBody) -> bool:
+    return (
+        body.restoration_model_id == "kiyo-ltx-v1.2"
+        and body.render_mode in {"demosaic", "demosaic_and_upscale"}
+        and not body.non_commercial_accepted
+    )
+
+
 def _restoration_root() -> Path | None:
     from nirmal.engines.kiyo_v4_engine import check_kiyo_v4_availability
 
@@ -387,27 +438,26 @@ def _demosaic(frames: list[Any], *, root: Path | None) -> Any:
     return restored[1].copy()
 
 
-def _demosaic_ltx(frames: list[Any]) -> Any:
+def _demosaic_ltx(frames: list[Any], *, manifest_path: str | Path | None = None) -> Any:
     if len(frames) != 3:
         raise RuntimeError("kiyo-ltx-v1.2 preview requires a three-frame context window.")
     try:
         import numpy as np
     except ImportError as exc:
         raise RuntimeError("NumPy is not installed in this runtime.") from exc
-    from nirmal.api.jobs import _restore_worker
-
-    roots = _root_candidates(
-        ("NIRMAL_RESTORATION_MODEL_ROOT", "KUKKIRI_WEIGHTS_ROOT", "NIRMAL_WEIGHTS_ROOTS"),
-        DEFAULT_MODELS_ROOT / "restoration",
-    )
+    runtime = _local_model_runtime(manifest_path)
+    roots = runtime.restoration_roots()
     if not roots:
         raise RuntimeError("kiyo-ltx-v1.2 weights are not installed in a configured local restoration root.")
+    python_executable = runtime.ltx_python()
+    if not python_executable:
+        raise RuntimeError("No LTX worker Python is configured or recorded by Model Hub adoption.")
 
     arrays = [np.ascontiguousarray(frame, dtype=np.uint8) for frame in frames]
     crops = np.stack(arrays)
     failures: list[str] = []
     for root in roots:
-        client = _restore_worker({"model_id": "kiyo-ltx-v1.2", "weights_root": str(root)})
+        client = runtime.ltx_client(root, python_executable)
         availability = client.check_availability(probe_runtime=False)
         if not availability.available:
             if availability.reason:
@@ -434,6 +484,19 @@ def _selected_upscale_model(requested: str) -> str:
         (candidate for candidate in ("fast.span", "fast.realplksr", "fast.realesrgan-x4plus") if _has_verified_upscale(candidate)),
         "fast.span",
     )
+
+
+def _resize_lanczos(pixels: Any, width: int, height: int, av: Any, np: Any) -> Any:
+    from av.video.reformatter import Interpolation
+
+    frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(pixels, dtype=np.uint8), format="rgb24")
+    resized = frame.reformat(
+        width=max(1, int(width)),
+        height=max(1, int(height)),
+        format="rgb24",
+        interpolation=Interpolation.LANCZOS,
+    )
+    return np.ascontiguousarray(resized.to_ndarray(), dtype=np.uint8)
 
 
 def _upscale(pixels: Any, model_id: str, av: Any, np: Any, torch: Any) -> Any:
@@ -484,7 +547,12 @@ def _has_verified_upscale(model_id: str) -> bool:
         return False
 
 
-def _render_frame(body: _FrameBody, path: Path) -> dict[str, Any]:
+def _render_frame(
+    body: _FrameBody,
+    path: Path,
+    *,
+    manifest_path: str | Path | None = None,
+) -> dict[str, Any]:
     av = _require_av()
     try:
         import numpy as np
@@ -508,6 +576,7 @@ def _render_frame(body: _FrameBody, path: Path) -> dict[str, Any]:
         "rendered_data_url": None,
         "render_available": True,
         "render_error": None,
+        "render_error_code": None,
         "render_ms": 0,
         "model_used": None,
     }
@@ -516,9 +585,15 @@ def _render_frame(body: _FrameBody, path: Path) -> dict[str, Any]:
 
     started = time.perf_counter()
     try:
+        if _ltx_acceptance_required(body) and not _persisted_non_commercial_acceptance(manifest_path):
+            raise RuntimeError(
+                "non_commercial_acceptance_required: Accept the LTX non-commercial license "
+                "before using kiyo-ltx-v1.2 preview."
+            )
         with _CACHE.lock:
             needs_demosaic = body.render_mode in {"demosaic", "demosaic_and_upscale"}
             needs_upscale = body.render_mode in {"upscale", "demosaic_and_upscale"}
+            rendered_max_edge = edge
             # Leave room for the registry's 4x preview models in the browser transfer budget.
             input_edge = max(256, edge // 4) if needs_upscale else edge
             if needs_demosaic:
@@ -526,7 +601,7 @@ def _render_frame(body: _FrameBody, path: Path) -> dict[str, Any]:
                 if body.restoration_model_id == "kiyo-v4":
                     rendered = _demosaic(prepared, root=_restoration_root())
                 else:
-                    rendered = _demosaic_ltx(prepared)
+                    rendered = _demosaic_ltx(prepared, manifest_path=manifest_path)
                 used = body.restoration_model_id
             else:
                 rendered = _fit_edge(original, input_edge, av, np)
@@ -538,27 +613,46 @@ def _render_frame(body: _FrameBody, path: Path) -> dict[str, Any]:
                     raise RuntimeError("PyTorch is not installed in this runtime.") from exc
                 selected_upscale = _selected_upscale_model(body.upscale_model_id)
                 rendered = _upscale(rendered, selected_upscale, av, np, torch)
+                if body.scale_factor in {1.5, 2.0}:
+                    source_height, source_width = original.shape[:2]
+                    target_width = round(source_width * body.scale_factor)
+                    target_height = round(source_height * body.scale_factor)
+                    rendered = _resize_lanczos(
+                        rendered,
+                        target_width,
+                        target_height,
+                        av,
+                        np,
+                    )
+                    rendered_max_edge = max(rendered_max_edge, target_width, target_height)
                 used = f"{used}+{selected_upscale}" if used else selected_upscale
-            rendered = _fit_edge(rendered, edge, av, np)
+            rendered = _fit_edge(rendered, rendered_max_edge, av, np)
             result.update(
                 rendered_data_url=_png_data_url(rendered),
                 render_available=True,
                 render_error=None,
+                render_error_code=None,
                 render_ms=max(0, round((time.perf_counter() - started) * 1000)),
                 model_used=used,
             )
     except Exception as exc:
+        error = str(exc) or type(exc).__name__
         result.update(
             rendered_data_url=None,
             render_available=False,
-            render_error=str(exc) or type(exc).__name__,
+            render_error=error,
+            render_error_code=(
+                "non_commercial_acceptance_required"
+                if error.startswith("non_commercial_acceptance_required:")
+                else None
+            ),
             render_ms=max(0, round((time.perf_counter() - started) * 1000)),
             model_used=None,
         )
     return result
 
 
-def create_preview_router() -> APIRouter:
+def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRouter:
     router = APIRouter(prefix="/api/v1/preview", tags=["preview"])
 
     @router.post("/probe")
@@ -573,7 +667,7 @@ def create_preview_router() -> APIRouter:
     def frame(body: _FrameBody) -> Any:
         try:
             path = _local_video_path(body.path)
-            return _render_frame(body, path)
+            return _render_frame(body, path, manifest_path=manifest_path)
         except _PreviewFault as exc:
             return _fault_response(exc)
 
