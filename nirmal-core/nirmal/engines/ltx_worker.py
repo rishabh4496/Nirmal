@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import shutil
 import signal
 import subprocess
@@ -340,6 +341,11 @@ class LtxWorkerClient:
     def __init__(self, config: LtxWorkerConfig) -> None:
         self.config = config
         self._runtime_probe_lock = threading.Lock()
+        self._active_daemon: LtxWorkerDaemon | None = None
+
+    def persistent_session(self) -> LtxWorkerDaemon:
+        """Return a context manager that keeps one worker process warm for a job."""
+        return LtxWorkerDaemon(self)
 
     def check_availability(
         self,
@@ -796,6 +802,17 @@ class LtxWorkerClient:
             request_path = work_dir / "request.json"
             request_path.write_bytes(request_bytes)
 
+            if self._active_daemon is not None:
+                return self._restore_via_daemon(
+                    work_dir=work_dir,
+                    request_path=request_path,
+                    request_id=req_id,
+                    expected_shape=resolved_crops_shape,
+                    output_color_order=output_color_order,
+                    timeout_seconds=effective_timeout,
+                    cancel_event=cancel_event,
+                )
+
             command = [
                 str(Path(cfg.python_executable)),  # type: ignore[arg-type]
                 str(cfg.entry_script),
@@ -815,6 +832,7 @@ class LtxWorkerClient:
                     getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                     | getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 )
+
             else:
                 popen_kwargs["start_new_session"] = True
 
@@ -961,6 +979,327 @@ class LtxWorkerClient:
                 )
 
 
+    def _restore_via_daemon(
+        self,
+        *,
+        work_dir: Path,
+        request_path: Path,
+        request_id: str,
+        expected_shape: tuple[int, int, int, int],
+        output_color_order: ColorOrder,
+        timeout_seconds: float,
+        cancel_event: threading.Event | None,
+    ) -> LtxRestorationResult:
+        cfg = self.config
+        assert self._active_daemon is not None
+        returncode = self._active_daemon._execute(
+            request_path,
+            request_id=request_id,
+            timeout_seconds=timeout_seconds,
+            cancel_event=cancel_event,
+        )
+        result_path = work_dir / "result.json"
+        stderr_tail = self._active_daemon.stderr_tail
+        if not result_path.is_file():
+            raise LtxWorkerError(
+                "LTX daemon did not write a result manifest",
+                code=LtxWorkerErrorCode.SUBPROCESS_FAILED,
+                details={"request_id": request_id, "exit_code": returncode, "stderr_tail": stderr_tail},
+            )
+        raw_result = validate_manifest_bytes(
+            result_path,
+            max_bytes=cfg.bounds.max_manifest_bytes,
+            error_code=LtxWorkerErrorCode.PROTOCOL_ERROR,
+        )
+        try:
+            parsed_result = LtxWorkerResult.model_validate_json(raw_result)
+        except (UnicodeDecodeError, ValueError, ValidationError) as exc:
+            raise LtxWorkerError(
+                f"LTX daemon wrote an invalid result manifest: {exc}",
+                code=LtxWorkerErrorCode.PROTOCOL_ERROR,
+                details={"request_id": request_id, "exit_code": returncode, "stderr_tail": stderr_tail},
+            ) from exc
+        if parsed_result.request_id != request_id:
+            raise LtxWorkerError(
+                f"LTX daemon result request_id mismatch: {parsed_result.request_id!r} != {request_id!r}",
+                code=LtxWorkerErrorCode.PROTOCOL_ERROR,
+            )
+        if not parsed_result.ok:
+            code = parsed_result.error_code or LtxWorkerErrorCode.SUBPROCESS_FAILED.value
+            message = parsed_result.error_message or f"LTX daemon failed with code {code}"
+            details = {"request_id": request_id, "exit_code": returncode, "runtime": parsed_result.runtime, "stderr_tail": stderr_tail}
+            if code in _UNAVAILABLE_CODES:
+                raise LtxWorkerUnavailableError(message, code=code, details=details)
+            raise LtxWorkerError(message, code=code, details=details)
+        if returncode != 0:
+            raise LtxWorkerError(
+                f"LTX daemon reported ok=true but returned worker code {returncode}",
+                code=LtxWorkerErrorCode.PROTOCOL_ERROR,
+                details={"request_id": request_id, "exit_code": returncode, "stderr_tail": stderr_tail},
+            )
+        assert parsed_result.output is not None
+        output_bytes = read_and_validate_tensor_file(
+            work_dir,
+            parsed_result.output,
+            expected_shape=expected_shape,
+            expected_dtype="uint8",
+            expected_color_order=output_color_order,
+            bounds=cfg.bounds,
+            error_code=LtxWorkerErrorCode.INVALID_RESPONSE,
+        )
+        return LtxRestorationResult(
+            request_id=request_id,
+            data=output_bytes,
+            shape=parsed_result.output.shape,
+            dtype=parsed_result.output.dtype,
+            color_order=parsed_result.output.color_order,
+            sha256=parsed_result.output.sha256,
+            runtime=parsed_result.runtime,
+        )
+
+
+class _LinePipeReader:
+    def __init__(self, stream: Any) -> None:
+        self._lines: queue.Queue[bytes | None] = queue.Queue()
+        self._thread = threading.Thread(target=self._run, args=(stream,), daemon=True)
+        self._thread.start()
+
+    def _run(self, stream: Any) -> None:
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    self._lines.put(None)
+                    return
+                self._lines.put(line)
+        except (OSError, ValueError):
+            self._lines.put(None)
+
+    def get(self, timeout: float) -> bytes | None:
+        return self._lines.get(timeout=timeout)
+
+    def join(self, timeout: float = 2.0) -> None:
+        self._thread.join(timeout=timeout)
+
+
+class LtxWorkerDaemon:
+    """One job-scoped LTX process. Tensor payloads remain in request temp files."""
+
+    def __init__(self, client: LtxWorkerClient) -> None:
+        self.client = client
+        self._process: subprocess.Popen[bytes] | None = None
+        self._stdout_reader: _LinePipeReader | None = None
+        self._stderr_reader: _BoundedPipeReader | None = None
+        self._work_dir: Path | None = None
+        self._request_lock = threading.Lock()
+
+    @property
+    def running(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    @property
+    def stderr_tail(self) -> str:
+        return self._stderr_reader.tail() if self._stderr_reader is not None else ""
+
+    def __enter__(self) -> LtxWorkerDaemon:
+        if self.client._active_daemon is not None:
+            raise RuntimeError("this LTX client already has an active persistent session")
+        self.client._active_daemon = self
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
+        try:
+            self.close()
+        finally:
+            if self.client._active_daemon is self:
+                self.client._active_daemon = None
+        return False
+
+    def restore(self, *args: Any, **kwargs: Any) -> LtxRestorationResult:
+        return self.client.restore(*args, **kwargs)
+
+    def _start(self) -> None:
+        cfg = self.client.config
+        if cfg.python_executable is None or cfg.weights_root is None:
+            raise LtxWorkerUnavailableError(
+                "LTX daemon interpreter and weights root must be configured",
+                code=LtxWorkerErrorCode.RUNTIME_UNAVAILABLE,
+            )
+        cache_root, temp_root = _resolve_roots(cfg)
+        temp_root.mkdir(parents=True, exist_ok=True)
+        self._work_dir = Path(tempfile.mkdtemp(prefix="ltx_daemon_", dir=str(temp_root)))
+        try:
+            env = build_worker_env(
+                work_dir=self._work_dir,
+                cache_root=cache_root,
+                weights_root=Path(cfg.weights_root),
+                forbidden_roots=cfg.forbidden_write_roots,
+                extra_env=cfg.extra_env,
+            )
+            command = [str(Path(cfg.python_executable)), str(cfg.entry_script), "--daemon"]
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(self._work_dir),
+                "env": env,
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "shell": False,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            self._process = subprocess.Popen(command, **popen_kwargs)
+            self._stdout_reader = _LinePipeReader(self._process.stdout)
+            self._stderr_reader = _BoundedPipeReader(
+                self._process.stderr, cfg.bounds.max_output_capture_bytes
+            )
+        except (OSError, LtxWorkerError) as exc:
+            if self._work_dir is not None:
+                _cleanup_work_dir(self._work_dir)
+                self._work_dir = None
+            if isinstance(exc, LtxWorkerError):
+                raise
+            raise LtxWorkerUnavailableError(
+                f"Failed to launch LTX daemon: {exc}",
+                code=LtxWorkerErrorCode.INTERPRETER_UNAVAILABLE,
+            ) from exc
+
+    def _execute(
+        self,
+        request_path: Path,
+        *,
+        request_id: str,
+        timeout_seconds: float,
+        cancel_event: threading.Event | None,
+    ) -> int:
+        cfg = self.client.config
+        with self._request_lock:
+            if not self.running:
+                self._discard_process()
+                self._start()
+            proc = self._process
+            reader = self._stdout_reader
+            assert proc is not None and proc.stdin is not None and reader is not None
+            try:
+                proc.stdin.write(
+                    json.dumps({"op": "restore", "request_path": str(request_path)}).encode("utf-8") + b"\n"
+                )
+                proc.stdin.flush()
+            except OSError as exc:
+                self._discard_process()
+                raise LtxWorkerError(
+                    f"LTX daemon command pipe failed: {exc}",
+                    code=LtxWorkerErrorCode.SUBPROCESS_FAILED,
+                    retryable=True,
+                    details={"request_id": request_id},
+                ) from exc
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    stderr_tail = self.stderr_tail
+                    self._discard_process()
+                    raise LtxWorkerError(
+                        f"LTX daemon request {request_id} was cancelled",
+                        code=LtxWorkerErrorCode.CANCELLED,
+                        details={"request_id": request_id, "stderr_tail": stderr_tail},
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    stderr_tail = self.stderr_tail
+                    self._discard_process()
+                    raise LtxWorkerError(
+                        f"LTX daemon request {request_id} timed out after {timeout_seconds:.2f}s",
+                        code=LtxWorkerErrorCode.TIMEOUT,
+                        retryable=True,
+                        details={"request_id": request_id, "timeout_seconds": timeout_seconds, "stderr_tail": stderr_tail},
+                    )
+                try:
+                    line = reader.get(timeout=min(0.05, remaining))
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        line = None
+                    else:
+                        continue
+                if line is None:
+                    stderr_tail = self.stderr_tail
+                    exit_code = proc.poll()
+                    self._discard_process()
+                    raise LtxWorkerError(
+                        "LTX daemon exited before returning a restore response",
+                        code=LtxWorkerErrorCode.SUBPROCESS_FAILED,
+                        retryable=True,
+                        details={"request_id": request_id, "exit_code": exit_code, "stderr_tail": stderr_tail},
+                    )
+                try:
+                    response = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    self._discard_process()
+                    raise LtxWorkerError(
+                        "LTX daemon returned an invalid JSON line",
+                        code=LtxWorkerErrorCode.PROTOCOL_ERROR,
+                        details={"request_id": request_id},
+                    ) from exc
+                if not isinstance(response, dict) or response.get("op") != "restore":
+                    self._discard_process()
+                    raise LtxWorkerError(
+                        "LTX daemon returned an invalid response envelope",
+                        code=LtxWorkerErrorCode.PROTOCOL_ERROR,
+                        details={"request_id": request_id},
+                    )
+                try:
+                    return int(response["exit_code"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    self._discard_process()
+                    raise LtxWorkerError(
+                        "LTX daemon response is missing a worker exit code",
+                        code=LtxWorkerErrorCode.PROTOCOL_ERROR,
+                        details={"request_id": request_id},
+                    ) from exc
+
+    def close(self) -> None:
+        with self._request_lock:
+            proc = self._process
+            if proc is not None and proc.poll() is None:
+                try:
+                    assert proc.stdin is not None
+                    proc.stdin.write(b'{"op":"shutdown"}\n')
+                    proc.stdin.flush()
+                    if self._stdout_reader is not None:
+                        self._stdout_reader.get(timeout=max(1.0, self.client.config.kill_grace_seconds + 3.0))
+                    proc.wait(timeout=max(2.0, self.client.config.kill_grace_seconds + 5.0))
+                except (OSError, queue.Empty, subprocess.TimeoutExpired):
+                    _terminate_process_tree(proc, self.client.config.kill_grace_seconds)
+            self._finish_readers()
+            self._process = None
+            if self._work_dir is not None:
+                cleanup_error = _cleanup_work_dir(self._work_dir)
+                self._work_dir = None
+                if cleanup_error is not None:
+                    raise LtxWorkerError(
+                        "LTX daemon temporary files could not be removed.",
+                        code=LtxWorkerErrorCode.CLEANUP_FAILED,
+                    )
+
+    def _discard_process(self) -> None:
+        if self._process is not None and self._process.poll() is None:
+            _terminate_process_tree(self._process, self.client.config.kill_grace_seconds)
+        self._finish_readers()
+        self._process = None
+        if self._work_dir is not None:
+            _cleanup_work_dir(self._work_dir)
+            self._work_dir = None
+
+    def _finish_readers(self) -> None:
+        if self._stdout_reader is not None:
+            self._stdout_reader.join(timeout=1.0)
+        if self._stderr_reader is not None:
+            self._stderr_reader.join(timeout=1.0)
+        self._stdout_reader = None
+        self._stderr_reader = None
 def run_ltx_restore(config: LtxWorkerConfig, crops: Any, **kwargs: Any) -> LtxRestorationResult:
     """Convenience helper that executes a single request via ``LtxWorkerClient``."""
     return LtxWorkerClient(config).restore(crops, **kwargs)

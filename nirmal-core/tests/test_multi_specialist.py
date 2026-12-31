@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 from fractions import Fraction
@@ -18,6 +19,7 @@ from nirmal.restore.multi_specialist import (  # noqa: E402
     RegionPlan,
     _clamped_aligned_dims,
     _effective_expanded_box,
+    _partition_tier_regions,
     _select_ltx_seam_cut,
     union_mask_for_frame,
 )
@@ -113,6 +115,99 @@ def _audio_payload_digest(path: Path) -> tuple[int, str]:
 
 def _plans(frame_count: int, by_frame: dict[int, tuple[RegionPlan, ...]]) -> tuple[FrameRegions, ...]:
     return tuple(FrameRegions(i, by_frame.get(i, ())) for i in range(frame_count))
+
+
+def test_v2_adapter_streams_pre_scanned_frames_to_sink_without_mux() -> None:
+    config = MultiSpecialistConfig(performance_mode="turbo_trt", restore_general_enabled=True)
+    orchestrator = MultiSpecialistOrchestrator(config, body_restorer=_KiyoCropClient())
+    restore_to_sink = getattr(orchestrator, "restore_frames_to_sink", None)
+    assert callable(restore_to_sink), "v2 needs a no-mux frame sink adapter"
+
+    frames = [np.zeros((8, 8, 3), dtype=np.uint8), np.full((8, 8, 3), 20, dtype=np.uint8)]
+    regions = _plans(2, {0: (RegionPlan("mosaic_ltx", (2, 2, 6, 6)),)})
+    output: list[tuple[int, np.ndarray]] = []
+    restore_to_sink(frames, regions, lambda index, frame: output.append((index, frame.copy())))
+
+    assert [index for index, _ in output] == [0, 1]
+    assert np.all(output[0][1][3, 3] == 200)
+    assert np.all(output[0][1][0, 0] == 0)
+    assert np.array_equal(output[1][1], frames[1])
+
+
+def test_performance_modes_default_and_balanced_selective_ltx_route() -> None:
+    default = MultiSpecialistConfig()
+    assert default.performance_mode == "cinema"
+    assert default.restore_general_enabled is True
+    assert default.use_ltx_daemon is True
+    assert default.reference_face_path is None
+
+    regions = _plans(
+        4,
+        {
+            0: (RegionPlan("mosaic_ltx", (2, 2, 18, 18)),),
+            1: (RegionPlan("localized_blur", (2, 2, 22, 22)),),
+            2: (RegionPlan("localized_blur", (0, 0, 60, 60)),),
+            3: (RegionPlan("face_mosaic", (8, 8, 24, 24)),),
+        },
+    )
+    ltx_regions, specialist_regions = _partition_tier_regions(
+        regions,
+        width=64,
+        height=48,
+        performance_mode="balanced",
+        restore_general_enabled=True,
+    )
+    assert [tuple(item.kind for item in frame.regions) for frame in ltx_regions] == [
+        (), (), ("localized_blur",), ("face_mosaic",)
+    ]
+    assert [tuple(item.kind for item in frame.regions) for frame in specialist_regions] == [
+        ("mosaic_ltx",), ("localized_blur",), (), ()
+    ]
+
+
+def test_general_toggle_keeps_face_lane_and_forwards_reference_face() -> None:
+    calls: list[tuple[str, tuple[int, ...]]] = []
+
+    class _IdentityRefiner:
+        def __init__(self) -> None:
+            self.reference_face_path = None
+            self.kinds: tuple[tuple[str, ...], ...] = ()
+
+        def refine(self, frames, regions, *, reference_face_path=None, **_):
+            self.reference_face_path = reference_face_path
+            self.kinds = tuple(tuple(region.kind for region in frame.regions) for frame in regions)
+            return frames
+
+    refiner = _IdentityRefiner()
+    config = MultiSpecialistConfig(
+        performance_mode="turbo_trt",
+        restore_general_enabled=False,
+        enable_face_identity_lock=True,
+        reference_face_path="reference.png",
+    )
+    orchestrator = MultiSpecialistOrchestrator(
+        config,
+        body_restorer=_PaintRestorer("body", calls),
+        face_restorer=_PaintRestorer("face", calls),
+        blur_restorer=_PaintRestorer("blur", calls),
+        face_identity_refiner=refiner,
+    )
+    frames = [np.zeros((8, 8, 3), dtype=np.uint8) for _ in range(3)]
+    regions = _plans(
+        3,
+        {
+            0: (RegionPlan("mosaic_ltx", (2, 2, 6, 6)),),
+            1: (RegionPlan("face_mosaic", (2, 2, 6, 6)),),
+            2: (RegionPlan("localized_blur", (2, 2, 6, 6)),),
+        },
+    )
+    output: list[tuple[int, np.ndarray]] = []
+    orchestrator.restore_frames_to_sink(frames, regions, lambda index, frame: output.append((index, frame)))
+
+    assert [name for name, _ in calls] == ["face"]
+    assert refiner.reference_face_path == "reference.png"
+    assert refiner.kinds == ((), ("face_mosaic",), ())
+    assert len(output) == 3
 
 
 class _PaintRestorer:
@@ -275,6 +370,11 @@ def test_sidecar_contains_face_blur_and_body_boxes(tmp_path: Path) -> None:
         "mosaic_ltx": 1,
         "prior_demosaic_rescue": 0,
     }
+    assert proof["performance_mode"] == "cinema"
+    assert proof["ltx_daemon_reused"] is False
+    assert proof["ltx_model_load_seconds"] == 0.0
+    assert proof["ltx_inference_seconds"] == 0.0
+    assert proof["resolved_resident_blocks"] is None
     assert {stage["name"] for stage in proof["stages"]} == {
         "scan_route", "body_mosaic", "face_mosaic", "localized_blur", "verified_mux"
     }
@@ -364,6 +464,17 @@ class _FakeUnifiedLtxClient:
             }
         )
         return np.full_like(crops, self.colors[min(call_index, len(self.colors) - 1)])
+
+
+class _PersistentFakeLtxClient(_FakeUnifiedLtxClient):
+    @contextmanager
+    def persistent_session(self):
+        assert self.events is not None
+        self.events.append("daemon_enter")
+        try:
+            yield self
+        finally:
+            self.events.append("daemon_exit")
 
 
 def test_ltx_seam_cut_uses_midpoint_for_short_overlaps_and_minimum_score() -> None:
@@ -504,7 +615,7 @@ def test_face_identity_lock_runs_after_ltx_cleanup_and_releases_refiner(tmp_path
     _make_clip(source, frame_count=4)
     plans = _plans(4, {i: (RegionPlan("face_mosaic", (16, 4, 36, 20)),) for i in range(4)})
     events: list[str] = []
-    client = _FakeUnifiedLtxClient(events=events)
+    client = _PersistentFakeLtxClient(events=events)
 
     class _Refiner:
         def refine(self, frames, regions, *, hard_cut_frames, cancel_check=None):
@@ -539,5 +650,7 @@ def test_face_identity_lock_runs_after_ltx_cleanup_and_releases_refiner(tmp_path
     ltx_index = events.index("ltx")
     refine_index = events.index("refine")
     release_index = events.index("release")
+    daemon_exit_index = events.index("daemon_exit")
+    assert events.index("daemon_enter") < ltx_index < daemon_exit_index < refine_index
     assert events.index("cleanup", ltx_index) < refine_index < release_index
     assert events.index("cleanup", release_index) > release_index

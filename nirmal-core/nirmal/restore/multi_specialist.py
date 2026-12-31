@@ -17,6 +17,7 @@ import os
 import tempfile
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
@@ -168,8 +169,20 @@ class MultiSpecialistConfig:
     ltx_strength: float = 1.05
     ltx_max_crop_dim: int = 832
     enable_face_identity_lock: bool = False
+    performance_mode: Literal["turbo_trt", "balanced", "cinema"] = "cinema"
+    restore_general_enabled: bool = True
+    reference_face_path: str | Path | None = None
+    use_ltx_daemon: bool = True
 
     def __post_init__(self) -> None:
+        if self.performance_mode not in {"turbo_trt", "balanced", "cinema"}:
+            raise ValueError("unsupported performance_mode")
+        if type(self.restore_general_enabled) is not bool:
+            raise TypeError("restore_general_enabled must be bool")
+        if type(self.use_ltx_daemon) is not bool:
+            raise TypeError("use_ltx_daemon must be bool")
+        if self.reference_face_path is not None and not isinstance(self.reference_face_path, (str, Path)):
+            raise TypeError("reference_face_path must be a string, Path, or None")
         if self.body_mosaic_model not in {"kiyo-v4", "kiyo-ltx-v1.2"}:
             raise ValueError("unsupported body_mosaic_model")
         if self.face_backend not in {"auto", "codeformer", "gfpgan", "off"}:
@@ -295,6 +308,7 @@ class MultiSpecialistOrchestrator:
         face_restorer: Any = None,
         blur_restorer: Any = None,
         face_identity_refiner: Any = None,
+        ltx_restorer: Any = None,
         memory_cleanup_hook: Callable[[], Any] | None = None,
     ) -> None:
         self.config = config
@@ -303,6 +317,7 @@ class MultiSpecialistOrchestrator:
         self.face_restorer = face_restorer
         self.blur_restorer = blur_restorer
         self.face_identity_refiner = face_identity_refiner
+        self.ltx_restorer = ltx_restorer
         self._memory_cleanup_hook = memory_cleanup_hook or _release_gpu_memory
 
     def run(
@@ -396,49 +411,71 @@ class MultiSpecialistOrchestrator:
             self._cleanup_between_stages()
 
             current_path = original_path
-            all_positive_kinds: tuple[PositiveSpanKind, ...] = (
-                "face_mosaic",
-                "localized_blur",
-                "mosaic_ltx",
-                "prior_demosaic_rescue",
+            ltx_regions, specialist_regions = _partition_tier_regions(
+                normalized_regions,
+                width=media_info.width,
+                height=media_info.height,
+                performance_mode=self.config.performance_mode,
+                restore_general_enabled=self.config.restore_general_enabled,
             )
-            any_positive_frames = sum(1 for item in normalized_regions if item.regions)
+            if not self.config.unified_ltx_subject:
+                ltx_regions = tuple(
+                    FrameRegions(item.frame_index, (), item.shot_index) for item in normalized_regions
+                )
+                specialist_regions = _without_general_regions(
+                    normalized_regions, enabled=self.config.restore_general_enabled
+                )
             used_unified_ltx = False
             ltx_windows: list[dict[str, Any]] = []
-            if (
-                self.config.body_mosaic_model == "kiyo-ltx-v1.2"
-                and self.config.unified_ltx_subject
-                and any_positive_frames > 0
-            ):
+            ltx_active_frames = sum(1 for item in ltx_regions if item.regions)
+            if self.config.unified_ltx_subject and ltx_active_frames > 0:
                 _check_cancel(cancel_check, "unified_ltx_subject")
                 started = time.perf_counter()
                 _reset_peak_vram(self.config.device)
-                ltx_model = self._resolve_body_restorer()
+                try:
+                    ltx_model = self._resolve_ltx_restorer()
+                except Exception:
+                    if self.config.performance_mode != "balanced":
+                        raise
+                    ltx_model = None
+                    specialist_regions = _without_general_regions(
+                        normalized_regions, enabled=self.config.restore_general_enabled
+                    )
                 if _supports_unified_ltx_restore(ltx_model):
-                    used_unified_ltx = True
                     next_path = temp_dir / "unified_ltx_subject.rgb"
                     try:
-                        frames_done, ltx_windows = self._run_unified_ltx_stage(
-                            np=np,
-                            input_path=current_path,
-                            output_path=next_path,
-                            original=original,
-                            regions=normalized_regions,
-                            restorer=ltx_model,
-                            cancel_check=cancel_check,
-                            progress_callback=progress_callback,
+                        with self._ltx_session(ltx_model) as active_ltx:
+                            frames_done, ltx_windows = self._run_unified_ltx_stage(
+                                np=np,
+                                input_path=current_path,
+                                output_path=next_path,
+                                original=original,
+                                regions=ltx_regions,
+                                restorer=active_ltx,
+                                cancel_check=cancel_check,
+                                progress_callback=progress_callback,
+                            )
+                    except Exception as exc:
+                        if self.config.performance_mode != "balanced" or not _ltx_failure_is_fallback(exc):
+                            raise
+                        ltx_windows = []
+                        specialist_regions = _without_general_regions(
+                            normalized_regions, enabled=self.config.restore_general_enabled
                         )
+                    else:
+                        current_path = next_path
+                        used_unified_ltx = self.config.performance_mode == "cinema"
+                        elapsed = time.perf_counter() - started
+                        stages.append(self._stage_metrics("unified_ltx_subject", elapsed, frames_done))
                     finally:
                         _release_component(ltx_model)
-                        del ltx_model
                         self._cleanup_between_stages()
-                    current_path = next_path
-                    elapsed = time.perf_counter() - started
-                    stages.append(self._stage_metrics("unified_ltx_subject", elapsed, frames_done))
-                else:
-                    _release_component(ltx_model)
+                elif self.config.performance_mode in {"cinema", "balanced"}:
+                    specialist_regions = _without_general_regions(
+                        normalized_regions, enabled=self.config.restore_general_enabled
+                    )
+                if ltx_model is not None:
                     del ltx_model
-                    self._cleanup_between_stages()
 
             if not used_unified_ltx:
                 for name, kinds, restorer in (
@@ -454,7 +491,7 @@ class MultiSpecialistOrchestrator:
                     started = time.perf_counter()
                     _reset_peak_vram(self.config.device)
                     active_frames = sum(
-                        1 for item in normalized_regions
+                        1 for item in specialist_regions
                         if any(region.kind in kinds for region in item.regions)
                     )
                     model = restorer() if active_frames else None
@@ -477,7 +514,7 @@ class MultiSpecialistOrchestrator:
                             input_path=current_path,
                             output_path=next_path,
                             original=original,
-                            regions=normalized_regions,
+                            regions=specialist_regions,
                             kinds=kinds,
                             restorer=model,
                             cancel_check=cancel_check,
@@ -506,10 +543,13 @@ class MultiSpecialistOrchestrator:
                         frame_count=frame_count,
                         height=media_info.height,
                         width=media_info.width,
-                        regions=normalized_regions,
+                        regions=_without_general_regions(
+                            normalized_regions, enabled=self.config.restore_general_enabled
+                        ),
                         hard_cut_frames=cuts,
                         refiner=refiner,
                         cancel_check=cancel_check,
+                        reference_face_path=self.config.reference_face_path,
                     )
                 finally:
                     try:
@@ -637,12 +677,225 @@ class MultiSpecialistOrchestrator:
                 effective_mask_expand_px=12 + self.config.ltx_feather_px,
                 ltx_feather_px=self.config.ltx_feather_px,
                 ltx_windows=ltx_windows,
+                performance_mode=self.config.performance_mode,
             )
             sidecar.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             sidecar_path = str(sidecar)
             report = replace(report, sidecar_path=sidecar_path)
         _progress(progress_callback, "done", frame_count, frame_count)
         return report
+
+    def restore_frames_to_sink(
+        self,
+        frames: Sequence[Any],
+        regions: Sequence[FrameRegions],
+        frame_sink: Callable[[int, Any], Any],
+        *,
+        hard_cut_frames: Sequence[int] = (),
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[Mapping[str, Any]], Any] | None = None,
+    ) -> Mapping[str, Any]:
+        """Restore pre-scanned RGB frames and write each result to a caller sink.
+
+        The caller owns frame decode, verified output, and muxing. This adapter
+        only routes restoration work and emits in-order RGB frames.
+        """
+        if not callable(frame_sink):
+            raise TypeError("frame_sink must be callable")
+        if self.config.enable_face_identity_lock and self.face_identity_refiner is None:
+            raise ValueError("enable_face_identity_lock requires a face_identity_refiner instance")
+        np = _require_numpy()
+        source_frames = [np.asarray(frame) for frame in frames]
+        if not source_frames:
+            if regions:
+                raise ValueError("regions must be empty when no frames are provided")
+            return {"frames_written": 0, "performance_mode": self.config.performance_mode}
+        first = source_frames[0]
+        if first.dtype != np.uint8 or first.ndim != 3 or first.shape[2] != 3:
+            raise ValueError("frames must contain RGB uint8 HWC images")
+        height, width = int(first.shape[0]), int(first.shape[1])
+        if any(frame.dtype != np.uint8 or frame.shape != first.shape for frame in source_frames):
+            raise ValueError("all frames must have the same RGB uint8 geometry")
+        cuts = tuple(sorted({int(value) for value in hard_cut_frames}))
+        if any(value < 0 or value >= len(source_frames) for value in cuts):
+            raise ValueError("hard-cut frame index is outside the frame sequence")
+        normalized = _normalize_regions(
+            regions=regions,
+            frame_count=len(source_frames),
+            width=width,
+            height=height,
+            hard_cut_frames=cuts,
+        )
+        ltx_regions, specialist_regions = _partition_tier_regions(
+            normalized,
+            width=width,
+            height=height,
+            performance_mode=self.config.performance_mode,
+            restore_general_enabled=self.config.restore_general_enabled,
+        )
+        if not self.config.unified_ltx_subject:
+            ltx_regions = tuple(
+                FrameRegions(item.frame_index, (), item.shot_index) for item in normalized
+            )
+            specialist_regions = _without_general_regions(
+                normalized, enabled=self.config.restore_general_enabled
+            )
+        restored_frames = [np.ascontiguousarray(frame).copy() for frame in source_frames]
+        ltx_windows: list[dict[str, Any]] = []
+        ltx_active = any(item.regions for item in ltx_regions) and self.config.unified_ltx_subject
+        used_unified_ltx = False
+        if ltx_active:
+            _check_cancel(cancel_check, "unified_ltx_subject")
+            try:
+                ltx_model = self._resolve_ltx_restorer()
+            except Exception:
+                if self.config.performance_mode != "balanced":
+                    raise
+                ltx_model = None
+                specialist_regions = _without_general_regions(
+                    normalized, enabled=self.config.restore_general_enabled
+                )
+            if _supports_unified_ltx_restore(ltx_model):
+                with tempfile.TemporaryDirectory(prefix="nirmal-v2-restore-") as temp_name:
+                    source_path = Path(temp_name) / "source.rgb"
+                    output_path = Path(temp_name) / "ltx.rgb"
+                    source_map = np.memmap(
+                        source_path, mode="w+", dtype=np.uint8,
+                        shape=(len(restored_frames), height, width, 3),
+                    )
+                    try:
+                        for index, frame in enumerate(restored_frames):
+                            source_map[index] = frame
+                        source_map.flush()
+                        with self._ltx_session(ltx_model) as active_ltx:
+                            _, ltx_windows = self._run_unified_ltx_stage(
+                                np=np,
+                                input_path=source_path,
+                                output_path=output_path,
+                                original=source_map,
+                                regions=ltx_regions,
+                                restorer=active_ltx,
+                                cancel_check=cancel_check,
+                                progress_callback=progress_callback,
+                            )
+                        output_map = np.memmap(
+                            output_path, mode="r", dtype=np.uint8,
+                            shape=(len(restored_frames), height, width, 3),
+                        )
+                        try:
+                            restored_frames = [np.asarray(output_map[index]).copy() for index in range(len(restored_frames))]
+                        finally:
+                            _close_memmap(output_map)
+                    except Exception as exc:
+                        if self.config.performance_mode != "balanced" or not _ltx_failure_is_fallback(exc):
+                            raise
+                        ltx_windows = []
+                        specialist_regions = _without_general_regions(
+                            normalized, enabled=self.config.restore_general_enabled
+                        )
+                    finally:
+                        _close_memmap(source_map)
+                        _release_component(ltx_model)
+                        self._cleanup_between_stages()
+                    used_unified_ltx = self.config.performance_mode == "cinema" and bool(ltx_windows)
+            elif self.config.performance_mode in {"cinema", "balanced"}:
+                specialist_regions = _without_general_regions(
+                    normalized, enabled=self.config.restore_general_enabled
+                )
+            if ltx_model is not None:
+                del ltx_model
+
+        if not used_unified_ltx:
+            for name, kinds, resolver in (
+                ("body_mosaic", ("mosaic_ltx", "prior_demosaic_rescue"), self._resolve_body_restorer),
+                ("face_mosaic", ("face_mosaic",), self._resolve_face_restorer),
+                ("localized_blur", ("localized_blur",), self._resolve_blur_restorer),
+            ):
+                active_indices = [
+                    item.frame_index for item in specialist_regions
+                    if any(region.kind in kinds for region in item.regions)
+                ]
+                if not active_indices or (name == "face_mosaic" and self.config.face_backend == "off"):
+                    continue
+                if name == "localized_blur" and self.config.blur_backend == "off":
+                    continue
+                model = resolver()
+                if model is None:
+                    continue
+                try:
+                    for batch_indices in _temporal_batches(
+                        specialist_regions, kinds, self.config.temporal_batch_frames
+                    ):
+                        _check_cancel(cancel_check, name)
+                        source_batch = [restored_frames[index].copy() for index in batch_indices]
+                        batch_regions = tuple(
+                            FrameRegions(
+                                index,
+                                tuple(region for region in specialist_regions[index].regions if region.kind in kinds),
+                                specialist_regions[index].shot_index,
+                            )
+                            for index in batch_indices
+                        )
+                        output_batch = _restore_batch(
+                            model, source_batch, batch_regions,
+                            kind=kinds[0], cancel_check=cancel_check,
+                        )
+                        for index, before, after, plan in zip(
+                            batch_indices, source_batch, output_batch, batch_regions, strict=True
+                        ):
+                            image = np.asarray(after)
+                            if image.shape != before.shape or image.dtype != np.uint8:
+                                raise ValueError(f"{name} must return same-size RGB uint8 frames")
+                            mask = union_mask_for_frame(width, height, plan)
+                            composite = np.ascontiguousarray(image).copy()
+                            composite[~mask] = before[~mask]
+                            restored_frames[index] = composite
+                        _progress(progress_callback, name, len(batch_indices), len(active_indices))
+                finally:
+                    _release_component(model)
+                    self._cleanup_between_stages()
+
+        if self.face_identity_refiner is not None or self.config.enable_face_identity_lock:
+            refiner = self.face_identity_refiner
+            method = (
+                getattr(refiner, "refine", None)
+                or getattr(refiner, "restore", None)
+                or (refiner if callable(refiner) else None)
+            )
+            if method is None:
+                raise TypeError("face_identity_refiner must be callable or expose refine()/restore()")
+            try:
+                refined = _invoke_supported(
+                    method,
+                    (
+                        restored_frames,
+                        _without_general_regions(
+                            normalized, enabled=self.config.restore_general_enabled
+                        ),
+                    ),
+                    {
+                        "hard_cut_frames": cuts,
+                        "cancel_check": cancel_check,
+                        "reference_face_path": self.config.reference_face_path,
+                    },
+                )
+                if refined is None or len(refined) != len(restored_frames):
+                    raise ValueError("face_identity_refiner must return one RGB frame per input frame")
+                restored_frames = [np.asarray(frame).copy() for frame in refined]
+                if any(frame.dtype != np.uint8 or frame.shape != first.shape for frame in restored_frames):
+                    raise ValueError("face_identity_refiner must return same-size RGB uint8 frames")
+            finally:
+                _release_component(refiner)
+                self._cleanup_between_stages()
+
+        for index, frame in enumerate(restored_frames):
+            _check_cancel(cancel_check, "frame_sink")
+            frame_sink(index, frame)
+        return {
+            "frames_written": len(restored_frames),
+            "performance_mode": self.config.performance_mode,
+            "ltx_windows": tuple(ltx_windows),
+        }
 
     def restore_video(self, *args: Any, **kwargs: Any) -> MultiSpecialistReport:
         """Alias for callers that prefer a descriptive pipeline method name."""
@@ -682,7 +935,23 @@ class MultiSpecialistOrchestrator:
     def _resolve_body_restorer(self) -> Any:
         if self.body_restorer is not None:
             return self.body_restorer
-        return _load_default_body_restorer(self.config)
+        return _load_default_body_restorer(
+            self.config,
+            force_kiyo=self.config.performance_mode in {"turbo_trt", "balanced"},
+        )
+
+    def _resolve_ltx_restorer(self) -> Any:
+        if self.ltx_restorer is not None:
+            return self.ltx_restorer
+        if self.body_restorer is not None:
+            return self.body_restorer
+        return _load_default_body_restorer(self.config, force_ltx=True)
+
+    def _ltx_session(self, restorer: Any) -> Any:
+        persistent_session = getattr(restorer, "persistent_session", None)
+        if self.config.use_ltx_daemon and callable(persistent_session):
+            return persistent_session()
+        return nullcontext(restorer)
 
     def _resolve_face_restorer(self) -> Any:
         if self.face_restorer is not None:
@@ -885,6 +1154,7 @@ class MultiSpecialistOrchestrator:
                         output_color_order="RGB",
                         strength=self.config.ltx_strength,
                     )
+                    runtime_report = getattr(result, "runtime", {})
                     restored_list = _as_frame_list(result, len(win_indices))
 
                     raw_restored_full: dict[int, Any] = {}
@@ -914,6 +1184,7 @@ class MultiSpecialistOrchestrator:
                         "scale_y": float(scale_h) / float(crop_h),
                         "cutover_frame": cutover_frame,
                         "seam_mode": self.config.ltx_seam_mode,
+                        "runtime": dict(runtime_report) if isinstance(runtime_report, Mapping) else {},
                     })
 
                     next_restored_full: dict[int, Any] = {}
@@ -993,6 +1264,7 @@ class MultiSpecialistOrchestrator:
         hard_cut_frames: Sequence[int],
         refiner: Any,
         cancel_check: Callable[[], bool] | None,
+        reference_face_path: str | Path | None = None,
     ) -> int:
         """Run the optional identity refiner in its own sequential frame stage."""
         input_frames = np.memmap(
@@ -1019,6 +1291,7 @@ class MultiSpecialistOrchestrator:
                 {
                     "hard_cut_frames": tuple(hard_cut_frames),
                     "cancel_check": cancel_check,
+                    "reference_face_path": reference_face_path,
                 },
             )
             if refined is None or len(refined) != frame_count:
@@ -1339,6 +1612,80 @@ def _normalize_regions(
         shot_index = sum(1 for cut in cuts if cut <= frame_index)
         normalized.append(FrameRegions(frame_index, ordered, shot_index))
     return tuple(normalized)
+
+
+def _without_general_regions(
+    regions: Sequence[FrameRegions], *, enabled: bool
+) -> tuple[FrameRegions, ...]:
+    if enabled:
+        return tuple(regions)
+    return tuple(
+        FrameRegions(
+            item.frame_index,
+            tuple(region for region in item.regions if region.kind == "face_mosaic"),
+            item.shot_index,
+        )
+        for item in regions
+    )
+
+
+def _partition_tier_regions(
+    regions: Sequence[FrameRegions],
+    *,
+    width: int,
+    height: int,
+    performance_mode: str,
+    restore_general_enabled: bool,
+) -> tuple[tuple[FrameRegions, ...], tuple[FrameRegions, ...]]:
+    routed = _without_general_regions(regions, enabled=restore_general_enabled)
+    if not restore_general_enabled or performance_mode == "turbo_trt":
+        return tuple(FrameRegions(item.frame_index, (), item.shot_index) for item in routed), routed
+    if performance_mode == "cinema":
+        return routed, tuple(FrameRegions(item.frame_index, (), item.shot_index) for item in routed)
+
+    # Face mosaics use the temporal LTX model; only broad blur boxes take its
+    # slower path because the region contract has no separate severity value.
+    selected = tuple(
+        region
+        for item in routed
+        for region in item.regions
+        if region.kind == "face_mosaic"
+        or (
+            region.kind == "localized_blur"
+            and (region.box[2] - region.box[0]) * (region.box[3] - region.box[1])
+            >= width * height * 0.20
+        )
+    )
+    selected_ids = {id(region) for region in selected}
+    ltx_regions = tuple(
+        FrameRegions(
+            item.frame_index,
+            tuple(region for region in item.regions if id(region) in selected_ids),
+            item.shot_index,
+        )
+        for item in routed
+    )
+    specialist_regions = tuple(
+        FrameRegions(
+            item.frame_index,
+            tuple(region for region in item.regions if id(region) not in selected_ids),
+            item.shot_index,
+        )
+        for item in routed
+    )
+    return ltx_regions, specialist_regions
+
+
+def _ltx_failure_is_fallback(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    value = getattr(code, "value", code)
+    return value in {
+        "runtime_unavailable",
+        "weights_unavailable",
+        "inference_failed",
+        "subprocess_failed",
+        "timeout",
+    }
 
 
 def _temporal_batches(
@@ -1771,8 +2118,14 @@ def _effective_union_mask_for_frame(
     return mask
 
 
-def _load_default_body_restorer(config: MultiSpecialistConfig) -> Any:
-    if config.body_mosaic_model == "kiyo-v4":
+def _load_default_body_restorer(
+    config: MultiSpecialistConfig, *, force_ltx: bool = False, force_kiyo: bool = False
+) -> Any:
+    if force_kiyo or (
+        not force_ltx
+        and config.performance_mode != "cinema"
+        and config.body_mosaic_model == "kiyo-v4"
+    ):
         module = importlib.import_module("nirmal.engines.kiyo_v4_engine")
         factory = getattr(module, "KiyoV4WorkerClient")
         return _construct_with_supported_kwargs(factory, {"device": config.device})
@@ -1810,7 +2163,11 @@ def _load_default_face_restorer(config: MultiSpecialistConfig) -> Any:
 
 def _load_default_blur_restorer(config: MultiSpecialistConfig) -> Any:
     module = importlib.import_module("nirmal.engines.blur_restorer")
-    cfg = module.BlurRestoreConfig(backend=config.blur_backend, device=config.device)
+    cfg = module.BlurRestoreConfig(
+        backend=config.blur_backend,
+        device=config.device,
+        passes=1 if config.performance_mode == "turbo_trt" else 2,
+    )
     return module.BlurRestorerClient(cfg)
 
 
@@ -2063,6 +2420,7 @@ def _sidecar_payload(
     effective_mask_expand_px: int = 36,
     ltx_feather_px: int = 24,
     ltx_windows: Sequence[Mapping[str, Any]] = (),
+    performance_mode: str = "cinema",
 ) -> dict[str, Any]:
     frames = []
     proof_regions: dict[str, dict[str, Any]] = {}
@@ -2121,6 +2479,13 @@ def _sidecar_payload(
 
     src_cs = (mux_proof.get("source_color_metadata") or {}).get("colorspace")
     expected_color = "bt601" if src_cs in (5, 6) else ("bt709" if src_cs == 1 else None)
+    ltx_runtime = [window.get("runtime", {}) for window in ltx_windows]
+    ltx_runtime = [runtime for runtime in ltx_runtime if isinstance(runtime, Mapping)]
+    resident_values = [
+        int(runtime["resolved_resident_blocks"])
+        for runtime in ltx_runtime
+        if isinstance(runtime.get("resolved_resident_blocks"), int)
+    ]
     return {
         "schema_version": 1,
         "input_path": str(input_path),
@@ -2128,6 +2493,15 @@ def _sidecar_payload(
         "frame_count": report.frame_count,
         "frames_total": report.frame_count,
         "expected_color": expected_color,
+        "performance_mode": performance_mode,
+        "ltx_daemon_reused": any(bool(runtime.get("daemon_reused")) for runtime in ltx_runtime),
+        "ltx_model_load_seconds": sum(
+            float(runtime.get("model_load_seconds", 0.0)) for runtime in ltx_runtime
+        ),
+        "ltx_inference_seconds": sum(
+            float(runtime.get("inference_seconds", 0.0)) for runtime in ltx_runtime
+        ),
+        "resolved_resident_blocks": max(resident_values) if resident_values else None,
         "effective_mask_expand_px": int(effective_mask_expand_px),
         "ltx_windows": [_jsonable(window) for window in ltx_windows],
         "counts": {

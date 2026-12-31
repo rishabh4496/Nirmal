@@ -10,6 +10,8 @@ writes inside the weights root or Kukkiri installation directory.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import gc
 import hashlib
 import json
 import multiprocessing
@@ -531,7 +533,44 @@ def _to_bgr(np: Any, raw: bytes, desc: dict[str, Any]) -> Any:
     return arr.copy(order="C")
 
 
-def _run_request(request_path: Path) -> int:
+def _resolve_resident_blocks(
+    *, total_bytes: int, free_bytes: int, explicit: int | None = None
+) -> int:
+    total_gb = max(0.0, float(total_bytes) / float(1024**3))
+    free_gb = max(0.0, min(total_gb, float(free_bytes) / float(1024**3)))
+    if total_gb <= 8.0:
+        return 0
+    if explicit is not None:
+        return max(0, min(48, int(explicit)))
+    # A visibly occupied device belongs to another workload; don't count the
+    # small allowance used when the device is otherwise idle.
+    occupied_gb = total_gb - free_gb
+    budget_gb = min(total_gb, free_gb if occupied_gb > 0.5 else free_gb + 0.5)
+    return max(0, min(48, int((budget_gb - 9.0) / 0.27)))
+
+
+def _apply_low_vram_cap(torch: Any, device_index: int, total_gb: float) -> float | None:
+    if total_gb > 8.0:
+        return None
+    setter = getattr(torch.cuda, "set_per_process_memory_fraction", None)
+    if not callable(setter):
+        raise _WorkerFailure(
+            "runtime_unavailable",
+            "This PyTorch runtime cannot enforce the 5.5 GiB low-VRAM memory cap.",
+            exit_code=3,
+        )
+    try:
+        setter(min(1.0, 5.5 / max(total_gb, 0.1)), device_index)
+    except Exception as exc:
+        raise _WorkerFailure(
+            "runtime_unavailable",
+            f"Failed to enforce the 5.5 GiB low-VRAM memory cap: {exc}",
+            exit_code=3,
+        ) from exc
+    return 5.5
+
+
+def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = None) -> int:
     started = time.monotonic()
     request_id = "unknown"
     result_path: Path | None = None
@@ -617,10 +656,8 @@ def _run_request(request_path: Path) -> int:
         crops_bgr = _to_bgr(np, crops_bytes, crops_desc)
         lead_bgr = _to_bgr(np, lead_bytes, lead_desc) if lead_desc is not None and lead_bytes is not None else None
 
-        # Auto-size transformer block streaming for <=24 GB CUDA GPUs (e.g. RTX 4070 12 GB,
-        # RTX 3060 6 GB) when the caller did not pin resident_blocks, preventing Windows WDDM
-        # shared-RAM VRAM spillover.
-        if device.startswith("cuda") and resident_blocks is None:
+        # Stage transformer blocks from live free VRAM while reserving the model's base budget.
+        if device.startswith("cuda"):
             try:
                 import torch
 
@@ -631,16 +668,54 @@ def _run_request(request_path: Path) -> int:
                             device_index = int(device.split(":", 1)[1])
                         except ValueError:
                             device_index = 0
-                    total_vram_gb = torch.cuda.get_device_properties(device_index).total_memory / float(1024**3)
-                    if total_vram_gb < 31.0:
-                        resident_blocks = max(0, min(48, int(3 * (total_vram_gb - 16.0))))
-                    if total_vram_gb < 8.5 and not low_memory:
+                    free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+                    total_vram_gb = total_bytes / float(1024**3)
+                    free_vram_gb = free_bytes / float(1024**3)
+                    if daemon_state is not None and daemon_state.get("restorer") is not None:
+                        resident_blocks = daemon_state.get("resolved_resident_blocks", resident_blocks)
+                    else:
+                        resident_blocks = _resolve_resident_blocks(
+                            total_bytes=total_bytes,
+                            free_bytes=free_bytes,
+                            explicit=resident_blocks,
+                        )
+                    if total_vram_gb <= 8.0:
                         low_memory = True
+                        if daemon_state is None or daemon_state.get("restorer") is None:
+                            cap_gb = _apply_low_vram_cap(torch, device_index, total_vram_gb)
+                            if cap_gb is not None:
+                                runtime["vram_cap_gb"] = cap_gb
+                        else:
+                            runtime["vram_cap_gb"] = 5.5
                     runtime["auto_vram_gb"] = round(total_vram_gb, 2)
+                    runtime["free_vram_gb"] = round(free_vram_gb, 2)
                     runtime["resolved_resident_blocks"] = resident_blocks
                     runtime["resolved_low_memory"] = low_memory
-            except Exception:
-                pass
+            except _WorkerFailure:
+                raise
+            except Exception as exc:
+                # If free VRAM cannot be measured, prefer no resident blocks.
+                resident_blocks = 0
+                runtime["resolved_resident_blocks"] = 0
+                runtime["resident_blocks_resolution_error"] = type(exc).__name__
+
+        load_signature = (
+            str(weights_dir),
+            weights_version,
+            str(adapter_path) if adapter_path is not None else None,
+            device,
+            compile_enabled,
+            resident_blocks,
+            map_blocks,
+            low_memory,
+            strength,
+        )
+        reused_model = bool(daemon_state is not None and daemon_state.get("restorer") is not None)
+        if reused_model and daemon_state.get("load_signature") != load_signature:
+            raise _WorkerFailure(
+                "invalid_request",
+                "A job-scoped LTX daemon cannot change model settings between restore windows.",
+            )
 
         # LTX-2.5 Video VAE uses 32x spatial downsampling; reflect-pad non-32-multiple crops
         # and trim back to the exact requested (N, H, W, 3) output geometry.
@@ -658,18 +733,30 @@ def _run_request(request_path: Path) -> int:
                 )
 
         try:
-            restorer = LtxRestorer(
-                weights_dir=weights_dir,
-                device=device,
-                compile=compile_enabled,
-                resident_blocks=resident_blocks,
-                strength=strength,
-                adapter=adapter_path,
-                map_blocks=map_blocks,
-                version=weights_version,
-                low_memory=low_memory,
-            )
+            model_load_seconds = 0.0
+            if reused_model:
+                restorer = daemon_state["restorer"]
+            else:
+                load_started = time.monotonic()
+                restorer = LtxRestorer(
+                    weights_dir=weights_dir,
+                    device=device,
+                    compile=compile_enabled,
+                    resident_blocks=resident_blocks,
+                    strength=strength,
+                    adapter=adapter_path,
+                    map_blocks=map_blocks,
+                    version=weights_version,
+                    low_memory=low_memory,
+                )
+                model_load_seconds = time.monotonic() - load_started
+                if daemon_state is not None:
+                    daemon_state["restorer"] = restorer
+                    daemon_state["load_signature"] = load_signature
+                    daemon_state["resolved_resident_blocks"] = resident_blocks
+            inference_started = time.monotonic()
             output_bgr = restorer.restore_canvas(crops_bgr, lead=lead_bgr)
+            inference_seconds = time.monotonic() - inference_started
         except _WorkerFailure:
             raise
         except Exception as exc:
@@ -738,6 +825,9 @@ def _run_request(request_path: Path) -> int:
                     pass
 
         runtime["elapsed_seconds"] = round(time.monotonic() - started, 6)
+        runtime["daemon_reused"] = reused_model
+        runtime["model_load_seconds"] = round(model_load_seconds, 6)
+        runtime["inference_seconds"] = round(inference_seconds, 6)
         _write_json_atomic(
             result_path,
             {
@@ -770,6 +860,51 @@ def _run_request(request_path: Path) -> int:
         return 5
 
 
+def _run_daemon() -> int:
+    state: dict[str, Any] = {}
+    try:
+        for line in sys.stdin:
+            if len(line.encode("utf-8", errors="ignore")) > 16 * 1024:
+                sys.stdout.write(json.dumps({"ok": False, "error": "command_too_large"}) + "\n")
+                sys.stdout.flush()
+                continue
+            try:
+                command = json.loads(line)
+            except json.JSONDecodeError:
+                sys.stdout.write(json.dumps({"ok": False, "error": "invalid_json"}) + "\n")
+                sys.stdout.flush()
+                continue
+            if not isinstance(command, dict):
+                sys.stdout.write(json.dumps({"ok": False, "error": "invalid_command"}) + "\n")
+                sys.stdout.flush()
+                continue
+            operation = command.get("op")
+            if operation == "shutdown":
+                break
+            request_path = command.get("request_path")
+            if operation != "restore" or not isinstance(request_path, str) or not request_path:
+                sys.stdout.write(json.dumps({"ok": False, "error": "invalid_command"}) + "\n")
+                sys.stdout.flush()
+                continue
+            with contextlib.redirect_stdout(sys.stderr):
+                exit_code = _run_request(Path(request_path), daemon_state=state)
+            sys.stdout.write(json.dumps({"op": "restore", "ok": True, "exit_code": exit_code}) + "\n")
+            sys.stdout.flush()
+    finally:
+        state.clear()
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+    sys.stdout.write(json.dumps({"op": "shutdown", "ok": True}) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Isolated Nirmal LTX restoration worker")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -779,6 +914,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Import and validate the configured LTX runtime without loading model weights",
     )
+    mode.add_argument("--daemon", action="store_true", help="Serve sequential line-delimited restore commands")
     args = parser.parse_args(argv)
     if args.check_runtime:
         try:
@@ -792,6 +928,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write("NIRMAL_LTX_RUNTIME_READY\n")
         sys.stdout.flush()
         return 0
+    if args.daemon:
+        return _run_daemon()
     return _run_request(Path(args.request))
 
 
