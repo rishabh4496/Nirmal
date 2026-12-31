@@ -393,7 +393,7 @@ export function RestorationSpecialistsPanel({
         </div>
 
         <div
-          role="radiogroup"
+          role="group"
           aria-label="Performance mode"
           aria-describedby={ids.modeHint}
           className="nrm-restoration-radiogroup"
@@ -407,8 +407,7 @@ export function RestorationSpecialistsPanel({
                   perfRefs.current[option.value] = el
                 }}
                 type="button"
-                role="radio"
-                aria-checked={active}
+                aria-pressed={active}
                 tabIndex={active ? 0 : -1}
                 disabled={disabled}
                 className="nrm-restoration-radio"
@@ -569,7 +568,7 @@ export function RestorationSpecialistsPanel({
               <div className="nrm-restoration-group">
                 <span className="nrm-restoration-label">Identity anchor</span>
                 <div
-                  role="radiogroup"
+                  role="group"
                   aria-label="Identity anchor mode"
                   aria-describedby={ids.anchorHint}
                   className="nrm-restoration-anchor-group"
@@ -583,8 +582,7 @@ export function RestorationSpecialistsPanel({
                           anchorRefs.current[option.value] = el
                         }}
                         type="button"
-                        role="radio"
-                        aria-checked={active}
+                        aria-pressed={active}
                         tabIndex={active ? 0 : -1}
                         disabled={disabled}
                         className="nrm-restoration-radio"

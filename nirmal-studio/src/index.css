@@ -2932,6 +2932,7 @@
     color: var(--nrm-text-primary);
   }
 
+  .nrm-restoration-radio[aria-pressed='true'],
   .nrm-restoration-radio[aria-checked='true'] {
     border-color: var(--nrm-accent);
     background: var(--nrm-bg-raised);

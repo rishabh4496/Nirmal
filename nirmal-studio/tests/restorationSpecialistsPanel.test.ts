@@ -280,12 +280,13 @@ describe('RestorationSpecialistsPanel SSR, ARIA, and design hygiene', () => {
       assert.match(html, /GPU Ready/)
       assert.match(html, /CUDA available/)
 
-      // Performance Mode radiogroup with roving tabIndex
-      assert.match(html, /role="radiogroup"[^>]*aria-label="Performance mode"/)
+      // Performance Mode segmented group with roving tabIndex
+      assert.match(html, /role="group"[^>]*aria-label="Performance mode"/)
       assert.match(html, /Turbo GPU\/TRT/)
       assert.match(html, /Balanced Hybrid/)
       assert.match(html, /Cinema LTX/)
-      assert.equal(html.match(/role="radio"/g)?.length, 3)
+      assert.equal(html.match(/aria-pressed="true"/g)?.length, 1)
+      assert.equal(html.match(/aria-pressed="false"/g)?.length, 2)
       assert.equal(html.match(/tabindex="0"/g)?.length, 1)
       assert.equal(html.match(/tabindex="-1"/g)?.length, 2)
 
@@ -343,7 +344,7 @@ describe('RestorationSpecialistsPanel SSR, ARIA, and design hygiene', () => {
       assert.match(html, /InsightFace ArcFace \(Non-Commercial\)/)
       assert.match(html, /HyperSwap 1a \(ResearchRAIL\)/)
       assert.match(html, /XSeg 3 \(GPL-3\.0\)/)
-      assert.match(html, /role="radiogroup"[^>]*aria-label="Identity anchor mode"/)
+      assert.match(html, /role="group"[^>]*aria-label="Identity anchor mode"/)
       assert.match(html, /Auto from close-ups/)
       assert.match(html, /Custom Reference Photo/)
       assert.match(html, /role="alert"/)

@@ -59,6 +59,15 @@ import {
 } from '../lib/previewClient'
 import { ConvertStageCard, formatBytes } from './ConvertStageCard'
 import { MosaicSpanTrack } from './MosaicSpanTrack'
+import {
+  RestorationSpecialistsPanel,
+  formatRestorationSummary,
+  getRestorationBlockers,
+  type IdentityAnchorMode,
+  type PerformanceMode,
+  type RestorationGpuReadiness,
+  type RestorationSpecialistsValue,
+} from './RestorationSpecialistsPanel'
 
 const AUTO_RENDER_DEBOUNCE_MS = 350
 const ORIGINAL_DEBOUNCE_MS = 150
@@ -82,6 +91,10 @@ export interface ProStudioWorkspaceProps {
   restorationSettings: RestorationSettingsSubset
   subtitleWorkflow: SubtitleWorkflowSettings
   outputSettings: OutputSettings
+  performanceMode?: PerformanceMode
+  onPerformanceModeChange?: (mode: PerformanceMode) => void
+  restorationGpuReadiness?: RestorationGpuReadiness | null
+  onPickReferenceFace?: () => void
   convertEnabled?: boolean
   convertSettings?: ConvertSettings
   availableVideoEncoders?: string[] | null
@@ -241,6 +254,10 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     restorationSettings,
     subtitleWorkflow,
     outputSettings,
+    performanceMode: performanceModeProp,
+    onPerformanceModeChange,
+    restorationGpuReadiness = null,
+    onPickReferenceFace,
     convertEnabled: convertEnabledProp,
     convertSettings: convertSettingsProp,
     availableVideoEncoders = null,
@@ -297,6 +314,12 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const [saveName, setSaveName] = useState('')
   const [saveError, setSaveError] = useState<string | null>(null)
   const [ltxAckLocal, setLtxAckLocal] = useState(false)
+  const [localPerformanceMode, setLocalPerformanceMode] = useState<PerformanceMode>('balanced')
+  const [identityAnchorMode, setIdentityAnchorMode] = useState<IdentityAnchorMode>(() =>
+    restorationSettings.reference_face_path ? 'custom_reference' : 'auto_closeups',
+  )
+  const [referenceFacePreviewUrl, setReferenceFacePreviewUrl] = useState<string | null>(null)
+  const refFaceInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     onAddPathsRef.current = onAddPaths
@@ -667,13 +690,95 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     () => [...BUILTIN_STUDIO_PROFILES, ...BUILTIN_CONVERT_PROFILES, ...customProfiles],
     [customProfiles],
   )
-  const startDisabled = !canSubmit || sources.length !== 1 || primarySource === null
-  const hint = submitBlocker
+  const restorationExt = restorationSettings as RestorationSettingsSubset & { non_commercial_accepted?: boolean }
+  const isLtxSelected = restorationSettings.model_id === 'kiyo-ltx-v1.2'
+  const ltxAcknowledged = restorationExt.non_commercial_accepted ?? ltxAckLocal
+  const activePerformanceMode: PerformanceMode = performanceModeProp ?? localPerformanceMode
+  const restorationSpecialistsValue: RestorationSpecialistsValue = {
+    performance_mode: activePerformanceMode,
+    restore_general_enabled: restorationSettings.restore_general_enabled ?? true,
+    face_enhancement_enabled: restorationSettings.face_enhancement_enabled ?? false,
+    face_backend: restorationSettings.face_backend ?? 'gfpgan',
+    face_identity_lock_enabled: restorationSettings.face_identity_lock_enabled ?? false,
+    allow_non_commercial_identity_models: restorationSettings.allow_non_commercial_identity_models ?? false,
+    identity_anchor_mode: restorationSettings.reference_face_path ? 'custom_reference' : identityAnchorMode,
+    reference_face_path: restorationSettings.reference_face_path ?? null,
+    reference_face_preview_url: referenceFacePreviewUrl
+      ?? (desktopShell && restorationSettings.reference_face_path ? convertFileSrc(restorationSettings.reference_face_path) : null),
+  }
+  const restorationBlockers = stages.demosaic
+    ? getRestorationBlockers(restorationSpecialistsValue, ltxAcknowledged)
+    : []
+  const effectiveSubmitBlocker = submitBlocker ?? restorationBlockers[0]?.message ?? null
+  const effectiveCanSubmit = canSubmit && restorationBlockers.length === 0
+  const startDisabled = !effectiveCanSubmit || sources.length !== 1 || primarySource === null
+  const hint = effectiveSubmitBlocker
     ?? (sources.length === 0
       ? 'Add a video to begin.'
-      : canSubmit
+      : effectiveCanSubmit
         ? `${pipelineLabel} ready.`
         : 'Settings need attention before processing.')
+
+  const handleRestorationSpecialistsChange = (next: RestorationSpecialistsValue) => {
+    setIdentityAnchorMode(next.identity_anchor_mode)
+    if (next.performance_mode !== activePerformanceMode) {
+      if (onPerformanceModeChange) {
+        onPerformanceModeChange(next.performance_mode)
+      } else {
+        setLocalPerformanceMode(next.performance_mode)
+      }
+    }
+    const nextModelId = next.performance_mode === 'cinema'
+      ? 'kiyo-ltx-v1.2'
+      : restorationSettings.model_id === 'kiyo-ltx-v1.2'
+        ? 'kiyo-v4'
+        : restorationSettings.model_id
+    onRestorationSettingsChange({
+      ...restorationSettings,
+      model_id: nextModelId,
+      restore_general_enabled: next.restore_general_enabled,
+      face_enhancement_enabled: next.face_enhancement_enabled,
+      face_backend: next.face_backend,
+      face_identity_lock_enabled: next.face_identity_lock_enabled,
+      allow_non_commercial_identity_models: next.allow_non_commercial_identity_models,
+      reference_face_path: next.identity_anchor_mode === 'custom_reference' ? next.reference_face_path : null,
+    })
+  }
+
+  const handleReferenceFaceFileInput = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0]
+    event.currentTarget.value = ''
+    if (!file) return
+    const nativePath = (file as File & { path?: string }).path ?? file.name
+    setReferenceFacePreviewUrl((prev) => {
+      if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev)
+      return URL.createObjectURL(file)
+    })
+    setIdentityAnchorMode('custom_reference')
+    onRestorationSettingsChange({
+      ...restorationSettings,
+      reference_face_path: nativePath,
+    })
+  }
+
+  const triggerPickReferenceFace = () => {
+    if (onPickReferenceFace) {
+      onPickReferenceFace()
+      return
+    }
+    refFaceInputRef.current?.click()
+  }
+
+  const clearReferenceFace = () => {
+    setReferenceFacePreviewUrl((prev) => {
+      if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev)
+      return null
+    })
+    onRestorationSettingsChange({
+      ...restorationSettings,
+      reference_face_path: null,
+    })
+  }
 
   const nativeSource = primaryPath ? (desktopShell ? convertFileSrc(primaryPath) : browserUrl) : null
   const resolutionText = info
@@ -689,10 +794,6 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const timelineNote = timelineStatus({ probe, frame, hasVisualStage, renderedStale, autoRender, frameIndex, playing })
   const renderDisabled = !coreReady || !hasVisualStage
   const showRenderedFrame = coreReady && frame.original !== null
-
-  const restorationExt = restorationSettings as RestorationSettingsSubset & { non_commercial_accepted?: boolean }
-  const isLtxSelected = restorationSettings.model_id === 'kiyo-ltx-v1.2'
-  const ltxAcknowledged = restorationExt.non_commercial_accepted ?? ltxAckLocal
   const subtitleExt = subtitleWorkflow as SubtitleWorkflowSettings & { vad_filter?: boolean; sidecar_srt?: boolean }
   const vadFilterEnabled = subtitleExt.vad_filter ?? false
   const saveSrtSidecar = subtitleExt.sidecar_srt ?? false
@@ -1054,12 +1155,29 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
         <div className="pro-stage-cards">
           <StageCard
             title="Demosaic"
-            summary={restorationSettings.model_id === 'kiyo-ltx-v1.2' ? 'Cinema · kiyo-ltx-v1.2' : 'Fast · kiyo-v4'}
+            summary={formatRestorationSummary(restorationSpecialistsValue)}
             enabled={stages.demosaic}
             locked={stages.demosaic && !(stages.upscale || stages.subtitles)}
             onToggle={() => handleStageToggle('demosaic')}
             switchLabel="Demosaic switch"
           >
+            <input
+              ref={refFaceInputRef}
+              type="file"
+              accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
+              hidden
+              tabIndex={-1}
+              aria-hidden="true"
+              onChange={handleReferenceFaceFileInput}
+            />
+            <RestorationSpecialistsPanel
+              value={restorationSpecialistsValue}
+              onChange={handleRestorationSpecialistsChange}
+              ltxAcknowledged={ltxAcknowledged}
+              onPickReferenceFace={triggerPickReferenceFace}
+              onRemoveReferenceFace={clearReferenceFace}
+              gpuReadiness={restorationGpuReadiness}
+            />
             <SelectField
               label="Model"
               ariaLabel="Demosaic model"
@@ -1067,7 +1185,18 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               options={restorationOption.options}
               onChange={(value) => {
                 const model = RESTORATION_MODEL_IDS.find((candidate) => candidate === value)
-                if (model) onRestorationSettingsChange({ ...restorationSettings, model_id: model })
+                if (model) {
+                  const nextPerf: PerformanceMode = model === 'kiyo-ltx-v1.2'
+                    ? 'cinema'
+                    : activePerformanceMode === 'cinema'
+                      ? 'balanced'
+                      : activePerformanceMode
+                  if (nextPerf !== activePerformanceMode) {
+                    if (onPerformanceModeChange) onPerformanceModeChange(nextPerf)
+                    else setLocalPerformanceMode(nextPerf)
+                  }
+                  onRestorationSettingsChange({ ...restorationSettings, model_id: model })
+                }
               }}
             />
             <SelectField
@@ -1126,7 +1255,11 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                   <button
                     type="button"
                     className="pro-link-btn"
-                    onClick={() => onRestorationSettingsChange({ ...restorationSettings, model_id: 'kiyo-v4' })}
+                    onClick={() => {
+                      if (onPerformanceModeChange) onPerformanceModeChange('balanced')
+                      else setLocalPerformanceMode('balanced')
+                      onRestorationSettingsChange({ ...restorationSettings, model_id: 'kiyo-v4' })
+                    }}
                   >
                     Use free kiyo-v4
                   </button>
@@ -1384,7 +1517,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               </svg>
               Start Job
             </button>
-            <button type="button" className="pro-btn-tonal" disabled={!canSubmit || sources.length === 0} onClick={onSubmitBatch}>
+            <button type="button" className="pro-btn-tonal" disabled={!effectiveCanSubmit || sources.length === 0} onClick={onSubmitBatch}>
               {`Submit Batch (${sources.length})`}
             </button>
           </div>

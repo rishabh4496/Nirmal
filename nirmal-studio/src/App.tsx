@@ -34,6 +34,7 @@ import type {
   ConvertSettings,
   DraftSourceItem,
   OutputSettings,
+  PerformanceMode,
   StreamStatusView,
   SubtitleWorkflowSettings,
   UpscaleMode,
@@ -268,6 +269,7 @@ export default function App({
   const [restorationSettings, setRestorationSettings] = useState<RestorationSettingsSubset>(() => ({
     ...DEFAULT_RESTORATION_SETTINGS_V2,
   }))
+  const [performanceMode, setPerformanceMode] = useState<PerformanceMode>('balanced')
   const [subtitleWorkflow, setSubtitleWorkflow] = useState<SubtitleWorkflowSettings>(createDefaultSubtitleWorkflowSettings)
   const [outputSettings, setOutputSettings] = useState<OutputSettings>(createDefaultOutputSettings)
   const [convertEnabled, setConvertEnabled] = useState(false)
@@ -867,6 +869,7 @@ export default function App({
           recursive: recursiveSources,
           on_error: 'continue',
           mode: draftPayload.mode,
+          performance_mode: performanceMode,
           restoration_settings: draftPayload.restoration_settings,
           upscale: draftPayload.upscale,
           subtitle: draftPayload.subtitle,
@@ -902,6 +905,7 @@ export default function App({
       const result = await apiV2Client.createJob({
         source: { kind: 'file', path: singleFile.path },
         mode: draftPayload.mode,
+        performance_mode: performanceMode,
         restoration_settings: draftPayload.restoration_settings,
         upscale: draftPayload.upscale,
         subtitle: draftPayload.subtitle,
@@ -1035,6 +1039,26 @@ export default function App({
       ? (capabilitiesProbe.value as unknown as Record<string, unknown>)
       : null
   ), [capabilitiesProbe])
+  const restorationGpuReadiness = useMemo(() => {
+    if (capabilitiesProbe.state !== 'loaded') return null
+    const cap = capabilitiesProbe.value as unknown as Record<string, unknown>
+    const ort = cap.onnx_cuda_ep as { available?: boolean; ready?: boolean } | undefined
+    const perfModes = cap.performance_modes as Record<string, { ready?: boolean }> | undefined
+    const trtReady = Boolean(perfModes?.turbo_trt?.ready)
+    const primaryGpu = capabilitiesProbe.value.gpus?.[0]
+    const cudaAvailable = Boolean(primaryGpu)
+    const gpuName = primaryGpu?.name ?? 'Local GPU'
+    if (trtReady) {
+      return { ready: true, label: `${gpuName} · TRT Ready`, detail: ort?.available ? 'CUDA + ONNX CUDA EP + TRT11' : 'CUDA + TRT11', trtAvailable: true }
+    }
+    if (cudaAvailable && ort?.available) {
+      return { ready: true, label: `${gpuName} · CUDA EP`, detail: 'PyTorch CUDA + ONNX CUDA EP active', trtAvailable: false }
+    }
+    if (cudaAvailable) {
+      return { ready: true, label: `${gpuName} · CUDA`, detail: 'PyTorch CUDA active', trtAvailable: false }
+    }
+    return { ready: false, label: 'CPU Fallback', detail: 'No CUDA GPU detected', trtAvailable: false }
+  }, [capabilitiesProbe])
   const activeTelemetryFps = processingActive && telemetry?.throughput && typeof telemetry.throughput.value === 'number'
     ? telemetry.throughput.value
     : null
@@ -1301,6 +1325,9 @@ export default function App({
                         restorationSettings={restorationSettings}
                         subtitleWorkflow={subtitleWorkflow}
                         outputSettings={outputSettings}
+                        performanceMode={performanceMode}
+                        onPerformanceModeChange={setPerformanceMode}
+                        restorationGpuReadiness={restorationGpuReadiness}
                         convertEnabled={convertEnabled || upscaleMode === 'convert_only' || upscaleMode === 'convert_and_subtitle'}
                         convertSettings={convertSettings}
                         availableVideoEncoders={capabilitiesProbe.state === 'loaded'
