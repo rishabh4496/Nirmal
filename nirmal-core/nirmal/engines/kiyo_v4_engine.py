@@ -8,8 +8,11 @@ checkpoint loads with ``strict=True``.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import math
+import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -96,26 +99,39 @@ def kiyo_v4_weights_path(roots: Any) -> Path | None:
     return next((path for path in candidates if path.is_file()), candidates[0] if candidates else None)
 
 
+_WEIGHTS_VERIFY_LOCK = threading.Lock()
+_WEIGHTS_VERIFY_CACHE: dict[tuple[str, int, int, int, str], tuple[int, str]] = {}
+
+
 def _verify_weights(path: Path) -> tuple[int, str]:
     artifact = _restorer_artifact()
     try:
         if path.is_symlink() or not path.is_file():
             raise KiyoV4Error(f"Kiyo v4 restorer weights are missing or symlinked: {path}")
-        size = path.stat().st_size
+        st = path.stat()
+        size = int(st.st_size)
         expected_size = int(artifact.expected_bytes)
         if size != expected_size:
             raise KiyoV4Error(
                 f"Kiyo v4 restorer byte-size mismatch ({size} != {expected_size})."
             )
+        expected = str(artifact.sha256).lower()
+        cache_key = (str(path.resolve()), int(st.st_mtime_ns), size, expected_size, expected)
+        with _WEIGHTS_VERIFY_LOCK:
+            cached = _WEIGHTS_VERIFY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
         hasher = hashlib.sha256()
         with path.open("rb") as handle:
             for block in iter(lambda: handle.read(1024 * 1024), b""):
                 hasher.update(block)
         observed = hasher.hexdigest()
-        expected = str(artifact.sha256).lower()
         if observed != expected:
             raise KiyoV4Error("Kiyo v4 restorer SHA-256 mismatch; refusing to load weights.")
-        return size, observed
+        result = (size, observed)
+        with _WEIGHTS_VERIFY_LOCK:
+            _WEIGHTS_VERIFY_CACHE[cache_key] = result
+        return result
     except OSError as exc:
         raise KiyoV4Error(f"Unable to verify Kiyo v4 restorer weights: {exc}") from exc
 
@@ -544,6 +560,22 @@ def _chunk_plan(
     return chunk, overlap
 
 
+def _resize_nchw(torch: Any, tensor: Any, size: tuple[int, int]) -> Any:
+    """Smooth aspect-preserving resize: area for downscale, bilinear for upscale."""
+    src_h, src_w = int(tensor.shape[-2]), int(tensor.shape[-1])
+    dst_h, dst_w = int(size[0]), int(size[1])
+    if (src_h, src_w) == (dst_h, dst_w):
+        return tensor
+    if dst_h < src_h or dst_w < src_w:
+        return torch.nn.functional.interpolate(tensor, size=(dst_h, dst_w), mode="area")
+    return torch.nn.functional.interpolate(
+        tensor,
+        size=(dst_h, dst_w),
+        mode="bilinear",
+        align_corners=False,
+    )
+
+
 def _fit_to_canvas(np: Any, torch: Any, frames: Any) -> tuple[Any, tuple[int, int, int, int, int, int]]:
     """Resize NHWC frames into a centered 256px canvas using edge replication."""
     _, src_h, src_w, _ = frames.shape
@@ -557,13 +589,15 @@ def _fit_to_canvas(np: Any, torch: Any, frames: Any) -> tuple[Any, tuple[int, in
         resized = frames
     else:
         tensor = torch.from_numpy(np.ascontiguousarray(frames)).permute(0, 3, 1, 2).float()
-        resized = torch.nn.functional.interpolate(
-            tensor,
-            size=(fit_h, fit_w),
-            mode="bicubic",
-            align_corners=False,
-            antialias=True,
-        ).clamp(0, 255).round().byte().permute(0, 2, 3, 1).cpu().numpy()
+        resized = (
+            _resize_nchw(torch, tensor, (fit_h, fit_w))
+            .clamp(0, 255)
+            .round()
+            .byte()
+            .permute(0, 2, 3, 1)
+            .cpu()
+            .numpy()
+        )
 
     bottom = 256 - fit_h - top
     right = 256 - fit_w - left
@@ -579,14 +613,8 @@ def _unfit_from_canvas(torch: Any, frames: Any, geometry: tuple[int, int, int, i
     fit_h, fit_w, top, left, src_h, src_w = geometry
     frames = frames[..., top : top + fit_h, left : left + fit_w]
     if (fit_h, fit_w) != (src_h, src_w):
-        frames = torch.nn.functional.interpolate(
-            frames,
-            size=(src_h, src_w),
-            mode="bicubic",
-            align_corners=False,
-            antialias=True,
-        )
-    return frames
+        frames = _resize_nchw(torch, frames, (src_h, src_w))
+    return frames.clamp(0.0, 1.0)
 
 
 def _overlap_ramp(np: Any, count: int, *, entering: bool) -> Any:
@@ -613,6 +641,7 @@ class KiyoV4WorkerClient:
         model_config: Mapping[str, Any] | None = None,
         chunk_frames: int | None = None,
         overlap_frames: int | None = None,
+        keep_loaded: bool = False,
     ) -> None:
         self.weights_root = weights_root
         self.weights_path = Path(weights_path) if weights_path is not None else None
@@ -620,10 +649,33 @@ class KiyoV4WorkerClient:
         self.model_config = dict(model_config or {})
         self.chunk_frames = chunk_frames
         self.overlap_frames = overlap_frames
+        self.keep_loaded = bool(keep_loaded)
+        self._model_lock = threading.Lock()
+        self._cached_model: Any = None
+        self._cached_model_key: tuple[str, int, str, str, str, tuple[tuple[str, str], ...]] | None = None
         from nirmal.engines.ltx_protocol import LtxBounds
         from types import SimpleNamespace
 
         self.config = SimpleNamespace(bounds=LtxBounds())
+
+    def __enter__(self) -> KiyoV4WorkerClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+    def release(self) -> None:
+        """Explicitly release any cached BasicVSR++ model and GPU allocations."""
+        with self._model_lock:
+            model = self._cached_model
+            self._cached_model = None
+            self._cached_model_key = None
+        if model is not None:
+            del model
+            gc.collect()
+            torch_mod = sys.modules.get("torch")
+            if torch_mod is not None and torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
 
     def check_availability(self, *, adapter_path: str | Path | None = None) -> KiyoV4Availability:
         if adapter_path is not None:
@@ -670,6 +722,8 @@ class KiyoV4WorkerClient:
 
         started = time.monotonic()
         req_id = request_id or uuid.uuid4().hex
+        owns_model = True
+        release_cached_after = False
         try:
             if adapter_path is not None:
                 raise ValueError("Kiyo v4 does not accept LoRA adapter paths")
@@ -688,7 +742,6 @@ class KiyoV4WorkerClient:
                 raise KiyoV4Error("No Kiyo v4 weights root is configured.")
             weight_bytes, weight_sha256 = _verify_weights(path)
 
-            import gc
             import torch
             from safetensors.torch import load_file
 
@@ -696,15 +749,39 @@ class KiyoV4WorkerClient:
                 raise KiyoV4Error("CUDA was requested but is unavailable in this worker interpreter.")
             device = torch.device(self.device)
             precision = torch.float16 if device.type == "cuda" else torch.float32
-            state = load_file(str(path), device="cpu")
-            config = dict(self.model_config)
-            config.setdefault("mid_channels", int(state["feat_extract.0.weight"].shape[0]))
-            config.setdefault("num_blocks", _infer_num_blocks(state))
-            config.setdefault("is_low_res_input", False)
-            model = BasicVSRPlusPlusNet(**config)
-            model.load_state_dict(state, strict=True)
-            model = model.to(device=device, dtype=precision).eval()
-            del state
+            config_key = tuple((str(k), repr(v)) for k, v in sorted(self.model_config.items()))
+            model_key = (
+                str(path.resolve()),
+                int(weight_bytes),
+                str(weight_sha256),
+                str(device),
+                str(precision),
+                config_key,
+            )
+            with self._model_lock:
+                cached = self._cached_model if self.keep_loaded and self._cached_model_key == model_key else None
+            if cached is not None:
+                model = cached
+                model_cache_hit = True
+                owns_model = False
+            else:
+                if self._cached_model is not None:
+                    self.release()
+                state = load_file(str(path), device="cpu")
+                config = dict(self.model_config)
+                config.setdefault("mid_channels", int(state["feat_extract.0.weight"].shape[0]))
+                config.setdefault("num_blocks", _infer_num_blocks(state))
+                config.setdefault("is_low_res_input", False)
+                model = BasicVSRPlusPlusNet(**config)
+                model.load_state_dict(state, strict=True)
+                model = model.to(device=device, dtype=precision).eval()
+                del state
+                model_cache_hit = False
+                if self.keep_loaded:
+                    with self._model_lock:
+                        self._cached_model = model
+                        self._cached_model_key = model_key
+                    owns_model = False
 
             # BasicVSR++ and SPyNet consume RGB; lead frames belong to LTX window context only.
             original = np.ascontiguousarray(
@@ -735,47 +812,75 @@ class KiyoV4WorkerClient:
                     chunk_frames = requested_chunk
             if self.overlap_frames is not None:
                 overlap = max(0, min(chunk_frames - 1, int(self.overlap_frames)))
-            stride = max(1, chunk_frames - overlap)
-            starts = [0]
-            while starts[-1] + chunk_frames < len(model_rgb):
-                starts.append(starts[-1] + stride)
 
-            accumulated = np.zeros(original.shape, dtype=np.float32)
-            weights = np.zeros((len(original), 1, 1, 1), dtype=np.float32)
-            for start in starts:
+            still_image_padded = len(model_rgb) == 1
+            if still_image_padded:
                 if cancel_event is not None and cancel_event.is_set():
                     raise LtxWorkerError("Kiyo v4 restoration was cancelled", code=LtxWorkerErrorCode.CANCELLED)
                 if timeout_seconds is not None and time.monotonic() - started > timeout_seconds:
                     raise LtxWorkerError("Kiyo v4 restoration timed out", code=LtxWorkerErrorCode.TIMEOUT)
-                end = min(len(model_rgb), start + chunk_frames)
-                chunk = np.ascontiguousarray(model_rgb[start:end])
-                tensor = torch.from_numpy(chunk).to(device=device, dtype=precision)
+                # Pad single-frame stills symmetrically as [f, f, f] so BasicVSR++ has temporal alignment,
+                # then keep only the center frame (index 1).
+                clip = np.ascontiguousarray(np.repeat(model_rgb, 3, axis=0))
+                tensor = torch.from_numpy(clip).to(device=device, dtype=precision)
                 tensor = tensor.permute(0, 3, 1, 2).unsqueeze(0).div_(255.0).contiguous()
                 with torch.inference_mode():
                     restored_tensor = model(tensor)
-                if tuple(restored_tensor.shape) != (1, end - start, 3, 256, 256):
+                if tuple(restored_tensor.shape) != (1, 3, 3, 256, 256):
                     raise KiyoV4Error(f"BasicVSR++ returned unexpected shape {tuple(restored_tensor.shape)}")
-                restored_chunk = (
-                    _unfit_from_canvas(torch, restored_tensor[0].float().clamp(0.0, 1.0), canvas_geometry)
+                center_frame = (
+                    _unfit_from_canvas(torch, restored_tensor[0, 1:2].float().clamp(0.0, 1.0), canvas_geometry)
                     .permute(0, 2, 3, 1)
                     .cpu()
                     .numpy()
                     * 255.0
                 )
-                source_chunk = original[start:end].astype(np.float32)
-                restored_chunk = _blend_restored_chunk(np, source_chunk, restored_chunk, strength)
-                chunk_weights = np.ones((end - start,), dtype=np.float32)
-                if start > 0 and overlap > 0:
-                    count = min(overlap, len(chunk_weights))
-                    chunk_weights[:count] = _overlap_ramp(np, count, entering=True)
-                if end < len(model_rgb) and overlap > 0:
-                    count = min(overlap, len(chunk_weights))
-                    chunk_weights[-count:] = _overlap_ramp(np, count, entering=False)
-                accumulated[start:end] += restored_chunk * chunk_weights[:, None, None, None]
-                weights[start:end] += chunk_weights[:, None, None, None]
-                del tensor, restored_tensor, restored_chunk, source_chunk, chunk
+                restored_rgb = _blend_restored_chunk(
+                    np, original.astype(np.float32), center_frame, strength
+                ).round().astype(np.uint8)
+                del tensor, restored_tensor, center_frame, clip
+            else:
+                stride = max(1, chunk_frames - overlap)
+                starts = [0]
+                while starts[-1] + chunk_frames < len(model_rgb):
+                    starts.append(starts[-1] + stride)
 
-            restored_rgb = np.clip(accumulated / np.maximum(weights, 1e-6), 0.0, 255.0).round().astype(np.uint8)
+                accumulated = np.zeros(original.shape, dtype=np.float32)
+                weights = np.zeros((len(original), 1, 1, 1), dtype=np.float32)
+                for start in starts:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise LtxWorkerError("Kiyo v4 restoration was cancelled", code=LtxWorkerErrorCode.CANCELLED)
+                    if timeout_seconds is not None and time.monotonic() - started > timeout_seconds:
+                        raise LtxWorkerError("Kiyo v4 restoration timed out", code=LtxWorkerErrorCode.TIMEOUT)
+                    end = min(len(model_rgb), start + chunk_frames)
+                    chunk = np.ascontiguousarray(model_rgb[start:end])
+                    tensor = torch.from_numpy(chunk).to(device=device, dtype=precision)
+                    tensor = tensor.permute(0, 3, 1, 2).unsqueeze(0).div_(255.0).contiguous()
+                    with torch.inference_mode():
+                        restored_tensor = model(tensor)
+                    if tuple(restored_tensor.shape) != (1, end - start, 3, 256, 256):
+                        raise KiyoV4Error(f"BasicVSR++ returned unexpected shape {tuple(restored_tensor.shape)}")
+                    restored_chunk = (
+                        _unfit_from_canvas(torch, restored_tensor[0].float().clamp(0.0, 1.0), canvas_geometry)
+                        .permute(0, 2, 3, 1)
+                        .cpu()
+                        .numpy()
+                        * 255.0
+                    )
+                    source_chunk = original[start:end].astype(np.float32)
+                    restored_chunk = _blend_restored_chunk(np, source_chunk, restored_chunk, strength)
+                    chunk_weights = np.ones((end - start,), dtype=np.float32)
+                    if start > 0 and overlap > 0:
+                        count = min(overlap, len(chunk_weights))
+                        chunk_weights[:count] = _overlap_ramp(np, count, entering=True)
+                    if end < len(model_rgb) and overlap > 0:
+                        count = min(overlap, len(chunk_weights))
+                        chunk_weights[-count:] = _overlap_ramp(np, count, entering=False)
+                    accumulated[start:end] += restored_chunk * chunk_weights[:, None, None, None]
+                    weights[start:end] += chunk_weights[:, None, None, None]
+                    del tensor, restored_tensor, restored_chunk, source_chunk, chunk
+
+                restored_rgb = np.clip(accumulated / np.maximum(weights, 1e-6), 0.0, 255.0).round().astype(np.uint8)
             if output_color_order == "BGR":
                 restored_rgb = np.ascontiguousarray(restored_rgb[..., ::-1])
             output_bytes = restored_rgb.tobytes()
@@ -789,6 +894,8 @@ class KiyoV4WorkerClient:
                 "output_color_order": output_color_order,
                 "chunk_frames": chunk_frames,
                 "overlap_frames": overlap,
+                "model_cache_hit": model_cache_hit,
+                "still_image_padded": still_image_padded,
                 "elapsed_seconds": round(time.monotonic() - started, 6),
             }
             return LtxRestorationResult(
@@ -807,6 +914,8 @@ class KiyoV4WorkerClient:
         except ValueError as exc:
             raise LtxWorkerError(str(exc), code=LtxWorkerErrorCode.INVALID_REQUEST) from exc
         except Exception as exc:
+            if "out of memory" in str(exc).lower() and not owns_model:
+                release_cached_after = True
             raise LtxWorkerError(
                 f"Kiyo v4 restoration failed ({type(exc).__name__}): {exc}",
                 code=LtxWorkerErrorCode.INFERENCE_FAILED,
@@ -818,6 +927,8 @@ class KiyoV4WorkerClient:
                 if "state" in locals():
                     del state
             finally:
-                if "torch" in locals() and torch.cuda.is_available():
+                if release_cached_after:
+                    self.release()
+                elif owns_model and "torch" in locals() and torch.cuda.is_available():
                     gc.collect()
                     torch.cuda.empty_cache()
