@@ -671,17 +671,25 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
                     if (
                         daemon_state is not None
                         and daemon_state.get("restorer") is not None
-                        and resident_blocks is None
                     ):
-                        resident_blocks = daemon_state.get("resolved_resident_blocks", resident_blocks)
+                        if resident_blocks is None:
+                            resident_blocks = daemon_state.get("resolved_resident_blocks", resident_blocks)
+                        else:
+                            resident_blocks = _resolve_resident_blocks(
+                                total_bytes=total_bytes,
+                                free_bytes=free_bytes,
+                                explicit=resident_blocks,
+                            )
+                        if not low_memory:
+                            low_memory = bool(daemon_state.get("resolved_low_memory", False))
                     else:
                         resident_blocks = _resolve_resident_blocks(
                             total_bytes=total_bytes,
                             free_bytes=free_bytes,
                             explicit=resident_blocks,
                         )
-                    if total_vram_gb <= 8.0 or free_vram_gb <= 8.0:
-                        low_memory = True
+                        if total_vram_gb <= 8.0 or free_vram_gb <= 8.0:
+                            low_memory = True
                     if total_vram_gb <= 8.0:
                         if daemon_state is None or daemon_state.get("restorer") is None:
                             cap_gb = _apply_low_vram_cap(torch, device_index, total_vram_gb)
@@ -758,6 +766,7 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
                     daemon_state["restorer"] = restorer
                     daemon_state["load_signature"] = load_signature
                     daemon_state["resolved_resident_blocks"] = resident_blocks
+                    daemon_state["resolved_low_memory"] = low_memory
             inference_started = time.monotonic()
             output_bgr = restorer.restore_canvas(crops_bgr, lead=lead_bgr)
             inference_seconds = time.monotonic() - inference_started
