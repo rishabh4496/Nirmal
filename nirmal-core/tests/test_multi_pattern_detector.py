@@ -292,6 +292,19 @@ def test_temporal_hysteresis_bridges_a_single_missing_frame() -> None:
     assert not any(item.kind == "face_mosaic" for item in expired)
 
 
+def test_temporal_smoothing_preserves_outward_localized_blur_expansion() -> None:
+    scanner = MultiPatternScanner(use_gpu=False)
+    first = Box(430, 374, 633, 713)
+    expanded = Box(430, 374, 775, 713)
+
+    scanner._temporal_smooth((Detection(0, "localized_blur", 0.8, first),), 0, 1280, 720)
+    result = scanner._temporal_smooth(
+        (Detection(1, "localized_blur", 0.8, expanded),), 1, 1280, 720
+    )
+
+    assert result[0].box == expanded
+
+
 def test_rf_detr_default_face_mapping_and_all_positive_mappings() -> None:
     artifact = DetectorArtifact("w", "m", "0" * 64, "1" * 64, ("mosaic", "face_mosaic"), 384, None, "license")
     detector = RfdetrDetector(artifact, object())
@@ -531,6 +544,167 @@ def test_consolidate_small_bottom_fragment_does_not_block_lower_torso_bridge(fra
         item.kind == "localized_blur" and item.box == torso
         for item in consolidated[488]
     )
+
+
+def test_consolidate_expands_shrunk_face_mosaic_between_full_size_anchors() -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    left = Box(544, 76, 692, 247)
+    fragment = Box(561, 57, 634, 170)
+    right = Box(542, 77, 661, 277)
+    regions = {
+        160: (Detection(160, "face_mosaic", 0.9, left),),
+        168: (Detection(168, "face_mosaic", 0.9, Box(510, 134, 608, 287)),),
+        184: (Detection(184, "face_mosaic", 0.8, fragment),),
+        # The full head anchor can flip to the generic mosaic label on a turn.
+        192: (Detection(192, "mosaic_ltx", 0.9, right),),
+    }
+
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=220,
+        width=1280,
+        height=720,
+        hard_cut_frames=(),
+    )
+
+    face = next(item for item in consolidated[184] if item.kind == "face_mosaic")
+    assert face.box.x0 <= 542.75
+    assert face.box.y0 <= 76.75
+    assert face.box.x1 >= 668.75
+    assert face.box.y1 >= 269.5
+    frame_168_face = next(
+        item for item in consolidated[168] if item.kind == "face_mosaic"
+    )
+    assert frame_168_face.box.y0 == pytest.approx(76.25)
+    assert frame_168_face.box.y1 >= 247
+
+
+def test_consolidate_does_not_expand_face_fragments_across_cut_or_shot_edge() -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    full = Box(500, 60, 660, 220)
+    fragment = Box(548, 80, 606, 150)
+    regions = {
+        0: (Detection(0, "face_mosaic", 0.9, full),),
+        4: (Detection(4, "face_mosaic", 0.8, fragment),),
+        8: (Detection(8, "face_mosaic", 0.9, full),),
+    }
+
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=10,
+        width=1280,
+        height=720,
+        hard_cut_frames=(5,),
+    )
+
+    # Frame 4 and frame 8 are in different shots, so frame 4 has no right-hand
+    # full-size anchor in its shot and keeps the detector's small box.
+    frame_four_faces = [item for item in consolidated[4] if item.kind == "face_mosaic"]
+    assert len(frame_four_faces) == 1
+    assert frame_four_faces[0].box == fragment
+
+
+def test_consolidate_bridges_full_torso_envelope_over_partial_chest_detection() -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    left = Box(386, 375, 734, 713)
+    lower_only = Box(386, 536, 734, 713)
+    right = Box(386, 352, 734, 713)
+    regions = {
+        456: (Detection(456, "localized_blur", 0.8, left),),
+        464: (Detection(464, "localized_blur", 0.8, lower_only),),
+        468: (Detection(468, "localized_blur", 0.8, right),),
+    }
+
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=480,
+        width=1280,
+        height=720,
+        hard_cut_frames=(),
+    )
+
+    for frame_index in range(460, 465):
+        torso = [
+            item.box
+            for item in consolidated[frame_index]
+            if item.kind == "localized_blur" and item.box.y1 >= 720 * 0.72
+        ]
+        assert torso, f"missing torso coverage at frame {frame_index}"
+        assert min(box.y0 for box in torso) <= 375
+
+
+def test_consolidate_recovers_chest_top_below_face_between_bracketed_torso_anchors() -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    regions = {
+        456: (
+            Detection(456, "face_mosaic", 0.9, Box(528, 95, 755, 364)),
+            Detection(456, "localized_blur", 0.8, Box(448, 443, 792, 713)),
+        ),
+        464: (
+            Detection(464, "face_mosaic", 0.9, Box(454, 159, 708, 371)),
+            Detection(464, "localized_blur", 0.8, Box(348, 537, 740, 713)),
+        ),
+        472: (
+            Detection(472, "face_mosaic", 0.9, Box(477, 81, 726, 366)),
+            Detection(472, "localized_blur", 0.8, Box(362, 278, 777, 713)),
+        ),
+    }
+
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=480,
+        width=1280,
+        height=720,
+        hard_cut_frames=(),
+        sampled_frame_indices=frozenset({456, 464, 472}),
+    )
+
+    for frame_index in range(460, 465):
+        torso_boxes = [
+            item.box
+            for item in consolidated[frame_index]
+            if item.kind == "localized_blur" and item.box.y1 >= 720 * 0.72
+        ]
+        assert torso_boxes, f"missing torso coverage at frame {frame_index}"
+        assert min(box.y0 for box in torso_boxes) <= 380
+
+
+def test_consolidate_expands_shrunk_lower_mosaic_between_full_size_anchors() -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    left = Box(500, 476, 740, 608)
+    fragment = Box(500, 462, 700, 592)
+    right = Box(480, 488, 740, 709)
+    regions = {
+        168: (Detection(168, "mosaic_ltx", 0.9, left),),
+        184: (
+            Detection(184, "mosaic_ltx", 0.8, fragment),
+            Detection(184, "localized_blur", 0.8, Box(425, 413, 633, 713)),
+        ),
+        192: (Detection(192, "mosaic_ltx", 0.9, right),),
+    }
+
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=220,
+        width=1280,
+        height=720,
+        hard_cut_frames=(),
+    )
+
+    mosaic = next(item for item in consolidated[184] if item.kind == "mosaic_ltx")
+    assert mosaic.box.x0 <= 490
+    assert mosaic.box.y0 <= 482
+    assert mosaic.box.x1 >= 740
+    assert mosaic.box.y1 == pytest.approx(675.3333333333)
+    torso = next(
+        item for item in consolidated[184] if item.kind == "localized_blur"
+    )
+    assert torso.box.x1 >= 740
 
 
 def test_consolidate_shot_tracks_bridges_short_gaps_and_prunes_far_outliers_without_crossing_cuts() -> None:

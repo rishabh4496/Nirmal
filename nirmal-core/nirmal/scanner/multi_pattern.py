@@ -1143,6 +1143,15 @@ class MultiPatternScanner:
                 prior = active_tracks[track_index]
                 unmatched_tracks.remove(track_index)
                 box = _smoothed_box(prior.box, detection.box)
+                if detection.kind == "localized_blur":
+                    # Smooth contracting edges, but never lag behind a detector
+                    # that has found newly exposed blur on an outward edge.
+                    box = Box(
+                        detection.box.x0 if detection.box.x0 < prior.box.x0 else box.x0,
+                        detection.box.y0 if detection.box.y0 < prior.box.y0 else box.y0,
+                        detection.box.x1 if detection.box.x1 > prior.box.x1 else box.x1,
+                        detection.box.y1 if detection.box.y1 > prior.box.y1 else box.y1,
+                    )
                 score = max(detection.score, prior.score * 0.86)
             else:
                 box, score = detection.box, detection.score
@@ -1669,9 +1678,6 @@ def _consolidate_shot_tracks(
                     interp_score = float(np.clip((lscore * (1.0 - t) + rscore * t) * 0.9, 0.0, 1.0))
                     out[left_f + step_i].append(Detection(left_f + step_i, kind, interp_score, interp_box))
 
-        # Lower-torso blur can disappear while an unrelated upper hair blur
-        # remains present every frame. Bridge only verified lower-torso anchors
-        # inside this shot, independently of those upper localized_blur boxes.
         def is_lower_torso(detection: Detection) -> bool:
             return (
                 detection.kind == "localized_blur"
@@ -1680,6 +1686,237 @@ def _consolidate_shot_tracks(
                 and detection.box.x1 - detection.box.x0 >= width * 0.16
             )
 
+        def bridge_collapsed_boxes(
+            anchor_boxes: dict[int, Box],
+            anchor_scores: dict[int, float],
+            *,
+            output_kind: str,
+            max_gap: int,
+            center_tolerance: float,
+            percentile_window: int,
+            stable_area_ratio: float,
+        ) -> None:
+            """Expand short, bracketed partial boxes to their interpolated envelope."""
+            if len(anchor_boxes) < 2:
+                return
+            full_frames: list[int] = []
+            stable_frames: list[int] = []
+            for fi, box in anchor_boxes.items():
+                local_areas = [
+                    other_box.area
+                    for other_f, other_box in anchor_boxes.items()
+                    if abs(other_f - fi) <= percentile_window
+                ]
+                local_area_p75 = float(np.percentile(local_areas, 75))
+                if box.area >= local_area_p75 * 0.55:
+                    full_frames.append(fi)
+                if box.area >= local_area_p75 * stable_area_ratio:
+                    stable_frames.append(fi)
+            full_frames.sort()
+            stable_frames.sort()
+            # Also test across one or two apparently full frames. A brief
+            # partial can sit just above the shot percentile cutoff and would
+            # otherwise split the full anchors on either side of it.
+            anchor_pairs: set[tuple[int, int]] = set()
+            for left_index, left_f in enumerate(full_frames[:-1]):
+                for right_index in range(left_index + 1, min(len(full_frames), left_index + 4)):
+                    right_f = full_frames[right_index]
+                    gap = right_f - left_f - 1
+                    if gap <= 0 or gap > max_gap:
+                        continue
+                    anchor_pairs.add((left_f, right_f))
+            # A one-frame collapse can still pass the 55% p75 floor. Check each
+            # such box against the nearest stronger anchors on both sides.
+            for frame_index in anchor_boxes:
+                left = [fi for fi in stable_frames if fi < frame_index]
+                right = [fi for fi in stable_frames if fi > frame_index]
+                if left and right:
+                    left_f, right_f = left[-1], right[0]
+                    if right_f - left_f - 1 <= max_gap:
+                        anchor_pairs.add((left_f, right_f))
+
+            for left_f, right_f in sorted(anchor_pairs):
+                gap = right_f - left_f - 1
+                left_box = anchor_boxes[left_f]
+                right_box = anchor_boxes[right_f]
+                left_score = anchor_scores[left_f]
+                right_score = anchor_scores[right_f]
+                for step_i in range(1, gap + 1):
+                    frame_index = left_f + step_i
+                    amount = step_i / float(gap + 1)
+                    interp_box = Box(
+                        left_box.x0 * (1.0 - amount) + right_box.x0 * amount,
+                        left_box.y0 * (1.0 - amount) + right_box.y0 * amount,
+                        left_box.x1 * (1.0 - amount) + right_box.x1 * amount,
+                        left_box.y1 * (1.0 - amount) + right_box.y1 * amount,
+                    ).clamped(width, height)
+                    interp_cx = 0.5 * (interp_box.x0 + interp_box.x1)
+                    existing = [
+                        detection
+                        for detection in out[frame_index]
+                        if detection.kind == output_kind
+                        and (
+                            abs(
+                                0.5 * (detection.box.x0 + detection.box.x1)
+                                - interp_cx
+                            ) <= center_tolerance
+                            or _overlap_fraction(interp_box, detection.box) >= 0.15
+                        )
+                    ]
+                    existing_union = _union_box(
+                        [detection.box for detection in existing]
+                    ) if existing else None
+                    if existing_union is not None:
+                        overlap_x0 = max(interp_box.x0, existing_union.x0)
+                        overlap_y0 = max(interp_box.y0, existing_union.y0)
+                        overlap_x1 = min(interp_box.x1, existing_union.x1)
+                        overlap_y1 = min(interp_box.y1, existing_union.y1)
+                        covered_fraction = (
+                            max(0.0, overlap_x1 - overlap_x0)
+                            * max(0.0, overlap_y1 - overlap_y0)
+                            / max(1.0, interp_box.area)
+                        )
+                        existing_area_fraction = existing_union.area / max(1.0, interp_box.area)
+                        if existing_area_fraction >= 0.60 and covered_fraction >= 0.85:
+                            continue
+                    score = float(np.clip(
+                        max(
+                            [detection.score for detection in existing]
+                            + [max(left_score, right_score) * 0.9]
+                        ),
+                        0.0,
+                        1.0,
+                    ))
+                    merged_box = _union_box(
+                        [interp_box, *[detection.box for detection in existing]]
+                    ).clamped(width, height)
+                    out[frame_index] = [
+                        detection for detection in out[frame_index]
+                        if detection not in existing
+                    ]
+                    out[frame_index].append(
+                        Detection(frame_index, output_kind, score, merged_box)
+                    )
+
+        # Restrict face-area percentiles to head-sized candidates. Broad face
+        # labels can include an upper body or merged scene region, which would
+        # hide actual head-sized anchors behind an inflated shot percentile.
+        head_anchor_boxes: dict[int, Box] = {}
+        head_anchor_scores: dict[int, float] = {}
+        max_head_width = width * 0.50
+        max_head_height = height * 0.50
+        head_center_tolerance = max(96.0, (anchor_fw or 0.0) * 0.75)
+        for kind in ("face_mosaic", "mosaic_ltx"):
+            for fi, detections in shot_by_kind.get(kind, {}).items():
+                candidates = [
+                    detection
+                    for detection in detections
+                    if detection.box.x1 - detection.box.x0 <= max_head_width
+                    and detection.box.y1 - detection.box.y0 <= max_head_height
+                    and detection.box.y0 <= height * 0.55
+                    and (
+                        anchor_cx is None
+                        or abs(0.5 * (detection.box.x0 + detection.box.x1) - anchor_cx)
+                        <= head_center_tolerance
+                    )
+                ]
+                if not candidates:
+                    continue
+                head_anchor_boxes[fi] = _union_box(
+                    [detection.box for detection in candidates]
+                )
+                head_anchor_scores[fi] = max(detection.score for detection in candidates)
+        bridge_collapsed_boxes(
+            head_anchor_boxes,
+            head_anchor_scores,
+            output_kind="face_mosaic",
+            max_gap=max(40, max_gap_frames * 2),
+            center_tolerance=head_center_tolerance,
+            percentile_window=max(16, max_gap_frames),
+            stable_area_ratio=0.90,
+        )
+
+        # Lower-body mosaic boxes can shrink independently from the face track.
+        # Keep this track in the lower image band so a head mosaic does not
+        # become an anchor for a hip-region box.
+        lower_mosaic_boxes: dict[int, Box] = {}
+        lower_mosaic_scores: dict[int, float] = {}
+        for fi, detections in shot_by_kind.get("mosaic_ltx", {}).items():
+            candidates = [
+                detection
+                for detection in detections
+                if detection.box.y0 >= height * 0.40
+                and detection.box.y1 - detection.box.y0 <= height * 0.50
+                and detection.box.x1 - detection.box.x0 <= width * 0.50
+            ]
+            if candidates:
+                lower_mosaic_boxes[fi] = _union_box(
+                    [detection.box for detection in candidates]
+                )
+                lower_mosaic_scores[fi] = max(detection.score for detection in candidates)
+        bridge_collapsed_boxes(
+            lower_mosaic_boxes,
+            lower_mosaic_scores,
+            output_kind="mosaic_ltx",
+            max_gap=max(40, max_gap_frames * 2),
+            center_tolerance=max(96.0, width * 0.15),
+            percentile_window=max(16, max_gap_frames),
+            stable_area_ratio=0.75,
+        )
+
+        # Align a torso blur's horizontal envelope with the bracketed hip
+        # mosaic. The two regions share the same subject and a clipped blur
+        # edge must not leave the neighboring mosaic strip uncovered.
+        lower_mosaic_frames = []
+        for fi, box in lower_mosaic_boxes.items():
+            local_areas = [
+                other_box.area
+                for other_f, other_box in lower_mosaic_boxes.items()
+                if abs(other_f - fi) <= max(16, max_gap_frames)
+            ]
+            if box.area >= float(np.percentile(local_areas, 75)) * 0.55:
+                lower_mosaic_frames.append(fi)
+        lower_mosaic_frames.sort()
+        max_mosaic_gap = max(40, max_gap_frames * 2)
+        for frame_index in shot_frames:
+            left_mosaics = [fi for fi in lower_mosaic_frames if fi < frame_index]
+            right_mosaics = [fi for fi in lower_mosaic_frames if fi > frame_index]
+            if not left_mosaics or not right_mosaics:
+                continue
+            left_f, right_f = left_mosaics[-1], right_mosaics[0]
+            if right_f - left_f - 1 > max_mosaic_gap:
+                continue
+            amount = (frame_index - left_f) / float(right_f - left_f)
+            mosaic_envelope = Box(
+                lower_mosaic_boxes[left_f].x0 * (1.0 - amount)
+                + lower_mosaic_boxes[right_f].x0 * amount,
+                lower_mosaic_boxes[left_f].y0 * (1.0 - amount)
+                + lower_mosaic_boxes[right_f].y0 * amount,
+                lower_mosaic_boxes[left_f].x1 * (1.0 - amount)
+                + lower_mosaic_boxes[right_f].x1 * amount,
+                lower_mosaic_boxes[left_f].y1 * (1.0 - amount)
+                + lower_mosaic_boxes[right_f].y1 * amount,
+            ).clamped(width, height)
+            for index, detection in enumerate(out[frame_index]):
+                if not is_lower_torso(detection):
+                    continue
+                if _overlap_fraction(detection.box, mosaic_envelope) < 0.05:
+                    continue
+                out[frame_index][index] = Detection(
+                    frame_index,
+                    detection.kind,
+                    detection.score,
+                    Box(
+                        min(detection.box.x0, mosaic_envelope.x0),
+                        detection.box.y0,
+                        max(detection.box.x1, mosaic_envelope.x1),
+                        detection.box.y1,
+                    ).clamped(width, height),
+                )
+
+        # Lower-torso blur can disappear while an unrelated upper hair blur
+        # remains present every frame. Bridge only verified lower-torso anchors
+        # inside this shot, independently of those upper localized_blur boxes.
         lower_by_frame: dict[int, list[Detection]] = {}
         for fi, detections in shot_by_kind.get("localized_blur", {}).items():
             if sampled_frame_indices is not None and fi not in sampled_frame_indices:
@@ -1689,6 +1926,17 @@ def _consolidate_shot_tracks(
                     lower_by_frame.setdefault(fi, []).append(detection)
         lower_frames = sorted(lower_by_frame)
         max_lower_gap = max(64, max_gap_frames * 2)
+        torso_heights = {
+            fi: (
+                _union_box([detection.box for detection in detections]).y1
+                - _union_box([detection.box for detection in detections]).y0
+            )
+            for fi, detections in lower_by_frame.items()
+        }
+
+        # Preserve the existing lower-torso gap bridge. The full-envelope pass
+        # below adds coverage around partial detections without removing boxes
+        # that the established bridge already supplied.
         for left_f, right_f in zip(lower_frames[:-1], lower_frames[1:]):
             gap = right_f - left_f - 1
             if gap <= 0 or gap > max_lower_gap:
@@ -1714,7 +1962,107 @@ def _consolidate_shot_tracks(
                 )
                 if already_covered:
                     continue
+                interp_score = float(np.clip(
+                    (left_score * (1.0 - amount) + right_score * amount) * 0.9,
+                    0.0,
+                    1.0,
+                ))
+                out[frame_index].append(
+                    Detection(frame_index, "localized_blur", interp_score, interp_box)
+                )
+
+        # Use a rolling shot window for torso height. A shot can contain a
+        # large pose or camera-distance change; a single shot-wide percentile
+        # would reject every later, still-complete torso envelope as partial.
+        torso_window = max(24, max_gap_frames // 2)
+        full_lower_frames: list[int] = []
+        for fi in lower_frames:
+            local_heights = [
+                torso_heights[other_f]
+                for other_f in lower_frames
+                if abs(other_f - fi) <= torso_window
+            ]
+            local_p75 = float(np.percentile(local_heights, 75))
+            if torso_heights[fi] >= max(height * 0.24, local_p75 * 0.65):
+                full_lower_frames.append(fi)
+
+        for left_f, right_f in zip(full_lower_frames[:-1], full_lower_frames[1:]):
+            gap = right_f - left_f - 1
+            if gap <= 0 or gap > max_lower_gap:
+                continue
+            left_box = _union_box([detection.box for detection in lower_by_frame[left_f]])
+            right_box = _union_box([detection.box for detection in lower_by_frame[right_f]])
+            left_score = max(detection.score for detection in lower_by_frame[left_f])
+            right_score = max(detection.score for detection in lower_by_frame[right_f])
+            for step_i in range(1, gap + 1):
+                frame_index = left_f + step_i
+                amount = step_i / float(gap + 1)
+                interp_box = Box(
+                    left_box.x0 * (1.0 - amount) + right_box.x0 * amount,
+                    left_box.y0 * (1.0 - amount) + right_box.y0 * amount,
+                    left_box.x1 * (1.0 - amount) + right_box.x1 * amount,
+                    left_box.y1 * (1.0 - amount) + right_box.y1 * amount,
+                ).clamped(width, height)
+                nearby_faces = [
+                    detection.box
+                    for detection in out[frame_index]
+                    if detection.kind == "face_mosaic"
+                    and max(
+                        0.0,
+                        min(interp_box.x1, detection.box.x1)
+                        - max(interp_box.x0, detection.box.x0),
+                    )
+                    / max(1.0, detection.box.x1 - detection.box.x0)
+                    >= 0.25
+                    and detection.box.y1 < interp_box.y1 - height * 0.10
+                ]
+                if nearby_faces:
+                    inferred_chest_top = max(box.y1 for box in nearby_faces) + max(
+                        6.0, height * 0.01
+                    )
+                    partial_torso_is_below_face = any(
+                        detection.kind == "localized_blur"
+                        and is_lower_torso(detection)
+                        and detection.box.y0 > inferred_chest_top + height * 0.04
+                        for detection in out[frame_index]
+                    )
+                    if partial_torso_is_below_face:
+                        interp_box = Box(
+                            interp_box.x0,
+                            min(interp_box.y0, inferred_chest_top),
+                            interp_box.x1,
+                            interp_box.y1,
+                        ).clamped(width, height)
+                existing_torsos = [
+                    detection
+                    for detection in out[frame_index]
+                    if is_lower_torso(detection)
+                ]
+                existing_union = _union_box(
+                    [detection.box for detection in existing_torsos]
+                ) if existing_torsos else None
+                if existing_union is not None:
+                    overlap_x0 = max(interp_box.x0, existing_union.x0)
+                    overlap_y0 = max(interp_box.y0, existing_union.y0)
+                    overlap_x1 = min(interp_box.x1, existing_union.x1)
+                    overlap_y1 = min(interp_box.y1, existing_union.y1)
+                    covered_fraction = (
+                        max(0.0, overlap_x1 - overlap_x0)
+                        * max(0.0, overlap_y1 - overlap_y0)
+                        / max(1.0, interp_box.area)
+                    )
+                    if covered_fraction >= 0.75:
+                        continue
+                    interp_box = _union_box(
+                        [interp_box, *[detection.box for detection in existing_torsos]]
+                    ).clamped(width, height)
                 interp_score = float(np.clip((left_score * (1.0 - amount) + right_score * amount) * 0.9, 0.0, 1.0))
+                if existing_torsos:
+                    out[frame_index] = [
+                        detection
+                        for detection in out[frame_index]
+                        if detection not in existing_torsos
+                    ]
                 out[frame_index].append(Detection(frame_index, "localized_blur", interp_score, interp_box))
 
         if lower_frames:
