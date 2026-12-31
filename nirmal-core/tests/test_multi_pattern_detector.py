@@ -474,3 +474,45 @@ def test_scan_video_interpolates_between_sampled_anchor_boxes(monkeypatch) -> No
     intermediate = next(d for d in result.regions[2] if d.kind == "mosaic_ltx")
     assert intermediate.box == expected
     assert _overlap(intermediate.box, (30, 20, 50, 40)) == pytest.approx(1.0)
+
+
+def test_interpolate_detections_bridges_face_mosaic_and_mosaic_ltx_label_flip() -> None:
+    from nirmal.scanner.multi_pattern import _interpolate_detections
+
+    left = (Detection(368, "face_mosaic", 0.85, Box(495, 0, 808, 351)),)
+    right = (Detection(376, "mosaic_ltx", 0.80, Box(495, 0, 776, 372)),)
+
+    mid = _interpolate_detections(left, right, frame_index=372, amount=0.5)
+    assert len(mid) == 1
+    assert mid[0].kind == "face_mosaic"
+    assert mid[0].box.x0 == pytest.approx(495.0)
+    assert mid[0].box.y0 == pytest.approx(0.0)
+    assert mid[0].box.x1 == pytest.approx(792.0)
+    assert mid[0].box.y1 == pytest.approx(361.5)
+
+
+def test_nested_mosaic_ltx_fragment_is_absorbed_into_face_mosaic(monkeypatch) -> None:
+    from nirmal.scanner import multi_pattern as mp
+
+    frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    scanner = MultiPatternScanner(face_router=YuNetFaceRouter(Path("missing-yunet.onnx")), use_gpu=False)
+
+    monkeypatch.setattr(
+        mp,
+        "detect_mosaic_blocks",
+        lambda *_args, **_kwargs: [
+            mp.MosaicCandidate(Box(495, 0, 808, 351), 33, 19, 0.82),
+            mp.MosaicCandidate(Box(660, 0, 791, 73), 33, 19, 0.45),
+        ],
+    )
+    monkeypatch.setattr(mp, "detect_localized_blur", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        scanner.face_router,
+        "detect_faces",
+        lambda _img, **_kwargs: [Box(495, 100, 650, 351)],
+    )
+
+    dets = scanner.detect(368, frame)
+    kinds = [d.kind for d in dets]
+    assert kinds == ["face_mosaic"]
+    assert dets[0].box == Box(495, 0, 808, 351)

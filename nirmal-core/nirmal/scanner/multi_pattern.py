@@ -971,44 +971,108 @@ def _smoothed_box(previous: Box, current: Box, alpha: float = 0.38) -> Box:
     return Box(*values)
 
 
+_MOSAIC_INTERP_KINDS = frozenset({"face_mosaic", "mosaic_ltx", "mosaic_kiyo"})
+
+
 def _interpolate_detections(
     left_detections: Sequence[Detection],
     right_detections: Sequence[Detection],
     frame_index: int,
     amount: float,
 ) -> tuple[Detection, ...]:
-    """Match same-kind detections by nearest center and interpolate their boxes."""
+    """Match detections across sampled anchors and interpolate boxes smoothly.
+
+    Matches exact-kind detections first, then bridges semantic label flips
+    within the mosaic family (e.g. ``face_mosaic`` <-> ``mosaic_ltx``) so a
+    single-sample face-router miss never drops the face mosaic mask between
+    sampled frames.
+    """
+    sorted_left = sorted(left_detections, key=lambda item: (item.kind, item.box.x0, item.box.y0))
+    unmatched_left = set(range(len(sorted_left)))
     unmatched_right = set(range(len(right_detections)))
     output: list[Detection] = []
-    for left in sorted(left_detections, key=lambda item: (item.kind, item.box.x0, item.box.y0)):
+
+    def _pair_cost(left: Detection, right: Detection, *, max_dist: float | None = None) -> float | None:
         left_cx = 0.5 * (left.box.x0 + left.box.x1)
         left_cy = 0.5 * (left.box.y0 + left.box.y1)
-        options: list[tuple[float, int]] = []
-        for right_index in unmatched_right:
-            right = right_detections[right_index]
-            if right.kind != left.kind:
-                continue
-            right_cx = 0.5 * (right.box.x0 + right.box.x1)
-            right_cy = 0.5 * (right.box.y0 + right.box.y1)
-            norm = max(1.0, (left.box.x1 - left.box.x0 + right.box.x1 - right.box.x0) * 0.5,
-                       (left.box.y1 - left.box.y0 + right.box.y1 - right.box.y0) * 0.5)
-            options.append((math.hypot(left_cx - right_cx, left_cy - right_cy) / norm, right_index))
-        if not options:
-            continue
-        _, right_index = min(options)
-        unmatched_right.remove(right_index)
-        right = right_detections[right_index]
+        right_cx = 0.5 * (right.box.x0 + right.box.x1)
+        right_cy = 0.5 * (right.box.y0 + right.box.y1)
+        norm = max(
+            1.0,
+            (left.box.x1 - left.box.x0 + right.box.x1 - right.box.x0) * 0.5,
+            (left.box.y1 - left.box.y0 + right.box.y1 - right.box.y0) * 0.5,
+        )
+        dist = math.hypot(left_cx - right_cx, left_cy - right_cy) / norm
+        iou = _box_iou(left.box, right.box)
+        if max_dist is not None and dist > max_dist and iou < 0.10:
+            return None
+        return dist - 0.5 * iou
+
+    def _emit_pair(left: Detection, right: Detection) -> None:
+        kind = "face_mosaic" if ("face_mosaic" in (left.kind, right.kind)) else left.kind
         x0 = left.box.x0 * (1.0 - amount) + right.box.x0 * amount
         y0 = left.box.y0 * (1.0 - amount) + right.box.y0 * amount
         x1 = left.box.x1 * (1.0 - amount) + right.box.x1 * amount
         y1 = left.box.y1 * (1.0 - amount) + right.box.y1 * amount
         if x1 <= x0 + 1.0 or y1 <= y0 + 1.0 or x0 < 0.0 or y0 < 0.0:
-            # Clamp degenerate tail extrapolations (amount > 1.0) safely to the latest anchor box.
             box = right.box
         else:
             box = Box(x0, y0, x1, y1)
         score = float(np.clip(left.score * (1.0 - amount) + right.score * amount, 0.0, 1.0))
-        output.append(Detection(frame_index, left.kind, score, box))
+        output.append(Detection(frame_index, kind, score, box))
+
+    # Pass 1: exact-kind greedy nearest-neighbor matching.
+    for left_index in list(sorted(unmatched_left)):
+        left = sorted_left[left_index]
+        options: list[tuple[float, int]] = []
+        for right_index in unmatched_right:
+            right = right_detections[right_index]
+            if right.kind != left.kind:
+                continue
+            cost = _pair_cost(left, right, max_dist=None)
+            if cost is not None:
+                options.append((cost, right_index))
+        if not options:
+            continue
+        _, right_index = min(options)
+        unmatched_left.remove(left_index)
+        unmatched_right.remove(right_index)
+        _emit_pair(left, right_detections[right_index])
+
+    # Pass 2: cross-label matching within the mosaic family (face_mosaic <-> mosaic_ltx).
+    for left_index in list(sorted(unmatched_left)):
+        left = sorted_left[left_index]
+        if left.kind not in _MOSAIC_INTERP_KINDS:
+            continue
+        options = []
+        for right_index in unmatched_right:
+            right = right_detections[right_index]
+            if right.kind not in _MOSAIC_INTERP_KINDS:
+                continue
+            cost = _pair_cost(left, right, max_dist=1.5)
+            if cost is not None:
+                options.append((cost, right_index))
+        if not options:
+            continue
+        _, right_index = min(options)
+        unmatched_left.remove(left_index)
+        unmatched_right.remove(right_index)
+        _emit_pair(left, right_detections[right_index])
+
+    # Pass 3: carry unmatched strong detections across the nearer half of an interior span
+    # so transient single-anchor dropouts never leave an uncovered mosaic gap.
+    if 0.0 < amount < 1.0:
+        if amount <= 0.5:
+            for left_index in sorted(unmatched_left):
+                left = sorted_left[left_index]
+                if left.score >= 0.35:
+                    output.append(Detection(frame_index, left.kind, left.score * (1.0 - 0.25 * amount), left.box))
+        else:
+            for right_index in sorted(unmatched_right):
+                right = right_detections[right_index]
+                if right.score >= 0.35:
+                    output.append(Detection(frame_index, right.kind, right.score * (0.75 + 0.25 * amount), right.box))
+
     return tuple(sorted(output, key=lambda item: (item.kind, item.box.x0, item.box.y0, -item.score)))
 
 
@@ -1211,6 +1275,41 @@ class MultiPatternScanner:
                 consolidated.append(
                     Detection(frame_index, kind, best_score, Box(ux0, uy0, ux1, uy1).clamped(width, height))
                 )
+        # Merge nested non-face mosaic sub-fragments (>= 70% contained inside an
+        # overlapping face_mosaic) into the face_mosaic box so tiny forehead/cheek
+        # fragments cannot hijack stride interpolation across frames.
+        face_boxes = [item for item in consolidated if item.kind == "face_mosaic"]
+        if face_boxes:
+            merged_consolidated: list[Detection] = []
+            absorbed_indices: set[int] = set()
+            expanded_faces: list[Detection] = list(face_boxes)
+            for idx, item in enumerate(consolidated):
+                if item.kind not in ("mosaic_ltx", "mosaic_kiyo"):
+                    continue
+                for f_idx, face_det in enumerate(expanded_faces):
+                    if _overlap_fraction(item.box, face_det.box) >= 0.70:
+                        expanded_faces[f_idx] = Detection(
+                            frame_index,
+                            "face_mosaic",
+                            max(face_det.score, item.score),
+                            Box(
+                                min(face_det.box.x0, item.box.x0),
+                                min(face_det.box.y0, item.box.y0),
+                                max(face_det.box.x1, item.box.x1),
+                                max(face_det.box.y1, item.box.y1),
+                            ).clamped(width, height),
+                        )
+                        absorbed_indices.add(idx)
+                        break
+            face_iter = iter(expanded_faces)
+            for idx, item in enumerate(consolidated):
+                if idx in absorbed_indices:
+                    continue
+                if item.kind == "face_mosaic":
+                    merged_consolidated.append(next(face_iter))
+                else:
+                    merged_consolidated.append(item)
+            consolidated = merged_consolidated
         return self._temporal_smooth(consolidated, frame_index, width, height)
 
     def reset_tracks(self) -> None:
@@ -1320,16 +1419,10 @@ class MultiPatternScanner:
                 else:
                     if previous_anchor_frame is None:
                         dets = ()
-                    elif earlier_anchor_frame is not None and idx > previous_anchor_frame:
-                        elapsed = previous_anchor_frame - earlier_anchor_frame
-                        amount = (idx - earlier_anchor_frame) / float(elapsed)
-                        dets = _interpolate_detections(
-                            earlier_anchor_dets,
-                            previous_anchor_dets,
-                            idx,
-                            amount,
-                        )
                     else:
+                        # Hold the latest sampled anchor cleanly for trailing frames
+                        # (e.g. just before a hard cut or EOF); interior frames are
+                        # backfilled with linear interpolation when the next anchor arrives.
                         dets = tuple(
                             Detection(idx, d.kind, d.score, d.box)
                             for d in previous_anchor_dets

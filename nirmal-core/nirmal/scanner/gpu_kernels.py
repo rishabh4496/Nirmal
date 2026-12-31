@@ -191,7 +191,7 @@ def detect_mosaic_blocks_gpu(
         x_maps = {period: _period_map(torch, gx, prefix_x, period, 1, height, width) for period in x_selected}
         y_maps = {period: _period_map(torch, gy, prefix_y, period, 0, height, width) for period in y_selected}
         minimum_area = width * height * min_area_percent / 100.0
-        minimum_overlap_pixels = minimum_area * 0.22
+        minimum_overlap_pixels = max(1, int(minimum_area * 0.05))
         candidates = []
         pair_values = [(bw, bh) for bw in x_selected for bh in y_selected]
         pair_chunk = 4
@@ -207,18 +207,14 @@ def detect_mosaic_blocks_gpu(
                 for bw, bh in current_pairs
             ])
             counts = overlaps.sum(dim=(1, 2)).cpu().tolist()
-            union_counts = masks.sum(dim=(1, 2)).cpu().tolist()
             row_presence = overlaps.any(dim=2).cpu().numpy()
             column_presence = overlaps.any(dim=1).cpu().numpy()
-            for pair_index, ((block_w, block_h), count, union_count) in enumerate(
-                zip(current_pairs, counts, union_counts)
+            for pair_index, ((block_w, block_h), count) in enumerate(
+                zip(current_pairs, counts)
             ):
-                # Reject pairs with too little two-axis evidence before CPU labeling.
-                if (
-                    count == 0
-                    or count < minimum_overlap_pixels
-                    or count / max(1, union_count) < 0.10
-                ):
+                # Reject pairs with negligible two-axis evidence before CPU labeling,
+                # without penalizing small localized mosaics against global frame union.
+                if count < minimum_overlap_pixels:
                     continue
                 active_rows = np.flatnonzero(row_presence[pair_index])
                 active_columns = np.flatnonzero(column_presence[pair_index])
