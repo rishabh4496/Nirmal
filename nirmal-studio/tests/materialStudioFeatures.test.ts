@@ -185,7 +185,12 @@ describe('ModelHubPanel (11 AI models, search, badges & LoRA stacker)', () => {
   it('renders all 11 AI models with category chips, VRAM badges, search, and LoRA controls', async () => {
     await withStudioServer(async (server) => {
       const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
-      const { ModelHubPanel, BUILTIN_MODEL_CATALOG, MODEL_HUB_CATEGORIES } = mod
+      const {
+        ModelHubPanel,
+        BUILTIN_MODEL_CATALOG,
+        MODEL_HUB_CATEGORIES,
+        getModelDownloadButtonPresentation,
+      } = mod
 
       assert.equal(BUILTIN_MODEL_CATALOG.length, 11)
       assert.deepEqual(
@@ -236,6 +241,33 @@ describe('ModelHubPanel (11 AI models, search, badges & LoRA stacker)', () => {
       assert.match(html, /Upscalers/)
       assert.match(html, /Subtitles/)
       assert.match(html, /LoRA/)
+
+      assert.deepEqual(
+        getModelDownloadButtonPresentation(
+          {
+            ready: false,
+            verified: true,
+            download_supported: true,
+            requires_hf_token: false,
+            download_state: 'idle',
+          },
+          false,
+        ),
+        { label: 'Re-Verify SHA-256', primary: false },
+      )
+      assert.deepEqual(
+        getModelDownloadButtonPresentation(
+          {
+            ready: false,
+            verified: false,
+            download_supported: true,
+            requires_hf_token: false,
+            download_state: 'idle',
+          },
+          false,
+        ),
+        { label: 'Download & Verify (SHA-256)', primary: true },
+      )
     })
   })
 

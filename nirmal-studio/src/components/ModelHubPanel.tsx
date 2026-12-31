@@ -323,6 +323,29 @@ export function getModelStatusBadge(
   return { label: '○ Not Installed', tone: 'neutral' }
 }
 
+export function getModelDownloadButtonPresentation(
+  model: Pick<HubModelEntry, 'ready' | 'verified' | 'download_supported' | 'requires_hf_token' | 'download_state'>,
+  hfTokenSaved: boolean,
+  isDownloading = false,
+): { label: string; primary: boolean } {
+  if (isDownloading) {
+    return {
+      label: model.download_state === 'verifying' ? 'Verifying…' : 'Downloading…',
+      primary: !model.ready && !model.verified,
+    }
+  }
+  if (model.ready || model.verified) {
+    return { label: 'Re-Verify SHA-256', primary: false }
+  }
+  if (!model.download_supported) {
+    return { label: 'Download Unavailable', primary: true }
+  }
+  if (model.requires_hf_token && !hfTokenSaved) {
+    return { label: 'Download & Verify (HF_TOKEN)', primary: true }
+  }
+  return { label: 'Download & Verify (SHA-256)', primary: true }
+}
+
 export function SpecialistReadinessBadges({ model }: { model: HubModelEntry }) {
   return (
     <div className="m3-hub-card-badges" aria-label="Specialist artifact states">
@@ -1759,6 +1782,48 @@ html[data-nirmal-theme="high-contrast"] .m3-hub-scope {
   color: var(--m3-on-surface-variant);
 }
 
+.m3-hub-scope .m3-hub-card-badges {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  box-shadow: none;
+}
+
+.m3-hub-scope .nle-check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.m3-hub-scope .nle-check-inline > span {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.m3-hub-scope .nle-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.m3-hub-scope .nle-inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.m3-hub-scope .nle-inline-form .m3-hub-input {
+  flex: 1 1 220px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .m3-hub-scope,
   .m3-hub-scope * {
@@ -2415,6 +2480,7 @@ export function ModelHubPanel({
       model.download_state === 'downloading' ||
       model.download_state === 'verifying' ||
       busyModelId === model.model_id
+    const downloadButton = getModelDownloadButtonPresentation(model, hfTokenSaved, isDownloading)
     const statusBadge = getModelStatusBadge(model)
     const statusToneClass =
       statusBadge.tone === 'ready'
@@ -2476,21 +2542,11 @@ export function ModelHubPanel({
             <div className="m3-hub-actions">
               <button
                 type="button"
-                className={`m3-hub-btn${model.ready ? '' : ' m3-hub-btn-primary'}`}
+                className={`m3-hub-btn${downloadButton.primary ? ' m3-hub-btn-primary' : ''}`}
                 disabled={isDownloading || (!model.download_supported && !model.ready)}
                 onClick={() => handleDownloadModel(model.model_id)}
               >
-                {isDownloading
-                  ? model.download_state === 'verifying'
-                    ? 'Verifying…'
-                    : 'Downloading…'
-                  : model.ready
-                    ? 'Re-Verify SHA-256'
-                    : !model.download_supported
-                      ? 'Download Unavailable'
-                      : model.requires_hf_token && !hfTokenSaved
-                        ? 'Download & Verify (HF_TOKEN)'
-                        : 'Download & Verify (SHA-256)'}
+                {downloadButton.label}
               </button>
               {isDownloading ? (
                 <button
