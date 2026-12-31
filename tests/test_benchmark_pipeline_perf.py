@@ -40,6 +40,7 @@ parser.add_argument("--output", required=True)
 parser.add_argument("--seconds", type=float, default=2.0)
 parser.add_argument("--exit-code", type=int, default=0)
 parser.add_argument("--unpaired", action="store_true")
+parser.add_argument("--source-video", default="")
 args = parser.parse_args()
 
 print("NIRMAL_STAGE_START:fake_stage_a", flush=True)
@@ -51,8 +52,12 @@ print("NIRMAL_STAGE_START:fake_stage_b", flush=True)
 if not args.unpaired:
     print("NIRMAL_STAGE_END:fake_stage_b", flush=True)
 time.sleep(args.seconds / 2)
-with open(args.output, "wb") as handle:
-    handle.write(b"fake-restored")
+if args.source_video:
+    import shutil
+    shutil.copyfile(args.source_video, args.output)
+else:
+    with open(args.output, "wb") as handle:
+        handle.write(b"fake-restored")
 sys.exit(args.exit_code)
 '''
 
@@ -337,9 +342,11 @@ def test_load_baseline_json_rejects_unreadable_file(tmp_path: Path) -> None:
 
 
 def _arm(name: str = "after", *, exit_code: int = 0, cap: bool = True, paired: bool = True,
-         orphans: int = 0, quality: dict | None = None) -> dict:
+         orphans: int = 0, quality: dict | None = None, events: int = 2, output_ok: bool = True) -> dict:
     arm = {"name": name, "exit_code": exit_code, "orphan_processes_at_exit": orphans,
-           "markers": {"paired": paired, "problems": [] if paired else ["START without END: x"]},
+           "markers": {"paired": paired, "problems": [] if paired else ["START without END: x"],
+                       "event_count": events},
+           "output": {"exists": output_ok, "frames": 24 if output_ok else None},
            "telemetry": {"rtx3060_simulated_cap_pass": cap, "peak_vram_delta_mb": 4000.0}}
     if quality is not None:
         arm["quality"] = quality
@@ -483,10 +490,14 @@ def test_live_gpu_identity_query() -> None:
 
 @WINDOWS_ONLY
 @needs_nvsmi
+@needs_ffmpeg
 def test_end_to_end_live_arm_pass_writes_atomic_outputs(tmp_path: Path) -> None:
     fake = _write_script(tmp_path / "arms", "fake_arm.py", FAKE_ARM_SOURCE)
-    code = bpp.main(["--arm", f"after={_fake_arm_command(fake)}", "--output-dir", str(tmp_path / "out"),
-                     "--idle-seconds", "1.0", "--label", "unit-e2e"])
+    clip = tmp_path / "arms" / "restored_source.mp4"
+    _make_clip(clip, 12)
+    arm_cmd = _fake_arm_command(fake, f'--source-video "{clip}"')
+    code = bpp.main(["--arm", f"after={arm_cmd}", "--output-dir", str(tmp_path / "out"),
+                     "--idle-seconds", "1.0", "--settle-s", "0.0", "--label", "unit-e2e"])
     assert code == bpp.EXIT_PASS
     run_dirs = list((tmp_path / "out").iterdir())
     assert len(run_dirs) == 1
@@ -501,6 +512,8 @@ def test_end_to_end_live_arm_pass_writes_atomic_outputs(tmp_path: Path) -> None:
     assert arm["stages"][0]["sample_count"] >= 1
     assert arm["telemetry"]["rtx3060_simulated_cap_pass"] is True
     assert arm["telemetry"]["cap_mode"] == "simulated_cap"
+    assert arm["output"]["exists"] is True and arm["output"]["frames"] == 12
+    assert arm["output"]["probe_error"] is None
     assert report["sampler"]["effective_hz"] is not None
     with gzip.open(run / "telemetry_10hz.csv.gz", "rt", encoding="utf-8") as handle:
         header = handle.readline().strip().split(",")
@@ -529,14 +542,18 @@ def test_end_to_end_unpaired_markers_exit_3(tmp_path: Path) -> None:
 
 @WINDOWS_ONLY
 @needs_nvsmi
+@needs_ffmpeg
 def test_end_to_end_before_after_with_baseline_json(tmp_path: Path) -> None:
     fake = _write_script(tmp_path / "arms", "fake_arm.py", FAKE_ARM_SOURCE)
+    clip = tmp_path / "arms" / "restored_source.mp4"
+    _make_clip(clip, 12)
     baseline = _write_script(tmp_path / "inputs", "video1_v2_run.json", json.dumps({
         "input": "fake_mosaic.mp4", "frame_count": 24, "scan_elapsed_s": 1.0, "restore_elapsed_s": 3.0,
         "stages": [{"name": "fake_stage_a", "elapsed_seconds": 3.0, "fps": 8.0, "peak_vram_bytes": 0,
                     "frames_processed": 24}]}))
-    code = bpp.main(["--baseline-json", str(baseline), "--arm", f"after={_fake_arm_command(fake)}",
-                     "--output-dir", str(tmp_path / "out"), "--idle-seconds", "0.5"])
+    arm_cmd = _fake_arm_command(fake, f'--source-video "{clip}"')
+    code = bpp.main(["--baseline-json", str(baseline), "--arm", f"after={arm_cmd}",
+                     "--output-dir", str(tmp_path / "out"), "--idle-seconds", "0.5", "--settle-s", "0.0"])
     assert code == bpp.EXIT_PASS
     report = json.loads(next((tmp_path / "out").rglob("pipeline_perf.json")).read_text(encoding="utf-8"))
     cmp_ = report["comparisons"][0]
@@ -548,7 +565,8 @@ def test_end_to_end_before_after_with_baseline_json(tmp_path: Path) -> None:
 @WINDOWS_ONLY
 def test_end_to_end_rejects_output_inside_baseline_folder(tmp_path: Path) -> None:
     baseline = _write_script(tmp_path / "inputs", "video1_v2_run.json", json.dumps({"stages": []}))
-    code = bpp.main(["--baseline-json", str(baseline), "--output-dir", str(tmp_path / "inputs" / "out")])
+    code = bpp.main(["--baseline-json", str(baseline), "--baseline-only",
+                     "--output-dir", str(tmp_path / "inputs" / "out")])
     assert code == bpp.EXIT_USAGE
 
 
@@ -628,3 +646,322 @@ def test_quality_frame_mismatch_fails_even_when_vmaf_passes(tmp_path: Path, monk
     assert result["gates"]["restored_frames_equal_mosaic"] is False
     assert result["gates"]["vmaf_not_none"] is True
     assert result["pass"] is False
+
+
+# ---------------------------------------------------------------------------
+# R2 hardening: vacuous-pass guards (#5), GPU index (#6), nested stages and
+# timeout reaping (#11), baseline match and frame-count guard (#12), VFR trim
+# and post-release VRAM settle (#13). Each fix has a test that fails without it.
+# ---------------------------------------------------------------------------
+
+
+def _write_dummy(path: Path, data: bytes = b"x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def _fake_probe(path: Path) -> dict:
+    return {"path": str(path), "frames": 12, "width": 64, "height": 64, "pix_fmt": "yuv420p",
+            "color": {"color_space": None, "color_primaries": None, "color_transfer": None, "color_range": None}}
+
+
+NO_MARKER_SOURCE = '''\
+import shutil
+import sys
+import time
+
+time.sleep(1.0)  # long enough that the 10 Hz sampler records rows inside the arm's window
+shutil.copyfile(sys.argv[1], sys.argv[2])
+'''
+
+
+# R2 #5: zero live arms need --baseline-only; a baseline-only run is never PASS.
+
+def test_baseline_json_without_arms_is_usage_error_exit_2(tmp_path: Path) -> None:
+    baseline = _write_script(tmp_path / "inputs", "run.json", json.dumps({"stages": []}))
+    assert bpp.main(["--baseline-json", str(baseline)]) == bpp.EXIT_USAGE
+
+
+def test_baseline_only_prepares_without_arms_and_refuses_arms(tmp_path: Path) -> None:
+    baseline = _write_script(tmp_path / "inputs", "run.json", json.dumps({"stages": []}))
+    parser = bpp.build_parser()
+    prep = bpp.prepare(parser.parse_args(["--baseline-json", str(baseline), "--baseline-only",
+                                          "--output-dir", str(tmp_path / "out")]))
+    assert prep["arms"] == [] and prep["inputs"]["baseline_json"] is not None
+    with pytest.raises(bpp.UsageError):
+        bpp.prepare(parser.parse_args(["--baseline-json", str(baseline), "--baseline-only", "--arm", "a=python"]))
+    with pytest.raises(bpp.UsageError):
+        bpp.prepare(parser.parse_args(["--baseline-only"]))
+
+
+def test_verdict_is_never_pass_for_a_baseline_only_run() -> None:
+    assert bpp.verdict_for(passed=True, baseline_only=True) == "BASELINE_ONLY"
+    assert bpp.verdict_for(passed=True, baseline_only=False) == "PASS"
+    assert bpp.verdict_for(passed=False, baseline_only=True) == "FAIL"
+    assert bpp.verdict_for(passed=False, baseline_only=False) == "FAIL"
+
+
+def test_zero_stage_markers_fail_unless_explicitly_allowed() -> None:
+    gates = bpp.evaluate_gates([_arm(events=0)], None)
+    assert [g["pass"] for g in gates if g["name"] == "stage_markers_paired"] == [False]
+    gates = bpp.evaluate_gates([_arm(events=0)], None, allow_no_stage_markers=True)
+    assert [g["pass"] for g in gates if g["name"] == "stage_markers_paired"] == [True]
+
+
+def test_allow_no_stage_markers_flag_defaults_off() -> None:
+    parser = bpp.build_parser()
+    assert parser.parse_args(["--arm", "a=python"]).allow_no_stage_markers is False
+    assert parser.parse_args(["--arm", "a=python", "--allow-no-stage-markers"]).allow_no_stage_markers is True
+
+
+def test_restored_output_must_exist_and_probe_as_a_gate() -> None:
+    gates = bpp.evaluate_gates([_arm(output_ok=False)], None)
+    assert any(g["name"] == "restored_output_valid" and not g["pass"] for g in gates)
+    gates = bpp.evaluate_gates([_arm(output_ok=True)], None)
+    assert any(g["name"] == "restored_output_valid" and g["pass"] for g in gates)
+
+
+def test_mosaic_frames_are_never_credited_to_a_live_arm() -> None:
+    arm = {"name": "after", "frames": None, "frames_source": None}
+    bpp.reconcile_arm_frames(arm, {"exists": False, "frames": None})
+    assert arm["frames"] is None and arm["frames_source"] is None
+
+
+def test_frames_come_from_markers_first_then_decoded_output() -> None:
+    arm = {"name": "after", "frames": None, "frames_source": None}
+    bpp.reconcile_arm_frames(arm, {"exists": True, "frames": 12})
+    assert arm["frames"] == 12 and "output" in arm["frames_source"]
+    arm = {"name": "after", "frames": 24, "frames_source": "markers"}
+    bpp.reconcile_arm_frames(arm, {"exists": True, "frames": 12})
+    assert arm["frames"] == 24 and arm["frames_source"] == "markers"
+
+
+@needs_ffmpeg
+def test_describe_output_marks_missing_and_undecodable_files(tmp_path: Path) -> None:
+    missing = bpp.describe_output(tmp_path / "nope.mp4")
+    assert missing["exists"] is False and missing["frames"] is None
+    junk = _write_dummy(tmp_path / "junk.mp4", b"fake-restored")
+    info = bpp.describe_output(junk)
+    assert info["exists"] is True and info["frames"] is None and info["probe_error"]
+
+
+def test_vmaf_floor_default_and_range_validation() -> None:
+    parser = bpp.build_parser()
+    assert parser.parse_args(["--arm", "a=python"]).min_vmaf == 50.0
+    with pytest.raises(bpp.UsageError):
+        bpp.prepare(parser.parse_args(["--arm", "a=python", "--min-vmaf", "150"]))
+
+
+def _patch_quality(monkeypatch: pytest.MonkeyPatch, mean: float | None) -> None:
+    monkeypatch.setattr(bpp, "probe_video", _fake_probe)
+    monkeypatch.setattr(bpp, "compute_vmaf", lambda *a, **k: {"mean": mean, "frames": 12, "error": None})
+    monkeypatch.setattr(bpp, "compute_psnr", lambda *a, **k: {"psnr_avg_mean": 40.0, "inf_frames": 0,
+                                                             "frames": 12, "error": None})
+    monkeypatch.setattr(bpp, "run_face_gate", lambda argv, out_dir: {"pass": True, "exit_code": 0})
+
+
+# R2 #5: a real VMAF floor. A 0.0 mean is a real (failing) score, not a pass.
+@pytest.mark.parametrize("mean, expect_pass", [(0.0, False), (49.9, False), (50.0, True), (95.0, True)])
+def test_vmaf_floor_gate_rejects_zero_and_low_scores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                     mean: float, expect_pass: bool) -> None:
+    _patch_quality(monkeypatch, mean)
+    gt = _write_dummy(tmp_path / "in" / "gt.mp4")
+    mos = _write_dummy(tmp_path / "in" / "mos.mp4")
+    res = _write_dummy(tmp_path / "run" / "after.restored.mp4")
+    result = bpp.run_quality(output=res, ground_truth=gt, mosaic=mos, qdir=tmp_path / "q", yunet=None,
+                             embedder=None, vmaf_threads=1, min_vmaf=50.0)
+    assert result["gates"]["vmaf_not_none"] is True  # the old gate was satisfied by 0.0
+    assert result["gates"]["vmaf_mean_at_least_min"] is expect_pass
+    assert result["pass"] is expect_pass
+    assert result["min_vmaf"] == 50.0
+
+
+# R2 #6: nvidia-smi is pinned to one GPU index in both call sites.
+
+def test_sampler_command_pins_gpu_index() -> None:
+    assert bpp.sampler_command("nvidia-smi")[1:3] == ["-i", "0"]
+    cmd = bpp.sampler_command("nvidia-smi", gpu_index=2)
+    assert cmd[1:3] == ["-i", "2"] and cmd[3].startswith("--query-gpu=")
+
+
+def test_query_gpu_identity_passes_dash_i_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, list[str]] = {}
+
+    def fake_run(argv, **kwargs):  # noqa: ANN001 - subprocess.run stand-in
+        seen["argv"] = list(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="NVIDIA GeForce RTX 4070, 12282, 555.85\n", stderr="")
+
+    monkeypatch.setattr(bpp, "find_nvidia_smi", lambda: "nvidia-smi")
+    monkeypatch.setattr(bpp.subprocess, "run", fake_run)
+    gpu = bpp.query_gpu_identity(gpu_index=1)
+    assert seen["argv"][1:3] == ["-i", "1"]
+    assert gpu == {"name": "NVIDIA GeForce RTX 4070", "memory_total_mb": 12282.0, "driver_version": "555.85",
+                   "index": 1}
+
+
+def test_query_gpu_identity_guards_short_rows_and_na_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bpp, "find_nvidia_smi", lambda: "nvidia-smi")
+
+    def query(stdout: str) -> dict:
+        monkeypatch.setattr(bpp.subprocess, "run",
+                            lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr=""))
+        return bpp.query_gpu_identity()
+
+    short = query("NVIDIA GeForce RTX 4070\n")
+    assert short["name"] is None and "unexpected" in short["error"]
+    na_memory = query("RTX 4070, [N/A], 555.85\n")
+    assert na_memory["name"] == "RTX 4070" and na_memory["memory_total_mb"] is None
+    na_name = query("[N/A], 12282, 555.85\n")
+    assert na_name["name"] is None and na_name["memory_total_mb"] == 12282.0
+    bad_number = query("RTX 4070, lots, 555.85\n")
+    assert bad_number["name"] is None and bad_number["error"]
+
+
+def test_gpu_index_must_be_non_negative() -> None:
+    with pytest.raises(bpp.UsageError):
+        bpp.prepare(bpp.build_parser().parse_args(["--arm", "a=python", "--gpu-index", "-1"]))
+    assert bpp.build_parser().parse_args(["--arm", "a=python"]).gpu_index == 0
+
+
+# R2 #11: nested stage markers restore the enclosing stage instead of clearing it.
+
+def test_nested_stage_markers_restore_enclosing_stage() -> None:
+    stack: list[str] = []
+    labels = [bpp.apply_stage_marker(stack, kind, name) for kind, name in
+              [("START", "outer"), ("START", "inner"), ("END", "inner"), ("END", "outer")]]
+    assert labels == ["outer", "inner", "outer", ""]
+
+
+def test_stage_end_without_matching_start_leaves_label_alone() -> None:
+    stack = ["outer"]
+    assert bpp.apply_stage_marker(stack, "END", "ghost") == "outer"
+    assert stack == ["outer"]
+
+
+@WINDOWS_ONLY
+def test_run_arm_timeout_raises_harness_error_and_reaps_tree(tmp_path: Path) -> None:
+    fake = _write_script(tmp_path / "arms", "fake_arm.py", FAKE_ARM_SOURCE)
+    sampler = bpp.TelemetrySampler(["nvidia-smi"])
+    started = time.monotonic()
+    with pytest.raises(bpp.HarnessError, match="exceeded timeout"):
+        bpp.run_arm(name="slow", template=_fake_arm_command(fake, "--seconds 60"),
+                    placeholders={"output": str(tmp_path / "slow.restored.mp4")}, sampler=sampler,
+                    arm_dir=tmp_path / "slow", timeout_s=1.0, settle_s=0.0)
+    assert time.monotonic() - started < 30
+
+
+# R2 #12: baseline must match the mosaic by name, and by size/SHA when recorded.
+
+def test_baseline_input_match_checks_name_size_and_sha_when_recorded(tmp_path: Path) -> None:
+    mosaic = _write_dummy(tmp_path / "in" / "First video mosaic revised.mp4", b"abcdef")
+    sha = bpp.sha256_file(mosaic)
+    name = mosaic.name
+    ok = bpp.baseline_input_matches_mosaic({"input_basename": name, "input_size_bytes": 6, "input_sha256": sha},
+                                           mosaic)
+    assert ok["pass"] is True and ok["size_sha_checked"] is True
+    assert bpp.baseline_input_matches_mosaic({"input_basename": "other.mp4"}, mosaic)["pass"] is False
+    assert bpp.baseline_input_matches_mosaic({"input_basename": name, "input_size_bytes": 7}, mosaic)["pass"] is False
+    assert bpp.baseline_input_matches_mosaic({"input_basename": name, "input_sha256": "0" * 64},
+                                             mosaic)["pass"] is False
+    name_only = bpp.baseline_input_matches_mosaic({"input_basename": name}, mosaic)
+    assert name_only["pass"] is True and name_only["size_sha_checked"] is False
+
+
+def test_load_baseline_json_keeps_recorded_input_size_and_sha(tmp_path: Path) -> None:
+    path = _write_script(tmp_path, "run.json", json.dumps({
+        "input": "m.mp4", "input_size_bytes": 6, "input_sha256": "ab" * 32, "stages": []}))
+    base = bpp.load_baseline_json(path)
+    assert base["input_size_bytes"] == 6 and base["input_sha256"] == "ab" * 32
+
+
+def test_compare_runs_frame_mismatch_nulls_speedup_and_reports_fps_ratio() -> None:
+    base = {"name": "baseline", "wall_time_s": 2160.0, "frames": 577, "stages": []}
+    after = {"name": "after", "wall_time_s": 540.0, "frames": 576, "stages": []}
+    cmp_ = bpp.compare_runs(base, after)
+    assert cmp_["speedup_x"] is None
+    assert cmp_["frame_count_mismatch"] is True
+    assert cmp_["fps_ratio"] == pytest.approx((576 / 540.0) / (577 / 2160.0))
+
+
+def test_compare_runs_matching_frames_keep_speedup() -> None:
+    base = {"name": "baseline", "wall_time_s": 2160.0, "frames": 577, "stages": []}
+    after = {"name": "after", "wall_time_s": 540.0, "frames": 577, "stages": []}
+    cmp_ = bpp.compare_runs(base, after)
+    assert cmp_["speedup_x"] == pytest.approx(4.0)
+    assert cmp_["frame_count_mismatch"] is False
+    assert cmp_["fps_ratio"] == pytest.approx(cmp_["speedup_x"])
+
+
+# R2 #13: VFR-safe trim and a settled post-release VRAM sample.
+
+def test_lossless_trim_uses_passthrough_fps_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, list[str]] = {}
+
+    def fake_run(argv, **kwargs):  # noqa: ANN001 - _run stand-in
+        seen["argv"] = list(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(bpp, "_run", fake_run)
+    monkeypatch.setattr(bpp, "probe_video", lambda p: {"frames": 12})
+    dst = tmp_path / "trim.mp4"
+    result = bpp._lossless_trim(tmp_path / "src.mp4", dst, 12, {"pix_fmt": "yuv420p", "color": {}})
+    argv = seen["argv"]
+    assert argv[argv.index("-fps_mode") + 1] == "passthrough"
+    assert argv.index("-fps_mode") < argv.index(str(dst))
+    assert result["frames"] == 12
+
+
+def test_post_release_vram_uses_settled_sample_when_given() -> None:
+    samples = [_sample(0.1, mem=5000.0), _sample(0.3, mem=4000.0), _sample(0.6, mem=800.0)]
+    at_exit = bpp.window_stats(samples, 0.0, 0.2, idle_vram_mb=500.0, cpu_s=None, elapsed_s=0.2, ncpu=4)
+    assert at_exit["vram_after_release_mb"] == 4000.0
+    settled = bpp.window_stats(samples, 0.0, 0.2, idle_vram_mb=500.0, cpu_s=None, elapsed_s=0.2, ncpu=4,
+                               after_t=0.5)
+    assert settled["vram_after_release_mb"] == 800.0
+
+
+@WINDOWS_ONLY
+def test_run_arm_settles_before_recording_post_release_time(tmp_path: Path) -> None:
+    fake = _write_script(tmp_path / "arms", "fake_arm.py", FAKE_ARM_SOURCE)
+    sampler = bpp.TelemetrySampler(["nvidia-smi"])
+    raw = bpp.run_arm(name="quick", template=_fake_arm_command(fake, "--seconds 0.2"),
+                      placeholders={"output": str(tmp_path / "quick.restored.mp4")}, sampler=sampler,
+                      arm_dir=tmp_path / "quick", timeout_s=60, settle_s=0.3)
+    assert raw["post_release_settle_s"] == 0.3
+    assert raw["t_settled"] - raw["t_exit"] >= 0.25
+
+
+# End to end: the output gate, the zero-marker gate and its opt-out, on real subprocess arms.
+
+@WINDOWS_ONLY
+@needs_nvsmi
+def test_end_to_end_undecodable_output_fails_output_gate_exit_3(tmp_path: Path) -> None:
+    fake = _write_script(tmp_path / "arms", "fake_arm.py", FAKE_ARM_SOURCE)
+    code = bpp.main(["--arm", f"junk={_fake_arm_command(fake)}", "--output-dir", str(tmp_path / "out"),
+                     "--idle-seconds", "0.5", "--settle-s", "0.0"])
+    assert code == bpp.EXIT_GATES_FAILED
+    report = json.loads(next((tmp_path / "out").rglob("pipeline_perf.json")).read_text(encoding="utf-8"))
+    failed = {g["name"] for g in report["gates"] if not g["pass"]}
+    assert "restored_output_valid" in failed
+    assert report["arms"][0]["frames"] == 24  # from the stage markers, never from a mosaic probe
+
+
+@WINDOWS_ONLY
+@needs_nvsmi
+@needs_ffmpeg
+def test_end_to_end_zero_markers_fail_then_pass_only_when_opted_out(tmp_path: Path) -> None:
+    (tmp_path / "arms").mkdir(parents=True, exist_ok=True)
+    clip = tmp_path / "arms" / "restored_source.mp4"
+    _make_clip(clip, 12)
+    script = _write_script(tmp_path / "arms", "copy_arm.py", NO_MARKER_SOURCE)
+    template = f'"{sys.executable}" "{script}" "{clip}" {{output}}'
+    base_args = ["--idle-seconds", "0.5", "--settle-s", "0.0"]
+    code = bpp.main(["--arm", f"quiet={template}", "--output-dir", str(tmp_path / "out")] + base_args)
+    assert code == bpp.EXIT_GATES_FAILED
+    code = bpp.main(["--arm", f"quiet={template}", "--output-dir", str(tmp_path / "out2"),
+                     "--allow-no-stage-markers"] + base_args)
+    assert code == bpp.EXIT_PASS
+    report = json.loads(next((tmp_path / "out2").rglob("pipeline_perf.json")).read_text(encoding="utf-8"))
+    assert report["arms"][0]["frames"] == 12
+    assert "output" in report["arms"][0]["frames_source"]

@@ -98,6 +98,9 @@ PROJECTION_ASSUMPTIONS = (
     "a projection, not a measurement of a 50k-frame run",
 )
 ORPHAN_SETTLE_S = 2.0
+POST_RELEASE_SETTLE_S = 0.5  # default --settle-s: wait after the arm exits so VRAM reflects the release
+DEFAULT_MIN_VMAF = 50.0  # default --min-vmaf: a real floor on the pooled VMAF mean
+VERDICT_BASELINE_ONLY = "BASELINE_ONLY"
 JOB_ASSIGN_CAVEAT = (
     "The Job Object is assigned right after spawn. Any child the arm starts before assignment completes "
     "(a few milliseconds) is not in the job and is not counted."
@@ -386,6 +389,80 @@ def pair_stages(events: Sequence[Mapping[str, Any]]) -> tuple[list[dict], list[s
     return stages, problems
 
 
+def apply_stage_marker(stack: list[str], kind: str, stage: str) -> str:
+    """Update the open-stage stack from one marker and return the innermost open stage ("" if none).
+
+    An END closes the most recent matching START, so ending an inner stage restores the enclosing
+    stage's name instead of clearing it. An END with no matching START leaves the stack unchanged.
+    """
+    if kind == "START":
+        stack.append(stage)
+    else:
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i] == stage:
+                del stack[i]
+                break
+    return stack[-1] if stack else ""
+
+
+def verdict_for(*, passed: bool, baseline_only: bool) -> str:
+    """A baseline-only run that passes is reported as BASELINE_ONLY, never PASS (no live arm was measured)."""
+    if not passed:
+        return "FAIL"
+    return VERDICT_BASELINE_ONLY if baseline_only else "PASS"
+
+
+def describe_output(path: Path) -> dict[str, Any]:
+    """Whether a live arm's restored output exists and decodes, and how many frames it holds."""
+    info: dict[str, Any] = {"path": str(path), "exists": path.is_file(), "frames": None, "probe": None,
+                            "probe_error": None}
+    if not info["exists"]:
+        info["probe_error"] = "restored output missing"
+        return info
+    try:
+        probe = probe_video(path)
+    except (HarnessError, OSError, ValueError, KeyError, IndexError) as exc:
+        info["probe_error"] = str(exc)[:400]
+        return info
+    info["probe"] = probe
+    info["frames"] = probe["frames"]
+    return info
+
+
+def reconcile_arm_frames(arm: dict[str, Any], output: Mapping[str, Any]) -> None:
+    """Credit frames to a live arm only from its own evidence: stage markers first, then its decoded output.
+
+    The mosaic input's frame count is never credited to a live arm.
+    """
+    if arm.get("frames") is not None:
+        return
+    if output.get("exists") and output.get("frames"):
+        arm["frames"] = output["frames"]
+        arm["frames_source"] = "restored output decoded frame count (no stage frames= markers)"
+
+
+def baseline_input_matches_mosaic(baseline: Mapping[str, Any], mosaic: Path) -> dict[str, Any]:
+    """Name must match. Size and SHA-256 are compared whenever the baseline JSON recorded them."""
+    name_ok = baseline.get("input_basename") == mosaic.name
+    actual_size = mosaic.stat().st_size
+    recorded_size = baseline.get("input_size_bytes")
+    recorded_sha = baseline.get("input_sha256")
+    size_ok = None if recorded_size is None else int(recorded_size) == actual_size
+    sha_ok = None
+    if recorded_sha is not None:
+        sha_ok = str(recorded_sha).lower() == sha256_file(mosaic)
+    return {
+        "pass": bool(name_ok and size_ok is not False and sha_ok is not False),
+        "baseline_input": baseline.get("input_basename"),
+        "mosaic_input": mosaic.name,
+        "name_match": bool(name_ok),
+        "size_match": size_ok,
+        "sha256_match": sha_ok,
+        "size_sha_checked": size_ok is not None or sha_ok is not None,
+        "mosaic_size_bytes": actual_size,
+    }
+
+
 @dataclass(frozen=True)
 class GpuSample:
     t: float
@@ -401,7 +478,8 @@ class GpuSample:
 
 
 def window_stats(samples: Sequence[GpuSample], t0: float, t1: float, *, idle_vram_mb: float | None,
-                 cpu_s: float | None, elapsed_s: float, ncpu: int) -> dict[str, Any]:
+                 cpu_s: float | None, elapsed_s: float, ncpu: int, after_t: float | None = None) -> dict[str, Any]:
+    """``after_t`` is when the post-release VRAM is read (defaults to ``t1``, the moment the arm exited)."""
     win = [s for s in samples if t0 <= s.t <= t1]
     gpu = [s.util_gpu for s in win if s.util_gpu is not None]
     vram = [s.mem_used_mb for s in win if s.mem_used_mb is not None]
@@ -409,7 +487,8 @@ def window_stats(samples: Sequence[GpuSample], t0: float, t1: float, *, idle_vra
     hexes = sorted({s.throttle_hex for s in win if s.throttle_hex})
     peak = max(vram) if vram else None
     delta = (peak - idle_vram_mb) if (peak is not None and idle_vram_mb is not None) else None
-    after = next((s.mem_used_mb for s in samples if s.t >= t1 and s.mem_used_mb is not None), None)
+    release_t = t1 if after_t is None else after_t
+    after = next((s.mem_used_mb for s in samples if s.t >= release_t and s.mem_used_mb is not None), None)
     one_core = (cpu_s / elapsed_s * 100.0) if (cpu_s is not None and elapsed_s > 0) else None
     total = (one_core / ncpu) if one_core is not None else None
     return {
@@ -465,15 +544,22 @@ def compare_runs(base: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str,
         })
     bf = base.get("frames")
     af = after.get("frames")
+    baseline_fps = safe_div(bf, bw)
+    after_fps = safe_div(af, aw)
+    # Different frame counts mean the wall times are not comparable, so no speedup is reported.
+    # fps_ratio normalises by frame count and equals speedup_x whenever the frame counts match.
+    mismatch = (bf is not None and af is not None and bf != af)
     return {
         "baseline": base.get("name", "baseline"),
         "after": after.get("name"),
         "baseline_wall_time_s": bw,
         "after_wall_time_s": aw,
-        "speedup_x": safe_div(bw, aw),
+        "speedup_x": None if mismatch else safe_div(bw, aw),
+        "frame_count_mismatch": bool(mismatch),
+        "fps_ratio": safe_div(after_fps, baseline_fps),
         "wall_time_saved_s": (bw - aw) if (bw is not None and aw is not None) else None,
-        "baseline_fps": safe_div(bf, bw),
-        "after_fps": safe_div(af, aw),
+        "baseline_fps": baseline_fps,
+        "after_fps": after_fps,
         "projected_50k_restored_hours": {
             "label": "linear_projection",
             "baseline": project_50k_hours(bw, bf),
@@ -517,6 +603,8 @@ def load_baseline_json(path: Path) -> dict[str, Any]:
         "path": str(path),
         "sha256": sha256_file(path),
         "input_basename": Path(str(data.get("input", ""))).name or None,
+        "input_size_bytes": data.get("input_size_bytes"),
+        "input_sha256": data.get("input_sha256"),
         "wall_time_s": wall,
         "wall_time_source": wall_source,
         "frames": int(frames) if frames is not None else None,
@@ -697,23 +785,33 @@ def find_nvidia_smi() -> str:
     raise HarnessError("nvidia-smi was not found on PATH; the GPU telemetry sampler cannot run.")
 
 
-def sampler_command(nvsmi: str | None = None) -> list[str]:
-    return [nvsmi or find_nvidia_smi(), f"--query-gpu={NVSMI_QUERY}", "--format=csv,noheader,nounits",
-            "-lms", str(SAMPLE_INTERVAL_MS)]
+def sampler_command(nvsmi: str | None = None, *, gpu_index: int = 0) -> list[str]:
+    """Sampler pinned to one GPU with ``-i`` so a multi-GPU host never mixes readings from another card."""
+    return [nvsmi or find_nvidia_smi(), "-i", str(gpu_index), f"--query-gpu={NVSMI_QUERY}",
+            "--format=csv,noheader,nounits", "-lms", str(SAMPLE_INTERVAL_MS)]
 
 
-def query_gpu_identity() -> dict[str, Any]:
+def query_gpu_identity(*, gpu_index: int = 0) -> dict[str, Any]:
     try:
         proc = subprocess.run(
-            [find_nvidia_smi(), "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"],
+            [find_nvidia_smi(), "-i", str(gpu_index), "--query-gpu=name,memory.total,driver_version",
+             "--format=csv,noheader,nounits"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
             encoding="utf-8", errors="replace", creationflags=_CREATE_NO_WINDOW)
     except (OSError, subprocess.SubprocessError) as exc:
-        return {"name": None, "error": str(exc)}
+        return {"name": None, "error": str(exc), "index": gpu_index}
     if proc.returncode != 0 or not proc.stdout.strip():
-        return {"name": None, "error": (proc.stderr or "no output").strip()[:300]}
-    fields = [p.strip() for p in proc.stdout.strip().splitlines()[0].split(",")]
-    return {"name": fields[0], "memory_total_mb": float(fields[1]), "driver_version": fields[2]}
+        return {"name": None, "error": (proc.stderr or "no output").strip()[:300], "index": gpu_index}
+    line = proc.stdout.strip().splitlines()[0]
+    fields = [p.strip() for p in line.split(",")]
+    if len(fields) < 3:
+        return {"name": None, "error": f"unexpected nvidia-smi identity row: {line[:200]!r}", "index": gpu_index}
+    try:
+        memory_total = _num(fields[1])
+    except ValueError:
+        return {"name": None, "error": f"non-numeric memory.total: {fields[1]!r}", "index": gpu_index}
+    return {"name": None if fields[0] in NA_TOKENS else fields[0], "memory_total_mb": memory_total,
+            "driver_version": None if fields[2] in NA_TOKENS else fields[2], "index": gpu_index}
 
 
 class TelemetrySampler:
@@ -847,13 +945,13 @@ def _settle_job(job: JobObject, grace_s: float = ORPHAN_SETTLE_S) -> int:
 
 
 def run_arm(*, name: str, template: str, placeholders: Mapping[str, str], sampler: TelemetrySampler,
-            arm_dir: Path, timeout_s: float) -> dict[str, Any]:
+            arm_dir: Path, timeout_s: float, settle_s: float = POST_RELEASE_SETTLE_S) -> dict[str, Any]:
     argv = build_arm_argv(template, placeholders)
     arm_dir.mkdir(parents=True, exist_ok=False)
     job = JobObject()
     events: list[dict[str, Any]] = []
     lock = threading.Lock()
-    stage_now = {"name": ""}
+    open_stages: list[str] = []  # nested START/END: the label is the innermost open stage
     logs = {
         "stdout": (arm_dir / "stdout.log").open("w", encoding="utf-8", errors="replace"),
         "stderr": (arm_dir / "stderr.log").open("w", encoding="utf-8", errors="replace"),
@@ -880,12 +978,14 @@ def run_arm(*, name: str, template: str, placeholders: Mapping[str, str], sample
                     continue
                 kind, stage, frames = parsed
                 t = sampler.mark()
-                cpu = job.cpu_seconds()
+                try:
+                    cpu: float | None = job.cpu_seconds()
+                except HarnessError:  # the job handle is gone after a timeout; the marker is still recorded
+                    cpu = None
                 with lock:
                     events.append({"kind": kind, "stage": stage, "frames": frames, "t": t, "cpu_s": cpu,
                                    "stream": stream_name})
-                    stage_now["name"] = stage if kind == "START" else ""
-                    sampler.set_label(name, stage_now["name"])
+                    sampler.set_label(name, apply_stage_marker(open_stages, kind, stage))
 
         readers = [threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True),
                    threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)]
@@ -894,8 +994,10 @@ def run_arm(*, name: str, template: str, placeholders: Mapping[str, str], sample
         try:
             returncode = proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired as exc:
-            job.close()
+            job.close()  # KILL_ON_JOB_CLOSE reaps the whole tree, including FFmpeg and inference workers
             proc.wait(timeout=30)
+            for th in readers:
+                th.join(timeout=5)
             raise HarnessError(f"arm {name!r} exceeded timeout of {timeout_s} s; process tree killed") from exc
         t_exit = sampler.mark()
         for th in readers:
@@ -904,6 +1006,10 @@ def run_arm(*, name: str, template: str, placeholders: Mapping[str, str], sample
         cpu_total = job.cpu_seconds()
         peak_job_bytes = job.peak_memory_bytes()
         job.close()
+        # Let the driver release VRAM before the post-release sample is taken; the sampler keeps running.
+        if settle_s > 0:
+            time.sleep(settle_s)
+        t_settled = sampler.mark()
     finally:
         sampler.attach_job(None)
         sampler.set_label("", "")
@@ -918,6 +1024,8 @@ def run_arm(*, name: str, template: str, placeholders: Mapping[str, str], sample
         "exit_code": returncode,
         "t_spawn": t_spawn,
         "t_exit": t_exit,
+        "t_settled": t_settled,
+        "post_release_settle_s": settle_s,
         "wall_time_s": t_exit - t_spawn,
         "cpu_seconds_total": cpu_total,
         "job_peak_memory_mb": peak_job_bytes / (1024 * 1024),
@@ -944,8 +1052,10 @@ def build_arm_summary(arm_raw: Mapping[str, Any], samples: Sequence[GpuSample], 
         stage_rows.append({"name": st["name"], "elapsed_s": elapsed, "frames": st["frames"],
                            "fps": safe_div(st["frames"], elapsed), **stats})
     whole = window_stats(samples, arm_raw["t_spawn"], arm_raw["t_exit"], idle_vram_mb=idle_vram_mb,
-                         cpu_s=arm_raw["cpu_seconds_total"], elapsed_s=wall, ncpu=ncpu)
+                         cpu_s=arm_raw["cpu_seconds_total"], elapsed_s=wall, ncpu=ncpu,
+                         after_t=arm_raw["t_settled"])
     whole["job_peak_memory_mb"] = arm_raw["job_peak_memory_mb"]
+    whole["post_release_settle_s"] = arm_raw["post_release_settle_s"]
     frames = [st["frames"] for st in stage_rows if st["frames"]]
     return {
         "name": arm_raw["name"],
@@ -1046,8 +1156,10 @@ def compute_psnr(distorted: Path, reference: Path, frames: int, workdir: Path) -
 
 def _lossless_trim(src: Path, dst: Path, frames: int, probe: Mapping[str, Any]) -> dict[str, Any]:
     """Lossless (qp 0) trim to ``frames`` video frames. Pixels are preserved; colour tags are copied."""
+    # -fps_mode passthrough keeps every decoded frame on VFR sources instead of duplicating or dropping frames.
     argv = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-map", "0:v:0",
-            "-frames:v", str(frames), "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0"]
+            "-frames:v", str(frames), "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "ultrafast",
+            "-qp", "0"]
     if probe.get("pix_fmt"):
         argv += ["-pix_fmt", probe["pix_fmt"]]
     for key, flag in _COLOR_FLAGS:
@@ -1100,11 +1212,12 @@ def run_face_gate(argv: Sequence[str], out_dir: Path) -> dict[str, Any]:
 
 
 def run_quality(*, output: Path, ground_truth: Path, mosaic: Path, qdir: Path, yunet: str | None,
-                embedder: str | None, vmaf_threads: int) -> dict[str, Any]:
+                embedder: str | None, vmaf_threads: int, min_vmaf: float = DEFAULT_MIN_VMAF) -> dict[str, Any]:
     qdir.mkdir(parents=True, exist_ok=False)
     if not output.is_file():
-        return {"enabled": True, "pass": False, "error": f"restored output missing: {output}",
-                "gates": {"restored_frames_equal_mosaic": False, "vmaf_not_none": False, "face_gate_pass": False}}
+        return {"enabled": True, "pass": False, "error": f"restored output missing: {output}", "min_vmaf": min_vmaf,
+                "gates": {"restored_frames_equal_mosaic": False, "vmaf_not_none": False,
+                          "vmaf_mean_at_least_min": False, "face_gate_pass": False}}
     p_gt = probe_video(ground_truth)
     p_mos = probe_video(mosaic)
     p_res = probe_video(output)
@@ -1113,6 +1226,8 @@ def run_quality(*, output: Path, ground_truth: Path, mosaic: Path, qdir: Path, y
     vmaf = compute_vmaf(output, ground_truth, common, qdir, vmaf_threads)
     psnr = compute_psnr(output, ground_truth, common, qdir)
     vmaf_gate = vmaf["mean"] is not None and vmaf.get("frames") == common
+    # A real floor: a 0.0 mean is a measured failure, not a pass, and a missing mean never passes.
+    vmaf_floor_gate = vmaf["mean"] is not None and float(vmaf["mean"]) >= min_vmaf
 
     aligned: dict[str, Path] = {}
     for key, src, probe in (("original", ground_truth, p_gt), ("mosaic", mosaic, p_mos),
@@ -1129,6 +1244,7 @@ def run_quality(*, output: Path, ground_truth: Path, mosaic: Path, qdir: Path, y
     gates = {
         "restored_frames_equal_mosaic": frame_gate,
         "vmaf_not_none": vmaf_gate,
+        "vmaf_mean_at_least_min": vmaf_floor_gate,
         "face_gate_pass": face["pass"],
     }
     return {
@@ -1139,6 +1255,7 @@ def run_quality(*, output: Path, ground_truth: Path, mosaic: Path, qdir: Path, y
         "restored": {"path": str(output), "frames": p_res["frames"]},
         "common_frames": common,
         "offset": 0,
+        "min_vmaf": min_vmaf,
         "vmaf": vmaf,
         "psnr": psnr,
         "face_gate": face,
@@ -1156,13 +1273,23 @@ def _gate(name: str, scope: str, passed: bool, detail: Any = None) -> dict[str, 
     return {"name": name, "scope": scope, "pass": bool(passed), "detail": detail}
 
 
-def evaluate_gates(arms: Sequence[Mapping[str, Any]], baseline_check: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+def evaluate_gates(arms: Sequence[Mapping[str, Any]], baseline_check: Mapping[str, Any] | None, *,
+                   allow_no_stage_markers: bool = False) -> list[dict[str, Any]]:
     gates: list[dict[str, Any]] = []
     for arm in arms:
         tel = arm["telemetry"]
         gates.append(_gate("arm_exit_code_zero", arm["name"], arm["exit_code"] == 0, arm["exit_code"]))
-        gates.append(_gate("stage_markers_paired", arm["name"], arm["markers"]["paired"],
-                           arm["markers"]["problems"]))
+        # Zero markers means nothing was proven about stages, so it fails unless explicitly allowed.
+        event_count = arm["markers"].get("event_count", 0)
+        markers_ok = bool(arm["markers"]["paired"]) and (event_count > 0 or allow_no_stage_markers)
+        gates.append(_gate("stage_markers_paired", arm["name"], markers_ok,
+                           {"problems": arm["markers"]["problems"], "event_count": event_count,
+                            "allow_no_stage_markers": allow_no_stage_markers}))
+        out = arm.get("output") or {}
+        output_ok = out.get("exists") is True and bool(out.get("frames"))
+        gates.append(_gate("restored_output_valid", arm["name"], output_ok,
+                           {"exists": out.get("exists"), "frames": out.get("frames"),
+                            "probe_error": out.get("probe_error")}))
         gates.append(_gate("no_orphan_processes_at_exit", arm["name"], arm["orphan_processes_at_exit"] == 0,
                            arm["orphan_processes_at_exit"]))
         cap = tel.get("rtx3060_simulated_cap_pass")
@@ -1251,12 +1378,27 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
         inputs[key] = path
     if not arms and inputs["baseline_json"] is None:
         raise UsageError("provide at least one --arm NAME=COMMAND or a --baseline-json")
+    if not arms and not args.baseline_only:
+        raise UsageError("a --baseline-json with zero --arm arguments is refused; pass --baseline-only to report "
+                         "the baseline alone (verdict BASELINE_ONLY, never PASS)")
+    if args.baseline_only and arms:
+        raise UsageError("--baseline-only takes no --arm arguments")
+    if args.baseline_only and inputs["baseline_json"] is None:
+        raise UsageError("--baseline-only requires --baseline-json")
+    if args.baseline_only and args.run_quality_gates:
+        raise UsageError("--baseline-only has no live arm, so --run-quality-gates does not apply")
     if args.run_quality_gates and (inputs["ground_truth"] is None or inputs["mosaic"] is None):
         raise UsageError("--run-quality-gates requires --ground-truth and --mosaic-input")
     if args.baseline_arm and args.baseline_arm not in {n for n, _ in arms}:
         raise UsageError(f"--baseline-arm {args.baseline_arm!r} is not one of the --arm names")
     if args.idle_seconds < 0 or args.arm_timeout_s <= 0 or args.vmaf_threads < 1:
         raise UsageError("--idle-seconds must be >= 0, --arm-timeout-s > 0, --vmaf-threads >= 1")
+    if args.settle_s < 0:
+        raise UsageError("--settle-s must be >= 0")
+    if args.gpu_index < 0:
+        raise UsageError("--gpu-index must be >= 0")
+    if not math.isfinite(args.min_vmaf) or not 0.0 <= args.min_vmaf <= 100.0:
+        raise UsageError("--min-vmaf must be a finite value in [0, 100]")
     input_parents = tuple(p.parent for p in inputs.values() if p is not None)
     write_roots = forbidden_write_roots(extra=input_parents)
     base = validate_local_path(args.output_dir or DEFAULT_OUTPUT_BASE, label="--output-dir")
@@ -1274,9 +1416,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     run_dir.mkdir(parents=True, exist_ok=False)
     ncpu = os.cpu_count() or 1
     created = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    sampler = TelemetrySampler(sampler_command())
+    sampler = TelemetrySampler(sampler_command(gpu_index=args.gpu_index))
     try:
-        gpu = query_gpu_identity()
+        gpu = query_gpu_identity(gpu_index=args.gpu_index)
         mosaic_probe = probe_video(inputs["mosaic"]) if inputs["mosaic"] else None
         gt_probe = probe_video(inputs["ground_truth"]) if inputs["ground_truth"] else None
         sampler.start()
@@ -1297,7 +1439,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             if inputs["ground_truth"] is not None:
                 placeholders["ground_truth"] = str(inputs["ground_truth"])
             arm_raws.append(run_arm(name=name, template=template, placeholders=placeholders, sampler=sampler,
-                                    arm_dir=run_dir / name, timeout_s=args.arm_timeout_s))
+                                    arm_dir=run_dir / name, timeout_s=args.arm_timeout_s,
+                                    settle_s=args.settle_s))
         sampler_summary = sampler.stop()
     finally:
         if sampler.running:
@@ -1308,20 +1451,17 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "idle_sample_count": len(idle_samples)}
     arms = [build_arm_summary(raw, samples, idle_vram, ncpu) for raw in arm_raws]
     for arm in arms:
+        # Each live arm must prove its own output decodes; its frames come from its markers or its output only.
         output = run_dir / arm["name"] / f"{arm['name']}.restored.mp4"
-        arm["output"] = {"path": str(output), "exists": output.is_file()}
-        if arm["frames"] is None and mosaic_probe is not None:
-            arm["frames"] = mosaic_probe["frames"]
-            arm["frames_source"] = "mosaic input frame count (no stage frames= markers)"
+        arm["output"] = describe_output(output)
+        reconcile_arm_frames(arm, arm["output"])
 
     baseline_check = None
     baseline: dict[str, Any] | None = None
     if inputs["baseline_json"] is not None:
         baseline = load_baseline_json(inputs["baseline_json"])
-        if mosaic_probe is not None:
-            baseline_check = {"pass": baseline["input_basename"] == inputs["mosaic"].name,
-                              "baseline_input": baseline["input_basename"],
-                              "mosaic_input": inputs["mosaic"].name}
+        if inputs["mosaic"] is not None:
+            baseline_check = baseline_input_matches_mosaic(baseline, inputs["mosaic"])
     comparisons: list[dict[str, Any]] = []
     if baseline is not None:
         comparisons = [compare_runs(baseline, arm) for arm in arms]
@@ -1337,10 +1477,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 output=run_dir / arm["name"] / f"{arm['name']}.restored.mp4",
                 ground_truth=inputs["ground_truth"], mosaic=inputs["mosaic"],
                 qdir=run_dir / arm["name"] / "quality", yunet=args.yunet, embedder=args.embedder,
-                vmaf_threads=args.vmaf_threads)
+                vmaf_threads=args.vmaf_threads, min_vmaf=args.min_vmaf)
 
-    gates = evaluate_gates(arms, baseline_check)
+    gates = evaluate_gates(arms, baseline_check, allow_no_stage_markers=args.allow_no_stage_markers)
     passed = all(g["pass"] for g in gates)
+    verdict = verdict_for(passed=passed, baseline_only=args.baseline_only)
     caveats = [NVML_WINDOW_CAVEAT, JOB_ASSIGN_CAVEAT, CPU_CAVEAT, f"{CAP_MODE}: {CAP_NOTE}",
                "Projection is linear: " + "; ".join(PROJECTION_ASSUMPTIONS[1:3]) + "."]
     if args.run_quality_gates:
@@ -1360,7 +1501,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "arms": arms,
         "comparisons": comparisons,
         "gates": gates,
-        "verdict": "PASS" if passed else "FAIL",
+        "verdict": verdict,
         "exit_code": EXIT_PASS if passed else EXIT_GATES_FAILED,
         "caveats": caveats,
     }
@@ -1386,6 +1527,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--baseline-arm", default=None,
                         help="arm name to use as Before when no --baseline-json is given (default: first --arm)")
     parser.add_argument("--baseline-json", default=None, help="existing run JSON to use as Before")
+    parser.add_argument("--baseline-only", action="store_true",
+                        help="required when --baseline-json has no --arm: reports the baseline alone, "
+                             "verdict BASELINE_ONLY (never PASS)")
+    parser.add_argument("--allow-no-stage-markers", action="store_true",
+                        help="let an arm with zero NIRMAL_STAGE markers pass stage_markers_paired")
+    parser.add_argument("--gpu-index", type=int, default=0, help="nvidia-smi GPU index (passed as -i)")
+    parser.add_argument("--min-vmaf", type=float, default=DEFAULT_MIN_VMAF,
+                        help=f"VMAF pooled-mean floor for --run-quality-gates (default {DEFAULT_MIN_VMAF})")
+    parser.add_argument("--settle-s", type=float, default=POST_RELEASE_SETTLE_S,
+                        help="seconds to wait after each arm exits before the post-release VRAM sample")
     parser.add_argument("--mosaic-input", dest="mosaic_input", default=None, help="degraded input video")
     parser.add_argument("--ground-truth", dest="ground_truth", default=None, help="clean reference video")
     parser.add_argument("--run-quality-gates", action="store_true",
