@@ -289,6 +289,7 @@ export default function App({
   const [upscaleSettings, setUpscaleSettings] = useState<UpscaleSettings>(createDefaultUpscaleSettings)
   const [restorationSettings, setRestorationSettings] = useState<RestorationSettingsSubset>(() => ({
     ...DEFAULT_RESTORATION_SETTINGS_V2,
+    model_id: 'kiyo-v4',
   }))
   const [performanceMode, setPerformanceMode] = useState<PerformanceMode>('balanced')
   const [identityAnchorMode, setIdentityAnchorMode] = useState<IdentityAnchorMode>('auto_closeups')
@@ -350,7 +351,9 @@ export default function App({
         applyStudioPreferencesToRoot(updatedPrefs, document.documentElement, readOsPrefersReducedMotion())
       }
       if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-        window.dispatchEvent(new CustomEvent('nirmal:set-theme', { detail: { theme: next } }))
+        queueMicrotask(() => {
+          window.dispatchEvent(new CustomEvent('nirmal:set-theme', { detail: { theme: next } }))
+        })
       }
       return next
     })
@@ -359,11 +362,13 @@ export default function App({
   const toggleLiteMode = useCallback(() => {
     setLiteMode((prev) => {
       const next = !prev
-      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-        window.dispatchEvent(new CustomEvent('nirmal:set-lite-mode', { detail: { liteMode: next } }))
-      }
       if (typeof document !== 'undefined') {
         document.documentElement.setAttribute('data-nirmal-lite', next ? 'on' : 'off')
+      }
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        queueMicrotask(() => {
+          window.dispatchEvent(new CustomEvent('nirmal:set-lite-mode', { detail: { liteMode: next } }))
+        })
       }
       return next
     })
