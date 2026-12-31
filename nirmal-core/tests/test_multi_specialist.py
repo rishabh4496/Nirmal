@@ -24,6 +24,7 @@ from nirmal.restore.multi_specialist import (  # noqa: E402
     _select_ltx_seam_cut,
     union_mask_for_frame,
 )
+from nirmal.restore import multi_specialist as multi_specialist_module  # noqa: E402
 
 
 def _make_clip(path: Path, *, frame_count: int = 6, with_audio: bool = False) -> list[np.ndarray]:
@@ -289,7 +290,7 @@ def test_temporal_batches_split_strictly_at_hard_cut(tmp_path: Path) -> None:
     assert calls == [("body", (0, 1)), ("body", (2, 3))]
 
 
-def test_kiyo_client_receives_fixed_rgb_256_crop_batches(tmp_path: Path) -> None:
+def test_kiyo_client_receives_native_rgb_crop_batches(tmp_path: Path) -> None:
     source = tmp_path / "source.mp4"
     _make_clip(source, frame_count=2)
     client = _KiyoCropClient()
@@ -299,8 +300,155 @@ def test_kiyo_client_receives_fixed_rgb_256_crop_batches(tmp_path: Path) -> None
         body_restorer=client, memory_cleanup_hook=lambda: None
     ).run(source, tmp_path / "out.mp4", regions=plans)
 
-    assert client.shapes == [(1, 256, 256, 3)]
+    assert client.shapes == [(1, 19, 17, 3)]
     assert report.outside_mask_max_abs_diff == 0
+
+
+def test_default_kiyo_client_keeps_model_loaded_for_body_stage_and_releases_in_finally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: dict[str, object] = {"release_calls": 0}
+    native_crops: list[np.ndarray] = []
+
+    class NativeKiyoClient:
+        def __init__(self, *, device: str, keep_loaded: bool) -> None:
+            observed["device"] = device
+            observed["keep_loaded"] = keep_loaded
+
+        def restore(
+            self,
+            crops,
+            *,
+            crops_shape,
+            crops_dtype,
+            input_color_order,
+            output_color_order,
+            **_kwargs,
+        ):
+            assert crops_dtype == "uint8"
+            assert input_color_order == output_color_order == "RGB"
+            assert tuple(crops_shape) == tuple(crops.shape)
+            native_crops.append(np.asarray(crops).copy())
+            return np.asarray(crops).copy()
+
+        def release(self) -> None:
+            observed["release_calls"] = int(observed["release_calls"]) + 1
+
+    original_import = multi_specialist_module.importlib.import_module
+
+    def import_module(name: str):
+        if name == "nirmal.engines.kiyo_v4_engine":
+            return SimpleNamespace(KiyoV4WorkerClient=NativeKiyoClient)
+        return original_import(name)
+
+    monkeypatch.setattr(multi_specialist_module.importlib, "import_module", import_module)
+    config = MultiSpecialistConfig(
+        device="cpu", performance_mode="turbo_trt", unified_ltx_subject=False
+    )
+    client = multi_specialist_module._load_default_body_restorer(config, force_kiyo=True)
+    frames = [np.arange(48 * 64 * 3, dtype=np.uint8).reshape(48, 64, 3)]
+    regions = (FrameRegions(0, (RegionPlan("mosaic_ltx", (10, 8, 40, 28)),)),)
+    output: list[np.ndarray] = []
+    orchestrator = MultiSpecialistOrchestrator(
+        config,
+        body_restorer=client,
+        memory_cleanup_hook=lambda: None,
+    )
+
+    orchestrator.restore_frames_to_sink(frames, regions, lambda _index, frame: output.append(frame))
+
+    assert observed["keep_loaded"] is True
+    assert observed["device"] == "cpu"
+    assert native_crops[0].shape == (1, 20, 30, 3)
+    assert np.array_equal(native_crops[0][0], frames[0][8:28, 10:40])
+    assert np.array_equal(output[0], frames[0])
+    assert observed["release_calls"] == 1
+
+    class FailingClient(NativeKiyoClient):
+        def restore(self, *args, **kwargs):
+            raise RuntimeError("synthetic body restore failure")
+
+    failing_client = FailingClient(device="cpu", keep_loaded=True)
+    failing = MultiSpecialistOrchestrator(
+        config,
+        body_restorer=failing_client,
+        memory_cleanup_hook=lambda: None,
+    )
+    with pytest.raises(RuntimeError, match="synthetic body restore failure"):
+        failing.restore_frames_to_sink(frames, regions, lambda *_args: None)
+    assert observed["release_calls"] == 2
+
+
+def test_kiyo_crop_output_keeps_cosine_feathered_roi_edges() -> None:
+    source = np.zeros((12, 12, 3), dtype=np.uint8)
+    region = RegionPlan("mosaic_ltx", (2, 2, 10, 10), feather_px=3)
+
+    def restore(crops, *, crops_shape, crops_dtype, input_color_order, output_color_order):
+        assert tuple(crops_shape) == (1, 8, 8, 3)
+        return np.full_like(crops, 240)
+
+    result = multi_specialist_module._restore_kiyo_crops(
+        restore,
+        [source],
+        (FrameRegions(0, (region,)),),
+        "mosaic_ltx",
+        None,
+    )[0]
+
+    assert np.array_equal(result[2, 2], source[2, 2])
+    assert 0 < int(result[3, 5, 0]) < 240
+    assert np.array_equal(result[5, 5], np.full((3,), 240, dtype=np.uint8))
+
+
+@pytest.mark.parametrize(
+    ("kind", "config", "stage_name"),
+    [
+        (
+            "face_mosaic",
+            MultiSpecialistConfig(
+                face_backend="off",
+                performance_mode="turbo_trt",
+                unified_ltx_subject=False,
+            ),
+            "face_mosaic",
+        ),
+        (
+            "localized_blur",
+            MultiSpecialistConfig(
+                restore_general_enabled=False,
+                performance_mode="turbo_trt",
+                unified_ltx_subject=False,
+            ),
+            "localized_blur",
+        ),
+    ],
+)
+def test_disabled_specialist_regions_are_counted_as_skipped_in_report_and_sidecar(
+    tmp_path: Path,
+    kind: str,
+    config: MultiSpecialistConfig,
+    stage_name: str,
+) -> None:
+    source = tmp_path / f"{kind}.mp4"
+    _make_clip(source, frame_count=1)
+    plans = _plans(1, {0: (RegionPlan(kind, (8, 8, 28, 28)),)})
+
+    report = MultiSpecialistOrchestrator(
+        config,
+        memory_cleanup_hook=lambda: None,
+    ).run(source, tmp_path / f"{kind}-out.mp4", regions=plans)
+
+    assert report.stage_counts[stage_name] == {
+        "detected_frames": 1,
+        "restored_frames": 0,
+        "skipped_frames": 1,
+    }
+    proof = json.loads(Path(report.sidecar_path or "").read_text(encoding="utf-8"))
+    assert proof["stage_counts"][stage_name] == {
+        "detected_frames": 1,
+        "restored_frames": 0,
+        "skipped_frames": 1,
+    }
 
 
 def test_exact_outside_mask_pixels_and_clean_skip_bypass(tmp_path: Path) -> None:

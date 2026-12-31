@@ -263,6 +263,7 @@ class MultiSpecialistReport:
     color_matrix_adapted_for_rgb: bool
     audio_packet_digest_equal: bool
     outside_mask_max_abs_diff: int | None
+    stage_counts: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
 
     @property
     def stage_elapsed_seconds(self) -> Mapping[str, float]:
@@ -428,6 +429,11 @@ class MultiSpecialistOrchestrator:
             used_unified_ltx = False
             ltx_frame_indices: set[int] = set()
             ltx_windows: list[dict[str, Any]] = []
+            restored_stage_frame_indices: dict[str, set[int]] = {
+                "body_mosaic": set(),
+                "face_mosaic": set(),
+                "localized_blur": set(),
+            }
             ltx_active_frames = sum(1 for item in ltx_regions if item.regions)
             if self.config.unified_ltx_subject and ltx_active_frames > 0:
                 _check_cancel(cancel_check, "unified_ltx_subject")
@@ -468,6 +474,9 @@ class MultiSpecialistOrchestrator:
                         ltx_frame_indices.update(
                             item.frame_index for item in ltx_regions if item.regions
                         )
+                        _record_restored_region_frames(
+                            restored_stage_frame_indices, ltx_regions
+                        )
                         used_unified_ltx = self.config.performance_mode == "cinema"
                         elapsed = time.perf_counter() - started
                         stages.append(self._stage_metrics("unified_ltx_subject", elapsed, frames_done))
@@ -498,13 +507,14 @@ class MultiSpecialistOrchestrator:
                         1 for item in specialist_regions
                         if any(region.kind in kinds for region in item.regions)
                     )
-                    model = restorer() if active_frames else None
-                    if name == "face_mosaic" and self.config.face_backend == "off":
-                        model = None
-                    if name == "localized_blur" and self.config.blur_backend == "off":
-                        model = None
+                    stage_disabled = (
+                        name == "face_mosaic" and self.config.face_backend == "off"
+                    ) or (
+                        name == "localized_blur" and self.config.blur_backend == "off"
+                    )
+                    model = restorer() if active_frames and not stage_disabled else None
                     if model is None:
-                        frames_done = active_frames if name != "body_mosaic" else 0
+                        frames_done = 0
                         elapsed = time.perf_counter() - started
                         stages.append(self._stage_metrics(name, elapsed, frames_done))
                         _progress(progress_callback, name, frame_count, frame_count)
@@ -524,6 +534,11 @@ class MultiSpecialistOrchestrator:
                             cancel_check=cancel_check,
                             progress_callback=progress_callback,
                             stage_name=name,
+                        )
+                        restored_stage_frame_indices[name].update(
+                            item.frame_index
+                            for item in specialist_regions
+                            if any(region.kind in kinds for region in item.regions)
                         )
                     finally:
                         _release_component(model)
@@ -676,6 +691,7 @@ class MultiSpecialistOrchestrator:
             color_matrix_adapted_for_rgb=mux_proof["color_matrix_adapted_for_rgb"],
             audio_packet_digest_equal=mux_proof["audio_packet_digest_equal"],
             outside_mask_max_abs_diff=mux_proof["outside_mask_max_abs_diff"],
+            stage_counts=_stage_counts(normalized_regions, restored_stage_frame_indices),
         )
         _close_memmap(final_map)
         _close_memmap(original)
@@ -695,6 +711,7 @@ class MultiSpecialistOrchestrator:
                 ltx_windows=ltx_windows,
                 ltx_frame_indices=ltx_frame_indices,
                 performance_mode=self.config.performance_mode,
+                stage_counts=report.stage_counts,
             )
             sidecar.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             sidecar_path = str(sidecar)
@@ -759,6 +776,11 @@ class MultiSpecialistOrchestrator:
             )
         restored_frames = [np.ascontiguousarray(frame).copy() for frame in source_frames]
         ltx_windows: list[dict[str, Any]] = []
+        restored_stage_frame_indices: dict[str, set[int]] = {
+            "body_mosaic": set(),
+            "face_mosaic": set(),
+            "localized_blur": set(),
+        }
         ltx_active = any(item.regions for item in ltx_regions) and self.config.unified_ltx_subject
         used_unified_ltx = False
         if ltx_active:
@@ -773,6 +795,7 @@ class MultiSpecialistOrchestrator:
                     normalized, enabled=self.config.restore_general_enabled
                 )
             if _supports_unified_ltx_restore(ltx_model):
+                ltx_succeeded = False
                 with tempfile.TemporaryDirectory(prefix="nirmal-v2-restore-") as temp_name:
                     source_path = Path(temp_name) / "source.rgb"
                     output_path = Path(temp_name) / "ltx.rgb"
@@ -803,6 +826,7 @@ class MultiSpecialistOrchestrator:
                             restored_frames = [np.asarray(output_map[index]).copy() for index in range(len(restored_frames))]
                         finally:
                             _close_memmap(output_map)
+                        ltx_succeeded = True
                     except Exception as exc:
                         if self.config.performance_mode != "balanced" or not _ltx_failure_is_fallback(exc):
                             raise
@@ -815,6 +839,8 @@ class MultiSpecialistOrchestrator:
                         _release_component(ltx_model)
                         self._cleanup_between_stages()
                     used_unified_ltx = self.config.performance_mode == "cinema" and bool(ltx_windows)
+                    if ltx_succeeded:
+                        _record_restored_region_frames(restored_stage_frame_indices, ltx_regions)
             elif self.config.performance_mode in {"cinema", "balanced"}:
                 specialist_regions = _without_general_regions(
                     normalized, enabled=self.config.restore_general_enabled
@@ -868,6 +894,7 @@ class MultiSpecialistOrchestrator:
                             composite[~mask] = before[~mask]
                             restored_frames[index] = composite
                         _progress(progress_callback, name, len(batch_indices), len(active_indices))
+                    restored_stage_frame_indices[name].update(active_indices)
                 finally:
                     _release_component(model)
                     self._cleanup_between_stages()
@@ -912,6 +939,7 @@ class MultiSpecialistOrchestrator:
             "frames_written": len(restored_frames),
             "performance_mode": self.config.performance_mode,
             "ltx_windows": tuple(ltx_windows),
+            "stage_counts": _stage_counts(normalized, restored_stage_frame_indices),
         }
 
     def restore_video(self, *args: Any, **kwargs: Any) -> MultiSpecialistReport:
@@ -1646,6 +1674,43 @@ def _without_general_regions(
     )
 
 
+def _record_restored_region_frames(
+    restored: dict[str, set[int]], regions: Sequence[FrameRegions]
+) -> None:
+    for item in regions:
+        kinds = {region.kind for region in item.regions}
+        if kinds.intersection({"mosaic_ltx", "prior_demosaic_rescue"}):
+            restored["body_mosaic"].add(item.frame_index)
+        if "face_mosaic" in kinds:
+            restored["face_mosaic"].add(item.frame_index)
+        if "localized_blur" in kinds:
+            restored["localized_blur"].add(item.frame_index)
+
+
+def _stage_counts(
+    regions: Sequence[FrameRegions], restored: Mapping[str, set[int]]
+) -> dict[str, dict[str, int]]:
+    kind_groups = {
+        "body_mosaic": {"mosaic_ltx", "prior_demosaic_rescue"},
+        "face_mosaic": {"face_mosaic"},
+        "localized_blur": {"localized_blur"},
+    }
+    counts: dict[str, dict[str, int]] = {}
+    for stage, kinds in kind_groups.items():
+        detected_frames = {
+            item.frame_index
+            for item in regions
+            if any(region.kind in kinds for region in item.regions)
+        }
+        restored_frames = detected_frames.intersection(restored.get(stage, set()))
+        counts[stage] = {
+            "detected_frames": len(detected_frames),
+            "restored_frames": len(restored_frames),
+            "skipped_frames": len(detected_frames) - len(restored_frames),
+        }
+    return counts
+
+
 def _partition_tier_regions(
     regions: Sequence[FrameRegions],
     *,
@@ -1830,9 +1895,23 @@ def _restore_kiyo_crops(
                 continue
             plan = candidates[slot]
             x0, y0, x1, y1 = plan.box
-            crops.append(_resize_nearest(np.asarray(frame)[y0:y1, x0:x1], 256, 256))
+            crops.append(np.ascontiguousarray(np.asarray(frame)[y0:y1, x0:x1]))
             targets.append((local_index, plan))
-        for indices in _contiguous_target_groups(targets):
+        crop_groups: list[tuple[int, ...]] = []
+        current: list[int] = []
+        previous_local = -2
+        previous_shape: tuple[int, ...] | None = None
+        for target_index, (local_index, _) in enumerate(targets):
+            shape = tuple(int(value) for value in crops[target_index].shape)
+            if current and (local_index != previous_local + 1 or shape != previous_shape):
+                crop_groups.append(tuple(current))
+                current = []
+            current.append(target_index)
+            previous_local = local_index
+            previous_shape = shape
+        if current:
+            crop_groups.append(tuple(current))
+        for indices in crop_groups:
             batch_crops = np.ascontiguousarray(np.stack([crops[index] for index in indices]))
             _check_cancel(cancel_check, "body_mosaic")
             result = _invoke_supported(
@@ -1850,24 +1929,27 @@ def _restore_kiyo_crops(
             for crop_index, target_index in enumerate(indices):
                 local_index, plan = targets[target_index]
                 x0, y0, x1, y1 = plan.box
-                patch = _resize_nearest(restored[crop_index], y1 - y0, x1 - x0)
+                patch = _resize_lanczos(restored[crop_index], y1 - y0, x1 - x0)
+                if plan.feather_px > 0:
+                    patch = _feather_crop_composite(
+                        np,
+                        output[local_index][y0:y1, x0:x1],
+                        patch,
+                        plan.feather_px,
+                    )
                 output[local_index][y0:y1, x0:x1] = patch
     return output
 
 
-def _contiguous_target_groups(targets: Sequence[tuple[int, RegionPlan]]) -> tuple[tuple[int, ...], ...]:
-    groups: list[tuple[int, ...]] = []
-    current: list[int] = []
-    previous_local = -2
-    for target_index, (local_index, _) in enumerate(targets):
-        if current and local_index != previous_local + 1:
-            groups.append(tuple(current))
-            current = []
-        current.append(target_index)
-        previous_local = local_index
-    if current:
-        groups.append(tuple(current))
-    return tuple(groups)
+def _feather_crop_composite(np: Any, source: Any, restored: Any, feather_px: int) -> Any:
+    """Cosine-feather a crop edit inward from its ROI edges."""
+    height, width = source.shape[:2]
+    yy, xx = np.indices((height, width), dtype=np.float32)
+    distance = np.minimum.reduce((xx, width - 1 - xx, yy, height - 1 - yy))
+    phase = np.clip(distance / float(feather_px), 0.0, 1.0)
+    alpha = (0.5 - 0.5 * np.cos(np.pi * phase))[..., None]
+    blended = source.astype(np.float32) * (1.0 - alpha) + restored.astype(np.float32) * alpha
+    return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
 
 
 def _resize_nearest(image: Any, height: int, width: int) -> Any:
@@ -2145,7 +2227,10 @@ def _load_default_body_restorer(
     ):
         module = importlib.import_module("nirmal.engines.kiyo_v4_engine")
         factory = getattr(module, "KiyoV4WorkerClient")
-        return _construct_with_supported_kwargs(factory, {"device": config.device})
+        return _construct_with_supported_kwargs(
+            factory,
+            {"device": config.device, "keep_loaded": True},
+        )
     model_hub = importlib.import_module("nirmal.api.model_hub")
     rt = model_hub.LocalRuntime()
     py = rt.ltx_python()
@@ -2440,6 +2525,7 @@ def _sidecar_payload(
     ltx_windows: Sequence[Mapping[str, Any]] = (),
     ltx_frame_indices: set[int] | frozenset[int] = frozenset(),
     performance_mode: str = "cinema",
+    stage_counts: Mapping[str, Mapping[str, int]] | None = None,
 ) -> dict[str, Any]:
     frames = []
     proof_regions: dict[str, dict[str, Any]] = {}
@@ -2529,6 +2615,10 @@ def _sidecar_payload(
             "mosaic_ltx": report.mosaic_ltx_frames,
             "prior_demosaic_rescue": report.prior_demosaic_rescue_frames,
             "clean_passthrough": report.clean_passthrough_frames,
+        },
+        "stage_counts": {
+            name: dict(counts)
+            for name, counts in (stage_counts or report.stage_counts).items()
         },
         "regions": proof_regions,
         "frames": frames,

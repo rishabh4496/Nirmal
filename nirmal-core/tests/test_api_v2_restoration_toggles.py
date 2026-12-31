@@ -5,9 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
+import numpy as np
 import pytest
-from pydantic import ValidationError
 from fastapi.testclient import TestClient
+from PIL import Image, ImageFilter
+from pydantic import ValidationError
 
 from nirmal.api import app as app_module
 from nirmal.api import capabilities as capabilities_module
@@ -15,6 +17,8 @@ from nirmal.api import v2_executor as executor_module
 from nirmal.api.app import create_app
 from nirmal.core.models_v2 import BatchCreateRequest, JobCreateV2Request, RestorationSettings
 from nirmal.core import JobStore
+from nirmal.restore import image_restorer as image_restorer_module
+from nirmal.scanner.types import Box, Detection
 
 TOKEN = "v2-restoration-toggle-test-token"
 
@@ -407,6 +411,163 @@ def test_executor_keeps_general_only_restoration_on_manifest_worker() -> None:
     assert calls == [restore_kwargs]
 
 
+def test_turbo_mosaic_only_default_path_uses_specialist_adapter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    av = pytest.importorskip("av")
+    from nirmal.restore import multi_specialist as multi_specialist_module
+
+    source = tmp_path / "turbo-default.mkv"
+    with av.open(str(source), mode="w", format="matroska") as output:
+        stream = output.add_stream("ffv1", rate=24)
+        stream.codec_context.width = 16
+        stream.codec_context.height = 16
+        stream.codec_context.pix_fmt = "yuv420p"
+        frame = av.VideoFrame.from_ndarray(np.full((16, 16, 3), 72, dtype=np.uint8), format="rgb24")
+        frame.pts = 0
+        for packet in stream.encode(frame):
+            output.mux(packet)
+        for packet in stream.encode(None):
+            output.mux(packet)
+
+    observed: dict[str, object] = {}
+
+    class SpecialistFixture:
+        def __init__(self, config, **_kwargs) -> None:
+            observed["performance_mode"] = config.performance_mode
+            observed["face_backend"] = config.face_backend
+            observed["restore_general_enabled"] = config.restore_general_enabled
+
+        def restore_frames_to_sink(self, frames, regions, frame_sink, **_kwargs):
+            observed["regions"] = regions
+            for index, frame in enumerate(frames):
+                frame_sink(index, frame)
+            return {"frames_written": len(frames), "performance_mode": "turbo_trt"}
+
+    monkeypatch.setattr(multi_specialist_module, "MultiSpecialistOrchestrator", SpecialistFixture)
+
+    def fallback(**kwargs):
+        raise AssertionError(f"turbo mosaic-only request used legacy worker: {kwargs}")
+
+    written: list[tuple[int, np.ndarray]] = []
+    result = executor_module._restore_with_optional_specialist_adapter(
+        fallback,
+        restore_kwargs={
+            "manifest": SimpleNamespace(spans=(SimpleNamespace(
+                start_frame=0,
+                end_frame=0,
+                kind="mosaic_ltx",
+                shot_id=0,
+                confidence=0.95,
+                rois=(SimpleNamespace(frame=0, x0=2, y0=2, x1=12, y1=12),),
+            ),)),
+            "source_path": source,
+            "frame_sink": lambda index, frame: written.append((index, frame)),
+            "cancel_check": lambda: False,
+        },
+        specialist_kwargs={
+            "restore_general_enabled": True,
+            "face_enhancement_enabled": False,
+            "face_backend": "off",
+            "face_identity_lock_enabled": False,
+            "performance_mode": "turbo_trt",
+        },
+    )
+
+    assert result.status == "completed"
+    assert observed["performance_mode"] == "turbo_trt"
+    assert observed["face_backend"] == "off"
+    assert observed["restore_general_enabled"] is True
+    assert len(observed["regions"]) == 1
+    assert observed["regions"][0].regions[0].kind == "mosaic_ltx"
+    assert len(written) == 1 and written[0][0] == 0
+
+
+def test_turbo_executor_skips_ltx_license_and_legacy_worker_gates() -> None:
+    assert executor_module._requires_ltx_license_acceptance("kiyo-ltx-v1.2", "balanced") is True
+    assert executor_module._requires_ltx_license_acceptance("kiyo-ltx-v1.2", "turbo_trt") is False
+    assert executor_module._restoration_status_model_id("kiyo-ltx-v1.2", "turbo_trt") == "kiyo-v4"
+    assert executor_module._restoration_status_model_id("kiyo-ltx-v1.2", "cinema") == "kiyo-ltx-v1.2"
+
+    executor = object.__new__(executor_module.ProductionV2Executor)
+
+    def legacy_worker_was_constructed(*_args, **_kwargs):
+        raise AssertionError("turbo must not construct or preload the legacy LTX worker")
+
+    executor._create_restore_worker = legacy_worker_was_constructed
+    assert executor._create_restore_worker_for_mode({}, object(), "cuda", "turbo_trt") is None
+
+
+def test_turbo_job_preflight_skips_ltx_consent_and_probes_kiyo_v4(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_id = str(uuid4())
+    source = tmp_path / "default-turbo.mkv"
+    output = tmp_path / "default-turbo-restored.mkv"
+    monkeypatch.setattr(
+        app_module,
+        "_build_v2_manifest",
+        lambda _body, _package: ([{
+            "input": str(source),
+            "size_bytes": 1,
+            "mtime_ns": 1,
+            "state": "queued",
+            "job_id": job_id,
+            "output_path": str(output),
+            "probe": {"frame_count": 1, "fps_num": 24, "fps_den": 1, "duration_seconds": 1.0},
+            "overwrite_existing": False,
+        }], []),
+    )
+    probed_models: list[str] = []
+    monkeypatch.setattr(
+        app_module,
+        "_restoration_engine_reason",
+        lambda settings: probed_models.append(settings.model_id) or None,
+    )
+    store = JobStore(tmp_path / "turbo-preflight.sqlite3")
+    executor = executor_module.ProductionV2Executor(store)
+
+    async def accept_without_running(_job_id, _snapshot, _on_finished):
+        return None
+
+    monkeypatch.setattr(executor, "submit", accept_without_running)
+    app = create_app(
+        store=store,
+        session_token=TOKEN,
+        bound_port=45237,
+        session_id="v2-turbo-preflight-test",
+        on_shutdown=lambda: None,
+        v2_executor=executor,
+        v2_model_is_selectable=lambda: True,
+    )
+    request = {
+        "source": {"kind": "file", "path": str(source)},
+        "mode": "restore_only",
+        "restoration_settings": {},
+        "performance_mode": "turbo_trt",
+        "output": {
+            "output_root": str(tmp_path / "out"),
+            "container": "auto",
+            "codec": "h264",
+            "quality": "same_as_source",
+            "overwrite": "reject",
+            "color_policy": "sdr_bt709_only",
+        },
+    }
+
+    with TestClient(app, base_url="http://127.0.0.1:45237") as client:
+        response = client.post(
+            "/api/v2/jobs",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=request,
+        )
+
+    assert response.status_code == 202, response.text
+    assert probed_models == ["kiyo-v4"]
+
+
 def test_executor_uses_real_multi_specialist_sink_signature_for_requested_specialists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -498,6 +659,135 @@ def test_executor_uses_real_multi_specialist_sink_signature_for_requested_specia
     assert mapped_regions[0].frame_index == 0
     assert mapped_regions[0].regions[0].kind == "face_mosaic"
     assert mapped_regions[0].regions[0].box == (2, 2, 10, 10)
+
+
+def test_authenticated_image_restore_endpoint_restores_synthetic_png_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "synthetic-source.png"
+    destination = tmp_path / "synthetic-restored.png"
+    yy, xx = np.indices((64, 80))
+    original = np.stack((xx * 3, yy * 4, (xx + yy) * 2), axis=-1).clip(0, 255).astype(np.uint8)
+    pixelated = np.asarray(Image.fromarray(original[8:30, 8:30]).resize((5, 5), Image.Resampling.BOX).resize((22, 22), Image.Resampling.NEAREST))
+    original[8:30, 8:30] = pixelated
+    blurred = np.asarray(Image.fromarray(original).filter(ImageFilter.GaussianBlur(4)))
+    original[30:56, 42:68] = blurred[30:56, 42:68]
+    Image.fromarray(original).save(source)
+
+    detections = (
+        Detection(0, "mosaic_ltx", 0.98, Box(8.0, 8.0, 30.0, 30.0)),
+        Detection(0, "localized_blur", 0.91, Box(42.0, 30.0, 68.0, 56.0)),
+    )
+    seen: dict[str, object] = {}
+
+    class SyntheticScanner:
+        def detect(self, frame_index, image_rgb, *, threshold=0.35):
+            assert frame_index == 0
+            assert image_rgb.shape == (64, 80, 3)
+            seen["threshold"] = threshold
+            return detections
+
+    class SyntheticOrchestrator:
+        def __init__(self, config) -> None:
+            seen["config"] = config
+
+        def restore_frames_to_sink(self, frames, regions, frame_sink):
+            restored = frames[0].copy()
+            for region in regions[0].regions:
+                x0, y0, x1, y1 = region.box
+                crop = restored[y0:y1, x0:x1].astype(np.int16)
+                restored[y0:y1, x0:x1] = np.clip(crop + 40, 0, 255).astype(np.uint8)
+            frame_sink(0, restored)
+            return {"frames_written": 1, "performance_mode": "turbo_trt"}
+
+    monkeypatch.setattr(image_restorer_module, "_default_scanner", lambda: SyntheticScanner())
+    monkeypatch.setattr(
+        image_restorer_module,
+        "_default_orchestrator",
+        lambda config: SyntheticOrchestrator(config),
+    )
+    app = create_app(
+        store=JobStore(tmp_path / "image-restore.sqlite3"),
+        session_token=TOKEN,
+        bound_port=45235,
+        session_id="v2-image-restore-test",
+        on_shutdown=lambda: None,
+        v2_executor=_ReadyExecutor(),
+    )
+    request = {
+        "input_path": str(source),
+        "output_path": str(destination),
+        "performance_mode": "turbo_trt",
+        "restore_general_enabled": True,
+        "face_enhancement_enabled": True,
+        "face_backend": "auto",
+        "face_identity_lock_enabled": False,
+        "allow_non_commercial_identity_models": False,
+        "output_format": "lossless",
+    }
+
+    with TestClient(app, base_url="http://127.0.0.1:45235") as client:
+        unauthorized = client.post("/api/v2/restore/image", json=request)
+        assert unauthorized.status_code == 401
+        response = client.post(
+            "/api/v2/restore/image",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=request,
+        )
+
+    assert response.status_code == 200, response.text
+    assert destination.is_file()
+    assert response.json()["output_path"] == str(destination.resolve())
+    assert response.json()["performance_mode"] == "turbo_trt"
+    config = seen["config"]
+    assert config.performance_mode == "turbo_trt"
+    assert config.restore_general_enabled is True
+    assert config.face_enhancement_enabled is True
+    assert config.face_backend == "auto"
+    assert config.face_identity_lock_enabled is False
+    assert config.output_format == "lossless"
+
+    with Image.open(destination) as restored_file:
+        restored = np.asarray(restored_file.convert("RGB"))
+    mask = np.zeros(original.shape[:2], dtype=np.bool_)
+    mask[8:30, 8:30] = True
+    mask[30:56, 42:68] = True
+    assert np.array_equal(restored[~mask], original[~mask])
+    assert np.any(restored[mask] != original[mask])
+
+
+@pytest.mark.parametrize(
+    ("input_suffix", "output_suffix"),
+    [(".mp4", ".png"), (".png", ".txt")],
+)
+def test_image_restore_endpoint_rejects_disallowed_paths_cleanly(
+    tmp_path: Path,
+    input_suffix: str,
+    output_suffix: str,
+) -> None:
+    source = tmp_path / f"invalid-input{input_suffix}"
+    source.write_bytes(b"not decoded because extension must be rejected first")
+    destination = tmp_path / f"invalid-output{output_suffix}"
+    app = create_app(
+        store=JobStore(tmp_path / f"image-restore-invalid-{input_suffix[1:]}-{output_suffix[1:]}.sqlite3"),
+        session_token=TOKEN,
+        bound_port=45236,
+        session_id="v2-image-restore-invalid-test",
+        on_shutdown=lambda: None,
+        v2_executor=_ReadyExecutor(),
+    )
+
+    with TestClient(app, base_url="http://127.0.0.1:45236") as client:
+        response = client.post(
+            "/api/v2/restore/image",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={"input_path": str(source), "output_path": str(destination)},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+    assert not destination.exists()
 
 
 def test_capabilities_probe_onnx_provider_and_additive_specialist_modes(monkeypatch: pytest.MonkeyPatch) -> None:

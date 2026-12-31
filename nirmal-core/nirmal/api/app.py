@@ -97,6 +97,20 @@ REFERENCE_FACE_MAX_BYTES = 25 * 1024 * 1024
 IDENTITY_SPECIALIST_IDS = ("yunet-2023mar", "arcface-w600k-r50", "hyperswap-1a-256", "xseg-3")
 
 
+class StillImageRestoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    input_path: str = Field(min_length=1, max_length=4096)
+    output_path: str = Field(min_length=1, max_length=4096)
+    performance_mode: Literal["turbo_trt", "balanced", "cinema"] = "turbo_trt"
+    restore_general_enabled: bool = True
+    face_enhancement_enabled: bool = True
+    face_backend: Literal["auto", "codeformer", "gfpgan", "off"] = "auto"
+    face_identity_lock_enabled: bool = False
+    allow_non_commercial_identity_models: bool = False
+    output_format: Literal["lossless", "match_input"] = "lossless"
+
+
 def _validate_reference_face_file(value: str) -> str:
     """Resolve a bounded local image and reject reparse-point traversal."""
     path = Path(value)
@@ -116,6 +130,41 @@ def _validate_reference_face_file(value: str) -> str:
     if metadata.st_size > REFERENCE_FACE_MAX_BYTES:
         raise ValueError("reference_face_path image must be no larger than 25 MiB")
     return str(resolved)
+
+
+def _validate_still_image_paths(input_value: str, output_value: str) -> tuple[str, str]:
+    """Validate local still-image paths before invoking the image restorer."""
+    from nirmal.restore.image_restorer import SUPPORTED_IMAGE_EXTENSIONS
+
+    for label, value in (("input_path", input_value), ("output_path", output_value)):
+        if not value or not value.strip() or "\x00" in value or "://" in value:
+            raise ValueError(f"{label} must be a local filesystem path")
+        if value.startswith(("\\\\", "//")):
+            raise ValueError(f"{label} must not use a network or device path")
+
+    source_candidate = Path(input_value).expanduser()
+    destination_candidate = Path(output_value).expanduser()
+    if source_candidate.suffix.casefold() not in SUPPORTED_IMAGE_EXTENSIONS:
+        raise ValueError("input_path must use a supported still-image extension")
+    if destination_candidate.suffix.casefold() not in SUPPORTED_IMAGE_EXTENSIONS:
+        raise ValueError("output_path must use a supported still-image extension")
+    if _has_reparse_component(source_candidate):
+        raise ValueError("input_path must not traverse symbolic links or reparse points")
+    if _has_reparse_component(destination_candidate):
+        raise ValueError("output_path must not traverse symbolic links or reparse points")
+    try:
+        source_metadata = os.lstat(source_candidate)
+        if not stat.S_ISREG(source_metadata.st_mode):
+            raise ValueError("input_path must resolve to a regular image file")
+        source = source_candidate.resolve(strict=True)
+        destination = destination_candidate.resolve(strict=False)
+    except ValueError:
+        raise
+    except (OSError, RuntimeError):
+        raise ValueError("input_path must resolve to an existing local image file") from None
+    if source == destination:
+        raise ValueError("input_path and output_path must be different files")
+    return str(source), str(destination)
 
 
 def _unverified_identity_specialists(roots: list[Path]) -> list[str]:
@@ -477,6 +526,7 @@ _V1_JOB_BODY = _json_body(JobCreateRequest)
 _V1_SPAN_PATCH_BODY = _json_body(SpanPatch)
 _V2_BATCH_BODY = _v2_json_body(BatchCreateRequest)
 _V2_JOB_BODY = _v2_json_body(JobCreateV2Request)
+_V2_IMAGE_RESTORE_BODY = _v2_json_body(StillImageRestoreRequest)
 _V2_DISCARD_BODY = _v2_json_body(DiscardRequest)
 
 
@@ -1530,6 +1580,7 @@ def create_app(
         ):
             if (
                 production_executor_bound
+                and body.performance_mode != "turbo_trt"
                 and body.restoration_settings.model_id == "kiyo-ltx-v1.2"
                 and not body.restoration_settings.non_commercial_accepted
                 and not model_hub.manifest.non_commercial_accepted()
@@ -1542,13 +1593,16 @@ def create_app(
                 )
             # The production executor runs restoration on this machine's local
             # stack, so a restoration mode is only accepted when that stack is ready.
-            restoration_reason_code = await asyncio.to_thread(restoration_reason, body.restoration_settings)
+            status_settings = body.restoration_settings
+            if body.performance_mode == "turbo_trt" and status_settings.model_id != "kiyo-v4":
+                status_settings = status_settings.model_copy(update={"model_id": "kiyo-v4"})
+            restoration_reason_code = await asyncio.to_thread(restoration_reason, status_settings)
             if restoration_reason_code is not None:
                 raise _ApiFault(
                     409,
                     "engine_not_available",
                     "The selected engine is not available.",
-                    details={"model_id": body.restoration_settings.model_id, "reason_code": restoration_reason_code},
+                    details={"model_id": status_settings.model_id, "reason_code": restoration_reason_code},
                 )
         if not persist_no_work and not any(item.get("state") == "queued" for item in manifest):
             # Single-job callers get an error without persisting an orphan v2_batches row.
@@ -1612,6 +1666,44 @@ def create_app(
             "available_engine_count": await asyncio.to_thread(_available_engine_count),
             "core_version": __version__,
         }
+
+    @app.post("/api/v2/restore/image")
+    async def restore_v2_image(
+        body: StillImageRestoreRequest = _V2_IMAGE_RESTORE_BODY,
+    ) -> JSONResponse:
+        from nirmal.restore.image_restorer import ImageRestoreConfig, restore_image
+
+        try:
+            input_path, output_path = _validate_still_image_paths(
+                body.input_path,
+                body.output_path,
+            )
+            config = ImageRestoreConfig(
+                performance_mode=body.performance_mode,
+                restore_general_enabled=body.restore_general_enabled,
+                face_enhancement_enabled=body.face_enhancement_enabled,
+                face_backend=body.face_backend,
+                face_identity_lock_enabled=body.face_identity_lock_enabled,
+                allow_non_commercial_identity_models=body.allow_non_commercial_identity_models,
+                output_format=body.output_format,
+            )
+        except ValueError as exc:
+            raise _ApiFault(422, "validation_error", str(exc)) from None
+
+        try:
+            result = await asyncio.to_thread(
+                restore_image,
+                input_path,
+                output_path,
+                config=config,
+            )
+        except FileExistsError as exc:
+            raise _ApiFault(409, "output_exists", str(exc)) from None
+        except ValueError as exc:
+            raise _ApiFault(422, "validation_error", str(exc)) from None
+        except OSError as exc:
+            raise _ApiFault(422, "validation_error", str(exc)) from None
+        return JSONResponse(content=jsonable_encoder(result))
 
     @app.get("/api/v2/capabilities")
     async def capabilities_v2() -> dict[str, Any]:

@@ -133,6 +133,15 @@ def _restoration_execution_kwargs(settings: Mapping[str, Any], performance_mode:
     }
 
 
+def _requires_ltx_license_acceptance(model_id: str, performance_mode: str) -> bool:
+    return model_id == "kiyo-ltx-v1.2" and performance_mode != "turbo_trt"
+
+
+def _restoration_status_model_id(model_id: str, performance_mode: str) -> str:
+    """Turbo probes the Kiyo v4 stack because it never uses the LTX worker."""
+    return "kiyo-v4" if performance_mode == "turbo_trt" else model_id
+
+
 @dataclass(frozen=True)
 class _SpecialistSinkResult:
     status: str
@@ -154,7 +163,13 @@ def _restore_with_optional_specialist_adapter(
         specialist_kwargs.get("face_identity_lock_enabled", specialist_kwargs.get("enable_face_identity_lock", False))
         is True
     )
-    if restore_general and not face_enhancement and not face_identity_lock:
+    performance_mode = str(specialist_kwargs.get("performance_mode", "balanced"))
+    if (
+        performance_mode != "turbo_trt"
+        and restore_general
+        and not face_enhancement
+        and not face_identity_lock
+    ):
         return _call_with_supported_kwargs(fallback, **dict(restore_kwargs))
 
     try:
@@ -1780,6 +1795,18 @@ class ProductionV2Executor:
         create_worker = self._bindings.create_restore_worker or self._runtime.ltx_client
         return create_worker(status.weights_root, status.python_executable)
 
+    def _create_restore_worker_for_mode(
+        self,
+        settings: dict[str, Any],
+        status: Any,
+        device: str,
+        performance_mode: str,
+    ) -> Any:
+        """Turbo restoration is handled by the specialist adapter's Kiyo v4 client."""
+        if performance_mode == "turbo_trt":
+            return None
+        return self._create_restore_worker(settings, status, device)
+
     def _run_restoration(self, ctx: _JobContext, source_info: _MediaInfo) -> _RestoreOutcome:
         from nirmal.api.jobs import _resolve_scan_device
         from nirmal.core.models import SourceMedia, SpanKind, SpanManifest, SpanRecord, SpanROI, SpanState
@@ -1790,9 +1817,17 @@ class ProductionV2Executor:
 
         settings = dict(ctx.request["restoration_settings"])
         model_id = settings.get("model_id", "kiyo-ltx-v1.2")
-        uses_kiyo_v4 = model_id == "kiyo-v4"
+        performance_mode = ctx.request.get("performance_mode")
+        if performance_mode not in {"turbo_trt", "balanced", "cinema"}:
+            performance_mode = self._performance_mode_for_job(
+                ctx.job_id,
+                settings.get("performance_mode", "balanced"),
+            )
+        status_model_id = _restoration_status_model_id(model_id, performance_mode)
+        status_settings = {**settings, "model_id": status_model_id}
+        uses_kiyo_v4 = status_model_id == "kiyo-v4"
         if (
-            model_id == "kiyo-ltx-v1.2"
+            _requires_ltx_license_acceptance(model_id, performance_mode)
             and settings.get("non_commercial_accepted") is not True
             and not self._runtime.manifest.non_commercial_accepted()
         ):
@@ -1802,7 +1837,7 @@ class ProductionV2Executor:
                 stage="scan",
                 remediation="Accept the Kiyo LTX v1.2 non-commercial terms in the Model Hub, then submit the job again.",
             )
-        status = self._runtime.restoration_status(settings)
+        status = self._runtime.restoration_status(status_settings)
         if not status.ready or status.weights_root is None or (not uses_kiyo_v4 and status.python_executable is None):
             if uses_kiyo_v4:
                 message = "The verified Kiyo v4 restoration stack (licensed detector, native worker, and weights) is not ready."
@@ -1944,7 +1979,7 @@ class ProductionV2Executor:
         except (TypeError, ValueError):
             config_parameters = {}
         config = RestoreConfig(**{name: value for name, value in config_options.items() if name in config_parameters})
-        worker = self._create_restore_worker(settings, status, device)
+        worker = self._create_restore_worker_for_mode(settings, status, device, performance_mode)
         cancel_event = threading.Event()
 
         def cancel_check() -> bool:
@@ -1990,12 +2025,6 @@ class ProductionV2Executor:
                 if "tail_reflect_pad_frames" in config_parameters:
                     active_config_options["tail_reflect_pad_frames"] = tail_reflect_pad_frames
                 active_config = replace(config, **active_config_options)
-                performance_mode = ctx.request.get("performance_mode")
-                if performance_mode not in {"turbo_trt", "balanced", "cinema"}:
-                    performance_mode = self._performance_mode_for_job(
-                        ctx.job_id,
-                        settings.get("performance_mode", "balanced"),
-                    )
                 specialist_kwargs = _restoration_execution_kwargs(settings, performance_mode)
                 restore_kwargs: dict[str, Any] = {
                     "manifest": core_manifest,
