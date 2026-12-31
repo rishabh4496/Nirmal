@@ -47,9 +47,11 @@ class _AlternatingModel:
 
     def __call__(self, image: object, **kwargs: float) -> object:
         torch = pytest.importorskip("torch")
-        value = 0.8 if self.calls % 2 == 0 else 0.2
-        self.calls += 1
-        return torch.full_like(image, value)
+        out = torch.empty_like(image)
+        for index in range(int(image.shape[0])):
+            out[index].fill_(0.8 if (self.calls + index) % 2 == 0 else 0.2)
+        self.calls += int(image.shape[0])
+        return out
 
 
 @pytest.mark.parametrize(
@@ -358,3 +360,204 @@ def test_real_codeformer_fp16_parity_and_timing_when_cuda_is_available() -> None
         fp32_ms = measure(False)
         fp16_ms = measure(True)
     print(f"PASS2_TIMING_MS_PER_FRAME CodeFormer_FP32={fp32_ms:.3f} CodeFormer_FP16={fp16_ms:.3f}")
+
+
+def _make_mosaicked_portrait(
+    height: int = 240,
+    width: int = 240,
+    block_w: int = 33,
+    block_h: int = 19,
+) -> np.ndarray:
+    """Create a synthetic portrait with smooth facial shading and apply an exact mosaic grid."""
+    yy, xx = np.mgrid[:height, :width].astype(np.float32)
+    cy, cx = height * 0.5, width * 0.5
+    base = np.zeros((height, width, 3), dtype=np.float32)
+    # Smooth ellipsoidal skin tone gradient
+    dist = np.sqrt(((xx - cx) / (width * 0.42)) ** 2 + ((yy - cy) / (height * 0.48)) ** 2)
+    base[..., 0] = np.clip(215.0 - 70.0 * dist + 15.0 * np.sin(xx / 45.0), 30.0, 240.0)
+    base[..., 1] = np.clip(165.0 - 65.0 * dist + 12.0 * np.cos(yy / 40.0), 25.0, 220.0)
+    base[..., 2] = np.clip(135.0 - 55.0 * dist, 20.0, 200.0)
+    # Add dark eyes/mouth features so block averages have strong step contrast
+    for ey_x in (cx - width * 0.16, cx + width * 0.16):
+        eye = ((xx - ey_x) / (width * 0.08)) ** 2 + ((yy - cy * 0.80) / (height * 0.06)) ** 2 < 1.0
+        base[eye] *= 0.25
+    mouth = ((xx - cx) / (width * 0.18)) ** 2 + ((yy - cy * 1.28) / (height * 0.07)) ** 2 < 1.0
+    base[mouth] = np.array([150.0, 60.0, 60.0], dtype=np.float32)
+    # Pixelate into (block_w, block_h) cells
+    out = np.empty_like(base)
+    for y0 in range(0, height, block_h):
+        y1 = min(height, y0 + block_h)
+        for x0 in range(0, width, block_w):
+            x1 = min(width, x0 + block_w)
+            out[y0:y1, x0:x1] = base[y0:y1, x0:x1].mean(axis=(0, 1))
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+
+def _make_clean_portrait(height: int = 240, width: int = 240) -> np.ndarray:
+    yy, xx = np.mgrid[:height, :width].astype(np.float32)
+    cy, cx = height * 0.5, width * 0.5
+    dist = np.sqrt(((xx - cx) / (width * 0.42)) ** 2 + ((yy - cy) / (height * 0.48)) ** 2)
+    img = np.zeros((height, width, 3), dtype=np.float32)
+    img[..., 0] = np.clip(210.0 - 65.0 * dist, 30.0, 240.0)
+    img[..., 1] = np.clip(160.0 - 60.0 * dist, 25.0, 220.0)
+    img[..., 2] = np.clip(130.0 - 50.0 * dist, 20.0, 200.0)
+    for ey_x in (cx - width * 0.16, cx + width * 0.16):
+        eye = np.exp(-(((xx - ey_x) / 14.0) ** 2 + ((yy - cy * 0.80) / 10.0) ** 2))
+        img *= (1.0 - 0.7 * eye[..., None])
+    mouth = np.exp(-(((xx - cx) / 26.0) ** 2 + ((yy - cy * 1.28) / 10.0) ** 2))
+    img[..., 0] = img[..., 0] * (1.0 - 0.2 * mouth) + 160.0 * 0.2 * mouth
+    img[..., 1] *= (1.0 - 0.5 * mouth)
+    img[..., 2] *= (1.0 - 0.5 * mouth)
+    return np.clip(np.rint(img), 0, 255).astype(np.uint8)
+
+
+def _lattice_energy(image_rgb: np.ndarray, block_w: int, block_h: int) -> float:
+    """Measure energy strictly at mosaic block boundaries relative to interior differences."""
+    gray = image_rgb.astype(np.float32).mean(axis=2)
+    gx = np.abs(np.diff(gray, axis=1)).mean(axis=0)
+    gy = np.abs(np.diff(gray, axis=0)).mean(axis=1)
+    bx = gx[block_w - 1 :: block_w]
+    by = gy[block_h - 1 :: block_h]
+    ix_mask = np.ones(len(gx), dtype=bool)
+    ix_mask[block_w - 1 :: block_w] = False
+    iy_mask = np.ones(len(gy), dtype=bool)
+    iy_mask[block_h - 1 :: block_h] = False
+    ex = float(np.maximum(0.0, bx.mean() - gx[ix_mask].mean())) if bx.size else 0.0
+    ey = float(np.maximum(0.0, by.mean() - gy[iy_mask].mean())) if by.size else 0.0
+    return ex + ey
+
+
+def test_estimate_mosaic_block_size_detects_coarse_and_medium_grids() -> None:
+    m33 = _make_mosaicked_portrait(240, 240, block_w=33, block_h=19)
+    est33 = FaceRestorerClient._estimate_mosaic_block_size(m33)
+    assert est33 is not None
+    assert abs(est33[0] - 33) <= 1 and abs(est33[1] - 19) <= 1
+
+    m16 = _make_mosaicked_portrait(240, 240, block_w=16, block_h=16)
+    est16 = FaceRestorerClient._estimate_mosaic_block_size(m16)
+    assert est16 is not None
+    assert abs(est16[0] - 16) <= 1 and abs(est16[1] - 16) <= 1
+
+
+def test_estimate_mosaic_block_size_returns_none_on_clean_portrait() -> None:
+    clean = _make_clean_portrait(240, 240)
+    assert FaceRestorerClient._estimate_mosaic_block_size(clean) is None
+
+
+def test_coarse_pre_antialiasing_reduces_lattice_energy_by_at_least_80_percent() -> None:
+    mosaicked = _make_mosaicked_portrait(240, 240, block_w=33, block_h=19)
+    before = _lattice_energy(mosaicked, 33, 19)
+    assert before > 1.0
+    # Pass block_size=None to verify auto-estimation + raised sigma cap work together.
+    sigma = FaceRestorerClient._resolve_antialias_sigma(mosaicked, None, None)
+    assert isinstance(sigma, tuple)
+    assert sigma[0] >= 10.0 and sigma[1] >= 6.0
+    antialiased = FaceRestorerClient._antialias_mosaic(
+        mosaicked.astype(np.float32), (0, 0, 240, 240), None, None
+    )
+    after = _lattice_energy(antialiased, 33, 19)
+    reduction = 1.0 - (after / before)
+    assert reduction >= 0.80, f"expected >=80% lattice reduction, got {reduction:.3f}"
+    # Also verify block-boundary step autocorrelation is gone (no grid left to hallucinate inside).
+    assert FaceRestorerClient._estimate_mosaic_block_size(antialiased) is None
+
+
+def test_sequence_batched_inference_groups_crops_and_retries_fp32_on_nan() -> None:
+    torch = pytest.importorskip("torch")
+
+    class BatchTrackingModel:
+        def __init__(self) -> None:
+            self.batch_sizes: list[int] = []
+            self.autocast_states: list[bool] = []
+
+        def __call__(self, image: object, **kwargs: float) -> object:
+            self.batch_sizes.append(int(image.shape[0]))
+            enabled = torch.is_autocast_enabled("cuda")
+            self.autocast_states.append(enabled)
+            if enabled and int(image.shape[0]) > 1:
+                out = image.clone()
+                out[1] = float("nan")
+                return out
+            return image
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = BatchTrackingModel()
+    client = _client_with_model(
+        FaceRestoreConfig(
+            device=device,
+            batch_size=4,
+            use_fp16=True,
+            temporal_blend_alpha=0.25,
+            color_match_border=True,
+        ),
+        model,
+    )
+    frames = [np.full((120, 120, 3), 80 + i * 10, dtype=np.uint8) for i in range(6)]
+    boxes = [(30, 30, 90, 90)] * 6
+    outputs = client.restore_face_sequence(frames, boxes)
+    assert len(outputs) == 6
+    for out, src in zip(outputs, frames):
+        assert out.shape == src.shape and out.dtype == np.uint8
+        assert np.isfinite(out).all()
+    if device == "cuda":
+        # First chunk of 4 triggers NaN on item 1 -> per-item FP32 retry; second chunk of 2 does the same.
+        assert 4 in model.batch_sizes and 2 in model.batch_sizes
+        assert True in model.autocast_states and False in model.autocast_states
+    else:
+        assert model.batch_sizes == [4, 2]
+        assert all(state is False for state in model.autocast_states)
+    client.close()
+
+
+def test_cuda_temporal_blend_and_color_match_match_cpu_reference() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available.")
+
+    rng = np.random.default_rng(7)
+    base = _make_clean_portrait(128, 128).astype(np.float32)
+    prev_in = base.copy()
+    curr_in = np.roll(np.roll(base, shift=4, axis=1), shift=2, axis=0)
+    prev_rest = np.clip(base + rng.uniform(-8, 8, base.shape), 0, 255).astype(np.float32)
+    curr_rest = np.clip(curr_in * 0.8 + 25.0, 0, 255).astype(np.float32)
+
+    cpu_cm = FaceRestorerClient._color_match_border(curr_rest, curr_in)
+    gpu_cm = (
+        FaceRestorerClient._color_match_border_torch(
+            torch.from_numpy(curr_rest).to("cuda").permute(2, 0, 1).unsqueeze(0),
+            torch.from_numpy(curr_in).to("cuda").permute(2, 0, 1).unsqueeze(0),
+        )[0]
+        .permute(1, 2, 0)
+        .cpu()
+        .numpy()
+    )
+    assert np.allclose(gpu_cm, cpu_cm, atol=0.5)
+
+    cpu_tb = FaceRestorerClient._temporal_blend(curr_rest, prev_rest, prev_in, curr_in, 0.35)
+    gpu_tb = (
+        FaceRestorerClient._temporal_blend_torch(
+            torch.from_numpy(curr_rest).to("cuda").permute(2, 0, 1).unsqueeze(0),
+            torch.from_numpy(prev_rest).to("cuda").permute(2, 0, 1).unsqueeze(0),
+            torch.from_numpy(prev_in).to("cuda").permute(2, 0, 1).unsqueeze(0),
+            torch.from_numpy(curr_in).to("cuda").permute(2, 0, 1).unsqueeze(0),
+            0.35,
+        )[0]
+        .permute(1, 2, 0)
+        .cpu()
+        .numpy()
+    )
+    assert np.isfinite(gpu_tb).all()
+    assert float(np.abs(gpu_tb - cpu_tb).mean()) < 1.0
+
+
+def test_cuda_antialias_matches_cpu_reference() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available.")
+
+    mosaicked = _make_mosaicked_portrait(160, 160, block_w=24, block_h=16).astype(np.float32)
+    cpu_aa = FaceRestorerClient._antialias_mosaic(mosaicked, (20, 15, 140, 145), (24, 16), None)
+    t = torch.from_numpy(mosaicked).to("cuda").permute(2, 0, 1).unsqueeze(0)
+    gpu_aa_t = FaceRestorerClient._antialias_mosaic_torch(t, (20, 15, 140, 145), (24, 16), None)
+    gpu_aa = gpu_aa_t[0].permute(1, 2, 0).cpu().numpy()
+    assert np.allclose(gpu_aa, cpu_aa, atol=1e-2)

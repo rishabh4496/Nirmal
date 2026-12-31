@@ -33,6 +33,8 @@ class FaceRestoreConfig:
     temporal_blend_alpha: float = 0.35
     color_match_border: bool = True
     device: str = "cuda"
+    batch_size: int = 4
+    use_fp16: bool = True
 
     def __post_init__(self) -> None:
         if self.backend not in ("auto", "codeformer", "gfpgan"):
@@ -49,6 +51,10 @@ class FaceRestoreConfig:
             raise ValueError("temporal_blend_alpha must be finite and in [0, 1].")
         if not isinstance(self.device, str) or not self.device.strip():
             raise ValueError("device must be a non-empty PyTorch device string.")
+        if not isinstance(self.batch_size, int) or isinstance(self.batch_size, bool) or self.batch_size < 1:
+            raise ValueError("batch_size must be a positive integer.")
+        if not isinstance(self.use_fp16, bool):
+            raise ValueError("use_fp16 must be a boolean.")
 
 
 class FaceRestorerUnavailableError(RuntimeError):
@@ -348,6 +354,111 @@ class FaceRestorerClient:
         )
 
     @staticmethod
+    def _estimate_axis_period(
+        grad_1d: np.ndarray,
+        min_period: int = 6,
+        max_period: int = 48,
+    ) -> int | None:
+        """Detect an isolated mosaic block-boundary period from a 1D gradient profile."""
+        n = int(grad_1d.shape[0])
+        if n < min_period * 3:
+            return None
+        padded = np.pad(grad_1d, (2, 2), mode="edge")
+        local_bg = (padded[:-4] + padded[1:-3] + padded[3:-1] + padded[4:]) * 0.25
+        hp = np.maximum(0.0, grad_1d - local_bg)
+        if float(hp.std()) < 0.35:
+            return None
+        hi = min(max_period, n // 2)
+        scores: dict[int, float] = {}
+        for lag in range(min_period, hi + 1):
+            a = hp[:-lag]
+            b = hp[lag:]
+            denom = float(np.sqrt(np.dot(a, a) * np.dot(b, b)))
+            if denom > 1e-8:
+                scores[lag] = float(np.dot(a, b) / denom)
+        if not scores:
+            return None
+
+        def _prominence(lag: int) -> float:
+            neighbors = [scores[k] for k in (lag - 2, lag - 1, lag + 1, lag + 2) if k in scores]
+            base = float(np.median(neighbors)) if neighbors else 0.0
+            return scores[lag] - base
+
+        best_lag = max(scores, key=lambda k: scores[k])
+        best_score = scores[best_lag]
+        best_prom = _prominence(best_lag)
+        if best_score < 0.28 or best_prom < 0.20:
+            return None
+
+        # Prefer fundamental periods over 2x/3x harmonics (e.g., 38 -> 19, 32 -> 16).
+        for div in (2, 3):
+            center = int(round(best_lag / div))
+            best_sub: int | None = None
+            for cand in range(max(min_period, center - 1), min(hi, center + 1) + 1):
+                if (
+                    cand in scores
+                    and scores[cand] >= 0.55 * best_score
+                    and scores[cand] >= 0.28
+                    and _prominence(cand) >= 0.20
+                ):
+                    if best_sub is None or scores[cand] > scores[best_sub]:
+                        best_sub = cand
+            if best_sub is not None:
+                return best_sub
+        return best_lag
+
+    @classmethod
+    def _estimate_mosaic_block_size(
+        cls,
+        crop_rgb: np.ndarray,
+        *,
+        min_period: int = 6,
+        max_period: int = 48,
+    ) -> tuple[int, int] | None:
+        """Estimate rectangular mosaic block size (block_w, block_h) or return None.
+
+        Uses high-pass 1D gradient autocorrelation so smooth natural gradients and
+        clean/blurred portraits return None instead of triggering over-smoothing.
+        """
+        arr = np.asarray(crop_rgb, dtype=np.float32)
+        if arr.ndim != 3 or arr.shape[2] != 3:
+            return None
+        if arr.shape[0] < min_period * 3 + 1 or arr.shape[1] < min_period * 3 + 1:
+            return None
+        gray = arr.mean(axis=2)
+        gx = np.abs(np.diff(gray, axis=1)).mean(axis=0)
+        gy = np.abs(np.diff(gray, axis=0)).mean(axis=1)
+        period_x = cls._estimate_axis_period(gx, min_period=min_period, max_period=max_period)
+        if period_x is None:
+            return None
+        period_y = cls._estimate_axis_period(gy, min_period=min_period, max_period=max_period)
+        if period_y is None:
+            return None
+        return (period_x, period_y)
+
+    @classmethod
+    def _resolve_antialias_sigma(
+        cls,
+        region_rgb: np.ndarray | None,
+        block_size: tuple[int, int] | None,
+        configured_sigma: float | None,
+        *,
+        crop_scale: float = 1.0,
+    ) -> float | tuple[float, float]:
+        if configured_sigma is not None:
+            return float(configured_sigma)
+        effective_block = block_size
+        if effective_block is None and region_rgb is not None:
+            effective_block = cls._estimate_mosaic_block_size(region_rgb)
+        if effective_block is None:
+            return 2.0
+        block_width, block_height = (max(1, int(value)) for value in effective_block)
+        scale = max(0.25, float(crop_scale))
+        sigma_x = float(np.clip(0.42 * block_width * scale, 1.5, 22.0))
+        sigma_y = float(np.clip(0.42 * block_height * scale, 1.5, 22.0))
+        return (sigma_x, sigma_y)
+
+    @staticmethod
     def _gaussian_blur_region(
         region: np.ndarray,
         sigma: float | tuple[float, float],
@@ -381,6 +492,44 @@ class FaceRestorerClient:
             return filtered_x
         return filtered_y
 
+    @staticmethod
+    def _gaussian_blur_region_torch(
+        region_t: object,
+        sigma: float | tuple[float, float],
+    ) -> object:
+        import torch
+        import torch.nn.functional as F
+
+        if isinstance(sigma, tuple):
+            sigma_x, sigma_y = float(sigma[0]), float(sigma[1])
+        else:
+            sigma_x = sigma_y = float(sigma)
+        out = region_t
+        channels = int(out.shape[1])
+        if sigma_y > 0.0:
+            ry = max(1, int(math.ceil(3.0 * sigma_y)))
+            py = torch.arange(-ry, ry + 1, device=out.device, dtype=out.dtype)
+            ky = torch.exp(-(py * py) / (2.0 * sigma_y * sigma_y))
+            ky = (ky / ky.sum()).view(1, 1, -1, 1).expand(channels, 1, -1, 1).contiguous()
+            h = int(out.shape[2])
+            if h > 1 and ry < h:
+                out = F.pad(out, (0, 0, ry, ry), mode="reflect")
+            else:
+                out = F.pad(out, (0, 0, ry, ry), mode="replicate")
+            out = F.conv2d(out, ky, groups=channels)
+        if sigma_x > 0.0:
+            rx = max(1, int(math.ceil(3.0 * sigma_x)))
+            px = torch.arange(-rx, rx + 1, device=out.device, dtype=out.dtype)
+            kx = torch.exp(-(px * px) / (2.0 * sigma_x * sigma_x))
+            kx = (kx / kx.sum()).view(1, 1, 1, -1).expand(channels, 1, 1, -1).contiguous()
+            w = int(out.shape[3])
+            if w > 1 and rx < w:
+                out = F.pad(out, (rx, rx, 0, 0), mode="reflect")
+            else:
+                out = F.pad(out, (rx, rx, 0, 0), mode="replicate")
+            out = F.conv2d(out, kx, groups=channels)
+        return out
+
     @classmethod
     def _antialias_mosaic(
         cls,
@@ -397,17 +546,53 @@ class FaceRestorerClient:
         y1, y2 = max(0, y1), min(result.shape[0], y2)
         if x2 <= x1 or y2 <= y1:
             return result
-        if configured_sigma is not None:
-            sigma: float | tuple[float, float] = configured_sigma
-        elif block_size is None:
-            sigma = 2.0
-        else:
-            block_width, block_height = (max(1, int(value)) for value in block_size)
-            scale = max(0.25, float(crop_scale))
-            sigma_x = float(np.clip(0.32 * block_width * scale, 1.5, 9.0))
-            sigma_y = float(np.clip(0.32 * block_height * scale, 1.5, 9.0))
-            sigma = (sigma_x, sigma_y)
-        result[y1:y2, x1:x2] = cls._gaussian_blur_region(result[y1:y2, x1:x2], sigma)
+        region = result[y1:y2, x1:x2]
+        sigma = cls._resolve_antialias_sigma(
+            region,
+            block_size,
+            configured_sigma,
+            crop_scale=crop_scale,
+        )
+        result[y1:y2, x1:x2] = cls._gaussian_blur_region(region, sigma)
+        return result
+
+    @classmethod
+    def _antialias_mosaic_torch(
+        cls,
+        crop_t: object,
+        mosaic_box: tuple[int, int, int, int],
+        block_size: tuple[int, int] | None,
+        configured_sigma: float | None,
+        *,
+        crop_scale: float = 1.0,
+    ) -> object:
+        """Apply separable Gaussian pre-antialiasing directly on a (1, 3, H, W) tensor."""
+        result = crop_t.clone()
+        height, width = int(result.shape[2]), int(result.shape[3])
+        x1, y1, x2, y2 = mosaic_box
+        x1, x2 = max(0, x1), min(width, x2)
+        y1, y2 = max(0, y1), min(height, y2)
+        if x2 <= x1 or y2 <= y1:
+            return result
+        region_np: np.ndarray | None = None
+        if configured_sigma is None and block_size is None:
+            region_np = (
+                result[0, :, y1:y2, x1:x2]
+                .detach()
+                .to(device="cpu", dtype=result.dtype)
+                .permute(1, 2, 0)
+                .numpy()
+            )
+        sigma = cls._resolve_antialias_sigma(
+            region_np,
+            block_size,
+            configured_sigma,
+            crop_scale=crop_scale,
+        )
+        result[:, :, y1:y2, x1:x2] = cls._gaussian_blur_region_torch(
+            result[:, :, y1:y2, x1:x2],
+            sigma,
+        )
         return result
 
     @staticmethod
@@ -468,6 +653,129 @@ class FaceRestorerClient:
             )
         return np.clip(matched, 0.0, 255.0)
 
+    @staticmethod
+    def _color_match_border_torch(
+        restored_t: object,
+        source_t: object,
+        *,
+        border_fraction: float = 0.12,
+    ) -> object:
+        """Batched GPU border mean/std color matching for (B, 3, H, W) float tensors."""
+        import torch
+
+        if restored_t.shape != source_t.shape or restored_t.ndim != 4 or int(restored_t.shape[1]) != 3:
+            raise ValueError("Color matching requires same-shaped Bx3xHxW RGB tensors.")
+        if not 0.0 < border_fraction < 0.5:
+            raise ValueError("border_fraction must be between zero and one half.")
+        batch, _, height, width = (int(dim) for dim in restored_t.shape)
+        by = max(1, int(round(height * border_fraction)))
+        bx = max(1, int(round(width * border_fraction)))
+        ring = torch.zeros((height, width), device=restored_t.device, dtype=torch.bool)
+        ring[:by, :] = True
+        ring[-by:, :] = True
+        ring[:, :bx] = True
+        ring[:, -bx:] = True
+        flat_r = restored_t[:, :, ring]  # (B, 3, N)
+        flat_s = source_t[:, :, ring]    # (B, 3, N)
+        actual_mean = flat_r.mean(dim=2).view(batch, 3, 1, 1)
+        target_mean = flat_s.mean(dim=2).view(batch, 3, 1, 1)
+        actual_std = flat_r.std(dim=2, unbiased=False).view(batch, 3, 1, 1)
+        target_std = flat_s.std(dim=2, unbiased=False).view(batch, 3, 1, 1)
+        safe_std = actual_std.clamp_min(1.0)
+        gain = (target_std / safe_std).clamp(0.70, 1.40)
+        matched = (restored_t - actual_mean) * gain + target_mean
+        constant = actual_std < 1.0
+        if bool(constant.any()):
+            shifted = restored_t + (target_mean - actual_mean)
+            matched = torch.where(constant, shifted, matched)
+        return matched.clamp(0.0, 255.0)
+
+    def _effective_batch_size(self, requested: int | None = None) -> int:
+        if requested is not None:
+            if not isinstance(requested, int) or isinstance(requested, bool) or requested < 1:
+                raise ValueError("batch_size must be a positive integer.")
+            return requested
+        torch = self._torch
+        is_cuda = (
+            torch is not None
+            and str(self.config.device).startswith("cuda")
+            and torch.cuda.is_available()
+        )
+        if is_cuda and self._backend == "gfpgan":
+            return 1
+        return max(1, int(self.config.batch_size))
+
+    def _run_model_batch(
+        self,
+        batch_t: object,
+        *,
+        fidelity_weight: float | None = None,
+        use_fp16: bool | None = None,
+    ) -> object:
+        """Run a (B, 3, 512, 512) float32 tensor in [0, 255] through the model.
+
+        Returns a (B, 3, 512, 512) float32 tensor in [0, 255] on the model device,
+        retrying only affected items in FP32 if FP16 produces NaN or Inf values.
+        """
+        self._ensure_open()
+        torch = self._torch
+        assert torch is not None and self._model is not None
+        if not isinstance(batch_t, torch.Tensor) or batch_t.ndim != 4 or tuple(batch_t.shape[1:]) != (3, 512, 512):
+            shape = getattr(batch_t, "shape", None)
+            raise ValueError(f"The face model input must have shape (B, 3, 512, 512), got {shape}.")
+        batch_size = int(batch_t.shape[0])
+        tensor = batch_t.to(device=self.config.device, dtype=torch.float32) / 255.0
+        # Official CodeFormer and GFPGAN checkpoints are trained on [-1, 1] RGB inputs
+        # and produce [-1, 1] outputs. Only normalize real Spandrel models (fake test
+        # stubs operating in [0, 1] remain compatible when _descriptor is None).
+        uses_signed_range = self._descriptor is not None and self._backend in {"codeformer", "gfpgan"}
+        if uses_signed_range:
+            tensor = tensor * 2.0 - 1.0
+        model_kwargs = self._model_kwargs
+        if fidelity_weight is not None:
+            if not math.isfinite(fidelity_weight) or not 0.0 <= fidelity_weight <= 1.0:
+                raise ValueError("fidelity_weight must be finite and in [0, 1].")
+            if self._backend is not None:
+                model_kwargs = self._fidelity_kwargs(self._model, self._backend, fidelity_weight)
+        want_fp16 = self.config.use_fp16 if use_fp16 is None else bool(use_fp16)
+        run_fp16 = want_fp16 and str(tensor.device).startswith("cuda") and torch.cuda.is_available()
+
+        def _invoke(inp: object, fp16: bool) -> object:
+            with torch.inference_mode():
+                if fp16:
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        res = self._model(inp, **model_kwargs)
+                else:
+                    res = self._model(inp, **model_kwargs)
+            if isinstance(res, (tuple, list)):
+                if not res:
+                    raise ValueError("The face model returned an empty output sequence.")
+                res = res[0]
+            if not isinstance(res, torch.Tensor) or res.ndim != 4 or tuple(res.shape) != (int(inp.shape[0]), 3, 512, 512):
+                shape = getattr(res, "shape", None)
+                raise ValueError(f"The face model returned shape {shape}; expected ({int(inp.shape[0])}, 3, 512, 512).")
+            return res
+
+        output = _invoke(tensor, run_fp16)
+        if run_fp16 and not bool(torch.isfinite(output).all()):
+            output = output.detach().to(dtype=torch.float32).clone()
+            finite_per_item = torch.isfinite(output).view(batch_size, -1).all(dim=1)
+            for idx in range(batch_size):
+                if not bool(finite_per_item[idx]):
+                    retry = _invoke(tensor[idx : idx + 1], False)
+                    if not bool(torch.isfinite(retry).all()):
+                        raise ValueError("The face model returned NaN or Inf values.")
+                    output[idx : idx + 1] = retry.detach().to(dtype=torch.float32)
+        elif not bool(torch.isfinite(output).all()):
+            raise ValueError("The face model returned NaN or Inf values.")
+
+        out_f32 = output.detach().to(dtype=torch.float32)
+        if uses_signed_range:
+            out_f32 = (out_f32.clamp(-1.0, 1.0) + 1.0) * 0.5
+        else:
+            out_f32 = out_f32.clamp(0.0, 1.0)
+        return out_f32.mul(255.0)
+
     def _run_model(
         self,
         crop_rgb: np.ndarray,
@@ -480,58 +788,17 @@ class FaceRestorerClient:
         if image.shape != (512, 512, 3):
             raise ValueError("The face model input must be a 512x512 RGB crop.")
         torch = self._torch
-        assert torch is not None and self._model is not None
-        tensor = torch.from_numpy(np.ascontiguousarray(image.transpose(2, 0, 1)[None])).to(
-            device=self.config.device,
-            dtype=torch.float32,
+        assert torch is not None
+        batch_t = torch.from_numpy(np.ascontiguousarray(image.transpose(2, 0, 1)[None]))
+        out_t = self._run_model_batch(
+            batch_t,
+            fidelity_weight=fidelity_weight,
+            use_fp16=use_fp16,
         )
-        # Official CodeFormer and GFPGAN checkpoints are trained on [-1, 1] RGB inputs
-        # and produce [-1, 1] outputs. Only normalize real Spandrel models (fake test
-        # stubs operating in [0, 1] remain compatible when _descriptor is None).
-        uses_signed_range = self._descriptor is not None and self._backend in {"codeformer", "gfpgan"}
-        tensor = tensor / 255.0
-        if uses_signed_range:
-            tensor = tensor * 2.0 - 1.0
-        model_kwargs = self._model_kwargs
-        if fidelity_weight is not None:
-            if not math.isfinite(fidelity_weight) or not 0.0 <= fidelity_weight <= 1.0:
-                raise ValueError("fidelity_weight must be finite and in [0, 1].")
-            if self._backend is not None:
-                model_kwargs = self._fidelity_kwargs(self._model, self._backend, fidelity_weight)
-        use_fp16 = use_fp16 and str(tensor.device).startswith("cuda") and torch.cuda.is_available()
-        with torch.inference_mode():
-            if use_fp16:
-                with torch.amp.autocast("cuda", dtype=torch.float16):
-                    output = self._model(tensor, **model_kwargs)
-            else:
-                output = self._model(tensor, **model_kwargs)
-        if isinstance(output, (tuple, list)):
-            if not output:
-                raise ValueError("The face model returned an empty output sequence.")
-            output = output[0]
-        if not isinstance(output, torch.Tensor) or output.ndim != 4 or tuple(output.shape) != (1, 3, 512, 512):
-            shape = getattr(output, "shape", None)
-            raise ValueError(f"The face model returned shape {shape}; expected (1, 3, 512, 512).")
-        if use_fp16 and not bool(torch.isfinite(output).all()):
-            with torch.inference_mode():
-                output = self._model(tensor, **model_kwargs)
-            if isinstance(output, (tuple, list)):
-                if not output:
-                    raise ValueError("The face model returned an empty output sequence.")
-                output = output[0]
-            if not isinstance(output, torch.Tensor) or output.ndim != 4 or tuple(output.shape) != (1, 3, 512, 512):
-                shape = getattr(output, "shape", None)
-                raise ValueError(f"The face model returned shape {shape}; expected (1, 3, 512, 512).")
-        if not bool(torch.isfinite(output).all()):
-            raise ValueError("The face model returned NaN or Inf values.")
-        out_cpu = output[0].detach().to(device="cpu", dtype=torch.float32)
-        if uses_signed_range:
-            out_cpu = (out_cpu.clamp(-1.0, 1.0) + 1.0) * 0.5
-        else:
-            out_cpu = out_cpu.clamp(0.0, 1.0)
         return (
-            out_cpu
-            .mul(255.0)
+            out_t[0]
+            .detach()
+            .to(device="cpu", dtype=torch.float32)
             .permute(1, 2, 0)
             .numpy()
             .copy()
@@ -590,12 +857,56 @@ class FaceRestorerClient:
             native = self._resize_rgb(restored, crop.shape[0], crop.shape[1])
             return np.clip(np.rint(native), 0, 255).astype(np.uint8)
 
+    @staticmethod
+    def _build_composite_mask(
+        crop_shape: tuple[int, int],
+        bounds: tuple[int, int, int, int],
+        face_box: tuple[int, int, int, int],
+        *,
+        coarse_mosaic: bool,
+    ) -> np.ndarray:
+        """Build a soft composite mask with zero values outside the face region."""
+        if coarse_mosaic:
+            return FaceRestorerClient._feather_mask(crop_shape, feather=0.22)
+        # Composite tightly inside the detected mosaic box (plus a soft feather
+        # margin) so surrounding hair, shoulders, and background stay 100% untouched.
+        bx1, by1, _bx2, _by2 = bounds
+        fx1, fy1, fx2, fy2 = face_box
+        pad_x = max(6, int(round((fx2 - fx1) * 0.12)))
+        pad_y = max(6, int(round((fy2 - fy1) * 0.12)))
+        local_x1 = max(0, (fx1 - bx1) - pad_x)
+        local_y1 = max(0, (fy1 - by1) - pad_y)
+        local_x2 = min(crop_shape[1], (fx2 - bx1) + pad_x)
+        local_y2 = min(crop_shape[0], (fy2 - by1) + pad_y)
+        mask = np.zeros(crop_shape, dtype=np.float32)
+        if local_x2 > local_x1 and local_y2 > local_y1:
+            sub_h = local_y2 - local_y1
+            sub_w = local_x2 - local_x1
+            feath_x = max(2, int(round(sub_w * 0.14)))
+            feath_y = max(2, int(round(sub_h * 0.14)))
+            yy = np.arange(sub_h, dtype=np.float32)
+            xx = np.arange(sub_w, dtype=np.float32)
+            wy = np.minimum(
+                np.clip(yy / feath_y, 0.0, 1.0),
+                np.clip((sub_h - 1 - yy) / feath_y, 0.0, 1.0),
+            )
+            wx = np.minimum(
+                np.clip(xx / feath_x, 0.0, 1.0),
+                np.clip((sub_w - 1 - xx) / feath_x, 0.0, 1.0),
+            )
+            wy = 0.5 - 0.5 * np.cos(np.pi * wy)
+            wx = 0.5 - 0.5 * np.cos(np.pi * wx)
+            mask[local_y1:local_y2, local_x1:local_x2] = wy[:, None] * wx[None, :]
+        return mask
+
     def restore_face_sequence(
         self,
         frames_rgb: Sequence[np.ndarray],
         boxes: Sequence[tuple[int, int, int, int]],
         *,
         block_size: tuple[int, int] | None = None,
+        batch_size: int | None = None,
+        use_fp16: bool | None = None,
     ) -> list[np.ndarray]:
         """Restore one detected face in each frame and composite it with a soft ellipse."""
         if len(frames_rgb) != len(boxes):
@@ -605,68 +916,158 @@ class FaceRestorerClient:
             return []
 
         restored_frames: list[np.ndarray] = []
-        previous_input: np.ndarray | None = None
-        previous_restored: np.ndarray | None = None
         with self._lock:
             self._ensure_open()
+            torch = self._torch
+            assert torch is not None
+            import torch.nn.functional as F
+
+            eff_batch = self._effective_batch_size(batch_size)
+            is_cuda = str(self.config.device).startswith("cuda") and torch.cuda.is_available()
+            want_fp16 = self.config.use_fp16 if use_fp16 is None else bool(use_fp16)
+
+            # Prepare per-frame metadata & native crops (auto-detect block size on native face pixels).
+            prepared: list[tuple[np.ndarray, tuple[int, int, int, int], tuple[int, int, int, int], np.ndarray, tuple[int, int] | None, bool]] = []
             for frame, raw_box in zip(frames, boxes):
                 height, width = frame.shape[:2]
                 face_box = self._clip_box(raw_box, width, height)
-                bounds = self._expand_box_to_square(face_box, frame.shape, self.config.context_expand)
-                crop = self._extract_square_crop(frame, bounds)
-                model_crop = self._resize_rgb(crop, 512, 512)
-                mosaic_rect = self._map_box_to_crop(face_box, bounds)
-                antialiased = self._antialias_mosaic(
-                    model_crop,
-                    mosaic_rect,
-                    block_size,
-                    self.config.pre_antialias_sigma,
-                    crop_scale=512.0 / max(1, crop.shape[0]),
-                )
-                restored = self._run_model(antialiased)
-                if self.config.color_match_border:
-                    restored = self._color_match_border(restored, model_crop)
-                if previous_input is not None and previous_restored is not None:
-                    restored = self._temporal_blend(
-                        restored,
-                        previous_restored,
-                        previous_input,
-                        model_crop,
-                        self.config.temporal_blend_alpha,
-                    )
-                previous_input = model_crop
-                previous_restored = restored
-                native_restored = self._resize_rgb(restored, crop.shape[0], crop.shape[1])
-                # Composite tightly inside the detected mosaic box (plus a soft feather
-                # margin) so surrounding hair, shoulders, and background stay 100% untouched.
-                bx1, by1, bx2, by2 = bounds
                 fx1, fy1, fx2, fy2 = face_box
-                pad_x = max(6, int(round((fx2 - fx1) * 0.12)))
-                pad_y = max(6, int(round((fy2 - fy1) * 0.12)))
-                local_x1 = max(0, (fx1 - bx1) - pad_x)
-                local_y1 = max(0, (fy1 - by1) - pad_y)
-                local_x2 = min(crop.shape[1], (fx2 - bx1) + pad_x)
-                local_y2 = min(crop.shape[0], (fy2 - by1) + pad_y)
-                mask = np.zeros(crop.shape[:2], dtype=np.float32)
-                if local_x2 > local_x1 and local_y2 > local_y1:
-                    sub_h = local_y2 - local_y1
-                    sub_w = local_x2 - local_x1
-                    feath_x = max(2, int(round(sub_w * 0.14)))
-                    feath_y = max(2, int(round(sub_h * 0.14)))
-                    yy = np.arange(sub_h, dtype=np.float32)
-                    xx = np.arange(sub_w, dtype=np.float32)
-                    wy = np.minimum(
-                        np.clip(yy / feath_y, 0.0, 1.0),
-                        np.clip((sub_h - 1 - yy) / feath_y, 0.0, 1.0),
+                effective_block = block_size
+                if effective_block is None and self.config.pre_antialias_sigma is None:
+                    effective_block = self._estimate_mosaic_block_size(frame[fy1:fy2, fx1:fx2])
+                coarse_mosaic = effective_block is not None and max(effective_block) >= 16
+                effective_expand = (
+                    max(self.config.context_expand, 1.45)
+                    if coarse_mosaic
+                    else self.config.context_expand
+                )
+                bounds = self._expand_box_to_square(face_box, frame.shape, effective_expand)
+                crop = self._extract_square_crop(frame, bounds)
+                prepared.append((frame, face_box, bounds, crop, effective_block, coarse_mosaic))
+
+            if is_cuda:
+                previous_input_t: object | None = None
+                previous_restored_t: object | None = None
+                for start in range(0, len(prepared), eff_batch):
+                    chunk = prepared[start : start + eff_batch]
+                    src_list: list[object] = []
+                    aa_list: list[object] = []
+                    for _frame, face_box, bounds, crop, eff_block, _coarse in chunk:
+                        crop_t = (
+                            torch.from_numpy(np.ascontiguousarray(crop))
+                            .to(device=self.config.device, dtype=torch.float32)
+                            .permute(2, 0, 1)
+                            .unsqueeze(0)
+                        )
+                        model_crop_t = F.interpolate(crop_t, size=(512, 512), mode="bilinear", align_corners=False)
+                        mosaic_rect = self._map_box_to_crop(face_box, bounds)
+                        if self.config.pre_antialias_sigma is not None or eff_block is not None:
+                            antialiased_t = self._antialias_mosaic_torch(
+                                model_crop_t,
+                                mosaic_rect,
+                                eff_block,
+                                self.config.pre_antialias_sigma,
+                                crop_scale=512.0 / max(1, crop.shape[0]),
+                            )
+                        else:
+                            antialiased_t = model_crop_t
+                        src_list.append(model_crop_t)
+                        aa_list.append(antialiased_t)
+
+                    src_batch_t = torch.cat(src_list, dim=0)
+                    aa_batch_t = torch.cat(aa_list, dim=0)
+                    restored_batch_t = self._run_model_batch(aa_batch_t, use_fp16=want_fp16)
+                    if self.config.color_match_border:
+                        restored_batch_t = self._color_match_border_torch(restored_batch_t, src_batch_t)
+
+                    for i, (frame, face_box, bounds, crop, _eff_block, coarse_mosaic) in enumerate(chunk):
+                        curr_in_t = src_batch_t[i : i + 1]
+                        curr_rest_t = restored_batch_t[i : i + 1]
+                        if (
+                            self.config.temporal_blend_alpha > 0.0
+                            and previous_input_t is not None
+                            and previous_restored_t is not None
+                        ):
+                            curr_rest_t = self._temporal_blend_torch(
+                                curr_rest_t,
+                                previous_restored_t,
+                                previous_input_t,
+                                curr_in_t,
+                                self.config.temporal_blend_alpha,
+                            )
+                        previous_input_t = curr_in_t
+                        previous_restored_t = curr_rest_t
+                        native_t = F.interpolate(
+                            curr_rest_t,
+                            size=(crop.shape[0], crop.shape[1]),
+                            mode="bilinear",
+                            align_corners=False,
+                        )
+                        native_restored = (
+                            native_t[0].detach().to(device="cpu", dtype=torch.float32).permute(1, 2, 0).numpy()
+                        )
+                        mask = self._build_composite_mask(
+                            crop.shape[:2],
+                            bounds,
+                            face_box,
+                            coarse_mosaic=coarse_mosaic,
+                        )
+                        restored_frames.append(self._composite_crop(frame, native_restored, mask, bounds))
+            else:
+                previous_input: np.ndarray | None = None
+                previous_restored: np.ndarray | None = None
+                for start in range(0, len(prepared), eff_batch):
+                    chunk = prepared[start : start + eff_batch]
+                    src_crops: list[np.ndarray] = []
+                    aa_crops: list[np.ndarray] = []
+                    for _frame, face_box, bounds, crop, eff_block, _coarse in chunk:
+                        model_crop = self._resize_rgb(crop, 512, 512)
+                        mosaic_rect = self._map_box_to_crop(face_box, bounds)
+                        if self.config.pre_antialias_sigma is not None or eff_block is not None:
+                            antialiased = self._antialias_mosaic(
+                                model_crop,
+                                mosaic_rect,
+                                eff_block,
+                                self.config.pre_antialias_sigma,
+                                crop_scale=512.0 / max(1, crop.shape[0]),
+                            )
+                        else:
+                            antialiased = model_crop
+                        src_crops.append(model_crop)
+                        aa_crops.append(antialiased)
+
+                    aa_batch = np.stack([c.transpose(2, 0, 1) for c in aa_crops], axis=0)
+                    restored_batch_t = self._run_model_batch(
+                        torch.from_numpy(np.ascontiguousarray(aa_batch)),
+                        use_fp16=want_fp16,
                     )
-                    wx = np.minimum(
-                        np.clip(xx / feath_x, 0.0, 1.0),
-                        np.clip((sub_w - 1 - xx) / feath_x, 0.0, 1.0),
+                    restored_batch = (
+                        restored_batch_t.detach().to(device="cpu", dtype=torch.float32).permute(0, 2, 3, 1).numpy()
                     )
-                    wy = 0.5 - 0.5 * np.cos(np.pi * wy)
-                    wx = 0.5 - 0.5 * np.cos(np.pi * wx)
-                    mask[local_y1:local_y2, local_x1:local_x2] = wy[:, None] * wx[None, :]
-                restored_frames.append(self._composite_crop(frame, native_restored, mask, bounds))
+
+                    for i, (frame, face_box, bounds, crop, _eff_block, coarse_mosaic) in enumerate(chunk):
+                        model_crop = src_crops[i]
+                        restored = restored_batch[i].copy()
+                        if self.config.color_match_border:
+                            restored = self._color_match_border(restored, model_crop)
+                        if previous_input is not None and previous_restored is not None:
+                            restored = self._temporal_blend(
+                                restored,
+                                previous_restored,
+                                previous_input,
+                                model_crop,
+                                self.config.temporal_blend_alpha,
+                            )
+                        previous_input = model_crop
+                        previous_restored = restored
+                        native_restored = self._resize_rgb(restored, crop.shape[0], crop.shape[1])
+                        mask = self._build_composite_mask(
+                            crop.shape[:2],
+                            bounds,
+                            face_box,
+                            coarse_mosaic=coarse_mosaic,
+                        )
+                        restored_frames.append(self._composite_crop(frame, native_restored, mask, bounds))
         return restored_frames
 
     @staticmethod
@@ -788,6 +1189,129 @@ class FaceRestorerClient:
             current_restored,
         )
         return current_restored * (1.0 - blend_weight) + aligned_previous * blend_weight
+
+    @classmethod
+    def _estimate_translation_torch(
+        cls,
+        previous_t: object,
+        current_t: object,
+        *,
+        thumbnail_size: int = 64,
+        max_shift: int = 6,
+    ) -> tuple[int, int, float]:
+        import torch
+        import torch.nn.functional as F
+
+        prev_gray = F.interpolate(
+            previous_t,
+            size=(thumbnail_size, thumbnail_size),
+            mode="bilinear",
+            align_corners=False,
+        ).mean(dim=1, keepdim=True)
+        curr_gray = F.interpolate(
+            current_t,
+            size=(thumbnail_size, thumbnail_size),
+            mode="bilinear",
+            align_corners=False,
+        ).mean(dim=1, keepdim=True)
+        height, width = int(prev_gray.shape[2]), int(prev_gray.shape[3])
+        pad = int(max_shift)
+        # Single vectorized unfold evaluates every (dx, dy) in [-pad, pad]^2 in one GPU pass.
+        curr_pad = F.pad(curr_gray, (pad, pad, pad, pad), mode="constant", value=0.0)
+        mask_pad = F.pad(
+            torch.ones_like(curr_gray),
+            (pad, pad, pad, pad),
+            mode="constant",
+            value=0.0,
+        )
+        b_win = F.unfold(curr_pad, kernel_size=(height, width))[0]  # (H*W, K)
+        m_win = F.unfold(mask_pad, kernel_size=(height, width))[0]  # (H*W, K)
+        a_flat = prev_gray.reshape(height * width, 1)               # (H*W, 1)
+        cnt = m_win.sum(dim=0, keepdim=True).clamp_min(1.0)         # (1, K)
+        min_area = (thumbnail_size * thumbnail_size) // 3
+        valid_shift = (m_win.sum(dim=0) >= min_area)
+
+        a_masked = a_flat * m_win
+        b_masked = b_win * m_win
+        a_mean = a_masked.sum(dim=0, keepdim=True) / cnt
+        b_mean = b_masked.sum(dim=0, keepdim=True) / cnt
+        ac = (a_flat - a_mean) * m_win
+        bc = (b_win - b_mean) * m_win
+        aa = (ac * ac).sum(dim=0)
+        bb = (bc * bc).sum(dim=0)
+        ab = (ac * bc).sum(dim=0)
+        norm = torch.sqrt(aa * bb)
+        ncc = (ab / norm.clamp_min(1e-6)).clamp(0.0, 1.0)
+        diff = (a_flat - b_win) * m_win
+        mse = (diff * diff).sum(dim=0) / cnt.squeeze(0)
+        fallback = torch.exp(-mse / (35.0 * 35.0))
+        sims = torch.where(norm <= 1e-6, fallback, ncc)
+        sims = torch.where(valid_shift, sims, torch.full_like(sims, -1.0))
+
+        sim_vals = sims.detach().to(device="cpu", dtype=torch.float32).tolist()
+        side = 2 * pad + 1
+        best = (-1.0, 0, 0, float("inf"))
+        for idx, sim_v in enumerate(sim_vals):
+            if sim_v < 0.0:
+                continue
+            dy = (idx // side) - pad
+            dx = (idx % side) - pad
+            motion = math.hypot(dx, dy)
+            if sim_v > best[0] + 1e-6 or (abs(sim_v - best[0]) <= 1e-6 and motion < best[3]):
+                best = (sim_v, dx, dy, motion)
+        if best[0] < 0.0:
+            return 0, 0, 0.0
+        return best[1], best[2], best[0]
+
+    @staticmethod
+    def _translate_rgb_torch(image_t: object, dx: float, dy: float, fill_t: object) -> object:
+        import torch
+        import torch.nn.functional as F
+
+        _, _, height, width = (int(dim) for dim in image_t.shape)
+        yy = torch.arange(height, device=image_t.device, dtype=torch.float32) - float(dy)
+        xx = torch.arange(width, device=image_t.device, dtype=torch.float32) - float(dx)
+        valid_y = (yy >= 0.0) & (yy <= float(height - 1))
+        valid_x = (xx >= 0.0) & (xx <= float(width - 1))
+        valid = (valid_y[:, None] & valid_x[None, :]).view(1, 1, height, width)
+        norm_x = (xx / max(1.0, float(width - 1))) * 2.0 - 1.0 if width > 1 else torch.zeros_like(xx)
+        norm_y = (yy / max(1.0, float(height - 1))) * 2.0 - 1.0 if height > 1 else torch.zeros_like(yy)
+        grid_y, grid_x = torch.meshgrid(norm_y, norm_x, indexing="ij")
+        grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(0)
+        translated = F.grid_sample(
+            image_t.to(dtype=torch.float32),
+            grid,
+            mode="bilinear",
+            padding_mode="border",
+            align_corners=True,
+        )
+        return torch.where(valid, translated, fill_t)
+
+    @classmethod
+    def _temporal_blend_torch(
+        cls,
+        current_restored_t: object,
+        previous_restored_t: object,
+        previous_input_t: object,
+        current_input_t: object,
+        alpha: float,
+    ) -> object:
+        if alpha <= 0.0:
+            return current_restored_t
+        dx, dy, similarity = cls._estimate_translation_torch(previous_input_t, current_input_t)
+        motion = math.hypot(dx, dy)
+        blend_weight = alpha * similarity * math.exp(-motion / 8.0)
+        if blend_weight <= 1e-4:
+            return current_restored_t
+        scale_x = float(current_restored_t.shape[3]) / 64.0
+        scale_y = float(current_restored_t.shape[2]) / 64.0
+        aligned_prev = cls._translate_rgb_torch(
+            previous_restored_t,
+            dx * scale_x,
+            dy * scale_y,
+            current_restored_t,
+        )
+        return current_restored_t * (1.0 - blend_weight) + aligned_prev * blend_weight
 
     def close(self) -> None:
         """Release model references and reclaim CUDA allocations, when present."""
