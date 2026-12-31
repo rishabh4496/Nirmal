@@ -25,7 +25,7 @@ import {
   type UpscaleMode,
   type UpscaleSettings,
 } from './upscale/types'
-import { extractBaseName, extractVideoExtension } from './MediaDropzone'
+import { MEDIA_ACCEPT, extractBaseName, extractVideoExtension } from './MediaDropzone'
 import {
   BUILTIN_CONVERT_PROFILES,
   BUILTIN_STUDIO_PROFILES,
@@ -82,7 +82,6 @@ const VIEW_MODES: readonly { id: ViewMode; label: string }[] = [
   { id: 'original', label: 'Original' },
   { id: 'rendered', label: 'Rendered' },
 ]
-const VIDEO_ACCEPT = 'video/*,.mkv,.mp4,.mov,.avi,.ts,.m2ts,.mts,.webm,.wmv,.flv,.m4v'
 
 export function getNativeReferenceFacePath(file: File): string | null {
   const path = (file as File & { path?: unknown }).path
@@ -717,9 +716,9 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     [customProfiles],
   )
   const restorationExt = restorationSettings as RestorationSettingsSubset & { non_commercial_accepted?: boolean }
-  const isLtxSelected = restorationSettings.model_id === 'kiyo-ltx-v1.2'
-  const ltxAcknowledged = restorationExt.non_commercial_accepted ?? ltxAckLocal
   const activePerformanceMode: PerformanceMode = performanceModeProp ?? localPerformanceMode
+  const isLtxSelected = activePerformanceMode !== 'turbo_trt' && restorationSettings.model_id === 'kiyo-ltx-v1.2'
+  const ltxAcknowledged = restorationExt.non_commercial_accepted ?? ltxAckLocal
   const restorationSpecialistsValue: RestorationSpecialistsValue = {
     performance_mode: activePerformanceMode,
     restore_general_enabled: restorationSettings.restore_general_enabled ?? true,
@@ -889,7 +888,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               type="file"
               tabIndex={-1}
               className="visually-hidden"
-              accept={VIDEO_ACCEPT}
+              accept={MEDIA_ACCEPT}
               multiple
               onChange={handleFileInputChange}
               aria-label="Choose video files from disk"

@@ -321,7 +321,22 @@ describe('RestorationSpecialistsPanel SSR, ARIA, and design hygiene', () => {
 
       assert.match(html, /GFPGAN \(Apache-2\.0\)/)
       assert.match(html, /CodeFormer \(Non-Commercial\)/)
+      assert.match(html, /Auto \(CodeFormer preferred\)/)
       assert.match(html, /non-commercial use/i)
+
+      const autoHtml = renderToStaticMarkup(
+        createElement(
+          mod.RestorationSpecialistsPanel,
+          baseProps({
+            value: makeValue({
+              face_enhancement_enabled: true,
+              face_backend: 'auto',
+            }),
+          }),
+        ),
+      )
+      assert.match(autoHtml, /Auto \(CodeFormer preferred\)/)
+      assert.match(autoHtml, /Prefers CodeFormer \(Non-Commercial\) when available locally/)
     })
   })
 
@@ -449,6 +464,83 @@ describe('RestorationSpecialistsPanel SSR, ARIA, and design hygiene', () => {
         ),
       )
       assert.doesNotMatch(clearHtml, /role="alert"/)
+    })
+  })
+
+  it('does not emit an LTX blocker in turbo_trt mode while still enforcing Face Identity Lock opt-in', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await loadModule(server)
+
+      assert.deepEqual(
+        mod.getRestorationBlockers(makeValue({ performance_mode: 'turbo_trt' }), false),
+        [],
+      )
+      const turboHtml = renderToStaticMarkup(
+        createElement(
+          mod.RestorationSpecialistsPanel,
+          baseProps({
+            value: makeValue({ performance_mode: 'turbo_trt' }),
+            ltxAcknowledged: false,
+          }),
+        ),
+      )
+      assert.doesNotMatch(turboHtml, /role="alert"/)
+      assert.doesNotMatch(turboHtml, /LTX-2\.x Non-Commercial §2\.2/)
+
+      const turboIdentityBlockers = mod.getRestorationBlockers(
+        makeValue({
+          performance_mode: 'turbo_trt',
+          face_identity_lock_enabled: true,
+          allow_non_commercial_identity_models: false,
+        }),
+        false,
+      )
+      assert.deepEqual(
+        turboIdentityBlockers.map((b: { code: string }) => b.code),
+        ['identity_license_unaccepted'],
+      )
+
+      const workspaceMod = await server.ssrLoadModule('/src/components/ProStudioWorkspace.tsx')
+      const typesMod = await server.ssrLoadModule('/src/components/upscale/types.ts')
+      const v2Mod = await server.ssrLoadModule('/src/lib/upscaleApiV2.ts')
+      const noop = () => undefined
+      const baseWsProps = {
+        sources: [{ id: 'src-1', kind: 'file', path: 'F:\\Videos\\clip.mkv' }],
+        mode: 'restore_only',
+        upscaleSettings: typesMod.createDefaultUpscaleSettings(),
+        restorationSettings: { ...v2Mod.DEFAULT_RESTORATION_SETTINGS_V2, model_id: 'kiyo-ltx-v1.2', non_commercial_accepted: false },
+        subtitleWorkflow: typesMod.createDefaultSubtitleWorkflowSettings(),
+        outputSettings: typesMod.createDefaultOutputSettings(),
+        connection: { connected: false, port: null, sessionToken: null, statusMessage: 'offline' },
+        canSubmit: true,
+        submitBlocker: null,
+        onBrowseFiles: noop,
+        onBrowseFolder: noop,
+        onAddPaths: noop,
+        onRemoveSource: noop,
+        onClearSources: noop,
+        onApplyProfile: noop,
+        onModeChange: noop,
+        onUpscaleSettingsChange: noop,
+        onRestorationSettingsChange: noop,
+        onSubtitleWorkflowChange: noop,
+        onOutputSettingsChange: noop,
+        onBrowseOutputRoot: noop,
+        onStartSingle: noop,
+        onSubmitBatch: noop,
+        onOpenQueue: noop,
+        onOpenScan: noop,
+        onOpenModels: noop,
+      }
+      const turboWsHtml = renderToStaticMarkup(
+        createElement(workspaceMod.ProStudioWorkspace, { ...baseWsProps, performanceMode: 'turbo_trt' }),
+      )
+      assert.doesNotMatch(turboWsHtml, /LTX-2\.x non-commercial license notice/)
+
+      const balancedWsHtml = renderToStaticMarkup(
+        createElement(workspaceMod.ProStudioWorkspace, { ...baseWsProps, performanceMode: 'balanced' }),
+      )
+      assert.match(balancedWsHtml, /LTX-2\.x non-commercial license notice/)
     })
   })
 

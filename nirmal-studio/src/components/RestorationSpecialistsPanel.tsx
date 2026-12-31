@@ -501,7 +501,7 @@ export function RestorationSpecialistsPanel({
                 >
                   <option value="gfpgan">GFPGAN (Apache-2.0)</option>
                   <option value="codeformer">CodeFormer (Non-Commercial)</option>
-                  <option value="auto">Auto (GFPGAN preferred)</option>
+                  <option value="auto">Auto (CodeFormer preferred)</option>
                 </select>
               </label>
               <p id={ids.faceBackendHint} className="nrm-restoration-hint">
@@ -509,7 +509,7 @@ export function RestorationSpecialistsPanel({
                   ? 'CodeFormer weights are licensed for personal, non-commercial use.'
                   : value.face_backend === 'gfpgan'
                     ? 'Apache-2.0 permissive face restoration backend.'
-                    : 'Prefers GFPGAN (Apache-2.0) when available locally.'}
+                    : 'Prefers CodeFormer (Non-Commercial) when available locally, falling back to GFPGAN.'}
               </p>
             </div>
           )}

@@ -19,6 +19,21 @@ export const VIDEO_FILE_EXTENSIONS = new Set([
   'vob',
 ])
 
+export const IMAGE_FILE_EXTENSIONS = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+])
+
+export const MEDIA_FILE_EXTENSIONS = new Set([
+  ...VIDEO_FILE_EXTENSIONS,
+  ...IMAGE_FILE_EXTENSIONS,
+])
+
+export const MEDIA_ACCEPT =
+  'video/*,.mkv,.mp4,.mov,.avi,.ts,.m2ts,.mts,.webm,.wmv,.flv,.m4v,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp'
+
 export function extractBaseName(path: string): string {
   const trimmed = path.trim().replace(/[\\/]+$/, '')
   if (!trimmed) return ''
@@ -44,6 +59,15 @@ export function extractVideoExtension(path: string): string {
 export function isLikelyVideoPath(path: string): boolean {
   const ext = extractVideoExtension(path).toLowerCase()
   return VIDEO_FILE_EXTENSIONS.has(ext)
+}
+
+export function isLikelyImagePath(path: string): boolean {
+  const ext = extractVideoExtension(path).toLowerCase()
+  return IMAGE_FILE_EXTENSIONS.has(ext)
+}
+
+export function isLikelyMediaPath(path: string): boolean {
+  return isLikelyVideoPath(path) || isLikelyImagePath(path)
 }
 
 export function deriveDefaultOutputPath(inputPath: string): string {
@@ -373,7 +397,7 @@ export function MediaDropzone({
       onAddPaths(resolvedPaths, 'file')
       setDropNotice(
         desktopShell
-          ? `Selected ${resolvedPaths.length} video file(s).`
+          ? `Selected ${resolvedPaths.length} media file(s).`
           : `Added ${resolvedPaths.length} file(s) in browser preview. Use the Nirmal Studio desktop app for direct local Windows disk paths.`,
       )
       event.currentTarget.value = ''
@@ -436,8 +460,8 @@ export function MediaDropzone({
 
   const subtitleText =
     variant === 'scan'
-      ? 'Supports MKV, MP4, TS, M2TS, MOV, AVI, and WebM. Automatically fills source & output paths.'
-      : 'Drag & drop videos from Windows Explorer, browse files or folders, and process directly from this workspace.'
+      ? 'Supports MKV, MP4, TS, M2TS, MOV, AVI, and WebM. Automatically fills source & output paths. Also accepts PNG, JPG, JPEG, and WebP images for Turbo restoration.'
+      : 'Drag & drop videos from Windows Explorer (or PNG, JPG, JPEG, WebP images for Turbo restoration), browse files or folders, and process directly from this workspace.'
 
   const singleFileReady = sources.length === 1 && sources[0]?.kind === 'file'
 
@@ -455,7 +479,7 @@ export function MediaDropzone({
         type="file"
         tabIndex={-1}
         className="visually-hidden"
-        accept="video/*,.mkv,.mp4,.mov,.avi,.ts,.m2ts,.mts,.webm,.wmv,.flv,.m4v"
+        accept={MEDIA_ACCEPT}
         multiple={variant !== 'scan'}
         onChange={handleHtmlFileInput}
         aria-label="Choose video files from disk"
