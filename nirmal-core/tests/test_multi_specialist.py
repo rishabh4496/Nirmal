@@ -409,6 +409,8 @@ def test_pyav_mp4_preserves_bt601_pts_and_bit_exact_aac_packets(tmp_path: Path) 
     assert output_audio == source_audio
     assert report.outside_mask_max_abs_diff == 0
     proof = json.loads(Path(report.sidecar_path or "").read_text(encoding="utf-8"))
+    assert proof["verification"]["outside_mask_exact_verified"] is True
+    assert proof["verification"]["outside_mask_max_abs_diff"] == 0
     assert proof["verification"]["source_color_metadata"]["colorspace"] == 5
     assert proof["verification"]["output_color_metadata"]["colorspace"] == 0
 
@@ -554,7 +556,10 @@ def test_unified_ltx_subject_windows_respect_hard_cuts_lead_and_playable_h264(tm
     assert report.audio_packet_digest_equal is True
     assert report.color_metadata_preserved is True
     assert report.frame_pts_preserved is True
+    assert report.outside_mask_max_abs_diff is None
     proof = json.loads(Path(report.sidecar_path or "").read_text(encoding="utf-8"))
+    assert proof["verification"]["outside_mask_exact_verified"] is False
+    assert proof["verification"]["outside_mask_max_abs_diff"] is None
     assert "face_mosaic" in proof["regions"]
     assert "torso_blur" in proof["regions"]
     assert proof["expected_color"] == "bt601"

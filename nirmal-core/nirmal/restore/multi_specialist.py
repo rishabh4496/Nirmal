@@ -262,7 +262,7 @@ class MultiSpecialistReport:
     color_metadata_preserved: bool
     color_matrix_adapted_for_rgb: bool
     audio_packet_digest_equal: bool
-    outside_mask_max_abs_diff: int
+    outside_mask_max_abs_diff: int | None
 
     @property
     def stage_elapsed_seconds(self) -> Mapping[str, float]:
@@ -2384,7 +2384,8 @@ def _mux_and_verify(
         "audio_packet_digest_equal": audio_equal,
         "audio_packet_count": source_audio_packets,
         "audio_packet_sha256": source_audio_hash.hexdigest(),
-        "outside_mask_max_abs_diff": max_outside_diff,
+        "outside_mask_exact_verified": preserve_exact,
+        "outside_mask_max_abs_diff": max_outside_diff if preserve_exact else None,
         "source_color_metadata": _jsonable(media_info.color_metadata),
         "output_color_metadata": _jsonable(output_color),
         "color_matrix_adapted_for_rgb": media_info.color_metadata.get("colorspace") not in (None, 0),
