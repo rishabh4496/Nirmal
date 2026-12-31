@@ -426,6 +426,7 @@ class MultiSpecialistOrchestrator:
                     normalized_regions, enabled=self.config.restore_general_enabled
                 )
             used_unified_ltx = False
+            ltx_frame_indices: set[int] = set()
             ltx_windows: list[dict[str, Any]] = []
             ltx_active_frames = sum(1 for item in ltx_regions if item.regions)
             if self.config.unified_ltx_subject and ltx_active_frames > 0:
@@ -464,6 +465,9 @@ class MultiSpecialistOrchestrator:
                         )
                     else:
                         current_path = next_path
+                        ltx_frame_indices.update(
+                            item.frame_index for item in ltx_regions if item.regions
+                        )
                         used_unified_ltx = self.config.performance_mode == "cinema"
                         elapsed = time.perf_counter() - started
                         stages.append(self._stage_metrics("unified_ltx_subject", elapsed, frames_done))
@@ -576,7 +580,7 @@ class MultiSpecialistOrchestrator:
             shape=(frame_count, media_info.height, media_info.width, 3),
         )
         try:
-            if self.config.preserve_outside_mask_exact and not used_unified_ltx:
+            if self.config.preserve_outside_mask_exact:
                 protected_path = temp_dir / "protected.rgb"
                 protected = np.memmap(
                     protected_path, mode="w+", dtype=np.uint8,
@@ -585,7 +589,19 @@ class MultiSpecialistOrchestrator:
                 try:
                     for frame_index, item in enumerate(normalized_regions):
                         _check_cancel(cancel_check, "exact_pixel_protection")
-                        active_mask = union_mask_for_frame(media_info.width, media_info.height, item)
+                        if frame_index in ltx_frame_indices:
+                            active_mask = _effective_union_mask_for_frame(
+                                np=np,
+                                width=media_info.width,
+                                height=media_info.height,
+                                frame_regions=item,
+                                expand_px=12,
+                                feather_px=self.config.ltx_feather_px,
+                            )
+                        else:
+                            active_mask = union_mask_for_frame(
+                                media_info.width, media_info.height, item
+                            )
                         result = np.asarray(final_map[frame_index]).copy()
                         result[~active_mask] = original[frame_index][~active_mask]
                         protected[frame_index] = result
@@ -617,7 +633,7 @@ class MultiSpecialistOrchestrator:
                 frame_regions=normalized_regions,
                 expected_pts=original_pts,
                 preserve_exact=self.config.preserve_outside_mask_exact and self.config.output_encoding == "lossless_rgb",
-                ltx_effective_mask=used_unified_ltx,
+                ltx_frame_indices=ltx_frame_indices,
                 ltx_feather_px=self.config.ltx_feather_px,
                 output_encoding=self.config.output_encoding,
                 cancel_check=cancel_check,
@@ -677,6 +693,7 @@ class MultiSpecialistOrchestrator:
                 effective_mask_expand_px=12 + self.config.ltx_feather_px,
                 ltx_feather_px=self.config.ltx_feather_px,
                 ltx_windows=ltx_windows,
+                ltx_frame_indices=ltx_frame_indices,
                 performance_mode=self.config.performance_mode,
             )
             sidecar.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -2197,7 +2214,7 @@ def _mux_and_verify(
     frame_regions: Sequence[FrameRegions],
     expected_pts: Sequence[Fraction | None],
     preserve_exact: bool,
-    ltx_effective_mask: bool = False,
+    ltx_frame_indices: set[int],
     ltx_feather_px: int = 24,
     output_encoding: Literal["lossless_rgb", "playable_h264"] = "lossless_rgb",
     cancel_check: Callable[[], bool] | None,
@@ -2314,7 +2331,7 @@ def _mux_and_verify(
                 output_pts.append(Fraction(int(frame.pts) * time_base) if frame.pts is not None and time_base else None)
                 if preserve_exact:
                     rendered = frame.to_ndarray(format="rgb24")
-                    if ltx_effective_mask:
+                    if decoded_output in ltx_frame_indices:
                         active = _effective_union_mask_for_frame(
                             np=np,
                             width=media_info.width,
@@ -2420,6 +2437,7 @@ def _sidecar_payload(
     effective_mask_expand_px: int = 36,
     ltx_feather_px: int = 24,
     ltx_windows: Sequence[Mapping[str, Any]] = (),
+    ltx_frame_indices: set[int] | frozenset[int] = frozenset(),
     performance_mode: str = "cinema",
 ) -> dict[str, Any]:
     frames = []
@@ -2432,7 +2450,7 @@ def _sidecar_payload(
         "prior_demosaic_rescue": ("body_mosaic", "mosaic"),
     }
     for item in regions:
-        if ltx_windows:
+        if item.frame_index in ltx_frame_indices:
             frame_mask = _effective_union_mask_for_frame(
                 np=np,
                 width=width,

@@ -540,13 +540,10 @@ def _resolve_resident_blocks(
     free_gb = max(0.0, min(total_gb, float(free_bytes) / float(1024**3)))
     if total_gb <= 8.0:
         return 0
+    max_safe = max(0, min(48, int((min(total_gb, free_gb) - 9.0) / 0.27)))
     if explicit is not None:
-        return max(0, min(48, int(explicit)))
-    # A visibly occupied device belongs to another workload; don't count the
-    # small allowance used when the device is otherwise idle.
-    occupied_gb = total_gb - free_gb
-    budget_gb = min(total_gb, free_gb if occupied_gb > 0.5 else free_gb + 0.5)
-    return max(0, min(48, int((budget_gb - 9.0) / 0.27)))
+        return max(0, min(max_safe, int(explicit)))
+    return max_safe
 
 
 def _apply_low_vram_cap(torch: Any, device_index: int, total_gb: float) -> float | None:
@@ -671,7 +668,11 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
                     free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
                     total_vram_gb = total_bytes / float(1024**3)
                     free_vram_gb = free_bytes / float(1024**3)
-                    if daemon_state is not None and daemon_state.get("restorer") is not None:
+                    if (
+                        daemon_state is not None
+                        and daemon_state.get("restorer") is not None
+                        and resident_blocks is None
+                    ):
                         resident_blocks = daemon_state.get("resolved_resident_blocks", resident_blocks)
                     else:
                         resident_blocks = _resolve_resident_blocks(
@@ -679,8 +680,9 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
                             free_bytes=free_bytes,
                             explicit=resident_blocks,
                         )
-                    if total_vram_gb <= 8.0:
+                    if total_vram_gb <= 8.0 or free_vram_gb <= 8.0:
                         low_memory = True
+                    if total_vram_gb <= 8.0:
                         if daemon_state is None or daemon_state.get("restorer") is None:
                             cap_gb = _apply_low_vram_cap(torch, device_index, total_vram_gb)
                             if cap_gb is not None:
@@ -695,8 +697,10 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
                 raise
             except Exception as exc:
                 # If free VRAM cannot be measured, prefer no resident blocks.
+                low_memory = True
                 resident_blocks = 0
                 runtime["resolved_resident_blocks"] = 0
+                runtime["resolved_low_memory"] = True
                 runtime["resident_blocks_resolution_error"] = type(exc).__name__
 
         load_signature = (
@@ -861,35 +865,46 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
 
 
 def _run_daemon() -> int:
+    proto_fd = os.dup(1)
+    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
     state: dict[str, Any] = {}
+    shutdown_received = False
+
+    def emit(payload: dict[str, Any]) -> None:
+        proto_out.write(json.dumps(payload) + "\n")
+        proto_out.flush()
+
     try:
-        for line in sys.stdin:
-            if len(line.encode("utf-8", errors="ignore")) > 16 * 1024:
-                sys.stdout.write(json.dumps({"ok": False, "error": "command_too_large"}) + "\n")
-                sys.stdout.flush()
+        while True:
+            line = sys.stdin.readline(16 * 1024 + 1)
+            if not line:
+                break
+            if len(line) > 16 * 1024:
+                while line and not line.endswith("\n"):
+                    line = sys.stdin.readline(16 * 1024 + 1)
+                emit({"ok": False, "error": "command_too_large"})
                 continue
             try:
                 command = json.loads(line)
             except json.JSONDecodeError:
-                sys.stdout.write(json.dumps({"ok": False, "error": "invalid_json"}) + "\n")
-                sys.stdout.flush()
+                emit({"ok": False, "error": "invalid_json"})
                 continue
             if not isinstance(command, dict):
-                sys.stdout.write(json.dumps({"ok": False, "error": "invalid_command"}) + "\n")
-                sys.stdout.flush()
+                emit({"ok": False, "error": "invalid_command"})
                 continue
             operation = command.get("op")
             if operation == "shutdown":
+                shutdown_received = True
                 break
             request_path = command.get("request_path")
             if operation != "restore" or not isinstance(request_path, str) or not request_path:
-                sys.stdout.write(json.dumps({"ok": False, "error": "invalid_command"}) + "\n")
-                sys.stdout.flush()
+                emit({"ok": False, "error": "invalid_command"})
                 continue
             with contextlib.redirect_stdout(sys.stderr):
                 exit_code = _run_request(Path(request_path), daemon_state=state)
-            sys.stdout.write(json.dumps({"op": "restore", "ok": True, "exit_code": exit_code}) + "\n")
-            sys.stdout.flush()
+            emit({"op": "restore", "ok": exit_code == 0, "exit_code": exit_code})
     finally:
         state.clear()
         gc.collect()
@@ -900,8 +915,15 @@ def _run_daemon() -> int:
                 torch.cuda.empty_cache()
         except Exception:
             pass
-    sys.stdout.write(json.dumps({"op": "shutdown", "ok": True}) + "\n")
-    sys.stdout.flush()
+    if shutdown_received:
+        try:
+            emit({"op": "shutdown", "ok": True})
+        except (BrokenPipeError, OSError):
+            pass
+    try:
+        proto_out.close()
+    except (BrokenPipeError, OSError):
+        pass
     return 0
 
 

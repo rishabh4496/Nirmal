@@ -53,6 +53,7 @@ from .ltx_protocol import (
 )
 
 DEFAULT_ENTRY_SCRIPT = Path(__file__).resolve().with_name("ltx_subprocess_entry.py")
+_MAX_DAEMON_LINE_BYTES = 64 * 1024
 _UNAVAILABLE_CODES = frozenset(
     {
         LtxWorkerErrorCode.DISABLED.value,
@@ -806,6 +807,7 @@ class LtxWorkerClient:
                 return self._restore_via_daemon(
                     work_dir=work_dir,
                     request_path=request_path,
+                    result_file=request.result_file,
                     request_id=req_id,
                     expected_shape=resolved_crops_shape,
                     output_color_order=output_color_order,
@@ -984,6 +986,7 @@ class LtxWorkerClient:
         *,
         work_dir: Path,
         request_path: Path,
+        result_file: str,
         request_id: str,
         expected_shape: tuple[int, int, int, int],
         output_color_order: ColorOrder,
@@ -998,7 +1001,7 @@ class LtxWorkerClient:
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
         )
-        result_path = work_dir / "result.json"
+        result_path = work_dir / result_file
         stderr_tail = self._active_daemon.stderr_tail
         if not result_path.is_file():
             raise LtxWorkerError(
@@ -1067,9 +1070,12 @@ class _LinePipeReader:
     def _run(self, stream: Any) -> None:
         try:
             while True:
-                line = stream.readline()
+                line = stream.readline(_MAX_DAEMON_LINE_BYTES + 1)
                 if not line:
                     self._lines.put(None)
+                    return
+                if len(line) > _MAX_DAEMON_LINE_BYTES:
+                    self._lines.put(line[: _MAX_DAEMON_LINE_BYTES - 1] + b"\x00")
                     return
                 self._lines.put(line)
         except (OSError, ValueError):
@@ -1237,32 +1243,51 @@ class LtxWorkerDaemon:
                 try:
                     response = json.loads(line.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    stderr_tail = self.stderr_tail
+                    stdout_line = line[:4096].decode("utf-8", errors="replace")
                     self._discard_process()
                     raise LtxWorkerError(
                         "LTX daemon returned an invalid JSON line",
                         code=LtxWorkerErrorCode.PROTOCOL_ERROR,
-                        details={"request_id": request_id},
+                        details={
+                            "request_id": request_id,
+                            "stdout_line": stdout_line,
+                            "stderr_tail": stderr_tail,
+                        },
                     ) from exc
                 if not isinstance(response, dict) or response.get("op") != "restore":
+                    stderr_tail = self.stderr_tail
+                    stdout_line = line[:4096].decode("utf-8", errors="replace")
                     self._discard_process()
                     raise LtxWorkerError(
                         "LTX daemon returned an invalid response envelope",
                         code=LtxWorkerErrorCode.PROTOCOL_ERROR,
-                        details={"request_id": request_id},
+                        details={
+                            "request_id": request_id,
+                            "stdout_line": stdout_line,
+                            "stderr_tail": stderr_tail,
+                        },
                     )
                 try:
                     return int(response["exit_code"])
                 except (KeyError, TypeError, ValueError) as exc:
+                    stderr_tail = self.stderr_tail
+                    stdout_line = line[:4096].decode("utf-8", errors="replace")
                     self._discard_process()
                     raise LtxWorkerError(
                         "LTX daemon response is missing a worker exit code",
                         code=LtxWorkerErrorCode.PROTOCOL_ERROR,
-                        details={"request_id": request_id},
+                        details={
+                            "request_id": request_id,
+                            "stdout_line": stdout_line,
+                            "stderr_tail": stderr_tail,
+                        },
                     ) from exc
 
     def close(self) -> None:
         with self._request_lock:
             proc = self._process
+            termination_error: str | None = None
             if proc is not None and proc.poll() is None:
                 try:
                     assert proc.stdin is not None
@@ -1272,8 +1297,17 @@ class LtxWorkerDaemon:
                         self._stdout_reader.get(timeout=max(1.0, self.client.config.kill_grace_seconds + 3.0))
                     proc.wait(timeout=max(2.0, self.client.config.kill_grace_seconds + 5.0))
                 except (OSError, queue.Empty, subprocess.TimeoutExpired):
-                    _terminate_process_tree(proc, self.client.config.kill_grace_seconds)
+                    try:
+                        _terminate_process_tree(proc, self.client.config.kill_grace_seconds)
+                    except Exception as exc:
+                        termination_error = f"{type(exc).__name__}: {exc}"
             self._finish_readers()
+            if proc is not None and proc.poll() is None:
+                raise LtxWorkerError(
+                    "LTX daemon process survived termination; refusing to start another worker.",
+                    code=LtxWorkerErrorCode.CLEANUP_FAILED,
+                    details={"pid": proc.pid, "termination_error": termination_error},
+                )
             self._process = None
             if self._work_dir is not None:
                 cleanup_error = _cleanup_work_dir(self._work_dir)

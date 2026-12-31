@@ -52,13 +52,15 @@ def _is_within(path: Path, root: Path) -> bool:
 
 def validate_cache_dir(path: str | Path) -> Path:
     candidate = Path(path).expanduser().resolve(strict=False)
+    if candidate.anchor and candidate == Path(candidate.anchor):
+        raise SafePathError(f"TensorRT cache cannot use a drive root: {candidate}")
     parts = tuple(part.casefold() for part in candidate.parts)
     if any(parts[index : index + 2] == ("reference", "kukkiri") for index in range(len(parts) - 1)):
         raise SafePathError(f"TensorRT cache cannot use a reference\\kukkiri path: {candidate}")
     for root in _forbidden_roots():
         forbidden = root.expanduser().resolve(strict=False)
-        if _is_within(candidate, forbidden):
-            raise SafePathError(f"TensorRT cache cannot use a Kukkiri path: {candidate}")
+        if _is_within(candidate, forbidden) or _is_within(forbidden, candidate):
+            raise SafePathError(f"TensorRT cache cannot use or enclose a Kukkiri path: {candidate}")
     return candidate
 
 
@@ -145,7 +147,7 @@ def resolve_engine(
     if requested_trt is None or installed_trt != requested_trt:
         return EngineResolution(None, "pytorch_fp16", "TensorRT major/minor does not match the engine")
     runtime_cuda = _cuda_version()
-    if runtime_cuda and runtime_cuda != cuda_version:
+    if not runtime_cuda or runtime_cuda != cuda_version:
         return EngineResolution(None, "pytorch_fp16", "CUDA version does not match the engine")
     entry = engine_cache_dir(
         model_name=model_name,
@@ -161,6 +163,7 @@ def resolve_engine(
         artifact = entry.parent / f"{entry.name}{suffix}"
         if artifact.is_file():
             resolved = artifact.resolve(strict=True)
+            validate_cache_dir(resolved)
             if not _is_within(resolved, root):
                 raise SafePathError("TensorRT artifact symlink resolves outside the Nirmal cache root")
             return EngineResolution(resolved, "tensorrt")
@@ -170,12 +173,19 @@ def resolve_engine(
 def _matching_artifact(root: Path, model_name: str, arch: str | None, trt_minor: str | None) -> bool:
     if not arch or not trt_minor:
         return False
-    model_dir = root / model_name
+    safe_root = validate_cache_dir(root)
+    model_dir = safe_root / model_name
     if not model_dir.is_dir():
         return False
+    if not _is_within(model_dir.resolve(strict=False), safe_root):
+        raise SafePathError("TensorRT model directory resolves outside the Nirmal cache root")
     marker = f"-{arch.casefold()}-trt{trt_minor}-"
     for entry in model_dir.iterdir():
         if marker in entry.stem.casefold() and entry.is_file() and entry.suffix.casefold() in {".engine", ".ep"}:
+            resolved = entry.resolve(strict=True)
+            validate_cache_dir(resolved)
+            if not _is_within(resolved, safe_root):
+                raise SafePathError("TensorRT artifact symlink resolves outside the Nirmal cache root")
             return True
     return False
 

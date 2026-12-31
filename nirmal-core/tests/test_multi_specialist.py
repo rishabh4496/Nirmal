@@ -18,6 +18,7 @@ from nirmal.restore.multi_specialist import (  # noqa: E402
     MultiSpecialistOrchestrator,
     RegionPlan,
     _clamped_aligned_dims,
+    _effective_union_mask_for_frame,
     _effective_expanded_box,
     _partition_tier_regions,
     _select_ltx_seam_cut,
@@ -578,6 +579,42 @@ def test_unified_ltx_subject_windows_respect_hard_cuts_lead_and_playable_h264(tm
     norm = normalize_regions(proof["regions"])
     assert norm["face_mosaic"]["kind"] == "mosaic"
     assert norm["torso_blur"]["kind"] == "blur"
+
+
+def test_balanced_ltx_preserves_feather_halo_and_sidecar_mask_parity(tmp_path: Path) -> None:
+    source = tmp_path / "balanced-ltx-source.mp4"
+    _make_clip(source, frame_count=2)
+    originals, _ = _decode_rgb(source)
+    plans = _plans(
+        2,
+        {0: (RegionPlan("face_mosaic", (20, 14, 40, 30), feather_px=4),)},
+    )
+    client = _FakeUnifiedLtxClient(colors=(220,))
+    output = tmp_path / "balanced-ltx-output.mp4"
+    config = MultiSpecialistConfig(performance_mode="balanced", ltx_feather_px=4)
+
+    report = MultiSpecialistOrchestrator(
+        config,
+        body_restorer=client,
+        memory_cleanup_hook=lambda: None,
+    ).run(source, output, regions=plans)
+
+    rendered, _ = _decode_rgb(output)
+    expected_mask = _effective_union_mask_for_frame(
+        np=np,
+        width=64,
+        height=48,
+        frame_regions=plans[0],
+        expand_px=12,
+        feather_px=4,
+    )
+    proof = json.loads(Path(report.sidecar_path or "").read_text(encoding="utf-8"))
+    frame_proof = next(frame for frame in proof["frames"] if frame["frame_index"] == 0)
+
+    # x=5 is inside the LTX feather halo and outside the raw face ROI.
+    assert not np.array_equal(rendered[0][22, 5], originals[0][22, 5])
+    assert np.array_equal(rendered[0][~expected_mask], originals[0][~expected_mask])
+    assert frame_proof["mosaic_mask_sha256"] == hashlib.sha256(expected_mask.tobytes()).hexdigest()
 
 
 def test_unified_ltx_single_owner_cut_has_no_blended_overlap_frames(tmp_path: Path) -> None:
