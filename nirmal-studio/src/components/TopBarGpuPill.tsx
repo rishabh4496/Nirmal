@@ -111,16 +111,17 @@ export function formatGpuGigabytes(bytes: number | null): string {
 
 export function getRuntimeReadinessBadge(capabilities: Record<string, unknown> | null | undefined): string | null {
   if (!capabilities) return null
-  if (Array.isArray(capabilities.performance_modes) && capabilities.performance_modes.includes('turbo_trt')) {
+  const performanceModes = capabilities.performance_modes
+  if (Array.isArray(performanceModes) && performanceModes.includes('turbo_trt')) {
+    return 'TRT Ready'
+  }
+  if (isRecord(performanceModes)
+    && isRecord(performanceModes.turbo_trt)
+    && performanceModes.turbo_trt.ready === true) {
     return 'TRT Ready'
   }
   const onnxCudaEp = capabilities.onnx_cuda_ep
-  if (onnxCudaEp === true || (isRecord(onnxCudaEp) && (
-    onnxCudaEp.available === true
-    || onnxCudaEp.ready === true
-    || onnxCudaEp.provider === 'CUDAExecutionProvider'
-    || (Array.isArray(onnxCudaEp.providers) && onnxCudaEp.providers.includes('CUDAExecutionProvider'))
-  ))) return 'CUDA EP'
+  if (isRecord(onnxCudaEp) && onnxCudaEp.available === true) return 'CUDA EP'
   if (isRecord(capabilities.gpu_probe)) {
     if (capabilities.gpu_probe.available === true) return 'CUDA'
     if (capabilities.gpu_probe.available === false) return 'CPU'

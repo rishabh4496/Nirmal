@@ -586,7 +586,11 @@ export interface CapabilitiesV2Response {
   }
   /** Optional explicit subtitle runtime signal from newer API v2 servers. */
   subtitle_ready?: boolean
-  performance_modes?: PerformanceMode[]
+  performance_modes?: PerformanceMode[] | Partial<Record<PerformanceMode, {
+    ready: boolean
+    available?: boolean
+    reason_code?: string | null
+  }>>
   onnx_cuda_ep?: unknown
   face_enhancement?: unknown
   face_identity_lock?: unknown
@@ -1447,13 +1451,45 @@ export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Res
   if (payload.subtitle_ready !== undefined && typeof payload.subtitle_ready !== 'boolean') {
     throw new Error('capabilities.subtitle_ready must be a boolean when provided.')
   }
-  let performanceModes: PerformanceMode[] | undefined
+  let performanceModes: CapabilitiesV2Response['performance_modes']
   if (payload.performance_modes !== undefined) {
-    if (!Array.isArray(payload.performance_modes)
-      || payload.performance_modes.some((mode) => !PERFORMANCE_MODES.includes(mode as PerformanceMode))) {
-      throw new Error('capabilities.performance_modes must contain only supported performance modes.')
+    if (Array.isArray(payload.performance_modes)) {
+      if (payload.performance_modes.some((mode) => !PERFORMANCE_MODES.includes(mode as PerformanceMode))) {
+        throw new Error('capabilities.performance_modes must contain only supported performance modes.')
+      }
+      performanceModes = [...payload.performance_modes] as PerformanceMode[]
+    } else if (isRecord(payload.performance_modes)) {
+      const parsed: Partial<Record<PerformanceMode, {
+        ready: boolean
+        available?: boolean
+        reason_code?: string | null
+      }>> = {}
+      for (const [mode, readiness] of Object.entries(payload.performance_modes)) {
+        const field = `capabilities.performance_modes.${mode}`
+        if (!PERFORMANCE_MODES.includes(mode as PerformanceMode)) {
+          throw new Error(`${field} uses an unsupported performance mode.`)
+        }
+        if (!isRecord(readiness) || typeof readiness.ready !== 'boolean') {
+          throw new Error(`${field}.ready must be a boolean.`)
+        }
+        if (readiness.available !== undefined && typeof readiness.available !== 'boolean') {
+          throw new Error(`${field}.available must be a boolean when provided.`)
+        }
+        if (readiness.reason_code !== undefined
+          && readiness.reason_code !== null
+          && typeof readiness.reason_code !== 'string') {
+          throw new Error(`${field}.reason_code must be a string or null.`)
+        }
+        parsed[mode as PerformanceMode] = {
+          ready: readiness.ready,
+          ...(readiness.available === undefined ? {} : { available: readiness.available }),
+          ...(readiness.reason_code === undefined ? {} : { reason_code: readiness.reason_code as string | null }),
+        }
+      }
+      performanceModes = parsed
+    } else {
+      throw new Error('capabilities.performance_modes must be a supported mode array or readiness object.')
     }
-    performanceModes = [...payload.performance_modes] as PerformanceMode[]
   }
   if (!isRecord(payload.host) || !isNonEmptyString(payload.host.platform) || !isNonEmptyString(payload.host.python)) {
     throw new Error('capabilities.host must include platform and python strings.')

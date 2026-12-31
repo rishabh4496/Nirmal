@@ -361,6 +361,9 @@ export function applyProfileToDraft(profile: StudioProfile, draft: StudioDraftSn
       rescue_mode: profile.rescueMode,
       sensitivity: profile.sensitivity,
       quantization: profile.quantization,
+      face_identity_lock_enabled: false,
+      allow_non_commercial_identity_models: false,
+      reference_face_path: null,
     },
     subtitleWorkflow: {
       ...draft.subtitleWorkflow,

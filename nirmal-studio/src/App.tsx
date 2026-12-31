@@ -73,6 +73,11 @@ import { MaterialRippleButton } from './components/MaterialRippleButton'
 import { ModelHubPanel } from './components/ModelHubPanel'
 import { MosaicSpanTrack } from './components/MosaicSpanTrack'
 import { ProStudioWorkspace } from './components/ProStudioWorkspace'
+import {
+  getRestorationBlockers,
+  type IdentityAnchorMode,
+  type RestorationSpecialistsValue,
+} from './components/RestorationSpecialistsPanel'
 import { RuntimeSetupCard } from './components/RuntimeSetupCard'
 import { IconBolt, IconMoon, IconSun, IconUpload } from './components/StudioIcons'
 import { TopBarGpuPill } from './components/TopBarGpuPill'
@@ -130,6 +135,22 @@ export function resolveNextTabId(current: StudioTabId, key: string): StudioTabId
   if (key === 'Home') return STUDIO_TABS[0]!.id
   if (key === 'End') return STUDIO_TABS[STUDIO_TABS.length - 1]!.id
   return null
+}
+
+const RESTORATION_MODES: ReadonlySet<UpscaleMode> = new Set([
+  'restore_only',
+  'restore_then_upscale',
+  'restore_only_and_subtitle',
+  'restore_then_upscale_and_subtitle',
+])
+
+export function getRestorationBlockerForMode(
+  mode: UpscaleMode,
+  value: RestorationSpecialistsValue,
+  ltxAcknowledged = false,
+): string | null {
+  if (!RESTORATION_MODES.has(mode)) return null
+  return getRestorationBlockers(value, ltxAcknowledged)[0]?.message ?? null
 }
 
 function StudioTabIcon({ id }: { id: StudioTabId }) {
@@ -270,6 +291,7 @@ export default function App({
     ...DEFAULT_RESTORATION_SETTINGS_V2,
   }))
   const [performanceMode, setPerformanceMode] = useState<PerformanceMode>('balanced')
+  const [identityAnchorMode, setIdentityAnchorMode] = useState<IdentityAnchorMode>('auto_closeups')
   const [subtitleWorkflow, setSubtitleWorkflow] = useState<SubtitleWorkflowSettings>(createDefaultSubtitleWorkflowSettings)
   const [outputSettings, setOutputSettings] = useState<OutputSettings>(createDefaultOutputSettings)
   const [convertEnabled, setConvertEnabled] = useState(false)
@@ -747,6 +769,8 @@ export default function App({
     setUpscaleMode(next.mode)
     setUpscaleSettings(next.upscaleSettings)
     setRestorationSettings(next.restorationSettings)
+    setPerformanceMode(profile.restorationModelId === 'kiyo-ltx-v1.2' ? 'cinema' : 'balanced')
+    setIdentityAnchorMode('auto_closeups')
     setSubtitleWorkflow(next.subtitleWorkflow)
     setOutputSettings(next.outputSettings)
     const enableConvert = Boolean(profile.stages.convert || next.mode === 'convert_only' || next.mode === 'convert_and_subtitle')
@@ -839,8 +863,28 @@ export default function App({
     setUpscaleIntakeMessage(result.message ?? 'The output folder picker is unavailable.')
   }
 
+  const restorationSpecialistsValue: RestorationSpecialistsValue = {
+    performance_mode: performanceMode,
+    restore_general_enabled: restorationSettings.restore_general_enabled ?? true,
+    face_enhancement_enabled: restorationSettings.face_enhancement_enabled ?? false,
+    face_backend: restorationSettings.face_backend ?? 'gfpgan',
+    face_identity_lock_enabled: restorationSettings.face_identity_lock_enabled ?? false,
+    allow_non_commercial_identity_models: restorationSettings.allow_non_commercial_identity_models ?? false,
+    identity_anchor_mode: identityAnchorMode,
+    reference_face_path: restorationSettings.reference_face_path ?? null,
+  }
+  const restorationBlocker = getRestorationBlockerForMode(
+    upscaleMode,
+    restorationSpecialistsValue,
+    restorationSettings.non_commercial_accepted ?? false,
+  )
+
   async function submitUpscale(kind: 'batch' | 'single') {
     if (upscaleSubmittingRef.current) return
+    if (restorationBlocker) {
+      setUpscaleIntakeMessage(restorationBlocker)
+      return
+    }
     if (!apiV2Client || !apiV2Readiness.ready) {
       setUpscaleIntakeMessage(apiV2Readiness.summary)
       return
@@ -1075,9 +1119,12 @@ export default function App({
     if (draftSources.length === 0) return 'Upload or drop at least one video file to start.'
     const blocked = upscalePreflightChecks.find((check) => check.status === 'blocked')
     if (blocked) return `${blocked.label}: ${blocked.detail}`
-    return null
-  }, [apiV2Readiness.ready, apiV2Readiness.summary, draftSources.length, upscalePreflightChecks])
-  const canSubmitFromWorkflow = apiV2Readiness.ready && draftSources.length > 0 && !upscalePreflightChecks.some((check) => check.status === 'blocked')
+    return restorationBlocker
+  }, [apiV2Readiness.ready, apiV2Readiness.summary, draftSources.length, restorationBlocker, upscalePreflightChecks])
+  const canSubmitFromWorkflow = apiV2Readiness.ready
+    && draftSources.length > 0
+    && !upscalePreflightChecks.some((check) => check.status === 'blocked')
+    && restorationBlocker === null
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -1327,6 +1374,7 @@ export default function App({
                         outputSettings={outputSettings}
                         performanceMode={performanceMode}
                         onPerformanceModeChange={setPerformanceMode}
+                        onIdentityAnchorModeChange={setIdentityAnchorMode}
                         restorationGpuReadiness={restorationGpuReadiness}
                         convertEnabled={convertEnabled || upscaleMode === 'convert_only' || upscaleMode === 'convert_and_subtitle'}
                         convertSettings={convertSettings}

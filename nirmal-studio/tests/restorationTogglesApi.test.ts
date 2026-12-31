@@ -6,6 +6,7 @@ import { createServer } from 'vite'
 import {
   BUILTIN_STUDIO_PROFILES,
   STUDIO_PROFILES_STORAGE_KEY,
+  applyProfileToDraft,
   saveCustomProfile,
 } from '../src/lib/studioProfiles.ts'
 import {
@@ -20,6 +21,11 @@ import {
   type CreateJobRequest,
   type RestorationSettingsSubset,
 } from '../src/lib/upscaleApiV2.ts'
+import {
+  createDefaultOutputSettings,
+  createDefaultSubtitleWorkflowSettings,
+  createDefaultUpscaleSettings,
+} from '../src/components/upscale/types.ts'
 
 async function withStudioServer<T>(
   fn: (server: Awaited<ReturnType<typeof createServer>>) => Promise<T>,
@@ -253,6 +259,26 @@ describe('studio profile and Model Hub specialist safety', () => {
     }
   })
 
+  it('clears identity-lock consent and reference paths when applying a profile', () => {
+    const profile = BUILTIN_STUDIO_PROFILES[0]!
+    const applied = applyProfileToDraft(profile, {
+      mode: 'restore_only',
+      upscaleSettings: createDefaultUpscaleSettings(),
+      restorationSettings: {
+        ...DEFAULT_RESTORATION_SETTINGS_V2,
+        face_identity_lock_enabled: true,
+        allow_non_commercial_identity_models: true,
+        reference_face_path: 'F:\\faces\\private.png',
+      },
+      subtitleWorkflow: createDefaultSubtitleWorkflowSettings(),
+      outputSettings: createDefaultOutputSettings(),
+    })
+
+    assert.equal(applied.restorationSettings.face_identity_lock_enabled, false)
+    assert.equal(applied.restorationSettings.allow_non_commercial_identity_models, false)
+    assert.equal(applied.restorationSettings.reference_face_path, null)
+  })
+
   it('normalizes a dynamic specialist catalog item with its pin, license, and independent states', async () => {
     await withStudioServer(async (server) => {
       const hub = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
@@ -261,7 +287,7 @@ describe('studio profile and Model Hub specialist safety', () => {
         display_name: 'Face Specialist Fixture',
         category: 'specialist',
         specialist: true,
-        artifact_sha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+        expected_artifacts: [{ sha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789' }],
         license_id: 'GPL-3.0-only',
         license_label: 'GNU GPL v3',
         installed: true,
@@ -288,6 +314,17 @@ describe('studio profile and Model Hub specialist safety', () => {
       assert.equal(gpu.getTopBarGpuLabel({
         connection: connected,
         health: ready,
+        capabilities: {
+          performance_modes: {
+            turbo_trt: { ready: true, available: true, reason_code: null },
+            balanced: { ready: true, available: true, reason_code: null },
+            cinema: { ready: false, available: false, reason_code: 'ltx_unavailable' },
+          },
+        },
+      }), 'Core ready · TRT Ready')
+      assert.equal(gpu.getTopBarGpuLabel({
+        connection: connected,
+        health: ready,
         capabilities: { performance_modes: ['turbo_trt'] },
       }), 'Core ready · TRT Ready')
       assert.equal(gpu.getTopBarGpuLabel({
@@ -308,8 +345,16 @@ describe('studio profile and Model Hub specialist safety', () => {
       assert.equal(gpu.getTopBarGpuLabel({
         connection: connected,
         health: { http_ready: true, processing_workers_ready: false },
-        capabilities: { performance_modes: ['turbo_trt'] },
+        capabilities: { performance_modes: { turbo_trt: { ready: true } } },
       }), 'Core ready · Setup needed')
+      assert.equal(gpu.getTopBarGpuLabel({
+        connection: connected,
+        health: ready,
+        capabilities: {
+          performance_modes: { turbo_trt: { ready: false } },
+          onnx_cuda_ep: { available: true },
+        },
+      }), 'Core ready · CUDA EP')
     })
   })
 })
@@ -331,16 +376,103 @@ describe('capabilities optional specialist fields', () => {
     assert.equal(legacy.performance_modes, undefined)
     assert.equal(legacy.onnx_cuda_ep, undefined)
 
-    const extended = parseCapabilitiesV2Response({
+    const legacyModes = parseCapabilitiesV2Response({
       ...legacyPayload,
       performance_modes: ['turbo_trt', 'balanced', 'cinema'],
+    })
+    assert.deepEqual(legacyModes.performance_modes, ['turbo_trt', 'balanced', 'cinema'])
+
+    const extended = parseCapabilitiesV2Response({
+      ...legacyPayload,
+      performance_modes: {
+        turbo_trt: { ready: true, available: true, reason_code: null },
+        balanced: { ready: true, available: true, reason_code: null },
+        cinema: { ready: false, available: false, reason_code: 'ltx_unavailable' },
+      },
       onnx_cuda_ep: { available: true, provider: 'CUDAExecutionProvider' },
       face_enhancement: { available: true, backends: ['codeformer', 'gfpgan'] },
       face_identity_lock: { available: false, license_id: 'GPL-3.0' },
     })
-    assert.deepEqual(extended.performance_modes, ['turbo_trt', 'balanced', 'cinema'])
+    assert.deepEqual(extended.performance_modes, {
+      turbo_trt: { ready: true, available: true, reason_code: null },
+      balanced: { ready: true, available: true, reason_code: null },
+      cinema: { ready: false, available: false, reason_code: 'ltx_unavailable' },
+    })
     assert.deepEqual(extended.onnx_cuda_ep, { available: true, provider: 'CUDAExecutionProvider' })
     assert.deepEqual(extended.face_enhancement, { available: true, backends: ['codeformer', 'gfpgan'] })
     assert.deepEqual(extended.face_identity_lock, { available: false, license_id: 'GPL-3.0' })
+    assert.throws(() => parseCapabilitiesV2Response({
+      ...legacyPayload,
+      performance_modes: { unknown_mode: { ready: true } },
+    }), /performance_modes/)
+  })
+
+  it('keeps restoration blockers active for every restoration mode in App submission flows', async () => {
+    await withStudioServer(async (server) => {
+      const app = await server.ssrLoadModule('/src/App.tsx')
+      const panel = await server.ssrLoadModule('/src/components/RestorationSpecialistsPanel.tsx')
+      const identityValue = {
+        ...panel.DEFAULT_RESTORATION_SPECIALISTS,
+        face_identity_lock_enabled: true,
+      }
+      const restorationModes = [
+        'restore_only',
+        'restore_then_upscale',
+        'restore_only_and_subtitle',
+        'restore_then_upscale_and_subtitle',
+      ]
+      for (const mode of restorationModes) {
+        assert.match(app.getRestorationBlockerForMode(mode, identityValue, false), /non-commercial opt-in/)
+      }
+      assert.equal(app.getRestorationBlockerForMode('upscale_only', identityValue, false), null)
+      assert.match(app.getRestorationBlockerForMode('restore_only', {
+        ...panel.DEFAULT_RESTORATION_SPECIALISTS,
+        face_identity_lock_enabled: true,
+        allow_non_commercial_identity_models: true,
+        identity_anchor_mode: 'custom_reference',
+      }, false), /Select a reference face photo/)
+      assert.match(app.getRestorationBlockerForMode('restore_only', {
+        ...panel.DEFAULT_RESTORATION_SPECIALISTS,
+        performance_mode: 'cinema',
+      }, false), /Acknowledge LTX/)
+      assert.equal(app.getRestorationBlockerForMode('restore_only', {
+        ...panel.DEFAULT_RESTORATION_SPECIALISTS,
+        performance_mode: 'cinema',
+      }, true), null)
+    })
+  })
+
+  it('keeps custom reference photos native-path-only', async () => {
+    await withStudioServer(async (server) => {
+      const workspace = await server.ssrLoadModule('/src/components/ProStudioWorkspace.tsx')
+      const browserFile = new File(['image'], 'portrait.png', { type: 'image/png' })
+      assert.equal(workspace.getNativeReferenceFacePath(browserFile), null)
+      Object.defineProperty(browserFile, 'path', { value: 'F:\\faces\\portrait.png' })
+      assert.equal(workspace.getNativeReferenceFacePath(browserFile), 'F:\\faces\\portrait.png')
+    })
+  })
+
+  it('keeps both restoration roving tab stops reachable for unknown saved values', async () => {
+    await withStudioServer(async (server) => {
+      const panel = await server.ssrLoadModule('/src/components/RestorationSpecialistsPanel.tsx')
+      const html = renderToStaticMarkup(createElement(panel.RestorationSpecialistsPanel, {
+        value: {
+          ...panel.DEFAULT_RESTORATION_SPECIALISTS,
+          performance_mode: 'unknown-mode',
+          identity_anchor_mode: 'unknown-anchor',
+          face_identity_lock_enabled: true,
+          allow_non_commercial_identity_models: true,
+        },
+        onChange: () => undefined,
+      }))
+      const radioButtons = [...html.matchAll(/<button\b[^>]*class="nrm-restoration-radio"[^>]*>/g)]
+        .map((match) => match[0])
+      assert.equal(radioButtons.length, 5)
+      assert.match(radioButtons[0]!, /tabindex="0"/)
+      assert.match(radioButtons[1]!, /tabindex="-1"/)
+      assert.match(radioButtons[2]!, /tabindex="-1"/)
+      assert.match(radioButtons[3]!, /tabindex="0"/)
+      assert.match(radioButtons[4]!, /tabindex="-1"/)
+    })
   })
 })

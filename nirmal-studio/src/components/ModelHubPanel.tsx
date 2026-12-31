@@ -31,6 +31,7 @@ export interface RawHubModelItem {
   sha256_badge?: string | null
   sha256?: string | null
   artifact_sha256?: string | null
+  expected_artifacts?: Array<{ sha256?: string | null }> | null
   specialist?: boolean | null
   local_path?: string | null
   download_supported?: boolean | null
@@ -229,7 +230,7 @@ export function normalizeHubItem(
         (typeof incoming.size_bytes === 'number' && incoming.size_bytes > 0
           ? formatByteSize(incoming.size_bytes)
         : 'Size not reported')
-  const artifactSha256 = incoming.artifact_sha256 ?? incoming.sha256
+  const artifactSha256 = incoming.artifact_sha256 ?? incoming.sha256 ?? incoming.expected_artifacts?.[0]?.sha256
   const sha256Badge =
     typeof incoming.sha256_badge === 'string' && incoming.sha256_badge.trim()
       ? incoming.sha256_badge

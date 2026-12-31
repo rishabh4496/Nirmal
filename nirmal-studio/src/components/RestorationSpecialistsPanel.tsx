@@ -333,6 +333,12 @@ export function RestorationSpecialistsPanel({
   const activeAnchor =
     IDENTITY_ANCHOR_OPTIONS.find((option) => option.value === value.identity_anchor_mode)
     ?? IDENTITY_ANCHOR_OPTIONS[0]!
+  const activePerformanceIndex = PERFORMANCE_MODE_OPTIONS.findIndex(
+    (option) => option.value === value.performance_mode,
+  )
+  const activeAnchorIndex = IDENTITY_ANCHOR_OPTIONS.findIndex(
+    (option) => option.value === value.identity_anchor_mode,
+  )
   const hasRefPath = hasNonEmptyPath(value.reference_face_path)
   const hasPreviewUrl = hasNonEmptyPath(value.reference_face_preview_url)
   const refFileName = hasRefPath ? extractFileName(value.reference_face_path!) : null
@@ -398,7 +404,7 @@ export function RestorationSpecialistsPanel({
           aria-describedby={ids.modeHint}
           className="nrm-restoration-radiogroup"
         >
-          {PERFORMANCE_MODE_OPTIONS.map((option) => {
+          {PERFORMANCE_MODE_OPTIONS.map((option, index) => {
             const active = value.performance_mode === option.value
             return (
               <button
@@ -408,7 +414,7 @@ export function RestorationSpecialistsPanel({
                 }}
                 type="button"
                 aria-pressed={active}
-                tabIndex={active ? 0 : -1}
+                tabIndex={active || (activePerformanceIndex < 0 && index === 0) ? 0 : -1}
                 disabled={disabled}
                 className="nrm-restoration-radio"
                 onClick={() => patch({ performance_mode: option.value })}
@@ -573,7 +579,7 @@ export function RestorationSpecialistsPanel({
                   aria-describedby={ids.anchorHint}
                   className="nrm-restoration-anchor-group"
                 >
-                  {IDENTITY_ANCHOR_OPTIONS.map((option) => {
+                  {IDENTITY_ANCHOR_OPTIONS.map((option, index) => {
                     const active = value.identity_anchor_mode === option.value
                     return (
                       <button
@@ -583,7 +589,7 @@ export function RestorationSpecialistsPanel({
                         }}
                         type="button"
                         aria-pressed={active}
-                        tabIndex={active ? 0 : -1}
+                        tabIndex={active || (activeAnchorIndex < 0 && index === 0) ? 0 : -1}
                         disabled={disabled}
                         className="nrm-restoration-radio"
                         onClick={() => patch({ identity_anchor_mode: option.value })}

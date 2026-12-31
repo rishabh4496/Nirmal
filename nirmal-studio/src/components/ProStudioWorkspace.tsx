@@ -84,6 +84,11 @@ const VIEW_MODES: readonly { id: ViewMode; label: string }[] = [
 ]
 const VIDEO_ACCEPT = 'video/*,.mkv,.mp4,.mov,.avi,.ts,.m2ts,.mts,.webm,.wmv,.flv,.m4v'
 
+export function getNativeReferenceFacePath(file: File): string | null {
+  const path = (file as File & { path?: unknown }).path
+  return typeof path === 'string' && path.trim().length > 0 ? path : null
+}
+
 export interface ProStudioWorkspaceProps {
   sources: DraftSourceItem[]
   mode: UpscaleMode
@@ -93,6 +98,7 @@ export interface ProStudioWorkspaceProps {
   outputSettings: OutputSettings
   performanceMode?: PerformanceMode
   onPerformanceModeChange?: (mode: PerformanceMode) => void
+  onIdentityAnchorModeChange?: (mode: IdentityAnchorMode) => void
   restorationGpuReadiness?: RestorationGpuReadiness | null
   onPickReferenceFace?: () => void
   convertEnabled?: boolean
@@ -256,6 +262,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     outputSettings,
     performanceMode: performanceModeProp,
     onPerformanceModeChange,
+    onIdentityAnchorModeChange,
     restorationGpuReadiness = null,
     onPickReferenceFace,
     convertEnabled: convertEnabledProp,
@@ -320,6 +327,25 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   )
   const [referenceFacePreviewUrl, setReferenceFacePreviewUrl] = useState<string | null>(null)
   const refFaceInputRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (referenceFacePreviewUrl?.startsWith('blob:')) URL.revokeObjectURL(referenceFacePreviewUrl)
+    }
+  }, [referenceFacePreviewUrl])
+
+  useEffect(() => {
+    if (restorationSettings.reference_face_path != null) return
+    setReferenceFacePreviewUrl(null)
+    if (!restorationSettings.face_identity_lock_enabled) {
+      setIdentityAnchorMode('auto_closeups')
+      onIdentityAnchorModeChange?.('auto_closeups')
+    }
+  }, [
+    onIdentityAnchorModeChange,
+    restorationSettings.face_identity_lock_enabled,
+    restorationSettings.reference_face_path,
+  ])
 
   useEffect(() => {
     onAddPathsRef.current = onAddPaths
@@ -721,6 +747,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
 
   const handleRestorationSpecialistsChange = (next: RestorationSpecialistsValue) => {
     setIdentityAnchorMode(next.identity_anchor_mode)
+    onIdentityAnchorModeChange?.(next.identity_anchor_mode)
     if (next.performance_mode !== activePerformanceMode) {
       if (onPerformanceModeChange) {
         onPerformanceModeChange(next.performance_mode)
@@ -749,12 +776,19 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     const file = event.currentTarget.files?.[0]
     event.currentTarget.value = ''
     if (!file) return
-    const nativePath = (file as File & { path?: string }).path ?? file.name
-    setReferenceFacePreviewUrl((prev) => {
-      if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev)
-      return URL.createObjectURL(file)
-    })
+    const nativePath = getNativeReferenceFacePath(file)
+    if (!nativePath) {
+      setDropNotice('Reference photo selection requires a native absolute path from the Nirmal desktop shell.')
+      setReferenceFacePreviewUrl(null)
+      setIdentityAnchorMode('auto_closeups')
+      onIdentityAnchorModeChange?.('auto_closeups')
+      onRestorationSettingsChange({ ...restorationSettings, reference_face_path: null })
+      return
+    }
+    setDropNotice(null)
+    setReferenceFacePreviewUrl(URL.createObjectURL(file))
     setIdentityAnchorMode('custom_reference')
+    onIdentityAnchorModeChange?.('custom_reference')
     onRestorationSettingsChange({
       ...restorationSettings,
       reference_face_path: nativePath,
@@ -770,10 +804,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   }
 
   const clearReferenceFace = () => {
-    setReferenceFacePreviewUrl((prev) => {
-      if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev)
-      return null
-    })
+    setReferenceFacePreviewUrl(null)
     onRestorationSettingsChange({
       ...restorationSettings,
       reference_face_path: null,
