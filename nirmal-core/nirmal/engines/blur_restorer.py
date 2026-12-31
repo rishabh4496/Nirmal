@@ -24,6 +24,8 @@ class BlurRestoreConfig:
     detail_enhance_strength: float = 0.35
     tile_size: int = 384
     tile_overlap: int = 32
+    tile_batch_size: int = 4
+    heavy_blur_multiscale: bool = True
     context_margin_px: int = 32
     feather_px: int = 24
     temporal_blend_alpha: float = 0.25
@@ -46,6 +48,12 @@ class BlurRestoreConfig:
             raise ValueError("tile_size must be a positive multiple of 8")
         if self.tile_overlap < 0 or self.tile_overlap >= self.tile_size:
             raise ValueError("tile_overlap must be between 0 and tile_size - 1")
+        if not isinstance(self.tile_batch_size, int) or isinstance(self.tile_batch_size, bool):
+            raise ValueError("tile_batch_size must be a positive integer")
+        if self.tile_batch_size < 1:
+            raise ValueError("tile_batch_size must be a positive integer")
+        if type(self.heavy_blur_multiscale) is not bool:
+            raise TypeError("heavy_blur_multiscale must be bool")
         if self.context_margin_px < 0 or self.feather_px < 0:
             raise ValueError("context_margin_px and feather_px must be non-negative")
         if not math.isfinite(float(self.temporal_blend_alpha)):
@@ -132,9 +140,29 @@ def _accumulate_weighted_tile(
     weight_sum[top : top + height, left : left + width] += weights
 
 
-def _box_blur_rgb(image: np.ndarray, radius: int) -> np.ndarray:
+def _torch_box_blur_rgb_tensor(image: object, radius: int, torch: object) -> object:
+    import torch.nn.functional as functional
+
+    if radius <= 0:
+        return image
+    height, width = image.shape[-2:]
+    mode = "reflect" if height > radius and width > radius else "replicate"
+    padded = functional.pad(image, (radius, radius, radius, radius), mode=mode)
+    return functional.avg_pool2d(padded, kernel_size=radius * 2 + 1, stride=1)
+
+
+def _box_blur_rgb(image: np.ndarray, radius: int, *, device: str = "cpu") -> np.ndarray:
     if radius <= 0:
         return np.asarray(image, dtype=np.float32).copy()
+    if str(device).startswith("cuda"):
+        import torch
+
+        source = torch.from_numpy(np.ascontiguousarray(image, dtype=np.float32))
+        source = source.permute(2, 0, 1).unsqueeze(0).to(device=device)
+        if min(source.shape[-2:]) <= radius:
+            return _box_blur_rgb(image, radius, device="cpu")
+        result = _torch_box_blur_rgb_tensor(source, radius, torch)
+        return result[0].permute(1, 2, 0).to(device="cpu").numpy()
     source = np.asarray(image, dtype=np.float32)
     height, width = source.shape[:2]
     mode = "reflect" if height > 1 and width > 1 else "edge"
@@ -150,8 +178,30 @@ def _box_blur_rgb(image: np.ndarray, radius: int) -> np.ndarray:
     return sums / float(diameter * diameter)
 
 
-def _lock_smooth_color(reference: np.ndarray, restored: np.ndarray) -> np.ndarray:
+def _lock_smooth_color(
+    reference: np.ndarray,
+    restored: np.ndarray,
+    *,
+    device: str = "cpu",
+) -> np.ndarray:
     """Match broad local color and exact per-channel mean without flattening detail."""
+    if str(device).startswith("cuda"):
+        import torch
+
+        source = torch.from_numpy(np.ascontiguousarray(reference, dtype=np.float32))
+        result = torch.from_numpy(np.ascontiguousarray(restored, dtype=np.float32))
+        source = source.permute(2, 0, 1).unsqueeze(0).to(device=device)
+        result = result.permute(2, 0, 1).unsqueeze(0).to(device=device)
+        radius = max(1, min(12, min(source.shape[-2:]) // 16))
+        if min(source.shape[-2:]) <= radius:
+            return _lock_smooth_color(reference, restored, device="cpu")
+        source_low = _torch_box_blur_rgb_tensor(source, radius, torch)
+        result_low = _torch_box_blur_rgb_tensor(result, radius, torch)
+        result = result + (source_low - result_low)
+        result = result + source.mean(dim=(2, 3), keepdim=True) - result.mean(
+            dim=(2, 3), keepdim=True
+        )
+        return result[0].permute(1, 2, 0).clamp(0.0, 255.0).to(device="cpu").numpy()
     source = np.asarray(reference, dtype=np.float32)
     result = np.asarray(restored, dtype=np.float32)
     radius = max(1, min(12, min(source.shape[:2]) // 16))
@@ -164,9 +214,24 @@ def _lock_smooth_color(reference: np.ndarray, restored: np.ndarray) -> np.ndarra
     return np.clip(result, 0.0, 255.0)
 
 
-def _enhance_multiscale_detail(image: np.ndarray, strength: float) -> np.ndarray:
+def _enhance_multiscale_detail(
+    image: np.ndarray,
+    strength: float,
+    *,
+    device: str = "cpu",
+) -> np.ndarray:
     if strength <= 0.0:
         return np.asarray(image, dtype=np.float32).copy()
+    if str(device).startswith("cuda"):
+        import torch
+
+        source = torch.from_numpy(np.ascontiguousarray(image, dtype=np.float32))
+        source = source.permute(2, 0, 1).unsqueeze(0).to(device=device)
+        fine = source - _torch_box_blur_rgb_tensor(source, 1, torch)
+        broad = source - _torch_box_blur_rgb_tensor(source, 3, torch)
+        high_frequency = (0.65 * fine + 0.35 * broad).clamp(-18.0, 18.0)
+        result = (source + float(strength) * high_frequency).clamp(0.0, 255.0)
+        return result[0].permute(1, 2, 0).to(device="cpu").numpy()
     source = np.asarray(image, dtype=np.float32)
     fine = source - _box_blur_rgb(source, 1)
     broad = source - _box_blur_rgb(source, 3)
@@ -174,6 +239,196 @@ def _enhance_multiscale_detail(image: np.ndarray, strength: float) -> np.ndarray
     # Limit edge overshoot before gain so this remains a small detail lift, not a halo filter.
     high_frequency = np.clip(high_frequency, -18.0, 18.0)
     return np.clip(source + float(strength) * high_frequency, 0.0, 255.0)
+
+
+def _postprocess_restored_crop(
+    reference: np.ndarray,
+    restored: np.ndarray,
+    strength: float,
+    *,
+    device: str,
+    edge_strength: float = 0.0,
+    edge_radius: int = 1,
+    source_blend: float = 0.0,
+) -> np.ndarray:
+    """Apply color and detail stages with one host/device round trip on CUDA."""
+    if not math.isfinite(float(source_blend)) or not 0.0 <= source_blend <= 1.0:
+        raise ValueError("source_blend must be finite and between 0 and 1")
+    if not str(device).startswith("cuda"):
+        result = (
+            _edge_preserving_detail(restored, edge_strength, radius=edge_radius)
+            if edge_strength > 0.0
+            else np.asarray(restored, dtype=np.float32)
+        )
+        result = _lock_smooth_color(reference, result)
+        result = _enhance_multiscale_detail(result, strength)
+        result = _lock_smooth_color(reference, result)
+        return result * (1.0 - source_blend) + np.asarray(reference, dtype=np.float32) * source_blend
+
+    import torch
+
+    source = torch.from_numpy(np.ascontiguousarray(reference, dtype=np.float32))
+    result = torch.from_numpy(np.ascontiguousarray(restored, dtype=np.float32))
+    source = source.permute(2, 0, 1).unsqueeze(0).to(device=device)
+    result = result.permute(2, 0, 1).unsqueeze(0).to(device=device)
+    radius = max(1, min(12, min(source.shape[-2:]) // 16))
+    if min(source.shape[-2:]) <= max(radius, 3):
+        result_cpu = result[0].permute(1, 2, 0).to(device="cpu").numpy()
+        return _postprocess_restored_crop(reference, result_cpu, strength, device="cpu")
+
+    def lock_color(current: object) -> object:
+        source_low = _torch_box_blur_rgb_tensor(source, radius, torch)
+        current_low = _torch_box_blur_rgb_tensor(current, radius, torch)
+        current = current + (source_low - current_low)
+        return current + source.mean(dim=(2, 3), keepdim=True) - current.mean(
+            dim=(2, 3), keepdim=True
+        )
+
+    if edge_strength > 0.0:
+        result = _edge_preserving_detail_tensor(result, edge_strength, edge_radius, torch)
+    result = lock_color(result)
+    if strength > 0.0:
+        fine = result - _torch_box_blur_rgb_tensor(result, 1, torch)
+        broad = result - _torch_box_blur_rgb_tensor(result, 3, torch)
+        detail = (0.65 * fine + 0.35 * broad).clamp(-18.0, 18.0)
+        result = (result + float(strength) * detail).clamp(0.0, 255.0)
+    result = lock_color(result).clamp(0.0, 255.0)
+    if source_blend > 0.0:
+        result = result * (1.0 - source_blend) + source * source_blend
+    return result[0].permute(1, 2, 0).to(device="cpu").numpy()
+
+
+def _edge_preserving_detail_tensor(
+    tensor: object,
+    strength: float,
+    radius: int,
+    torch: object,
+) -> object:
+    import torch.nn.functional as functional
+
+    if strength <= 0.0:
+        return tensor
+    detail = (tensor - _torch_box_blur_rgb_tensor(tensor, radius, torch)).clamp(-12.0, 12.0)
+    candidate = tensor + float(strength) * detail
+    padded = functional.pad(tensor, (radius, radius, radius, radius), mode="replicate")
+    span = radius * 2 + 1
+    high = functional.max_pool2d(padded, kernel_size=span, stride=1)
+    low = -functional.max_pool2d(-padded, kernel_size=span, stride=1)
+    return torch.maximum(low, torch.minimum(high, candidate)).clamp(0.0, 255.0)
+
+
+def _edge_preserving_detail(
+    image: np.ndarray,
+    strength: float,
+    *,
+    device: str = "cpu",
+    radius: int = 1,
+) -> np.ndarray:
+    """Lift restrained high frequencies while staying inside each 3x3 local envelope."""
+    if radius < 1:
+        raise ValueError("edge detail radius must be positive")
+    source = np.asarray(image, dtype=np.float32)
+    if strength <= 0.0:
+        return source.copy()
+    if str(device).startswith("cuda"):
+        import torch
+
+        tensor = torch.from_numpy(np.ascontiguousarray(source))
+        tensor = tensor.permute(2, 0, 1).unsqueeze(0).to(device=device)
+        result = _edge_preserving_detail_tensor(tensor, strength, radius, torch)
+        return result[0].permute(1, 2, 0).to(device="cpu").numpy()
+
+    detail = np.clip(source - _box_blur_rgb(source, radius), -12.0, 12.0)
+    candidate = source + float(strength) * detail
+    padded = np.pad(source, ((radius, radius), (radius, radius), (0, 0)), mode="edge")
+    local_min = source.copy()
+    local_max = source.copy()
+    span = radius * 2 + 1
+    for dy in range(span):
+        for dx in range(span):
+            neighbor = padded[dy : dy + source.shape[0], dx : dx + source.shape[1]]
+            np.minimum(local_min, neighbor, out=local_min)
+            np.maximum(local_max, neighbor, out=local_max)
+    return np.clip(np.minimum(local_max, np.maximum(local_min, candidate)), 0.0, 255.0)
+
+
+def _should_use_heavy_blur_multiscale(image: np.ndarray) -> bool:
+    """Detect large crops whose interior has a severely collapsed Laplacian response."""
+    rgb = _validate_rgb_u8(image)
+    height, width = rgb.shape[:2]
+    if max(height, width) < 256 or min(height, width) < 16:
+        return False
+    gray = (
+        rgb[..., 0].astype(np.float32) * 0.299
+        + rgb[..., 1].astype(np.float32) * 0.587
+        + rgb[..., 2].astype(np.float32) * 0.114
+    )
+    margin_y = min((height - 4) // 2, max(2, int(round(height * 0.1))))
+    margin_x = min((width - 4) // 2, max(2, int(round(width * 0.1))))
+    interior = gray[margin_y : height - margin_y, margin_x : width - margin_x]
+    if min(interior.shape) < 4:
+        interior = gray
+    laplacian = (
+        -4.0 * gray[1:-1, 1:-1]
+        + gray[:-2, 1:-1]
+        + gray[2:, 1:-1]
+        + gray[1:-1, :-2]
+        + gray[1:-1, 2:]
+    )
+    center_lap_y = slice(margin_y - 1, height - margin_y - 1)
+    center_lap_x = slice(margin_x - 1, width - margin_x - 1)
+    center_laplacian = laplacian[center_lap_y, center_lap_x]
+    laplacian_rms = float(np.sqrt(np.mean(center_laplacian * center_laplacian)))
+    dynamic_range = float(np.percentile(interior, 95) - np.percentile(interior, 5))
+    if dynamic_range < 8.0:
+        return False
+    collapsed = laplacian_rms <= max(0.95, dynamic_range * 0.004)
+    border_mask = np.ones(laplacian.shape, dtype=bool)
+    border_mask[center_lap_y, center_lap_x] = False
+    border_laplacian = laplacian[border_mask]
+    border_rms = float(np.sqrt(np.mean(border_laplacian * border_laplacian)))
+    context_collapse = laplacian_rms <= 8.0 and laplacian_rms < border_rms * 0.98
+    return collapsed or context_collapse
+
+
+def _directional_gradient_anisotropy(image: np.ndarray) -> float:
+    """Return the larger-to-smaller horizontal/vertical grayscale gradient energy ratio."""
+    rgb = _validate_rgb_u8(image)
+    gray = (
+        rgb[..., 0].astype(np.float32) * 0.299
+        + rgb[..., 1].astype(np.float32) * 0.587
+        + rgb[..., 2].astype(np.float32) * 0.114
+    )
+    horizontal = float(np.mean(np.diff(gray, axis=1) ** 2)) if gray.shape[1] > 1 else 0.0
+    vertical = float(np.mean(np.diff(gray, axis=0) ** 2)) if gray.shape[0] > 1 else 0.0
+    if max(horizontal, vertical) < 0.25:
+        return 1.0
+    return max(horizontal, vertical) / max(min(horizontal, vertical), 1e-6)
+
+
+def _resize_rgb(image: np.ndarray, height: int, width: int, *, mode: str) -> np.ndarray:
+    """Resize RGB pixels without depending on an optional image-processing package."""
+    import torch
+    import torch.nn.functional as functional
+
+    source = torch.from_numpy(np.ascontiguousarray(image)).permute(2, 0, 1).unsqueeze(0)
+    source = source.to(dtype=torch.float32)
+    if mode == "area":
+        resized = functional.interpolate(source, size=(height, width), mode="area")
+    elif mode == "bilinear":
+        resized = functional.interpolate(
+            source, size=(height, width), mode="bilinear", align_corners=False
+        )
+    else:
+        raise ValueError(f"unsupported RGB resize mode: {mode!r}")
+    return (
+        resized[0]
+        .permute(1, 2, 0)
+        .clamp(0.0, 255.0)
+        .round()
+        .to(torch.uint8)
+        .numpy()
+    )
 
 
 def _axis_feather_weights(
@@ -203,6 +458,8 @@ def _composite_restored_crop(
     crop_origin: tuple[int, int],
     box: tuple[int, int, int, int],
     feather_px: int,
+    *,
+    device: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Blend a context crop back and return its full-frame mask support."""
     frame = _validate_rgb_u8(frame_rgb, "frame_rgb")
@@ -226,14 +483,74 @@ def _composite_restored_crop(
     source_crop = result[y_origin : y_origin + crop_height, x_origin : x_origin + crop_width]
     active = crop_mask > 0.0
     if np.any(active):
-        blended = (
-            source_crop.astype(np.float32) * (1.0 - crop_mask[..., None])
-            + restored.astype(np.float32) * crop_mask[..., None]
-        )
+        if str(device).startswith("cuda"):
+            import torch
+
+            source_tensor = torch.from_numpy(np.ascontiguousarray(source_crop)).to(
+                device=device, dtype=torch.float32
+            )
+            restored_tensor = torch.from_numpy(np.ascontiguousarray(restored)).to(
+                device=device, dtype=torch.float32
+            )
+            mask_tensor = torch.from_numpy(crop_mask).to(device=device).unsqueeze(-1)
+            blended_tensor = (
+                source_tensor * (1.0 - mask_tensor) + restored_tensor * mask_tensor
+            ).clamp(0.0, 255.0)
+            blended = blended_tensor.round().to(torch.uint8).to(device="cpu").numpy()
+        else:
+            blended = (
+                source_crop.astype(np.float32) * (1.0 - crop_mask[..., None])
+                + restored.astype(np.float32) * crop_mask[..., None]
+            )
         source_crop[active] = np.rint(np.clip(blended[active], 0.0, 255.0)).astype(np.uint8)
     full_mask = np.zeros((height, width), dtype=np.float32)
     full_mask[y_origin : y_origin + crop_height, x_origin : x_origin + crop_width] = crop_mask
     return result, full_mask
+
+
+def _motion_gated_temporal_blend(
+    frame: np.ndarray,
+    previous_source: np.ndarray,
+    previous_output: np.ndarray,
+    mask: np.ndarray,
+    blend_alpha: float,
+    *,
+    device: str = "cpu",
+) -> np.ndarray:
+    """Blend a prior restored frame only where source motion stays below the gate."""
+    if not str(device).startswith("cuda"):
+        motion = np.mean(
+            np.abs(frame.astype(np.float32) - previous_source.astype(np.float32)), axis=2
+        )
+        motion_gate = np.clip((32.0 - motion) / 32.0, 0.0, 1.0)
+        alpha = mask * motion_gate * blend_alpha
+        output = frame.copy()
+        active = alpha > 0.0
+        if np.any(active):
+            blended = (
+                output.astype(np.float32) * (1.0 - alpha[..., None])
+                + previous_output.astype(np.float32) * alpha[..., None]
+            )
+            output[active] = np.rint(np.clip(blended[active], 0.0, 255.0)).astype(np.uint8)
+        return output
+
+    import torch
+
+    frame_tensor = torch.from_numpy(np.ascontiguousarray(frame)).to(
+        device=device, dtype=torch.float32
+    )
+    source_tensor = torch.from_numpy(np.ascontiguousarray(previous_source)).to(
+        device=device, dtype=torch.float32
+    )
+    output_tensor = torch.from_numpy(np.ascontiguousarray(previous_output)).to(
+        device=device, dtype=torch.float32
+    )
+    mask_tensor = torch.from_numpy(np.ascontiguousarray(mask, dtype=np.float32)).to(device=device)
+    motion = torch.mean(torch.abs(frame_tensor - source_tensor), dim=2)
+    motion_gate = ((32.0 - motion) / 32.0).clamp(0.0, 1.0)
+    alpha = mask_tensor * motion_gate * float(blend_alpha)
+    blended = frame_tensor * (1.0 - alpha.unsqueeze(-1)) + output_tensor * alpha.unsqueeze(-1)
+    return blended.clamp(0.0, 255.0).round().to(torch.uint8).to(device="cpu").numpy()
 
 
 def _default_weight_roots() -> list[Path]:
@@ -296,15 +613,65 @@ class BlurRestorerClient:
         self.device = torch.device(config.device)
         if self.device.type == "cuda" and not torch.cuda.is_available():
             raise RuntimeError(f"CUDA device {self.device} was requested but CUDA is unavailable")
-        descriptor = spandrel.ModelLoader(device=self.device, registry=registry).load_from_file(checkpoint)
-        if getattr(descriptor, "input_channels", None) != 3 or getattr(descriptor, "output_channels", None) != 3:
+        self._registry = registry
+        self._spandrel = spandrel
+        self._descriptors: dict[BlurBackend, object] = {}
+        self._checkpoints: dict[BlurBackend, Path] = {}
+        active_backend: BlurBackend = (
+            config.backend
+            if config.backend != "auto"
+            else (
+                "restormer_motion"
+                if "motion" in checkpoint.name.casefold()
+                else "restormer_defocus"
+            )
+        )
+        descriptor = self._load_descriptor(checkpoint)
+        self._descriptors[active_backend] = descriptor
+        self._checkpoints[active_backend] = checkpoint
+        self._active_backend = active_backend
+        self._descriptor = descriptor
+        self._autocast_fp16 = self.device.type == "cuda"
+        if config.backend == "auto":
+            try:
+                motion_checkpoint = _resolve_checkpoint("restormer_motion")
+            except FileNotFoundError:
+                motion_checkpoint = None
+            if motion_checkpoint is not None and motion_checkpoint != checkpoint:
+                self._descriptors["restormer_motion"] = self._load_descriptor(motion_checkpoint)
+                self._checkpoints["restormer_motion"] = motion_checkpoint
+
+    def _load_descriptor(self, checkpoint: Path) -> object:
+        descriptor = self._spandrel.ModelLoader(
+            device=self.device, registry=self._registry
+        ).load_from_file(checkpoint)
+        if getattr(descriptor, "input_channels", None) != 3 or getattr(
+            descriptor, "output_channels", None
+        ) != 3:
             raise ValueError("Restormer checkpoint must accept and return three-channel RGB images")
         if float(getattr(descriptor, "scale", 1.0)) != 1.0:
             raise ValueError("blur-restoration checkpoint must preserve input image scale")
-        descriptor.model.to(device=self.device, dtype=torch.float32)
+        descriptor.model.to(device=self.device, dtype=self._torch.float32)
         descriptor.model.eval()
-        self._descriptor = descriptor
-        self._autocast_fp16 = self.device.type == "cuda"
+        return descriptor
+
+    def _select_backend_for_crop(self, crop_rgb: np.ndarray) -> BlurBackend:
+        if self.config.backend == "auto":
+            anisotropy = _directional_gradient_anisotropy(crop_rgb)
+            requested: BlurBackend = (
+                "restormer_motion"
+                if anisotropy >= 1.8 and "restormer_motion" in self._descriptors
+                else "restormer_defocus"
+            )
+        else:
+            requested = self.config.backend
+        if requested not in self._descriptors:
+            requested = self._active_backend
+        if requested != self._active_backend:
+            self._active_backend = requested
+            self._descriptor = self._descriptors[requested]
+            self.model_path = self._checkpoints[requested]
+        return requested
 
     def _is_dtype_error(self, error: BaseException) -> bool:
         message = str(error).casefold()
@@ -325,10 +692,19 @@ class BlurRestorerClient:
         self._descriptor.model.to(device=self.device, dtype=self._torch.float32)
 
     def _infer_tile(self, tile_rgb: np.ndarray) -> np.ndarray:
+        return self._infer_tiles([tile_rgb])[0]
+
+    def _infer_tiles(self, tiles_rgb: Sequence[np.ndarray]) -> list[np.ndarray]:
         if self._descriptor is None:
             raise RuntimeError("BlurRestorerClient is closed")
+        if not tiles_rgb:
+            return []
         torch = self._torch
-        image = torch.from_numpy(np.ascontiguousarray(tile_rgb)).permute(2, 0, 1).unsqueeze(0)
+        expected_shape = tiles_rgb[0].shape
+        if any(tile.shape != expected_shape for tile in tiles_rgb):
+            raise ValueError("all tiles in a Restormer batch must have the same shape")
+        batch = np.stack([np.ascontiguousarray(tile) for tile in tiles_rgb], axis=0)
+        image = torch.from_numpy(batch).permute(0, 3, 1, 2)
         image = image.to(device=self.device, dtype=torch.float32).div_(255.0)
         with torch.inference_mode():
             if self._autocast_fp16:
@@ -348,19 +724,21 @@ class BlurRestorerClient:
         if not bool(torch.isfinite(prediction).all().item()):
             raise ValueError("Restormer returned non-finite output")
         result = (
-            prediction[0]
-            .detach()
+            prediction.detach()
             .to(device="cpu", dtype=torch.float32)
             .clamp(0.0, 1.0)
             .mul(255.0)
             .round()
             .to(torch.uint8)
-            .permute(1, 2, 0)
+            .permute(0, 2, 3, 1)
             .numpy()
         )
-        if result.shape != tile_rgb.shape:
-            raise ValueError(f"Restormer returned shape {result.shape}; expected {tile_rgb.shape}")
-        return result
+        if result.shape != (len(tiles_rgb), *expected_shape):
+            raise ValueError(
+                f"Restormer returned batch shape {result.shape}; "
+                f"expected {(len(tiles_rgb), *expected_shape)}"
+            )
+        return [np.ascontiguousarray(tile) for tile in result]
 
     def _infer_tiled(self, padded_rgb: np.ndarray) -> np.ndarray:
         height, width = padded_rgb.shape[:2]
@@ -370,12 +748,20 @@ class BlurRestorerClient:
         x_starts = _tile_starts(width, tile_width, min(self.config.tile_overlap, tile_width - 1))
         accumulation = np.zeros((height, width, 3), dtype=np.float32)
         weight_sum = np.zeros((height, width), dtype=np.float32)
+        tiles: list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]] = []
         for yi, top in enumerate(y_starts):
             y_weights = _cosine_axis_weights(top, tile_height, y_starts, yi)
             for xi, left in enumerate(x_starts):
                 x_weights = _cosine_axis_weights(left, tile_width, x_starts, xi)
                 tile = padded_rgb[top : top + tile_height, left : left + tile_width]
-                prediction = self._infer_tile(tile)
+                tiles.append((top, left, y_weights, x_weights, tile))
+        batch_size = self.config.tile_batch_size if self.device.type == "cuda" else 1
+        for start in range(0, len(tiles), batch_size):
+            tile_batch = tiles[start : start + batch_size]
+            predictions = self._infer_tiles([tile[4] for tile in tile_batch])
+            for (top, left, y_weights, x_weights, _), prediction in zip(
+                tile_batch, predictions
+            ):
                 _accumulate_weighted_tile(
                     accumulation,
                     weight_sum,
@@ -392,14 +778,46 @@ class BlurRestorerClient:
     def restore_blur_crop(self, crop_rgb: np.ndarray) -> np.ndarray:
         """Restore a context crop and preserve its low-frequency color balance."""
         original = _validate_rgb_u8(crop_rgb, "crop_rgb")
-        current, original_hw = _pad_to_multiple_of_8(original)
+        self._select_backend_for_crop(original)
+        use_multiscale = self.config.heavy_blur_multiscale and _should_use_heavy_blur_multiscale(
+            original
+        )
+        if use_multiscale:
+            height, width = original.shape[:2]
+            small_height = max(8, int(round(height * 0.5 / 8.0)) * 8)
+            small_width = max(8, int(round(width * 0.5 / 8.0)) * 8)
+            small = _resize_rgb(
+                original,
+                small_height,
+                small_width,
+                mode="area",
+            )
+            current, original_hw = _pad_to_multiple_of_8(small)
+        else:
+            current, original_hw = _pad_to_multiple_of_8(original)
         for _ in range(self.config.passes):
             current = self._infer_tiled(current)
-        restored = _unpad_from_multiple_of_8(current, original_hw).astype(np.float32)
+        restored = _unpad_from_multiple_of_8(current, original_hw)
+        if use_multiscale:
+            restored = _resize_rgb(
+                restored,
+                original.shape[0],
+                original.shape[1],
+                mode="bilinear",
+            )
+        restored = restored.astype(np.float32)
         reference = original.astype(np.float32)
-        restored = _lock_smooth_color(reference, restored)
-        restored = _enhance_multiscale_detail(restored, self.config.detail_enhance_strength)
-        restored = _lock_smooth_color(reference, restored)
+        restored = _postprocess_restored_crop(
+            reference,
+            restored,
+            self.config.detail_enhance_strength if not use_multiscale else 0.0,
+            device=str(self.device),
+        edge_strength=min(1.0, self.config.detail_enhance_strength * 2.0)
+        if use_multiscale
+        else 0.0,
+        edge_radius=2,
+        source_blend=0.05 if use_multiscale else 0.0,
+        )
         return np.rint(np.clip(restored, 0.0, 255.0)).astype(np.uint8)
 
     def restore_blur_sequence(
@@ -445,6 +863,7 @@ class BlurRestorerClient:
                     (crop_x0, crop_y0),
                     (x0, y0, x1, y1),
                     self.config.feather_px,
+                    device=str(self.device),
                 )
 
             if (
@@ -453,18 +872,14 @@ class BlurRestorerClient:
                 and self.config.temporal_blend_alpha > 0.0
                 and np.any(mask > 0.0)
             ):
-                motion = np.mean(
-                    np.abs(frame.astype(np.float32) - previous_source.astype(np.float32)), axis=2
+                output = _motion_gated_temporal_blend(
+                    output,
+                    previous_source,
+                    previous_output,
+                    mask,
+                    self.config.temporal_blend_alpha,
+                    device=str(self.device),
                 )
-                motion_gate = np.clip((32.0 - motion) / 32.0, 0.0, 1.0)
-                alpha = mask * motion_gate * self.config.temporal_blend_alpha
-                active = alpha > 0.0
-                if np.any(active):
-                    blended = (
-                        output.astype(np.float32) * (1.0 - alpha[..., None])
-                        + previous_output.astype(np.float32) * alpha[..., None]
-                    )
-                    output[active] = np.rint(np.clip(blended[active], 0.0, 255.0)).astype(np.uint8)
 
             outputs.append(output)
             previous_source = frame
@@ -484,6 +899,8 @@ class BlurRestorerClient:
         if getattr(self, "_descriptor", None) is None:
             return
         self._descriptor = None
+        self._descriptors.clear()
+        self._checkpoints.clear()
         if getattr(self, "device", None) is not None and self.device.type == "cuda":
             self._torch.cuda.empty_cache()
 

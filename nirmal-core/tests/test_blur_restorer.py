@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -12,9 +13,12 @@ from nirmal.engines.blur_restorer import (
     _box_blur_rgb,
     _composite_restored_crop,
     _cosine_axis_weights,
+    _edge_preserving_detail,
     _lock_smooth_color,
+    _motion_gated_temporal_blend,
     _pad_to_multiple_of_8,
     _resolve_checkpoint,
+    _should_use_heavy_blur_multiscale,
     _tile_starts,
     _unpad_from_multiple_of_8,
 )
@@ -71,6 +75,23 @@ def _laplacian_variance(image: np.ndarray) -> float:
     return float(laplacian.var())
 
 
+def _psnr(reference: np.ndarray, candidate: np.ndarray) -> float:
+    error = np.mean((reference.astype(np.float32) - candidate.astype(np.float32)) ** 2)
+    return float("inf") if error == 0.0 else float(10.0 * np.log10(255.0**2 / error))
+
+
+def _directional_smudge(image: np.ndarray, length: int = 31) -> np.ndarray:
+    source = image.astype(np.float32)
+    kernel = np.ones(length, dtype=np.float32) / float(length)
+    blurred = np.empty_like(source)
+    radius = length // 2
+    padded = np.pad(source, ((0, 0), (radius, radius), (0, 0)), mode="reflect")
+    for y in range(source.shape[0]):
+        for channel in range(3):
+            blurred[y, :, channel] = np.convolve(padded[y, :, channel], kernel, mode="valid")
+    return np.rint(np.clip(blurred, 0.0, 255.0)).astype(np.uint8)
+
+
 def test_config_caps_passes_and_clamps_detail_and_temporal_gain() -> None:
     config = BlurRestoreConfig(passes=9, detail_enhance_strength=1.5, temporal_blend_alpha=-0.4)
     assert config.passes == 2
@@ -78,6 +99,7 @@ def test_config_caps_passes_and_clamps_detail_and_temporal_gain() -> None:
     assert config.temporal_blend_alpha == 0.0
     assert BlurRestoreConfig().backend == "auto"
     assert BlurRestoreConfig().device == "cuda"
+    assert BlurRestoreConfig().tile_batch_size == 4
 
 
 def test_tiled_cosine_blending_reconstructs_identity_without_seams() -> None:
@@ -147,6 +169,52 @@ def test_smooth_color_lock_restores_local_color_and_channel_average() -> None:
     assert np.mean(np.abs(_box_blur_rgb(locked, 4) - _box_blur_rgb(reference, 4))) < 1.0
 
 
+def test_cuda_postprocessing_matches_cpu_color_composite_and_temporal() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA post-processing parity requires a CUDA device")
+
+    rng = np.random.default_rng(4501)
+    reference = rng.integers(12, 240, (72, 88, 3), dtype=np.uint8).astype(np.float32)
+    restored = np.clip(reference + rng.normal(0.0, 18.0, reference.shape), 0.0, 255.0).astype(
+        np.float32
+    )
+    color_cpu = _lock_smooth_color(reference, restored, device="cpu")
+    color_cuda = _lock_smooth_color(reference, restored, device="cuda")
+    assert np.max(np.abs(color_cpu - color_cuda)) <= 1.0
+    np.testing.assert_allclose(color_cpu.mean((0, 1)), color_cuda.mean((0, 1)), atol=0.1, rtol=0.0)
+
+    frame = rng.integers(0, 256, (120, 160, 3), dtype=np.uint8)
+    crop_origin = (18, 12)
+    restored_crop = rng.integers(0, 256, (88, 120, 3), dtype=np.uint8)
+    composite_cpu, mask_cpu = _composite_restored_crop(
+        frame, restored_crop, crop_origin, (44, 38, 116, 92), 12, device="cpu"
+    )
+    composite_cuda, mask_cuda = _composite_restored_crop(
+        frame, restored_crop, crop_origin, (44, 38, 116, 92), 12, device="cuda"
+    )
+    np.testing.assert_array_equal(mask_cpu, mask_cuda)
+    assert np.max(np.abs(composite_cpu.astype(np.int16) - composite_cuda.astype(np.int16))) <= 1
+
+    previous_source = rng.integers(0, 256, frame.shape, dtype=np.uint8)
+    previous_output = rng.integers(0, 256, frame.shape, dtype=np.uint8)
+    output_cpu = _motion_gated_temporal_blend(
+        frame, previous_source, previous_output, mask_cpu, 0.25, device="cpu"
+    )
+    output_cuda = _motion_gated_temporal_blend(
+        frame, previous_source, previous_output, mask_cpu, 0.25, device="cuda"
+    )
+    assert np.max(np.abs(output_cpu.astype(np.int16) - output_cuda.astype(np.int16))) <= 1
+
+
+def test_heavy_blur_detector_activates_from_sigma_13_and_18_but_not_sigma_8() -> None:
+    sharp = _synthetic_detail_image(320)
+    for sigma, expected in ((8.0, False), (13.0, True), (18.0, True)):
+        blurred = _gaussian_blur_rgb(sharp, sigma)
+        assert _should_use_heavy_blur_multiscale(blurred) is expected, f"sigma={sigma:g}"
+    assert not _should_use_heavy_blur_multiscale(_gaussian_blur_rgb(_synthetic_detail_image(192), 18.0))
+
+
 @pytest.fixture(scope="module")
 def local_restorer() -> Sequence[BlurRestorerClient]:
     try:
@@ -158,7 +226,7 @@ def local_restorer() -> Sequence[BlurRestorerClient]:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     client = BlurRestorerClient(
         BlurRestoreConfig(
-            backend="restormer_defocus",
+            backend="auto",
             passes=1,
             detail_enhance_strength=0.35,
             tile_size=128,
@@ -212,14 +280,91 @@ def test_real_restormer_gains_sharpness_on_gaussian_blur(
     local_restorer: Sequence[BlurRestorerClient], sigma: float
 ) -> None:
     client = local_restorer[0]
-    sharp = _synthetic_detail_image(192)
+    sharp = _synthetic_detail_image(320)
     blurred = _gaussian_blur_rgb(sharp, sigma)
-    restored = client.restore_blur_crop(blurred)
+    original_config = client.config
+    try:
+        client.config = replace(
+            original_config,
+            backend="restormer_defocus",
+            tile_size=384,
+            tile_overlap=32,
+            tile_batch_size=4,
+            heavy_blur_multiscale=True,
+        )
+        restored = client.restore_blur_crop(blurred)
+    finally:
+        client.config = original_config
     source_sharpness = _laplacian_variance(blurred)
     restored_sharpness = _laplacian_variance(restored)
     assert restored_sharpness > source_sharpness * 1.05, (
         f"sigma={sigma:g}: Laplacian variance {source_sharpness:.3f} -> {restored_sharpness:.3f}"
     )
+    assert _psnr(sharp, restored) > _psnr(sharp, blurred), f"sigma={sigma:g} PSNR did not improve"
+
+
+def test_real_batched_tile_inference_matches_single_tile_batches(
+    local_restorer: Sequence[BlurRestorerClient],
+) -> None:
+    client = local_restorer[0]
+    sharp = _synthetic_detail_image(192)
+    blurred = _gaussian_blur_rgb(sharp, 8.0)
+    original_config = client.config
+    try:
+        client.config = replace(original_config, tile_batch_size=1)
+        single = client.restore_blur_crop(blurred)
+        client.config = replace(original_config, tile_batch_size=4)
+        batched = client.restore_blur_crop(blurred)
+    finally:
+        client.config = original_config
+
+    assert batched.shape == single.shape == blurred.shape
+    assert np.isfinite(batched).all()
+    assert _psnr(single, batched) > 50.0
+
+
+def test_real_sigma_18_multiscale_restoration_improves_psnr_and_sharpness_without_added_ringing(
+    local_restorer: Sequence[BlurRestorerClient],
+) -> None:
+    client = local_restorer[0]
+    sharp = _synthetic_detail_image(320)
+    blurred = _gaussian_blur_rgb(sharp, 18.0)
+    original_config = client.config
+    try:
+        client.config = replace(original_config, tile_size=384, tile_overlap=32, tile_batch_size=4)
+        restored = client.restore_blur_crop(blurred)
+    finally:
+        client.config = original_config
+
+    assert restored.shape == sharp.shape
+    assert _psnr(sharp, restored) > _psnr(sharp, blurred)
+    assert _laplacian_variance(restored) > _laplacian_variance(blurred) * 1.2
+    detail_lift = _edge_preserving_detail(restored.astype(np.float32), 0.35)
+    padded = np.pad(restored.astype(np.float32), ((1, 1), (1, 1), (0, 0)), mode="edge")
+    local_min = restored.astype(np.float32).copy()
+    local_max = restored.astype(np.float32).copy()
+    for dy in range(3):
+        for dx in range(3):
+            neighbor = padded[dy : dy + restored.shape[0], dx : dx + restored.shape[1]]
+            local_min = np.minimum(local_min, neighbor)
+            local_max = np.maximum(local_max, neighbor)
+    assert np.all(detail_lift >= local_min - 1e-5)
+    assert np.all(detail_lift <= local_max + 1e-5)
+    assert _laplacian_variance(detail_lift) >= _laplacian_variance(restored) * 0.95
+
+
+def test_auto_routes_directional_smudge_to_local_motion_checkpoint(
+    local_restorer: Sequence[BlurRestorerClient],
+) -> None:
+    client = local_restorer[0]
+    try:
+        motion_checkpoint = _resolve_checkpoint("restormer_motion")
+    except FileNotFoundError:
+        pytest.skip("motion_deblurring.pth is not installed locally")
+    smudged = _directional_smudge(_synthetic_detail_image(160))
+    restored = client.restore_blur_crop(smudged)
+    assert restored.shape == smudged.shape
+    assert client.model_path == motion_checkpoint
 
 
 def test_real_sequence_keeps_unmasked_pixels_bit_exact(
