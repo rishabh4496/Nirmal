@@ -344,6 +344,36 @@ def test_interpolate_detections_clamps_degenerate_tail_extrapolation() -> None:
     assert dets[0].box == right[0].box
 
 
+def test_interpolate_detections_matches_global_best_torso_pair_before_bokeh() -> None:
+    from nirmal.scanner.multi_pattern import _interpolate_detections
+
+    left = (
+        Detection(120, "localized_blur", 0.25, Box(166, 562, 260, 680)),
+        Detection(120, "localized_blur", 0.25, Box(270, 107, 338, 258)),
+        Detection(120, "localized_blur", 0.25, Box(421, 256, 803, 713)),
+    )
+    right = (Detection(128, "localized_blur", 0.25, Box(446, 202, 825, 713)),)
+
+    detections = _interpolate_detections(left, right, frame_index=122, amount=0.25)
+
+    expected_torso = (427, 242, 808, 713)
+    assert any(
+        _overlap(detection.box, expected_torso) >= 0.98
+        for detection in detections
+        if detection.kind == "localized_blur"
+    )
+
+
+def test_interpolate_detections_carries_unmatched_quarter_confidence_blur() -> None:
+    from nirmal.scanner.multi_pattern import _interpolate_detections
+
+    left_blur = Detection(120, "localized_blur", 0.25, Box(421, 256, 803, 713))
+
+    detections = _interpolate_detections((left_blur,), (), frame_index=122, amount=0.25)
+
+    assert any(detection.kind == "localized_blur" and detection.box == left_blur.box for detection in detections)
+
+
 def test_detect_subject_torso_blur_recovers_torso_blur_below_face() -> None:
     from nirmal.scanner.multi_pattern import detect_subject_torso_blur
 
@@ -357,6 +387,21 @@ def test_detect_subject_torso_blur_recovers_torso_blur_below_face() -> None:
 
     assert candidates
     assert max(_overlap(c.box, torso) for c in candidates) >= 0.65
+
+
+def test_detect_subject_torso_blur_reaches_dress_below_partial_top_face() -> None:
+    from nirmal.scanner.multi_pattern import detect_subject_torso_blur
+
+    image = _texture(720, 1280, seed=331)
+    face_box = Box(495.0, 38.0, 593.0, 113.0)
+    torso = (405, 335, 734, 713)
+    blurred = gaussian_filter(image[torso[1]:torso[3], torso[0]:torso[2]].astype(np.float32), sigma=(18, 18, 0))
+    image[torso[1]:torso[3], torso[0]:torso[2]] = np.asarray(blurred, dtype=np.uint8)
+
+    candidates = detect_subject_torso_blur(image, [face_box])
+
+    assert candidates
+    assert max(_overlap(candidate.box, torso) for candidate in candidates) >= 0.60
 
 
 def test_consolidate_shot_tracks_bridges_short_gaps_and_prunes_far_outliers_without_crossing_cuts() -> None:
@@ -385,6 +430,53 @@ def test_consolidate_shot_tracks_bridges_short_gaps_and_prunes_far_outliers_with
     assert not any(d.kind == "localized_blur" for d in consolidated[1])
     # Hard cut respected: frames 6 and 7 NOT bridged from shot 0
     assert 6 not in consolidated and 7 not in consolidated
+
+
+def test_consolidate_bridges_lower_torso_blur_through_hair_without_crossing_cut_or_clean_shot() -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    left_torso = Box(406, 266, 731, 713)
+    right_torso = Box(405, 335, 734, 713)
+    upper_hair = Box(524, 59, 721, 302)
+    regions = {
+        460: (Detection(460, "localized_blur", 0.4, left_torso),),
+        504: (Detection(504, "localized_blur", 0.4, right_torso),),
+        556: (Detection(556, "localized_blur", 0.4, left_torso),),
+        564: (Detection(564, "localized_blur", 0.4, right_torso),),
+    }
+    for frame_index in range(461, 504):
+        regions[frame_index] = (Detection(frame_index, "localized_blur", 0.8, upper_hair),)
+
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=580,
+        width=1280,
+        height=720,
+        hard_cut_frames=(560,),
+    )
+
+    def lower_torso_detections(frame_index: int) -> list[Detection]:
+        return [
+            detection
+            for detection in consolidated.get(frame_index, ())
+            if detection.kind == "localized_blur"
+            and detection.box.y1 >= 720 * 0.72
+            and detection.box.y1 - detection.box.y0 >= 720 * 0.20
+        ]
+
+    assert all(lower_torso_detections(frame_index) for frame_index in range(461, 504))
+    midpoint = lower_torso_detections(482)
+    assert len(midpoint) == 1
+    assert midpoint[0].box.x0 == pytest.approx(405.5)
+    assert midpoint[0].box.y0 == pytest.approx(300.5)
+    assert midpoint[0].box.x1 == pytest.approx(732.5)
+    assert midpoint[0].box.y1 == pytest.approx(713.0)
+
+    assert all(not lower_torso_detections(frame_index) for frame_index in (*range(557, 560), *range(561, 564)))
+    assert all(
+        not any(detection.kind == "localized_blur" for detection in consolidated.get(frame_index, ()))
+        for frame_index in range(570, 580)
+    )
 
 
 def test_consolidate_prunes_wide_stray_blur_and_single_subject_face_outlier() -> None:

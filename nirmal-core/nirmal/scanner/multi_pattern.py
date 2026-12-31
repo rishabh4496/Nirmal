@@ -893,10 +893,16 @@ def detect_subject_torso_blur(
         if fw < 24 or fh < 24:
             continue
         cx = 0.5 * (f.x0 + f.x1)
+        partial_top_face = f.y0 < height * 0.28 or fh < height * 0.24
         sy0 = min(height - 1, int(round(f.y1 + fh * 0.05)))
         sy1 = min(height, int(round(f.y1 + fh * 2.85)))
-        sx0 = max(0, int(round(cx - fw * 1.15)))
-        sx1 = min(width, int(round(cx + fw * 1.15)))
+        if partial_top_face:
+            sy1 = min(height, max(sy1, int(round(height * 0.96))))
+            half_width = max(fw * 1.15, width * 0.14)
+        else:
+            half_width = fw * 1.15
+        sx0 = max(0, int(round(cx - half_width)))
+        sx1 = min(width, int(round(cx + half_width)))
         if sy1 - sy0 < 32 or sx1 - sx0 < 32:
             continue
 
@@ -927,7 +933,8 @@ def detect_subject_torso_blur(
             inside_med = float(np.median(lap_rms[gy0:gy1, gx0:gx1]))
             # Verify the candidate is centered under the face (not an unrelated corner)
             bcx = 0.5 * (gx0 + gx1)
-            if abs(bcx - cx) > fw * 0.90:
+            center_tolerance = max(fw * 0.95, width * 0.14) if partial_top_face else fw * 0.90
+            if abs(bcx - cx) > center_tolerance:
                 continue
             ratio = sharp_ref / max(inside_med, 0.25)
             if ratio < 1.95:
@@ -1021,43 +1028,54 @@ def _interpolate_detections(
         score = float(np.clip(left.score * (1.0 - amount) + right.score * amount, 0.0, 1.0))
         output.append(Detection(frame_index, kind, score, box))
 
-    # Pass 1: exact-kind greedy nearest-neighbor matching.
-    for left_index in list(sorted(unmatched_left)):
+    # Pass 1: assign exact-kind candidates in global cost order. A competing
+    # candidate set gets a distance gate so a stray box cannot claim a distant
+    # anchor; a one-to-one pair keeps the wider legacy motion allowance.
+    left_kind_counts: dict[str, int] = {}
+    right_kind_counts: dict[str, int] = {}
+    for index in unmatched_left:
+        kind = sorted_left[index].kind
+        left_kind_counts[kind] = left_kind_counts.get(kind, 0) + 1
+    for index in unmatched_right:
+        kind = right_detections[index].kind
+        right_kind_counts[kind] = right_kind_counts.get(kind, 0) + 1
+    exact_pairs: list[tuple[float, int, int]] = []
+    for left_index in unmatched_left:
         left = sorted_left[left_index]
-        options: list[tuple[float, int]] = []
         for right_index in unmatched_right:
             right = right_detections[right_index]
             if right.kind != left.kind:
                 continue
-            cost = _pair_cost(left, right, max_dist=None)
+            is_one_to_one = left_kind_counts[left.kind] == 1 and right_kind_counts[right.kind] == 1
+            cost = _pair_cost(left, right, max_dist=None if is_one_to_one else 1.8)
             if cost is not None:
-                options.append((cost, right_index))
-        if not options:
+                exact_pairs.append((cost, left_index, right_index))
+    for _, left_index, right_index in sorted(exact_pairs):
+        if left_index not in unmatched_left or right_index not in unmatched_right:
             continue
-        _, right_index = min(options)
         unmatched_left.remove(left_index)
         unmatched_right.remove(right_index)
-        _emit_pair(left, right_detections[right_index])
+        _emit_pair(sorted_left[left_index], right_detections[right_index])
 
-    # Pass 2: cross-label matching within the mosaic family (face_mosaic <-> mosaic_ltx).
-    for left_index in list(sorted(unmatched_left)):
+    # Pass 2: globally assign remaining mosaic-family candidates across labels.
+    family_pairs: list[tuple[float, int, int]] = []
+    for left_index in unmatched_left:
         left = sorted_left[left_index]
         if left.kind not in _MOSAIC_INTERP_KINDS:
             continue
-        options = []
         for right_index in unmatched_right:
             right = right_detections[right_index]
             if right.kind not in _MOSAIC_INTERP_KINDS:
                 continue
             cost = _pair_cost(left, right, max_dist=1.5)
             if cost is not None:
-                options.append((cost, right_index))
-        if not options:
+                family_pairs.append((cost, left_index, right_index))
+    for _, left_index, right_index in sorted(family_pairs):
+        if left_index not in unmatched_left or right_index not in unmatched_right:
             continue
-        _, right_index = min(options)
         unmatched_left.remove(left_index)
         unmatched_right.remove(right_index)
-        _emit_pair(left, right_detections[right_index])
+        _emit_pair(sorted_left[left_index], right_detections[right_index])
 
     # Pass 3: carry unmatched strong detections across the nearer half of an interior span
     # so transient single-anchor dropouts never leave an uncovered mosaic gap.
@@ -1065,12 +1083,12 @@ def _interpolate_detections(
         if amount <= 0.5:
             for left_index in sorted(unmatched_left):
                 left = sorted_left[left_index]
-                if left.score >= 0.35:
+                if left.score >= 0.25:
                     output.append(Detection(frame_index, left.kind, left.score * (1.0 - 0.25 * amount), left.box))
         else:
             for right_index in sorted(unmatched_right):
                 right = right_detections[right_index]
-                if right.score >= 0.35:
+                if right.score >= 0.25:
                     output.append(Detection(frame_index, right.kind, right.score * (0.75 + 0.25 * amount), right.box))
 
     return tuple(sorted(output, key=lambda item: (item.kind, item.box.x0, item.box.y0, -item.score)))
@@ -1558,6 +1576,48 @@ def _consolidate_shot_tracks(
                     ).clamped(width, height)
                     interp_score = float(np.clip((lscore * (1.0 - t) + rscore * t) * 0.9, 0.0, 1.0))
                     out[left_f + step_i].append(Detection(left_f + step_i, kind, interp_score, interp_box))
+
+        # Lower-torso blur can disappear while an unrelated upper hair blur
+        # remains present every frame. Bridge only verified lower-torso anchors
+        # inside this shot, independently of those upper localized_blur boxes.
+        lower_by_frame: dict[int, list[Detection]] = {}
+        for fi, detections in shot_by_kind.get("localized_blur", {}).items():
+            for detection in detections:
+                if (
+                    detection.box.y1 >= height * 0.72
+                    and detection.box.y1 - detection.box.y0 >= height * 0.20
+                ):
+                    lower_by_frame.setdefault(fi, []).append(detection)
+        lower_frames = sorted(lower_by_frame)
+        max_lower_gap = max(64, max_gap_frames * 2)
+        for left_f, right_f in zip(lower_frames[:-1], lower_frames[1:]):
+            gap = right_f - left_f - 1
+            if gap <= 0 or gap > max_lower_gap:
+                continue
+            left_box = _union_box([detection.box for detection in lower_by_frame[left_f]])
+            right_box = _union_box([detection.box for detection in lower_by_frame[right_f]])
+            left_score = max(detection.score for detection in lower_by_frame[left_f])
+            right_score = max(detection.score for detection in lower_by_frame[right_f])
+            for step_i in range(1, gap + 1):
+                frame_index = left_f + step_i
+                amount = step_i / float(gap + 1)
+                interp_box = Box(
+                    left_box.x0 * (1.0 - amount) + right_box.x0 * amount,
+                    left_box.y0 * (1.0 - amount) + right_box.y0 * amount,
+                    left_box.x1 * (1.0 - amount) + right_box.x1 * amount,
+                    left_box.y1 * (1.0 - amount) + right_box.y1 * amount,
+                ).clamped(width, height)
+                already_covered = any(
+                    detection.kind == "localized_blur"
+                    and detection.box.y1 >= height * 0.72
+                    and detection.box.y1 - detection.box.y0 >= height * 0.20
+                    and _box_iou(detection.box, interp_box) >= 0.45
+                    for detection in out[frame_index]
+                )
+                if already_covered:
+                    continue
+                interp_score = float(np.clip((left_score * (1.0 - amount) + right_score * amount) * 0.9, 0.0, 1.0))
+                out[frame_index].append(Detection(frame_index, "localized_blur", interp_score, interp_box))
 
     return {fi: tuple(dets) for fi, dets in out.items() if dets}
 
