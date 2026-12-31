@@ -303,6 +303,7 @@ def _expand_box_to_local_mosaic_edges(
     box: Box,
     *,
     margin: int = 96,
+    use_gpu: bool = False,
 ) -> Box:
     """Tighten a tracked box to nearby repeated mosaic block boundaries.
 
@@ -323,13 +324,31 @@ def _expand_box_to_local_mosaic_edges(
     if crop.shape[0] < 48 or crop.shape[1] < 48:
         return tracked
 
-    candidates = detect_mosaic_blocks(
-        crop,
-        min_block=12,
-        max_block=42,
-        min_area_percent=0.15,
-    )
-    overlapping: list[tuple[float, float, MosaicCandidate]] = []
+    if use_gpu:
+        try:
+            from .gpu_kernels import detect_mosaic_blocks_gpu
+
+            candidates = detect_mosaic_blocks_gpu(
+                crop,
+                min_block=8,
+                max_block=42,
+                min_area_percent=0.15,
+            )
+        except Exception:
+            candidates = detect_mosaic_blocks(
+                crop,
+                min_block=8,
+                max_block=42,
+                min_area_percent=0.15,
+            )
+    else:
+        candidates = detect_mosaic_blocks(
+            crop,
+            min_block=8,
+            max_block=42,
+            min_area_percent=0.15,
+        )
+    overlapping: list[tuple[float, float, MosaicCandidate, Box]] = []
     for candidate in candidates:
         candidate_box = Box(
             candidate.box.x0 + x0,
@@ -344,18 +363,55 @@ def _expand_box_to_local_mosaic_edges(
             0.5 * (tracked.x0 + tracked.x1 - candidate_box.x0 - candidate_box.x1),
             0.5 * (tracked.y0 + tracked.y1 - candidate_box.y0 - candidate_box.y1),
         )
-        overlapping.append((overlap, -center_distance, candidate))
+        overlapping.append((overlap, -center_distance, candidate, candidate_box))
     if not overlapping:
         return tracked
 
-    _, _, selected = max(overlapping, key=lambda item: (item[0], item[1], item[2].confidence))
+    fine_periods = []
+    for item in overlapping:
+        candidate, candidate_box = item[2], item[3]
+        if min(candidate.block_w, candidate.block_h) > 8 or candidate.confidence < 0.50:
+            continue
+        if candidate.block_w >= candidate.block_h:
+            expansion = min(
+                max(0.0, tracked.x0 - candidate_box.x0),
+                max(0.0, candidate_box.x1 - tracked.x1),
+            )
+            required_expansion = max(2.0, candidate.block_w * 0.25)
+        else:
+            expansion = min(
+                max(0.0, tracked.y0 - candidate_box.y0),
+                max(0.0, candidate_box.y1 - tracked.y1),
+            )
+            required_expansion = max(2.0, candidate.block_h * 0.25)
+        if expansion >= required_expansion:
+            fine_periods.append(item)
+    coarse_periods = [
+        item
+        for item in overlapping
+        if min(item[2].block_w, item[2].block_h) > 8
+    ]
+    selection_pool = fine_periods or coarse_periods or overlapping
+    _, _, _, selected_box = max(
+        selection_pool,
+        key=lambda item: (item[0], item[1], item[2].confidence),
+    )
     expanded = Box(
-        min(tracked.x0, selected.box.x0 + x0),
-        min(tracked.y0, selected.box.y0 + y0),
-        max(tracked.x1, selected.box.x1 + x0),
-        max(tracked.y1, selected.box.y1 + y0),
+        min(tracked.x0, selected_box.x0),
+        min(tracked.y0, selected_box.y0),
+        max(tracked.x1, selected_box.x1),
+        max(tracked.y1, selected_box.y1),
     )
     return expanded.clamped(width, height)
+
+
+def _matches_tight_high_confidence_mosaic(box: Box, candidates: Sequence[MosaicCandidate]) -> bool:
+    return any(
+        candidate.confidence >= 0.78
+        and _box_iou(box, candidate.box) >= 0.85
+        and _overlap_fraction(box, candidate.box) >= 0.90
+        for candidate in candidates
+    )
 
 
 def _uniform(array: np.ndarray, size: int) -> np.ndarray:
@@ -1123,6 +1179,8 @@ class MultiPatternScanner:
         self.use_gpu = gpu_scanner_available() if use_gpu is None else bool(use_gpu and gpu_scanner_available())
         self._tracks: list[_Track] = []
         self._last_frame: int | None = None
+        self._last_mosaic_candidates: tuple[MosaicCandidate, ...] = ()
+        self._last_detection_frame: int | None = None
 
     def _temporal_smooth(self, detections: Sequence[Detection], frame_index: int, width: int, height: int) -> tuple[Detection, ...]:
         if self._last_frame is not None and frame_index <= self._last_frame:
@@ -1175,6 +1233,8 @@ class MultiPatternScanner:
     def detect(self, frame_index: int, image_rgb: Any, *, threshold: float = 0.35) -> tuple[Detection, ...]:
         if type(frame_index) is not int or frame_index < 0:
             raise ValueError("frame_index must be a non-negative integer")
+        self._last_mosaic_candidates = ()
+        self._last_detection_frame = frame_index
         image = _rgb_array(image_rgb)
         height, width = image.shape[:2]
         raw: list[Detection] = []
@@ -1198,6 +1258,7 @@ class MultiPatternScanner:
                 image,
                 min_area_percent=self.mosaic_min_area_percent,
             )
+        self._last_mosaic_candidates = tuple(mosaic_candidates)
         explicit_face_boxes = [item.box for item in raw if item.kind == "face_mosaic"]
         mosaic_boxes = [item.box for item in raw if item.kind == "mosaic_ltx"]
         candidate_boxes = [item.box for item in mosaic_candidates] + mosaic_boxes + explicit_face_boxes
@@ -1218,26 +1279,27 @@ class MultiPatternScanner:
                 candidate.confidence,
                 candidate.box,
             ))
+        mosaicked_face_boxes = [item.box for item in combined if item.kind == "face_mosaic"]
         if self.use_gpu:
             from .gpu_kernels import detect_localized_blur_gpu
 
             try:
                 blur_candidates = detect_localized_blur_gpu(
                     image,
-                    exclude_boxes=tuple(face_boxes),
+                    exclude_boxes=tuple(mosaicked_face_boxes),
                     min_area_percent=self.blur_min_area_percent,
                 )
             except Exception:
                 self.use_gpu = False
                 blur_candidates = detect_localized_blur(
                     image,
-                    exclude_boxes=tuple(face_boxes),
+                    exclude_boxes=tuple(mosaicked_face_boxes),
                     min_area_percent=self.blur_min_area_percent,
                 )
         else:
             blur_candidates = detect_localized_blur(
                 image,
-                exclude_boxes=tuple(face_boxes),
+                exclude_boxes=tuple(mosaicked_face_boxes),
                 min_area_percent=self.blur_min_area_percent,
             )
         for candidate in blur_candidates:
@@ -1254,11 +1316,28 @@ class MultiPatternScanner:
 
         detected_face_boxes = [item.box for item in combined if item.kind == "face_mosaic"]
         detected_body_boxes = [item.box for item in combined if item.kind == "mosaic_ltx"]
-        torso_blurs = detect_subject_torso_blur(
-            image,
-            detected_face_boxes,
-            exclude_boxes=tuple(detected_body_boxes),
-        )
+        if self.use_gpu:
+            from .gpu_kernels import detect_subject_torso_blur_gpu
+
+            try:
+                torso_blurs = detect_subject_torso_blur_gpu(
+                    image,
+                    detected_face_boxes,
+                    exclude_boxes=tuple(detected_body_boxes),
+                )
+            except Exception:
+                self.use_gpu = False
+                torso_blurs = detect_subject_torso_blur(
+                    image,
+                    detected_face_boxes,
+                    exclude_boxes=tuple(detected_body_boxes),
+                )
+        else:
+            torso_blurs = detect_subject_torso_blur(
+                image,
+                detected_face_boxes,
+                exclude_boxes=tuple(detected_body_boxes),
+            )
         for candidate in torso_blurs:
             combined.append(Detection(frame_index, "localized_blur", candidate.confidence, candidate.box))
 
@@ -1451,12 +1530,23 @@ class MultiPatternScanner:
                     sampled_frames.add(idx)
                     sampled_dets = self.detect(idx, rgb, threshold=threshold)
                     if refine_local_stride1:
+                        full_frame_candidates = (
+                            self._last_mosaic_candidates
+                            if self._last_detection_frame == idx
+                            else ()
+                        )
                         sampled_dets = tuple(
                             Detection(
                                 idx,
                                 detection.kind,
                                 detection.score,
-                                _expand_box_to_local_mosaic_edges(rgb, detection.box),
+                                detection.box
+                                if _matches_tight_high_confidence_mosaic(detection.box, full_frame_candidates)
+                                else _expand_box_to_local_mosaic_edges(
+                                    rgb,
+                                    detection.box,
+                                    use_gpu=self.use_gpu,
+                                ),
                             )
                             if detection.kind in ("face_mosaic", "mosaic_ltx")
                             else detection

@@ -37,6 +37,45 @@ def _input_tensor(torch, frame_rgb: Any):
     return torch.as_tensor(image, device="cuda", dtype=torch.float32)
 
 
+def _morphology_input(torch, mask, kernel_size: int):
+    if not torch.is_tensor(mask) or mask.ndim != 2:
+        raise ValueError("morphology mask must be a two-dimensional tensor")
+    if type(kernel_size) is not int or kernel_size < 1 or kernel_size % 2 == 0:
+        raise ValueError("morphology kernel size must be a positive odd integer")
+    return mask.to(dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+
+
+def _binary_dilation_gpu(torch, mask, kernel_size: int):
+    values = _morphology_input(torch, mask, kernel_size)
+    result = torch.nn.functional.max_pool2d(
+        values,
+        kernel_size=(kernel_size, kernel_size),
+        stride=1,
+        padding=kernel_size // 2,
+    )
+    return result[0, 0] > 0.5
+
+
+def _binary_erosion_gpu(torch, mask, kernel_size: int):
+    values = _morphology_input(torch, mask, kernel_size)
+    radius = kernel_size // 2
+    padded = torch.nn.functional.pad(values, (radius, radius, radius, radius), mode="constant", value=0.0)
+    result = 1.0 - torch.nn.functional.max_pool2d(
+        1.0 - padded,
+        kernel_size=(kernel_size, kernel_size),
+        stride=1,
+    )
+    return result[0, 0] > 0.5
+
+
+def _binary_opening_gpu(torch, mask, kernel_size: int):
+    return _binary_dilation_gpu(torch, _binary_erosion_gpu(torch, mask, kernel_size), kernel_size)
+
+
+def _binary_closing_gpu(torch, mask, kernel_size: int):
+    return _binary_erosion_gpu(torch, _binary_dilation_gpu(torch, mask, kernel_size), kernel_size)
+
+
 def _gray(torch, image):
     return image[..., 0] * 0.299 + image[..., 1] * 0.587 + image[..., 2] * 0.114
 
@@ -226,15 +265,11 @@ def detect_mosaic_blocks_gpu(
                 y1 = min(height, int(active_rows[-1]) + block_h + 1)
                 x0 = max(0, int(active_columns[0]) - block_w)
                 x1 = min(width, int(active_columns[-1]) + block_w + 1)
-                compact = masks[pair_index, y0:y1, x0:x1].to(
-                    device="cpu", dtype=torch.uint8
-                ).numpy().astype(bool, copy=False)
-                try:
-                    from scipy import ndimage
-
-                    compact = ndimage.binary_closing(compact, structure=np.ones((3, 3), dtype=bool))
-                except ImportError:
-                    pass
+                compact_mask = _binary_closing_gpu(torch, masks[pair_index, y0:y1, x0:x1], 3)
+                support_pixels = int(compact_mask.sum().item())
+                if support_pixels == 0 or support_pixels < minimum_area * 0.22:
+                    continue
+                compact = compact_mask.to(device="cpu", dtype=torch.uint8).numpy().astype(bool, copy=False)
                 grid_score = grids[pair_index]
                 for cx0, cy0, cx1, cy1, fill in _component_boxes(compact):
                     box_x0, box_y0 = x0 + cx0, y0 + cy0
@@ -265,6 +300,117 @@ def _uniform_torch(torch, image, size: int):
 
 def _median(torch, values):
     return float(torch.quantile(values.reshape(-1), 0.5, interpolation="midpoint").item())
+
+
+def detect_subject_torso_blur_gpu(
+    frame_rgb: Any,
+    face_boxes: Sequence[Any],
+    *,
+    exclude_boxes: Sequence[Any] = (),
+    min_area_percent: float = 0.40,
+):
+    """Detect torso-zone blur using CUDA Laplacian statistics and morphology."""
+
+    if not face_boxes:
+        return []
+    if not math.isfinite(min_area_percent) or not 0.0 <= min_area_percent <= 100.0:
+        raise ValueError("min_area_percent must be in [0, 100]")
+    torch = _torch_cuda()
+    from .multi_pattern import BlurCandidate, _box_iou, _component_boxes
+    from .types import Box
+
+    with torch.inference_mode():
+        image = _input_tensor(torch, frame_rgb)
+        height, width = image.shape[:2]
+        gray = _gray(torch, image)
+        lap = torch.abs(
+            4.0 * gray
+            - torch.roll(gray, 1, dims=0)
+            - torch.roll(gray, -1, dims=0)
+            - torch.roll(gray, 1, dims=1)
+            - torch.roll(gray, -1, dims=1)
+        )
+        lap[0, :] = lap[-1, :] = 0.0
+        lap[:, 0] = lap[:, -1] = 0.0
+        lap_rms = torch.sqrt(torch.clamp_min(_uniform_torch(torch, lap * lap, 15), 0.0))
+
+        excluded = torch.zeros((height, width), device=gray.device, dtype=torch.bool)
+        for box in (*face_boxes, *exclude_boxes):
+            try:
+                clipped = box.clamped(width, height)
+            except ValueError:
+                continue
+            x0, y0, x1, y1 = map(int, (clipped.x0, clipped.y0, clipped.x1, clipped.y1))
+            excluded[y0:y1, x0:x1] = True
+
+        minimum_area = width * height * min_area_percent / 100.0
+        results: list[BlurCandidate] = []
+        for face in face_boxes:
+            try:
+                f = face.clamped(width, height)
+            except ValueError:
+                continue
+            fw = f.x1 - f.x0
+            fh = f.y1 - f.y0
+            if fw < 24 or fh < 24:
+                continue
+            cx = 0.5 * (f.x0 + f.x1)
+            partial_top_face = f.y0 < height * 0.28 or fh < height * 0.24
+            sy0 = min(height - 1, int(round(f.y1 + fh * 0.05)))
+            sy1 = min(height, int(round(f.y1 + fh * 2.85)))
+            if partial_top_face:
+                sy1 = height
+                half_width = max(fw * 1.15, width * 0.14)
+            else:
+                half_width = fw * 1.15
+            sx0 = max(0, int(round(cx - half_width)))
+            sx1 = min(width, int(round(cx + half_width)))
+            if sy1 - sy0 < 32 or sx1 - sx0 < 32:
+                continue
+
+            ref_x0 = max(0, int(round(cx - fw * 1.65)))
+            ref_x1 = min(width, int(round(cx + fw * 1.65)))
+            ref_y0 = max(0, int(round(f.y0)))
+            ref_y1 = sy1
+            ref_patch = lap_rms[ref_y0:ref_y1, ref_x0:ref_x1]
+            ref_valid = ~excluded[ref_y0:ref_y1, ref_x0:ref_x1]
+            if not bool(ref_valid.any().item()):
+                continue
+            sharp_ref = float(torch.quantile(ref_patch[ref_valid], 0.82).item())
+            if sharp_ref < 3.0:
+                continue
+
+            sub_lap = lap_rms[sy0:sy1, sx0:sx1]
+            sub_excluded = excluded[sy0:sy1, sx0:sx1]
+            low = (sub_lap < sharp_ref * 0.48) & ~sub_excluded
+            low = _binary_opening_gpu(torch, low, 5)
+            low = _binary_closing_gpu(torch, low, 15)
+            support_pixels = int(low.sum().item())
+            if support_pixels == 0 or support_pixels < minimum_area * 0.42:
+                continue
+            compact = low.to(device="cpu", dtype=torch.uint8).numpy().astype(bool, copy=False)
+            for bx0, by0, bx1, by1, fill in _component_boxes(compact):
+                area = (bx1 - bx0) * (by1 - by0)
+                if area < minimum_area or fill < 0.42:
+                    continue
+                gx0, gy0, gx1, gy1 = sx0 + bx0, sy0 + by0, sx0 + bx1, sy0 + by1
+                inside_median = _median(torch, lap_rms[gy0:gy1, gx0:gx1])
+                bcx = 0.5 * (gx0 + gx1)
+                center_tolerance = max(fw * 0.95, width * 0.14) if partial_top_face else fw * 0.90
+                if abs(bcx - cx) > center_tolerance:
+                    continue
+                ratio = sharp_ref / max(inside_median, 0.25)
+                if ratio < 1.95:
+                    continue
+                confidence = float(np.clip((ratio - 1.65) / 3.5, 0.25, 1.0))
+                results.append(BlurCandidate(Box(float(gx0), float(gy0), float(gx1), float(gy1)), confidence))
+
+        deduped: list[BlurCandidate] = []
+        for item in sorted(results, key=lambda candidate: (-candidate.confidence, -candidate.box.area)):
+            if any(_box_iou(item.box, prior.box) >= 0.45 for prior in deduped):
+                continue
+            deduped.append(item)
+        return deduped
 
 
 def detect_localized_blur_gpu(
@@ -325,16 +471,13 @@ def detect_localized_blur_gpu(
             x0, y0, x1, y1 = map(int, (clipped.x0, clipped.y0, clipped.x1, clipped.y1))
             excluded[y0:y1, x0:x1] = True
         low_detail &= ~excluded
-        compact_mask = low_detail.to(device="cpu", dtype=torch.uint8).numpy().astype(bool, copy=False)
-        try:
-            from scipy import ndimage
-
-            compact_mask = ndimage.binary_opening(compact_mask, structure=np.ones((3, 3), dtype=bool))
-            compact_mask = ndimage.binary_closing(compact_mask, structure=np.ones((9, 9), dtype=bool))
-        except ImportError:
-            pass
-
         minimum_area = width * height * min_area_percent / 100.0
+        low_detail = _binary_opening_gpu(torch, low_detail, 3)
+        low_detail = _binary_closing_gpu(torch, low_detail, 9)
+        support_pixels = int(low_detail.sum().item())
+        if support_pixels == 0 or support_pixels < minimum_area * 0.48:
+            return []
+        compact_mask = low_detail.to(device="cpu", dtype=torch.uint8).numpy().astype(bool, copy=False)
         candidates: list[BlurCandidate] = []
         for x0, y0, x1, y1, fill in _component_boxes(compact_mask):
             box_area = (x1 - x0) * (y1 - y0)

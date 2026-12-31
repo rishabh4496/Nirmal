@@ -11,6 +11,7 @@ from scipy.ndimage import gaussian_filter
 from nirmal.scanner.detector import DetectorArtifact, RfdetrDetector
 from nirmal.scanner.grouping import group_positive_spans
 from nirmal.scanner.multi_pattern import (
+    MosaicCandidate,
     MultiPatternScanner,
     YuNetFaceRouter,
     _expand_box_to_local_mosaic_edges,
@@ -102,6 +103,20 @@ def test_expand_box_to_local_mosaic_edges_covers_33_by_19_overhang() -> None:
     assert expanded.x1 < target[2] + 24
 
 
+def test_expand_box_to_local_mosaic_edges_covers_20_by_8_fine_mosaic() -> None:
+    target = (96, 72, 224, 136)
+    image = _pixelate_region(_lattice_texture(240, 320, seed=48), target, 20, 8)
+    partial = Box(96, 72, 180, 136)
+
+    expanded = _expand_box_to_local_mosaic_edges(image, partial)
+
+    assert expanded.x0 <= target[0] + 4
+    assert expanded.x1 >= target[2] - 4
+    assert expanded.y0 <= target[1] + 4
+    assert expanded.y1 >= target[3] - 4
+    assert expanded.x1 < target[2] + 24
+
+
 def test_detects_large_localized_gaussian_blur_rectangle() -> None:
     image = _texture(384, 512, seed=97)
     target = (160, 104, 352, 280)
@@ -113,6 +128,62 @@ def test_detects_large_localized_gaussian_blur_rectangle() -> None:
     assert candidates
     assert max(_overlap(candidate.box, target) for candidate in candidates) >= 0.68
     assert max(candidate.confidence for candidate in candidates) > 0.25
+
+
+def test_scanner_detects_gaussian_blurred_face_inside_clean_face_proposal() -> None:
+    image = _texture(384, 512, seed=98)
+    face = Box(196, 108, 316, 228)
+    x0, y0, x1, y1 = map(int, (face.x0, face.y0, face.x1, face.y1))
+    image[y0:y1, x0:x1] = np.asarray(
+        gaussian_filter(image[y0:y1, x0:x1].astype(np.float32), sigma=(18, 18, 0)),
+        dtype=np.uint8,
+    )
+
+    class FaceRouter:
+        def detect_faces(self, image_rgb, *, candidate_boxes=()):
+            return (face,)
+
+    scanner = MultiPatternScanner(face_router=FaceRouter(), use_gpu=False)  # type: ignore[arg-type]
+    detections = scanner.detect(0, image)
+
+    blurred_faces = [item for item in detections if item.kind == "localized_blur"]
+    assert blurred_faces
+    assert max(_overlap(item.box, (x0, y0, x1, y1)) for item in blurred_faces) >= 0.55
+
+
+def test_scan_video_skips_local_rescan_for_tight_high_confidence_mosaic(tmp_path, monkeypatch) -> None:
+    import av
+
+    source = tmp_path / "tight-mosaic.mp4"
+    with av.open(str(source), mode="w") as output:
+        stream = output.add_stream("mpeg4", rate=24)
+        stream.codec_context.width = 64
+        stream.codec_context.height = 48
+        stream.codec_context.pix_fmt = "yuv420p"
+        frame = av.VideoFrame.from_ndarray(np.full((48, 64, 3), 128, dtype=np.uint8), format="rgb24")
+        for packet in stream.encode(frame):
+            output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+
+    box = Box(8, 8, 40, 40)
+    candidate = MosaicCandidate(box, 16, 16, 0.92)
+    scanner = MultiPatternScanner(use_gpu=False)
+
+    def detect(frame_index, image_rgb, *, threshold=0.35):
+        scanner._last_mosaic_candidates = (candidate,)
+        scanner._last_detection_frame = frame_index
+        return (Detection(frame_index, "mosaic_ltx", candidate.confidence, candidate.box),)
+
+    monkeypatch.setattr(scanner, "detect", detect)
+    monkeypatch.setattr(
+        "nirmal.scanner.multi_pattern._expand_box_to_local_mosaic_edges",
+        lambda *_args, **_kwargs: pytest.fail("tight full-frame mosaic candidate was rescanned"),
+    )
+
+    result = scanner.scan_video(source, sample_stride=1)
+
+    assert result.frame_count == 1
 
 
 def test_clean_sharp_textured_frame_has_no_mosaic_or_blur_false_positives() -> None:

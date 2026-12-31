@@ -109,6 +109,90 @@ def test_cuda_localized_blur_parity_for_sigma_18() -> None:
     )
 
 
+@pytest.mark.parametrize("kernel_size", (3, 9))
+def test_cuda_binary_morphology_matches_scipy_at_image_borders(kernel_size: int) -> None:
+    import torch
+    from scipy import ndimage
+
+    gpu = _gpu_kernels()
+    if not gpu.gpu_scanner_available():
+        pytest.skip("CUDA scanner is unavailable")
+    mask = np.zeros((31, 37), dtype=bool)
+    mask[0:9, 0:12] = True
+    mask[7:25, 13:29] = True
+    mask[12:16, 17:21] = False
+    mask[-5:, -7:] = True
+    structure = np.ones((kernel_size, kernel_size), dtype=bool)
+    tensor = torch.as_tensor(mask, device="cuda")
+
+    for operation, scipy_operation in (
+        ("dilation", ndimage.binary_dilation),
+        ("erosion", ndimage.binary_erosion),
+        ("opening", ndimage.binary_opening),
+        ("closing", ndimage.binary_closing),
+    ):
+        accelerated = getattr(gpu, f"_binary_{operation}_gpu")(torch, tensor, kernel_size)
+        expected = scipy_operation(mask, structure=structure)
+        np.testing.assert_array_equal(accelerated.cpu().numpy(), expected)
+
+
+def test_cuda_subject_torso_blur_matches_cpu_candidate() -> None:
+    gpu = _gpu_kernels()
+    if not gpu.gpu_scanner_available():
+        pytest.skip("CUDA scanner is unavailable")
+    from nirmal.scanner.multi_pattern import detect_subject_torso_blur
+
+    image = _texture(512, 512, seed=123)
+    face = Box(200.0, 40.0, 312.0, 152.0)
+    target = (185, 165, 325, 360)
+    image[target[1]:target[3], target[0]:target[2]] = np.asarray(
+        gaussian_filter(image[target[1]:target[3], target[0]:target[2]].astype(np.float32), sigma=(14, 14, 0)),
+        dtype=np.uint8,
+    )
+
+    reference = detect_subject_torso_blur(image, [face])
+    accelerated = gpu.detect_subject_torso_blur_gpu(image, [face])
+
+    assert reference
+    assert accelerated
+    assert max(_iou(left.box, right.box) for left in reference for right in accelerated) >= 0.82
+
+
+def test_cuda_scanner_routes_torso_blur_through_gpu_detector(monkeypatch) -> None:
+    gpu = _gpu_kernels()
+    if not gpu.gpu_scanner_available():
+        pytest.skip("CUDA scanner is unavailable")
+    from nirmal.scanner import multi_pattern as mp
+
+    face = Box(200, 40, 312, 152)
+    torso = mp.BlurCandidate(Box(185, 165, 325, 360), 0.8)
+    image = _texture(512, 512, seed=123)
+    calls = []
+
+    class Detector:
+        def detect(self, frame_index, image_rgb, *, threshold):
+            return (mp.Detection(frame_index, "face_mosaic", 0.9, face),)
+
+    class FaceRouter:
+        def detect_faces(self, image_rgb, *, candidate_boxes=()):
+            return (face,)
+
+    monkeypatch.setattr(gpu, "detect_mosaic_blocks_gpu", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(gpu, "detect_localized_blur_gpu", lambda *_args, **_kwargs: [])
+
+    def detect_torso(*args, **kwargs):
+        calls.append((args, kwargs))
+        return [torso]
+
+    monkeypatch.setattr(gpu, "detect_subject_torso_blur_gpu", detect_torso)
+    scanner = MultiPatternScanner(Detector(), face_router=FaceRouter(), use_gpu=True)  # type: ignore[arg-type]
+
+    detections = scanner.detect(0, image)
+
+    assert len(calls) == 1
+    assert any(item.kind == "localized_blur" and _iou(item.box, torso.box) >= 0.95 for item in detections)
+
+
 def test_cuda_clean_frame_has_no_mosaic_or_blur_false_positives() -> None:
     gpu = _gpu_kernels()
     if not gpu.gpu_scanner_available():
