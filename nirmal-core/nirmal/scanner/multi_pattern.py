@@ -897,7 +897,7 @@ def detect_subject_torso_blur(
         sy0 = min(height - 1, int(round(f.y1 + fh * 0.05)))
         sy1 = min(height, int(round(f.y1 + fh * 2.85)))
         if partial_top_face:
-            sy1 = min(height, max(sy1, int(round(height * 0.96))))
+            sy1 = height
             half_width = max(fw * 1.15, width * 0.14)
         else:
             half_width = fw * 1.15
@@ -1328,6 +1328,40 @@ class MultiPatternScanner:
                 else:
                     merged_consolidated.append(item)
             consolidated = merged_consolidated
+        face_boxes = [item.box for item in consolidated if item.kind == "face_mosaic"]
+        if face_boxes:
+            clamped_blurs: list[Detection] = []
+            for item in consolidated:
+                if item.kind != "localized_blur":
+                    clamped_blurs.append(item)
+                    continue
+                containing_faces = [
+                    face
+                    for face in face_boxes
+                    if item.box.x0 <= 0.5 * (face.x0 + face.x1) <= item.box.x1
+                ]
+                if not containing_faces:
+                    clamped_blurs.append(item)
+                    continue
+                face = min(
+                    containing_faces,
+                    key=lambda box: abs(0.5 * (box.x0 + box.x1) - 0.5 * (item.box.x0 + item.box.x1)),
+                )
+                face_cx = 0.5 * (face.x0 + face.x1)
+                face_width = face.x1 - face.x0
+                max_blur_width = max(420.0, face_width * 2.8)
+                blur_width = item.box.x1 - item.box.x0
+                if blur_width > max_blur_width:
+                    half_width = max(210.0, face_width * 1.40)
+                    box = Box(
+                        max(item.box.x0, face_cx - half_width),
+                        item.box.y0,
+                        min(item.box.x1, face_cx + half_width),
+                        item.box.y1,
+                    ).clamped(width, height)
+                    item = Detection(frame_index, item.kind, item.score, box)
+                clamped_blurs.append(item)
+            consolidated = clamped_blurs
         return self._temporal_smooth(consolidated, frame_index, width, height)
 
     def reset_tracks(self) -> None:
@@ -1355,6 +1389,7 @@ class MultiPatternScanner:
         path = Path(video_path)
         self.reset_tracks()
         regions: dict[int, tuple[Detection, ...]] = {}
+        sampled_frames: set[int] = set()
         hard_cuts: list[int] = []
         width = height = 0
         frame_count = 0
@@ -1404,6 +1439,7 @@ class MultiPatternScanner:
                 prev_thumb = thumb
 
                 if idx % sample_stride == 0 or is_cut:
+                    sampled_frames.add(idx)
                     sampled_dets = self.detect(idx, rgb, threshold=threshold)
                     if refine_local_stride1:
                         sampled_dets = tuple(
@@ -1460,6 +1496,7 @@ class MultiPatternScanner:
             height=height,
             hard_cut_frames=tuple(hard_cuts),
             max_gap_frames=max(24, sample_stride * 3),
+            sampled_frame_indices=frozenset(sampled_frames),
         )
         return MultiPatternScanResult(
             frame_count=frame_count,
@@ -1478,6 +1515,7 @@ def _consolidate_shot_tracks(
     height: int,
     hard_cut_frames: tuple[int, ...],
     max_gap_frames: int = 24,
+    sampled_frame_indices: frozenset[int] | None = None,
 ) -> dict[int, tuple[Detection, ...]]:
     """Prune transient far-from-subject false positives and bridge short within-shot gaps."""
     if frame_count <= 0:
@@ -1497,7 +1535,7 @@ def _consolidate_shot_tracks(
                     face_widths.append(d.box.x1 - d.box.x0)
         has_face_anchor = len(face_centers) >= max(2, int(0.25 * (s_end - s_start)))
         anchor_cx = float(np.median(face_centers)) if has_face_anchor else None
-        anchor_fw = float(np.median(face_widths)) if has_face_anchor else None
+        anchor_fw = float(np.percentile(face_widths, 75)) if has_face_anchor else None
         single_subject = False
         selected_face_ids: dict[int, int] = {}
         if has_face_anchor and anchor_cx is not None and anchor_fw is not None:
@@ -1529,6 +1567,24 @@ def _consolidate_shot_tracks(
         # Step 1: filter isolated outlier detections far outside the subject column
         shot_by_kind: dict[str, dict[int, list[Detection]]] = {}
         for fi in shot_frames:
+            selected_face = next(
+                (
+                    d
+                    for d in regions.get(fi, ())
+                    if d.kind == "face_mosaic" and selected_face_ids.get(fi) == id(d)
+                ),
+                None,
+            )
+            sub_cx = (
+                0.5 * (selected_face.box.x0 + selected_face.box.x1)
+                if selected_face is not None
+                else anchor_cx
+            )
+            sub_fw = (
+                selected_face.box.x1 - selected_face.box.x0
+                if selected_face is not None
+                else anchor_fw
+            )
             for d in regions.get(fi, ()):
                 if has_face_anchor and anchor_cx is not None and anchor_fw is not None:
                     dcx = 0.5 * (d.box.x0 + d.box.x1)
@@ -1536,16 +1592,52 @@ def _consolidate_shot_tracks(
                     if d.kind == "localized_blur":
                         max_width = max(320.0, anchor_fw * 2.6)
                         max_edge_distance = max(240.0, anchor_fw * 1.45)
-                        edge_distance = max(anchor_cx - d.box.x0, d.box.x1 - anchor_cx)
-                        if d.box.x1 - d.box.x0 > max_width or edge_distance > max_edge_distance:
+                        subject_cx = sub_cx if sub_cx is not None else anchor_cx
+                        edge_distance = max(subject_cx - d.box.x0, d.box.x1 - subject_cx)
+                        spans_subject_center = d.box.x0 <= subject_cx <= d.box.x1
+                        exceeds_budget = d.box.x1 - d.box.x0 > max_width or edge_distance > max_edge_distance
+                        if spans_subject_center and exceeds_budget:
+                            subject_width = sub_fw if sub_fw is not None else anchor_fw
+                            half_width = max(210.0, subject_width * 1.40)
+                            clamped_box = Box(
+                                max(d.box.x0, subject_cx - half_width),
+                                d.box.y0,
+                                min(d.box.x1, subject_cx + half_width),
+                                d.box.y1,
+                            ).clamped(width, height)
+                            d = Detection(fi, d.kind, d.score, clamped_box)
+                            dcx = 0.5 * (d.box.x0 + d.box.x1)
+                        elif not spans_subject_center and (
+                            exceeds_budget or abs(dcx - subject_cx) > max_dist
+                        ):
                             continue
-                    if d.kind in ("localized_blur", "mosaic_ltx") and abs(dcx - anchor_cx) > max_dist:
+                    subject_cx = sub_cx if sub_cx is not None else anchor_cx
+                    if d.kind in ("localized_blur", "mosaic_ltx") and abs(dcx - subject_cx) > max_dist:
                         continue
                     if d.kind == "face_mosaic" and single_subject:
                         if abs(dcx - anchor_cx) > max(96.0, anchor_fw * 0.75):
                             continue
                         if selected_face_ids.get(fi) != id(d):
-                            continue
+                            if selected_face is None:
+                                continue
+                            overlap_width = max(
+                                0.0,
+                                min(d.box.x1, selected_face.box.x1) - max(d.box.x0, selected_face.box.x0),
+                            )
+                            overlap_ratio = overlap_width / max(
+                                1.0,
+                                min(
+                                    d.box.x1 - d.box.x0,
+                                    selected_face.box.x1 - selected_face.box.x0,
+                                ),
+                            )
+                            vertical_gap = max(
+                                0.0,
+                                selected_face.box.y0 - d.box.y1,
+                                d.box.y0 - selected_face.box.y1,
+                            )
+                            if overlap_ratio < 0.60 or vertical_gap > max(24.0, height * 0.05):
+                                continue
                     elif d.kind == "face_mosaic" and abs(dcx - anchor_cx) > max_dist:
                         continue
                 shot_by_kind.setdefault(d.kind, {}).setdefault(fi, []).append(d)
@@ -1580,13 +1672,20 @@ def _consolidate_shot_tracks(
         # Lower-torso blur can disappear while an unrelated upper hair blur
         # remains present every frame. Bridge only verified lower-torso anchors
         # inside this shot, independently of those upper localized_blur boxes.
+        def is_lower_torso(detection: Detection) -> bool:
+            return (
+                detection.kind == "localized_blur"
+                and detection.box.y1 >= height * 0.72
+                and detection.box.y1 - detection.box.y0 >= height * 0.24
+                and detection.box.x1 - detection.box.x0 >= width * 0.16
+            )
+
         lower_by_frame: dict[int, list[Detection]] = {}
         for fi, detections in shot_by_kind.get("localized_blur", {}).items():
+            if sampled_frame_indices is not None and fi not in sampled_frame_indices:
+                continue
             for detection in detections:
-                if (
-                    detection.box.y1 >= height * 0.72
-                    and detection.box.y1 - detection.box.y0 >= height * 0.20
-                ):
+                if is_lower_torso(detection):
                     lower_by_frame.setdefault(fi, []).append(detection)
         lower_frames = sorted(lower_by_frame)
         max_lower_gap = max(64, max_gap_frames * 2)
@@ -1607,17 +1706,37 @@ def _consolidate_shot_tracks(
                     left_box.x1 * (1.0 - amount) + right_box.x1 * amount,
                     left_box.y1 * (1.0 - amount) + right_box.y1 * amount,
                 ).clamped(width, height)
-                already_covered = any(
-                    detection.kind == "localized_blur"
-                    and detection.box.y1 >= height * 0.72
-                    and detection.box.y1 - detection.box.y0 >= height * 0.20
-                    and _box_iou(detection.box, interp_box) >= 0.45
+                already_covered = (
+                    sampled_frame_indices is None or frame_index in sampled_frame_indices
+                ) and any(
+                    is_lower_torso(detection) and _box_iou(detection.box, interp_box) >= 0.45
                     for detection in out[frame_index]
                 )
                 if already_covered:
                     continue
                 interp_score = float(np.clip((left_score * (1.0 - amount) + right_score * amount) * 0.9, 0.0, 1.0))
                 out[frame_index].append(Detection(frame_index, "localized_blur", interp_score, interp_box))
+
+        if lower_frames:
+            first_lower = lower_frames[0]
+            if first_lower - s_start <= 8:
+                first_box = _union_box([detection.box for detection in lower_by_frame[first_lower]])
+                first_score = max(detection.score for detection in lower_by_frame[first_lower])
+                for frame_index in range(s_start, first_lower):
+                    if not any(is_lower_torso(detection) for detection in out[frame_index]):
+                        out[frame_index].append(
+                            Detection(frame_index, "localized_blur", first_score, first_box)
+                        )
+
+            last_lower = lower_frames[-1]
+            if (s_end - 1) - last_lower <= 8:
+                last_box = _union_box([detection.box for detection in lower_by_frame[last_lower]])
+                last_score = max(detection.score for detection in lower_by_frame[last_lower])
+                for frame_index in range(last_lower + 1, s_end):
+                    if not any(is_lower_torso(detection) for detection in out[frame_index]):
+                        out[frame_index].append(
+                            Detection(frame_index, "localized_blur", last_score, last_box)
+                        )
 
     return {fi: tuple(dets) for fi, dets in out.items() if dets}
 

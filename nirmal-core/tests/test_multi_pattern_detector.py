@@ -402,6 +402,135 @@ def test_detect_subject_torso_blur_reaches_dress_below_partial_top_face() -> Non
 
     assert candidates
     assert max(_overlap(candidate.box, torso) for candidate in candidates) >= 0.60
+    assert max(candidate.box.y1 for candidate in candidates) > 691
+
+
+def test_detect_clamps_wide_blur_that_spans_face_mosaic_center(monkeypatch) -> None:
+    from nirmal.scanner import multi_pattern as mp
+
+    face = Box(310, 40, 410, 140)
+
+    class Detector:
+        def detect(self, frame_index, image, *, threshold):
+            return (Detection(frame_index, "face_mosaic", 0.9, face),)
+
+    class FaceRouter:
+        def detect_faces(self, image, *, candidate_boxes=()):
+            return (face,)
+
+    scanner = MultiPatternScanner(
+        Detector(),
+        face_router=FaceRouter(),  # type: ignore[arg-type]
+        use_gpu=False,
+        hysteresis_frames=0,
+    )
+    monkeypatch.setattr(mp, "detect_mosaic_blocks", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        mp,
+        "detect_localized_blur",
+        lambda *_args, **_kwargs: [mp.BlurCandidate(Box(100, 300, 620, 700), 0.8)],
+    )
+    monkeypatch.setattr(mp, "detect_subject_torso_blur", lambda *_args, **_kwargs: [])
+
+    detections = scanner.detect(0, np.full((720, 1280, 3), 120, dtype=np.uint8))
+
+    blur = next(item for item in detections if item.kind == "localized_blur")
+    assert blur.box == Box(150, 300, 570, 700)
+
+
+def test_consolidate_clamps_subject_spanning_wide_torso_blurs_and_prunes_wide_stray() -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    face = Box(509, 57, 775, 250)
+    frame_120_blur = Box(165, 306, 754, 692)
+    frame_424_blur = Box(312, 95, 1180, 716)
+    wide_stray = Box(789, 385, 1276, 716)
+    regions = {
+        0: (Detection(0, "face_mosaic", 0.9, face), Detection(0, "localized_blur", 0.7, frame_120_blur)),
+        1: (Detection(1, "face_mosaic", 0.9, face), Detection(1, "localized_blur", 0.7, frame_424_blur)),
+        2: (Detection(2, "face_mosaic", 0.9, face), Detection(2, "localized_blur", 0.7, wide_stray)),
+        3: (Detection(3, "face_mosaic", 0.9, face),),
+    }
+
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=4,
+        width=1280,
+        height=720,
+        hard_cut_frames=(),
+    )
+
+    first_blur = next(item for item in consolidated[0] if item.kind == "localized_blur")
+    second_blur = next(item for item in consolidated[1] if item.kind == "localized_blur")
+    assert first_blur.box.x0 == pytest.approx(269.6)
+    assert (first_blur.box.y0, first_blur.box.x1, first_blur.box.y1) == (306, 754, 692)
+    assert (second_blur.box.x0, second_blur.box.y0, second_blur.box.y1) == (312, 95, 716)
+    assert second_blur.box.x1 == pytest.approx(1014.4)
+    assert not any(
+        item.kind == "localized_blur" and item.box == wide_stray
+        for item in consolidated[2]
+    )
+
+
+def test_consolidate_uses_upper_quartile_face_width_for_torso_budget() -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    narrow_face = Box(627, 60, 725, 190)
+    wider_face = Box(562, 19, 790, 303)
+    torso_boxes = {
+        560: Box(425, 188, 903, 684),
+        568: Box(441, 138, 878, 713),
+        574: Box(429, 164, 893, 713),
+    }
+    regions: dict[int, tuple[Detection, ...]] = {}
+    for frame_index in range(580):
+        face = narrow_face if frame_index < 377 else wider_face
+        detections = [Detection(frame_index, "face_mosaic", 0.9, face)]
+        if frame_index in torso_boxes:
+            detections.append(Detection(frame_index, "localized_blur", 0.7, torso_boxes[frame_index]))
+        regions[frame_index] = tuple(detections)
+
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=580,
+        width=1280,
+        height=720,
+        hard_cut_frames=(),
+    )
+
+    for frame_index, box in torso_boxes.items():
+        assert any(
+            item.kind == "localized_blur" and item.box == box
+            for item in consolidated[frame_index]
+        )
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    [Box(370, 570, 511, 677), Box(425, 530, 595, 680)],
+)
+def test_consolidate_small_bottom_fragment_does_not_block_lower_torso_bridge(fragment: Box) -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    torso = Box(400, 500, 620, 680)
+    regions = {
+        480: (Detection(480, "localized_blur", 0.8, torso),),
+        488: (Detection(488, "localized_blur", 0.6, fragment),),
+        496: (Detection(496, "localized_blur", 0.8, torso),),
+    }
+
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=520,
+        width=1280,
+        height=720,
+        hard_cut_frames=(),
+    )
+
+    assert any(
+        item.kind == "localized_blur" and item.box == torso
+        for item in consolidated[488]
+    )
 
 
 def test_consolidate_shot_tracks_bridges_short_gaps_and_prunes_far_outliers_without_crossing_cuts() -> None:
@@ -472,7 +601,10 @@ def test_consolidate_bridges_lower_torso_blur_through_hair_without_crossing_cut_
     assert midpoint[0].box.x1 == pytest.approx(732.5)
     assert midpoint[0].box.y1 == pytest.approx(713.0)
 
-    assert all(not lower_torso_detections(frame_index) for frame_index in (*range(557, 560), *range(561, 564)))
+    assert all(lower_torso_detections(frame_index) for frame_index in range(557, 560))
+    assert all(lower_torso_detections(frame_index) for frame_index in range(560, 564))
+    assert lower_torso_detections(559)[0].box == left_torso
+    assert lower_torso_detections(560)[0].box == right_torso
     assert all(
         not any(detection.kind == "localized_blur" for detection in consolidated.get(frame_index, ()))
         for frame_index in range(570, 580)
@@ -511,6 +643,37 @@ def test_consolidate_prunes_wide_stray_blur_and_single_subject_face_outlier() ->
     assert len(frame_one_faces) == 1
     assert frame_one_faces[0].box == main_face
     assert frame_one_blurs == [Detection(1, "localized_blur", 0.8, torso_blur)]
+
+
+def test_consolidate_keeps_vertically_adjacent_face_mosaic_fragment_for_selected_subject() -> None:
+    from nirmal.scanner.multi_pattern import _consolidate_shot_tracks
+
+    main_face = Box(495, 152, 625, 315)
+    upper_fragment = Box(495, 58, 593, 125)
+    far_face = Box(900, 60, 1060, 220)
+    regions = {
+        0: (Detection(0, "face_mosaic", 0.9, main_face),),
+        1: (
+            Detection(1, "face_mosaic", 0.9, main_face),
+            Detection(1, "face_mosaic", 0.8, upper_fragment),
+            Detection(1, "face_mosaic", 0.7, far_face),
+        ),
+        2: (Detection(2, "face_mosaic", 0.9, main_face),),
+        3: (Detection(3, "face_mosaic", 0.9, main_face),),
+    }
+
+    consolidated = _consolidate_shot_tracks(
+        regions,
+        frame_count=4,
+        width=1280,
+        height=720,
+        hard_cut_frames=(),
+    )
+
+    frame_one_faces = [item.box for item in consolidated[1] if item.kind == "face_mosaic"]
+    assert main_face in frame_one_faces
+    assert upper_fragment in frame_one_faces
+    assert far_face not in frame_one_faces
 
 
 def test_scan_video_interpolates_between_sampled_anchor_boxes(monkeypatch) -> None:
@@ -566,6 +729,60 @@ def test_scan_video_interpolates_between_sampled_anchor_boxes(monkeypatch) -> No
     intermediate = next(d for d in result.regions[2] if d.kind == "mosaic_ltx")
     assert intermediate.box == expected
     assert _overlap(intermediate.box, (30, 20, 50, 40)) == pytest.approx(1.0)
+
+
+def test_scan_video_lower_torso_bridge_uses_sampled_anchors_not_fragment_interpolation(monkeypatch) -> None:
+    class Frame:
+        def __init__(self, image: np.ndarray) -> None:
+            self.image = image
+
+        def to_ndarray(self, *, format: str) -> np.ndarray:
+            assert format == "rgb24"
+            return self.image
+
+    class Stream:
+        type = "video"
+        index = 0
+
+    class Container:
+        def __init__(self, frames) -> None:
+            self.frames = frames
+            self.streams = [Stream()]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def decode(self, *, streams: int):
+            assert streams == 0
+            return iter(self.frames)
+
+    image = np.full((720, 1280, 3), 100, dtype=np.uint8)
+    fake_av = types.ModuleType("av")
+    fake_av.open = lambda *_args, **_kwargs: Container([Frame(image) for _ in range(17)])
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+
+    scanner = MultiPatternScanner(face_router=YuNetFaceRouter(Path("missing-yunet.onnx")))
+    torso = Box(400, 300, 750, 713)
+    fragment = Box(370, 570, 512, 676)
+
+    def detect(frame_index: int, _image: np.ndarray, *, threshold: float):
+        assert threshold == pytest.approx(0.35)
+        if frame_index == 8:
+            return (Detection(frame_index, "localized_blur", 0.7, fragment),)
+        return (Detection(frame_index, "localized_blur", 0.8, torso),)
+
+    scanner.detect = detect  # type: ignore[method-assign]
+    result = scanner.scan_video(
+        "unused.mp4",
+        sample_stride=8,
+        refine_local_stride1=False,
+        hard_cut_mad_threshold=1000.0,
+    )
+
+    assert any(item.kind == "localized_blur" and item.box == torso for item in result.regions[8])
 
 
 def test_interpolate_detections_bridges_face_mosaic_and_mosaic_ltx_label_flip() -> None:
