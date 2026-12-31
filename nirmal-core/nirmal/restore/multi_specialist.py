@@ -522,7 +522,11 @@ class MultiSpecialistOrchestrator:
                         continue
 
                     next_path = temp_dir / f"{name}.rgb"
+                    keep_loaded_state = (False, None)
                     try:
+                        keep_loaded_state = _enable_body_keep_loaded(
+                            model, enabled=name == "body_mosaic"
+                        )
                         frames_done = self._run_specialist_stage(
                             np=np,
                             input_path=current_path,
@@ -541,9 +545,14 @@ class MultiSpecialistOrchestrator:
                             if any(region.kind in kinds for region in item.regions)
                         )
                     finally:
-                        _release_component(model)
-                        del model
-                        self._cleanup_between_stages()
+                        try:
+                            _restore_body_keep_loaded(model, keep_loaded_state)
+                        finally:
+                            try:
+                                _release_component(model)
+                            finally:
+                                del model
+                                self._cleanup_between_stages()
                     current_path = next_path
                     elapsed = time.perf_counter() - started
                     stages.append(self._stage_metrics(name, elapsed, frames_done))
@@ -865,7 +874,11 @@ class MultiSpecialistOrchestrator:
                 model = resolver()
                 if model is None:
                     continue
+                keep_loaded_state = (False, None)
                 try:
+                    keep_loaded_state = _enable_body_keep_loaded(
+                        model, enabled=name == "body_mosaic"
+                    )
                     for batch_indices in _temporal_batches(
                         specialist_regions, kinds, self.config.temporal_batch_frames
                     ):
@@ -896,8 +909,13 @@ class MultiSpecialistOrchestrator:
                         _progress(progress_callback, name, len(batch_indices), len(active_indices))
                     restored_stage_frame_indices[name].update(active_indices)
                 finally:
-                    _release_component(model)
-                    self._cleanup_between_stages()
+                    try:
+                        _restore_body_keep_loaded(model, keep_loaded_state)
+                    finally:
+                        try:
+                            _release_component(model)
+                        finally:
+                            self._cleanup_between_stages()
 
         if self.face_identity_refiner is not None or self.config.enable_face_identity_lock:
             refiner = self.face_identity_refiner
@@ -1435,6 +1453,23 @@ def _release_component(component: Any) -> None:
             return
 
 
+def _enable_body_keep_loaded(restorer: Any, *, enabled: bool) -> tuple[bool, Any]:
+    if not enabled:
+        return False, None
+    try:
+        previous = getattr(restorer, "keep_loaded")
+    except AttributeError:
+        return False, None
+    setattr(restorer, "keep_loaded", True)
+    return True, previous
+
+
+def _restore_body_keep_loaded(restorer: Any, state: tuple[bool, Any]) -> None:
+    should_restore, previous = state
+    if should_restore:
+        setattr(restorer, "keep_loaded", previous)
+
+
 def _check_cancel(cancel_check: Callable[[], bool] | None, stage: str) -> None:
     if cancel_check is not None and cancel_check():
         raise RestorationCancelledError(f"multi-specialist run cancelled during {stage}")
@@ -1838,13 +1873,19 @@ def _restore_batch(
         return out
     elif hasattr(restorer, "restore_blur_sequence") and kind == "localized_blur":
         out = [frame.copy() for frame in frames]
-        max_slots = max((sum(1 for r in item.regions if r.kind == kind) for item in regions), default=0)
+        frame_boxes = [
+            _coalesce_frame_boxes(
+                [region.box for region in item.regions if region.kind == kind]
+            )
+            for item in regions
+        ]
+        max_slots = max((len(boxes) for boxes in frame_boxes), default=0)
         for slot in range(max_slots):
-            idxs = [i for i, item in enumerate(regions) if sum(1 for r in item.regions if r.kind == kind) > slot]
+            idxs = [i for i, boxes in enumerate(frame_boxes) if len(boxes) > slot]
             if not idxs:
                 continue
             sub_frames = [out[i] for i in idxs]
-            sub_boxes = [[r.box for r in regions[i].regions if r.kind == kind][slot] for i in idxs]
+            sub_boxes = [frame_boxes[i][slot] for i in idxs]
             restored_sub = restorer.restore_blur_sequence(sub_frames, sub_boxes)
             for i, img in zip(idxs, restored_sub, strict=True):
                 out[i] = img
@@ -1886,33 +1927,48 @@ def _restore_kiyo_crops(
     np = _require_numpy()
     output = [np.asarray(frame).copy() for frame in frames]
     slot_count = max((sum(1 for region in item.regions if region.kind == kind) for item in regions), default=0)
+    max_group_frames = 96
     for slot in range(slot_count):
-        crops: list[Any] = []
         targets: list[tuple[int, RegionPlan]] = []
         for local_index, (frame, item) in enumerate(zip(frames, regions, strict=True)):
             candidates = [region for region in item.regions if region.kind == kind]
             if slot >= len(candidates):
                 continue
             plan = candidates[slot]
-            x0, y0, x1, y1 = plan.box
-            crops.append(np.ascontiguousarray(np.asarray(frame)[y0:y1, x0:x1]))
             targets.append((local_index, plan))
         crop_groups: list[tuple[int, ...]] = []
         current: list[int] = []
         previous_local = -2
-        previous_shape: tuple[int, ...] | None = None
         for target_index, (local_index, _) in enumerate(targets):
-            shape = tuple(int(value) for value in crops[target_index].shape)
-            if current and (local_index != previous_local + 1 or shape != previous_shape):
+            if current and (
+                local_index != previous_local + 1
+                or len(current) >= max_group_frames
+            ):
                 crop_groups.append(tuple(current))
                 current = []
             current.append(target_index)
             previous_local = local_index
-            previous_shape = shape
         if current:
             crop_groups.append(tuple(current))
         for indices in crop_groups:
-            batch_crops = np.ascontiguousarray(np.stack([crops[index] for index in indices]))
+            crop_h = max(
+                targets[index][1].box[3] - targets[index][1].box[1]
+                for index in indices
+            )
+            crop_w = max(
+                targets[index][1].box[2] - targets[index][1].box[0]
+                for index in indices
+            )
+            prepared_crops: list[Any] = []
+            crop_origins: list[tuple[int, int]] = []
+            for target_index in indices:
+                local_index, plan = targets[target_index]
+                crop, origin = _centered_kiyo_crop(
+                    np, frames[local_index], plan.box, crop_h=crop_h, crop_w=crop_w
+                )
+                prepared_crops.append(crop)
+                crop_origins.append(origin)
+            batch_crops = np.ascontiguousarray(np.stack(prepared_crops))
             _check_cancel(cancel_check, "body_mosaic")
             result = _invoke_supported(
                 method,
@@ -1929,7 +1985,12 @@ def _restore_kiyo_crops(
             for crop_index, target_index in enumerate(indices):
                 local_index, plan = targets[target_index]
                 x0, y0, x1, y1 = plan.box
-                patch = _resize_lanczos(restored[crop_index], y1 - y0, x1 - x0)
+                restored_crop = _resize_lanczos(restored[crop_index], crop_h, crop_w)
+                crop_x0, crop_y0 = crop_origins[crop_index]
+                patch = restored_crop[
+                    y0 - crop_y0 : y1 - crop_y0,
+                    x0 - crop_x0 : x1 - crop_x0,
+                ]
                 if plan.feather_px > 0:
                     patch = _feather_crop_composite(
                         np,
@@ -1939,6 +2000,75 @@ def _restore_kiyo_crops(
                     )
                 output[local_index][y0:y1, x0:x1] = patch
     return output
+
+
+def _centered_kiyo_crop(
+    np: Any,
+    frame: Any,
+    box: Box,
+    *,
+    crop_h: int,
+    crop_w: int,
+) -> tuple[Any, tuple[int, int]]:
+    image = np.asarray(frame)
+    frame_h, frame_w = image.shape[:2]
+    x0, y0, x1, y1 = box
+    crop_x0 = (x0 + x1 - crop_w) // 2
+    crop_y0 = (y0 + y1 - crop_h) // 2
+    if crop_w <= frame_w:
+        crop_x0 = min(max(crop_x0, 0), frame_w - crop_w)
+    if crop_h <= frame_h:
+        crop_y0 = min(max(crop_y0, 0), frame_h - crop_h)
+
+    source_x0 = max(crop_x0, 0)
+    source_y0 = max(crop_y0, 0)
+    source_x1 = min(crop_x0 + crop_w, frame_w)
+    source_y1 = min(crop_y0 + crop_h, frame_h)
+    crop = np.ascontiguousarray(image[source_y0:source_y1, source_x0:source_x1])
+    pad_top = source_y0 - crop_y0
+    pad_left = source_x0 - crop_x0
+    pad_bottom = crop_y0 + crop_h - source_y1
+    pad_right = crop_x0 + crop_w - source_x1
+    if pad_top or pad_bottom or pad_left or pad_right:
+        crop = np.pad(
+            crop,
+            ((pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),
+            mode="edge",
+        )
+    return np.ascontiguousarray(crop), (crop_x0, crop_y0)
+
+
+def _coalesce_frame_boxes(boxes: Sequence[Box], gap_px: int = 24) -> list[Box]:
+    if type(gap_px) is not int or gap_px < 0:
+        raise ValueError("gap_px must be a non-negative integer")
+    components: list[tuple[int, Box]] = []
+    for source_index, source_box in enumerate(boxes):
+        merged_box = source_box
+        first_index = source_index
+        changed = True
+        while changed:
+            changed = False
+            for component_index, (component_order, component_box) in enumerate(components):
+                if not _boxes_within_gap(merged_box, component_box, gap_px):
+                    continue
+                merged_box = (
+                    min(merged_box[0], component_box[0]),
+                    min(merged_box[1], component_box[1]),
+                    max(merged_box[2], component_box[2]),
+                    max(merged_box[3], component_box[3]),
+                )
+                first_index = min(first_index, component_order)
+                del components[component_index]
+                changed = True
+                break
+        components.append((first_index, merged_box))
+    return [box for _, box in sorted(components, key=lambda component: component[0])]
+
+
+def _boxes_within_gap(left: Box, right: Box, gap_px: int) -> bool:
+    x_gap = max(0, max(left[0], right[0]) - min(left[2], right[2]))
+    y_gap = max(0, max(left[1], right[1]) - min(left[3], right[3]))
+    return x_gap <= gap_px and y_gap <= gap_px
 
 
 def _feather_crop_composite(np: Any, source: Any, restored: Any, feather_px: int) -> Any:

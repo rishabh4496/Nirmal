@@ -400,6 +400,123 @@ def test_kiyo_crop_output_keeps_cosine_feathered_roi_edges() -> None:
     assert np.array_equal(result[5, 5], np.full((3,), 240, dtype=np.uint8))
 
 
+def test_kiyo_groups_contiguous_crops_with_growing_boxes_into_one_batch() -> None:
+    widths = (100, 102, 104, 106, 108, 110)
+    frames = [
+        np.full((40, 180, 3), index + 1, dtype=np.uint8)
+        for index in range(len(widths))
+    ]
+    regions = tuple(
+        FrameRegions(
+            index,
+            (RegionPlan("mosaic_ltx", (30, 10, 30 + width, 22)),),
+        )
+        for index, width in enumerate(widths)
+    )
+    calls: list[tuple[int, ...]] = []
+
+    def restore(crops, *, crops_shape, crops_dtype, input_color_order, output_color_order):
+        calls.append(tuple(crops_shape))
+        assert crops_dtype == "uint8"
+        assert input_color_order == output_color_order == "RGB"
+        return np.stack(
+            [np.full_like(crop, 80 + index) for index, crop in enumerate(crops)]
+        )
+
+    output = multi_specialist_module._restore_kiyo_crops(
+        restore, frames, regions, "mosaic_ltx", None
+    )
+
+    assert calls == [(6, 12, 110, 3)]
+    for index, (frame, restored, width) in enumerate(zip(frames, output, widths, strict=True)):
+        mask = np.zeros(frame.shape[:2], dtype=bool)
+        mask[10:22, 30 : 30 + width] = True
+        assert np.array_equal(restored[10:22, 30 : 30 + width], np.full((12, width, 3), 80 + index))
+        assert np.array_equal(restored[~mask], frame[~mask])
+
+
+def test_localized_blur_coalesces_overlaps_but_keeps_distant_boxes_separate() -> None:
+    frame = np.zeros((800, 1200, 3), dtype=np.uint8)
+    boxes = (
+        (400, 200, 700, 600),
+        (420, 250, 720, 650),
+        (410, 300, 680, 700),
+        (50, 50, 150, 150),
+        (900, 500, 1050, 650),
+    )
+    regions = (
+        FrameRegions(
+            0,
+            tuple(RegionPlan("localized_blur", box) for box in boxes),
+        ),
+    )
+
+    class BlurClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[tuple[int, int, int, int], ...]] = []
+
+        def restore_blur_sequence(self, frames, frame_boxes):
+            self.calls.append(tuple(frame_boxes))
+            return [image.copy() for image in frames]
+
+    client = BlurClient()
+
+    multi_specialist_module._restore_batch(
+        client, [frame], regions, kind="localized_blur", cancel_check=None
+    )
+
+    assert client.calls == [
+        ((400, 200, 720, 700),),
+        ((50, 50, 150, 150),),
+        ((900, 500, 1050, 650),),
+    ]
+
+
+def test_injected_kiyo_client_is_kept_loaded_only_for_body_stage() -> None:
+    class InjectedKiyoClient:
+        def __init__(self) -> None:
+            self.keep_loaded = False
+            self.restore_keep_loaded: list[bool] = []
+            self.release_keep_loaded: list[bool] = []
+
+        def restore(
+            self,
+            crops,
+            *,
+            crops_shape,
+            crops_dtype,
+            input_color_order,
+            output_color_order,
+        ):
+            self.restore_keep_loaded.append(self.keep_loaded)
+            return np.asarray(crops).copy()
+
+        def release(self) -> None:
+            self.release_keep_loaded.append(self.keep_loaded)
+
+    client = InjectedKiyoClient()
+    frames = [np.zeros((32, 40, 3), dtype=np.uint8)]
+    regions = (FrameRegions(0, (RegionPlan("mosaic_ltx", (4, 5, 20, 22)),)),)
+    output: list[np.ndarray] = []
+    orchestrator = MultiSpecialistOrchestrator(
+        MultiSpecialistConfig(
+            performance_mode="turbo_trt",
+            unified_ltx_subject=False,
+        ),
+        body_restorer=client,
+        memory_cleanup_hook=lambda: None,
+    )
+
+    orchestrator.restore_frames_to_sink(
+        frames, regions, lambda _index, image: output.append(image.copy())
+    )
+
+    assert client.restore_keep_loaded == [True]
+    assert client.keep_loaded is False
+    assert client.release_keep_loaded == [False]
+    assert np.array_equal(output[0], frames[0])
+
+
 @pytest.mark.parametrize(
     ("kind", "config", "stage_name"),
     [
