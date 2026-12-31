@@ -359,6 +359,413 @@ export const MODEL_HUB_CATEGORIES: ReadonlyArray<{ id: ModelCategory; label: str
   { id: 'lora', label: 'LoRA' },
 ]
 
+export type ModelCategoryGroup = Exclude<ModelCategory, 'all'>
+
+export interface ModelFamilyGroup {
+  key: string
+  title: string
+  summary: string
+  isMultiVariant: boolean
+  defaultExpanded: boolean
+  models: HubModelEntry[]
+  readyCount: number
+  installedCount: number
+  vramSummary: string
+}
+
+export interface ModelCategorySection {
+  id: ModelCategoryGroup
+  title: string
+  summary: string
+  totalCount: number
+  readyCount: number
+  installedCount: number
+  multiVariantCount: number
+  families: ModelFamilyGroup[]
+}
+
+const CATEGORY_SECTION_META: ReadonlyArray<{
+  id: ModelCategoryGroup
+  title: string
+  summary: string
+}> = [
+  {
+    id: 'restoration',
+    title: 'De-Mosaic & Blur Restoration',
+    summary: 'Generative LTX, BasicVSR++, deblur, face enhancement & identity specialists',
+  },
+  {
+    id: 'upscale',
+    title: 'Video Upscalers',
+    summary: 'Fast 4× Spandrel & diffusion super-resolution engines',
+  },
+  {
+    id: 'detector',
+    title: 'Detectors & Routers',
+    summary: 'Mosaic segmentation detector & CPU face routing checkpoints',
+  },
+  {
+    id: 'subtitle',
+    title: 'Subtitles & Speech',
+    summary: 'Local offline transcription & English translation',
+  },
+  {
+    id: 'lora',
+    title: 'LoRA Adapters',
+    summary: 'Optional gated IC-LoRA weights & custom fine-tunes',
+  },
+]
+
+interface FamilyRule {
+  key: string
+  title: string
+  summary: string
+  order: number
+  defaultExpanded: boolean
+  match: (id: string) => boolean
+  variantRank?: (id: string) => number
+}
+
+const KNOWN_FAMILY_RULES: ReadonlyArray<FamilyRule> = [
+  {
+    key: 'kiyo',
+    title: 'Kiyo Restoration Suite',
+    summary: 'Temporal LTX-2.5 generative default & fast BasicVSR++ TensorRT previewer',
+    order: 10,
+    defaultExpanded: true,
+    match: (id) => id.startsWith('kiyo-'),
+    variantRank: (id) => (id === 'kiyo-ltx-v1.2' ? 0 : id === 'kiyo-v4' ? 1 : 2),
+  },
+  {
+    key: 'open-jasna',
+    title: 'Open-Jasna LTX',
+    summary: 'Long-window generative LTX restoration pipeline',
+    order: 20,
+    defaultExpanded: true,
+    match: (id) => id.startsWith('open-jasna'),
+  },
+  {
+    key: 'seedvr2',
+    title: 'SeedVR2 Diffusion Rescue',
+    summary: 'One-step diffusion restoration checkpoints (Apache-2.0)',
+    order: 30,
+    defaultExpanded: false,
+    match: (id) => id.startsWith('seedvr2'),
+  },
+  {
+    key: 'restormer',
+    title: 'Restormer Deblur Specialists',
+    summary: 'Single-image defocus & motion deblurring checkpoints (MIT)',
+    order: 40,
+    defaultExpanded: false,
+    match: (id) => id.startsWith('restormer-'),
+    variantRank: (id) => (id === 'restormer-defocus' ? 0 : id === 'restormer-motion' ? 1 : 2),
+  },
+  {
+    key: 'face-enhancement',
+    title: 'Face Enhancement Specialists',
+    summary: 'Opt-in face depixelation & restoration backends (CodeFormer / GFPGAN)',
+    order: 50,
+    defaultExpanded: false,
+    match: (id) => id === 'codeformer' || id.startsWith('codeformer-') || id.startsWith('gfpgan'),
+    variantRank: (id) => (id.startsWith('codeformer') ? 0 : id.startsWith('gfpgan') ? 1 : 2),
+  },
+  {
+    key: 'face-identity',
+    title: 'Face Identity Lock (Opt-In)',
+    summary: 'Non-commercial identity extractor, swapper, mask & scorer pack',
+    order: 60,
+    defaultExpanded: false,
+    match: (id) =>
+      id.startsWith('arcface')
+      || id.startsWith('hyperswap')
+      || id.startsWith('ghost')
+      || id.startsWith('xseg')
+      || id.startsWith('edgeface'),
+    variantRank: (id) => {
+      if (id.startsWith('arcface')) return 0
+      if (id.startsWith('hyperswap')) return 1
+      if (id.startsWith('ghost')) return 2
+      if (id.startsWith('xseg')) return 3
+      if (id.startsWith('edgeface')) return 4
+      return 9
+    },
+  },
+  {
+    key: 'fast-spandrel',
+    title: 'Fast 4× Spandrel Upscalers',
+    summary: 'Compact CUDA super-resolution models safe for 6 GB GPUs',
+    order: 10,
+    defaultExpanded: false,
+    match: (id) => id.startsWith('fast.'),
+    variantRank: (id) => {
+      if (id === 'fast.realesrgan-x4plus') return 0
+      if (id === 'fast.span') return 1
+      if (id === 'fast.realplksr') return 2
+      return 9
+    },
+  },
+  {
+    key: 'flashvsr',
+    title: 'FlashVSR+ Diffusion Upscalers',
+    summary: 'Streaming diffusion video super-resolution checkpoints',
+    order: 20,
+    defaultExpanded: false,
+    match: (id) => id.startsWith('flashvsr'),
+  },
+  {
+    key: 'detectors-routers',
+    title: 'Detectors & Face Routers',
+    summary: 'Mosaic segmentation detector & CPU face routing checkpoint',
+    order: 10,
+    defaultExpanded: true,
+    match: (id) => id.startsWith('rfdetr') || id.startsWith('yunet'),
+    variantRank: (id) => (id.startsWith('rfdetr') ? 0 : id.startsWith('yunet') ? 1 : 2),
+  },
+  {
+    key: 'faster-whisper',
+    title: 'Faster-Whisper Speech Models',
+    summary: 'Local CTranslate2 transcription & English translation models',
+    order: 10,
+    defaultExpanded: false,
+    match: (id) => id.startsWith('faster-whisper'),
+  },
+  {
+    key: 'ltx-ic-loras',
+    title: 'LTX-2.5 IC-LoRAs',
+    summary: 'Official gated Lightricks reference-anchored LoRA weights',
+    order: 10,
+    defaultExpanded: false,
+    match: (id) => id.startsWith('ltx-2.5-ic-lora'),
+  },
+]
+
+function humanizeFamilyPrefix(prefix: string): string {
+  return prefix
+    .split(/[-_.]+/)
+    .filter(Boolean)
+    .map((part) => (part.length <= 3 ? part.toUpperCase() : part[0]!.toUpperCase() + part.slice(1)))
+    .join(' ')
+}
+
+function inferAutomaticFamilyKey(modelId: string): string {
+  const lowered = modelId.trim().toLowerCase()
+  const dotIdx = lowered.indexOf('.')
+  if (dotIdx > 0) {
+    return `auto:${lowered.slice(0, dotIdx)}`
+  }
+  const variantMatch = lowered.match(
+    /^([a-z][a-z0-9]*(?:-[a-z]+)?)-(?:v?\d|small|base|medium|large|turbo|xl|fp\d|int\d|fast|lite|pro|defocus|motion|detail)/i,
+  )
+  if (variantMatch?.[1]) {
+    return `auto:${variantMatch[1]}`
+  }
+  return `single:${lowered}`
+}
+
+export function getModelCategoryGroup(
+  model: Pick<HubModelEntry, 'model_id' | 'category'>,
+): ModelCategoryGroup {
+  if (model.model_id.toLowerCase().startsWith('yunet')) return 'detector'
+  return model.category
+}
+
+export function resolveModelFamily(model: HubModelEntry): {
+  key: string
+  title: string
+  summary: string
+  order: number
+  defaultExpanded: boolean
+  variantRank: number
+} {
+  const id = model.model_id.trim().toLowerCase()
+  const matched = KNOWN_FAMILY_RULES.find((rule) => rule.match(id))
+  if (matched) {
+    return {
+      key: matched.key,
+      title: matched.title,
+      summary: matched.summary,
+      order: matched.order,
+      defaultExpanded: matched.defaultExpanded,
+      variantRank: matched.variantRank ? matched.variantRank(id) : 50,
+    }
+  }
+  const autoKey = inferAutomaticFamilyKey(id)
+  if (autoKey.startsWith('auto:')) {
+    const prefix = autoKey.slice(5)
+    return {
+      key: autoKey,
+      title: `${humanizeFamilyPrefix(prefix)} Family`,
+      summary: `Grouped variations sharing the “${prefix}” prefix`,
+      order: 80,
+      defaultExpanded: false,
+      variantRank: 50,
+    }
+  }
+  return {
+    key: autoKey,
+    title: model.display_name,
+    summary: model.description,
+    order: 90,
+    defaultExpanded: true,
+    variantRank: 0,
+  }
+}
+
+function summarizeVramBadges(models: HubModelEntry[]): string {
+  const badges = new Set(models.map((m) => m.vram_badge))
+  if (badges.size === 1) return models[0]!.vram_badge
+  const has6 = badges.has('6 GB Safe')
+  const has12 = badges.has('12 GB FP8')
+  const hasExp = badges.has('12 GB+ · Experimental')
+  if (has6 && hasExp) return '6–12 GB+ · Exp.'
+  if (has6 && has12) return '6–12 GB'
+  if (has12 && hasExp) return '12 GB+ · Exp.'
+  return 'Mixed VRAM'
+}
+
+function formatReadinessPill(readyCount: number, installedCount: number, totalCount: number): {
+  label: string
+  tone: 'ready' | 'primary' | 'neutral'
+} {
+  if (readyCount > 0 && readyCount === totalCount) {
+    return { label: `${readyCount}/${totalCount} Ready`, tone: 'ready' }
+  }
+  if (readyCount > 0) {
+    return {
+      label: installedCount > readyCount
+        ? `${readyCount}/${totalCount} Ready · ${installedCount} Inst.`
+        : `${readyCount}/${totalCount} Ready`,
+      tone: 'ready',
+    }
+  }
+  if (installedCount > 0) {
+    return { label: `${installedCount}/${totalCount} Installed`, tone: 'primary' }
+  }
+  return { label: `0/${totalCount} Ready`, tone: 'neutral' }
+}
+
+export function groupModelsByCategoryAndFamily(models: HubModelEntry[]): ModelCategorySection[] {
+  const byCategory = new Map<ModelCategoryGroup, HubModelEntry[]>()
+  for (const model of models) {
+    const groupId = getModelCategoryGroup(model)
+    const bucket = byCategory.get(groupId)
+    if (bucket) bucket.push(model)
+    else byCategory.set(groupId, [model])
+  }
+
+  const sections: ModelCategorySection[] = []
+  for (const meta of CATEGORY_SECTION_META) {
+    const categoryModels = byCategory.get(meta.id)
+    if (!categoryModels || categoryModels.length === 0) continue
+
+    const familyMap = new Map<
+      string,
+      {
+        key: string
+        title: string
+        summary: string
+        order: number
+        defaultExpanded: boolean
+        entries: Array<{ model: HubModelEntry; variantRank: number }>
+      }
+    >()
+
+    for (const model of categoryModels) {
+      const resolved = resolveModelFamily(model)
+      const familyKey = `${meta.id}:${resolved.key}`
+      const existing = familyMap.get(familyKey)
+      if (existing) {
+        existing.entries.push({ model, variantRank: resolved.variantRank })
+      } else {
+        familyMap.set(familyKey, {
+          key: familyKey,
+          title: resolved.title,
+          summary: resolved.summary,
+          order: resolved.order,
+          defaultExpanded: resolved.defaultExpanded,
+          entries: [{ model, variantRank: resolved.variantRank }],
+        })
+      }
+    }
+
+    const families: ModelFamilyGroup[] = [...familyMap.values()]
+      .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title))
+      .map((family) => {
+        const sortedModels = family.entries
+          .sort((a, b) => a.variantRank - b.variantRank || a.model.model_id.localeCompare(b.model.model_id))
+          .map((entry) => entry.model)
+        const isMultiVariant = sortedModels.length >= 2
+        const readyCount = sortedModels.filter((m) => m.ready).length
+        const installedCount = sortedModels.filter((m) => m.installed).length
+        return {
+          key: family.key,
+          title: family.title,
+          summary: family.summary,
+          isMultiVariant,
+          defaultExpanded: isMultiVariant ? family.defaultExpanded : true,
+          models: sortedModels,
+          readyCount,
+          installedCount,
+          vramSummary: summarizeVramBadges(sortedModels),
+        }
+      })
+
+    sections.push({
+      id: meta.id,
+      title: meta.title,
+      summary: meta.summary,
+      totalCount: categoryModels.length,
+      readyCount: categoryModels.filter((m) => m.ready).length,
+      installedCount: categoryModels.filter((m) => m.installed).length,
+      multiVariantCount: families.filter((f) => f.isMultiVariant).length,
+      families,
+    })
+  }
+  return sections
+}
+
+export function computeHubDisclosureState(
+  sections: ModelCategorySection[],
+  expandedCategories: Record<string, boolean>,
+  expandedFamilies: Record<string, boolean>,
+  searchQuery: string,
+): {
+  openCategories: Record<string, boolean>
+  openFamilies: Record<string, boolean>
+} {
+  const isSearching = searchQuery.trim().length > 0
+  const openCategories: Record<string, boolean> = {}
+  const openFamilies: Record<string, boolean> = {}
+  for (const section of sections) {
+    openCategories[section.id] = isSearching ? true : (expandedCategories[section.id] ?? true)
+    for (const family of section.families) {
+      if (!family.isMultiVariant) continue
+      openFamilies[family.key] = isSearching
+        ? true
+        : (expandedFamilies[family.key] ?? family.defaultExpanded)
+    }
+  }
+  return { openCategories, openFamilies }
+}
+
+function HubChevron({ expanded }: { expanded: boolean }) {
+  return (
+    <svg
+      className={`m3-hub-chevron${expanded ? ' m3-hub-chevron-open' : ''}`}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="m9 6 6 6-6 6" />
+    </svg>
+  )
+}
+
 export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
   {
     model_id: 'kiyo-ltx-v1.2',
@@ -1066,6 +1473,280 @@ html[data-nirmal-theme="high-contrast"] .m3-hub-scope {
   font-size: 0.875rem;
 }
 
+.m3-hub-bulk-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.m3-hub-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.m3-hub-category {
+  border: 1px solid var(--m3-outline);
+  border-radius: var(--m3-radius-lg);
+  background: var(--m3-surface-container);
+  overflow: hidden;
+}
+
+.m3-hub-category-header {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 0;
+  background: var(--m3-surface-container);
+  color: var(--m3-on-surface);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease-out;
+}
+
+.m3-hub-category-header:hover {
+  background: var(--m3-surface-container-high);
+}
+
+.m3-hub-category-header:focus-visible,
+.m3-hub-family-header:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--m3-primary);
+}
+
+.m3-hub-category-title-wrap,
+.m3-hub-family-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.m3-hub-category-copy,
+.m3-hub-family-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.m3-hub-category-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--m3-on-surface);
+}
+
+.m3-hub-category-summary {
+  font-size: 0.75rem;
+  color: var(--m3-on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.m3-hub-header-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: none;
+}
+
+.m3-hub-chevron {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: var(--m3-on-surface-variant);
+  transition: transform 140ms ease-out, color 140ms ease-out;
+}
+
+.m3-hub-chevron-open {
+  transform: rotate(90deg);
+  color: var(--m3-on-surface);
+}
+
+.m3-hub-category-body {
+  border-top: 1px solid var(--m3-outline);
+  display: flex;
+  flex-direction: column;
+}
+
+.m3-hub-collapse-panel[hidden] {
+  display: none;
+}
+
+.m3-hub-family {
+  background: var(--m3-surface-container);
+}
+
+.m3-hub-family + .m3-hub-family,
+.m3-hub-family + .m3-model-row,
+.m3-model-row + .m3-hub-family,
+.m3-model-row + .m3-model-row {
+  border-top: 1px solid var(--m3-outline);
+}
+
+.m3-hub-family-header {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px 9px 24px;
+  border: 0;
+  background: color-mix(in srgb, var(--m3-bg-raised) 55%, var(--m3-bg-panel));
+  color: var(--m3-on-surface);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease-out;
+}
+
+.m3-hub-family-header:hover {
+  background: var(--m3-surface-container-high);
+}
+
+.m3-hub-family-title {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--m3-on-surface);
+}
+
+.m3-hub-family-summary {
+  font-size: 0.75rem;
+  color: var(--m3-on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.m3-hub-family-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--m3-outline);
+  background: var(--m3-surface-container);
+}
+
+.m3-model-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--m3-surface-container);
+  transition: background-color 120ms ease-out;
+}
+
+.m3-model-row:hover {
+  background: color-mix(in srgb, var(--m3-bg-raised) 38%, var(--m3-bg-panel));
+}
+
+.m3-model-row-nested {
+  padding-left: 38px;
+  background: color-mix(in srgb, var(--nrm-bg-app, #171A1D) 30%, var(--m3-bg-panel));
+}
+
+.m3-model-row-nested + .m3-model-row-nested {
+  border-top: 1px solid var(--m3-outline);
+}
+
+.m3-model-row-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.m3-model-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.m3-model-row-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.m3-model-row-title {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--m3-on-surface);
+}
+
+.m3-model-id-chip {
+  padding: 1px 6px;
+  border-radius: var(--m3-radius-sm);
+  border: 1px solid var(--m3-outline);
+  background: var(--m3-surface-container-high);
+  color: var(--m3-on-surface-variant);
+  font-family: var(--m3-mono);
+  font-size: 0.75rem;
+}
+
+.m3-model-row-desc {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--m3-on-surface-variant);
+  max-width: 74ch;
+}
+
+.m3-model-row-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.m3-model-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--m3-on-surface-variant);
+}
+
+.m3-model-row-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.m3-model-row-badges .m3-hub-card-badges {
+  margin-bottom: 0;
+}
+
+@media (max-width: 760px) {
+  .m3-hub-category-summary,
+  .m3-hub-family-summary {
+    white-space: normal;
+  }
+
+  .m3-model-row-nested {
+    padding-left: 20px;
+  }
+
+  .m3-model-row-side,
+  .m3-model-row-meta {
+    align-items: flex-start;
+    justify-content: flex-start;
+  }
+}
+
 .m3-hub-scope .nle-model-title,
 .m3-hub-scope h4 {
   color: var(--m3-on-surface);
@@ -1104,6 +1785,7 @@ export interface ModelHubPanelProps {
   coreConnected: boolean
   initialCategory?: ModelCategory
   initialSearch?: string
+  initialModels?: HubModelEntry[]
   activeLoraPath?: string | null
   onActiveLoraChange?: (loraPath: string | null) => void
 }
@@ -1124,12 +1806,15 @@ export function ModelHubPanel({
   coreConnected,
   initialCategory = 'all',
   initialSearch = '',
+  initialModels,
   activeLoraPath,
   onActiveLoraChange,
 }: ModelHubPanelProps) {
   const [category, setCategory] = useState<ModelCategory>(initialCategory)
   const [searchQuery, setSearchQuery] = useState(initialSearch)
-  const [models, setModels] = useState<HubModelEntry[]>(BUILTIN_MODEL_CATALOG)
+  const [models, setModels] = useState<HubModelEntry[]>(initialModels ?? BUILTIN_MODEL_CATALOG)
+  const [expandedCategories, setExpandedCategories] = useState<Record<string, boolean>>({})
+  const [expandedFamilies, setExpandedFamilies] = useState<Record<string, boolean>>({})
   const [kukkiriRoot, setKukkiriRoot] = useState('F:\\kukkiri\\models')
   const [hfTokenInput, setHfTokenInput] = useState('')
   const [hfTokenSaved, setHfTokenSaved] = useState(false)
@@ -1664,7 +2349,7 @@ export function ModelHubPanel({
       lora: 0,
     }
     for (const model of models) {
-      counts[model.category] += 1
+      counts[getModelCategoryGroup(model)] += 1
     }
     return counts
   }, [models])
@@ -1672,7 +2357,7 @@ export function ModelHubPanel({
   const filteredModels = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     return models.filter((model) => {
-      if (category !== 'all' && model.category !== category) return false
+      if (category !== 'all' && getModelCategoryGroup(model) !== category) return false
       if (!q) return true
       return (
         model.model_id.toLowerCase().includes(q) ||
@@ -1683,6 +2368,193 @@ export function ModelHubPanel({
       )
     })
   }, [category, models, searchQuery])
+
+  const categorySections = useMemo(
+    () => groupModelsByCategoryAndFamily(filteredModels),
+    [filteredModels],
+  )
+
+  const { openCategories, openFamilies } = useMemo(
+    () => computeHubDisclosureState(categorySections, expandedCategories, expandedFamilies, searchQuery),
+    [categorySections, expandedCategories, expandedFamilies, searchQuery],
+  )
+
+  const isSearching = searchQuery.trim().length > 0
+
+  const toggleCategory = useCallback((sectionId: ModelCategoryGroup) => {
+    setExpandedCategories((prev) => ({
+      ...prev,
+      [sectionId]: !(prev[sectionId] ?? true),
+    }))
+  }, [])
+
+  const toggleFamily = useCallback((familyKey: string, defaultExpanded: boolean) => {
+    setExpandedFamilies((prev) => ({
+      ...prev,
+      [familyKey]: !(prev[familyKey] ?? defaultExpanded),
+    }))
+  }, [])
+
+  const handleSetAllExpanded = useCallback((expanded: boolean) => {
+    const nextCategories: Record<string, boolean> = {}
+    const nextFamilies: Record<string, boolean> = {}
+    for (const section of categorySections) {
+      nextCategories[section.id] = expanded
+      for (const family of section.families) {
+        if (family.isMultiVariant) {
+          nextFamilies[family.key] = expanded
+        }
+      }
+    }
+    setExpandedCategories((prev) => ({ ...prev, ...nextCategories }))
+    setExpandedFamilies((prev) => ({ ...prev, ...nextFamilies }))
+  }, [categorySections])
+
+  const renderModelRow = (model: HubModelEntry, nested: boolean) => {
+    const isDownloading =
+      model.download_state === 'downloading' ||
+      model.download_state === 'verifying' ||
+      busyModelId === model.model_id
+    const statusBadge = getModelStatusBadge(model)
+    const statusToneClass =
+      statusBadge.tone === 'ready'
+        ? 'm3-tonal-ready'
+        : statusBadge.tone === 'warning'
+          ? 'm3-tonal-warning'
+          : statusBadge.tone === 'primary'
+            ? 'm3-tonal-primary'
+            : 'm3-tonal-neutral'
+
+    return (
+      <article
+        key={model.model_id}
+        className={`m3-model-row${nested ? ' m3-model-row-nested' : ''}`}
+        data-model-id={model.model_id}
+      >
+        <div className="m3-model-row-top">
+          <div className="m3-model-row-main">
+            <div className="m3-model-row-heading">
+              <h4 className="m3-model-row-title">{model.display_name}</h4>
+              <code className="m3-model-id-chip">{model.model_id}</code>
+            </div>
+
+            <div className="m3-model-row-badges">
+              <span className={`m3-tonal-pill ${statusToneClass}`}>
+                <ModelStatusIcon tone={statusBadge.tone} downloadState={model.download_state} />
+                <span>{stripStatusGlyph(statusBadge.label)}</span>
+              </span>
+              <span
+                className={`m3-tonal-pill ${
+                  model.vram_badge === '6 GB Safe' ? 'm3-tonal-primary' : 'm3-tonal-warning'
+                }`}
+              >
+                {model.vram_badge}
+              </span>
+              <span className="m3-tonal-pill m3-tonal-secondary">{model.license_label}</span>
+              <span className="m3-tonal-pill m3-tonal-neutral">{model.sha256_badge}</span>
+              {model.specialist ? <SpecialistReadinessBadges model={model} /> : null}
+            </div>
+
+            {model.description ? (
+              <p className="m3-model-row-desc">{model.description}</p>
+            ) : null}
+          </div>
+
+          <div className="m3-model-row-side">
+            <div className="m3-model-row-meta">
+              <span>Size: <strong>{model.size_label}</strong></span>
+              {model.local_path ? (
+                <span
+                  className={`m3-tonal-pill ${model.verified ? 'm3-tonal-ready' : 'm3-tonal-primary'}`}
+                  title={model.local_path}
+                >
+                  {model.verified ? 'Local PIN OK' : 'Local File'}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="m3-hub-actions">
+              <button
+                type="button"
+                className={`m3-hub-btn${model.ready ? '' : ' m3-hub-btn-primary'}`}
+                disabled={isDownloading || (!model.download_supported && !model.ready)}
+                onClick={() => handleDownloadModel(model.model_id)}
+              >
+                {isDownloading
+                  ? model.download_state === 'verifying'
+                    ? 'Verifying…'
+                    : 'Downloading…'
+                  : model.ready
+                    ? 'Re-Verify SHA-256'
+                    : !model.download_supported
+                      ? 'Download Unavailable'
+                      : model.requires_hf_token && !hfTokenSaved
+                        ? 'Download & Verify (HF_TOKEN)'
+                        : 'Download & Verify (SHA-256)'}
+              </button>
+              {isDownloading ? (
+                <button
+                  type="button"
+                  className="m3-hub-btn m3-hub-btn-danger"
+                  onClick={() => handleCancelDownload(model.model_id)}
+                >
+                  Cancel
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        {model.experimental_badge ? (
+          <p className="m3-model-reason" role="note">{model.experimental_badge}</p>
+        ) : null}
+
+        {model.model_id === 'kiyo-ltx-v1.2' ? (
+          <div className="m3-model-reason" aria-label="Kiyo LTX Non-Commercial license">
+            <p>This model is restricted to non-commercial use under §2.2.</p>
+            <label className="nle-check-inline">
+              <input
+                type="checkbox"
+                checked={ltxNonCommercialAccepted}
+                disabled={licenseAcceptanceBusy}
+                onChange={(event) => void handleLtxLicenseAcceptanceChange(event.target.checked)}
+              />
+              <span>I accept the Non-Commercial §2.2 terms for this model.</span>
+            </label>
+          </div>
+        ) : null}
+
+        {!model.ready && (model.reason || model.reason_code) ? (
+          <p className="m3-model-reason">
+            Status note: {model.reason ?? model.reason_code}
+          </p>
+        ) : null}
+
+        {model.download_state === 'downloading' || model.download_state === 'verifying' ? (
+          <div>
+            <div className="m3-progress-meta">
+              <span>{model.download_state === 'verifying' ? 'Verifying SHA-256…' : 'Downloading…'}</span>
+              <span>
+                {model.download_percent.toFixed(0)}%
+                {model.download_bytes_total
+                  ? ` (${formatByteSize(model.download_bytes_done ?? 0)} / ${formatByteSize(model.download_bytes_total)})`
+                  : ''}
+              </span>
+            </div>
+            <div
+              className="nle-progress-track"
+              role="progressbar"
+              aria-valuenow={model.download_percent}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div className="nle-progress-fill" style={{ width: `${model.download_percent}%` }} />
+            </div>
+          </div>
+        ) : null}
+      </article>
+    )
+  }
 
   return (
     <div className="m3-hub-scope nle-model-hub">
@@ -1762,6 +2634,26 @@ export function ModelHubPanel({
             placeholder="Search models, VRAM, license…"
             aria-label="Search AI models"
           />
+          <div className="m3-hub-bulk-controls" role="group" aria-label="Expand or collapse model groups">
+            <button
+              type="button"
+              className="m3-hub-btn"
+              disabled={isSearching || categorySections.length === 0}
+              title={isSearching ? 'Clear search to manually change expansion' : 'Expand all categories and variation groups'}
+              onClick={() => handleSetAllExpanded(true)}
+            >
+              Expand All
+            </button>
+            <button
+              type="button"
+              className="m3-hub-btn"
+              disabled={isSearching || categorySections.length === 0}
+              title={isSearching ? 'Clear search to manually change expansion' : 'Collapse all categories and variation groups'}
+              onClick={() => handleSetAllExpanded(false)}
+            >
+              Collapse All
+            </button>
+          </div>
           <button
             type="button"
             className="m3-hub-btn"
@@ -1777,156 +2669,135 @@ export function ModelHubPanel({
         </div>
       </div>
 
-      {/* Model Cards Grid */}
-      {filteredModels.length === 0 ? (
+      {/* Two-Level Collapsible Categorical & Family Layout */}
+      {categorySections.length === 0 ? (
         <div className="m3-hub-empty">
           No models match “{searchQuery}” in the selected category.
         </div>
       ) : (
-        <div className="nle-model-grid">
-          {filteredModels.map((model) => {
-            const isDownloading =
-              model.download_state === 'downloading' ||
-              model.download_state === 'verifying' ||
-              busyModelId === model.model_id
-            const statusBadge = getModelStatusBadge(model)
-            const statusToneClass =
-              statusBadge.tone === 'ready'
+        <div className="m3-hub-sections" aria-label="Model categories catalog">
+          {categorySections.map((section) => {
+            const categoryExpanded = openCategories[section.id] ?? true
+            const categoryHeaderId = `m3-hub-cat-header-${section.id}`
+            const categoryPanelId = `m3-hub-cat-panel-${section.id}`
+            const categoryReadiness = formatReadinessPill(
+              section.readyCount,
+              section.installedCount,
+              section.totalCount,
+            )
+            const categoryToneClass =
+              categoryReadiness.tone === 'ready'
                 ? 'm3-tonal-ready'
-                : statusBadge.tone === 'warning'
-                  ? 'm3-tonal-warning'
-                  : statusBadge.tone === 'primary'
-                    ? 'm3-tonal-primary'
-                    : 'm3-tonal-neutral'
-            const accent =
-              model.category === 'restoration'
-                ? 'cyan'
-                : model.category === 'upscale'
-                  ? 'emerald'
-                  : model.category === 'subtitle'
-                    ? 'amber'
-                    : 'violet'
+                : categoryReadiness.tone === 'primary'
+                  ? 'm3-tonal-primary'
+                  : 'm3-tonal-neutral'
+
             return (
-              <FxSurface3D
-                key={model.model_id}
-                accent={accent}
-                intensity="medium"
-                className="nle-model-card"
-                data-model-id={model.model_id}
+              <section
+                key={section.id}
+                className="m3-hub-category"
+                data-category-section={section.id}
               >
-                <div className="m3-hub-card-badges">
-                  <span className={`m3-tonal-pill ${statusToneClass}`}>
-                    <ModelStatusIcon tone={statusBadge.tone} downloadState={model.download_state} />
-                    <span>{stripStatusGlyph(statusBadge.label)}</span>
-                  </span>
-                  <span
-                    className={`m3-tonal-pill ${
-                      model.vram_badge === '6 GB Safe' ? 'm3-tonal-primary' : 'm3-tonal-warning'
-                    }`}
-                  >
-                    {model.vram_badge}
-                  </span>
-                  <span className="m3-tonal-pill m3-tonal-secondary">{model.license_label}</span>
-                  <span className="m3-tonal-pill m3-tonal-neutral">{model.sha256_badge}</span>
-                </div>
-                {model.specialist ? <SpecialistReadinessBadges model={model} /> : null}
-
-                {model.experimental_badge ? (
-                  <p className="m3-model-reason" role="note">{model.experimental_badge}</p>
-                ) : null}
-
-                <h4 className="nle-model-title">{model.display_name}</h4>
-                <p className="nle-model-desc">{model.description}</p>
-
-                {model.model_id === 'kiyo-ltx-v1.2' ? (
-                  <div className="m3-model-reason" aria-label="Kiyo LTX Non-Commercial license">
-                    <p>This model is restricted to non-commercial use under §2.2.</p>
-                    <label className="nle-check-inline">
-                      <input
-                        type="checkbox"
-                        checked={ltxNonCommercialAccepted}
-                        disabled={licenseAcceptanceBusy}
-                        onChange={(event) => void handleLtxLicenseAcceptanceChange(event.target.checked)}
-                      />
-                      <span>I accept the Non-Commercial §2.2 terms for this model.</span>
-                    </label>
-                  </div>
-                ) : null}
-
-                {!model.ready && (model.reason || model.reason_code) ? (
-                  <p className="m3-model-reason">
-                    Status note: {model.reason ?? model.reason_code}
-                  </p>
-                ) : null}
-
-                <div className="nle-model-meta">
-                  <span>Size: <strong>{model.size_label}</strong></span>
-                  <span>ID: <code>{model.model_id}</code></span>
-                </div>
-
-                {model.download_state === 'downloading' || model.download_state === 'verifying' ? (
-                  <div>
-                    <div className="m3-progress-meta">
-                      <span>{model.download_state === 'verifying' ? 'Verifying SHA-256…' : 'Downloading…'}</span>
-                      <span>
-                        {model.download_percent.toFixed(0)}%
-                        {model.download_bytes_total
-                          ? ` (${formatByteSize(model.download_bytes_done ?? 0)} / ${formatByteSize(model.download_bytes_total)})`
-                          : ''}
-                      </span>
-                    </div>
-                    <div
-                      className="nle-progress-track"
-                      role="progressbar"
-                      aria-valuenow={model.download_percent}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                    >
-                      <div className="nle-progress-fill" style={{ width: `${model.download_percent}%` }} />
-                    </div>
-                  </div>
-                ) : null}
-
-                <div className="nle-model-actions">
-                  <div className="m3-hub-actions">
-                    <button
-                      type="button"
-                      className={`m3-hub-btn${model.ready ? '' : ' m3-hub-btn-primary'}`}
-                      disabled={isDownloading || (!model.download_supported && !model.ready)}
-                      onClick={() => handleDownloadModel(model.model_id)}
-                    >
-                      {isDownloading
-                        ? model.download_state === 'verifying'
-                          ? 'Verifying…'
-                          : 'Downloading…'
-                        : model.ready
-                          ? 'Re-Verify SHA-256'
-                          : !model.download_supported
-                            ? 'Download Unavailable'
-                            : model.requires_hf_token && !hfTokenSaved
-                              ? 'Download & Verify (HF_TOKEN)'
-                              : 'Download & Verify (SHA-256)'}
-                    </button>
-                    {isDownloading ? (
-                      <button
-                        type="button"
-                        className="m3-hub-btn m3-hub-btn-danger"
-                        onClick={() => handleCancelDownload(model.model_id)}
-                      >
-                        Cancel
-                      </button>
-                    ) : null}
-                  </div>
-                  {model.local_path ? (
-                    <span
-                      className={`m3-tonal-pill ${model.verified ? 'm3-tonal-ready' : 'm3-tonal-primary'}`}
-                      title={model.local_path}
-                    >
-                      {model.verified ? 'Local PIN OK' : 'Local File'}
+                <button
+                  id={categoryHeaderId}
+                  type="button"
+                  className="m3-hub-category-header"
+                  aria-expanded={categoryExpanded}
+                  aria-controls={categoryPanelId}
+                  onClick={() => toggleCategory(section.id)}
+                >
+                  <span className="m3-hub-category-title-wrap">
+                    <HubChevron expanded={categoryExpanded} />
+                    <span className="m3-hub-category-copy">
+                      <span className="m3-hub-category-title">{section.title}</span>
+                      <span className="m3-hub-category-summary">{section.summary}</span>
                     </span>
-                  ) : null}
+                  </span>
+                  <span className="m3-hub-header-pills">
+                    <span className="m3-tonal-pill m3-tonal-neutral">
+                      {section.totalCount} {section.totalCount === 1 ? 'model' : 'models'}
+                    </span>
+                    <span className={`m3-tonal-pill ${categoryToneClass}`}>
+                      {categoryReadiness.label}
+                    </span>
+                  </span>
+                </button>
+
+                <div
+                  id={categoryPanelId}
+                  role="region"
+                  aria-labelledby={categoryHeaderId}
+                  className="m3-hub-category-body m3-hub-collapse-panel"
+                  hidden={!categoryExpanded}
+                >
+                  {section.families.map((family) => {
+                    if (!family.isMultiVariant) {
+                      return renderModelRow(family.models[0]!, false)
+                    }
+                    const familyExpanded = openFamilies[family.key] ?? family.defaultExpanded
+                    const safeKey = family.key.replace(/[^a-z0-9_-]/gi, '-')
+                    const familyHeaderId = `m3-hub-fam-header-${safeKey}`
+                    const familyPanelId = `m3-hub-fam-panel-${safeKey}`
+                    const familyReadiness = formatReadinessPill(
+                      family.readyCount,
+                      family.installedCount,
+                      family.models.length,
+                    )
+                    const familyToneClass =
+                      familyReadiness.tone === 'ready'
+                        ? 'm3-tonal-ready'
+                        : familyReadiness.tone === 'primary'
+                          ? 'm3-tonal-primary'
+                          : 'm3-tonal-neutral'
+
+                    return (
+                      <div
+                        key={family.key}
+                        className="m3-hub-family"
+                        data-model-family={family.key}
+                      >
+                        <button
+                          id={familyHeaderId}
+                          type="button"
+                          className="m3-hub-family-header"
+                          aria-expanded={familyExpanded}
+                          aria-controls={familyPanelId}
+                          onClick={() => toggleFamily(family.key, family.defaultExpanded)}
+                        >
+                          <span className="m3-hub-family-title-wrap">
+                            <HubChevron expanded={familyExpanded} />
+                            <span className="m3-hub-family-copy">
+                              <span className="m3-hub-family-title">{family.title}</span>
+                              <span className="m3-hub-family-summary">{family.summary}</span>
+                            </span>
+                          </span>
+                          <span className="m3-hub-header-pills">
+                            <span className="m3-tonal-pill m3-tonal-secondary">
+                              {family.models.length} variations
+                            </span>
+                            <span className={`m3-tonal-pill ${familyToneClass}`}>
+                              {familyReadiness.label}
+                            </span>
+                            <span className="m3-tonal-pill m3-tonal-neutral">
+                              {family.vramSummary}
+                            </span>
+                          </span>
+                        </button>
+
+                        <div
+                          id={familyPanelId}
+                          role="region"
+                          aria-labelledby={familyHeaderId}
+                          className="m3-hub-family-list m3-hub-collapse-panel"
+                          hidden={!familyExpanded}
+                        >
+                          {family.models.map((model) => renderModelRow(model, true))}
+                        </div>
+                      </div>
+                    )
+                  })}
                 </div>
-              </FxSurface3D>
+              </section>
             )
           })}
         </div>

@@ -388,6 +388,262 @@ describe('ModelHubPanel (11 AI models, search, badges & LoRA stacker)', () => {
       )
     })
   })
+
+  it('groups core + specialist models into categories and collapsible multi-variant families', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const {
+        BUILTIN_MODEL_CATALOG,
+        normalizeHubItem,
+        groupModelsByCategoryAndFamily,
+        computeHubDisclosureState,
+      } = mod
+
+      const specialistFixtures = [
+        { model_id: 'yunet-face-router', display_name: 'YuNet Face Router', category: 'specialist', specialist: true, installed: true, verified: true, ready: true },
+        { model_id: 'codeformer-face', display_name: 'CodeFormer Face', category: 'specialist', specialist: true, installed: true, verified: false, ready: false },
+        { model_id: 'gfpgan-v1.4', display_name: 'GFPGAN v1.4', category: 'specialist', specialist: true, installed: false, verified: false, ready: false },
+        { model_id: 'restormer-defocus', display_name: 'Restormer Defocus Deblurring', category: 'specialist', specialist: true },
+        { model_id: 'restormer-motion', display_name: 'Restormer Motion Deblurring', category: 'specialist', specialist: true },
+        { model_id: 'arcface-w600k-r50', display_name: 'ArcFace W600K R50', category: 'specialist', specialist: true, installed: true, verified: true, ready: true },
+        { model_id: 'hyperswap-1a-256', display_name: 'HyperSwap 1A 256', category: 'specialist', specialist: true, installed: true, verified: false, ready: false },
+        { model_id: 'xseg-3', display_name: 'XSeg 3', category: 'specialist', specialist: true },
+        { model_id: 'edgeface-base', display_name: 'EdgeFace Base Scorer', category: 'specialist', specialist: true },
+      ].map((item) => normalizeHubItem(item))
+
+      const fullCatalog = [...BUILTIN_MODEL_CATALOG, ...specialistFixtures]
+      const sections = groupModelsByCategoryAndFamily(fullCatalog)
+
+      assert.deepEqual(
+        sections.map((s: { id: string }) => s.id),
+        ['restoration', 'upscale', 'detector', 'subtitle', 'lora'],
+      )
+
+      const restoration = sections.find((s: { id: string }) => s.id === 'restoration')
+      assert.equal(restoration.totalCount, 12)
+      const kiyo = restoration.families.find((f: { key: string }) => f.key === 'restoration:kiyo')
+      const restormer = restoration.families.find((f: { key: string }) => f.key === 'restoration:restormer')
+      const faceEnh = restoration.families.find((f: { key: string }) => f.key === 'restoration:face-enhancement')
+      const faceId = restoration.families.find((f: { key: string }) => f.key === 'restoration:face-identity')
+      const openJasna = restoration.families.find((f: { key: string }) => f.key === 'restoration:open-jasna')
+      const seedvr2 = restoration.families.find((f: { key: string }) => f.key === 'restoration:seedvr2')
+
+      assert.equal(kiyo.isMultiVariant, true)
+      assert.deepEqual(kiyo.models.map((m: { model_id: string }) => m.model_id), ['kiyo-ltx-v1.2', 'kiyo-v4'])
+      assert.equal(kiyo.vramSummary, '6–12 GB')
+      assert.equal(restormer.isMultiVariant, true)
+      assert.equal(restormer.models.length, 2)
+      assert.equal(faceEnh.isMultiVariant, true)
+      assert.equal(faceEnh.models.length, 2)
+      assert.equal(faceEnh.installedCount, 1)
+      assert.equal(faceEnh.readyCount, 0)
+      assert.equal(faceId.isMultiVariant, true)
+      assert.equal(faceId.models.length, 4)
+      assert.deepEqual(
+        faceId.models.map((m: { model_id: string }) => m.model_id),
+        ['arcface-w600k-r50', 'hyperswap-1a-256', 'xseg-3', 'edgeface-base'],
+      )
+      assert.equal(faceId.installedCount, 2)
+      assert.equal(faceId.readyCount, 1)
+      assert.equal(openJasna.isMultiVariant, false)
+      assert.equal(seedvr2.isMultiVariant, false)
+
+      const upscale = sections.find((s: { id: string }) => s.id === 'upscale')
+      const fastSpandrel = upscale.families.find((f: { key: string }) => f.key === 'upscale:fast-spandrel')
+      const flashvsr = upscale.families.find((f: { key: string }) => f.key === 'upscale:flashvsr')
+      assert.equal(fastSpandrel.isMultiVariant, true)
+      assert.equal(fastSpandrel.models.length, 3)
+      assert.equal(fastSpandrel.vramSummary, '6 GB Safe')
+      assert.equal(flashvsr.isMultiVariant, false)
+
+      const detector = sections.find((s: { id: string }) => s.id === 'detector')
+      assert.equal(detector.totalCount, 2)
+      assert.equal(detector.families[0].isMultiVariant, true)
+      assert.deepEqual(
+        detector.families[0].models.map((m: { model_id: string }) => m.model_id),
+        ['rfdetr-seg-medium', 'yunet-face-router'],
+      )
+
+      // Future unknown models sharing a prefix auto-cluster into a multi-variant family
+      const autoClustered = groupModelsByCategoryAndFamily([
+        normalizeHubItem({ model_id: 'customsr-v1', category: 'upscale' }),
+        normalizeHubItem({ model_id: 'customsr-v2', category: 'upscale' }),
+        normalizeHubItem({ model_id: 'ghost-2-256', category: 'specialist' }),
+        ...specialistFixtures.slice(5),
+        normalizeHubItem({ model_id: 'solomodel', category: 'upscale' }),
+      ])
+      const autoUpscale = autoClustered.find((s: { id: string }) => s.id === 'upscale')
+      const customFamily = autoUpscale.families.find((f: { key: string }) => f.key === 'upscale:auto:customsr')
+      const soloEntry = autoUpscale.families.find((f: { key: string }) => f.key === 'upscale:single:solomodel')
+      assert.equal(customFamily.isMultiVariant, true)
+      assert.equal(customFamily.models.length, 2)
+      assert.equal(soloEntry.isMultiVariant, false)
+      const autoRest = autoClustered.find((s: { id: string }) => s.id === 'restoration')
+      assert.equal(autoRest.families[0].models.length, 5)
+
+      // Disclosure state: defaults, manual toggle, and search auto-expand
+      const defaults = computeHubDisclosureState(sections, {}, {}, '')
+      assert.equal(defaults.openCategories.restoration, true)
+      assert.equal(defaults.openCategories.upscale, true)
+      assert.equal(defaults.openFamilies['restoration:kiyo'], true)
+      assert.equal(defaults.openFamilies['restoration:face-identity'], false)
+      assert.equal(defaults.openFamilies['upscale:fast-spandrel'], false)
+
+      const toggled = computeHubDisclosureState(
+        sections,
+        { upscale: false },
+        { 'restoration:face-identity': true, 'restoration:kiyo': false },
+        '',
+      )
+      assert.equal(toggled.openCategories.upscale, false)
+      assert.equal(toggled.openFamilies['restoration:face-identity'], true)
+      assert.equal(toggled.openFamilies['restoration:kiyo'], false)
+
+      const searching = computeHubDisclosureState(
+        sections,
+        { restoration: false, upscale: false },
+        { 'restoration:face-identity': false, 'upscale:fast-spandrel': false },
+        'hyperswap',
+      )
+      assert.equal(searching.openCategories.restoration, true)
+      assert.equal(searching.openCategories.upscale, true)
+      assert.equal(searching.openFamilies['restoration:face-identity'], true)
+      assert.equal(searching.openFamilies['upscale:fast-spandrel'], true)
+    })
+  })
+
+  it('renders collapsible category accordions, nested variation lists, expand/collapse controls, and search auto-expand', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const { ModelHubPanel, BUILTIN_MODEL_CATALOG, normalizeHubItem } = mod
+
+      const fullCatalog = [
+        ...BUILTIN_MODEL_CATALOG,
+        ...[
+          { model_id: 'yunet-face-router', display_name: 'YuNet Face Router', category: 'specialist', specialist: true },
+          { model_id: 'codeformer-face', display_name: 'CodeFormer Face', category: 'specialist', specialist: true },
+          { model_id: 'gfpgan-v1.4', display_name: 'GFPGAN v1.4', category: 'specialist', specialist: true, description: 'TencentARC GFPGAN v1.4 face restoration checkpoint.' },
+          { model_id: 'restormer-defocus', display_name: 'Restormer Defocus', category: 'specialist', specialist: true },
+          { model_id: 'restormer-motion', display_name: 'Restormer Motion', category: 'specialist', specialist: true },
+          { model_id: 'arcface-w600k-r50', display_name: 'ArcFace W600K R50', category: 'specialist', specialist: true },
+          { model_id: 'hyperswap-1a-256', display_name: 'HyperSwap 1A 256', category: 'specialist', specialist: true },
+          { model_id: 'xseg-3', display_name: 'XSeg 3', category: 'specialist', specialist: true },
+          { model_id: 'edgeface-base', display_name: 'EdgeFace Base Scorer', category: 'specialist', specialist: true },
+        ].map((item) => normalizeHubItem(item)),
+      ]
+
+      const html = renderToStaticMarkup(
+        createElement(ModelHubPanel, {
+          coreBaseUrl: null,
+          sessionToken: null,
+          coreConnected: false,
+          initialModels: fullCatalog,
+        }),
+      )
+
+      // Bulk expand/collapse controls present and enabled when not searching
+      assert.match(html, /Expand All/)
+      assert.match(html, /Collapse All/)
+      assert.doesNotMatch(html, /disabled=""[^>]*>Expand All/)
+
+      // All 5 category sections rendered and open by default
+      for (const catId of ['restoration', 'upscale', 'detector', 'subtitle', 'lora']) {
+        assert.ok(html.includes(`data-category-section="${catId}"`), `missing section ${catId}`)
+        assert.match(
+          html,
+          new RegExp(`id="m3-hub-cat-header-${catId}"[^>]*aria-expanded="true"`),
+        )
+      }
+
+      // Multi-variant families expose exact variation counts and default collapse state
+      assert.match(html, /4 variations/)
+      assert.match(html, /3 variations/)
+      assert.match(html, /2 variations/)
+      assert.match(
+        html,
+        /id="m3-hub-fam-header-restoration-face-identity"[^>]*aria-expanded="false"/,
+      )
+      assert.match(
+        html,
+        /id="m3-hub-fam-panel-restoration-face-identity"[^>]*hidden=""/,
+      )
+      assert.match(
+        html,
+        /id="m3-hub-fam-header-upscale-fast-spandrel"[^>]*aria-expanded="false"/,
+      )
+      assert.match(
+        html,
+        /id="m3-hub-fam-header-restoration-kiyo"[^>]*aria-expanded="true"/,
+      )
+
+      // Single-hit search auto-expands the category and displays the match directly without a redundant 1-item wrapper
+      const searchSingleHtml = renderToStaticMarkup(
+        createElement(ModelHubPanel, {
+          coreBaseUrl: null,
+          sessionToken: null,
+          coreConnected: false,
+          initialModels: fullCatalog,
+          initialSearch: 'hyperswap',
+        }),
+      )
+      assert.ok(searchSingleHtml.includes('data-model-id="hyperswap-1a-256"'))
+      assert.ok(!searchSingleHtml.includes('data-model-id="fast.span"'))
+      assert.match(
+        searchSingleHtml,
+        /id="m3-hub-cat-header-restoration"[^>]*aria-expanded="true"/,
+      )
+      assert.doesNotMatch(
+        searchSingleHtml,
+        /id="m3-hub-cat-panel-restoration"[^>]*hidden=""/,
+      )
+      assert.match(searchSingleHtml, /disabled=""[^>]*>Expand All/)
+
+      // Multi-hit search auto-expands collapsed multi-variant families to reveal matching variations
+      const searchFamilyHtml = renderToStaticMarkup(
+        createElement(ModelHubPanel, {
+          coreBaseUrl: null,
+          sessionToken: null,
+          coreConnected: false,
+          initialModels: fullCatalog,
+          initialSearch: 'face',
+        }),
+      )
+      assert.ok(searchFamilyHtml.includes('data-model-id="arcface-w600k-r50"'))
+      assert.ok(searchFamilyHtml.includes('data-model-id="edgeface-base"'))
+      assert.ok(searchFamilyHtml.includes('data-model-id="codeformer-face"'))
+      assert.match(
+        searchFamilyHtml,
+        /id="m3-hub-fam-header-restoration-face-identity"[^>]*aria-expanded="true"/,
+      )
+      assert.doesNotMatch(
+        searchFamilyHtml,
+        /id="m3-hub-fam-panel-restoration-face-identity"[^>]*hidden=""/,
+      )
+      assert.match(
+        searchFamilyHtml,
+        /id="m3-hub-fam-header-restoration-face-enhancement"[^>]*aria-expanded="true"/,
+      )
+      assert.doesNotMatch(
+        searchFamilyHtml,
+        /id="m3-hub-fam-panel-restoration-face-enhancement"[^>]*hidden=""/,
+      )
+
+      // Detectors tab includes YuNet face router alongside RF-DETR
+      const detectorHtml = renderToStaticMarkup(
+        createElement(ModelHubPanel, {
+          coreBaseUrl: null,
+          sessionToken: null,
+          coreConnected: false,
+          initialModels: fullCatalog,
+          initialCategory: 'detector',
+        }),
+      )
+      assert.match(detectorHtml, /Detectors \(2\)/)
+      assert.ok(detectorHtml.includes('data-model-id="rfdetr-seg-medium"'))
+      assert.ok(detectorHtml.includes('data-model-id="yunet-face-router"'))
+      assert.ok(!detectorHtml.includes('data-model-id="kiyo-ltx-v1.2"'))
+    })
+  })
 })
 
 describe('StudioTimelinePreview (timecode dual-sync & Before/After view modes)', () => {
