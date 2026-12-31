@@ -118,6 +118,59 @@ def _call_with_supported_kwargs(function: Callable[..., Any], *args: Any, **kwar
     return function(*args, **supported)
 
 
+def _restoration_execution_kwargs(settings: Mapping[str, Any], performance_mode: str) -> dict[str, Any]:
+    face_enabled = settings.get("face_enhancement_enabled", False) is True
+    identity_enabled = settings.get("face_identity_lock_enabled", False) is True
+    return {
+        "restore_general_enabled": settings.get("restore_general_enabled", True) is True,
+        "face_enhancement_enabled": face_enabled,
+        "face_backend": str(settings.get("face_backend", "gfpgan")) if face_enabled else "off",
+        "face_identity_lock_enabled": identity_enabled,
+        "enable_face_identity_lock": identity_enabled,
+        "allow_non_commercial_identity_models": settings.get("allow_non_commercial_identity_models", False) is True,
+        "reference_face_path": settings.get("reference_face_path"),
+        "performance_mode": performance_mode if performance_mode in {"turbo_trt", "balanced", "cinema"} else "balanced",
+    }
+
+
+def _restore_with_optional_specialist_adapter(
+    fallback: Callable[..., Any],
+    *,
+    restore_kwargs: Mapping[str, Any],
+    specialist_kwargs: Mapping[str, Any],
+) -> Any:
+    """Use the composable P2-B sink adapter when present, else keep the legacy restore path."""
+    try:
+        specialist_module = importlib.import_module("nirmal.restore.multi_specialist")
+    except ImportError:
+        return _call_with_supported_kwargs(fallback, **dict(restore_kwargs))
+
+    adapter = getattr(specialist_module, "restore_frames_to_sink", None)
+    adapter_owner: Any = None
+    if not callable(adapter):
+        orchestrator_type = getattr(specialist_module, "MultiSpecialistOrchestrator", None)
+        adapter = getattr(orchestrator_type, "restore_frames_to_sink", None)
+        config_type = getattr(specialist_module, "MultiSpecialistConfig", None)
+        if callable(adapter) and callable(orchestrator_type):
+            config = _call_with_supported_kwargs(config_type, **dict(specialist_kwargs)) if callable(config_type) else None
+            adapter_owner = _call_with_supported_kwargs(orchestrator_type, config=config) if config is not None else orchestrator_type()
+            adapter = getattr(adapter_owner, "restore_frames_to_sink", None)
+    if not callable(adapter):
+        return _call_with_supported_kwargs(fallback, **dict(restore_kwargs))
+
+    config_type = getattr(specialist_module, "MultiSpecialistConfig", None)
+    specialist_config = _call_with_supported_kwargs(config_type, **dict(specialist_kwargs)) if callable(config_type) else None
+    kwargs = {**dict(restore_kwargs), **dict(specialist_kwargs)}
+    kwargs["specialist_config"] = specialist_config
+    kwargs["multi_specialist_config"] = specialist_config
+    if specialist_config is not None:
+        kwargs["restore_config"] = restore_kwargs.get("config")
+        kwargs["config"] = specialist_config
+    if adapter_owner is not None:
+        kwargs.pop("restore_config", None)
+    return _call_with_supported_kwargs(adapter, **kwargs)
+
+
 class _ExecutionError(RuntimeError):
     """Typed, non-crashing stage failure persisted as an error envelope."""
 
@@ -1826,6 +1879,8 @@ class ProductionV2Executor:
                 if "tail_reflect_pad_frames" in config_parameters:
                     active_config_options["tail_reflect_pad_frames"] = tail_reflect_pad_frames
                 active_config = replace(config, **active_config_options)
+                performance_mode = ctx.request.get("performance_mode", settings.get("performance_mode", "balanced"))
+                specialist_kwargs = _restoration_execution_kwargs(settings, performance_mode)
                 restore_kwargs: dict[str, Any] = {
                     "manifest": core_manifest,
                     "source_path": ctx.source,
@@ -1839,7 +1894,11 @@ class ProductionV2Executor:
                     "tail_reflect_pad_frames": tail_reflect_pad_frames,
                 }
                 try:
-                    restored = _call_with_supported_kwargs(self._bindings.restore_manifest, **restore_kwargs)
+                    restored = _restore_with_optional_specialist_adapter(
+                        self._bindings.restore_manifest,
+                        restore_kwargs=restore_kwargs,
+                        specialist_kwargs=specialist_kwargs,
+                    )
                 except BaseException:
                     replacements.close()
                     raise

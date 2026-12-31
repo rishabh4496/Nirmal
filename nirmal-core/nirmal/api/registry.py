@@ -256,6 +256,34 @@ RESTORMER_MIT_LICENSE = ArtifactLicense(
     ),
 )
 
+INSIGHTFACE_NON_COMMERCIAL_LICENSE = ArtifactLicense(
+    "insightface-non-commercial-research",
+    "Non-Commercial Research (InsightFace)",
+    "verified",
+    "Verified from InsightFace model provenance and FaceFusion's asset license table: ArcFace recognition weights are restricted to non-commercial research use.",
+)
+
+RESEARCH_RAIL_LICENSE = ArtifactLicense(
+    "ResearchRAIL",
+    "ResearchRAIL",
+    "verified",
+    "Verified from FaceFusion's asset license table and facefusion/models-3.3.0 pinned at 1f71b42693e74834593953ae2e55e0a5429e501e: HyperSwap weights are distributed under ResearchRAIL terms.",
+)
+
+XSEG_GPL_LICENSE = ArtifactLicense(
+    "GPL-3.0",
+    "GPL-3.0",
+    "verified",
+    "Verified from FaceFusion's asset license table and facefusion/models-3.2.0 pinned at 46728f882bc9517d7b5fd9d7daa8e7658993160f: XSeg weights are distributed under GPL-3.0.",
+)
+
+EDGEFACE_PERMISSIVE_LICENSE = ArtifactLicense(
+    "MIT/BSD-3",
+    "MIT/BSD-3 permissive scorer",
+    "verified",
+    "Verified from yakhyo/edgeface-onnx (MIT) and upstream EdgeFace model provenance (BSD-3-Clause): the scorer artifact has permissive provenance.",
+)
+
 
 def _artifact(
     name: str,
@@ -685,6 +713,80 @@ SPECIALIST_MODELS: tuple[ModelSpec, ...] = (
             "Restormer motion deblurring checkpoint. The locally installed checkpoint is pinned by "
             "exact byte size and SHA-256."
         ),
+    ),
+    ModelSpec(
+        "arcface-w600k-r50",
+        "ArcFace W600K R50",
+        None,
+        ("cpu", "onnxruntime"),
+        (
+            _artifact(
+                "arcface_w600k_r50.onnx",
+                "restoration/specialists/arcface_w600k_r50.onnx",
+                174388474,
+                "f1f79dc3b0b79a69f94799af1fffebff09fbd78fd96a275fd8f0cbbea23270d1",
+                INSIGHTFACE_NON_COMMERCIAL_LICENSE,
+                source_repository="deepinsight/insightface",
+                source_path="model_zoo/arcface_w600k_r50.onnx",
+            ),
+        ),
+        "InsightFace ArcFace identity feature extractor, pinned by local size and SHA-256.",
+    ),
+    ModelSpec(
+        "hyperswap-1a-256",
+        "HyperSwap 1A 256",
+        "1a-256",
+        ("cpu", "onnxruntime"),
+        (
+            _artifact(
+                "hyperswap_1a_256.onnx",
+                "restoration/specialists/hyperswap_1a_256.onnx",
+                402742682,
+                "c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add",
+                RESEARCH_RAIL_LICENSE,
+                source_repository="facefusion/models-3.3.0",
+                pinned_revision="1f71b42693e74834593953ae2e55e0a5429e501e",
+                source_path="hyperswap_1a_256.onnx",
+            ),
+        ),
+        "FaceFusion HyperSwap identity model pinned to the verified upstream revision and local SHA-256.",
+    ),
+    ModelSpec(
+        "xseg-3",
+        "XSeg 3",
+        "3",
+        ("cpu", "onnxruntime"),
+        (
+            _artifact(
+                "xseg_3.onnx",
+                "restoration/specialists/xseg_3.onnx",
+                70327709,
+                "48ccd7e8541e159a5a754ec9e62df2f12065f7df8f9af842c1750342c6533559",
+                XSEG_GPL_LICENSE,
+                source_repository="facefusion/models-3.2.0",
+                pinned_revision="46728f882bc9517d7b5fd9d7daa8e7658993160f",
+                source_path="xseg_3.onnx",
+            ),
+        ),
+        "FaceFusion XSeg mask model pinned to the verified upstream revision and local SHA-256.",
+    ),
+    ModelSpec(
+        "edgeface-base",
+        "EdgeFace Base Scorer",
+        "base",
+        ("cpu", "onnxruntime"),
+        (
+            _artifact(
+                "edgeface_base.onnx",
+                "restoration/specialists/edgeface_base.onnx",
+                73084333,
+                "b56942f072c67385f44734b9458b0ccc4a2226888a113f77e0c802ad0c77b4c3",
+                EDGEFACE_PERMISSIVE_LICENSE,
+                source_repository="yakhyo/edgeface-onnx",
+                source_path="weights/edgeface_base.onnx",
+            ),
+        ),
+        "EdgeFace identity scorer with the verified permissive MIT/BSD-3 provenance.",
     ),
 )
 SPECIALIST_BY_ID = {model.model_id: model for model in SPECIALIST_MODELS}

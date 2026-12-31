@@ -187,6 +187,123 @@ def _tool_version(name: str) -> dict[str, Any]:
     }
 
 
+def _onnx_cuda_ep() -> dict[str, Any]:
+    installed = False
+    verified = False
+    try:
+        runtime = importlib.import_module("onnxruntime")
+        installed = True
+        providers = runtime.get_available_providers()
+        observed = sorted({str(provider) for provider in providers if isinstance(provider, str)})
+        verified = True
+    except Exception:  # noqa: BLE001 - provider probe is read-only and fail-closed
+        observed = []
+    available = "CUDAExecutionProvider" in observed
+    return {
+        "installed": installed,
+        "verified": verified,
+        "available": available,
+        "ready": available,
+        "providers": observed,
+        "reason_code": None if available else "onnx_cuda_provider_unavailable",
+    }
+
+
+def _specialist_readiness(runtime: Any | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    from .registry import SPECIALIST_MODELS, verify_specialist_artifact
+
+    try:
+        roots = list(runtime.restoration_roots()) if runtime is not None else []
+    except Exception:  # noqa: BLE001 - readiness is fail-closed
+        roots = []
+    try:
+        module = importlib.import_module("nirmal.restore.multi_specialist")
+        adapter_ready = callable(getattr(module, "restore_frames_to_sink", None)) or callable(
+            getattr(getattr(module, "MultiSpecialistOrchestrator", None), "restore_frames_to_sink", None)
+        )
+    except Exception:  # noqa: BLE001 - optional adapter import must fail closed
+        adapter_ready = False
+
+    artifacts: dict[str, dict[str, Any]] = {}
+    for model in SPECIALIST_MODELS:
+        installed = any(
+            len(model.artifacts) == 1 and (root / model.artifacts[0].relative_path).is_file()
+            for root in roots
+        )
+        verified = any(verify_specialist_artifact(model.model_id, root) for root in roots)
+        ready = verified and adapter_ready
+        artifacts[model.model_id] = {
+            "installed": installed,
+            "verified": verified,
+            "ready": ready,
+            "available": ready,
+            "reason_code": None if ready else "specialist_weights_unverified" if not verified else "specialist_adapter_unavailable",
+        }
+
+    face_models = {name: artifacts[name] for name in ("codeformer-face", "gfpgan-v1.4") if name in artifacts}
+    identity_models = {
+        name: artifacts[name]
+        for name in ("arcface-w600k-r50", "hyperswap-1a-256", "xseg-3", "edgeface-base")
+        if name in artifacts
+    }
+    face_enhancement = {
+        "installed": any(item["installed"] for item in face_models.values()),
+        "verified": any(item["verified"] for item in face_models.values()),
+        "ready": any(item["ready"] for item in face_models.values()),
+        "available": any(item["ready"] for item in face_models.values()),
+        "backends": face_models,
+        "reason_code": None if any(item["ready"] for item in face_models.values()) else "face_specialist_not_ready",
+    }
+    identity_ready = bool(identity_models) and all(item["ready"] for item in identity_models.values())
+    face_identity_lock = {
+        "installed": bool(identity_models) and all(item["installed"] for item in identity_models.values()),
+        "verified": bool(identity_models) and all(item["verified"] for item in identity_models.values()),
+        "ready": identity_ready,
+        "available": identity_ready,
+        "models": identity_models,
+        "reason_code": None if identity_ready else "identity_specialists_not_ready",
+    }
+    return face_enhancement, face_identity_lock
+
+
+def _trt_cache_ready() -> tuple[bool, bool]:
+    """Return whether an optional local TRT cache module reports a usable cache."""
+    try:
+        module = importlib.import_module("nirmal.api.trt_cache")
+    except Exception:  # noqa: BLE001 - optional cache import must fail closed
+        return False, False
+    for name in ("is_ready", "cache_is_ready", "probe_ready"):
+        check = getattr(module, name, None)
+        if callable(check):
+            try:
+                status = check()
+                if isinstance(status, dict):
+                    status = status.get("ready", status.get("available", status.get("verified", False)))
+                return True, bool(status)
+            except Exception:  # noqa: BLE001 - cache readiness must fail closed
+                return True, False
+    status = getattr(module, "READY", getattr(module, "TRT_CACHE_READY", getattr(module, "cache_ready", False)))
+    return True, status is True
+
+
+def _performance_mode_readiness(
+    pipeline: dict[str, Any], optional_backends: dict[str, Any],
+) -> dict[str, Any]:
+    executor_ready = bool(pipeline.get("available"))
+    trt_cache_installed, trt_cache_ready = _trt_cache_ready()
+    trt_backend = optional_backends.get("tensorrt", {})
+    turbo_ready = executor_ready and trt_cache_installed and trt_cache_ready and trt_backend.get("installed") is True
+    return {
+        "turbo_trt": {
+            "ready": turbo_ready,
+            "available": turbo_ready,
+            "reason_code": None if turbo_ready else "tensorrt_or_verified_cache_unavailable",
+        },
+        "balanced": {"ready": executor_ready, "available": executor_ready, "reason_code": None if executor_ready else "processing_workers_unavailable"},
+        "cinema": {"ready": executor_ready, "available": executor_ready, "reason_code": None if executor_ready else "processing_workers_unavailable"},
+    }
+
+
 def _optional_backend(
     module: str | None,
     *,
@@ -332,6 +449,19 @@ def probe_capabilities(runtime: Any | None = None, *, executor_bound: bool = Tru
         )
         ffmpeg_features["verified"] = bool(hwaccels and hwaccels.returncode == 0 and encoders and encoders.returncode == 0)
 
+    optional_backends = {
+        name: _optional_backend(
+            spec.module,
+            supported_systems=spec.supported_systems,
+            label=spec.label,
+            sdk_managed=spec.sdk_managed,
+            system=current_system,
+        )
+        for name, spec in OPTIONAL_BACKEND_SPECS.items()
+    }
+    pipeline = _pipeline_readiness(runtime, executor_bound=executor_bound)
+    face_enhancement, face_identity_lock = _specialist_readiness(runtime)
+    onnx_cuda_ep = _onnx_cuda_ep()
     return {
         "host": {"platform": platform.platform(), "python": platform.python_version(), "memory": _host_memory()},
         "gpu_probe": gpu_probe,
@@ -339,17 +469,12 @@ def probe_capabilities(runtime: Any | None = None, *, executor_bound: bool = Tru
         "media_tools": {"ffmpeg": ffmpeg, "ffprobe": ffprobe, "ffmpeg_features": ffmpeg_features},
         "nvenc_available": bool(ffmpeg_features["nvenc_encoders"]),
         "subtitle_checkpoints": list(SUBTITLE_CHECKPOINTS),
-        "optional_backends": {
-            name: _optional_backend(
-                spec.module,
-                supported_systems=spec.supported_systems,
-                label=spec.label,
-                sdk_managed=spec.sdk_managed,
-                system=current_system,
-            )
-            for name, spec in OPTIONAL_BACKEND_SPECS.items()
-        },
-        "pipeline": _pipeline_readiness(runtime, executor_bound=executor_bound),
+        "optional_backends": optional_backends,
+        "pipeline": pipeline,
+        "face_enhancement": face_enhancement,
+        "face_identity_lock": face_identity_lock,
+        "onnx_cuda_ep": onnx_cuda_ep,
+        "performance_modes": _performance_mode_readiness(pipeline, optional_backends),
     }
 
 

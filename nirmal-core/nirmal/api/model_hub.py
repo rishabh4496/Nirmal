@@ -1381,6 +1381,7 @@ class ModelHub:
     def catalog(self, stored_artifacts: Sequence[Mapping[str, Any]] = ()) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         items.extend(self._registry_items(stored_artifacts))
+        items.extend(self._specialist_items())
         items.extend(self._upscale_items())
         items.extend(self._subtitle_items())
         for lora in self.list_loras():
@@ -1403,6 +1404,73 @@ class ModelHub:
                 "sha256": lora["sha256"],
             })
         return items
+
+    def _specialist_items(self) -> list[dict[str, Any]]:
+        from .registry import SPECIALIST_MODELS, verify_specialist_artifact
+
+        roots = self.runtime.restoration_roots()
+        try:
+            specialist_module = importlib.import_module("nirmal.restore.multi_specialist")
+            adapter_ready = callable(getattr(specialist_module, "restore_frames_to_sink", None)) or callable(
+                getattr(getattr(specialist_module, "MultiSpecialistOrchestrator", None), "restore_frames_to_sink", None)
+            )
+        except Exception:  # noqa: BLE001 - readiness must fail closed
+            adapter_ready = False
+        result: list[dict[str, Any]] = []
+        for model in SPECIALIST_MODELS:
+            found_root: Path | None = None
+            found_path: Path | None = None
+            found_size: int | None = None
+            for root in roots:
+                candidate = root / model.artifacts[0].relative_path if len(model.artifacts) == 1 else None
+                if candidate is not None:
+                    try:
+                        metadata = candidate.stat()
+                        if stat.S_ISREG(metadata.st_mode) and not _has_reparse_component(candidate):
+                            found_root, found_path, found_size = root, candidate, metadata.st_size
+                            break
+                    except OSError:
+                        continue
+            verified = bool(found_root is not None and verify_specialist_artifact(model.model_id, found_root))
+            ready = verified and adapter_ready
+            result.append({
+                "model_id": model.model_id,
+                "display_name": model.display_name,
+                "category": "specialist",
+                "version": model.version,
+                "license_id": model.license_id,
+                "license_label": model.license_label,
+                "license_status": model.license_status,
+                "license_evidence": model.license_evidence,
+                "expected_artifacts": [
+                    {
+                        "name": artifact.name,
+                        "relative_path": artifact.relative_path,
+                        "expected_bytes": artifact.expected_bytes,
+                        "sha256": artifact.sha256,
+                        "license": {
+                            "license_id": artifact.license.license_id,
+                            "license_label": artifact.license.license_label,
+                            "license_status": artifact.license.status,
+                            "license_evidence": artifact.license.evidence,
+                        },
+                        "source_repository": artifact.source_repository,
+                        "pinned_revision": artifact.pinned_revision,
+                        "source_path": artifact.source_path,
+                    }
+                    for artifact in model.artifacts
+                ],
+                "installed": found_path is not None,
+                "verified": verified,
+                "ready": ready,
+                "requires_hf_token": any(artifact.gated for artifact in model.artifacts),
+                "local_path": str(found_path) if found_path is not None else None,
+                "size_bytes": found_size,
+                "download_supported": False,
+                "download_state": self.downloads.state(model.model_id),
+                "reason": None if ready else "specialist_weights_unverified" if not verified else "specialist_adapter_unavailable",
+            })
+        return result
 
     def _registry_items(self, stored_artifacts: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         from .registry import DETECTOR_IDS, REGISTRY

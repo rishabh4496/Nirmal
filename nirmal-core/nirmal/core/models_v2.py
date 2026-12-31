@@ -163,6 +163,12 @@ class RestorationSettings(StrictV2Model):
     """Restoration-only subset; output paths and final encoding stay in v2 output."""
     detector_id: Literal["rfdetr-seg-medium"] = "rfdetr-seg-medium"
     model_id: str = "kiyo-ltx-v1.2"
+    restore_general_enabled: bool = True
+    face_enhancement_enabled: bool = False
+    face_backend: Literal["auto", "codeformer", "gfpgan"] = "gfpgan"
+    face_identity_lock_enabled: bool = False
+    allow_non_commercial_identity_models: bool = False
+    reference_face_path: str | None = None
     non_commercial_accepted: bool = Field(default=False, exclude_if=lambda value: value is False)
     sensitivity: Sensitivity = Sensitivity.NORMAL
     prior_demosaic_sensitivity: Sensitivity = Sensitivity.NORMAL
@@ -188,14 +194,30 @@ class RestorationSettings(StrictV2Model):
     ram_cap_bytes: Annotated[int, Field(strict=True, gt=0)] | None = None
     gpu_time_cap_seconds: Annotated[int, Field(strict=True, gt=0)] | None = None
 
+    @field_validator("reference_face_path")
+    @classmethod
+    def valid_reference_face_path(cls, value: str | None) -> str | None:
+        return _absolute_local_path(value, "restoration_settings.reference_face_path") if value is not None else None
+
     @model_validator(mode="after")
     def valid_device_policy(self) -> RestorationSettings:
         if self.device_policy is DevicePolicy.EXPLICIT and not self.device_ids:
             raise ValueError("explicit device_policy requires at least one device_id")
         if self.device_policy is DevicePolicy.AUTO and self.device_ids:
             raise ValueError("device_ids must be empty when device_policy is auto")
+        if self.face_identity_lock_enabled and not self.allow_non_commercial_identity_models:
+            raise ValueError("face_identity_lock_enabled requires allow_non_commercial_identity_models=true")
         try:
             values = self.model_dump(mode="json")
+            for name in (
+                "restore_general_enabled",
+                "face_enhancement_enabled",
+                "face_backend",
+                "face_identity_lock_enabled",
+                "allow_non_commercial_identity_models",
+                "reference_face_path",
+            ):
+                values.pop(name, None)
             for name in ("ltx_strength", "ltx_window_frames", "ltx_overlap_frames", "tail_reflect_pad_frames"):
                 if values[name] is None:
                     values.pop(name)
@@ -428,6 +450,7 @@ class BatchCreateRequest(StrictV2Model):
     recursive: bool = False
     on_error: Literal["continue"] = "continue"
     mode: _V2_MODE
+    performance_mode: Literal["turbo_trt", "balanced", "cinema"] = "balanced"
     profile_id: str | None = None
     restoration_settings: RestorationSettings | None = None
     upscale: UpscaleSettings | None = None
@@ -446,6 +469,12 @@ class BatchCreateRequest(StrictV2Model):
             convert=self.convert,
             profile_id=self.profile_id,
         )
+        if self.mode in RESTORATION_MODES and self.restoration_settings is not None and not any((
+            self.restoration_settings.restore_general_enabled,
+            self.restoration_settings.face_enhancement_enabled,
+            self.restoration_settings.face_identity_lock_enabled,
+        )):
+            raise ValueError("restoration modes require at least one restoration toggle enabled")
         if self.segmentation is not None and self.upscale is not None and self.segmentation != self.upscale.segmentation:
             raise ValueError("top-level and upscale segmentation settings must match")
         return self
@@ -460,6 +489,7 @@ class JobCreateV2Request(StrictV2Model):
     segmentation: SegmentationSettings | None = None
     output: OutputSettings
     mode: _V2_MODE
+    performance_mode: Literal["turbo_trt", "balanced", "cinema"] = "balanced"
 
     @model_validator(mode="after")
     def file_only(self) -> JobCreateV2Request:
@@ -472,6 +502,12 @@ class JobCreateV2Request(StrictV2Model):
             subtitle=self.subtitle,
             convert=self.convert,
         )
+        if self.mode in RESTORATION_MODES and self.restoration_settings is not None and not any((
+            self.restoration_settings.restore_general_enabled,
+            self.restoration_settings.face_enhancement_enabled,
+            self.restoration_settings.face_identity_lock_enabled,
+        )):
+            raise ValueError("restoration modes require at least one restoration toggle enabled")
         if self.segmentation is not None and self.upscale is not None and self.segmentation != self.upscale.segmentation:
             raise ValueError("top-level and upscale segmentation settings must match")
         return self

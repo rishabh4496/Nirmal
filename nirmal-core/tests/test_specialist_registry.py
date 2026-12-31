@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from nirmal.api import registry
+from nirmal.api.model_hub import ModelHub
 from nirmal.api.registry import ArtifactLicense, ArtifactSpec, ModelSpec
 
 
@@ -40,6 +42,30 @@ EXPECTED_SPECIALISTS = {
         "194e38fb5b607c9dc5a5b3e08e65b2e79ee2bf0ef5048e0612f6b2ff2f79da31",
         "MIT",
     ),
+    "arcface-w600k-r50": (
+        "arcface_w600k_r50.onnx",
+        174388474,
+        "f1f79dc3b0b79a69f94799af1fffebff09fbd78fd96a275fd8f0cbbea23270d1",
+        "insightface-non-commercial-research",
+    ),
+    "hyperswap-1a-256": (
+        "hyperswap_1a_256.onnx",
+        402742682,
+        "c0e98a8a03a238f461ed3d2570e426b49f46745ee400854a60dceeb70c246add",
+        "ResearchRAIL",
+    ),
+    "xseg-3": (
+        "xseg_3.onnx",
+        70327709,
+        "48ccd7e8541e159a5a754ec9e62df2f12065f7df8f9af842c1750342c6533559",
+        "GPL-3.0",
+    ),
+    "edgeface-base": (
+        "edgeface_base.onnx",
+        73084333,
+        "b56942f072c67385f44734b9458b0ccc4a2226888a113f77e0c802ad0c77b4c3",
+        "MIT/BSD-3",
+    ),
 }
 
 
@@ -65,6 +91,10 @@ def test_specialists_have_exact_artifact_pins_and_verified_license_provenance() 
     assert "non-commercial research" in registry.SPECIALIST_BY_ID["codeformer-face"].license_evidence
     assert "third-party" in registry.SPECIALIST_BY_ID["gfpgan-v1.4"].license_evidence
     assert registry.SPECIALIST_BY_ID["yunet-face-router"].required_hardware == ("cpu", "vram=0mb")
+    assert registry.SPECIALIST_BY_ID["arcface-w600k-r50"].artifacts[0].license.license_label == "Non-Commercial Research (InsightFace)"
+    assert registry.SPECIALIST_BY_ID["hyperswap-1a-256"].artifacts[0].pinned_revision == "1f71b42693e74834593953ae2e55e0a5429e501e"
+    assert registry.SPECIALIST_BY_ID["xseg-3"].artifacts[0].pinned_revision == "46728f882bc9517d7b5fd9d7daa8e7658993160f"
+    assert registry.SPECIALIST_BY_ID["edgeface-base"].artifacts[0].license.license_label == "MIT/BSD-3 permissive scorer"
 
 
 def test_specialists_are_separate_from_the_legacy_api_registry_and_catalog() -> None:
@@ -166,3 +196,31 @@ def test_verify_specialist_artifact_requires_exactly_one_pinned_artifact(
     _add_fixture_specialist(tmp_path, monkeypatch, content=b"checkpoint bytes", artifact_count=2)
 
     assert registry.verify_specialist_artifact("fixture-specialist", tmp_path) is False
+
+
+def test_model_hub_specialist_catalog_separates_installation_from_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relative_path = "restoration/specialists/fixture.onnx"
+    local_path = tmp_path / relative_path
+    local_path.parent.mkdir(parents=True)
+    local_path.write_bytes(b"wrong bytes")
+    artifact = ArtifactSpec(
+        "fixture.onnx",
+        relative_path,
+        20,
+        "0" * 64,
+        ArtifactLicense("MIT", "MIT", "verified", "fixture provenance"),
+    )
+    model = ModelSpec("fixture-specialist", "Fixture Specialist", None, ("cpu",), (artifact,), "fixture provenance")
+    monkeypatch.setattr(registry, "SPECIALIST_MODELS", (model,))
+    hub = object.__new__(ModelHub)
+    hub.runtime = SimpleNamespace(restoration_roots=lambda: [tmp_path])
+    hub.downloads = SimpleNamespace(state=lambda _model_id: {})
+
+    (item,) = hub._specialist_items()
+
+    assert item["installed"] is True
+    assert item["verified"] is False
+    assert item["ready"] is False

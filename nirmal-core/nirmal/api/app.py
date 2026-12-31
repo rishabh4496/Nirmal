@@ -70,7 +70,16 @@ from .jobs import GpuWorkGate, ScanJobDispatcher, _restore_worker
 from .lora import create_lora_router
 from .model_hub import DEFAULT_MODELS_ROOT, ModelHub, ModelHubError, autodiscovery_enabled, create_model_hub_router, detector_reason_for_root
 from .preview import create_preview_router
-from .registry import BY_ID, REGISTRY, RESTORATION_MODEL_IDS, ArtifactSpec, ModelSpec, artifact_license_is_verified, model_descriptor
+from .registry import (
+    BY_ID,
+    REGISTRY,
+    RESTORATION_MODEL_IDS,
+    ArtifactSpec,
+    ModelSpec,
+    artifact_license_is_verified,
+    model_descriptor,
+    verify_specialist_artifact,
+)
 from .v2_dispatch import V2Executor, V2JobDispatcher, V2SubmissionFailed, V2WorkerUnavailable
 from .v2_executor import ProductionV2Executor
 
@@ -83,6 +92,56 @@ UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-
 # Keep candidate suffixes aligned with the Studio picker filter in
 # nirmal-studio/src-tauri/src/upscale_picker.rs; probe and color checks decide validity.
 VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".ts", ".m2ts", ".wmv")
+REFERENCE_FACE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+REFERENCE_FACE_MAX_BYTES = 25 * 1024 * 1024
+IDENTITY_SPECIALIST_IDS = ("arcface-w600k-r50", "hyperswap-1a-256", "xseg-3", "edgeface-base")
+
+
+def _validate_reference_face_file(value: str) -> str:
+    """Resolve a bounded local image and reject reparse-point traversal."""
+    path = Path(value)
+    if path.suffix.casefold() not in REFERENCE_FACE_EXTENSIONS:
+        raise ValueError("reference_face_path must point to a PNG, JPEG, or WebP image")
+    try:
+        if _has_reparse_component(path):
+            raise ValueError("reference_face_path must not traverse symbolic links or reparse points")
+        resolved = path.resolve(strict=True)
+        metadata = resolved.stat()
+    except ValueError:
+        raise
+    except (OSError, RuntimeError):
+        raise ValueError("reference_face_path must resolve to an existing local image file") from None
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError("reference_face_path must resolve to a regular image file")
+    if metadata.st_size > REFERENCE_FACE_MAX_BYTES:
+        raise ValueError("reference_face_path image must be no larger than 25 MiB")
+    return str(resolved)
+
+
+def _unverified_identity_specialists(roots: list[Path]) -> list[str]:
+    return [
+        model_id
+        for model_id in IDENTITY_SPECIALIST_IDS
+        if not any(verify_specialist_artifact(model_id, root) for root in roots)
+    ]
+
+
+def _redact_reference_face_paths(value: Any) -> Any:
+    """Copy public API payloads while replacing private reference paths with presence only."""
+    if isinstance(value, dict):
+        result = {
+            key: _redact_reference_face_paths(item)
+            for key, item in value.items()
+            if key != "reference_face_path"
+        }
+        if "reference_face_path" in value:
+            result["has_reference_face"] = bool(value.get("reference_face_path"))
+        return result
+    if isinstance(value, list):
+        return [_redact_reference_face_paths(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_reference_face_paths(item) for item in value]
+    return value
 
 
 class _ApiFault(Exception):
@@ -361,6 +420,13 @@ def _v2_json_body(model: type[BaseModel]) -> Any:
             errors = [dict(error) for error in exc.errors(include_url=False, include_context=False, include_input=False)]
             field = _error_field(errors)
             message = str(errors[0]["msg"]).removeprefix("Value error, ") if errors else "The request is invalid."
+            if "face_identity_lock_enabled requires allow_non_commercial_identity_models=true" in message:
+                raise _ApiFault(
+                    409,
+                    "identity_model_license_acceptance_required",
+                    "Face identity lock requires acknowledgement of the non-commercial identity model terms.",
+                    details={"reason_code": "identity_model_license_acceptance_required"},
+                ) from None
             if field is None and (" requires " in message or "only valid for subtitle modes" in message):
                 try:
                     parsed = json.loads(raw_body)
@@ -383,6 +449,7 @@ def _v2_json_body(model: type[BaseModel]) -> Any:
                     ("tile_size", "upscale.tile_size"),
                     ("subtitle", "subtitle"),
                     ("restoration_settings", "restoration_settings"),
+                    ("restoration toggle", "restoration_settings"),
                     ("upscale", "upscale"),
                 ):
                     if name in message:
@@ -1340,6 +1407,44 @@ def create_app(
             )
         if body.upscale is not None and body.upscale.model_id == "auto":
             body = body.model_copy(update={"upscale": _resolve_auto_upscale(body.upscale, engine_status_provider)})
+        restoration_settings = body.restoration_settings
+        if restoration_settings is not None:
+            if restoration_settings.reference_face_path is not None:
+                try:
+                    resolved_reference = await asyncio.to_thread(
+                        _validate_reference_face_file,
+                        restoration_settings.reference_face_path,
+                    )
+                except ValueError as exc:
+                    raise _ApiFault(
+                        422,
+                        "validation_error",
+                        str(exc),
+                        details={"field": "restoration_settings.reference_face_path"},
+                    ) from None
+                restoration_settings = restoration_settings.model_copy(update={"reference_face_path": resolved_reference})
+            if restoration_settings.face_identity_lock_enabled:
+                if not restoration_settings.allow_non_commercial_identity_models:
+                    raise _ApiFault(
+                        409,
+                        "identity_model_license_acceptance_required",
+                        "Face identity lock requires acknowledgement of the non-commercial identity model terms.",
+                        details={"reason_code": "identity_model_license_acceptance_required"},
+                    )
+                try:
+                    roots = model_hub.runtime.restoration_roots()
+                except Exception:  # noqa: BLE001 - specialist readiness must fail closed
+                    roots = []
+                unverified = await asyncio.to_thread(_unverified_identity_specialists, roots)
+                if unverified:
+                    raise _ApiFault(
+                        409,
+                        "identity_models_not_ready",
+                        "Face identity lock requires verified local specialist model weights.",
+                        details={"reason_code": "specialist_weights_unverified", "model_ids": unverified},
+                    )
+            if restoration_settings is not body.restoration_settings:
+                body = body.model_copy(update={"restoration_settings": restoration_settings})
         if body.upscale is not None:
             package = _validate_upscale_engine(body.upscale, engine_status_provider)
         elif body.mode == "subtitle_only":
@@ -1446,6 +1551,11 @@ def create_app(
             }
         request_data = body.model_dump(mode="json")
         request_data["segmentation"] = _v2_segmentation(body)
+        request_data["performance_mode"] = body.performance_mode
+        if isinstance(request_data.get("restoration_settings"), dict):
+            # The store's frozen per-job plan carries only restoration_settings;
+            # keep the selected mode there for the executor without changing v1.
+            request_data["restoration_settings"]["performance_mode"] = body.performance_mode
         result = await asyncio.to_thread(store.create_v2_batch, str(uuid.uuid4()), request_data, manifest, excluded=excluded)
         for item in result["manifest"]:
             job_id = item.get("job_id")
@@ -1543,14 +1653,14 @@ def create_app(
 
     @app.get("/api/v2/batches/{batch_id}")
     async def get_v2_batch(batch_id: str) -> Any:
-        return await asyncio.to_thread(store.get_v2_batch, batch_id)
+        return _redact_reference_face_paths(await asyncio.to_thread(store.get_v2_batch, batch_id))
 
     async def control_v2_batch(action: str, batch_id: str) -> JSONResponse:
         try:
             result = await v2_dispatcher.control_batch(batch_id, action)
         except V2WorkerUnavailable as exc:
             raise _ApiFault(503, "workers_not_ready", str(exc), retryable=True) from None
-        return JSONResponse(status_code=202 if result["changed"] else 200, content=result["snapshot"])
+        return JSONResponse(status_code=202 if result["changed"] else 200, content=_redact_reference_face_paths(result["snapshot"]))
 
     @app.post("/api/v2/batches/{batch_id}/pause")
     async def pause_v2_batch(batch_id: str) -> JSONResponse:
@@ -1575,6 +1685,7 @@ def create_app(
             "recursive": False,
             "on_error": "continue",
             "mode": body.mode,
+            "performance_mode": body.performance_mode,
             "profile_id": None,
             "restoration_settings": body.restoration_settings.model_dump(mode="json", exclude_unset=True) if body.restoration_settings else None,
             "upscale": body.upscale.model_dump(mode="json") if body.upscale else None,
@@ -1603,11 +1714,12 @@ def create_app(
 
     @app.get("/api/v2/jobs/{job_id}")
     async def get_v2_job(job_id: str) -> Any:
-        return await asyncio.to_thread(store.get_v2_job, job_id)
+        return _redact_reference_face_paths(await asyncio.to_thread(store.get_v2_job, job_id))
 
     async def control_v2_job(action: str, job_id: str) -> dict[str, Any]:
         try:
-            return await v2_dispatcher.control_job(job_id, action)
+            result = await v2_dispatcher.control_job(job_id, action)
+            return _redact_reference_face_paths(result)
         except V2WorkerUnavailable as exc:
             raise _ApiFault(503, "workers_not_ready", str(exc), retryable=True) from None
 
@@ -1885,7 +1997,7 @@ def create_app(
             cursor = cursors.get(batch_id, 0)
             rows = await asyncio.to_thread(store.v2_events_after, batch_id, cursor, 500)
             for event in rows:
-                await websocket.send_json(event)
+                await websocket.send_json(_redact_reference_face_paths(event))
                 cursors[batch_id] = int(event["batch_seq"])
 
         try:
