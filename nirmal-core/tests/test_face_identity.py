@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import logging
 import time
 from pathlib import Path
 from typing import Callable
@@ -159,6 +160,15 @@ def test_license_opt_in_is_checked_before_loading_identity_models() -> None:
         FaceIdentityLocker(FaceIdentityConfig(swapper_backend="hyperswap_1a_256"))
 
 
+def test_injected_swapper_requires_non_commercial_license_opt_in() -> None:
+    with pytest.raises(PermissionError, match="ResearchRAIL/non-commercial"):
+        FaceIdentityLocker(
+            FaceIdentityConfig(swapper_backend="off"),
+            detector=_NoFaceDetector(),
+            swapper=object(),
+        )
+
+
 class _NoFaceDetector:
     def detect_all(self, image: np.ndarray, *, color_order: str = "BGR") -> list[DetectedFace]:
         return []
@@ -196,7 +206,10 @@ def _specialist_model(name: str) -> Path:
     return path
 
 
-def test_default_onnx_providers_select_cuda_only_when_runtime_supports_it(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_onnx_providers_select_cuda_only_when_runtime_supports_it(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     torch = pytest.importorskip("torch")
     ort = pytest.importorskip("onnxruntime")
     monkeypatch.setattr(ort, "get_available_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
@@ -206,7 +219,11 @@ def test_default_onnx_providers_select_cuda_only_when_runtime_supports_it(monkey
     assert face_identity._default_onnx_providers("cuda") == ("CUDAExecutionProvider", "CPUExecutionProvider")
     assert face_identity._default_onnx_providers("cpu") == ("CPUExecutionProvider",)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    caplog.set_level(logging.WARNING, logger=face_identity.__name__)
     assert face_identity._default_onnx_providers("auto") == ("CPUExecutionProvider",)
+    assert any("CPU fallback" in record.message for record in caplog.records)
+    with pytest.raises(RuntimeError, match="CUDA"):
+        face_identity._default_onnx_providers("cuda")
 
 
 def test_onnx_session_retries_cpu_after_cuda_provider_initialization_failure(
@@ -242,6 +259,73 @@ def test_onnx_session_retries_cpu_after_cuda_provider_initialization_failure(
         ("session", ("CUDAExecutionProvider", "CPUExecutionProvider")),
         ("session", ("CPUExecutionProvider",)),
     ]
+
+
+def test_onnx_session_does_not_hide_explicit_cuda_initialization_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ort = pytest.importorskip("onnxruntime")
+    model_path = tmp_path / "model.onnx"
+    model_path.write_bytes(b"test")
+    requested: list[tuple[str, ...]] = []
+
+    def construct(path: str, *, providers: list[str]):
+        del path
+        requested.append(tuple(providers))
+        raise RuntimeError("CUDA provider failed to initialize")
+
+    monkeypatch.setattr(ort, "InferenceSession", construct)
+    monkeypatch.setattr(
+        face_identity,
+        "_default_onnx_providers",
+        lambda device="auto": ("CUDAExecutionProvider", "CPUExecutionProvider"),
+    )
+    monkeypatch.setattr(face_identity, "_ensure_ort_cuda_dlls", lambda: None)
+
+    with pytest.raises(RuntimeError, match="CUDA"):
+        face_identity._make_onnx_session(model_path, device="cuda")
+
+    assert requested == [("CUDAExecutionProvider", "CPUExecutionProvider")]
+
+
+def test_onnx_session_rejects_silent_cpu_provider_downgrade_for_explicit_cuda(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ort = pytest.importorskip("onnxruntime")
+    model_path = tmp_path / "model.onnx"
+    model_path.write_bytes(b"test")
+
+    class CpuSession:
+        def get_providers(self) -> list[str]:
+            return ["CPUExecutionProvider"]
+
+    monkeypatch.setattr(ort, "InferenceSession", lambda path, *, providers: CpuSession())
+    monkeypatch.setattr(
+        face_identity,
+        "_default_onnx_providers",
+        lambda device="auto": ("CUDAExecutionProvider", "CPUExecutionProvider"),
+    )
+    monkeypatch.setattr(face_identity, "_ensure_ort_cuda_dlls", lambda: None)
+
+    with pytest.raises(RuntimeError, match="CUDA"):
+        face_identity._make_onnx_session(model_path, device="cuda")
+
+
+def test_affine_warp_requires_explicit_cuda_and_warns_before_auto_cpu_fallback(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    image = np.arange(48, dtype=np.uint8).reshape(4, 4, 3)
+    transform = np.eye(3, dtype=np.float64)
+
+    with pytest.raises(RuntimeError, match="CUDA"):
+        face_identity._affine_warp(image, transform, (4, 4), order=1, cval=0.0, device="cuda")
+
+    caplog.set_level(logging.WARNING, logger=face_identity.__name__)
+    automatic = face_identity._affine_warp(image, transform, (4, 4), order=1, cval=0.0, device="auto")
+    assert np.array_equal(automatic, image)
+    assert any("CPU" in record.message and "fallback" in record.message for record in caplog.records)
 
 
 @pytest.mark.parametrize(

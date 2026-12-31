@@ -22,6 +22,12 @@ TOKEN = "v2-restoration-toggle-test-token"
 class _ReadyExecutor:
     supported_modes = {"restore_only"}
 
+    def __init__(self) -> None:
+        self.performance_modes: dict[str, str] = {}
+
+    def set_performance_mode_metadata(self, job_id: str, performance_mode: str) -> None:
+        self.performance_modes[job_id] = performance_mode
+
     async def submit(self, job_id, snapshot, on_finished) -> None:
         self.snapshot = snapshot
 
@@ -209,13 +215,22 @@ def test_single_job_freezes_performance_mode_and_keeps_reference_path_private(
     )
     monkeypatch.setattr(app_module, "_load_upscale_api", lambda: object())
     store = JobStore(tmp_path / "api.sqlite3")
+    executor = _ReadyExecutor()
+    original_create_v2_batch = store.create_v2_batch
+    submitted_request: dict[str, object] = {}
+
+    def capture_create_v2_batch(batch_id, request_data, manifest, *, excluded=None):
+        submitted_request.update(request_data)
+        return original_create_v2_batch(batch_id, request_data, manifest, excluded=excluded)
+
+    monkeypatch.setattr(store, "create_v2_batch", capture_create_v2_batch)
     app = create_app(
         store=store,
         session_token=TOKEN,
         bound_port=45231,
         session_id="v2-restoration-toggle-test",
         on_shutdown=lambda: None,
-        v2_executor=_ReadyExecutor(),
+        v2_executor=executor,
         v2_model_is_selectable=lambda: True,
     )
     request = {
@@ -241,7 +256,9 @@ def test_single_job_freezes_performance_mode_and_keeps_reference_path_private(
         assert created.status_code == 202, created.text
         created_data = created.json()
         stored = store.get_v2_job(created_data["job_id"])
-        assert stored["request"]["restoration_settings"]["performance_mode"] == "cinema"
+        assert submitted_request["performance_mode"] == "cinema"
+        assert executor.performance_modes[created_data["job_id"]] == "cinema"
+        assert "performance_mode" not in stored["request"]["restoration_settings"]
         assert stored["request"]["restoration_settings"]["reference_face_path"] == str(image.resolve(strict=True))
 
         job_snapshot = client.get(f"/api/v2/jobs/{created_data['job_id']}", headers=headers).json()
@@ -291,6 +308,44 @@ def test_identity_lock_api_errors_are_typed_for_missing_consent_and_weights(tmp_
         assert missing_weights.json()["error"]["code"] == "identity_models_not_ready"
 
 
+def test_identity_license_error_is_found_after_another_validation_error(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "identity-multiple-errors.sqlite3")
+    app = create_app(
+        store=store,
+        session_token=TOKEN,
+        bound_port=45233,
+        session_id="v2-identity-multiple-errors-test",
+        on_shutdown=lambda: None,
+    )
+    body = {
+        "source": {"kind": "file"},
+        "mode": "restore_only",
+        "restoration_settings": {
+            "model_id": "kiyo-ltx-v1.2",
+            "face_identity_lock_enabled": True,
+            "allow_non_commercial_identity_models": False,
+        },
+        "output": {
+            "output_root": str(tmp_path / "output"),
+            "container": "auto",
+            "codec": "h264",
+            "quality": "same_as_source",
+            "overwrite": "reject",
+            "color_policy": "sdr_bt709_only",
+        },
+    }
+
+    with TestClient(app, base_url="http://127.0.0.1:45233") as client:
+        response = client.post(
+            "/api/v2/jobs",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json=body,
+        )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "identity_model_license_acceptance_required"
+
+
 def test_executor_maps_restoration_toggles_to_optional_specialist_kwargs() -> None:
     map_options = getattr(executor_module, "_restoration_execution_kwargs", None)
     assert callable(map_options), "executor must map v2 restoration toggles for specialist adapters"
@@ -318,58 +373,131 @@ def test_executor_maps_restoration_toggles_to_optional_specialist_kwargs() -> No
     }
 
 
-def test_executor_uses_composable_sink_adapter_when_lane_p2b_provides_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    class SpecialistConfig:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
+def test_production_executor_keeps_performance_mode_in_job_metadata(tmp_path: Path) -> None:
+    executor = executor_module.ProductionV2Executor(JobStore(tmp_path / "executor-metadata.sqlite3"))
+    job_id = str(uuid4())
 
-    observed: dict[str, object] = {}
+    executor.set_performance_mode_metadata(job_id, "cinema")
+    assert executor._performance_mode_for_job(job_id) == "cinema"
 
-    def restore_frames_to_sink(*, config, manifest, frame_sink, performance_mode, face_backend, restore_config=None):
-        observed.update(
-            config=config,
-            manifest=manifest,
-            frame_sink=frame_sink,
-            performance_mode=performance_mode,
-            face_backend=face_backend,
-            restore_config=restore_config,
-        )
-        return "composable-result"
+    executor.clear_performance_mode_metadata(job_id)
+    assert executor._performance_mode_for_job(job_id) == "balanced"
 
-    module = type("SpecialistModule", (), {
-        "MultiSpecialistConfig": SpecialistConfig,
-        "restore_frames_to_sink": staticmethod(restore_frames_to_sink),
-    })()
-    original_import = executor_module.importlib.import_module
-    monkeypatch.setattr(
-        executor_module.importlib,
-        "import_module",
-        lambda name: module if name == "nirmal.restore.multi_specialist" else original_import(name),
-    )
-    fallback_called = False
+
+def test_executor_keeps_general_only_restoration_on_manifest_worker() -> None:
+    calls: list[dict[str, object]] = []
 
     def fallback(**kwargs):
-        nonlocal fallback_called
-        fallback_called = True
-        return None
+        calls.append(kwargs)
+        return "legacy-restore-result"
 
-    sink = object()
+    restore_kwargs = {"manifest": "manifest-fixture", "frame_sink": object(), "config": "restore-config"}
     result = executor_module._restore_with_optional_specialist_adapter(
         fallback,
-        restore_kwargs={"manifest": "manifest-fixture", "frame_sink": sink, "config": "restore-config"},
+        restore_kwargs=restore_kwargs,
         specialist_kwargs={
-            "restore_general_enabled": False,
-            "face_backend": "gfpgan",
-            "performance_mode": "cinema",
+            "restore_general_enabled": True,
+            "face_enhancement_enabled": False,
+            "face_identity_lock_enabled": False,
+            "performance_mode": "balanced",
         },
     )
 
-    assert result == "composable-result"
-    assert fallback_called is False
-    assert isinstance(observed["config"], SpecialistConfig)
-    assert observed["restore_config"] == "restore-config"
-    assert observed["frame_sink"] is sink
-    assert observed["performance_mode"] == "cinema"
+    assert result == "legacy-restore-result"
+    assert calls == [restore_kwargs]
+
+
+def test_executor_uses_real_multi_specialist_sink_signature_for_requested_specialists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    av = pytest.importorskip("av")
+    import numpy as np
+    import nirmal.engines.face_identity as face_identity_module
+
+    source = tmp_path / "specialist-source.mkv"
+    with av.open(str(source), mode="w", format="matroska") as output:
+        stream = output.add_stream("ffv1", rate=24)
+        stream.codec_context.width = 16
+        stream.codec_context.height = 16
+        stream.codec_context.pix_fmt = "yuv420p"
+        for index, value in enumerate((32, 96)):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((16, 16, 3), value, dtype=np.uint8),
+                format="rgb24",
+            )
+            frame.pts = index
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode(None):
+            output.mux(packet)
+
+    manifest = SimpleNamespace(
+        spans=(SimpleNamespace(
+            start_frame=0,
+            end_frame=1,
+            kind="face_mosaic",
+            shot_id=0,
+            confidence=0.9,
+            rois=(SimpleNamespace(frame=0, x0=2, y0=2, x1=10, y1=10),),
+        ),),
+    )
+    written: list[tuple[int, object]] = []
+    observed: dict[str, object] = {}
+
+    class IdentityLockerFixture:
+        def __init__(self, config) -> None:
+            observed["config"] = config
+
+        def refine(self, frames, regions, *, reference_face_path=None, **kwargs):
+            del kwargs
+            observed["regions"] = regions
+            observed["reference_face_path"] = reference_face_path
+            return [frame.copy() for frame in frames]
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(face_identity_module, "FaceIdentityLocker", IdentityLockerFixture)
+
+    def fallback(**kwargs):
+        raise AssertionError(f"specialist request used legacy worker: {kwargs}")
+
+    result = executor_module._restore_with_optional_specialist_adapter(
+        fallback,
+        restore_kwargs={
+            "manifest": manifest,
+            "source_path": source,
+            "frame_sink": lambda index, frame: written.append((index, frame)),
+            "cancel_check": lambda: False,
+        },
+        specialist_kwargs={
+            "restore_general_enabled": False,
+            "face_enhancement_enabled": False,
+            "face_identity_lock_enabled": True,
+            "allow_non_commercial_identity_models": True,
+            "reference_face_path": "C:\\private\\reference.png",
+            "face_backend": "off",
+            "performance_mode": "balanced",
+        },
+    )
+
+    assert result.status == "completed"
+    assert result.error_code is None
+    assert result.span_results == ()
+    assert result.total_inference_calls is None
+    assert len(written) == 2
+    assert [index for index, _ in written] == [0, 1]
+    assert all(frame.shape == (16, 16, 3) and frame.dtype == np.uint8 for _, frame in written)
+    identity_config = observed["config"]
+    assert identity_config.allow_non_commercial_identity_models is True
+    assert identity_config.swapper_backend == "hyperswap_1a_256"
+    assert observed["reference_face_path"] == "C:\\private\\reference.png"
+    mapped_regions = observed["regions"]
+    assert len(mapped_regions) == 2
+    assert mapped_regions[0].frame_index == 0
+    assert mapped_regions[0].regions[0].kind == "face_mosaic"
+    assert mapped_regions[0].regions[0].box == (2, 2, 10, 10)
 
 
 def test_capabilities_probe_onnx_provider_and_additive_specialist_modes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -404,3 +532,116 @@ def test_capabilities_probe_onnx_provider_and_additive_specialist_modes(monkeypa
     assert face_identity_lock["installed"] is False
     assert face_identity_lock["verified"] is False
     assert face_identity_lock["ready"] is False
+    assert set(face_identity_lock["models"]) == {
+        "yunet-2023mar",
+        "arcface-w600k-r50",
+        "hyperswap-1a-256",
+        "xseg-3",
+    }
+
+
+def test_identity_preflight_requires_yunet_and_all_three_identity_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checked: list[str] = []
+    monkeypatch.setattr(
+        app_module,
+        "verify_specialist_artifact",
+        lambda model_id, root: checked.append(model_id) or model_id == "yunet-face-router",
+    )
+
+    missing = app_module._unverified_identity_specialists([tmp_path])
+
+    assert missing == ["arcface-w600k-r50", "hyperswap-1a-256", "xseg-3"]
+    assert checked == [
+        "yunet-2023mar",
+        "yunet-face-router",
+        "arcface-w600k-r50",
+        "hyperswap-1a-256",
+        "xseg-3",
+    ]
+
+
+def test_trt_readiness_uses_runtime_and_verified_engine_facts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        capabilities_module,
+        "probe_trt_runtime",
+        lambda: {
+            "tensorrt_installed": True,
+            "cuda_arch": "sm89",
+            "prebuilt_sm89_basicvsr_available": True,
+            "prebuilt_sm89_rfdetr_available": True,
+        },
+    )
+    assert capabilities_module._trt_cache_ready() == (True, True)
+
+    monkeypatch.setattr(
+        capabilities_module,
+        "probe_trt_runtime",
+        lambda: {
+            "tensorrt_installed": True,
+            "cuda_arch": None,
+            "prebuilt_sm89_basicvsr_available": True,
+            "prebuilt_sm89_rfdetr_available": True,
+        },
+    )
+    assert capabilities_module._trt_cache_ready() == (True, False)
+
+    monkeypatch.setattr(
+        capabilities_module,
+        "probe_trt_runtime",
+        lambda: {
+            "tensorrt_installed": True,
+            "cuda_arch": "sm89",
+            "prebuilt_sm89_basicvsr_available": True,
+            "prebuilt_sm89_rfdetr_available": False,
+        },
+    )
+    assert capabilities_module._trt_cache_ready() == (True, False)
+
+
+def test_capabilities_v2_http_route_forwards_all_specialist_readiness_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed = {
+        "host": {"platform": "test"},
+        "gpu_probe": {"available": False},
+        "gpus": [],
+        "media_tools": {},
+        "pipeline": {"available": True},
+        "face_enhancement": {"ready": True},
+        "face_identity_lock": {"ready": False},
+        "onnx_cuda_ep": {"ready": False},
+        "performance_modes": {"turbo_trt": {"ready": False}},
+    }
+
+    class CapabilityCacheFixture:
+        def __init__(self, **kwargs) -> None:
+            del kwargs
+
+        async def get(self, token_present: bool) -> dict[str, object]:
+            del token_present
+            return observed
+
+    monkeypatch.setattr(app_module, "CapabilityCache", CapabilityCacheFixture)
+    store = JobStore(tmp_path / "capabilities-v2.sqlite3")
+    app = create_app(
+        store=store,
+        session_token=TOKEN,
+        bound_port=45234,
+        session_id="v2-capabilities-route-test",
+        on_shutdown=lambda: None,
+        v2_executor=_ReadyExecutor(),
+    )
+
+    with TestClient(app, base_url="http://127.0.0.1:45234") as client:
+        response = client.get("/api/v2/capabilities", headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["face_enhancement"] == {"ready": True}
+    assert payload["face_identity_lock"] == {"ready": False}
+    assert payload["onnx_cuda_ep"] == {"ready": False}
+    assert isinstance(payload["performance_modes"], dict)

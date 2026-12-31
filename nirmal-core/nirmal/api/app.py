@@ -94,7 +94,7 @@ UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-
 VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".ts", ".m2ts", ".wmv")
 REFERENCE_FACE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 REFERENCE_FACE_MAX_BYTES = 25 * 1024 * 1024
-IDENTITY_SPECIALIST_IDS = ("arcface-w600k-r50", "hyperswap-1a-256", "xseg-3", "edgeface-base")
+IDENTITY_SPECIALIST_IDS = ("yunet-2023mar", "arcface-w600k-r50", "hyperswap-1a-256", "xseg-3")
 
 
 def _validate_reference_face_file(value: str) -> str:
@@ -122,7 +122,15 @@ def _unverified_identity_specialists(roots: list[Path]) -> list[str]:
     return [
         model_id
         for model_id in IDENTITY_SPECIALIST_IDS
-        if not any(verify_specialist_artifact(model_id, root) for root in roots)
+        if not any(
+            verify_specialist_artifact(registered_id, root)
+            for root in roots
+            for registered_id in (
+                ("yunet-2023mar", "yunet-face-router")
+                if model_id == "yunet-2023mar"
+                else (model_id,)
+            )
+        )
     ]
 
 
@@ -419,8 +427,12 @@ def _v2_json_body(model: type[BaseModel]) -> Any:
         except ValidationError as exc:
             errors = [dict(error) for error in exc.errors(include_url=False, include_context=False, include_input=False)]
             field = _error_field(errors)
-            message = str(errors[0]["msg"]).removeprefix("Value error, ") if errors else "The request is invalid."
-            if "face_identity_lock_enabled requires allow_non_commercial_identity_models=true" in message:
+            messages = [str(error.get("msg", "")).removeprefix("Value error, ") for error in errors]
+            message = messages[0] if messages else "The request is invalid."
+            if any(
+                "face_identity_lock_enabled requires allow_non_commercial_identity_models=true" in item
+                for item in messages
+            ):
                 raise _ApiFault(
                     409,
                     "identity_model_license_acceptance_required",
@@ -1552,20 +1564,22 @@ def create_app(
         request_data = body.model_dump(mode="json")
         request_data["segmentation"] = _v2_segmentation(body)
         request_data["performance_mode"] = body.performance_mode
-        if isinstance(request_data.get("restoration_settings"), dict):
-            # The store's frozen per-job plan carries only restoration_settings;
-            # keep the selected mode there for the executor without changing v1.
-            request_data["restoration_settings"]["performance_mode"] = body.performance_mode
         result = await asyncio.to_thread(store.create_v2_batch, str(uuid.uuid4()), request_data, manifest, excluded=excluded)
         for item in result["manifest"]:
             job_id = item.get("job_id")
             if item.get("state") == "queued" and isinstance(job_id, str):
+                set_performance_mode = getattr(production_v2_executor, "set_performance_mode_metadata", None)
+                if callable(set_performance_mode):
+                    set_performance_mode(job_id, body.performance_mode)
                 try:
                     await v2_dispatcher.submit(job_id)
                 except V2SubmissionFailed:
                     # The dispatcher has atomically marked the job failed and
                     # updated its batch manifest and events. Other siblings can
                     # still be accepted by the executor.
+                    clear_performance_mode = getattr(production_v2_executor, "clear_performance_mode_metadata", None)
+                    if callable(clear_performance_mode):
+                        clear_performance_mode(job_id)
                     continue
                 except V2WorkerUnavailable:
                     # Readiness may change between the batch check and handoff.
@@ -1614,6 +1628,10 @@ def create_app(
             "gpus": observed["gpus"],
             "media_tools": observed["media_tools"],
             "pipeline": observed["pipeline"],
+            "face_enhancement": observed["face_enhancement"],
+            "face_identity_lock": observed["face_identity_lock"],
+            "onnx_cuda_ep": observed["onnx_cuda_ep"],
+            "performance_modes": observed["performance_modes"],
         }
 
     @app.get("/api/v2/models")

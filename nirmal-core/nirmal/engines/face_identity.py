@@ -8,6 +8,7 @@ Runtime sessions are local, and the optional PyTorch restorer remains behind
 from __future__ import annotations
 
 import gc
+import logging
 import math
 import os
 import re
@@ -18,6 +19,9 @@ from typing import Literal, Mapping, Sequence
 
 import numpy as np
 from scipy import ndimage
+
+
+logger = logging.getLogger(__name__)
 
 
 ARCFACE_112_TEMPLATE = np.asarray(
@@ -160,11 +164,18 @@ def _default_onnx_providers(device: str = "auto") -> tuple[str, ...]:
     try:
         import onnxruntime as ort
         import torch
-
-        if "CUDAExecutionProvider" in ort.get_available_providers() and torch.cuda.is_available():
-            return ("CUDAExecutionProvider", "CPUExecutionProvider")
-    except Exception:
-        pass
+        provider_available = "CUDAExecutionProvider" in ort.get_available_providers()
+        cuda_available = torch.cuda.is_available()
+    except Exception as exc:
+        if device == "cuda":
+            raise RuntimeError("ONNX CUDA execution was explicitly requested but is unavailable.") from exc
+        logger.warning("ONNX CUDA execution is unavailable; using the CPU fallback: %s", exc)
+        return ("CPUExecutionProvider",)
+    if provider_available and cuda_available:
+        return ("CUDAExecutionProvider", "CPUExecutionProvider")
+    if device == "cuda":
+        raise RuntimeError("ONNX CUDA execution was explicitly requested but the CUDA provider or runtime is unavailable.")
+    logger.warning("ONNX CUDA execution is unavailable; using the CPU fallback.")
     return ("CPUExecutionProvider",)
 
 
@@ -226,6 +237,8 @@ def _affine_warp(
         raise ValueError("Interpolation order must be between 0 and 5.")
     if device not in {"auto", "cpu", "cuda"}:
         raise ValueError("device must be 'auto', 'cpu', or 'cuda'.")
+    if device == "cuda" and order not in (1, 3):
+        raise RuntimeError("CUDA affine warping only supports interpolation orders 1 and 3.")
     inverse = np.linalg.inv(_matrix3(source_to_destination))
     xy_matrix, xy_offset = inverse[:2, :2], inverse[:2, 2]
     if device != "cpu" and order in (1, 3):
@@ -233,54 +246,56 @@ def _affine_warp(
             import torch
             import torch.nn.functional as functional
 
-            if torch.cuda.is_available():
-                source_height, source_width = source.shape[:2]
-                source_channels = source[..., None] if source.ndim == 2 else source
-                tensor = torch.as_tensor(
-                    np.ascontiguousarray(source_channels.transpose(2, 0, 1)[None]),
-                    dtype=torch.float32,
-                    device="cuda",
-                )
-                out_y, out_x = torch.meshgrid(
-                    torch.arange(height, dtype=torch.float32, device="cuda"),
-                    torch.arange(width, dtype=torch.float32, device="cuda"),
-                    indexing="ij",
-                )
-                source_x = inverse[0, 0] * out_x + inverse[0, 1] * out_y + inverse[0, 2]
-                source_y = inverse[1, 0] * out_x + inverse[1, 1] * out_y + inverse[1, 2]
-                # grid_sample's align_corners mapping sends source pixel centers 0 and W-1 to -1 and +1.
-                grid_x = 2.0 * source_x / (source_width - 1) - 1.0 if source_width > 1 else torch.zeros_like(source_x)
-                grid_y = 2.0 * source_y / (source_height - 1) - 1.0 if source_height > 1 else torch.zeros_like(source_y)
-                grid = torch.stack((grid_x, grid_y), dim=-1)[None]
-                if cval != 0.0:
-                    # Subtract and restore cval so zero padding represents the requested constant.
-                    tensor = tensor - float(cval)
-                mode = "bilinear" if order == 1 else "bicubic"
-                sampled = functional.grid_sample(
-                    tensor,
-                    grid,
-                    mode=mode,
-                    padding_mode="zeros",
-                    align_corners=True,
-                )
-                sampled = sampled + float(cval)
-                inside = (
-                    (source_x >= 0.0)
-                    & (source_x <= source_width - 1)
-                    & (source_y >= 0.0)
-                    & (source_y <= source_height - 1)
-                )
-                sampled = torch.where(inside[None, None], sampled, float(cval))
-                result = sampled[0].permute(1, 2, 0).cpu().numpy()
-                if source.ndim == 2:
-                    result = result[..., 0]
-                if np.issubdtype(source.dtype, np.integer):
-                    limits = np.iinfo(source.dtype)
-                    return np.clip(np.rint(result), limits.min, limits.max).astype(source.dtype)
-                return result.astype(source.dtype, copy=False)
-        except (ImportError, RuntimeError):
-            # CUDA can disappear between availability checks and kernel launch; SciPy remains the fallback.
-            pass
+            if not torch.cuda.is_available():
+                raise RuntimeError("CUDA is unavailable for affine warping.")
+            source_height, source_width = source.shape[:2]
+            source_channels = source[..., None] if source.ndim == 2 else source
+            tensor = torch.as_tensor(
+                np.ascontiguousarray(source_channels.transpose(2, 0, 1)[None]),
+                dtype=torch.float32,
+                device="cuda",
+            )
+            out_y, out_x = torch.meshgrid(
+                torch.arange(height, dtype=torch.float32, device="cuda"),
+                torch.arange(width, dtype=torch.float32, device="cuda"),
+                indexing="ij",
+            )
+            source_x = inverse[0, 0] * out_x + inverse[0, 1] * out_y + inverse[0, 2]
+            source_y = inverse[1, 0] * out_x + inverse[1, 1] * out_y + inverse[1, 2]
+            # grid_sample's align_corners mapping sends source pixel centers 0 and W-1 to -1 and +1.
+            grid_x = 2.0 * source_x / (source_width - 1) - 1.0 if source_width > 1 else torch.zeros_like(source_x)
+            grid_y = 2.0 * source_y / (source_height - 1) - 1.0 if source_height > 1 else torch.zeros_like(source_y)
+            grid = torch.stack((grid_x, grid_y), dim=-1)[None]
+            if cval != 0.0:
+                # Subtract and restore cval so zero padding represents the requested constant.
+                tensor = tensor - float(cval)
+            mode = "bilinear" if order == 1 else "bicubic"
+            sampled = functional.grid_sample(
+                tensor,
+                grid,
+                mode=mode,
+                padding_mode="zeros",
+                align_corners=True,
+            )
+            sampled = sampled + float(cval)
+            inside = (
+                (source_x >= 0.0)
+                & (source_x <= source_width - 1)
+                & (source_y >= 0.0)
+                & (source_y <= source_height - 1)
+            )
+            sampled = torch.where(inside[None, None], sampled, float(cval))
+            result = sampled[0].permute(1, 2, 0).cpu().numpy()
+            if source.ndim == 2:
+                result = result[..., 0]
+            if np.issubdtype(source.dtype, np.integer):
+                limits = np.iinfo(source.dtype)
+                return np.clip(np.rint(result), limits.min, limits.max).astype(source.dtype)
+            return result.astype(source.dtype, copy=False)
+        except Exception:
+            if device == "cuda":
+                raise RuntimeError("CUDA affine warping was explicitly requested but failed.") from None
+            logger.warning("CUDA affine warping is unavailable; using the CPU fallback.", exc_info=True)
     # scipy.ndimage addresses arrays in (y, x) order; transforms are (x, y).
     matrix_yx = xy_matrix[[1, 0]][:, [1, 0]]
     offset_yx = xy_offset[[1, 0]]
@@ -579,13 +594,25 @@ def _make_onnx_session(
     if not model_path.is_file():
         raise FileNotFoundError(f"ONNX model does not exist: {model_path}")
     selected = tuple(providers) if providers is not None else _default_onnx_providers(device)
+    if device == "cuda" and "CUDAExecutionProvider" not in selected:
+        raise RuntimeError("ONNX CUDA execution was explicitly requested but the selected providers omit CUDA.")
     if "CUDAExecutionProvider" in selected:
         _ensure_ort_cuda_dlls()
     try:
-        return ort.InferenceSession(str(model_path), providers=list(selected))
-    except Exception:
+        session = ort.InferenceSession(str(model_path), providers=list(selected))
+        if "CUDAExecutionProvider" in selected:
+            active = _session_providers(session, selected)
+            if "CUDAExecutionProvider" not in active:
+                if device == "cuda":
+                    raise RuntimeError("ONNX CUDA execution was explicitly requested but the session activated CPU only.")
+                logger.warning("ONNX Runtime activated CPU only; using the CPU fallback.")
+        return session
+    except Exception as exc:
         if "CUDAExecutionProvider" not in selected:
             raise
+        if device == "cuda":
+            raise RuntimeError("ONNX CUDA session initialization failed after CUDA was explicitly requested.") from exc
+        logger.warning("ONNX CUDA session initialization failed; using the CPU fallback: %s", exc)
         return ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
 
 
@@ -1411,7 +1438,7 @@ class FaceIdentityLocker:
         restorer: object | None = None,
     ) -> None:
         self.config = config or FaceIdentityConfig()
-        if self.config.swapper_backend != "off" and not self.config.allow_non_commercial_identity_models:
+        if (self.config.swapper_backend != "off" or swapper is not None) and not self.config.allow_non_commercial_identity_models:
             raise PermissionError(
                 "Identity swapping is disabled until allow_non_commercial_identity_models=True. "
                 "The selected ResearchRAIL/non-commercial identity model and its GPL-3.0 project context "

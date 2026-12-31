@@ -133,42 +133,134 @@ def _restoration_execution_kwargs(settings: Mapping[str, Any], performance_mode:
     }
 
 
+@dataclass(frozen=True)
+class _SpecialistSinkResult:
+    status: str
+    error_code: str | None
+    span_results: tuple[Any, ...] = ()
+    total_inference_calls: int | None = None
+
+
 def _restore_with_optional_specialist_adapter(
     fallback: Callable[..., Any],
     *,
     restore_kwargs: Mapping[str, Any],
     specialist_kwargs: Mapping[str, Any],
 ) -> Any:
-    """Use the composable P2-B sink adapter when present, else keep the legacy restore path."""
+    """Use the legacy worker for general restoration and the sink adapter for specialist work."""
+    restore_general = specialist_kwargs.get("restore_general_enabled", True) is True
+    face_enhancement = specialist_kwargs.get("face_enhancement_enabled", False) is True
+    face_identity_lock = (
+        specialist_kwargs.get("face_identity_lock_enabled", specialist_kwargs.get("enable_face_identity_lock", False))
+        is True
+    )
+    if restore_general and not face_enhancement and not face_identity_lock:
+        return _call_with_supported_kwargs(fallback, **dict(restore_kwargs))
+
     try:
-        specialist_module = importlib.import_module("nirmal.restore.multi_specialist")
-    except ImportError:
-        return _call_with_supported_kwargs(fallback, **dict(restore_kwargs))
+        from nirmal.restore.multi_specialist import (
+            FrameRegions,
+            MultiSpecialistConfig,
+            MultiSpecialistOrchestrator,
+            RegionPlan,
+        )
+    except ImportError as exc:
+        raise RuntimeError("The requested specialist restoration adapter is unavailable.") from exc
 
-    adapter = getattr(specialist_module, "restore_frames_to_sink", None)
-    adapter_owner: Any = None
-    if not callable(adapter):
-        orchestrator_type = getattr(specialist_module, "MultiSpecialistOrchestrator", None)
-        adapter = getattr(orchestrator_type, "restore_frames_to_sink", None)
-        config_type = getattr(specialist_module, "MultiSpecialistConfig", None)
-        if callable(adapter) and callable(orchestrator_type):
-            config = _call_with_supported_kwargs(config_type, **dict(specialist_kwargs)) if callable(config_type) else None
-            adapter_owner = _call_with_supported_kwargs(orchestrator_type, config=config) if config is not None else orchestrator_type()
-            adapter = getattr(adapter_owner, "restore_frames_to_sink", None)
-    if not callable(adapter):
-        return _call_with_supported_kwargs(fallback, **dict(restore_kwargs))
+    source_path = restore_kwargs.get("source_path")
+    frame_sink = restore_kwargs.get("frame_sink")
+    if source_path is None or not callable(frame_sink):
+        raise ValueError("Specialist restoration requires source_path and frame_sink.")
 
-    config_type = getattr(specialist_module, "MultiSpecialistConfig", None)
-    specialist_config = _call_with_supported_kwargs(config_type, **dict(specialist_kwargs)) if callable(config_type) else None
-    kwargs = {**dict(restore_kwargs), **dict(specialist_kwargs)}
-    kwargs["specialist_config"] = specialist_config
-    kwargs["multi_specialist_config"] = specialist_config
-    if specialist_config is not None:
-        kwargs["restore_config"] = restore_kwargs.get("config")
-        kwargs["config"] = specialist_config
-    if adapter_owner is not None:
-        kwargs.pop("restore_config", None)
-    return _call_with_supported_kwargs(adapter, **kwargs)
+    import av
+
+    frames: list[Any] = []
+    cancel_check = restore_kwargs.get("cancel_check")
+    with av.open(str(source_path), mode="r") as container:
+        if not container.streams.video:
+            raise ValueError("The specialist source has no video stream.")
+        stream = container.streams.video[0]
+        stream.codec_context.thread_type = "AUTO"
+        for frame_index, frame in enumerate(container.decode(stream)):
+            if frame_index % 32 == 0 and callable(cancel_check) and cancel_check():
+                raise _StopRequested()
+            frames.append(frame.to_ndarray(format="rgb24"))
+
+    spans = getattr(restore_kwargs.get("manifest"), "spans", ())
+    per_frame_regions: list[list[Any]] = [[] for _ in frames]
+    per_frame_shots = [0 for _ in frames]
+    for span in spans:
+        span_kind = getattr(span, "kind", "")
+        kind = str(getattr(span_kind, "value", span_kind))
+        if kind == "clean_passthrough":
+            continue
+        shot_id = getattr(span, "shot_id", None)
+        shot_index = shot_id if type(shot_id) is int else 0
+        confidence_value = getattr(span, "confidence", None)
+        confidence = 1.0 if confidence_value is None else float(confidence_value)
+        for roi in getattr(span, "rois", ()):
+            frame_index = int(roi.frame)
+            if not 0 <= frame_index < len(frames):
+                raise ValueError("A restoration ROI references a frame outside the decoded source.")
+            per_frame_regions[frame_index].append(
+                RegionPlan(
+                    kind=kind,
+                    box=(int(roi.x0), int(roi.y0), int(roi.x1), int(roi.y1)),
+                    confidence=confidence,
+                )
+            )
+            per_frame_shots[frame_index] = shot_index
+    regions = tuple(
+        FrameRegions(
+            frame_index,
+            tuple(sorted(items, key=lambda item: (item.box[1], item.box[0], item.box[3], item.box[2]))),
+            per_frame_shots[frame_index],
+        )
+        for frame_index, items in enumerate(per_frame_regions)
+    )
+
+    performance_mode = str(specialist_kwargs.get("performance_mode", "balanced"))
+    face_backend = str(specialist_kwargs.get("face_backend", "gfpgan")) if face_enhancement else "off"
+    specialist_config = MultiSpecialistConfig(
+        performance_mode=performance_mode,
+        restore_general_enabled=restore_general,
+        face_backend=face_backend,
+        enable_face_identity_lock=face_identity_lock,
+        reference_face_path=specialist_kwargs.get("reference_face_path"),
+    )
+    identity_locker = None
+    if face_identity_lock:
+        from nirmal.engines.face_identity import FaceIdentityConfig, FaceIdentityLocker
+
+        identity_locker = FaceIdentityLocker(
+            FaceIdentityConfig(
+                swapper_backend="hyperswap_1a_256",
+                allow_non_commercial_identity_models=(
+                    specialist_kwargs.get("allow_non_commercial_identity_models", False) is True
+                ),
+            )
+        )
+    orchestrator = MultiSpecialistOrchestrator(
+        config=specialist_config,
+        face_identity_refiner=identity_locker,
+    )
+    try:
+        adapter_result = orchestrator.restore_frames_to_sink(
+            frames,
+            regions,
+            frame_sink,
+            cancel_check=cancel_check if callable(cancel_check) else None,
+        )
+    finally:
+        if identity_locker is not None:
+            identity_locker.close()
+
+    frames_written = adapter_result.get("frames_written") if isinstance(adapter_result, Mapping) else None
+    completed = type(frames_written) is int and frames_written == len(frames)
+    return _SpecialistSinkResult(
+        status="completed" if completed else "failed",
+        error_code=None if completed else "specialist_restore_incomplete",
+    )
 
 
 class _ExecutionError(RuntimeError):
@@ -1060,12 +1152,28 @@ class ProductionV2Executor:
         self._progress_interval = progress_interval_seconds
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._stop_events: dict[str, threading.Event] = {}
+        self._performance_mode_metadata: dict[str, str] = {}
+        self._metadata_lock = threading.Lock()
         self._video_slot: asyncio.Lock | None = None
         self._closed = False
 
     @property
     def runtime(self) -> LocalRuntime:
         return self._runtime
+
+    def set_performance_mode_metadata(self, job_id: str, performance_mode: str) -> None:
+        if performance_mode not in {"turbo_trt", "balanced", "cinema"}:
+            raise ValueError("unsupported performance mode metadata")
+        with self._metadata_lock:
+            self._performance_mode_metadata[job_id] = performance_mode
+
+    def clear_performance_mode_metadata(self, job_id: str) -> None:
+        with self._metadata_lock:
+            self._performance_mode_metadata.pop(job_id, None)
+
+    def _performance_mode_for_job(self, job_id: str, default: str = "balanced") -> str:
+        with self._metadata_lock:
+            return self._performance_mode_metadata.get(job_id, default)
 
     async def submit(
         self,
@@ -1128,6 +1236,8 @@ class ProductionV2Executor:
             stop_event.set()
         if self._tasks:
             await asyncio.gather(*tuple(self._tasks.values()), return_exceptions=True)
+        with self._metadata_lock:
+            self._performance_mode_metadata.clear()
 
     async def _run(
         self,
@@ -1143,6 +1253,7 @@ class ProductionV2Executor:
                 await self._run_video(job_id, snapshot, stop_event)
         finally:
             self._stop_events.pop(job_id, None)
+            self.clear_performance_mode_metadata(job_id)
             if self._tasks.get(job_id) is asyncio.current_task():
                 self._tasks.pop(job_id, None)
             try:
@@ -1879,7 +1990,12 @@ class ProductionV2Executor:
                 if "tail_reflect_pad_frames" in config_parameters:
                     active_config_options["tail_reflect_pad_frames"] = tail_reflect_pad_frames
                 active_config = replace(config, **active_config_options)
-                performance_mode = ctx.request.get("performance_mode", settings.get("performance_mode", "balanced"))
+                performance_mode = ctx.request.get("performance_mode")
+                if performance_mode not in {"turbo_trt", "balanced", "cinema"}:
+                    performance_mode = self._performance_mode_for_job(
+                        ctx.job_id,
+                        settings.get("performance_mode", "balanced"),
+                    )
                 specialist_kwargs = _restoration_execution_kwargs(settings, performance_mode)
                 restore_kwargs: dict[str, Any] = {
                     "manifest": core_manifest,

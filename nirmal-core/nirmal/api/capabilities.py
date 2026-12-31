@@ -12,6 +12,8 @@ import subprocess
 import time
 from typing import Any
 
+from nirmal.engines.trt_cache import probe_trt_runtime
+
 
 SUBTITLE_CHECKPOINTS = [
     "faster-whisper-tiny",
@@ -241,11 +243,13 @@ def _specialist_readiness(runtime: Any | None) -> tuple[dict[str, Any], dict[str
         }
 
     face_models = {name: artifacts[name] for name in ("codeformer-face", "gfpgan-v1.4") if name in artifacts}
-    identity_models = {
-        name: artifacts[name]
-        for name in ("arcface-w600k-r50", "hyperswap-1a-256", "xseg-3", "edgeface-base")
-        if name in artifacts
-    }
+    identity_models: dict[str, dict[str, Any]] = {}
+    for name in ("yunet-2023mar", "arcface-w600k-r50", "hyperswap-1a-256", "xseg-3"):
+        registered_name = name
+        if name == "yunet-2023mar" and registered_name not in artifacts:
+            registered_name = "yunet-face-router"
+        if registered_name in artifacts:
+            identity_models[name] = artifacts[registered_name]
     face_enhancement = {
         "installed": any(item["installed"] for item in face_models.values()),
         "verified": any(item["verified"] for item in face_models.values()),
@@ -267,23 +271,18 @@ def _specialist_readiness(runtime: Any | None) -> tuple[dict[str, Any], dict[str
 
 
 def _trt_cache_ready() -> tuple[bool, bool]:
-    """Return whether an optional local TRT cache module reports a usable cache."""
+    """Return whether TensorRT is installed and verified CUDA engines are cached."""
     try:
-        module = importlib.import_module("nirmal.api.trt_cache")
-    except Exception:  # noqa: BLE001 - optional cache import must fail closed
+        runtime = probe_trt_runtime()
+    except Exception:  # noqa: BLE001 - optional runtime probe must fail closed
         return False, False
-    for name in ("is_ready", "cache_is_ready", "probe_ready"):
-        check = getattr(module, name, None)
-        if callable(check):
-            try:
-                status = check()
-                if isinstance(status, dict):
-                    status = status.get("ready", status.get("available", status.get("verified", False)))
-                return True, bool(status)
-            except Exception:  # noqa: BLE001 - cache readiness must fail closed
-                return True, False
-    status = getattr(module, "READY", getattr(module, "TRT_CACHE_READY", getattr(module, "cache_ready", False)))
-    return True, status is True
+    if not isinstance(runtime, dict):
+        return False, False
+    installed = runtime.get("tensorrt_installed") is True
+    cuda_ready = isinstance(runtime.get("cuda_arch"), str) and bool(runtime["cuda_arch"])
+    fast_restorer_ready = runtime.get("prebuilt_sm89_basicvsr_available") is True
+    detector_ready = runtime.get("prebuilt_sm89_rfdetr_available") is True
+    return installed, installed and cuda_ready and fast_restorer_ready and detector_ready
 
 
 def _performance_mode_readiness(
