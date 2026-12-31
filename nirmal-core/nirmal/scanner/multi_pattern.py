@@ -304,6 +304,7 @@ def _expand_box_to_local_mosaic_edges(
     *,
     margin: int = 96,
     use_gpu: bool = False,
+    require_gpu: bool = False,
 ) -> Box:
     """Tighten a tracked box to nearby repeated mosaic block boundaries.
 
@@ -335,6 +336,10 @@ def _expand_box_to_local_mosaic_edges(
                 min_area_percent=0.15,
             )
         except Exception:
+            if require_gpu:
+                raise RuntimeError(
+                    "Turbo CUDA local mosaic refinement failed; CPU fallback is disabled"
+                ) from None
             candidates = detect_mosaic_blocks(
                 crop,
                 min_block=8,
@@ -563,6 +568,7 @@ class YuNetFaceRouter:
         *,
         score_threshold: float = 0.25,
         providers: Sequence[str] | None = None,
+        require_cuda: bool = False,
     ) -> None:
         if not math.isfinite(score_threshold) or not 0.0 <= score_threshold <= 1.0:
             raise ValueError("score_threshold must be in [0, 1]")
@@ -573,22 +579,34 @@ class YuNetFaceRouter:
         self._input_shape: tuple[Any, ...] = ()
         self._load_error: str | None = None
         self.providers = tuple(providers) if providers is not None else ()
+        if type(require_cuda) is not bool:
+            raise TypeError("require_cuda must be bool")
+        self.require_cuda = require_cuda
         try:
             if self.model_path.is_file():
                 import onnxruntime as ort
 
                 if providers is None:
                     available = ort.get_available_providers()
-                    requested = (
-                        ["CUDAExecutionProvider", "CPUExecutionProvider"]
-                        if "CUDAExecutionProvider" in available
-                        else ["CPUExecutionProvider"]
-                    )
+                    if require_cuda:
+                        if "CUDAExecutionProvider" not in available:
+                            raise RuntimeError("ONNX Runtime CUDAExecutionProvider is unavailable")
+                        requested = ["CUDAExecutionProvider"]
+                    else:
+                        requested = (
+                            ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                            if "CUDAExecutionProvider" in available
+                            else ["CPUExecutionProvider"]
+                        )
                 else:
                     requested = list(providers)
                     if not requested or any(not isinstance(item, str) or not item for item in requested):
                         raise ValueError("providers must contain one or more provider names")
-                    if "CPUExecutionProvider" not in requested:
+                    if require_cuda and "CUDAExecutionProvider" not in requested:
+                        raise ValueError("require_cuda needs CUDAExecutionProvider")
+                    if require_cuda:
+                        requested = [item for item in requested if item != "CPUExecutionProvider"]
+                    elif "CPUExecutionProvider" not in requested:
                         requested.append("CPUExecutionProvider")
                 if "CUDAExecutionProvider" in requested:
                     try:
@@ -600,13 +618,28 @@ class YuNetFaceRouter:
                     except Exception:
                         pass
                 try:
-                    self._session = ort.InferenceSession(os.fspath(self.model_path), providers=requested)
+                    session_options = None
+                    if require_cuda:
+                        session_options = ort.SessionOptions()
+                        session_options.add_session_config_entry(
+                            "session.disable_cpu_ep_fallback", "1"
+                        )
+                    session_kwargs = {"providers": requested}
+                    if session_options is not None:
+                        session_kwargs["sess_options"] = session_options
+                    self._session = ort.InferenceSession(
+                        os.fspath(self.model_path), **session_kwargs
+                    )
                     active = tuple(self._session.get_providers())
                     if "CUDAExecutionProvider" in requested and "CUDAExecutionProvider" not in active:
+                        if require_cuda:
+                            raise RuntimeError("ONNX Runtime did not activate CUDAExecutionProvider")
                         self._session = ort.InferenceSession(
                             os.fspath(self.model_path), providers=["CPUExecutionProvider"]
                         )
                 except Exception:
+                    if require_cuda:
+                        raise
                     if "CUDAExecutionProvider" not in requested:
                         raise
                     self._session = ort.InferenceSession(
@@ -617,8 +650,40 @@ class YuNetFaceRouter:
                 self._input_name = input_meta.name
                 self._input_shape = tuple(input_meta.shape)
         except Exception as exc:  # corrupted/missing optional model fails closed
+            if require_cuda:
+                raise RuntimeError(
+                    f"CUDA YuNet initialization failed: {type(exc).__name__}"
+                ) from exc
             self._load_error = type(exc).__name__
             self._session = None
+        if require_cuda and self._session is None:
+            raise RuntimeError(f"CUDA YuNet model is unavailable: {self.model_path}")
+
+    def require_cuda_provider(self) -> None:
+        """Reconfigure the existing session to CUDA only, or fail closed."""
+        try:
+            import onnxruntime as ort
+
+            options = ort.SessionOptions()
+            options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+            session = ort.InferenceSession(
+                os.fspath(self.model_path),
+                sess_options=options,
+                providers=["CUDAExecutionProvider"],
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"YuNet could not load with CUDA-only execution: {type(exc).__name__}"
+            ) from exc
+        active = tuple(session.get_providers())
+        if "CUDAExecutionProvider" not in active:
+            raise RuntimeError(f"YuNet CUDA provider is not active: {active}")
+        self._session = session
+        input_meta = self._session.get_inputs()[0]
+        self._input_name = input_meta.name
+        self._input_shape = tuple(input_meta.shape)
+        self.providers = active
+        self.require_cuda = True
 
     @staticmethod
     def _default_model_path() -> Path:
@@ -875,6 +940,10 @@ class YuNetFaceRouter:
                 )
             )
         except Exception:
+            if self.require_cuda:
+                raise RuntimeError(
+                    "Turbo CUDA YuNet inference failed; CPU geometry fallback is disabled"
+                ) from None
             # Optional face proposals fail closed, matching detect_faces().
             return ()
 
@@ -889,6 +958,10 @@ class YuNetFaceRouter:
                 names = [value.name for value in self._session.get_outputs()]
                 proposals.extend(box for box, _ in self._decode_outputs(outputs, names, scale_x, scale_y, width, height))
             except Exception:
+                if self.require_cuda:
+                    raise RuntimeError(
+                        "Turbo CUDA YuNet inference failed; CPU geometry fallback is disabled"
+                    ) from None
                 # Inference errors are fail-closed; use only the explicit
                 # geometry fallback below and never fabricate a full-frame face.
                 proposals.clear()
@@ -1163,24 +1236,49 @@ class MultiPatternScanner:
         hysteresis_frames: int = 2,
         match_iou: float = 0.12,
         use_gpu: bool | None = None,
+        require_gpu: bool = False,
     ) -> None:
         if hysteresis_frames < 0:
             raise ValueError("hysteresis_frames must be non-negative")
         if not 0.0 <= match_iou <= 1.0:
             raise ValueError("match_iou must be in [0, 1]")
+        if type(require_gpu) is not bool:
+            raise TypeError("require_gpu must be bool")
         self.rfdetr_detector = rfdetr_detector
-        self.face_router = face_router or YuNetFaceRouter()
         self.mosaic_min_area_percent = mosaic_min_area_percent
         self.blur_min_area_percent = blur_min_area_percent
         self.hysteresis_frames = hysteresis_frames
         self.match_iou = match_iou
         from .gpu_kernels import gpu_scanner_available
 
-        self.use_gpu = gpu_scanner_available() if use_gpu is None else bool(use_gpu and gpu_scanner_available())
+        gpu_available = gpu_scanner_available()
+        self.require_gpu = require_gpu
+        if require_gpu and not gpu_available:
+            raise RuntimeError("Turbo GPU scanning was required, but CUDA is unavailable")
+        self.use_gpu = gpu_available if use_gpu is None else bool(use_gpu and gpu_available)
+        if require_gpu and not self.use_gpu:
+            raise RuntimeError("Turbo GPU scanning was required, but GPU kernels are disabled")
+        self.face_router = face_router or YuNetFaceRouter(require_cuda=require_gpu)
+        if require_gpu:
+            require_cuda_provider = getattr(self.face_router, "require_cuda_provider", None)
+            if callable(require_cuda_provider):
+                require_cuda_provider()
         self._tracks: list[_Track] = []
         self._last_frame: int | None = None
         self._last_mosaic_candidates: tuple[MosaicCandidate, ...] = ()
         self._last_detection_frame: int | None = None
+
+    def require_gpu_paths(self) -> None:
+        """Require CUDA kernels, CUDA YuNet, and NVDEC without software fallback."""
+        from .gpu_kernels import gpu_scanner_available
+
+        if not gpu_scanner_available():
+            raise RuntimeError("Turbo GPU scanning was required, but CUDA is unavailable")
+        require_cuda_provider = getattr(self.face_router, "require_cuda_provider", None)
+        if callable(require_cuda_provider):
+            require_cuda_provider()
+        self.use_gpu = True
+        self.require_gpu = True
 
     def _temporal_smooth(self, detections: Sequence[Detection], frame_index: int, width: int, height: int) -> tuple[Detection, ...]:
         if self._last_frame is not None and frame_index <= self._last_frame:
@@ -1250,7 +1348,9 @@ class MultiPatternScanner:
                     image,
                     min_area_percent=self.mosaic_min_area_percent,
                 )
-            except Exception:
+            except Exception as exc:
+                if self.require_gpu:
+                    raise RuntimeError("CUDA mosaic scan failed; CPU fallback is disabled") from exc
                 self.use_gpu = False
                 mosaic_candidates = detect_mosaic_blocks(image, min_area_percent=self.mosaic_min_area_percent)
         else:
@@ -1289,7 +1389,9 @@ class MultiPatternScanner:
                     exclude_boxes=tuple(mosaicked_face_boxes),
                     min_area_percent=self.blur_min_area_percent,
                 )
-            except Exception:
+            except Exception as exc:
+                if self.require_gpu:
+                    raise RuntimeError("CUDA blur scan failed; CPU fallback is disabled") from exc
                 self.use_gpu = False
                 blur_candidates = detect_localized_blur(
                     image,
@@ -1325,7 +1427,9 @@ class MultiPatternScanner:
                     detected_face_boxes,
                     exclude_boxes=tuple(detected_body_boxes),
                 )
-            except Exception:
+            except Exception as exc:
+                if self.require_gpu:
+                    raise RuntimeError("CUDA torso scan failed; CPU fallback is disabled") from exc
                 self.use_gpu = False
                 torso_blurs = detect_subject_torso_blur(
                     image,
@@ -1489,15 +1593,19 @@ class MultiPatternScanner:
 
         if use_hwaccel is None:
             use_hwaccel = self.use_gpu
+        if self.require_gpu and not use_hwaccel:
+            raise RuntimeError("Turbo GPU scanning requires CUDA video decode")
         container = None
         if use_hwaccel:
             try:
                 hwaccel = av.codec.hwaccel.HWAccel(
                     device_type="cuda",
-                    allow_software_fallback=True,
+                    allow_software_fallback=not self.require_gpu,
                 )
                 container = av.open(str(path), mode="r", hwaccel=hwaccel)
-            except Exception:
+            except Exception as exc:
+                if self.require_gpu:
+                    raise RuntimeError("CUDA video decode failed; software fallback is disabled") from exc
                 # Unsupported FFmpeg builds and streams use the same software decoder path.
                 container = None
         if container is None:
@@ -1546,6 +1654,7 @@ class MultiPatternScanner:
                                     rgb,
                                     detection.box,
                                     use_gpu=self.use_gpu,
+                                    require_gpu=self.require_gpu,
                                 ),
                             )
                             if detection.kind in ("face_mosaic", "mosaic_ltx")

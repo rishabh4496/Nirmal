@@ -10,6 +10,9 @@ Lane W4-All577-FaceGate (``scripts/proof``). Every aligned frame is evaluated
   for every original face. A missing restored face is a failure, never a
   fallback to the original landmarks.
 
+Media dimensions and color tags on ``restored`` are checked against ``mosaic``,
+the actual processor input. The clean reference may use different tags.
+
 Identity uses the BSD-3-Clause EdgeFace embedder (``edgeface_base.onnx``), with
 ``arcface_w600k_r50.onnx`` as the second candidate. If neither file exists the
 report states ``identity_model="unavailable"`` and every identity check fails.
@@ -280,14 +283,50 @@ def nms(faces: list[Face], iou_thr: float = YUNET_NMS_IOU) -> list[Face]:
     return kept
 
 
+def _cuda_onnx_session(model_path: Path, ort: Any) -> Any:
+    """Create a CUDA-backed ONNX Runtime session; never select CPU inference."""
+    available = tuple(ort.get_available_providers())
+    if "CUDAExecutionProvider" not in available:
+        raise GateError(
+            "runtime.cuda_provider_missing",
+            "setup",
+            "The face quality gate requires ONNX Runtime CUDAExecutionProvider.",
+            "Run the gate with Nirmal's CUDA-enabled Python environment and verify that its NVIDIA CUDA provider loads.",
+        )
+    try:
+        session = ort.InferenceSession(
+            str(model_path),
+            providers=["CUDAExecutionProvider"],
+        )
+    except Exception as exc:
+        raise GateError(
+            "runtime.cuda_session_failed",
+            "setup",
+            f"Could not create a CUDA ONNX Runtime session for {model_path.name}: {type(exc).__name__}: {exc}",
+            "Repair the local CUDA-enabled ONNX Runtime installation and rerun the face quality gate.",
+        ) from exc
+    active = tuple(session.get_providers())
+    if not active or active[0] != "CUDAExecutionProvider":
+        raise GateError(
+            "runtime.cuda_provider_inactive",
+            "setup",
+            f"ONNX Runtime did not activate CUDAExecutionProvider for {model_path.name}: {active}",
+            "Repair the local CUDA-enabled ONNX Runtime installation and rerun the face quality gate.",
+        )
+    disable_fallback = getattr(session, "disable_fallback", None)
+    if callable(disable_fallback):
+        disable_fallback()
+    return session
+
+
 class YuNetDetector:
-    """YuNet 2023-mar face detector on CPU onnxruntime."""
+    """YuNet 2023-mar face detector using CUDA ONNX Runtime."""
 
     def __init__(self, model_path: Path, score_min: float = YUNET_SCORE_MIN) -> None:
         import onnxruntime as ort
 
         self.model_path = Path(model_path)
-        self.session = ort.InferenceSession(str(self.model_path), providers=["CPUExecutionProvider"])
+        self.session = _cuda_onnx_session(self.model_path, ort)
         self.input_name = self.session.get_inputs()[0].name
         self.output_names = [o.name for o in self.session.get_outputs()]
         self.score_min = score_min
@@ -313,13 +352,13 @@ class YuNetDetector:
 # ---------------------------------------------------------------------------
 
 class FaceEmbedder:
-    """512-d L2-normalised embedding for 112x112 RGB crops, scaled to [-1, 1]."""
+    """CUDA 512-d L2-normalised embedder for 112x112 RGB crops."""
 
     def __init__(self, model_path: Path) -> None:
         import onnxruntime as ort
 
         self.model_path = Path(model_path)
-        self.session = ort.InferenceSession(str(self.model_path), providers=["CPUExecutionProvider"])
+        self.session = _cuda_onnx_session(self.model_path, ort)
         self.input_name = self.session.get_inputs()[0].name
 
     def embed(self, crops_rgb: np.ndarray) -> np.ndarray:
@@ -636,8 +675,8 @@ def _strictly_increasing(values: Sequence[float | None]) -> bool:
 def _media_checks(probes: Mapping[str, dict], counts: Mapping[str, int], pts_ok: Mapping[str, bool]) -> dict:
     keys = ("width", "height", "color_space", "color_range", "color_primaries", "color_transfer")
     values = {name: {k: probes[name].get(k) for k in keys} for name in probes}
-    base = values["original"]
-    same = all(values[n] == base for n in values)
+    base = values["mosaic"]
+    same = values["restored"] == base
     counts_equal = len(set(counts.values())) == 1
     untagged = base.get("color_space") in (None, "", "unknown")
     passed = same and counts_equal and all(pts_ok.values()) and not untagged
@@ -853,6 +892,13 @@ def run_gate(original: Path | str, mosaic: Path | str, restored: Path | str, *, 
         "identity_model_sha256": sha256_file(emb_path) if emb_path is not None else None,
         "yunet_model": yunet_path.name,
         "yunet_model_sha256": sha256_file(yunet_path),
+        "onnx_inference": {
+            "requested_provider": "CUDAExecutionProvider",
+            "yunet_session_providers": list(yunet.session.get_providers()),
+            "identity_session_providers": (
+                list(embedder.session.get_providers()) if embedder is not None else []
+            ),
+        },
         "inputs": {k: {"path": str(p), "sha256": sha256_file(p), "bytes": p.stat().st_size}
                    for k, p in paths.items()},
         "media": media,

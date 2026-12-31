@@ -24,8 +24,18 @@ class ScanResult:
     hard_cut_frames: tuple[int, ...]
 
 
-def iter_pyav_rgb_frames(path: str | Path, video_stream_index: int) -> Iterator[tuple[int, object]]:
-    """Yield decoded RGB24 frames in presentation order with continuous indices."""
+def iter_pyav_rgb_frames(
+    path: str | Path,
+    video_stream_index: int,
+    *,
+    require_cuda_decode: bool = False,
+) -> Iterator[tuple[int, object]]:
+    """Yield decoded RGB24 frames in presentation order with continuous indices.
+
+    Turbo requests NVDEC explicitly and disables PyAV's software fallback. The
+    decoded frame is copied to host RGB for the detector API, but the video
+    codec work itself stays on the GPU.
+    """
 
     try:
         import av
@@ -33,7 +43,25 @@ def iter_pyav_rgb_frames(path: str | Path, video_stream_index: int) -> Iterator[
         raise MediaProbeError("PyAV is required for continuous scanner frame decoding") from exc
     source = Path(path).resolve(strict=True)
     try:
-        with av.open(source) as container:
+        if require_cuda_decode:
+            try:
+                hwaccel = av.codec.hwaccel.HWAccel(
+                    device_type="cuda",
+                    allow_software_fallback=False,
+                )
+            except Exception as exc:
+                raise MediaProbeError(
+                    f"CUDA video decode setup failed ({type(exc).__name__}); software fallback is disabled"
+                ) from exc
+            try:
+                opened = av.open(source, mode="r", hwaccel=hwaccel)
+            except Exception as exc:
+                raise MediaProbeError(
+                    f"CUDA video decode failed for {source}; software fallback is disabled"
+                ) from exc
+        else:
+            opened = av.open(source)
+        with opened as container:
             stream = next((item for item in container.streams if item.index == video_stream_index), None)
             if stream is None or stream.type != "video":
                 raise MediaProbeError(f"PyAV could not reopen video stream {video_stream_index}")
@@ -112,6 +140,7 @@ def scan_video(
     coarse_stride: int = 1,
     threshold: float = 0.35,
     prior_demosaic_sensitivity: Sensitivity = "normal",
+    require_cuda_decode: bool = False,
     gap_bridge_frames: int = 18,
     context_padding_frames: int = 12,
     hard_cut_frames: tuple[int, ...] = (),
@@ -169,6 +198,7 @@ def scan_video(
         "coarse_stride": coarse_stride,
         "threshold": threshold,
         "prior_demosaic_sensitivity": prior_demosaic_sensitivity,
+        "decode_backend": "cuda" if require_cuda_decode else "software",
         "gap_bridge_frames": gap_bridge_frames,
         "context_padding_frames": context_padding_frames,
         "hard_cut_frames": list(hard_cut_frames),
@@ -340,7 +370,11 @@ def scan_video(
         detected_cuts = set(hard_cut_frames)
         previous_thumbnail = None
         seen_frames = 0
-        for frame_index, image in iter_pyav_rgb_frames(probe.path, probe.video_stream_index):
+        for frame_index, image in iter_pyav_rgb_frames(
+            probe.path,
+            probe.video_stream_index,
+            require_cuda_decode=require_cuda_decode,
+        ):
             seen_frames = frame_index + 1
             last_decoded_frame = frame_index
             if control_callback is not None and frame_index % control_interval_frames == 0:
@@ -405,7 +439,11 @@ def scan_video(
                 force=True,
             )
             seen_frames = 0
-            for frame_index, image in iter_pyav_rgb_frames(probe.path, probe.video_stream_index):
+            for frame_index, image in iter_pyav_rgb_frames(
+                probe.path,
+                probe.video_stream_index,
+                require_cuda_decode=require_cuda_decode,
+            ):
                 seen_frames = frame_index + 1
                 last_decoded_frame = frame_index
                 if control_callback is not None and frame_index % control_interval_frames == 0:

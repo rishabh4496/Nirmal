@@ -271,6 +271,68 @@ def test_sequential_dispatch_and_gpu_cleanup_between_stages(tmp_path: Path) -> N
     assert set(report.stage_fps) == set(report.stage_peak_vram_bytes)
 
 
+def test_localized_blur_does_not_overwrite_face_restore_in_file_or_sink_paths(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "overlap-source.mp4"
+    _make_clip(source, frame_count=2)
+    source_frames, _ = _decode_rgb(source)
+    regions = _plans(
+        2,
+        {
+            index: (
+                RegionPlan("face_mosaic", (16, 10, 40, 34)),
+                RegionPlan("localized_blur", (8, 4, 48, 40)),
+            )
+            for index in range(2)
+        },
+    )
+
+    class ColorRestorer:
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+        def restore_batch(self, frames, regions, *, kind, cancel_check=None):
+            del regions, cancel_check
+            assert kind in {"face_mosaic", "localized_blur"}
+            return [np.full_like(frame, self.value) for frame in frames]
+
+    config = MultiSpecialistConfig(
+        device="cpu",
+        performance_mode="turbo_trt",
+        unified_ltx_subject=False,
+    )
+
+    def assert_face_priority(frame: np.ndarray) -> None:
+        assert np.array_equal(frame[20, 28], np.full((3,), 100, dtype=np.uint8))
+        assert np.array_equal(frame[20, 12], np.full((3,), 200, dtype=np.uint8))
+        assert np.array_equal(frame[0, 0], source_frames[0][0, 0])
+
+    sink_frames: list[np.ndarray] = []
+    sink_orchestrator = MultiSpecialistOrchestrator(
+        config,
+        face_restorer=ColorRestorer(100),
+        blur_restorer=ColorRestorer(200),
+        memory_cleanup_hook=lambda: None,
+    )
+    sink_orchestrator.restore_frames_to_sink(
+        source_frames,
+        regions,
+        lambda index, frame: sink_frames.append(frame.copy()) if index == 0 else None,
+    )
+    assert_face_priority(sink_frames[0])
+
+    file_orchestrator = MultiSpecialistOrchestrator(
+        config,
+        face_restorer=ColorRestorer(100),
+        blur_restorer=ColorRestorer(200),
+        memory_cleanup_hook=lambda: None,
+    )
+    file_orchestrator.run(source, tmp_path / "overlap-output.mp4", regions=regions)
+    file_frames, _ = _decode_rgb(tmp_path / "overlap-output.mp4")
+    assert_face_priority(file_frames[0])
+
+
 def test_temporal_batches_split_strictly_at_hard_cut(tmp_path: Path) -> None:
     source = tmp_path / "source.mp4"
     _make_clip(source, frame_count=4)
@@ -400,6 +462,652 @@ def test_kiyo_crop_output_keeps_cosine_feathered_roi_edges() -> None:
     assert np.array_equal(result[5, 5], np.full((3,), 240, dtype=np.uint8))
 
 
+def test_turbo_face_route_uses_bounded_contextual_square_kiyo_crops_and_hard_cuts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[np.ndarray] = []
+    constructed: list[tuple[str, bool, tuple[Path, ...]]] = []
+    clients: list[object] = []
+    detail_calls: list[tuple[int, ...]] = []
+
+    class NativeKiyoClient:
+        def __init__(self, *, weights_root=None, device: str, keep_loaded: bool) -> None:
+            constructed.append((device, keep_loaded, tuple(weights_root or ())))
+            clients.append(self)
+
+        def restore(
+            self,
+            crops,
+            *,
+            crops_shape,
+            crops_dtype,
+            input_color_order,
+            output_color_order,
+            **_kwargs,
+        ):
+            assert tuple(crops_shape) == tuple(crops.shape)
+            assert crops_dtype == "uint8"
+            assert input_color_order == output_color_order == "RGB"
+            calls.append(np.asarray(crops).copy())
+            return np.minimum(np.asarray(crops, dtype=np.uint16) + 20, 255).astype(np.uint8)
+
+        def release(self) -> None:
+            return None
+
+    class FaceDetailClient:
+        def __init__(self, _config) -> None:
+            pass
+
+        def restore_face_sequence(self, frames, boxes, **_kwargs):
+            detail_calls.append(tuple(len(frame) for frame in frames))
+            assert len(frames) == len(boxes)
+            return [frame.copy() for frame in frames]
+
+        def close(self) -> None:
+            return None
+
+    original_import = multi_specialist_module.importlib.import_module
+
+    def import_module(name: str):
+        if name == "nirmal.engines.kiyo_v4_engine":
+            return SimpleNamespace(KiyoV4WorkerClient=NativeKiyoClient)
+        if name == "nirmal.api.model_hub":
+            root = Path("configured-restoration-root")
+            return SimpleNamespace(
+                LocalRuntime=lambda: SimpleNamespace(restoration_roots=lambda: [root])
+            )
+        if name == "nirmal.engines.face_restorer":
+            return SimpleNamespace(
+                FaceRestoreConfig=lambda **kwargs: kwargs,
+                FaceRestorerClient=FaceDetailClient,
+            )
+        if name == "nirmal.restore.mosaic_recover":
+            raise AssertionError(f"face-only Turbo test must not load {name}")
+        return original_import(name)
+
+    monkeypatch.setattr(multi_specialist_module.importlib, "import_module", import_module)
+    monkeypatch.setattr(
+        multi_specialist_module,
+        "_load_default_turbo_ltx_face_restorer",
+        lambda _config: None,
+    )
+    config = MultiSpecialistConfig(
+        device="cpu",
+        performance_mode="turbo_trt",
+        unified_ltx_subject=False,
+        temporal_batch_frames=8,
+    )
+    frames = [np.full((64, 80, 3), 32 + 10 * index, dtype=np.uint8) for index in range(4)]
+    boxes = (
+        (12, 12, 36, 30),
+        (14, 12, 38, 30),
+        (40, 20, 58, 40),
+        (42, 20, 62, 40),
+    )
+    for frame, box in zip(frames, boxes, strict=True):
+        x0, y0, x1, y1 = box
+        frame[y0:y1, x0:x1] = 200
+    regions = _plans(
+        4,
+        {index: (RegionPlan("face_mosaic", box),) for index, box in enumerate(boxes)},
+    )
+    output: list[np.ndarray] = []
+    orchestrator = MultiSpecialistOrchestrator(config, memory_cleanup_hook=lambda: None)
+
+    orchestrator.restore_frames_to_sink(
+        frames,
+        regions,
+        lambda _index, frame: output.append(frame.copy()),
+        hard_cut_frames=(2,),
+    )
+
+    assert constructed == [("cpu", True, (Path("configured-restoration-root"),))]
+    assert getattr(clients[0], "batch_frames") == 32
+    assert detail_calls == [(64, 64), (64, 64)]
+    assert [tuple(batch.shape) for batch in calls] == [(2, 48, 48, 3), (2, 44, 44, 3)]
+    assert all(np.any(batch == 32 + 10 * index) for batch, index in zip(calls, (0, 2), strict=True))
+    assert multi_specialist_module._kiyo_face_context_crop_side(((0, 0, 700, 300),)) == 768
+    with pytest.raises(ValueError, match="too large for a bounded Kiyo context crop"):
+        multi_specialist_module._kiyo_face_context_crop_side(((0, 0, 745, 400),))
+    assert len(output) == 4
+    for index, (before, after, box) in enumerate(zip(frames, output, boxes, strict=True)):
+        x0, y0, x1, y1 = box
+        center = ((x0 + x1) // 2, (y0 + y1) // 2)
+        assert np.all(after[center[1], center[0]] == 220)
+        assert np.array_equal(after[y0, x0], before[y0, x0])
+        outside = np.ones(before.shape[:2], dtype=bool)
+        outside[y0:y1, x0:x1] = False
+        assert np.array_equal(after[outside], before[outside])
+
+
+def test_face_kiyo_uses_32_frame_windows_and_smooths_crop_center_jitter() -> None:
+    boxes = (
+        (10, 10, 30, 30),
+        (20, 10, 40, 30),
+        (10, 10, 30, 30),
+        (20, 10, 40, 30),
+        (10, 10, 30, 30),
+    )
+    center = multi_specialist_module._smoothed_kiyo_face_crop_center(
+        boxes, 1, crop_h=48, crop_w=48
+    )
+    assert center == (25.0, 20.0)
+
+    calls: list[tuple[int, ...]] = []
+
+    class WindowRestorer:
+        batch_frames = 32
+
+        def restore(self, crops, **_kwargs):
+            calls.append(tuple(crops.shape))
+            return crops.copy()
+
+        def release(self) -> None:
+            return None
+
+    frames = [np.full((64, 80, 3), 24, dtype=np.uint8) for _ in range(40)]
+    regions = _plans(
+        40,
+        {index: (RegionPlan("face_mosaic", (12, 12, 36, 36)),) for index in range(40)},
+    )
+    MultiSpecialistOrchestrator(
+        MultiSpecialistConfig(
+            device="cpu",
+            performance_mode="turbo_trt",
+            unified_ltx_subject=False,
+            temporal_batch_frames=8,
+            face_temporal_batch_frames=32,
+        ),
+        face_restorer=WindowRestorer(),
+        memory_cleanup_hook=lambda: None,
+    ).restore_frames_to_sink(frames, regions, lambda _index, _frame: None)
+
+    assert [shape[0] for shape in calls] == [32, 8]
+
+
+def test_turbo_face_detail_blends_only_inside_face_roi_and_releases_model() -> None:
+    frames = [np.full((30, 40, 3), 100, dtype=np.uint8) for _ in range(2)]
+    plans = _plans(
+        2,
+        {
+            0: (RegionPlan("face_mosaic", (5, 6, 20, 22)),),
+            1: (RegionPlan("face_mosaic", (8, 7, 24, 24)),),
+        },
+    )
+
+    class DetailClient:
+        released = False
+
+        def restore_face_sequence(self, source, boxes, **_kwargs):
+            assert len(source) == len(boxes) == 2
+            return [np.full_like(frame, 200) for frame in source]
+
+        def close(self) -> None:
+            self.released = True
+
+    client = DetailClient()
+    restorer = multi_specialist_module._TurboFaceDetailRestorer(
+        client, batch_frames=32, blend=0.85
+    )
+    output = restorer.restore_batch(
+        frames, plans, kind="face_mosaic", cancel_check=None
+    )
+
+    assert restorer.batch_frames == 32
+    for before, after, plan in zip(frames, output, plans, strict=True):
+        region = plan.regions[0]
+        x0, y0, x1, y1 = region.box
+        assert np.all(after[y0:y1, x0:x1] == 185)
+        outside = np.ones(before.shape[:2], dtype=bool)
+        outside[y0:y1, x0:x1] = False
+        assert np.array_equal(after[outside], before[outside])
+    restorer.release()
+    assert client.released is True
+
+
+def test_turbo_face_detail_only_polishes_regions_below_ltx_size_cutoff() -> None:
+    frames = [np.full((800, 800, 3), 100, dtype=np.uint8) for _ in range(2)]
+    plans = _plans(
+        2,
+        {
+            0: (RegionPlan("face_mosaic", (120, 100, 520, 500)),),
+            1: (RegionPlan("face_mosaic", (120, 100, 300, 280)),),
+        },
+    )
+
+    class DetailClient:
+        def restore_face_sequence(self, source, boxes, **_kwargs):
+            assert len(source) == len(boxes) == 1
+            assert boxes[0] == (120, 100, 300, 280)
+            return [np.full_like(source[0], 200)]
+
+        def close(self) -> None:
+            return None
+
+    restorer = multi_specialist_module._TurboFaceDetailRestorer(
+        DetailClient(), batch_frames=32, max_face_side_px=360
+    )
+    output = restorer.restore_batch(frames, plans, kind="face_mosaic")
+
+    assert np.array_equal(output[0], frames[0])
+    assert np.all(output[1][150:230, 150:270] == 185)
+
+
+def test_turbo_face_detail_breaks_temporal_blend_across_source_frame_gaps() -> None:
+    frames = [np.full((48, 64, 3), 100, dtype=np.uint8) for _ in range(2)]
+    regions = (
+        multi_specialist_module.FrameRegions(
+            20, (RegionPlan("face_mosaic", (8, 8, 28, 28)),)
+        ),
+        multi_specialist_module.FrameRegions(
+            22, (RegionPlan("face_mosaic", (9, 8, 29, 28)),)
+        ),
+    )
+    observed: dict[str, object] = {}
+
+    class DetailClient:
+        def restore_face_sequence(self, source, boxes, **kwargs):
+            observed["boxes"] = boxes
+            observed["groups"] = kwargs["temporal_group_ids"]
+            return [frame.copy() for frame in source]
+
+    restorer = multi_specialist_module._TurboFaceDetailRestorer(
+        DetailClient(), batch_frames=32
+    )
+    restorer.restore_batch(frames, regions, kind="face_mosaic")
+
+    assert observed["boxes"] == [(8, 8, 28, 28), (9, 8, 29, 28)]
+    groups = observed["groups"]
+    assert isinstance(groups, list) and len(groups) == 2 and groups[0] != groups[1]
+
+
+def test_turbo_face_detail_tracks_faces_when_large_roi_is_filtered_out() -> None:
+    frames = [np.full((100, 100, 3), 100, dtype=np.uint8) for _ in range(2)]
+    regions = (
+        multi_specialist_module.FrameRegions(
+            30,
+            (
+                RegionPlan("face_mosaic", (5, 10, 25, 30)),
+                RegionPlan("face_mosaic", (30, 8, 70, 52)),
+                RegionPlan("face_mosaic", (70, 10, 90, 30)),
+            ),
+        ),
+        multi_specialist_module.FrameRegions(
+            31,
+            (
+                RegionPlan("face_mosaic", (5, 8, 45, 52)),
+                RegionPlan("face_mosaic", (30, 10, 50, 30)),
+                RegionPlan("face_mosaic", (70, 10, 90, 30)),
+            ),
+        ),
+    )
+    observed: dict[str, object] = {}
+
+    class DetailClient:
+        def restore_face_sequence(self, source, boxes, **kwargs):
+            observed["boxes"] = boxes
+            observed["groups"] = kwargs["temporal_group_ids"]
+            return [frame.copy() for frame in source]
+
+    restorer = multi_specialist_module._TurboFaceDetailRestorer(
+        DetailClient(), batch_frames=32, max_face_side_px=36
+    )
+    restorer.restore_batch(frames, regions, kind="face_mosaic")
+
+    boxes = observed["boxes"]
+    groups = observed["groups"]
+    assert boxes == [
+        (5, 10, 25, 30),
+        (70, 10, 90, 30),
+        (70, 10, 90, 30),
+        (30, 10, 50, 30),
+    ]
+    assert groups == [0, 1, 1, 2]
+
+
+def test_turbo_adaptive_face_route_uses_ltx_only_for_large_face_regions() -> None:
+    frames = [np.full((800, 800, 3), 100, dtype=np.uint8) for _ in range(4)]
+    plans = _plans(
+        4,
+        {
+            0: (RegionPlan("face_mosaic", (120, 100, 520, 500)),),
+            1: (RegionPlan("face_mosaic", (124, 100, 524, 500)),),
+            2: (RegionPlan("face_mosaic", (120, 100, 300, 280)),),
+            3: (RegionPlan("face_mosaic", (124, 100, 304, 280)),),
+        },
+    )
+    calls: list[tuple[str, tuple[int, ...], float | None]] = []
+
+    class Restorer:
+        def __init__(self, name: str, amount: int) -> None:
+            self.name = name
+            self.amount = amount
+            self.release_count = 0
+
+        def restore(self, crops, *, crops_shape, strength=None, **_kwargs):
+            assert tuple(crops_shape) == tuple(crops.shape)
+            calls.append((self.name, tuple(crops.shape), strength))
+            return np.minimum(
+                np.asarray(crops, dtype=np.uint16) + self.amount, 255
+            ).astype(np.uint8)
+
+        def release(self) -> None:
+            self.release_count += 1
+
+    ltx = Restorer("ltx", 30)
+    kiyo = Restorer("kiyo", 10)
+    restorer = multi_specialist_module._TurboAdaptiveFaceRestorer(
+        ltx, kiyo, strength=1.05, min_face_side_px=360
+    )
+    output = restorer.restore_batch(
+        frames, plans, kind="face_mosaic", cancel_check=None
+    )
+
+    assert restorer.batch_frames == 96
+    assert [item[0] for item in calls] == ["ltx", "kiyo"]
+    assert calls[0][1][0] == 2
+    assert calls[0][2] == 1.05
+    assert calls[1][1][0] == 2
+    for index, (frame, restored, plan) in enumerate(zip(frames, output, plans, strict=True)):
+        region = plan.regions[0]
+        x0, y0, x1, y1 = region.box
+        expected = 130 if index < 2 else 110
+        assert np.all(restored[(y0 + y1) // 2, (x0 + x1) // 2] == expected)
+        outside = np.ones(frame.shape[:2], dtype=bool)
+        outside[y0:y1, x0:x1] = False
+        assert np.array_equal(restored[outside], frame[outside])
+
+    restorer.release()
+    assert ltx.release_count == 1
+    assert kiyo.release_count == 2
+
+
+def test_turbo_adaptive_face_route_reuses_ltx_daemon_until_kiyo_is_needed() -> None:
+    events: list[str] = []
+
+    class Restorer:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.release_count = 0
+
+        def restore(self, crops, **_kwargs):
+            events.append(f"{self.name}:restore")
+            return np.asarray(crops).copy()
+
+        def release(self) -> None:
+            self.release_count += 1
+
+    class LtxRestorer(Restorer):
+        @contextmanager
+        def persistent_session(self):
+            events.append("ltx:session_enter")
+            try:
+                yield self
+            finally:
+                events.append("ltx:session_exit")
+
+    ltx = LtxRestorer("ltx")
+    kiyo = Restorer("kiyo")
+    restorer = multi_specialist_module._TurboAdaptiveFaceRestorer(
+        ltx, kiyo, strength=1.05, min_face_side_px=360
+    )
+    large_frames = [np.full((800, 800, 3), 100, dtype=np.uint8) for _ in range(2)]
+    first_large = _plans(
+        2,
+        {
+            0: (RegionPlan("face_mosaic", (120, 100, 520, 500)),),
+            1: (RegionPlan("face_mosaic", (124, 100, 524, 500)),),
+        },
+    )
+    second_large = _plans(
+        4,
+        {
+            2: (RegionPlan("face_mosaic", (128, 100, 528, 500)),),
+            3: (RegionPlan("face_mosaic", (132, 100, 532, 500)),),
+        },
+    )[2:]
+    restorer.restore_batch(large_frames, first_large, kind="face_mosaic")
+    restorer.restore_batch(large_frames, second_large, kind="face_mosaic")
+
+    small_frame = np.full((800, 800, 3), 100, dtype=np.uint8)
+    small_region = _plans(
+        1, {0: (RegionPlan("face_mosaic", (120, 100, 300, 280)),)}
+    )
+    restorer.restore_batch([small_frame], small_region, kind="face_mosaic")
+
+    assert events == [
+        "ltx:session_enter",
+        "ltx:restore",
+        "ltx:restore",
+        "ltx:session_exit",
+        "kiyo:restore",
+    ]
+    restorer.release()
+    assert events.count("ltx:session_exit") == 1
+
+
+def test_kiyo_crop_groups_split_at_original_frame_index_gaps() -> None:
+    frames = [
+        np.full((64, 64, 3), 100, dtype=np.uint8),
+        np.full((64, 64, 3), 110, dtype=np.uint8),
+    ]
+    regions = (
+        FrameRegions(10, (RegionPlan("face_mosaic", (16, 16, 40, 40)),)),
+        FrameRegions(12, (RegionPlan("face_mosaic", (16, 16, 40, 40)),)),
+    )
+    group_sizes: list[int] = []
+
+    def restore(crops, **_kwargs):
+        group_sizes.append(int(crops.shape[0]))
+        return np.asarray(crops).copy()
+
+    restored = multi_specialist_module._restore_kiyo_crops(
+        restore,
+        frames,
+        regions,
+        "face_mosaic",
+        None,
+        max_group_frames=96,
+    )
+
+    assert group_sizes == [1, 1]
+    assert len(restored) == 2
+
+
+def test_turbo_face_kiyo_failure_is_not_reported_as_a_successful_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailingKiyoClient:
+        def __init__(self, *, device: str, keep_loaded: bool) -> None:
+            del device, keep_loaded
+
+        def restore(self, crops, **_kwargs):
+            raise RuntimeError("synthetic face restore failure")
+
+        def release(self) -> None:
+            return None
+
+    original_import = multi_specialist_module.importlib.import_module
+
+    def import_module(name: str):
+        if name == "nirmal.engines.kiyo_v4_engine":
+            return SimpleNamespace(KiyoV4WorkerClient=FailingKiyoClient)
+        return original_import(name)
+
+    monkeypatch.setattr(multi_specialist_module.importlib, "import_module", import_module)
+    monkeypatch.setattr(
+        multi_specialist_module,
+        "_load_default_turbo_ltx_face_restorer",
+        lambda _config: None,
+    )
+    frames = [np.full((32, 40, 3), 80, dtype=np.uint8)]
+    regions = _plans(1, {0: (RegionPlan("face_mosaic", (8, 6, 24, 22)),)})
+    emitted: list[np.ndarray] = []
+    orchestrator = MultiSpecialistOrchestrator(
+        MultiSpecialistConfig(
+            device="cpu", performance_mode="turbo_trt", unified_ltx_subject=False
+        ),
+        memory_cleanup_hook=lambda: None,
+    )
+
+    with pytest.raises(RuntimeError, match="synthetic face restore failure"):
+        orchestrator.restore_frames_to_sink(
+            frames, regions, lambda _index, frame: emitted.append(frame.copy())
+        )
+
+    assert emitted == []
+
+
+def test_turbo_body_kiyo_is_released_before_face_kiyo_is_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    active_models = 0
+    peak_active_models = 0
+    next_client_id = 0
+
+    class NativeKiyoClient:
+        def __init__(self, *, device: str, keep_loaded: bool) -> None:
+            nonlocal next_client_id
+            self.client_id = next_client_id
+            next_client_id += 1
+            self.keep_loaded = keep_loaded
+            self.loaded = False
+            events.append(f"construct:{self.client_id}:{device}:{keep_loaded}")
+
+        def restore(
+            self,
+            crops,
+            *,
+            crops_shape,
+            crops_dtype,
+            input_color_order,
+            output_color_order,
+            **_kwargs,
+        ):
+            nonlocal active_models, peak_active_models
+            assert tuple(crops_shape) == tuple(crops.shape)
+            assert crops_dtype == "uint8"
+            assert input_color_order == output_color_order == "RGB"
+            if not self.loaded:
+                self.loaded = True
+                active_models += 1
+                peak_active_models = max(peak_active_models, active_models)
+            events.append(f"restore:{self.client_id}")
+            return np.asarray(crops).copy()
+
+        def release(self) -> None:
+            nonlocal active_models
+            if self.loaded:
+                self.loaded = False
+                active_models -= 1
+            events.append(f"release:{self.client_id}")
+
+    class DetailClient:
+        def __init__(self, _config) -> None:
+            events.append("construct-detail")
+
+        def restore_face_sequence(self, frames, boxes, **_kwargs):
+            assert len(frames) == len(boxes)
+            events.append("restore-detail")
+            return [frame.copy() for frame in frames]
+
+        def close(self) -> None:
+            events.append("release-detail")
+
+    original_import = multi_specialist_module.importlib.import_module
+
+    def import_module(name: str):
+        if name == "nirmal.engines.kiyo_v4_engine":
+            return SimpleNamespace(KiyoV4WorkerClient=NativeKiyoClient)
+        if name == "nirmal.engines.face_restorer":
+            return SimpleNamespace(
+                FaceRestoreConfig=lambda **kwargs: kwargs,
+                FaceRestorerClient=DetailClient,
+            )
+        return original_import(name)
+
+    monkeypatch.setattr(multi_specialist_module.importlib, "import_module", import_module)
+    monkeypatch.setattr(
+        multi_specialist_module,
+        "_load_default_turbo_ltx_face_restorer",
+        lambda _config: None,
+    )
+    frames = [np.full((32, 40, 3), 80 + 20 * index, dtype=np.uint8) for index in range(2)]
+    regions = _plans(
+        2,
+        {
+            0: (RegionPlan("mosaic_ltx", (4, 5, 20, 22)),),
+            1: (RegionPlan("face_mosaic", (8, 6, 24, 22)),),
+        },
+    )
+    MultiSpecialistOrchestrator(
+        MultiSpecialistConfig(
+            device="cpu", performance_mode="turbo_trt", unified_ltx_subject=False
+        ),
+        memory_cleanup_hook=lambda: None,
+    ).restore_frames_to_sink(frames, regions, lambda _index, _frame: None)
+
+    assert events == [
+        "construct:0:cpu:True",
+        "restore:0",
+        "release:0",
+        "construct:1:cpu:True",
+        "restore:1",
+        "release:1",
+        "construct-detail",
+        "restore-detail",
+        "release-detail",
+    ]
+    assert peak_active_models == 1
+    assert active_models == 0
+
+
+def test_file_and_sink_routes_use_the_same_face_temporal_batch_limit(tmp_path: Path) -> None:
+    source = tmp_path / "face-batch-source.mp4"
+    frames = _make_clip(source, frame_count=5)
+    plans = _plans(
+        5,
+        {index: (RegionPlan("face_mosaic", (12, 8, 34, 30)),) for index in range(5)},
+    )
+
+    class BatchRecorder:
+        batch_frames = 2
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[int, ...]] = []
+
+        def restore_batch(self, batch, regions, *, kind, cancel_check=None):
+            assert kind == "face_mosaic"
+            self.calls.append(tuple(item.frame_index for item in regions))
+            return [frame.copy() for frame in batch]
+
+    config = MultiSpecialistConfig(
+        device="cpu",
+        performance_mode="turbo_trt",
+        unified_ltx_subject=False,
+        temporal_batch_frames=4,
+    )
+    file_restorer = BatchRecorder()
+    MultiSpecialistOrchestrator(
+        config, face_restorer=file_restorer, memory_cleanup_hook=lambda: None
+    ).run(source, tmp_path / "face-batch-output.mp4", regions=plans, hard_cut_frames=(3,))
+
+    sink_restorer = BatchRecorder()
+    MultiSpecialistOrchestrator(
+        config, face_restorer=sink_restorer, memory_cleanup_hook=lambda: None
+    ).restore_frames_to_sink(
+        frames,
+        plans,
+        lambda _index, _frame: None,
+        hard_cut_frames=(3,),
+    )
+
+    expected = [(0, 1), (2,), (3, 4)]
+    assert file_restorer.calls == expected
+    assert sink_restorer.calls == expected
+
+
 def test_kiyo_groups_contiguous_crops_with_growing_boxes_into_one_batch() -> None:
     widths = (100, 102, 104, 106, 108, 110)
     frames = [
@@ -523,6 +1231,7 @@ def test_injected_kiyo_client_is_kept_loaded_only_for_body_stage() -> None:
         (
             "face_mosaic",
             MultiSpecialistConfig(
+                device="cpu",
                 face_backend="off",
                 performance_mode="turbo_trt",
                 unified_ltx_subject=False,
@@ -532,6 +1241,7 @@ def test_injected_kiyo_client_is_kept_loaded_only_for_body_stage() -> None:
         (
             "localized_blur",
             MultiSpecialistConfig(
+                device="cpu",
                 restore_general_enabled=False,
                 performance_mode="turbo_trt",
                 unified_ltx_subject=False,
@@ -825,6 +1535,26 @@ def test_unified_ltx_subject_windows_respect_hard_cuts_lead_and_playable_h264(tm
     proof = json.loads(Path(report.sidecar_path or "").read_text(encoding="utf-8"))
     assert proof["verification"]["outside_mask_exact_verified"] is False
     assert proof["verification"]["outside_mask_max_abs_diff"] is None
+
+    def video_color_tags(path: Path) -> dict[str, object]:
+        with av.open(str(path), mode="r") as container:
+            video = next(stream for stream in container.streams if stream.type == "video")
+            context = video.codec_context
+            return {
+                "colorspace": context.colorspace,
+                "color_primaries": context.color_primaries,
+                "color_trc": context.color_trc,
+                "color_range": context.color_range,
+            }
+
+    actual_input_color = video_color_tags(source)
+    actual_output_color = video_color_tags(output)
+    assert actual_input_color["colorspace"] == 5
+    assert actual_input_color["color_primaries"] == 6
+    assert actual_input_color["color_trc"] == 6
+    for tag, value in actual_input_color.items():
+        if value is not None:
+            assert actual_output_color[tag] == value
     assert "face_mosaic" in proof["regions"]
     assert "torso_blur" in proof["regions"]
     assert proof["expected_color"] == "bt601"

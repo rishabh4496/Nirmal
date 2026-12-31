@@ -191,7 +191,16 @@ def _restore_with_optional_specialist_adapter(
 
     frames: list[Any] = []
     cancel_check = restore_kwargs.get("cancel_check")
-    with av.open(str(source_path), mode="r") as container:
+    performance_mode = str(specialist_kwargs.get("performance_mode", "balanced"))
+    device = str(restore_kwargs.get("device", "cuda" if performance_mode == "turbo_trt" else "cpu"))
+    require_cuda_decode = performance_mode == "turbo_trt" and device.casefold().startswith("cuda")
+    source_container = _open_v2_video_container(
+        av,
+        source_path,
+        require_cuda_decode=require_cuda_decode,
+        stage="restore",
+    )
+    with source_container as container:
         if not container.streams.video:
             raise ValueError("The specialist source has no video stream.")
         stream = container.streams.video[0]
@@ -234,9 +243,9 @@ def _restore_with_optional_specialist_adapter(
         for frame_index, items in enumerate(per_frame_regions)
     )
 
-    performance_mode = str(specialist_kwargs.get("performance_mode", "balanced"))
     face_backend = str(specialist_kwargs.get("face_backend", "gfpgan")) if face_enhancement else "off"
     specialist_config = MultiSpecialistConfig(
+        device=device,
         performance_mode=performance_mode,
         restore_general_enabled=restore_general,
         face_backend=face_backend,
@@ -595,10 +604,45 @@ class _MediaInfo:
         return float(Fraction(self.frame_pts[-1] - self.frame_pts[0]) * self.time_base + self.frame_duration)
 
 
-def _decoded_pts(path: Path, stop: Callable[[], bool] | None = None) -> tuple[list[int], Fraction, Fraction, tuple[int, int, int, int], int, int]:
+def _open_v2_video_container(
+    av: Any,
+    path: str | Path,
+    *,
+    require_cuda_decode: bool,
+    stage: str,
+) -> Any:
+    if not require_cuda_decode:
+        return av.open(str(path), mode="r")
+    try:
+        hwaccel = av.codec.hwaccel.HWAccel(
+            device_type="cuda",
+            allow_software_fallback=False,
+        )
+        return av.open(str(path), mode="r", hwaccel=hwaccel)
+    except Exception as exc:
+        raise _ExecutionError(
+            "cuda_decode_unavailable",
+            "Turbo requires CUDA video decode, and software decode fallback is disabled.",
+            stage=stage,
+            remediation="Install a PyAV/FFmpeg build with CUDA decoding enabled and verify the NVIDIA driver.",
+            recoverable=True,
+        ) from exc
+
+
+def _decoded_pts(
+    path: Path,
+    stop: Callable[[], bool] | None = None,
+    *,
+    require_cuda_decode: bool = False,
+) -> tuple[list[int], Fraction, Fraction, tuple[int, int, int, int], int, int]:
     import av
 
-    with av.open(str(path), mode="r") as container:
+    with _open_v2_video_container(
+        av,
+        path,
+        require_cuda_decode=require_cuda_decode,
+        stage="probe",
+    ) as container:
         if not container.streams.video:
             raise _ExecutionError("no_video_stream", "The media file has no video stream.")
         stream = container.streams.video[0]
@@ -624,7 +668,12 @@ def _decoded_pts(path: Path, stop: Callable[[], bool] | None = None) -> tuple[li
         return pts, Fraction(time_base.numerator, time_base.denominator), Fraction(rate.numerator, rate.denominator), tags, int(codec.width), int(codec.height)
 
 
-def _media_info(path: Path, stop: Callable[[], bool] | None = None) -> _MediaInfo:
+def _media_info(
+    path: Path,
+    stop: Callable[[], bool] | None = None,
+    *,
+    require_cuda_decode: bool = False,
+) -> _MediaInfo:
     probe = _ffprobe_json(path)
     streams = [item for item in probe.get("streams", []) if isinstance(item, dict)]
     video = next((item for item in streams if item.get("codec_type") == "video"), None)
@@ -632,7 +681,11 @@ def _media_info(path: Path, stop: Callable[[], bool] | None = None) -> _MediaInf
         raise _ExecutionError("no_video_stream", "The media file has no video stream.")
     audio = [item for item in streams if item.get("codec_type") == "audio"]
     subtitles = [item for item in streams if item.get("codec_type") == "subtitle"]
-    pts, time_base, fps, tags, width, height = _decoded_pts(path, stop)
+    pts, time_base, fps, tags, width, height = _decoded_pts(
+        path,
+        stop,
+        require_cuda_decode=require_cuda_decode,
+    )
 
     def start(item: dict[str, Any] | None) -> float | None:
         try:
@@ -1190,6 +1243,23 @@ class ProductionV2Executor:
         with self._metadata_lock:
             return self._performance_mode_metadata.get(job_id, default)
 
+    def _turbo_gpu_required(self, ctx: _JobContext) -> bool:
+        request = getattr(ctx, "request", {})
+        if not isinstance(request, Mapping):
+            return False
+        settings = request.get("restoration_settings")
+        default = (
+            settings.get("performance_mode", "balanced")
+            if isinstance(settings, Mapping)
+            else "balanced"
+        )
+        requested = request.get("performance_mode")
+        mode = requested if requested in {"turbo_trt", "balanced", "cinema"} else default
+        job_id = getattr(ctx, "job_id", None)
+        if isinstance(job_id, str) and hasattr(self, "_metadata_lock"):
+            mode = self._performance_mode_for_job(job_id, str(mode))
+        return mode == "turbo_trt"
+
     async def submit(
         self,
         job_id: str,
@@ -1550,7 +1620,12 @@ class ProductionV2Executor:
     def _execute_pipeline(self, ctx: _JobContext) -> None:
         stop = ctx.control.stop_requested
         ctx.control.boundary(ctx.stages[0])
-        source_info = _media_info(ctx.source, stop)
+        require_cuda_media = self._turbo_gpu_required(ctx)
+        source_info = _media_info(
+            ctx.source,
+            stop,
+            require_cuda_decode=require_cuda_media,
+        )
         ctx.metrics["source"] = {
             "width": source_info.width,
             "height": source_info.height,
@@ -1882,6 +1957,7 @@ class ProductionV2Executor:
                 coarse_stride=6,
                 threshold=0.25 if settings.get("sensitivity") == "high" else 0.35,
                 prior_demosaic_sensitivity=settings.get("prior_demosaic_sensitivity", "normal"),
+                require_cuda_decode=performance_mode == "turbo_trt" and device.casefold().startswith("cuda"),
                 gap_bridge_frames=settings.get("gap_bridge_frames", 18),
                 context_padding_frames=settings.get("context_padding_frames", 12),
                 minimum_area_percent=settings.get("minimum_area_percent", 2.0),
@@ -2029,6 +2105,7 @@ class ProductionV2Executor:
                 restore_kwargs: dict[str, Any] = {
                     "manifest": core_manifest,
                     "source_path": ctx.source,
+                    "device": device,
                     "worker": worker,
                     "config": active_config,
                     "frame_sink": replacements.frame_sink,
@@ -2220,10 +2297,16 @@ class ProductionV2Executor:
 
         output_settings = ctx.request.get("output") or {}
         if intermediate_output:
+            turbo_gpu = self._turbo_gpu_required(ctx)
             config_values = dict(
-                video_codec="libx264",
+                video_codec="h264_nvenc" if turbo_gpu else "libx264",
                 pix_fmt="yuv444p",
-                codec_options=(("preset", "fast"), ("crf", "8")),
+                codec_options=(
+                    (("preset", "p4"), ("rc", "vbr"), ("cq", "13"))
+                    if turbo_gpu
+                    else (("preset", "fast"), ("crf", "8"))
+                ),
+                require_cuda_decode=turbo_gpu,
                 preserve_audio=False,
                 preserve_subtitles=False,
                 expected_clean_ranges=restore.clean_ranges,
@@ -2233,16 +2316,30 @@ class ProductionV2Executor:
             quality = str(output_settings.get("quality", "same_as_source"))
             if codec_id not in _FRAME_MUX_CODEC:
                 raise _ExecutionError("codec_unsupported", "The requested output codec is unsupported.", stage=stage)
+            turbo_gpu = self._turbo_gpu_required(ctx)
             config_values = dict(
-                video_codec=_FRAME_MUX_CODEC[codec_id],
-                codec_options=_FRAME_MUX_OPTIONS[codec_id].get(quality, _FRAME_MUX_OPTIONS[codec_id]["same_as_source"]),
+                video_codec=(
+                    {"h264": "h264_nvenc", "hevc": "hevc_nvenc", "av1": "av1_nvenc"}[codec_id]
+                    if turbo_gpu
+                    else _FRAME_MUX_CODEC[codec_id]
+                ),
+                codec_options=(
+                    (("preset", "p4"), ("rc", "vbr"), ("cq", "13"))
+                    if turbo_gpu
+                    else _FRAME_MUX_OPTIONS[codec_id].get(quality, _FRAME_MUX_OPTIONS[codec_id]["same_as_source"])
+                ),
+                require_cuda_decode=turbo_gpu,
                 preserve_audio=True,
                 preserve_subtitles=ctx.mode not in SUBTITLE_MODES,
                 preserve_metadata=True,
                 expected_clean_ranges=restore.clean_ranges,
             )
             if any(item.name == "splice_mode" for item in dataclass_fields(FrameMuxConfig)):
-                config_values["splice_mode"] = output_settings.get("splice_mode", "auto")
+                config_values["splice_mode"] = (
+                    "full_reencode"
+                    if turbo_gpu
+                    else output_settings.get("splice_mode", "auto")
+                )
         config = FrameMuxConfig(**config_values)
         total = source_info.frame_count
 
@@ -2268,7 +2365,18 @@ class ProductionV2Executor:
             if reasons:
                 detail = f"{detail} ({', '.join(str(r) for r in reasons)})"
             raise _ExecutionError(result.error_code or "frame_mux_failed", detail, stage=stage)
-        if not intermediate_output and not bool(getattr(result, "clean_passthrough_packet_copied", False)):
+        direct_nvenc = str(config.video_codec).endswith("_nvenc")
+        if direct_nvenc:
+            ctx.metrics["assembly_encoder"] = {
+                "encoder": config.video_codec,
+                "nvenc_fallback": False,
+                "direct_frame_mux": True,
+            }
+        if (
+            not direct_nvenc
+            and not intermediate_output
+            and not bool(getattr(result, "clean_passthrough_packet_copied", False))
+        ):
             encoder_args = self._encoder_args(ctx, stage=stage)
             if any(value.endswith("_nvenc") for value in encoder_args):
                 encoded = destination.with_name(f".{destination.stem}.nirmal-{uuid.uuid4().hex}.encoded{destination.suffix}")
@@ -2343,7 +2451,11 @@ class ProductionV2Executor:
                 recoverable=True,
             )
         stop = ctx.control.stop_requested
-        info = source_info if input_path == ctx.source else _media_info(input_path, stop)
+        info = source_info if input_path == ctx.source else _media_info(
+            input_path,
+            stop,
+            require_cuda_decode=self._turbo_gpu_required(ctx),
+        )
         if info.frame_count != source_info.frame_count:
             raise _ExecutionError("frame_count_mismatch", "The upscale input does not match the source frame count.", stage="upscale")
         geometry = StreamGeometry(
@@ -2832,7 +2944,11 @@ class ProductionV2Executor:
 
         ctx.telemetry.report("output_verify", 0, source_info.frame_count, force=True, extra={"operation": "decode_verify"})
         try:
-            output_info = _media_info(candidate, stop)
+            output_info = _media_info(
+                candidate,
+                stop,
+                require_cuda_decode=self._turbo_gpu_required(ctx),
+            )
         except _ExecutionError as exc:
             check("decodable", False, False, True, exc.code)
             return {"verdict": "fail", "output_path": str(ctx.output), "checks": checks}

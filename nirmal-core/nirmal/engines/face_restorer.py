@@ -776,6 +776,11 @@ class FaceRestorerClient:
             out_f32 = out_f32.clamp(0.0, 1.0)
         return out_f32.mul(255.0)
 
+    def restore_aligned_batch(self, batch_t: object, *, fidelity_weight: float | None = None) -> object:
+        """Restore FFHQ-aligned faces given as (B, 3, 512, 512) floats in [0, 255]."""
+        with self._lock:
+            return self._run_model_batch(batch_t, fidelity_weight=fidelity_weight)
+
     def _run_model(
         self,
         crop_rgb: np.ndarray,
@@ -904,6 +909,7 @@ class FaceRestorerClient:
         frames_rgb: Sequence[np.ndarray],
         boxes: Sequence[tuple[int, int, int, int]],
         *,
+        temporal_group_ids: Sequence[Any] | None = None,
         block_size: tuple[int, int] | None = None,
         batch_size: int | None = None,
         use_fp16: bool | None = None,
@@ -911,6 +917,8 @@ class FaceRestorerClient:
         """Restore one detected face in each frame and composite it with a soft ellipse."""
         if len(frames_rgb) != len(boxes):
             raise ValueError("frames_rgb and boxes must have the same length.")
+        if temporal_group_ids is not None and len(temporal_group_ids) != len(frames_rgb):
+            raise ValueError("temporal_group_ids must have the same length as frames_rgb.")
         frames = [self._validate_rgb(frame, name=f"frames_rgb[{index}]") for index, frame in enumerate(frames_rgb)]
         if not frames:
             return []
@@ -948,6 +956,7 @@ class FaceRestorerClient:
             if is_cuda:
                 previous_input_t: object | None = None
                 previous_restored_t: object | None = None
+                previous_group_id: Any = object()
                 for start in range(0, len(prepared), eff_batch):
                     chunk = prepared[start : start + eff_batch]
                     src_list: list[object] = []
@@ -981,6 +990,15 @@ class FaceRestorerClient:
                         restored_batch_t = self._color_match_border_torch(restored_batch_t, src_batch_t)
 
                     for i, (frame, face_box, bounds, crop, _eff_block, coarse_mosaic) in enumerate(chunk):
+                        prepared_index = start + i
+                        current_group_id = (
+                            temporal_group_ids[prepared_index]
+                            if temporal_group_ids is not None
+                            else 0
+                        )
+                        if current_group_id != previous_group_id:
+                            previous_input_t = None
+                            previous_restored_t = None
                         curr_in_t = src_batch_t[i : i + 1]
                         curr_rest_t = restored_batch_t[i : i + 1]
                         if (
@@ -997,6 +1015,7 @@ class FaceRestorerClient:
                             )
                         previous_input_t = curr_in_t
                         previous_restored_t = curr_rest_t
+                        previous_group_id = current_group_id
                         native_t = F.interpolate(
                             curr_rest_t,
                             size=(crop.shape[0], crop.shape[1]),
@@ -1016,6 +1035,7 @@ class FaceRestorerClient:
             else:
                 previous_input: np.ndarray | None = None
                 previous_restored: np.ndarray | None = None
+                previous_group_id: Any = object()
                 for start in range(0, len(prepared), eff_batch):
                     chunk = prepared[start : start + eff_batch]
                     src_crops: list[np.ndarray] = []
@@ -1046,6 +1066,15 @@ class FaceRestorerClient:
                     )
 
                     for i, (frame, face_box, bounds, crop, _eff_block, coarse_mosaic) in enumerate(chunk):
+                        prepared_index = start + i
+                        current_group_id = (
+                            temporal_group_ids[prepared_index]
+                            if temporal_group_ids is not None
+                            else 0
+                        )
+                        if current_group_id != previous_group_id:
+                            previous_input = None
+                            previous_restored = None
                         model_crop = src_crops[i]
                         restored = restored_batch[i].copy()
                         if self.config.color_match_border:
@@ -1060,6 +1089,7 @@ class FaceRestorerClient:
                             )
                         previous_input = model_crop
                         previous_restored = restored
+                        previous_group_id = current_group_id
                         native_restored = self._resize_rgb(restored, crop.shape[0], crop.shape[1])
                         mask = self._build_composite_mask(
                             crop.shape[:2],

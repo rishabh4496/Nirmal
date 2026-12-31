@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import sys
+from types import SimpleNamespace
 from fractions import Fraction
 from pathlib import Path
 
@@ -81,6 +82,93 @@ def _gate(rows, *, frames_total=None, evaluated=None, identity_model="edgeface_b
         anchor_index=anchor_index,
         seams=list(seams),
     )
+
+
+# ---------------------------------------------------------------------------
+# Source media contract: restored output follows the degraded processor input
+# ---------------------------------------------------------------------------
+
+def _media_probe(*, color_space="smpte170m", color_primaries="bt470bg",
+                 color_transfer="smpte170m", color_range="tv") -> dict:
+    return {
+        "width": 1280, "height": 720,
+        "color_space": color_space, "color_primaries": color_primaries,
+        "color_transfer": color_transfer, "color_range": color_range,
+    }
+
+
+def _media_probe_set(*, original=None, mosaic=None, restored=None) -> dict:
+    actual = _media_probe()
+    return {
+        "original": original or actual.copy(),
+        "mosaic": mosaic or actual.copy(),
+        "restored": restored or actual.copy(),
+    }
+
+
+def test_media_checks_compare_restored_with_mosaic_input_not_clean_reference() -> None:
+    original = _media_probe(color_primaries="bt709", color_transfer="iec61966-2-1")
+    probes = _media_probe_set(original=original)
+
+    result = FG._media_checks(
+        probes,
+        {"original": 577, "mosaic": 577, "restored": 577},
+        {"original": True, "mosaic": True, "restored": True},
+    )
+
+    assert result["pass"] is True
+    assert result["properties_equal"] is True
+    assert result["stream_properties"]["original"]["color_primaries"] == "bt709"
+    assert result["stream_properties"]["mosaic"] == result["stream_properties"]["restored"]
+
+
+def test_media_checks_reject_restored_metadata_mismatch_with_mosaic_input() -> None:
+    restored = _media_probe(color_transfer="bt709")
+    probes = _media_probe_set(restored=restored)
+
+    result = FG._media_checks(
+        probes,
+        {"original": 577, "mosaic": 577, "restored": 577},
+        {"original": True, "mosaic": True, "restored": True},
+    )
+
+    assert result["pass"] is False
+    assert result["properties_equal"] is False
+
+
+def test_media_checks_reject_untagged_actual_mosaic_input() -> None:
+    untagged = _media_probe(color_space="unknown")
+    probes = _media_probe_set(mosaic=untagged, restored=untagged.copy())
+
+    result = FG._media_checks(
+        probes,
+        {"original": 577, "mosaic": 577, "restored": 577},
+        {"original": True, "mosaic": True, "restored": True},
+    )
+
+    assert result["pass"] is False
+    assert result["color_tagged"] is False
+    assert result["properties_equal"] is True
+
+
+def test_media_checks_keep_frame_count_and_pts_requirements_strict() -> None:
+    probes = _media_probe_set()
+    equal_pts = {"original": True, "mosaic": True, "restored": True}
+    bad_counts = FG._media_checks(
+        probes,
+        {"original": 577, "mosaic": 577, "restored": 576},
+        equal_pts,
+    )
+    bad_pts = FG._media_checks(
+        probes,
+        {"original": 577, "mosaic": 577, "restored": 577},
+        {"original": True, "mosaic": True, "restored": False},
+    )
+
+    assert bad_counts["pass"] is False
+    assert bad_counts["frame_counts_equal"] is False
+    assert bad_pts["pass"] is False
+    assert bad_pts["pts_strictly_increasing"]["restored"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -404,6 +492,13 @@ def test_face_gate_entry_point_guards_main_and_freeze_support() -> None:
     text = PROOF_FILE.read_text(encoding="utf-8")
     assert 'if __name__ == "__main__":' in text
     assert "multiprocessing.freeze_support()" in text
+
+
+def test_face_gate_onnx_sessions_require_cuda_provider() -> None:
+    ort = SimpleNamespace(get_available_providers=lambda: ["CPUExecutionProvider"])
+    with pytest.raises(FG.GateError) as exc_info:
+        FG._cuda_onnx_session(Path("model.onnx"), ort)
+    assert exc_info.value.envelope["code"] == "runtime.cuda_provider_missing"
 
 
 # ---------------------------------------------------------------------------

@@ -6,6 +6,8 @@ import io
 import json
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -406,6 +408,20 @@ def test_persistent_daemon_reuses_one_process_and_reports_timings(tmp_path: Path
         assert second.runtime["resolved_resident_blocks"] == 7
 
     assert not daemon.running
+
+
+def test_persistent_daemon_adapts_orchestrator_cancel_check() -> None:
+    class Client:
+        def restore(self, crops, *, cancel_event=None):
+            assert isinstance(cancel_event, threading.Event)
+            assert cancel_event.wait(1.0)
+            raise LtxWorkerError("cancelled by test", code="cancelled")
+
+    daemon = LtxWorkerDaemon(Client())  # type: ignore[arg-type]
+    deadline = time.monotonic() + 0.05
+    with pytest.raises(LtxWorkerError) as exc_info:
+        daemon.restore(b"crops", cancel_check=lambda: time.monotonic() >= deadline)
+    assert exc_info.value.code == "cancelled"
 
 
 def test_restore_via_daemon_reads_the_request_result_file(tmp_path: Path) -> None:

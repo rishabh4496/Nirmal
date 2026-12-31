@@ -21,6 +21,7 @@ from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
+from statistics import median
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
 
 
@@ -35,6 +36,13 @@ PositiveSpanKind = Literal[
     "face_mosaic", "localized_blur", "mosaic_ltx", "prior_demosaic_rescue"
 ]
 Box = tuple[int, int, int, int]
+_KIYO_MAX_TEMPORAL_BATCH_FRAMES = 32
+_KIYO_FACE_CONTEXT_MIN_PX = 12
+_KIYO_FACE_CONTEXT_RATIO = 0.10
+_KIYO_FACE_CROP_MAX_SIDE = 768
+_KIYO_FACE_CENTER_SMOOTH_RADIUS = 2
+_LTX_FACE_TEMPORAL_BATCH_FRAMES = 96
+_LTX_FACE_MIN_SIDE_PX = 360
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +156,26 @@ def union_mask_for_frame(
     return mask
 
 
+def specialist_output_mask(
+    width: int,
+    height: int,
+    frame_regions: FrameRegions,
+    kinds: Sequence[PositiveSpanKind],
+    *,
+    protect_faces_from_blur: bool = False,
+):
+    """Build a stage mask while keeping restored face ROIs owned by the face stage."""
+    active = tuple(region for region in frame_regions.regions if region.kind in kinds)
+    mask = union_mask_for_frame(width, height, active)
+    if protect_faces_from_blur and "localized_blur" in kinds:
+        face_regions = tuple(
+            region for region in frame_regions.regions if region.kind == "face_mosaic"
+        )
+        if face_regions:
+            mask &= ~union_mask_for_frame(width, height, face_regions)
+    return mask
+
+
 @dataclass(frozen=True, slots=True)
 class MultiSpecialistConfig:
     body_mosaic_model: Literal["kiyo-v4", "kiyo-ltx-v1.2"] = "kiyo-v4"
@@ -159,6 +187,7 @@ class MultiSpecialistConfig:
     emit_sidecar_json: bool = True
     device: str = "cuda"
     temporal_batch_frames: int = 8
+    face_temporal_batch_frames: int = 32
     output_encoding: Literal["lossless_rgb", "playable_h264"] = "lossless_rgb"
     unified_ltx_subject: bool = True
     ltx_window_frames: int = 65
@@ -199,6 +228,8 @@ class MultiSpecialistConfig:
             raise ValueError("device must be a non-empty string")
         if type(self.temporal_batch_frames) is not int or self.temporal_batch_frames < 1:
             raise ValueError("temporal_batch_frames must be a positive integer")
+        if type(self.face_temporal_batch_frames) is not int or self.face_temporal_batch_frames < 1:
+            raise ValueError("face_temporal_batch_frames must be a positive integer")
         if self.output_encoding not in {"lossless_rgb", "playable_h264"}:
             raise ValueError("unsupported output_encoding")
         if type(self.unified_ltx_subject) is not bool:
@@ -314,8 +345,13 @@ class MultiSpecialistOrchestrator:
     ) -> None:
         self.config = config
         self.scanner = scanner
+        self._gpu_media_required = (
+            config.performance_mode == "turbo_trt"
+            and config.device.casefold().startswith("cuda")
+        )
         self.body_restorer = body_restorer
         self.face_restorer = face_restorer
+        self._default_face_uses_ltx = False
         self.blur_restorer = blur_restorer
         self.face_identity_refiner = face_identity_refiner
         self.ltx_restorer = ltx_restorer
@@ -358,7 +394,14 @@ class MultiSpecialistOrchestrator:
         temp_dir = Path(temp_root.name)
         original_path = temp_dir / "source.rgb"
         try:
-            original_pts = _decode_to_rgb_spool(av, source, media_info, original_path, cancel_check)
+            original_pts = _decode_to_rgb_spool(
+                av,
+                source,
+                media_info,
+                original_path,
+                cancel_check,
+                use_cuda=self._gpu_media_required,
+            )
         except BaseException:
             temp_root.cleanup()
             raise
@@ -406,6 +449,15 @@ class MultiSpecialistOrchestrator:
                     height=media_info.height,
                     hard_cut_frames=cuts,
                 )
+            censor_fill = None
+            if self.config.performance_mode == "turbo_trt" and self.blur_restorer is None and self.config.blur_backend != "off":
+                censor_fill = _load_censor_inpainter(self.config)
+                if censor_fill is not None:
+                    from nirmal.restore.mosaic_recover import plan_turbo_censors
+
+                    normalized_regions, censor_rects = plan_turbo_censors(
+                        original, normalized_regions, cancel_check=cancel_check
+                    )
             scan_elapsed = time.perf_counter() - scan_started
             stages.append(self._stage_metrics("scan_route", scan_elapsed, frame_count))
             _progress(progress_callback, "scan_route", frame_count, frame_count)
@@ -432,6 +484,7 @@ class MultiSpecialistOrchestrator:
             restored_stage_frame_indices: dict[str, set[int]] = {
                 "body_mosaic": set(),
                 "face_mosaic": set(),
+                "face_detail": set(),
                 "localized_blur": set(),
             }
             ltx_active_frames = sum(1 for item in ltx_regions if item.regions)
@@ -499,6 +552,7 @@ class MultiSpecialistOrchestrator:
                     ),
                     ("face_mosaic", ("face_mosaic",), self._resolve_face_restorer),
                     ("localized_blur", ("localized_blur",), self._resolve_blur_restorer),
+                    ("face_detail", ("face_mosaic",), self._resolve_turbo_face_detail_restorer),
                 ):
                     _check_cancel(cancel_check, name)
                     started = time.perf_counter()
@@ -511,8 +565,21 @@ class MultiSpecialistOrchestrator:
                         name == "face_mosaic" and self.config.face_backend == "off"
                     ) or (
                         name == "localized_blur" and self.config.blur_backend == "off"
+                    ) or (
+                        name == "face_detail"
+                        and (
+                            self.config.performance_mode != "turbo_trt"
+                            or self.config.face_backend == "off"
+                            or self.face_restorer is not None
+                        )
                     )
+                    if name == "face_detail" and (stage_disabled or not active_frames):
+                        continue
                     model = restorer() if active_frames and not stage_disabled else None
+                    if model is not None and name == "localized_blur" and censor_fill is not None:
+                        from nirmal.restore.mosaic_recover import CensorAwareBlurRestorer
+
+                        model = CensorAwareBlurRestorer(model, censor_fill, censor_rects)
                     if model is None:
                         frames_done = 0
                         elapsed = time.perf_counter() - started
@@ -660,6 +727,7 @@ class MultiSpecialistOrchestrator:
                 ltx_frame_indices=ltx_frame_indices,
                 ltx_feather_px=self.config.ltx_feather_px,
                 output_encoding=self.config.output_encoding,
+                use_cuda_media=self._gpu_media_required,
                 cancel_check=cancel_check,
             )
             os.replace(temp_output, destination)
@@ -788,6 +856,7 @@ class MultiSpecialistOrchestrator:
         restored_stage_frame_indices: dict[str, set[int]] = {
             "body_mosaic": set(),
             "face_mosaic": set(),
+            "face_detail": set(),
             "localized_blur": set(),
         }
         ltx_active = any(item.regions for item in ltx_regions) and self.config.unified_ltx_subject
@@ -862,6 +931,7 @@ class MultiSpecialistOrchestrator:
                 ("body_mosaic", ("mosaic_ltx", "prior_demosaic_rescue"), self._resolve_body_restorer),
                 ("face_mosaic", ("face_mosaic",), self._resolve_face_restorer),
                 ("localized_blur", ("localized_blur",), self._resolve_blur_restorer),
+                ("face_detail", ("face_mosaic",), self._resolve_turbo_face_detail_restorer),
             ):
                 active_indices = [
                     item.frame_index for item in specialist_regions
@@ -879,8 +949,17 @@ class MultiSpecialistOrchestrator:
                     keep_loaded_state = _enable_body_keep_loaded(
                         model, enabled=name == "body_mosaic"
                     )
+                    configured_batch_frames = (
+                        max(
+                            self.config.face_temporal_batch_frames,
+                            int(getattr(model, "batch_frames", self.config.face_temporal_batch_frames)),
+                        )
+                        if name in {"face_mosaic", "face_detail"}
+                        else self.config.temporal_batch_frames
+                    )
+                    batch_size = _specialist_temporal_batch_size(model, configured_batch_frames)
                     for batch_indices in _temporal_batches(
-                        specialist_regions, kinds, self.config.temporal_batch_frames
+                        specialist_regions, kinds, batch_size
                     ):
                         _check_cancel(cancel_check, name)
                         source_batch = [restored_frames[index].copy() for index in batch_indices]
@@ -902,7 +981,16 @@ class MultiSpecialistOrchestrator:
                             image = np.asarray(after)
                             if image.shape != before.shape or image.dtype != np.uint8:
                                 raise ValueError(f"{name} must return same-size RGB uint8 frames")
-                            mask = union_mask_for_frame(width, height, plan)
+                            mask = specialist_output_mask(
+                                width,
+                                height,
+                                specialist_regions[index],
+                                kinds,
+                                protect_faces_from_blur=(
+                                    name == "localized_blur"
+                                    and self.config.face_backend != "off"
+                                ),
+                            )
                             composite = np.ascontiguousarray(image).copy()
                             composite[~mask] = before[~mask]
                             restored_frames[index] = composite
@@ -973,7 +1061,17 @@ class MultiSpecialistOrchestrator:
         cancel_check: Callable[[], bool] | None,
         progress_callback: Callable[[Mapping[str, Any]], Any] | None,
     ) -> Any:
-        scanner = self.scanner or _load_default_scanner(self.config.device)
+        scanner = self.scanner or _load_default_scanner(
+            self.config.device,
+            require_gpu=self._gpu_media_required,
+        )
+        if self._gpu_media_required:
+            require_gpu_paths = getattr(scanner, "require_gpu_paths", None)
+            if not callable(require_gpu_paths):
+                raise RuntimeError(
+                    "Turbo GPU scanning was required, but the configured scanner cannot enforce CUDA-only paths"
+                )
+            require_gpu_paths()
         method = getattr(scanner, "scan", None) or getattr(scanner, "scan_video", None)
         if method is None and callable(scanner):
             method = scanner
@@ -1021,7 +1119,21 @@ class MultiSpecialistOrchestrator:
             return self.face_restorer
         if self.config.face_backend == "off":
             return None
-        return _load_default_face_restorer(self.config)
+        restorer = _load_default_face_restorer(self.config)
+        self._default_face_uses_ltx = bool(
+            getattr(restorer, "_nirmal_face_ltx_route", False)
+        )
+        return restorer
+
+    def _resolve_turbo_face_detail_restorer(self) -> Any:
+        """Load a separate face detail pass after the temporal Kiyo stage is released."""
+        if (
+            self.config.performance_mode != "turbo_trt"
+            or self.config.face_backend == "off"
+            or self.face_restorer is not None
+        ):
+            return None
+        return _load_default_turbo_face_detail_restorer(self.config)
 
     def _resolve_blur_restorer(self) -> Any:
         if self.blur_restorer is not None:
@@ -1057,7 +1169,16 @@ class MultiSpecialistOrchestrator:
             for index in range(frame_count):
                 output_frames[index] = input_frames[index]
 
-            batches = _temporal_batches(regions, kinds, self.config.temporal_batch_frames)
+            configured_batch_frames = (
+                max(
+                    self.config.face_temporal_batch_frames,
+                    int(getattr(restorer, "batch_frames", self.config.face_temporal_batch_frames)),
+                )
+                if stage_name in {"face_mosaic", "face_detail"}
+                else self.config.temporal_batch_frames
+            )
+            batch_size = _specialist_temporal_batch_size(restorer, configured_batch_frames)
+            batches = _temporal_batches(regions, kinds, batch_size)
             total_active = sum(len(batch) for batch in batches)
             processed = 0
             for batch_indices in batches:
@@ -1090,7 +1211,16 @@ class MultiSpecialistOrchestrator:
                         raise ValueError(
                             f"{stage_name} restorer must return same-size RGB uint8 frames"
                         )
-                    stage_mask = union_mask_for_frame(image.shape[1], image.shape[0], plan)
+                    stage_mask = specialist_output_mask(
+                        image.shape[1],
+                        image.shape[0],
+                        regions[frame_index],
+                        kinds,
+                        protect_faces_from_blur=(
+                            stage_name == "localized_blur"
+                            and self.config.face_backend != "off"
+                        ),
+                    )
                     composite = np.ascontiguousarray(image).copy()
                     composite[~stage_mask] = before[~stage_mask]
                     output_frames[frame_index] = composite
@@ -1511,9 +1641,12 @@ def _decode_to_rgb_spool(
     info: _MediaInfo,
     spool_path: Path,
     cancel_check: Callable[[], bool] | None,
+    *,
+    use_cuda: bool = False,
 ) -> tuple[Fraction | None, ...]:
     pts: list[Fraction | None] = []
-    with av.open(str(path), mode="r") as container, spool_path.open("wb") as raw:
+    container = _open_video_container(av, path, use_cuda=use_cuda)
+    with container, spool_path.open("wb") as raw:
         stream = next((item for item in container.streams if item.index == info.video_stream_index), None)
         if stream is None:
             raise ValueError("video stream disappeared while decoding input")
@@ -1526,6 +1659,27 @@ def _decode_to_rgb_spool(
             time_base = frame.time_base or stream.time_base
             pts.append(Fraction(int(frame.pts) * time_base) if frame.pts is not None and time_base else None)
     return tuple(pts)
+
+
+def _open_video_container(av: Any, path: Path, *, use_cuda: bool):
+    """Open a reader with CUDA decode and no software retry when requested."""
+    if not use_cuda:
+        return av.open(str(path), mode="r")
+    try:
+        hwaccel = av.codec.hwaccel.HWAccel(
+            device_type="cuda",
+            allow_software_fallback=False,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Turbo requires CUDA video decode; HWAccel setup failed ({type(exc).__name__})"
+        ) from exc
+    try:
+        return av.open(str(path), mode="r", hwaccel=hwaccel)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Turbo CUDA video decode failed for {path}; software fallback is disabled"
+        ) from exc
 
 
 def _extract_hard_cuts(scan_result: Any) -> tuple[int, ...]:
@@ -1831,6 +1985,18 @@ def _temporal_batches(
     return tuple(batches)
 
 
+def _specialist_temporal_batch_size(restorer: Any, configured: int) -> int:
+    """Use one bounded frame limit for both file and sink restoration paths."""
+    if type(configured) is not int or configured < 1:
+        raise ValueError("temporal batch size must be a positive integer")
+    restorer_limit = getattr(restorer, "batch_frames", None)
+    if restorer_limit is None:
+        return configured
+    if type(restorer_limit) is not int or restorer_limit < 1:
+        raise ValueError("restorer batch_frames must be a positive integer")
+    return min(configured, restorer_limit)
+
+
 def _invoke_supported(function: Callable[..., Any], positional: tuple[Any, ...], kwargs: Mapping[str, Any]) -> Any:
     try:
         signature = inspect.signature(function)
@@ -1909,7 +2075,15 @@ def _restore_batch(
         except (TypeError, ValueError):
             parameters = {}
         if "crops" in parameters:
-            return _restore_kiyo_crops(method, frames, regions, kind, cancel_check)
+            return _restore_kiyo_crops(
+                method,
+                frames,
+                regions,
+                kind,
+                cancel_check,
+                max_group_frames=getattr(restorer, "batch_frames", _KIYO_MAX_TEMPORAL_BATCH_FRAMES),
+                restore_kwargs=getattr(restorer, "restore_kwargs", None),
+            )
         if "frames" in parameters:
             result = _invoke_supported(method, (), {"frames": frames, **kwargs})
         else:
@@ -1923,11 +2097,15 @@ def _restore_kiyo_crops(
     regions: Sequence[FrameRegions],
     kind: PositiveSpanKind,
     cancel_check: Callable[[], bool] | None,
+    *,
+    max_group_frames: int = _KIYO_MAX_TEMPORAL_BATCH_FRAMES,
+    restore_kwargs: Mapping[str, Any] | None = None,
 ) -> list[Any]:
+    if type(max_group_frames) is not int or max_group_frames < 1:
+        raise ValueError("max_group_frames must be a positive integer")
     np = _require_numpy()
     output = [np.asarray(frame).copy() for frame in frames]
     slot_count = max((sum(1 for region in item.regions if region.kind == kind) for item in regions), default=0)
-    max_group_frames = 96
     for slot in range(slot_count):
         targets: list[tuple[int, RegionPlan]] = []
         for local_index, (frame, item) in enumerate(zip(frames, regions, strict=True)):
@@ -1939,15 +2117,20 @@ def _restore_kiyo_crops(
         crop_groups: list[tuple[int, ...]] = []
         current: list[int] = []
         previous_local = -2
+        previous_frame_index: int | None = None
         for target_index, (local_index, _) in enumerate(targets):
+            source_frame_index = regions[local_index].frame_index
             if current and (
                 local_index != previous_local + 1
+                or previous_frame_index is None
+                or source_frame_index != previous_frame_index + 1
                 or len(current) >= max_group_frames
             ):
                 crop_groups.append(tuple(current))
                 current = []
             current.append(target_index)
             previous_local = local_index
+            previous_frame_index = source_frame_index
         if current:
             crop_groups.append(tuple(current))
         for indices in crop_groups:
@@ -1959,28 +2142,45 @@ def _restore_kiyo_crops(
                 targets[index][1].box[2] - targets[index][1].box[0]
                 for index in indices
             )
+            if kind == "face_mosaic":
+                crop_h = crop_w = _kiyo_face_context_crop_side(
+                    tuple(targets[index][1].box for index in indices)
+                )
             prepared_crops: list[Any] = []
             crop_origins: list[tuple[int, int]] = []
             for target_index in indices:
                 local_index, plan = targets[target_index]
+                center = (
+                    _smoothed_kiyo_face_crop_center(
+                        tuple(targets[index][1].box for index in indices),
+                        indices.index(target_index),
+                        crop_h=crop_h,
+                        crop_w=crop_w,
+                    )
+                    if kind == "face_mosaic"
+                    else None
+                )
                 crop, origin = _centered_kiyo_crop(
-                    np, frames[local_index], plan.box, crop_h=crop_h, crop_w=crop_w
+                    np,
+                    frames[local_index],
+                    plan.box,
+                    crop_h=crop_h,
+                    crop_w=crop_w,
+                    center=center,
                 )
                 prepared_crops.append(crop)
                 crop_origins.append(origin)
             batch_crops = np.ascontiguousarray(np.stack(prepared_crops))
             _check_cancel(cancel_check, "body_mosaic")
-            result = _invoke_supported(
-                method,
-                (batch_crops,),
-                {
-                    "crops_shape": tuple(int(value) for value in batch_crops.shape),
-                    "crops_dtype": "uint8",
-                    "input_color_order": "RGB",
-                    "output_color_order": "RGB",
-                    "cancel_check": cancel_check,
-                },
-            )
+            call_kwargs: dict[str, Any] = {
+                "crops_shape": tuple(int(value) for value in batch_crops.shape),
+                "crops_dtype": "uint8",
+                "input_color_order": "RGB",
+                "output_color_order": "RGB",
+                "cancel_check": cancel_check,
+            }
+            call_kwargs.update(dict(restore_kwargs or {}))
+            result = _invoke_supported(method, (batch_crops,), call_kwargs)
             restored = _as_frame_list(result, len(indices))
             for crop_index, target_index in enumerate(indices):
                 local_index, plan = targets[target_index]
@@ -1991,15 +2191,62 @@ def _restore_kiyo_crops(
                     y0 - crop_y0 : y1 - crop_y0,
                     x0 - crop_x0 : x1 - crop_x0,
                 ]
-                if plan.feather_px > 0:
+                feather_px = plan.feather_px
+                if kind == "face_mosaic":
+                    roi_side = min(y1 - y0, x1 - x0)
+                    feather_px = max(
+                        feather_px,
+                        min(12, max(2, int(math.ceil(roi_side * 0.10)))),
+                    )
+                if feather_px > 0:
                     patch = _feather_crop_composite(
                         np,
                         output[local_index][y0:y1, x0:x1],
                         patch,
-                        plan.feather_px,
+                        feather_px,
                     )
                 output[local_index][y0:y1, x0:x1] = patch
     return output
+
+
+def _kiyo_face_context_crop_side(boxes: Sequence[Box]) -> int:
+    """Return one bounded square crop size with source context for a face window."""
+    boxes = tuple(boxes)
+    if not boxes:
+        raise ValueError("face context crop requires at least one box")
+    face_side = max(
+        max(x1 - x0, y1 - y0)
+        for x0, y0, x1, y1 in boxes
+    )
+    context = max(_KIYO_FACE_CONTEXT_MIN_PX, int(math.ceil(face_side * _KIYO_FACE_CONTEXT_RATIO)))
+    if face_side + 2 * context > _KIYO_FACE_CROP_MAX_SIDE:
+        context = (_KIYO_FACE_CROP_MAX_SIDE - face_side) // 2
+    if context < _KIYO_FACE_CONTEXT_MIN_PX:
+        raise ValueError(
+            f"face mosaic ROI is too large for a bounded Kiyo context crop (max side {_KIYO_FACE_CROP_MAX_SIDE}px)"
+        )
+    return face_side + 2 * context
+
+
+def _smoothed_kiyo_face_crop_center(
+    boxes: Sequence[Box],
+    index: int,
+    *,
+    crop_h: int,
+    crop_w: int,
+) -> tuple[float, float]:
+    """Median-smooth face crop centers while keeping each tracked box inside."""
+    if not boxes or not 0 <= index < len(boxes):
+        raise ValueError("face crop center index must refer to a non-empty box sequence")
+    first = max(0, index - _KIYO_FACE_CENTER_SMOOTH_RADIUS)
+    last = min(len(boxes), index + _KIYO_FACE_CENTER_SMOOTH_RADIUS + 1)
+    neighborhood = boxes[first:last]
+    center_x = float(median((x0 + x1) / 2.0 for x0, _, x1, _ in neighborhood))
+    center_y = float(median((y0 + y1) / 2.0 for _, y0, _, y1 in neighborhood))
+    x0, y0, x1, y1 = boxes[index]
+    center_x = min(max(center_x, x1 - crop_w / 2.0), x0 + crop_w / 2.0)
+    center_y = min(max(center_y, y1 - crop_h / 2.0), y0 + crop_h / 2.0)
+    return center_x, center_y
 
 
 def _centered_kiyo_crop(
@@ -2009,12 +2256,14 @@ def _centered_kiyo_crop(
     *,
     crop_h: int,
     crop_w: int,
+    center: tuple[float, float] | None = None,
 ) -> tuple[Any, tuple[int, int]]:
     image = np.asarray(frame)
     frame_h, frame_w = image.shape[:2]
     x0, y0, x1, y1 = box
-    crop_x0 = (x0 + x1 - crop_w) // 2
-    crop_y0 = (y0 + y1 - crop_h) // 2
+    center_x, center_y = center or ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+    crop_x0 = math.floor(center_x - crop_w / 2.0)
+    crop_y0 = math.floor(center_y - crop_h / 2.0)
     if crop_w <= frame_w:
         crop_x0 = min(max(crop_x0, 0), frame_w - crop_w)
     if crop_h <= frame_h:
@@ -2114,12 +2363,15 @@ def _as_frame_list(value: Any, expected_count: int) -> list[Any]:
     return [np.ascontiguousarray(item) for item in values]
 
 
-def _load_default_scanner(device: str) -> Any:
+def _load_default_scanner(device: str, *, require_gpu: bool = False) -> Any:
     module = importlib.import_module("nirmal.scanner.multi_pattern")
     for name in ("MultiPatternScanner", "MultiPatternDetector", "Scanner"):
         factory = getattr(module, name, None)
         if factory is not None:
-            return _construct_with_supported_kwargs(factory, {"device": device})
+            return _construct_with_supported_kwargs(
+                factory,
+                {"device": device, "require_gpu": require_gpu},
+            )
     factory = getattr(module, "scan_video", None)
     if factory is not None:
         return factory
@@ -2357,10 +2609,21 @@ def _load_default_body_restorer(
     ):
         module = importlib.import_module("nirmal.engines.kiyo_v4_engine")
         factory = getattr(module, "KiyoV4WorkerClient")
-        return _construct_with_supported_kwargs(
+        model_hub = importlib.import_module("nirmal.api.model_hub")
+        weights_roots = model_hub.LocalRuntime().restoration_roots()
+        client = _construct_with_supported_kwargs(
             factory,
-            {"device": config.device, "keep_loaded": True},
+            {
+                "weights_root": weights_roots,
+                "device": config.device,
+                "keep_loaded": True,
+            },
         )
+        client.batch_frames = min(
+            config.temporal_batch_frames,
+            _KIYO_MAX_TEMPORAL_BATCH_FRAMES,
+        )
+        return client
     model_hub = importlib.import_module("nirmal.api.model_hub")
     rt = model_hub.LocalRuntime()
     py = rt.ltx_python()
@@ -2388,9 +2651,348 @@ def _load_default_body_restorer(
 
 
 def _load_default_face_restorer(config: MultiSpecialistConfig) -> Any:
+    if config.face_backend == "off":
+        return None
+    if config.performance_mode == "turbo_trt":
+        adaptive_ltx = _load_default_turbo_ltx_face_restorer(config)
+        if adaptive_ltx is not None:
+            return adaptive_ltx
+        client = _load_default_body_restorer(config, force_kiyo=True)
+        client.batch_frames = min(
+            config.face_temporal_batch_frames,
+            _KIYO_MAX_TEMPORAL_BATCH_FRAMES,
+        )
+        return client
     module = importlib.import_module("nirmal.engines.face_restorer")
     cfg = module.FaceRestoreConfig(backend=config.face_backend, device=config.device)
     return module.FaceRestorerClient(cfg)
+
+
+def _load_default_turbo_ltx_face_restorer(config: MultiSpecialistConfig) -> Any:
+    ltx = _load_default_body_restorer(config, force_ltx=True)
+    availability = ltx.check_availability(probe_runtime=True)
+    if not availability.available:
+        _release_component(ltx)
+        return None
+    kiyo = _load_default_body_restorer(config, force_kiyo=True)
+    return _TurboAdaptiveFaceRestorer(
+        ltx,
+        kiyo,
+        strength=config.ltx_strength,
+        min_face_side_px=_LTX_FACE_MIN_SIDE_PX,
+        use_ltx_daemon=config.use_ltx_daemon,
+    )
+
+
+class _TurboAdaptiveFaceRestorer:
+    """Use temporal LTX for large faces and the bounded Kiyo path for small ones."""
+
+    batch_frames = _LTX_FACE_TEMPORAL_BATCH_FRAMES
+    _nirmal_face_ltx_route = True
+
+    def __init__(
+        self,
+        ltx_restorer: Any,
+        kiyo_restorer: Any,
+        *,
+        strength: float,
+        min_face_side_px: int = _LTX_FACE_MIN_SIDE_PX,
+        use_ltx_daemon: bool = True,
+    ) -> None:
+        if not math.isfinite(float(strength)) or not 0.50 <= float(strength) <= 1.40:
+            raise ValueError("strength must be finite and in [0.50, 1.40]")
+        if type(min_face_side_px) is not int or min_face_side_px < 1:
+            raise ValueError("min_face_side_px must be a positive integer")
+        if type(use_ltx_daemon) is not bool:
+            raise TypeError("use_ltx_daemon must be bool")
+        self.ltx_restorer = ltx_restorer
+        self.kiyo_restorer = kiyo_restorer
+        self.strength = float(strength)
+        self.min_face_side_px = min_face_side_px
+        self.use_ltx_daemon = use_ltx_daemon
+        self._ltx_session: Any | None = None
+        self._active_ltx_restorer: Any | None = None
+
+    def _get_ltx_restorer(self) -> Any:
+        session_factory = getattr(self.ltx_restorer, "persistent_session", None)
+        if not self.use_ltx_daemon or not callable(session_factory):
+            return self.ltx_restorer
+        if self._active_ltx_restorer is None:
+            session = session_factory()
+            active_restorer = session.__enter__()
+            self._ltx_session = session
+            self._active_ltx_restorer = active_restorer
+        return self._active_ltx_restorer
+
+    def _close_ltx_session(self) -> None:
+        session = self._ltx_session
+        self._ltx_session = None
+        self._active_ltx_restorer = None
+        if session is not None:
+            session.__exit__(None, None, None)
+
+    def restore_batch(
+        self,
+        frames: Sequence[Any],
+        regions: Sequence[FrameRegions],
+        *,
+        kind: PositiveSpanKind,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[Any]:
+        if kind != "face_mosaic":
+            raise ValueError("Turbo adaptive face restoration only accepts face_mosaic regions")
+        if len(frames) != len(regions):
+            raise ValueError("frames and regions must have the same length")
+        np = _require_numpy()
+        output = [np.asarray(frame).copy() for frame in frames]
+        large: list[tuple[int, FrameRegions]] = []
+        small: list[tuple[int, FrameRegions]] = []
+        for index, item in enumerate(regions):
+            large_regions: list[RegionPlan] = []
+            small_regions: list[RegionPlan] = []
+            for region in item.regions:
+                if region.kind != "face_mosaic":
+                    continue
+                x0, y0, x1, y1 = region.box
+                target = (
+                    large_regions
+                    if max(x1 - x0, y1 - y0) >= self.min_face_side_px
+                    else small_regions
+                )
+                target.append(region)
+            if large_regions:
+                large.append((index, FrameRegions(item.frame_index, tuple(large_regions), item.shot_index)))
+            if small_regions:
+                small.append((index, FrameRegions(item.frame_index, tuple(small_regions), item.shot_index)))
+
+        if large:
+            _check_cancel(cancel_check, "face_ltx")
+            # The LTX worker streams a large model on the GPU. Release Kiyo first
+            # so the two models never occupy VRAM at the same time.
+            _release_component(self.kiyo_restorer)
+            large_indices = [index for index, _item in large]
+            ltx_frames = [output[index] for index in large_indices]
+            ltx_regions = tuple(item for _index, item in large)
+            active_ltx = self._get_ltx_restorer()
+            try:
+                ltx_output = _restore_kiyo_crops(
+                    active_ltx.restore,
+                    ltx_frames,
+                    ltx_regions,
+                    "face_mosaic",
+                    cancel_check,
+                    max_group_frames=self.batch_frames,
+                    restore_kwargs={"strength": self.strength},
+                )
+            except BaseException:
+                self._close_ltx_session()
+                raise
+            for index, image in zip(large_indices, ltx_output, strict=True):
+                output[index] = image
+
+        if small:
+            # The LTX daemon retains its model on the GPU. Close it before
+            # loading Kiyo so the two face models never overlap in VRAM.
+            self._close_ltx_session()
+            _check_cancel(cancel_check, "face_kiyo")
+            small_indices = [index for index, _item in small]
+            kiyo_frames = [output[index] for index in small_indices]
+            kiyo_regions = tuple(item for _index, item in small)
+            kiyo_output = _restore_kiyo_crops(
+                self.kiyo_restorer.restore,
+                kiyo_frames,
+                kiyo_regions,
+                "face_mosaic",
+                cancel_check,
+                max_group_frames=_KIYO_MAX_TEMPORAL_BATCH_FRAMES,
+            )
+            for index, image in zip(small_indices, kiyo_output, strict=True):
+                output[index] = image
+        return output
+
+    def release(self) -> None:
+        try:
+            self._close_ltx_session()
+        finally:
+            try:
+                _release_component(self.kiyo_restorer)
+            finally:
+                _release_component(self.ltx_restorer)
+
+
+def _face_box_iou(left: Box, right: Box) -> float:
+    intersection_width = max(0, min(left[2], right[2]) - max(left[0], right[0]))
+    intersection_height = max(0, min(left[3], right[3]) - max(left[1], right[1]))
+    intersection = intersection_width * intersection_height
+    left_area = max(0, left[2] - left[0]) * max(0, left[3] - left[1])
+    right_area = max(0, right[2] - right[0]) * max(0, right[3] - right[1])
+    union = left_area + right_area - intersection
+    return intersection / union if union else 0.0
+
+
+class _TurboFaceDetailRestorer:
+    """High fidelity face detail pass, composited only inside detected face ROIs."""
+
+    def __init__(
+        self,
+        restorer: Any,
+        *,
+        batch_frames: int,
+        blend: float = 0.85,
+        max_face_side_px: int | None = None,
+    ) -> None:
+        if type(batch_frames) is not int or batch_frames < 1:
+            raise ValueError("batch_frames must be a positive integer")
+        if not math.isfinite(blend) or not 0.0 <= blend <= 1.0:
+            raise ValueError("blend must be finite and in [0, 1]")
+        if max_face_side_px is not None and (
+            type(max_face_side_px) is not int or max_face_side_px < 1
+        ):
+            raise ValueError("max_face_side_px must be a positive integer or None")
+        self.restorer = restorer
+        self.batch_frames = min(batch_frames, _KIYO_MAX_TEMPORAL_BATCH_FRAMES)
+        self.blend = float(blend)
+        self.max_face_side_px = max_face_side_px
+
+    def restore_batch(
+        self,
+        frames: Sequence[Any],
+        regions: Sequence[FrameRegions],
+        *,
+        kind: PositiveSpanKind,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[Any]:
+        if kind != "face_mosaic":
+            raise ValueError("Turbo face detail restoration only accepts face_mosaic regions")
+        if len(frames) != len(regions):
+            raise ValueError("frames and regions must have the same length")
+        np = _require_numpy()
+        output = [np.asarray(frame).copy() for frame in frames]
+        if not output:
+            return output
+        face_records: list[tuple[int, RegionPlan, int]] = []
+        active_tracks: list[tuple[int, Box]] = []
+        previous_frame: int | None = None
+        previous_shot: int | None = None
+        next_track_id = 0
+
+        for frame_offset, item in enumerate(regions):
+            _check_cancel(cancel_check, "face_detail")
+            source_frame = item.frame_index
+            if (
+                previous_frame is None
+                or source_frame != previous_frame + 1
+                or item.shot_index != previous_shot
+            ):
+                active_tracks = []
+            candidates = [region for region in item.regions if self._accept_region(region)]
+            possible_matches: list[tuple[float, int, int]] = []
+            for candidate_index, candidate in enumerate(candidates):
+                for active_index, (_track_id, prior_box) in enumerate(active_tracks):
+                    overlap = _face_box_iou(candidate.box, prior_box)
+                    if overlap >= 0.12:
+                        possible_matches.append((overlap, active_index, candidate_index))
+            matches: dict[int, int] = {}
+            used_active: set[int] = set()
+            used_candidates: set[int] = set()
+            for _overlap, active_index, candidate_index in sorted(
+                possible_matches, reverse=True
+            ):
+                if active_index in used_active or candidate_index in used_candidates:
+                    continue
+                matches[candidate_index] = active_tracks[active_index][0]
+                used_active.add(active_index)
+                used_candidates.add(candidate_index)
+
+            current_tracks: list[tuple[int, Box]] = []
+            for candidate_index, candidate in enumerate(candidates):
+                track_id = matches.get(candidate_index)
+                if track_id is None:
+                    track_id = next_track_id
+                    next_track_id += 1
+                current_tracks.append((track_id, candidate.box))
+                face_records.append((frame_offset, candidate, track_id))
+            active_tracks = current_tracks
+            previous_frame = source_frame
+            previous_shot = item.shot_index
+
+        if face_records:
+            face_records.sort(key=lambda record: (record[2], regions[record[0]].frame_index))
+            frame_indices = [record[0] for record in face_records]
+            plans = [record[1] for record in face_records]
+            track_ids = [record[2] for record in face_records]
+            source = [output[index].copy() for index in frame_indices]
+            refined = _invoke_supported(
+                self.restorer.restore_face_sequence,
+                (source, [plan.box for plan in plans]),
+                {
+                    "batch_size": 4,
+                    "use_fp16": True,
+                    "temporal_group_ids": track_ids,
+                },
+            )
+            if refined is None or len(refined) != len(face_records):
+                raise ValueError("face detail restorer must return one frame per face input")
+            for index, before, result, plan in zip(
+                frame_indices, source, refined, plans, strict=True
+            ):
+                image = np.asarray(result)
+                if image.shape != before.shape or image.dtype != np.uint8:
+                    raise ValueError("face detail restorer must return same-size RGB uint8 frames")
+                mask = union_mask_for_frame(
+                    int(before.shape[1]), int(before.shape[0]), (plan,)
+                )
+                if not bool(mask.any()):
+                    continue
+                base = output[index]
+                blended = np.rint(
+                    base[mask].astype(np.float32) * (1.0 - self.blend)
+                    + image[mask].astype(np.float32) * self.blend
+                )
+                base[mask] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
+        return output
+
+    def _accept_region(self, region: RegionPlan) -> bool:
+        if region.kind != "face_mosaic":
+            return False
+        if self.max_face_side_px is None:
+            return True
+        x0, y0, x1, y1 = region.box
+        return max(x1 - x0, y1 - y0) < self.max_face_side_px
+
+    def release(self) -> None:
+        _release_component(self.restorer)
+
+
+def _load_default_turbo_face_detail_restorer(config: MultiSpecialistConfig) -> Any:
+    module = importlib.import_module("nirmal.engines.face_restorer")
+    face_config = module.FaceRestoreConfig(
+        backend=config.face_backend,
+        fidelity_weight=0.95,
+        context_expand=1.35,
+        temporal_blend_alpha=0.20,
+        device=config.device,
+        batch_size=4,
+        use_fp16=True,
+    )
+    client = module.FaceRestorerClient(face_config)
+    return _TurboFaceDetailRestorer(
+        client,
+        batch_frames=config.face_temporal_batch_frames,
+        blend=0.85,
+        max_face_side_px=(
+            _LTX_FACE_MIN_SIDE_PX
+            if config.performance_mode == "turbo_trt"
+            else None
+        ),
+    )
+
+
+def _load_censor_inpainter(config: MultiSpecialistConfig) -> Any:
+    """LaMa fill for censor rectangles, or None when its weights are absent."""
+    module = importlib.import_module("nirmal.restore.mosaic_recover")
+    inpainter = module.CensorInpainter(device=config.device)
+    return inpainter if inpainter.available else None
 
 
 def _load_default_blur_restorer(config: MultiSpecialistConfig) -> Any:
@@ -2432,12 +3034,17 @@ def _mux_and_verify(
     ltx_frame_indices: set[int],
     ltx_feather_px: int = 24,
     output_encoding: Literal["lossless_rgb", "playable_h264"] = "lossless_rgb",
+    use_cuda_media: bool = False,
     cancel_check: Callable[[], bool] | None,
 ) -> dict[str, Any]:
     np = _require_numpy()
+    if use_cuda_media and output_encoding == "lossless_rgb":
+        raise RuntimeError(
+            "Turbo GPU mux requires playable_h264; the NVENC RGB lossless path did not pass exact-pixel verification"
+        )
     source_audio_hash = hashlib.sha256()
     source_audio_packets = 0
-    with av.open(str(source), mode="r") as input_container:
+    with _open_video_container(av, source, use_cuda=use_cuda_media) as input_container:
         input_video = next(item for item in input_container.streams if item.index == media_info.video_stream_index)
         audio_streams = [item for item in input_container.streams if item.type == "audio"]
         container_opts = {"movflags": "+faststart"} if temp_output.suffix.casefold() == ".mp4" else {}
@@ -2445,17 +3052,23 @@ def _mux_and_verify(
             output_container.metadata.update(dict(input_container.metadata))
             rate = media_info.frame_rate or Fraction(30, 1)
             if output_encoding == "playable_h264":
-                x264_opts = {"crf": "13", "preset": "medium"}
-                vui_params = _x264_vui_params(media_info.color_metadata)
-                if vui_params:
-                    x264_opts["x264-params"] = vui_params
+                if use_cuda_media:
+                    encoder_name = "h264_nvenc"
+                    encoder_options = {"preset": "p4", "rc": "vbr", "cq": "13"}
+                else:
+                    encoder_name = "libx264"
+                    encoder_options = {"crf": "13", "preset": "medium"}
+                    vui_params = _x264_vui_params(media_info.color_metadata)
+                    if vui_params:
+                        encoder_options["x264-params"] = vui_params
                 output_video = output_container.add_stream(
-                    "libx264", rate=rate, options=x264_opts
+                    encoder_name, rate=rate, options=encoder_options
                 )
                 output_video.codec_context.pix_fmt = "yuv420p"
             else:
+                encoder_name = "libx264rgb"
                 output_video = output_container.add_stream(
-                    "libx264rgb", rate=rate, options={"crf": "0", "preset": "ultrafast"}
+                    encoder_name, rate=rate, options={"crf": "0", "preset": "ultrafast"}
                 )
                 output_video.codec_context.pix_fmt = "rgb24"
             output_video.codec_context.width = media_info.width
@@ -2523,7 +3136,7 @@ def _mux_and_verify(
     max_outside_diff = 0
     output_color: dict[str, Any] = {}
     decoded_output = 0
-    with av.open(str(temp_output), mode="r") as output_container:
+    with _open_video_container(av, temp_output, use_cuda=use_cuda_media) as output_container:
         output_video = next(item for item in output_container.streams if item.type == "video")
         output_context = output_video.codec_context
         output_color = {
@@ -2596,6 +3209,9 @@ def _mux_and_verify(
     return {
         "frame_pts_preserved": pts_preserved,
         "color_metadata_preserved": color_preserved,
+        "video_decoder": "cuda" if use_cuda_media else "software",
+        "video_encoder": encoder_name,
+        "cuda_media_required": use_cuda_media,
         "audio_packet_digest_equal": audio_equal,
         "audio_packet_count": source_audio_packets,
         "audio_packet_sha256": source_audio_hash.hexdigest(),

@@ -509,6 +509,30 @@ def test_sequence_batched_inference_groups_crops_and_retries_fp32_on_nan() -> No
     client.close()
 
 
+def test_face_sequence_temporal_blend_resets_between_track_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    torch = pytest.importorskip("torch")
+    model = _IdentityModel()
+    client = _client_with_model(
+        FaceRestoreConfig(device="cpu", temporal_blend_alpha=0.5),
+        model,
+    )
+    calls: list[None] = []
+
+    def observe_blend(cls, current, previous, previous_input, current_input, alpha):
+        del previous, previous_input, current_input, alpha
+        calls.append(None)
+        return current
+
+    monkeypatch.setattr(FaceRestorerClient, "_temporal_blend", classmethod(observe_blend))
+    frames = [np.full((80, 80, 3), 60 + index * 20, dtype=np.uint8) for index in range(3)]
+    boxes = [(20, 20, 60, 60)] * 3
+
+    client.restore_face_sequence(frames, boxes, temporal_group_ids=[0, 1, 1])
+
+    assert len(calls) == 1
+    client.close()
+
+
 def test_cuda_temporal_blend_and_color_match_match_cpu_reference() -> None:
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

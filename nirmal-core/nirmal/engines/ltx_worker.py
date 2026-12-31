@@ -1121,8 +1121,63 @@ class LtxWorkerDaemon:
                 self.client._active_daemon = None
         return False
 
-    def restore(self, *args: Any, **kwargs: Any) -> LtxRestorationResult:
-        return self.client.restore(*args, **kwargs)
+    def restore(
+        self,
+        *args: Any,
+        cancel_check: Callable[[], bool] | None = None,
+        **kwargs: Any,
+    ) -> LtxRestorationResult:
+        """Forward daemon work while adapting the orchestrator cancellation hook.
+
+        The frame orchestrator passes ``cancel_check`` to all restorers.  The
+        LTX client uses a ``threading.Event`` instead, so bridge the callable
+        here instead of forwarding an unsupported keyword into the worker.
+        """
+        if cancel_check is None:
+            return self.client.restore(*args, **kwargs)
+        if not callable(cancel_check):
+            raise TypeError("cancel_check must be callable")
+
+        cancel_event = kwargs.get("cancel_event")
+        if cancel_event is None:
+            cancel_event = threading.Event()
+            kwargs["cancel_event"] = cancel_event
+        if not isinstance(cancel_event, threading.Event):
+            raise TypeError("cancel_event must be a threading.Event")
+
+        stop_monitor = threading.Event()
+
+        def monitor_cancellation() -> None:
+            while not stop_monitor.wait(0.05):
+                try:
+                    if cancel_check():
+                        cancel_event.set()
+                        return
+                except BaseException:
+                    cancel_event.set()
+                    return
+
+        try:
+            if cancel_check():
+                cancel_event.set()
+            if not cancel_event.is_set():
+                monitor = threading.Thread(
+                    target=monitor_cancellation,
+                    name="nirmal-ltx-cancel-monitor",
+                    daemon=True,
+                )
+                monitor.start()
+            else:
+                monitor = None
+            try:
+                return self.client.restore(*args, **kwargs)
+            finally:
+                stop_monitor.set()
+                if monitor is not None:
+                    monitor.join(timeout=1.0)
+        except BaseException:
+            stop_monitor.set()
+            raise
 
     def _start(self) -> None:
         cfg = self.client.config

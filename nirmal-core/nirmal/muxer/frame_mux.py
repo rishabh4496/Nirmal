@@ -466,6 +466,7 @@ class FrameMuxConfig:
     video_codec: str = "libx264"
     pix_fmt: str = "yuv420p"
     codec_options: tuple[tuple[str, str], ...] = (("preset", "medium"), ("crf", "16"))
+    require_cuda_decode: bool = False
     output_format: str | None = None
     overwrite: bool = False
     preserve_audio: bool = True
@@ -484,6 +485,8 @@ class FrameMuxConfig:
             raise ValueError("video_codec must be a non-empty string")
         if not isinstance(self.pix_fmt, str) or not self.pix_fmt.strip():
             raise ValueError("pix_fmt must be a non-empty string")
+        if type(self.require_cuda_decode) is not bool:
+            raise TypeError("require_cuda_decode must be bool")
         if not isinstance(self.splice_mode, str) or self.splice_mode not in {"auto", "smart_gop", "full_reencode"}:
             raise ValueError("splice_mode must be 'auto', 'smart_gop', or 'full_reencode'")
         for start, end in self.expected_clean_ranges:
@@ -612,11 +615,20 @@ def _verify_muxed_output(
     expected_subtitle_codecs: list[str | None],
     expected_subtitle_hashes: list[str],
     expected_container_metadata: dict[str, str],
+    require_cuda_decode: bool = False,
 ) -> tuple[bool, bool, list[str]]:
     problems: list[str] = []
     metadata_ok = True
     try:
-        with av.open(str(output_path), mode="r") as vc:
+        if require_cuda_decode:
+            hwaccel = av.codec.hwaccel.HWAccel(
+                device_type="cuda",
+                allow_software_fallback=False,
+            )
+            output_container = av.open(str(output_path), mode="r", hwaccel=hwaccel)
+        else:
+            output_container = av.open(str(output_path), mode="r")
+        with output_container as vc:
             if expected_container_metadata:
                 out_meta_lower = {str(k).casefold(): str(v) for k, v in dict(vc.metadata).items()}
                 for key, value in expected_container_metadata.items():
@@ -891,7 +903,25 @@ def mux_video_with_replacements(
     video_reencoded = False
 
     try:
-        with av.open(str(source), mode="r") as ic:
+        if config.require_cuda_decode:
+            try:
+                hwaccel = av.codec.hwaccel.HWAccel(
+                    device_type="cuda",
+                    allow_software_fallback=False,
+                )
+                input_container = av.open(str(source), mode="r", hwaccel=hwaccel)
+            except Exception as exc:
+                return _result(
+                    FrameMuxStatus.UNAVAILABLE,
+                    error_code="cuda_decode_unavailable",
+                    error_message=(
+                        "CUDA video decode was required and software fallback is disabled "
+                        f"({type(exc).__name__})."
+                    ),
+                )
+        else:
+            input_container = av.open(str(source), mode="r")
+        with input_container as ic:
             video_streams = list(ic.streams.video)
             if not video_streams:
                 return _result(
@@ -1198,6 +1228,7 @@ def mux_video_with_replacements(
             expected_subtitle_codecs=expected_subtitle_codecs,
             expected_subtitle_hashes=[h.hexdigest() for h in subtitle_hashers],
             expected_container_metadata=container_meta,
+            require_cuda_decode=config.require_cuda_decode,
         )
         if not verified_ok:
             return _result(

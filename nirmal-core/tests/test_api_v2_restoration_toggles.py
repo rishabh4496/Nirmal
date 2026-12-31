@@ -463,6 +463,7 @@ def test_turbo_mosaic_only_default_path_uses_specialist_adapter(
                 rois=(SimpleNamespace(frame=0, x0=2, y0=2, x1=12, y1=12),),
             ),)),
             "source_path": source,
+            "device": "cpu",
             "frame_sink": lambda index, frame: written.append((index, frame)),
             "cancel_check": lambda: False,
         },
@@ -482,6 +483,48 @@ def test_turbo_mosaic_only_default_path_uses_specialist_adapter(
     assert len(observed["regions"]) == 1
     assert observed["regions"][0].regions[0].kind == "mosaic_ltx"
     assert len(written) == 1 and written[0][0] == 0
+
+
+def test_turbo_specialist_adapter_fails_closed_when_cuda_decode_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    source = tmp_path / "turbo-cuda-decode-required.mkv"
+    source.write_bytes(b"source identity fixture")
+    observed: dict[str, object] = {}
+
+    def fake_open(path, *, mode, hwaccel):
+        observed["path"] = path
+        observed["mode"] = mode
+        observed["hwaccel"] = hwaccel
+        raise RuntimeError("synthetic NVDEC unavailable")
+
+    fake_av = SimpleNamespace(
+        codec=SimpleNamespace(
+            hwaccel=SimpleNamespace(
+                HWAccel=lambda **kwargs: observed.update(kwargs) or object()
+            )
+        ),
+        open=fake_open,
+    )
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+
+    with pytest.raises(executor_module._ExecutionError) as caught:
+        executor_module._restore_with_optional_specialist_adapter(
+            lambda **_kwargs: pytest.fail("Turbo used the legacy CPU restore path"),
+            restore_kwargs={
+                "source_path": source,
+                "device": "cuda",
+                "frame_sink": lambda *_args: None,
+            },
+            specialist_kwargs={"performance_mode": "turbo_trt"},
+        )
+
+    assert caught.value.code == "cuda_decode_unavailable"
+    assert observed["device_type"] == "cuda"
+    assert observed["allow_software_fallback"] is False
 
 
 def test_turbo_executor_skips_ltx_license_and_legacy_worker_gates() -> None:

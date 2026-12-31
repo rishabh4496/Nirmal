@@ -4,6 +4,7 @@ import importlib
 import importlib.util
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -321,3 +322,75 @@ def test_multi_pattern_scanner_auto_selects_cuda_or_can_force_cpu() -> None:
     assert MultiPatternScanner(use_gpu=False).use_gpu is False
     assert MultiPatternScanner(use_gpu=True).use_gpu is gpu.gpu_scanner_available()
     assert MultiPatternScanner().use_gpu is gpu.gpu_scanner_available()
+
+
+def test_gpu_required_scanner_rejects_missing_cuda(monkeypatch) -> None:
+    gpu = _gpu_kernels()
+    monkeypatch.setattr(gpu, "gpu_scanner_available", lambda: False)
+
+    with pytest.raises(RuntimeError, match="GPU scanning was required"):
+        MultiPatternScanner(require_gpu=True)
+
+
+def test_gpu_required_scanner_does_not_fall_back_after_kernel_failure(monkeypatch) -> None:
+    gpu = _gpu_kernels()
+    from nirmal.scanner import multi_pattern as mp
+
+    monkeypatch.setattr(gpu, "gpu_scanner_available", lambda: True)
+
+    def fail_gpu_kernel(*_args, **_kwargs):
+        raise RuntimeError("synthetic CUDA kernel failure")
+
+    def fail_if_cpu_called(*_args, **_kwargs):
+        pytest.fail("strict Turbo scanner called the CPU mosaic detector")
+
+    class FaceRouter:
+        def detect_faces(self, _image, *, candidate_boxes=()):
+            return ()
+
+    monkeypatch.setattr(gpu, "detect_mosaic_blocks_gpu", fail_gpu_kernel)
+    monkeypatch.setattr(mp, "detect_mosaic_blocks", fail_if_cpu_called)
+    scanner = MultiPatternScanner(
+        face_router=FaceRouter(), use_gpu=True, require_gpu=True
+    )  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="CPU fallback is disabled"):
+        scanner.detect(0, _texture(96, 128, seed=88))
+
+
+def test_strict_gpu_local_refinement_does_not_fall_back(monkeypatch) -> None:
+    gpu = _gpu_kernels()
+    from nirmal.scanner import multi_pattern as mp
+
+    monkeypatch.setattr(
+        gpu,
+        "detect_mosaic_blocks_gpu",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("CUDA failed")),
+    )
+    monkeypatch.setattr(
+        mp,
+        "detect_mosaic_blocks",
+        lambda *_args, **_kwargs: pytest.fail("strict local refinement used CPU detection"),
+    )
+
+    with pytest.raises(RuntimeError, match="CPU fallback is disabled"):
+        mp._expand_box_to_local_mosaic_edges(
+            np.full((120, 120, 3), 128, dtype=np.uint8),
+            Box(30, 30, 90, 90),
+            use_gpu=True,
+            require_gpu=True,
+        )
+
+
+def test_strict_cuda_yunet_does_not_use_cpu_geometry_after_runtime_error() -> None:
+    router = object.__new__(YuNetFaceRouter)
+    router.require_cuda = True
+    router._input_name = "input"
+    router._session = SimpleNamespace(
+        run=lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("CUDA EP failed")),
+        get_outputs=lambda: (),
+    )
+    router._input_tensor = lambda _image: (np.zeros((1, 3, 640, 640), dtype=np.float32), 1.0, 1.0)  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="CPU geometry fallback is disabled"):
+        router.detect_faces(np.full((100, 100, 3), 120, dtype=np.uint8))
