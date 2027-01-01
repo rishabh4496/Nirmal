@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import gc
 import hashlib
 import importlib
+import io
 import json
 import math
 import os
@@ -21,20 +22,29 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import zlib
 from collections import deque
 from pathlib import Path, PureWindowsPath
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from nirmal.core.gpu_preflight import probe_gpu_preflight
 from nirmal.core.media_tools import resolve_media_tool
 from nirmal.core.models_v2 import ConvertSettings
 from nirmal.core.paths import resolve_temp_root
 
 from .model_hub import DEFAULT_MODELS_ROOT, MANIFEST_NAME, LocalModelManifest, LocalRuntime
+
+SUPPORTED_STILL_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+)
+DEFAULT_TEMPORAL_WINDOW_FRAMES = 9
+MAX_TEMPORAL_WINDOW_FRAMES = 17
+WS_PREVIEW_AUTH_TIMEOUT_SECONDS = 3.0
 
 
 class _PreviewFault(Exception):
@@ -310,6 +320,7 @@ def _metadata_result(
     can_direct_play, needs_transcode = _classify_media(path, codec, audio_codec)
     return {
         "path": str(path),
+        "media_kind": "video",
         "width": int(width),
         "height": int(height),
         "fps": float(fps),
@@ -326,6 +337,67 @@ def _metadata_result(
         "has_audio": audio_codec is not None,
         "pixel_format": pixel_format,
     }
+
+
+def is_still_image_path(path: str | Path) -> bool:
+    """Return True when ``path`` refers to a supported still-image extension."""
+    return Path(path).suffix.lower() in SUPPORTED_STILL_IMAGE_EXTENSIONS
+
+
+def _probe_still_image(path: Path) -> dict[str, Any]:
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise _PreviewFault(503, "media_runtime_unavailable", "Pillow is not installed in this runtime.") from exc
+    try:
+        with Image.open(path) as opened:
+            fmt = (opened.format or path.suffix.lstrip(".") or "image").lower()
+            mode = str(opened.mode or "rgb").lower()
+            oriented = ImageOps.exif_transpose(opened)
+            width, height = int(oriented.width), int(oriented.height)
+    except _PreviewFault:
+        raise
+    except Exception as exc:
+        raise _PreviewFault(400, "invalid_image", f"The file could not be probed as an image ({type(exc).__name__}).") from exc
+    if width <= 0 or height <= 0:
+        raise _PreviewFault(400, "invalid_image", "The still image has invalid dimensions.")
+    return {
+        "path": str(path),
+        "media_kind": "image",
+        "width": width,
+        "height": height,
+        "fps": 1.0,
+        "frame_count": 1,
+        "duration_seconds": 0.0,
+        "codec": fmt[:32],
+        "size_bytes": path.stat().st_size,
+        "frame_count_estimated": False,
+        "is_vfr": False,
+        "can_direct_play": True,
+        "needs_transcode": False,
+        "audio_codec": None,
+        "container": path.suffix.lstrip(".").lower() or None,
+        "has_audio": False,
+        "pixel_format": mode,
+    }
+
+
+def _decode_still_image_native(path: Path) -> Any:
+    """Decode a still image at exact native 1:1 resolution (uint8 RGB) without resizing."""
+    try:
+        import numpy as np
+        from PIL import Image, ImageOps
+    except ImportError as exc:
+        raise _PreviewFault(503, "media_runtime_unavailable", "Pillow and NumPy are required to decode still images.") from exc
+    try:
+        with Image.open(path) as opened:
+            oriented = ImageOps.exif_transpose(opened)
+            rgb = oriented.convert("RGB")
+            return np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8), dtype=np.uint8)
+    except _PreviewFault:
+        raise
+    except Exception as exc:
+        raise _PreviewFault(400, "media_decode_failed", f"The still image could not be decoded ({type(exc).__name__}).") from exc
 
 
 def _metadata_from_ffprobe(path: Path) -> dict[str, Any] | None:
@@ -427,11 +499,15 @@ def _metadata_from_pyav(path: Path) -> dict[str, Any]:
 
 
 def _media_metadata(path: Path) -> dict[str, Any]:
+    if is_still_image_path(path):
+        return _probe_still_image(path)
     result = _metadata_from_ffprobe(path)
     return result if result is not None else _metadata_from_pyav(path)
 
 
 def _quick_media_metadata(path: Path) -> dict[str, Any]:
+    if is_still_image_path(path):
+        return _probe_still_image(path)
     try:
         return _metadata_from_pyav(path)
     except _PreviewFault:
@@ -630,14 +706,25 @@ def _cached_decode(
 
     started = time.perf_counter()
     _CANCELLATIONS.check(request_id)
-    if frame_index is not None:
-        target, context_frames, selected_index, selected_time = _decode_by_index(path, frame_index, request_id)
+    if is_still_image_path(path):
+        if frame_index is not None and frame_index > 0:
+            raise _PreviewFault(400, "frame_out_of_range", "Still images only contain frame_index 0.")
+        if timestamp_seconds is not None and timestamp_seconds > 0.0:
+            raise _PreviewFault(400, "frame_out_of_range", "Still images only contain timestamp_seconds 0.")
+        native = _decode_still_image_native(path)
+        _CANCELLATIONS.check(request_id)
+        original = _fit_edge(native, edge, av, np)
+        context = [original.copy(), original.copy(), original.copy()]
+        selected_index, selected_time = 0, 0.0
     else:
-        assert timestamp_seconds is not None
-        target, context_frames, selected_index, selected_time = _decode_by_timestamp(path, timestamp_seconds, request_id)
-    _CANCELLATIONS.check(request_id)
-    original = _fit_edge(_rgb_array(target, av, np), edge, av, np)
-    context = [_fit_edge(_rgb_array(frame, av, np), edge, av, np) for frame in context_frames]
+        if frame_index is not None:
+            target, context_frames, selected_index, selected_time = _decode_by_index(path, frame_index, request_id)
+        else:
+            assert timestamp_seconds is not None
+            target, context_frames, selected_index, selected_time = _decode_by_timestamp(path, timestamp_seconds, request_id)
+        _CANCELLATIONS.check(request_id)
+        original = _fit_edge(_rgb_array(target, av, np), edge, av, np)
+        context = [_fit_edge(_rgb_array(frame, av, np), edge, av, np) for frame in context_frames]
     size = original.nbytes + sum(item.nbytes for item in context)
     if cache_key is not None:
         _DECODED_FRAME_CACHE.put(cache_key, (original.copy(), [item.copy() for item in context], selected_index, selected_time), size)
@@ -663,20 +750,23 @@ def _safe_render_error(exc: Exception) -> str:
     return f"Preview render failed ({type(exc).__name__})."
 
 
-def _png_data_url(pixels: Any) -> str:
+def _png_bytes(pixels: Any) -> bytes:
     height, width = pixels.shape[:2]
     raw = b"".join(b"\x00" + pixels[row].tobytes() for row in range(height))
 
     def chunk(kind: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
 
-    payload = (
+    return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
         + chunk(b"IDAT", zlib.compress(raw, level=3))
         + chunk(b"IEND", b"")
     )
-    return "data:image/png;base64," + base64.b64encode(payload).decode("ascii")
+
+
+def _png_data_url(pixels: Any) -> str:
+    return "data:image/png;base64," + base64.b64encode(_png_bytes(pixels)).decode("ascii")
 
 
 def _root_candidates(variable_names: tuple[str, ...], default: Path) -> list[Path]:
@@ -843,8 +933,10 @@ def _demosaic_ltx(
     strength: float = 1.05,
     cancel_event: threading.Event | None = None,
 ) -> Any:
-    if len(frames) != 3:
-        raise RuntimeError("kiyo-ltx-v1.2 preview requires a three-frame context window.")
+    if len(frames) < 3 or len(frames) > MAX_TEMPORAL_WINDOW_FRAMES:
+        raise RuntimeError(
+            f"kiyo-ltx-v1.2 preview requires a 3-to-{MAX_TEMPORAL_WINDOW_FRAMES}-frame temporal context window."
+        )
     try:
         import numpy as np
     except ImportError as exc:
@@ -875,9 +967,9 @@ def _demosaic_ltx(
             cancel_event=cancel_event,
         )
         restored = np.frombuffer(result.data, dtype=np.uint8).reshape(result.shape)
-        if restored.ndim != 4 or restored.shape[0] != 3:
+        if restored.ndim != 4 or restored.shape[0] != len(arrays):
             raise RuntimeError("kiyo-ltx-v1.2 returned an unexpected preview context shape.")
-        return restored[1].copy()
+        return restored[len(arrays) // 2].copy()
     detail = failures[0] if failures else "No local LTX worker runtime or verified weights are available."
     raise RuntimeError(detail)
 
@@ -2107,8 +2199,918 @@ def _issue_media_ticket(path: Path, retry: bool = False) -> _MediaTicket:
     return _MEDIA_TICKETS.issue(path, metadata, retry=retry)
 
 
-def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRouter:
+# ---------------------------------------------------------------------------
+# Stage 2 (Pillar C): Two-Tier Progressive Temporal Instant Frame Engine (v2)
+# ---------------------------------------------------------------------------
+
+
+class _InstantFrameCancelled(Exception):
+    """Internal control-flow signal when a newer request_seq supersedes an active job."""
+
+    def __init__(self, tier: Literal[1, 2] | None = None) -> None:
+        super().__init__("instant frame request cancelled")
+        self.tier = tier
+
+
+class _ManualBrushStrokeBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    stroke_id: str = Field(min_length=1, max_length=128)
+    frame_index: int = Field(ge=0)
+    start_frame: int | None = Field(default=None, ge=0)
+    end_frame: int | None = Field(default=None, ge=0)
+    propagate_mode: Literal["none", "bbox_track", "optical_flow"] = "none"
+    points: list[tuple[float, float]] = Field(min_length=1)
+    radius_px: float = Field(gt=0.0)
+    erase: bool = False
+
+    @model_validator(mode="after")
+    def validate_points(self) -> _ManualBrushStrokeBody:
+        for nx, ny in self.points:
+            if not (0.0 <= float(nx) <= 1.0 and 0.0 <= float(ny) <= 1.0):
+                raise ValueError("manual brush stroke point coordinates must be in [0, 1].")
+        if self.start_frame is not None and self.end_frame is not None and self.end_frame < self.start_frame:
+            raise ValueError("end_frame must be >= start_frame.")
+        return self
+
+
+class _FaceIdentityBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    face_enhancement_enabled: bool
+    face_backend: Literal["auto", "codeformer", "gfpgan"] = "auto"
+    face_identity_lock_enabled: bool = False
+    allow_non_commercial_identity_models: bool = False
+    reference_face_path: str | None = None
+    reference_frame_index: int | None = Field(default=None, ge=0)
+    fidelity: float = Field(default=0.7, ge=0.0, le=1.0)
+
+
+class _LoraModuleBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    module_id: str | None = None
+    path: str = Field(min_length=1, max_length=4096)
+    strength: float = Field(ge=0.0, le=2.0)
+    enabled: bool = True
+
+
+class _InstantFrameWsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    type: Literal["preview.request"]
+    request_seq: int = Field(ge=1)
+    path: str = Field(min_length=1, max_length=32768)
+    media_kind: Literal["video", "image"]
+    frame_index: int | None = Field(default=None, ge=0)
+    timestamp_seconds: float | None = Field(default=None, ge=0.0)
+    render_mode: str = Field(min_length=1, max_length=64)
+    coverage_mode: Literal["auto_spans", "manual_brush", "full_frame"]
+    tiers: list[Literal[1, 2]] = Field(default_factory=lambda: [1, 2], min_length=1, max_length=2)
+    temporal_window_frames: int = Field(
+        default=DEFAULT_TEMPORAL_WINDOW_FRAMES,
+        ge=1,
+        le=MAX_TEMPORAL_WINDOW_FRAMES,
+    )
+    roi_box: list[float] | None = None
+    manual_strokes: list[_ManualBrushStrokeBody] = Field(default_factory=list)
+    restoration_model_id: str = "kiyo-v4"
+    restoration_strength: float = Field(default=1.05, ge=0.2, le=1.5)
+    blur_backend: str = "auto"
+    face_identity: _FaceIdentityBody | None = None
+    lora_modules: list[_LoraModuleBody] = Field(default_factory=list)
+    upscale_model_id: str | None = None
+    scale_factor: float | None = None
+    non_commercial_accepted: bool = False
+
+    @model_validator(mode="after")
+    def validate_ws_request(self) -> _InstantFrameWsRequest:
+        if self.roi_box is not None:
+            if len(self.roi_box) != 4 or any(not (0.0 <= float(v) <= 1.0) for v in self.roi_box):
+                raise ValueError("roi_box must be four normalized coordinates in [0, 1].")
+        deduped_tiers: list[Literal[1, 2]] = []
+        for tier in self.tiers:
+            if tier not in deduped_tiers:
+                deduped_tiers.append(tier)
+        self.tiers = deduped_tiers
+        if self.media_kind == "video" and self.frame_index is None and self.timestamp_seconds is None:
+            self.frame_index = 0
+        return self
+
+
+def encode_instant_frame_packet(header: dict[str, Any], image_bytes: bytes = b"") -> bytes:
+    """Encode a binary Instant Frame v2 packet: [uint32_be json_len][utf8 header][image_bytes]."""
+    header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return struct.pack(">I", len(header_bytes)) + header_bytes + image_bytes
+
+
+def decode_instant_frame_packet(packet: bytes) -> tuple[dict[str, Any], bytes]:
+    """Decode a binary Instant Frame v2 packet into ``(header_dict, image_bytes)``."""
+    if len(packet) < 4:
+        raise ValueError("Instant Frame binary packet is shorter than the 4-byte length prefix.")
+    (header_len,) = struct.unpack(">I", packet[:4])
+    if header_len == 0 or 4 + header_len > len(packet):
+        raise ValueError("Instant Frame binary packet header length is out of bounds.")
+    header = json.loads(packet[4 : 4 + header_len].decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError("Instant Frame binary packet header must be a JSON object.")
+    return header, packet[4 + header_len :]
+
+
+def _encode_instant_frame_image(
+    pixels: Any,
+    *,
+    prefer_webp: bool = True,
+    lossless: bool = False,
+) -> tuple[bytes, Literal["image/webp", "image/png"]]:
+    """Encode an RGB uint8 frame to WebP (Q96 / lossless) via Pillow, with PNG fallback."""
+    if prefer_webp:
+        try:
+            from PIL import Image, features
+
+            if features.check("webp"):
+                buf = io.BytesIO()
+                img = Image.fromarray(pixels, mode="RGB")
+                if lossless:
+                    img.save(buf, format="WEBP", lossless=True, quality=96, method=2)
+                else:
+                    img.save(buf, format="WEBP", quality=96, method=1)
+                return buf.getvalue(), "image/webp"
+        except Exception:
+            pass
+    try:
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.fromarray(pixels, mode="RGB").save(buf, format="PNG", compress_level=3)
+        return buf.getvalue(), "image/png"
+    except Exception:
+        return _png_bytes(pixels), "image/png"
+
+
+class _NativeTemporalRingBuffer:
+    """Bounded 9-to-17-frame native-resolution (1:1 RGB uint8) ring buffer around the playhead.
+
+    Never pre-downscales or JPEG-recompresses frames prior to mosaic/blur inference.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_frames: int = MAX_TEMPORAL_WINDOW_FRAMES,
+        max_bytes: int = 512 * 1024 * 1024,
+    ) -> None:
+        self.max_frames = max(1, min(MAX_TEMPORAL_WINDOW_FRAMES, int(max_frames)))
+        self.max_bytes = max(16 * 1024 * 1024, int(max_bytes))
+        self._lock = threading.RLock()
+        self._fingerprint: tuple[str, int, int] | None = None
+        self._frames: OrderedDict[int, Any] = OrderedDict()
+        self._timestamps: dict[int, float | None] = {}
+        self._total_bytes = 0
+        self.decode_calls = 0
+
+    def clear(self) -> int:
+        with self._lock:
+            count = len(self._frames)
+            self._frames.clear()
+            self._timestamps.clear()
+            self._total_bytes = 0
+            self._fingerprint = None
+            return count
+
+    def cached_indices(self, fingerprint: tuple[str, int, int] | None = None) -> list[int]:
+        with self._lock:
+            if fingerprint is not None and self._fingerprint != fingerprint:
+                return []
+            return sorted(self._frames.keys())
+
+    def _ensure_source(self, fingerprint: tuple[str, int, int]) -> None:
+        if self._fingerprint != fingerprint:
+            self._frames.clear()
+            self._timestamps.clear()
+            self._total_bytes = 0
+            self._fingerprint = fingerprint
+
+    def get(self, fingerprint: tuple[str, int, int], frame_index: int) -> tuple[Any, float | None] | None:
+        with self._lock:
+            if self._fingerprint != fingerprint:
+                return None
+            frame = self._frames.get(frame_index)
+            if frame is None:
+                return None
+            self._frames.move_to_end(frame_index)
+            return frame, self._timestamps.get(frame_index)
+
+    def put(
+        self,
+        fingerprint: tuple[str, int, int],
+        frame_index: int,
+        pixels: Any,
+        timestamp: float | None = None,
+        *,
+        anchor_index: int | None = None,
+    ) -> None:
+        nbytes = int(getattr(pixels, "nbytes", 0))
+        if nbytes <= 0 or nbytes > self.max_bytes:
+            return
+        with self._lock:
+            self._ensure_source(fingerprint)
+            old = self._frames.pop(frame_index, None)
+            if old is not None:
+                self._total_bytes -= int(getattr(old, "nbytes", 0))
+            self._frames[frame_index] = pixels
+            self._timestamps[frame_index] = timestamp
+            self._total_bytes += nbytes
+            while len(self._frames) > self.max_frames or self._total_bytes > self.max_bytes:
+                if anchor_index is not None and len(self._frames) > 1:
+                    evict_idx = max(
+                        (idx for idx in self._frames if idx != frame_index),
+                        key=lambda idx: abs(idx - anchor_index),
+                    )
+                    removed = self._frames.pop(evict_idx)
+                    self._timestamps.pop(evict_idx, None)
+                else:
+                    evict_idx, removed = self._frames.popitem(last=False)
+                    self._timestamps.pop(evict_idx, None)
+                self._total_bytes -= int(getattr(removed, "nbytes", 0))
+
+    def decode_window(
+        self,
+        path: Path,
+        *,
+        media_kind: Literal["video", "image"],
+        frame_index: int | None,
+        timestamp_seconds: float | None,
+        temporal_window_frames: int,
+        cancel_check: Callable[[], None],
+    ) -> tuple[Any, list[Any], int, int, float | None, list[int], bool]:
+        """Return ``(center_rgb, window_rgb_list, center_pos, frame_index, timestamp, indices, cache_hit)``."""
+        cancel_check()
+        try:
+            import numpy as np
+        except ImportError as exc:
+            raise _PreviewFault(503, "media_runtime_unavailable", "NumPy is not installed in this runtime.") from exc
+
+        fingerprint = _source_fingerprint(path)
+        window_size = max(1, min(self.max_frames, int(temporal_window_frames)))
+
+        if media_kind == "image" or is_still_image_path(path):
+            if frame_index is not None and frame_index > 0:
+                raise _PreviewFault(400, "frame_out_of_range", "Still images only contain frame_index 0.")
+            cached = self.get(fingerprint, 0)
+            if cached is not None:
+                native, _ts = cached
+                return native.copy(), [native.copy()], 0, 0, 0.0, [0], True
+            cancel_check()
+            native = _decode_still_image_native(path)
+            with self._lock:
+                self.decode_calls += 1
+            self.put(fingerprint, 0, native, 0.0, anchor_index=0)
+            return native.copy(), [native.copy()], 0, 0, 0.0, [0], False
+
+        metadata = _MEDIA_TICKETS.metadata_for(path)
+        frame_count = max(1, int(metadata["frame_count"]))
+        fps = float(metadata["fps"])
+        duration = float(metadata["duration_seconds"])
+
+        if frame_index is not None:
+            if frame_index < 0 or frame_index >= frame_count:
+                raise _PreviewFault(400, "frame_out_of_range", "frame_index is outside the video frame range.")
+            center_index = frame_index
+        else:
+            ts = float(timestamp_seconds or 0.0)
+            if ts < 0.0 or (duration > 0.0 and ts > duration + (0.5 / max(1.0, fps))):
+                raise _PreviewFault(400, "frame_out_of_range", "timestamp_seconds is outside the video duration.")
+            center_index = min(frame_count - 1, max(0, int(round(ts * fps))))
+
+        eff_window = min(window_size, frame_count)
+        half_before = (eff_window - 1) // 2
+        half_after = eff_window - 1 - half_before
+        start_idx = max(0, center_index - half_before)
+        end_idx = min(frame_count - 1, center_index + half_after)
+        if end_idx - start_idx + 1 < eff_window:
+            if start_idx == 0:
+                end_idx = min(frame_count - 1, eff_window - 1)
+            elif end_idx == frame_count - 1:
+                start_idx = max(0, frame_count - eff_window)
+        desired_indices = list(range(start_idx, end_idx + 1))
+
+        missing: list[int] = []
+        for idx in desired_indices:
+            if self.get(fingerprint, idx) is None:
+                missing.append(idx)
+
+        if not missing:
+            frames_out: list[Any] = []
+            center_ts: float | None = None
+            for idx in desired_indices:
+                entry = self.get(fingerprint, idx)
+                assert entry is not None
+                frames_out.append(entry[0].copy())
+                if idx == center_index:
+                    center_ts = entry[1]
+            center_pos = desired_indices.index(center_index)
+            return frames_out[center_pos], frames_out, center_pos, center_index, center_ts, desired_indices, True
+
+        # Decode missing native 1:1 frames sequentially around the window.
+        av = _require_av()
+        with self._lock:
+            self.decode_calls += 1
+        min_missing = min(missing)
+        seek_start = max(0, min(start_idx, min_missing))
+        decoded_map: dict[int, tuple[Any, float | None]] = {}
+        try:
+            with av.open(str(path), mode="r") as container:
+                stream = next(iter(container.streams.video), None)
+                if stream is None:
+                    raise _PreviewFault(400, "invalid_video", "The file does not contain a video stream.")
+                stream_fps = _rate(stream) or fps
+                if seek_start > 0 and stream.time_base is not None:
+                    seek_ts = seek_start / stream_fps
+                    offset = int(stream.start_time or 0) + round(seek_ts / float(stream.time_base))
+                    try:
+                        container.seek(max(0, offset), stream=stream, backward=True, any_frame=False)
+                    except Exception:
+                        pass
+                fallback_counter = 0
+                for av_frame in container.decode(stream):
+                    cancel_check()
+                    sec = _frame_seconds(av_frame, stream)
+                    if sec is not None:
+                        idx = max(0, min(frame_count - 1, int(round(sec * stream_fps))))
+                    else:
+                        idx = min(frame_count - 1, fallback_counter)
+                    fallback_counter += 1
+                    if idx < start_idx:
+                        continue
+                    if idx > end_idx:
+                        if center_index in decoded_map or self.get(fingerprint, center_index) is not None:
+                            break
+                        if idx > end_idx + 2:
+                            break
+                    if start_idx <= idx <= end_idx and idx not in decoded_map:
+                        rgb = _rgb_array(av_frame, av, np)
+                        decoded_map[idx] = (rgb, sec)
+                        self.put(fingerprint, idx, rgb, sec, anchor_index=center_index)
+                    if len(decoded_map) >= len(missing) and all(
+                        (i in decoded_map or self.get(fingerprint, i) is not None) for i in desired_indices
+                    ):
+                        break
+        except (_PreviewFault, _InstantFrameCancelled):
+            raise
+        except Exception as exc:
+            raise _PreviewFault(
+                400,
+                "media_decode_failed",
+                f"Failed to decode native temporal window ({type(exc).__name__}).",
+            ) from exc
+
+        # Assemble exact ordered window; if a VFR timestamp skipped an index, use nearest available neighbor.
+        assembled: dict[int, tuple[Any, float | None]] = {}
+        for idx in desired_indices:
+            if idx in decoded_map:
+                assembled[idx] = decoded_map[idx]
+            else:
+                cached_entry = self.get(fingerprint, idx)
+                if cached_entry is not None:
+                    assembled[idx] = cached_entry
+        if not assembled:
+            raise _PreviewFault(400, "frame_out_of_range", "No frames could be decoded in the requested window.")
+
+        available_sorted = sorted(assembled.keys())
+        window_frames: list[Any] = []
+        center_ts = None
+        for idx in desired_indices:
+            if idx in assembled:
+                rgb, sec = assembled[idx]
+            else:
+                nearest = min(available_sorted, key=lambda avail: abs(avail - idx))
+                rgb, sec = assembled[nearest]
+            window_frames.append(rgb.copy())
+            if idx == center_index:
+                center_ts = sec if sec is not None else (center_index / fps)
+        center_pos = desired_indices.index(center_index)
+        return window_frames[center_pos], window_frames, center_pos, center_index, center_ts, desired_indices, False
+
+
+class _WarmPreviewSession:
+    """Persistent warm VRAM preview state shared across Instant Frame WebSocket requests."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.ring_buffer = _NativeTemporalRingBuffer(max_frames=MAX_TEMPORAL_WINDOW_FRAMES)
+        self._gpu_preflight: dict[str, Any] | None = None
+
+    def gpu_preflight(self, *, refresh: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if self._gpu_preflight is None or refresh:
+                try:
+                    self._gpu_preflight = dict(probe_gpu_preflight())
+                except Exception:
+                    self._gpu_preflight = {
+                        "active_rung": "RUNG_4_DIAGNOSTIC_CPU",
+                        "cuda_available": False,
+                    }
+            return dict(self._gpu_preflight)
+
+    def gpu_rung(self) -> str:
+        return str(self.gpu_preflight().get("active_rung") or "RUNG_4_DIAGNOSTIC_CPU")
+
+    def cuda_available(self) -> bool:
+        return bool(self.gpu_preflight().get("cuda_available", False))
+
+    def unload(self) -> int:
+        with self._lock:
+            cleared = self.ring_buffer.clear()
+            self._gpu_preflight = None
+            return cleared
+
+
+_WARM_SESSION = _WarmPreviewSession()
+
+
+class _WsPreviewSessionState:
+    """Per-connection monotonic request_seq tracker and atomic cancellation registry."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._latest_seq = 0
+        self._active_events: dict[int, threading.Event] = {}
+
+    @property
+    def latest_seq(self) -> int:
+        with self._lock:
+            return self._latest_seq
+
+    def register_request(self, request_seq: int) -> threading.Event | None:
+        """Register ``request_seq`` and atomically cancel all older active jobs.
+
+        Returns ``None`` if ``request_seq`` is already stale (``<= latest_seq``).
+        """
+        with self._lock:
+            if request_seq <= self._latest_seq:
+                return None
+            self._latest_seq = request_seq
+            for old_seq, old_event in list(self._active_events.items()):
+                if old_seq < request_seq:
+                    old_event.set()
+            event = threading.Event()
+            self._active_events[request_seq] = event
+            return event
+
+    def cancel_seq(self, request_seq: int) -> bool:
+        with self._lock:
+            cancelled = False
+            for seq, event in list(self._active_events.items()):
+                if seq <= request_seq:
+                    event.set()
+                    cancelled = True
+            return cancelled
+
+    def is_cancelled(self, request_seq: int, event: threading.Event) -> bool:
+        if event.is_set():
+            return True
+        with self._lock:
+            return request_seq < self._latest_seq
+
+    def finish_request(self, request_seq: int, event: threading.Event) -> None:
+        with self._lock:
+            if self._active_events.get(request_seq) is event:
+                self._active_events.pop(request_seq, None)
+
+    def cancel_all(self) -> None:
+        with self._lock:
+            for event in self._active_events.values():
+                event.set()
+            self._active_events.clear()
+
+
+def _resolve_ws_coverage(
+    frame: Any,
+    request: _InstantFrameWsRequest,
+    selected_index: int,
+) -> tuple[list[tuple[int, int, int, int]], Any | None]:
+    """Resolve active pixel ROI boxes and optional brush mask for ``coverage_mode``."""
+    import numpy as np
+
+    h, w = int(frame.shape[0]), int(frame.shape[1])
+    if request.coverage_mode == "full_frame":
+        return [(0, 0, w, h)], None
+
+    if request.coverage_mode == "manual_brush":
+        if request.manual_strokes:
+            from nirmal.scanner.grouping import rasterize_brush_strokes_mask
+
+            stroke_dicts = [stroke.model_dump(mode="python") for stroke in request.manual_strokes]
+            mask = rasterize_brush_strokes_mask(stroke_dicts, w, h, frame_index=selected_index)
+            if not bool(np.any(mask)):
+                # Allow single-frame brush strokes drawn on a still/scrub frame to apply cleanly.
+                mask = rasterize_brush_strokes_mask(stroke_dicts, w, h, frame_index=None)
+            ys, xs = np.nonzero(mask)
+            if ys.size > 0:
+                box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+                return [box], mask
+        if request.roi_box is not None:
+            return [_roi_box_to_pixels(request.roi_box, w, h)], None
+        return [], None
+
+    # coverage_mode == "auto_spans"
+    if request.roi_box is not None:
+        return [_roi_box_to_pixels(request.roi_box, w, h)], None
+    if request.render_mode == "deblur":
+        return _detect_preview_blur_boxes(frame, roi_box=None), None
+    boxes = _detect_preview_demosaic_boxes(frame, roi_box=None)
+    if not boxes and request.render_mode in {"multi", "demosaic", "demosaic_and_upscale"}:
+        boxes = _detect_preview_blur_boxes(frame, roi_box=None)
+    return boxes, None
+
+
+def _composite_ws_roi_with_feather(
+    source_rgb: Any,
+    restored_crop: Any,
+    crop_rect: Any,
+    active_boxes: list[tuple[int, int, int, int]],
+    *,
+    brush_mask: Any | None = None,
+    use_cuda: bool = False,
+) -> Any:
+    """Blend ``restored_crop`` into ``source_rgb`` via 2D raised-cosine feathering from ``restore/roi.py``."""
+    import numpy as np
+    from nirmal.restore.roi import (
+        _polygon_feather_alpha,
+        build_feather_mask,
+        composite_crop_into_frame,
+    )
+    from nirmal.restore.types import CropRect
+
+    h, w = int(source_rgb.shape[0]), int(source_rgb.shape[1])
+    crop_rects = tuple(CropRect(x0, y0, x1, y1) for (x0, y0, x1, y1) in active_boxes)
+    if brush_mask is not None:
+        local_brush = brush_mask[crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1]
+        brush_alpha = _polygon_feather_alpha(np, local_brush, feather_px=12)[..., None]
+        rect_alpha = build_feather_mask(
+            crop_rect,
+            crop_rects,
+            frame_width=w,
+            frame_height=h,
+            feather_px=16,
+            mode="raised_cosine",
+        )
+        alpha = np.minimum(brush_alpha, rect_alpha).astype(np.float32)
+        return composite_crop_into_frame(source_rgb, restored_crop, crop_rect, alpha)
+
+    if use_cuda:
+        try:
+            import torch
+            from nirmal.restore.roi import build_feather_mask_torch, composite_crop_into_frame_torch
+
+            if torch.cuda.is_available():
+                src_t = (
+                    torch.from_numpy(np.ascontiguousarray(source_rgb))
+                    .to(device="cuda", dtype=torch.float32)
+                    .permute(2, 0, 1)
+                    .unsqueeze(0)
+                    / 255.0
+                )
+                crop_t = (
+                    torch.from_numpy(np.ascontiguousarray(restored_crop))
+                    .to(device="cuda", dtype=torch.float32)
+                    .permute(2, 0, 1)
+                    .unsqueeze(0)
+                    / 255.0
+                )
+                alpha_t = build_feather_mask_torch(
+                    crop_rect,
+                    crop_rects,
+                    frame_width=w,
+                    frame_height=h,
+                    feather_px=16,
+                    mode="raised_cosine",
+                    device=src_t.device,
+                    dtype=src_t.dtype,
+                )
+                blended_t = composite_crop_into_frame_torch(src_t, crop_t, crop_rect, alpha_t)
+                blended_np = (
+                    (blended_t.squeeze(0).permute(1, 2, 0).clamp(0.0, 1.0) * 255.0)
+                    .round()
+                    .to(dtype=torch.uint8)
+                    .cpu()
+                    .numpy()
+                )
+                return np.ascontiguousarray(blended_np, dtype=np.uint8)
+        except Exception:
+            pass
+
+    alpha = build_feather_mask(
+        crop_rect,
+        crop_rects,
+        frame_width=w,
+        frame_height=h,
+        feather_px=16,
+        mode="raised_cosine",
+    )
+    return composite_crop_into_frame(source_rgb, restored_crop, crop_rect, alpha)
+
+
+def _select_centered_triplet(window_frames: list[Any], center_pos: int) -> list[Any]:
+    if not window_frames:
+        raise RuntimeError("Empty temporal window.")
+    prev_f = window_frames[max(0, center_pos - 1)]
+    curr_f = window_frames[center_pos]
+    next_f = window_frames[min(len(window_frames) - 1, center_pos + 1)]
+    return [prev_f, curr_f, next_f]
+
+
+def _run_native_ws_specialist_pass(
+    *,
+    tier: Literal[1, 2],
+    center_frame: Any,
+    window_frames: list[Any],
+    center_pos: int,
+    selected_index: int,
+    request: _InstantFrameWsRequest,
+    manifest_path: str | Path | None,
+    cancel_event: threading.Event,
+    cancel_check: Callable[[], None],
+    use_cuda: bool,
+) -> tuple[Any, int]:
+    """Execute Tier 1 (fast interactive) or Tier 2 (full spatio-temporal) at native 1:1 resolution."""
+    import numpy as np
+    from nirmal.restore.roi import compute_window_crop_rect
+    from nirmal.restore.types import CropRect
+
+    cancel_check()
+    temporal_used = 1 if tier == 1 else len(window_frames)
+    mode = request.render_mode.strip().lower()
+    if mode == "original":
+        return center_frame, temporal_used
+
+    needs_demosaic = mode in {"demosaic", "demosaic_and_upscale", "multi"}
+    needs_deblur = mode == "deblur" or (mode == "multi" and request.blur_backend != "off")
+    face_cfg = request.face_identity
+    needs_face = mode == "face" or bool(face_cfg and face_cfg.face_enhancement_enabled)
+    needs_upscale = mode in {"upscale", "demosaic_and_upscale"} or (
+        mode == "multi" and request.scale_factor is not None
+    )
+
+    if (
+        needs_demosaic
+        and tier == 2
+        and request.restoration_model_id == "kiyo-ltx-v1.2"
+        and not request.non_commercial_accepted
+        and not _persisted_non_commercial_acceptance(manifest_path)
+    ):
+        raise _PreviewFault(
+            409,
+            "non_commercial_acceptance_required",
+            "Accept the LTX non-commercial license before using kiyo-ltx-v1.2 preview.",
+        )
+
+    # Never pre-downscale native frames prior to coverage/mosaic/blur detection.
+    active_boxes, brush_mask = _resolve_ws_coverage(center_frame, request, selected_index)
+    cancel_check()
+    h, w = int(center_frame.shape[0]), int(center_frame.shape[1])
+    rendered = center_frame.copy()
+
+    def apply_crop_or_full(
+        frames_batch: list[Any],
+        restore_fn: Callable[[list[Any]], Any],
+        *,
+        align_multiple: int,
+    ) -> Any:
+        cancel_check()
+        if request.coverage_mode == "full_frame" or not active_boxes:
+            if request.coverage_mode != "full_frame" and not active_boxes:
+                return frames_batch[len(frames_batch) // 2].copy()
+            return restore_fn(frames_batch)
+        crop_rects = tuple(CropRect(x0, y0, x1, y1) for (x0, y0, x1, y1) in active_boxes)
+        crop_rect = compute_window_crop_rect(
+            [(crop_rects, ())],
+            w,
+            h,
+            margin_px=48,
+            align_multiple=align_multiple,
+        )
+        # Preserve native 1:1 crop pixels (never pre-downscaled prior to inference).
+        cropped_batch = [
+            np.ascontiguousarray(f[crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1], dtype=np.uint8)
+            for f in frames_batch
+        ]
+        cancel_check()
+        restored_crop = restore_fn(cropped_batch)
+        cancel_check()
+        return _composite_ws_roi_with_feather(
+            frames_batch[len(frames_batch) // 2],
+            restored_crop,
+            crop_rect,
+            active_boxes,
+            brush_mask=brush_mask,
+            use_cuda=use_cuda,
+        )
+
+    if needs_demosaic:
+        cancel_check()
+        if tier == 1:
+            # Tier 1 fast interactive pass uses fast single/3-frame specialist.
+            triplet = _select_centered_triplet(window_frames, center_pos)
+            temporal_used = 1 if len(window_frames) == 1 else min(3, len(window_frames))
+            with _CACHE.lock:
+                rendered = apply_crop_or_full(
+                    triplet,
+                    lambda batch: _demosaic(
+                        batch,
+                        root=_restoration_root(),
+                        strength=request.restoration_strength,
+                    ),
+                    align_multiple=8,
+                )
+        else:
+            # Tier 2 full spatio-temporal pass uses full 9..17 native window.
+            if request.restoration_model_id == "kiyo-ltx-v1.2" and len(window_frames) >= 3:
+                temporal_stack = window_frames
+                temporal_used = len(temporal_stack)
+                rendered = apply_crop_or_full(
+                    temporal_stack,
+                    lambda batch: _demosaic_ltx(
+                        batch,
+                        manifest_path=manifest_path,
+                        strength=request.restoration_strength,
+                        cancel_event=cancel_event,
+                    ),
+                    align_multiple=32,
+                )
+            else:
+                triplet = _select_centered_triplet(window_frames, center_pos)
+                temporal_used = len(window_frames)
+                with _CACHE.lock:
+                    rendered = apply_crop_or_full(
+                        triplet,
+                        lambda batch: _demosaic(
+                            batch,
+                            root=_restoration_root(),
+                            strength=request.restoration_strength,
+                        ),
+                        align_multiple=8,
+                    )
+
+    if needs_deblur and (mode == "deblur" or tier == 2 or not needs_demosaic):
+        cancel_check()
+        blur_backend = (
+            request.blur_backend
+            if request.blur_backend in {"auto", "restormer_defocus", "restormer_motion"}
+            else "auto"
+        )
+        if request.coverage_mode == "full_frame":
+            deblur_roi: list[float] | None = [0.0, 0.0, 1.0, 1.0]
+        elif active_boxes:
+            x0 = min(b[0] for b in active_boxes)
+            y0 = min(b[1] for b in active_boxes)
+            x1 = max(b[2] for b in active_boxes)
+            y1 = max(b[3] for b in active_boxes)
+            deblur_roi = [x0 / w, y0 / h, max(1.0 / w, (x1 - x0) / w), max(1.0 / h, (y1 - y0) / h)]
+        else:
+            deblur_roi = request.roi_box
+        with _CACHE.lock:
+            deblurred, _tag = _deblur_frame(
+                rendered,
+                backend=blur_backend,  # type: ignore[arg-type]
+                roi_box=deblur_roi,
+            )
+        if active_boxes and request.coverage_mode != "full_frame":
+            crop_rects = tuple(CropRect(x0, y0, x1, y1) for (x0, y0, x1, y1) in active_boxes)
+            crop_rect = compute_window_crop_rect([(crop_rects, ())], w, h, margin_px=32, align_multiple=8)
+            rendered = _composite_ws_roi_with_feather(
+                rendered,
+                deblurred[crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1],
+                crop_rect,
+                active_boxes,
+                brush_mask=brush_mask,
+                use_cuda=use_cuda,
+            )
+        else:
+            rendered = deblurred
+
+    if needs_face and (tier == 2 or mode == "face"):
+        cancel_check()
+        face_backend = face_cfg.face_backend if face_cfg is not None else "auto"
+        face_roi = None if request.coverage_mode == "full_frame" else request.roi_box
+        with _CACHE.lock:
+            rendered, _face_tag = _restore_faces_frame(
+                rendered,
+                backend=face_backend,  # type: ignore[arg-type]
+                roi_box=face_roi,
+            )
+
+    if needs_upscale and (tier == 2 or mode == "upscale"):
+        cancel_check()
+        try:
+            import torch
+        except ImportError as exc:
+            raise RuntimeError("PyTorch is not installed in this runtime.") from exc
+        av = _require_av()
+        with _CACHE.lock:
+            selected_upscale = _selected_upscale_model(request.upscale_model_id or "auto")
+            rendered = _upscale(rendered, selected_upscale, av, np, torch)
+            if request.scale_factor in {1.5, 2.0}:
+                rendered = _resize_lanczos(
+                    rendered,
+                    round(w * float(request.scale_factor)),
+                    round(h * float(request.scale_factor)),
+                    av,
+                    np,
+                )
+
+    cancel_check()
+    return rendered, temporal_used
+
+
+def _build_ws_header(
+    *,
+    packet_type: Literal["preview.frame", "preview.cancelled", "preview.error"],
+    request_seq: int,
+    tier: Literal[1, 2] | None,
+    frame_index: int,
+    width: int,
+    height: int,
+    mime_type: Literal["image/webp", "image/png", "application/octet-stream"],
+    elapsed_ms: float,
+    gpu_rung: str | None,
+    temporal_window_used: int,
+    cancelled: bool,
+    asset_url: str | None = None,
+    error: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    header: dict[str, Any] = {
+        "type": packet_type,
+        "request_seq": int(request_seq),
+        "tier": tier,
+        "frame_index": max(0, int(frame_index)),
+        "width": max(0, int(width)),
+        "height": max(0, int(height)),
+        "mime_type": mime_type,
+        "elapsed_ms": round(max(0.0, float(elapsed_ms)), 3),
+        "gpu_rung": gpu_rung,
+        "temporal_window_used": max(0, int(temporal_window_used)),
+        "cancelled": bool(cancelled),
+    }
+    if asset_url is not None:
+        header["asset_url"] = asset_url
+    if error is not None:
+        header["error"] = error
+    return header
+
+
+def _resolve_expected_ws_token(websocket: WebSocket, explicit_token: str | None) -> str | None:
+    if explicit_token:
+        return explicit_token
+    app = getattr(websocket, "app", None)
+    if app is not None:
+        for mw in getattr(app, "user_middleware", ()):
+            for attr in ("kwargs", "options"):
+                mapping = getattr(mw, attr, None)
+                if isinstance(mapping, dict) and isinstance(mapping.get("session_token"), str):
+                    return mapping["session_token"]
+        layer = getattr(app, "middleware_stack", None)
+        for _ in range(12):
+            if layer is None:
+                break
+            token_bytes = getattr(layer, "_token", None)
+            if isinstance(token_bytes, (bytes, bytearray)):
+                return token_bytes.decode("utf-8", errors="strict")
+            layer = getattr(layer, "app", None)
+    return None
+
+
+def _extract_ws_upgrade_token(websocket: WebSocket) -> str | None:
+    auth_header = websocket.headers.get("authorization")
+    if isinstance(auth_header, str) and auth_header.startswith("Bearer "):
+        return auth_header[7:]
+    nirmal_header = websocket.headers.get("x-nirmal-token")
+    if isinstance(nirmal_header, str) and nirmal_header:
+        return nirmal_header
+    query_token = websocket.query_params.get("token")
+    if isinstance(query_token, str) and query_token:
+        return query_token
+    return None
+
+
+def _token_matches(presented: str | None, expected: str | None) -> bool:
+    if not presented or not expected:
+        return False
+    try:
+        return secrets.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+
+
+def create_preview_router(
+    *,
+    manifest_path: str | Path | None = None,
+    session_token: str | None = None,
+) -> APIRouter:
+    root_router = APIRouter(tags=["preview"])
     router = APIRouter(prefix="/api/v1/preview", tags=["preview"])
+    v2_router = APIRouter(prefix="/api/v2/preview", tags=["preview"])
 
     @router.post("/probe")
     async def probe(body: _ProbeBody) -> Any:
@@ -2287,10 +3289,387 @@ def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRout
 
     @router.post("/unload")
     def unload() -> dict[str, Any]:
+        _WARM_SESSION.unload()
         count, cuda_cache_cleared = _CACHE.unload()
         return {"unloaded_models": count, "cuda_cache_cleared": cuda_cache_cleared}
 
-    return router
+    @v2_router.websocket("/ws")
+    async def instant_frame_ws(websocket: WebSocket) -> None:
+        await websocket.accept()
+        expected_token = _resolve_expected_ws_token(websocket, session_token)
+        if not expected_token:
+            await websocket.close(code=1008)
+            return
+
+        ws_session_id = str(uuid.uuid4())
+        upgrade_token = _extract_ws_upgrade_token(websocket)
+        if upgrade_token is not None:
+            if not _token_matches(upgrade_token, expected_token):
+                await websocket.close(code=1008)
+                return
+        else:
+            try:
+                auth_frame = await asyncio.wait_for(
+                    websocket.receive_json(),
+                    timeout=WS_PREVIEW_AUTH_TIMEOUT_SECONDS,
+                )
+            except (TimeoutError, KeyError, TypeError, ValueError, RuntimeError, WebSocketDisconnect):
+                await websocket.close(code=1008)
+                return
+            if (
+                not isinstance(auth_frame, dict)
+                or auth_frame.get("type") != "auth"
+                or auth_frame.get("protocol_version") not in (None, 2)
+                or not isinstance(auth_frame.get("token"), str)
+                or not _token_matches(auth_frame["token"], expected_token)
+            ):
+                await websocket.close(code=1008)
+                return
+            await websocket.send_json({"type": "auth.ok", "session_id": ws_session_id})
+
+        session = _WsPreviewSessionState()
+        send_lock = asyncio.Lock()
+        active_tasks: set[asyncio.Task[None]] = set()
+        closed = False
+
+        async def send_binary_safe(packet: bytes) -> bool:
+            if closed:
+                return False
+            async with send_lock:
+                if closed:
+                    return False
+                try:
+                    await websocket.send_bytes(packet)
+                    return True
+                except (RuntimeError, WebSocketDisconnect):
+                    return False
+
+        async def send_cancelled(
+            request_seq: int,
+            *,
+            tier: Literal[1, 2] | None,
+            frame_index: int,
+            elapsed_ms: float,
+            gpu_rung: str | None,
+        ) -> None:
+            header = _build_ws_header(
+                packet_type="preview.cancelled",
+                request_seq=request_seq,
+                tier=tier,
+                frame_index=frame_index,
+                width=0,
+                height=0,
+                mime_type="application/octet-stream",
+                elapsed_ms=elapsed_ms,
+                gpu_rung=gpu_rung,
+                temporal_window_used=0,
+                cancelled=True,
+            )
+            await send_binary_safe(encode_instant_frame_packet(header, b""))
+
+        async def send_error(
+            request_seq: int,
+            *,
+            tier: Literal[1, 2] | None,
+            frame_index: int,
+            elapsed_ms: float,
+            gpu_rung: str | None,
+            code: str,
+            message: str,
+            retryable: bool = False,
+            details: dict[str, Any] | None = None,
+        ) -> None:
+            header = _build_ws_header(
+                packet_type="preview.error",
+                request_seq=request_seq,
+                tier=tier,
+                frame_index=frame_index,
+                width=0,
+                height=0,
+                mime_type="application/octet-stream",
+                elapsed_ms=elapsed_ms,
+                gpu_rung=gpu_rung,
+                temporal_window_used=0,
+                cancelled=False,
+                error={
+                    "code": code,
+                    "message": message,
+                    "retryable": retryable,
+                    "details": details or {},
+                },
+            )
+            await send_binary_safe(encode_instant_frame_packet(header, b""))
+
+        async def run_request(req: _InstantFrameWsRequest, cancel_event: threading.Event) -> None:
+            started = time.perf_counter()
+            gpu_rung = _WARM_SESSION.gpu_rung()
+            use_cuda = _WARM_SESSION.cuda_available()
+            resolved_index = req.frame_index or 0
+            current_tier: Literal[1, 2] | None = None
+
+            def check_cancelled(tier_hint: Literal[1, 2] | None = None) -> None:
+                if session.is_cancelled(req.request_seq, cancel_event):
+                    raise _InstantFrameCancelled(tier_hint if tier_hint is not None else current_tier)
+
+            try:
+                check_cancelled(None)
+                path = _local_video_path(req.path)
+                effective_kind: Literal["video", "image"] = (
+                    "image" if (req.media_kind == "image" or is_still_image_path(path)) else "video"
+                )
+                want_tier1 = 1 in req.tiers
+                want_tier2 = 2 in req.tiers
+
+                if want_tier1:
+                    current_tier = 1
+                    t1_start = time.perf_counter()
+
+                    def compute_tier1() -> tuple[bytes, Literal["image/webp", "image/png"], int, int, int, int]:
+                        check_cancelled(1)
+                        t1_win = 1 if effective_kind == "image" else min(3, req.temporal_window_frames)
+                        center_rgb, win_frames, center_pos, sel_idx, _ts, _indices, _hit = (
+                            _WARM_SESSION.ring_buffer.decode_window(
+                                path,
+                                media_kind=effective_kind,
+                                frame_index=req.frame_index,
+                                timestamp_seconds=req.timestamp_seconds,
+                                temporal_window_frames=t1_win,
+                                cancel_check=lambda: check_cancelled(1),
+                            )
+                        )
+                        check_cancelled(1)
+                        out_rgb, temp_used = _run_native_ws_specialist_pass(
+                            tier=1,
+                            center_frame=center_rgb,
+                            window_frames=win_frames,
+                            center_pos=center_pos,
+                            selected_index=sel_idx,
+                            request=req,
+                            manifest_path=manifest_path,
+                            cancel_event=cancel_event,
+                            cancel_check=lambda: check_cancelled(1),
+                            use_cuda=use_cuda,
+                        )
+                        check_cancelled(1)
+                        img_bytes, mime = _encode_instant_frame_image(out_rgb, prefer_webp=True, lossless=False)
+                        check_cancelled(1)
+                        oh, ow = int(out_rgb.shape[0]), int(out_rgb.shape[1])
+                        return img_bytes, mime, sel_idx, ow, oh, temp_used
+
+                    img_bytes, mime, sel_idx, ow, oh, temp_used = await _run_preview(compute_tier1)
+                    resolved_index = sel_idx
+                    check_cancelled(1)
+                    t1_header = _build_ws_header(
+                        packet_type="preview.frame",
+                        request_seq=req.request_seq,
+                        tier=1,
+                        frame_index=sel_idx,
+                        width=ow,
+                        height=oh,
+                        mime_type=mime,
+                        elapsed_ms=(time.perf_counter() - t1_start) * 1000.0,
+                        gpu_rung=gpu_rung,
+                        temporal_window_used=temp_used,
+                        cancelled=False,
+                    )
+                    if not await send_binary_safe(encode_instant_frame_packet(t1_header, img_bytes)):
+                        return
+
+                if want_tier2:
+                    current_tier = 2
+                    t2_start = time.perf_counter()
+                    check_cancelled(2)
+
+                    def compute_tier2() -> tuple[bytes, Literal["image/webp", "image/png"], int, int, int, int]:
+                        check_cancelled(2)
+                        t2_win = 1 if effective_kind == "image" else req.temporal_window_frames
+                        center_rgb, win_frames, center_pos, sel_idx, _ts, _indices, _hit = (
+                            _WARM_SESSION.ring_buffer.decode_window(
+                                path,
+                                media_kind=effective_kind,
+                                frame_index=req.frame_index,
+                                timestamp_seconds=req.timestamp_seconds,
+                                temporal_window_frames=t2_win,
+                                cancel_check=lambda: check_cancelled(2),
+                            )
+                        )
+                        check_cancelled(2)
+                        out_rgb, temp_used = _run_native_ws_specialist_pass(
+                            tier=2,
+                            center_frame=center_rgb,
+                            window_frames=win_frames,
+                            center_pos=center_pos,
+                            selected_index=sel_idx,
+                            request=req,
+                            manifest_path=manifest_path,
+                            cancel_event=cancel_event,
+                            cancel_check=lambda: check_cancelled(2),
+                            use_cuda=use_cuda,
+                        )
+                        check_cancelled(2)
+                        img_bytes, mime = _encode_instant_frame_image(out_rgb, prefer_webp=True, lossless=True)
+                        check_cancelled(2)
+                        oh, ow = int(out_rgb.shape[0]), int(out_rgb.shape[1])
+                        return img_bytes, mime, sel_idx, ow, oh, temp_used
+
+                    img_bytes, mime, sel_idx, ow, oh, temp_used = await _run_preview(compute_tier2)
+                    resolved_index = sel_idx
+                    check_cancelled(2)
+                    t2_header = _build_ws_header(
+                        packet_type="preview.frame",
+                        request_seq=req.request_seq,
+                        tier=2,
+                        frame_index=sel_idx,
+                        width=ow,
+                        height=oh,
+                        mime_type=mime,
+                        elapsed_ms=(time.perf_counter() - t2_start) * 1000.0,
+                        gpu_rung=gpu_rung,
+                        temporal_window_used=temp_used,
+                        cancelled=False,
+                    )
+                    await send_binary_safe(encode_instant_frame_packet(t2_header, img_bytes))
+            except _InstantFrameCancelled as exc:
+                await send_cancelled(
+                    req.request_seq,
+                    tier=exc.tier,
+                    frame_index=resolved_index,
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    gpu_rung=gpu_rung,
+                )
+            except _PreviewFault as exc:
+                await send_error(
+                    req.request_seq,
+                    tier=current_tier,
+                    frame_index=resolved_index,
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    gpu_rung=gpu_rung,
+                    code=exc.code,
+                    message=exc.message,
+                    retryable=(exc.status == 503),
+                )
+            except Exception as exc:
+                msg = _safe_render_error(exc)
+                err_code = (
+                    "non_commercial_acceptance_required"
+                    if msg.startswith("non_commercial_acceptance_required:")
+                    else "model_weights_missing"
+                    if "weight" in msg.casefold()
+                    else "preview_failed"
+                )
+                await send_error(
+                    req.request_seq,
+                    tier=current_tier,
+                    frame_index=resolved_index,
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    gpu_rung=gpu_rung,
+                    code=err_code,
+                    message=msg,
+                    retryable=False,
+                )
+            finally:
+                session.finish_request(req.request_seq, cancel_event)
+
+        try:
+            while True:
+                try:
+                    incoming = await websocket.receive_json()
+                except WebSocketDisconnect:
+                    break
+                except (KeyError, TypeError, ValueError):
+                    await websocket.close(code=1008)
+                    break
+                except RuntimeError:
+                    break
+                if not isinstance(incoming, dict):
+                    await websocket.close(code=1008)
+                    break
+                msg_type = incoming.get("type")
+                if msg_type == "auth":
+                    if not _token_matches(
+                        incoming.get("token") if isinstance(incoming.get("token"), str) else None,
+                        expected_token,
+                    ):
+                        await websocket.close(code=1008)
+                        break
+                    await websocket.send_json({"type": "auth.ok", "session_id": ws_session_id})
+                    continue
+                if msg_type == "ping":
+                    await websocket.send_json({"type": "pong"})
+                    continue
+                if msg_type == "preview.cancel":
+                    raw_seq = incoming.get("request_seq")
+                    if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 1:
+                        session.cancel_seq(raw_seq)
+                    continue
+                if msg_type != "preview.request":
+                    await send_error(
+                        max(1, session.latest_seq),
+                        tier=None,
+                        frame_index=0,
+                        elapsed_ms=0.0,
+                        gpu_rung=_WARM_SESSION.gpu_rung(),
+                        code="unsupported_message",
+                        message="Unsupported preview WebSocket message type.",
+                        retryable=False,
+                    )
+                    continue
+                try:
+                    req = _InstantFrameWsRequest.model_validate(incoming)
+                except ValidationError as exc:
+                    raw_seq = incoming.get("request_seq")
+                    seq_val = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 1 else 1
+                    first_err = exc.errors()[0]["msg"] if exc.errors() else "Invalid preview.request payload."
+                    await send_error(
+                        seq_val,
+                        tier=None,
+                        frame_index=0,
+                        elapsed_ms=0.0,
+                        gpu_rung=_WARM_SESSION.gpu_rung(),
+                        code="validation_error",
+                        message=str(first_err).removeprefix("Value error, "),
+                        retryable=False,
+                    )
+                    continue
+
+                cancel_event = session.register_request(req.request_seq)
+                if cancel_event is None:
+                    await send_cancelled(
+                        req.request_seq,
+                        tier=None,
+                        frame_index=req.frame_index or 0,
+                        elapsed_ms=0.0,
+                        gpu_rung=_WARM_SESSION.gpu_rung(),
+                    )
+                    continue
+
+                task = asyncio.create_task(run_request(req, cancel_event))
+                active_tasks.add(task)
+                task.add_done_callback(active_tasks.discard)
+        finally:
+            closed = True
+            session.cancel_all()
+            pending = [t for t in active_tasks if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                await websocket.close()
+            except (RuntimeError, WebSocketDisconnect):
+                pass
+
+    root_router.include_router(router)
+    root_router.include_router(v2_router)
+    return root_router
 
 
-__all__ = ["create_preview_router"]
+__all__ = [
+    "DEFAULT_TEMPORAL_WINDOW_FRAMES",
+    "MAX_TEMPORAL_WINDOW_FRAMES",
+    "SUPPORTED_STILL_IMAGE_EXTENSIONS",
+    "create_preview_router",
+    "decode_instant_frame_packet",
+    "encode_instant_frame_packet",
+    "is_still_image_path",
+]

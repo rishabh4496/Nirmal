@@ -8,6 +8,13 @@
 import type { CoreConnection } from './coreClient'
 import type { ConvertSettings, QualityPreset, UpscaleFamily } from '../components/upscale/types'
 import type { Quantization, RescueMode, Sensitivity } from './studioProfiles'
+import type {
+  CoverageMode,
+  GpuAccelerationRung,
+  InstantFrameTier,
+  InstantFrameWsRequest,
+  InstantFrameWsResponseHeader,
+} from './telemetry_types'
 
 export type PreviewRenderMode =
   | 'original'
@@ -53,6 +60,37 @@ export const PREVIEW_FRAME_PATH = '/api/v1/preview/frame'
 export const PREVIEW_UNLOAD_PATH = '/api/v1/preview/unload'
 export const PREVIEW_MEDIA_TICKET_PATH = '/api/v1/preview/media-ticket'
 export const PREVIEW_CANCEL_PATH = '/api/v1/preview/cancel'
+export const PREVIEW_WS_PATH = '/api/v2/preview/ws'
+
+export const STILL_IMAGE_EXTENSIONS = [
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.bmp',
+  '.tif',
+  '.tiff',
+] as const
+
+const STILL_IMAGE_EXTENSION_SET = new Set<string>(STILL_IMAGE_EXTENSIONS)
+const GPU_RUNGS = new Set<GpuAccelerationRung>([
+  'RUNG_1_TENSORRT_RTX',
+  'RUNG_2_TORCH_COMPILE_OR_ORT_CUDA',
+  'RUNG_3_PYTORCH_CUDA_FP16',
+  'RUNG_4_DIAGNOSTIC_CPU',
+])
+const WS_MIME_TYPES = new Set<InstantFrameWsResponseHeader['mime_type']>([
+  'image/webp',
+  'image/png',
+  'application/octet-stream',
+])
+const WS_PACKET_TYPES = new Set<InstantFrameWsResponseHeader['type']>([
+  'preview.frame',
+  'preview.cancelled',
+  'preview.error',
+])
+
+export type PreviewMediaKind = 'video' | 'image'
 
 const TIMEOUT_MS = {
   probe: 15_000,
@@ -88,6 +126,7 @@ export interface PreviewVideoInfo {
   frameCount: number
   durationSeconds: number
   codec: string
+  mediaKind?: PreviewMediaKind
   sizeBytes?: number | null
   frameCountEstimated?: boolean
   isVfr?: boolean
@@ -95,6 +134,11 @@ export interface PreviewVideoInfo {
   needsTranscode?: boolean
   audioCodec?: string | null
   container?: string | null
+  pixelFormat?: string | null
+}
+
+export interface PreviewMediaInfo extends PreviewVideoInfo {
+  mediaKind: PreviewMediaKind
 }
 
 export interface PreviewDemosaicParams {
@@ -176,6 +220,16 @@ export interface PreviewRequestOptions {
   retry?: boolean
 }
 
+export function isStillImagePath(path: string): boolean {
+  const trimmed = path.trim()
+  if (!trimmed) return false
+  const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  const basename = slash >= 0 ? trimmed.slice(slash + 1) : trimmed
+  const dot = basename.lastIndexOf('.')
+  if (dot <= 0) return false
+  return STILL_IMAGE_EXTENSION_SET.has(basename.slice(dot).toLowerCase())
+}
+
 export async function probeVideoPreview(
   connection: CoreConnection,
   path: string,
@@ -193,6 +247,23 @@ export async function probeVideoPreview(
   )
   if (!response.ok) return response
   return parseProbeResponse(response.value)
+}
+
+export async function probeMediaPreview(
+  connection: CoreConnection,
+  path: string,
+  options: PreviewRequestOptions = {},
+): Promise<PreviewResult<PreviewMediaInfo>> {
+  const result = await probeVideoPreview(connection, path, options)
+  if (!result.ok) return result
+  const mediaKind: PreviewMediaKind = result.value.mediaKind ?? (isStillImagePath(path) ? 'image' : 'video')
+  return {
+    ok: true,
+    value: {
+      ...result.value,
+      mediaKind,
+    },
+  }
 }
 
 export async function renderPreviewFrame(
@@ -413,6 +484,7 @@ export function parseProbeResponse(payload: unknown): PreviewResult<PreviewVideo
       frameCount,
       durationSeconds: duration,
       codec,
+      ...(payload.media_kind === 'video' || payload.media_kind === 'image' ? { mediaKind: payload.media_kind } : {}),
       ...(typeof sizeBytes === 'number' ? { sizeBytes } : {}),
       ...(typeof payload.frame_count_estimated === 'boolean' ? { frameCountEstimated: payload.frame_count_estimated } : {}),
       ...(typeof payload.is_vfr === 'boolean' ? { isVfr: payload.is_vfr } : {}),
@@ -420,6 +492,7 @@ export function parseProbeResponse(payload: unknown): PreviewResult<PreviewVideo
       ...(typeof payload.needs_transcode === 'boolean' ? { needsTranscode: payload.needs_transcode } : {}),
       ...(typeof payload.audio_codec === 'string' || payload.audio_codec === null ? { audioCodec: payload.audio_codec } : {}),
       ...(typeof payload.container === 'string' || payload.container === null ? { container: payload.container } : {}),
+      ...(typeof payload.pixel_format === 'string' || payload.pixel_format === null ? { pixelFormat: payload.pixel_format } : {}),
     },
   }
 }
@@ -662,3 +735,758 @@ function isNullableNonNegativeNumber(value: unknown): value is number | null {
 function isNullableString(value: unknown): value is string | null {
   return value === null || typeof value === 'string'
 }
+
+// ---------------------------------------------------------------------------
+// Stage 2 (Pillar C): Binary WebSocket Instant Frame Transport (v2)
+// ---------------------------------------------------------------------------
+
+export interface ParsedInstantFramePacket {
+  header: InstantFrameWsResponseHeader
+  imageBytes: Uint8Array
+}
+
+export function encodeInstantFrameBinaryPacket(
+  header: InstantFrameWsResponseHeader,
+  imageBytes: Uint8Array = new Uint8Array(0),
+): Uint8Array {
+  const headerBytes = new TextEncoder().encode(JSON.stringify(header))
+  const out = new Uint8Array(4 + headerBytes.byteLength + imageBytes.byteLength)
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
+  view.setUint32(0, headerBytes.byteLength, false)
+  out.set(headerBytes, 4)
+  out.set(imageBytes, 4 + headerBytes.byteLength)
+  return out
+}
+
+export function parseInstantFrameBinaryPacket(
+  packet: ArrayBuffer | Uint8Array,
+): PreviewResult<ParsedInstantFramePacket> {
+  const bytes = packet instanceof Uint8Array ? packet : new Uint8Array(packet)
+  if (bytes.byteLength < 4) {
+    return invalidResponse()
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const headerLength = view.getUint32(0, false)
+  if (headerLength === 0 || 4 + headerLength > bytes.byteLength) {
+    return invalidResponse()
+  }
+  let parsed: unknown
+  try {
+    const jsonText = new TextDecoder('utf-8', { fatal: true }).decode(
+      bytes.subarray(4, 4 + headerLength),
+    )
+    parsed = JSON.parse(jsonText)
+  } catch {
+    return invalidResponse()
+  }
+  const header = parseInstantFrameHeader(parsed)
+  if (!header) {
+    return invalidResponse()
+  }
+  const imageBytes = bytes.slice(4 + headerLength)
+  return {
+    ok: true,
+    value: {
+      header,
+      imageBytes,
+    },
+  }
+}
+
+function parseInstantFrameHeader(value: unknown): InstantFrameWsResponseHeader | null {
+  if (!isRecord(value)) return null
+  const type = value.type
+  if (typeof type !== 'string' || !WS_PACKET_TYPES.has(type as InstantFrameWsResponseHeader['type'])) {
+    return null
+  }
+  const requestSeq = value.request_seq
+  if (!isPositiveInteger(requestSeq)) return null
+  const tier = value.tier
+  if (tier !== null && tier !== 1 && tier !== 2) return null
+  const frameIndex = value.frame_index
+  if (!isNonNegativeInteger(frameIndex)) return null
+  const width = value.width
+  const height = value.height
+  if (!isNonNegativeInteger(width) || !isNonNegativeInteger(height)) return null
+  const mimeType = value.mime_type
+  if (typeof mimeType !== 'string' || !WS_MIME_TYPES.has(mimeType as InstantFrameWsResponseHeader['mime_type'])) {
+    return null
+  }
+  const elapsedMs = value.elapsed_ms
+  if (typeof elapsedMs !== 'number' || !Number.isFinite(elapsedMs) || elapsedMs < 0) return null
+  const gpuRung = value.gpu_rung
+  if (gpuRung !== null && (typeof gpuRung !== 'string' || !GPU_RUNGS.has(gpuRung as GpuAccelerationRung))) {
+    return null
+  }
+  const temporalWindowUsed = value.temporal_window_used
+  if (!isNonNegativeInteger(temporalWindowUsed)) return null
+  const cancelled = value.cancelled
+  if (typeof cancelled !== 'boolean') return null
+
+  const assetUrl = value.asset_url
+  if (assetUrl !== undefined && assetUrl !== null && typeof assetUrl !== 'string') return null
+
+  let parsedError: InstantFrameWsResponseHeader['error'] = null
+  if (value.error !== undefined && value.error !== null) {
+    if (!isRecord(value.error)) return null
+    if (
+      typeof value.error.code !== 'string'
+      || typeof value.error.message !== 'string'
+      || typeof value.error.retryable !== 'boolean'
+      || !isRecord(value.error.details)
+    ) {
+      return null
+    }
+    parsedError = {
+      code: value.error.code,
+      message: value.error.message,
+      retryable: value.error.retryable,
+      details: value.error.details,
+    }
+  }
+
+  return {
+    type: type as InstantFrameWsResponseHeader['type'],
+    request_seq: requestSeq,
+    tier: tier as InstantFrameTier | null,
+    frame_index: frameIndex,
+    width,
+    height,
+    mime_type: mimeType as InstantFrameWsResponseHeader['mime_type'],
+    elapsed_ms: elapsedMs,
+    gpu_rung: gpuRung as GpuAccelerationRung | null,
+    temporal_window_used: temporalWindowUsed,
+    cancelled,
+    ...(assetUrl !== undefined ? { asset_url: assetUrl } : {}),
+    ...(value.error !== undefined ? { error: parsedError } : {}),
+  }
+}
+
+export type InstantFrameSessionState =
+  | 'idle'
+  | 'connecting'
+  | 'authenticating'
+  | 'connected'
+  | 'fallback_http'
+  | 'closed'
+  | 'error'
+
+export interface InstantFrameSocketLike {
+  binaryType: string
+  readyState: number
+  addEventListener(type: 'open', listener: () => void): void
+  addEventListener(type: 'message', listener: (event: { data: unknown }) => void): void
+  addEventListener(type: 'error', listener: () => void): void
+  addEventListener(type: 'close', listener: (event: { code?: number; reason?: string }) => void): void
+  removeEventListener?(type: string, listener: (...args: unknown[]) => void): void
+  send(data: string | ArrayBuffer | Uint8Array): void
+  close(code?: number, reason?: string): void
+}
+
+export type InstantFrameSocketConstructor = new (url: string) => InstantFrameSocketLike
+
+export interface ObjectUrlManagerLike {
+  createObjectURL(blob: Blob): string
+  revokeObjectURL(url: string): void
+}
+
+export interface InstantFrameDelivered {
+  requestSeq: number
+  tier: InstantFrameTier
+  frameIndex: number
+  width: number
+  height: number
+  mimeType: InstantFrameWsResponseHeader['mime_type']
+  elapsedMs: number
+  gpuRung: GpuAccelerationRung | null
+  temporalWindowUsed: number
+  blob: Blob
+  objectUrl: string
+  transport: 'ws' | 'http_fallback'
+  header: InstantFrameWsResponseHeader
+}
+
+export interface InstantFrameCancelledEvent {
+  requestSeq: number
+  tier: InstantFrameTier | null
+  frameIndex: number
+}
+
+export interface InstantFrameErrorEvent {
+  requestSeq: number | null
+  code: PreviewErrorCode | string
+  message: string
+  retryable: boolean
+}
+
+export type InstantFrameRequestInput = Omit<InstantFrameWsRequest, 'type' | 'request_seq'> & {
+  /** Optional legacy HTTP preview request used when WS falls back to HTTP. */
+  httpFallbackRequest?: PreviewFrameRequest
+}
+
+export interface InstantFrameSessionOptions {
+  connection: CoreConnection
+  onTier1Frame?: (frame: InstantFrameDelivered) => void
+  onTier2Frame?: (frame: InstantFrameDelivered) => void
+  onCancelled?: (info: InstantFrameCancelledEvent) => void
+  onError?: (error: InstantFrameErrorEvent) => void
+  onStateChange?: (state: InstantFrameSessionState) => void
+  webSocketImpl?: InstantFrameSocketConstructor
+  fetchImpl?: typeof fetch
+  urlImpl?: ObjectUrlManagerLike
+  enableHttpFallback?: boolean
+}
+
+const WS_OPEN_READY_STATE = 1
+
+function defaultUrlManager(): ObjectUrlManagerLike {
+  return {
+    createObjectURL: (blob: Blob) => URL.createObjectURL(blob),
+    revokeObjectURL: (url: string) => URL.revokeObjectURL(url),
+  }
+}
+
+function dataUrlToBlob(dataUrl: string): { blob: Blob; mimeType: 'image/webp' | 'image/png' } | null {
+  const comma = dataUrl.indexOf(',')
+  if (comma < 0) return null
+  const prefix = dataUrl.slice(0, comma)
+  const base64 = dataUrl.slice(comma + 1)
+  const mimeType: 'image/webp' | 'image/png' = prefix.includes('image/webp') ? 'image/webp' : 'image/png'
+  const binary = atob(base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  return { blob: new Blob([bytes], { type: mimeType }), mimeType }
+}
+
+function buildFallbackHttpRequest(
+  request: InstantFrameWsRequest,
+  override?: PreviewFrameRequest,
+): PreviewFrameRequest {
+  if (override) return override
+  const mode = request.render_mode
+  const render = mode !== 'original'
+  const demosaicEnabled = render && (mode === 'demosaic' || mode === 'demosaic_and_upscale' || mode === 'multi')
+  const upscaleEnabled = render && (mode === 'upscale' || mode === 'demosaic_and_upscale' || (mode === 'multi' && request.scale_factor != null))
+  const blurEnabled = render && (mode === 'deblur' || (mode === 'multi' && request.blur_backend !== 'off'))
+  const faceEnabled = render && (mode === 'face' || Boolean(request.face_identity?.face_enhancement_enabled))
+  const selector = request.frame_index != null
+    ? { frameIndex: request.frame_index }
+    : { timestampSeconds: request.timestamp_seconds ?? 0 }
+  return {
+    path: request.path,
+    ...selector,
+    requestId: `if-ws-fallback-${request.request_seq}`,
+    render,
+    demosaic: {
+      enabled: demosaicEnabled,
+      modelId: request.restoration_model_id ?? 'kiyo-v4',
+      rescueMode: 'auto_guided',
+      sensitivity: 'normal',
+      quantization: 'auto',
+    },
+    upscale: {
+      enabled: upscaleEnabled,
+      modelId: request.upscale_model_id ?? 'fast.span',
+      family: 'fast',
+      preset: 'fast',
+      scaleFactor: request.scale_factor ?? 2.0,
+    },
+    ...(blurEnabled ? {
+      blurRescue: {
+        enabled: true,
+        backend: request.blur_backend === 'restormer_defocus' || request.blur_backend === 'restormer_motion'
+          ? request.blur_backend
+          : 'auto',
+      },
+    } : {}),
+    ...(faceEnabled ? {
+      faceEnhancement: {
+        enabled: true,
+        backend: request.face_identity?.face_backend ?? 'auto',
+      },
+    } : {}),
+    ...(request.roi_box ? { roiBox: request.roi_box } : {}),
+    ...(request.non_commercial_accepted !== undefined ? { nonCommercialAccepted: request.non_commercial_accepted } : {}),
+    ...(request.restoration_strength !== undefined ? { strength: request.restoration_strength } : {}),
+  }
+}
+
+/**
+ * Manages a persistent Binary WebSocket Instant Frame v2 session with:
+ * - Monotonic request_seq generation & automatic stale-request cancellation
+ * - Progressive Tier 1 -> Tier 2 frame callbacks backed by Blob object URLs
+ * - Deterministic URL.revokeObjectURL cleanup so rapid scrubbing never leaks memory
+ * - Automatic HTTP fallback if the WebSocket closes unexpectedly
+ */
+export class InstantFrameSessionClient {
+  private readonly connection: CoreConnection
+  private readonly options: InstantFrameSessionOptions
+  private readonly urlManager: ObjectUrlManagerLike
+  private readonly enableHttpFallback: boolean
+
+  private seqCounter = 0
+  private latestSeq = 0
+  private state: InstantFrameSessionState = 'idle'
+  private socket: InstantFrameSocketLike | null = null
+  private authenticated = false
+  private disposed = false
+
+  private pendingWsRequest: { wire: InstantFrameWsRequest; fallback?: PreviewFrameRequest } | null = null
+  private activeWsRequest: { wire: InstantFrameWsRequest; fallback?: PreviewFrameRequest } | null = null
+  private fallbackAbort: AbortController | null = null
+  private activeTierUrls: Partial<Record<InstantFrameTier, string>> = {}
+
+  constructor(options: InstantFrameSessionOptions) {
+    this.connection = options.connection
+    this.options = options
+    this.urlManager = options.urlImpl ?? defaultUrlManager()
+    this.enableHttpFallback = options.enableHttpFallback !== false
+  }
+
+  getState(): InstantFrameSessionState {
+    return this.state
+  }
+
+  getLatestRequestSeq(): number {
+    return this.latestSeq
+  }
+
+  nextRequestSeq(): number {
+    this.seqCounter += 1
+    return this.seqCounter
+  }
+
+  connect(): boolean {
+    if (this.disposed) return false
+    const target = resolveTarget(this.connection)
+    if (!target) {
+      this.setState('error')
+      this.options.onError?.({
+        requestSeq: null,
+        code: 'disconnected',
+        message: 'The desktop core is not connected.',
+        retryable: false,
+      })
+      return false
+    }
+    if (this.socket && (this.state === 'connecting' || this.state === 'authenticating' || this.state === 'connected')) {
+      return true
+    }
+
+    const SocketCtor = this.options.webSocketImpl
+      ?? (globalThis.WebSocket as unknown as InstantFrameSocketConstructor | undefined)
+    if (typeof SocketCtor !== 'function') {
+      this.setState(this.enableHttpFallback ? 'fallback_http' : 'error')
+      if (!this.enableHttpFallback) {
+        this.options.onError?.({
+          requestSeq: null,
+          code: 'unreachable',
+          message: 'WebSocket transport is unavailable in this environment.',
+          retryable: false,
+        })
+      }
+      return false
+    }
+
+    const wsUrl = `${target.baseUrl.replace(/^http:/, 'ws:')}${PREVIEW_WS_PATH}`
+    this.authenticated = false
+    this.setState('connecting')
+    let socket: InstantFrameSocketLike
+    try {
+      socket = new SocketCtor(wsUrl)
+    } catch {
+      this.setState(this.enableHttpFallback ? 'fallback_http' : 'error')
+      return false
+    }
+    socket.binaryType = 'arraybuffer'
+    this.socket = socket
+
+    socket.addEventListener('open', () => {
+      if (this.socket !== socket || this.disposed) return
+      this.setState('authenticating')
+      socket.send(JSON.stringify({
+        type: 'auth',
+        protocol_version: 2,
+        token: target.token,
+      }))
+    })
+
+    socket.addEventListener('message', (event) => {
+      if (this.socket !== socket || this.disposed) return
+      void this.handleMessage(event.data, target.token)
+    })
+
+    socket.addEventListener('error', () => {
+      if (this.socket !== socket || this.disposed) return
+      if (this.enableHttpFallback) {
+        this.setState('fallback_http')
+      }
+    })
+
+    socket.addEventListener('close', (event) => {
+      if (this.socket !== socket) return
+      this.socket = null
+      this.authenticated = false
+      if (this.disposed) {
+        this.setState('closed')
+        return
+      }
+      if (event.code === 1008) {
+        this.pendingWsRequest = null
+        this.activeWsRequest = null
+        this.setState('error')
+        this.options.onError?.({
+          requestSeq: this.latestSeq || null,
+          code: 'unauthorized',
+          message: 'The core rejected the preview WebSocket session. Reconnect the desktop core.',
+          retryable: false,
+        })
+        return
+      }
+      const inFlight = this.pendingWsRequest ?? this.activeWsRequest
+      this.pendingWsRequest = null
+      this.activeWsRequest = null
+      if (this.enableHttpFallback) {
+        this.setState('fallback_http')
+        if (inFlight && inFlight.wire.request_seq === this.latestSeq) {
+          void this.runHttpFallback(inFlight.wire, inFlight.fallback)
+        }
+      } else {
+        this.setState('closed')
+      }
+    })
+
+    return true
+  }
+
+  requestFrame(input: InstantFrameRequestInput): number {
+    if (this.disposed) {
+      throw new Error('Cannot request a frame on a disposed InstantFrameSessionClient.')
+    }
+    const seq = this.nextRequestSeq()
+    const previousPending = this.pendingWsRequest
+    const previousSeq = this.latestSeq
+    this.latestSeq = seq
+
+    // Abort any superseded HTTP fallback immediately.
+    if (this.fallbackAbort) {
+      this.fallbackAbort.abort()
+      this.fallbackAbort = null
+    }
+
+    // Notify cancellation if a queued WS request was superseded before transmission.
+    if (previousPending && previousPending.wire.request_seq < seq) {
+      this.options.onCancelled?.({
+        requestSeq: previousPending.wire.request_seq,
+        tier: null,
+        frameIndex: previousPending.wire.frame_index ?? 0,
+      })
+    } else if (previousSeq > 0 && previousSeq < seq && this.state === 'fallback_http') {
+      this.options.onCancelled?.({
+        requestSeq: previousSeq,
+        tier: null,
+        frameIndex: input.frame_index ?? 0,
+      })
+    }
+
+    const { httpFallbackRequest, ...wsFields } = input
+    const wire: InstantFrameWsRequest = {
+      type: 'preview.request',
+      request_seq: seq,
+      ...wsFields,
+    }
+
+    const target = resolveTarget(this.connection)
+    if (!target) {
+      this.options.onError?.({
+        requestSeq: seq,
+        code: 'disconnected',
+        message: 'The desktop core is not connected.',
+        retryable: false,
+      })
+      return seq
+    }
+
+    if (this.socket && this.authenticated && this.socket.readyState === WS_OPEN_READY_STATE) {
+      this.pendingWsRequest = null
+      this.activeWsRequest = { wire, fallback: httpFallbackRequest }
+      this.socket.send(JSON.stringify(wire))
+      return seq
+    }
+
+    if (this.state === 'fallback_http') {
+      if (this.enableHttpFallback) {
+        void this.runHttpFallback(wire, httpFallbackRequest)
+      }
+      return seq
+    }
+
+    this.pendingWsRequest = { wire, fallback: httpFallbackRequest }
+    if (!this.socket) {
+      const started = this.connect()
+      if (!started && this.enableHttpFallback && this.getState() === 'fallback_http') {
+        this.pendingWsRequest = null
+        void this.runHttpFallback(wire, httpFallbackRequest)
+      }
+    }
+    return seq
+  }
+
+  cancel(requestSeq?: number): void {
+    const seq = requestSeq ?? this.latestSeq
+    if (seq <= 0) return
+    if (this.fallbackAbort) {
+      this.fallbackAbort.abort()
+      this.fallbackAbort = null
+    }
+    if (this.pendingWsRequest && this.pendingWsRequest.wire.request_seq <= seq) {
+      this.pendingWsRequest = null
+    }
+    if (this.socket && this.authenticated && this.socket.readyState === WS_OPEN_READY_STATE) {
+      this.socket.send(JSON.stringify({ type: 'preview.cancel', request_seq: seq }))
+    }
+  }
+
+  clearObjectUrls(): void {
+    for (const tier of [1, 2] as const) {
+      const existing = this.activeTierUrls[tier]
+      if (existing) {
+        this.urlManager.revokeObjectURL(existing)
+        delete this.activeTierUrls[tier]
+      }
+    }
+  }
+
+  close(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.pendingWsRequest = null
+    this.activeWsRequest = null
+    if (this.fallbackAbort) {
+      this.fallbackAbort.abort()
+      this.fallbackAbort = null
+    }
+    const current = this.socket
+    this.socket = null
+    this.authenticated = false
+    if (current) {
+      try {
+        current.close(1000, 'Preview session closed')
+      } catch {
+        // Ignore close errors during disposal.
+      }
+    }
+    this.clearObjectUrls()
+    this.setState('closed')
+  }
+
+  dispose(): void {
+    this.close()
+  }
+
+  private setState(next: InstantFrameSessionState): void {
+    if (this.state === next) return
+    this.state = next
+    this.options.onStateChange?.(next)
+  }
+
+  private replaceTierUrl(tier: InstantFrameTier, blob: Blob): string {
+    const previous = this.activeTierUrls[tier]
+    const nextUrl = this.urlManager.createObjectURL(blob)
+    this.activeTierUrls[tier] = nextUrl
+    if (previous) {
+      this.urlManager.revokeObjectURL(previous)
+    }
+    return nextUrl
+  }
+
+  private async handleMessage(data: unknown, token: string): Promise<void> {
+    if (typeof data === 'string') {
+      let frame: unknown
+      try {
+        frame = JSON.parse(data)
+      } catch {
+        return
+      }
+      if (!isRecord(frame)) return
+      if (frame.type === 'auth.ok') {
+        this.authenticated = true
+        this.setState('connected')
+        const pending = this.pendingWsRequest
+        this.pendingWsRequest = null
+        if (pending && pending.wire.request_seq === this.latestSeq && this.socket) {
+          this.activeWsRequest = pending
+          this.socket.send(JSON.stringify(pending.wire))
+        }
+      }
+      return
+    }
+
+    let rawBytes: Uint8Array | null = null
+    if (data instanceof ArrayBuffer) {
+      rawBytes = new Uint8Array(data)
+    } else if (data instanceof Uint8Array) {
+      rawBytes = data
+    } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
+      rawBytes = new Uint8Array(await data.arrayBuffer())
+    }
+    if (!rawBytes || this.disposed) return
+
+    const parsed = parseInstantFrameBinaryPacket(rawBytes)
+    if (!parsed.ok) {
+      this.options.onError?.({
+        requestSeq: this.latestSeq || null,
+        code: 'invalid_response',
+        message: 'The core returned an unreadable Instant Frame binary packet.',
+        retryable: false,
+      })
+      return
+    }
+
+    const { header, imageBytes } = parsed.value
+    if (header.type === 'preview.cancelled' || header.cancelled) {
+      if (this.activeWsRequest?.wire.request_seq === header.request_seq) {
+        this.activeWsRequest = null
+      }
+      this.options.onCancelled?.({
+        requestSeq: header.request_seq,
+        tier: header.tier,
+        frameIndex: header.frame_index,
+      })
+      return
+    }
+
+    if (header.type === 'preview.error') {
+      if (this.activeWsRequest?.wire.request_seq === header.request_seq) {
+        this.activeWsRequest = null
+      }
+      if (header.request_seq < this.latestSeq) return
+      const errCode = header.error?.code ?? 'rejected'
+      const errMessage = redactPreviewText(header.error?.message ?? 'Instant Frame render failed.', token)
+      this.options.onError?.({
+        requestSeq: header.request_seq,
+        code: errCode,
+        message: errMessage,
+        retryable: header.error?.retryable === true,
+      })
+      return
+    }
+
+    // Drop stale frames from superseded requests without allocating object URLs.
+    if (header.request_seq < this.latestSeq) {
+      return
+    }
+    if (header.tier !== 1 && header.tier !== 2) {
+      return
+    }
+
+    const blobBytes = new Uint8Array(imageBytes.byteLength)
+    blobBytes.set(imageBytes)
+    const blob = new Blob([blobBytes], { type: header.mime_type })
+    const objectUrl = this.replaceTierUrl(header.tier, blob)
+    const delivered: InstantFrameDelivered = {
+      requestSeq: header.request_seq,
+      tier: header.tier,
+      frameIndex: header.frame_index,
+      width: header.width,
+      height: header.height,
+      mimeType: header.mime_type,
+      elapsedMs: header.elapsed_ms,
+      gpuRung: header.gpu_rung,
+      temporalWindowUsed: header.temporal_window_used,
+      blob,
+      objectUrl,
+      transport: 'ws',
+      header,
+    }
+    if (header.tier === 2 && this.activeWsRequest?.wire.request_seq === header.request_seq) {
+      this.activeWsRequest = null
+    }
+    if (header.tier === 1) {
+      this.options.onTier1Frame?.(delivered)
+    } else {
+      this.options.onTier2Frame?.(delivered)
+    }
+  }
+
+  private async runHttpFallback(
+    wire: InstantFrameWsRequest,
+    fallbackOverride?: PreviewFrameRequest,
+  ): Promise<void> {
+    if (this.disposed || wire.request_seq < this.latestSeq) return
+    const controller = new AbortController()
+    this.fallbackAbort = controller
+    const httpReq = buildFallbackHttpRequest(wire, fallbackOverride)
+    const started = Date.now()
+    const result = await renderPreviewFrame(this.connection, httpReq, {
+      signal: controller.signal,
+      fetchImpl: this.options.fetchImpl,
+    })
+    if (this.fallbackAbort === controller) {
+      this.fallbackAbort = null
+    }
+    if (this.disposed || wire.request_seq < this.latestSeq) return
+    if (!result.ok) {
+      if (result.code === 'cancelled') {
+        this.options.onCancelled?.({
+          requestSeq: wire.request_seq,
+          tier: 1,
+          frameIndex: wire.frame_index ?? 0,
+        })
+        return
+      }
+      this.options.onError?.({
+        requestSeq: wire.request_seq,
+        code: result.code,
+        message: result.message,
+        retryable: result.retryable,
+      })
+      return
+    }
+    const dataUrl = result.value.renderedDataUrl ?? result.value.originalDataUrl
+    const decoded = dataUrlToBlob(dataUrl)
+    if (!decoded) {
+      this.options.onError?.({
+        requestSeq: wire.request_seq,
+        code: 'invalid_response',
+        message: 'Fallback preview returned an unreadable image data URL.',
+        retryable: false,
+      })
+      return
+    }
+    const objectUrl = this.replaceTierUrl(1, decoded.blob)
+    const elapsedMs = result.value.renderMs ?? Math.max(0, Date.now() - started)
+    const syntheticHeader: InstantFrameWsResponseHeader = {
+      type: 'preview.frame',
+      request_seq: wire.request_seq,
+      tier: 1,
+      frame_index: result.value.frameIndex,
+      width: 0,
+      height: 0,
+      mime_type: decoded.mimeType,
+      elapsed_ms: elapsedMs,
+      gpu_rung: null,
+      temporal_window_used: 1,
+      cancelled: false,
+    }
+    this.options.onTier1Frame?.({
+      requestSeq: wire.request_seq,
+      tier: 1,
+      frameIndex: result.value.frameIndex,
+      width: 0,
+      height: 0,
+      mimeType: decoded.mimeType,
+      elapsedMs,
+      gpuRung: null,
+      temporalWindowUsed: 1,
+      blob: decoded.blob,
+      objectUrl,
+      transport: 'http_fallback',
+      header: syntheticHeader,
+    })
+  }
+}
+
+export type { CoverageMode, GpuAccelerationRung, InstantFrameTier, InstantFrameWsRequest, InstantFrameWsResponseHeader }
