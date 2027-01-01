@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "name": "Nirmal Optical Prism Darkroom",
+  "theme": "reference-obsidian",
+  "description": "Shared visual tokens for the Windows C# bootstrapper, the Inno Setup wizard, the first-boot splash window and the Studio app. Values mirror nirmal-studio/src/styles/tokens.css (dark default theme) and nirmal-studio/src/scene/themes.ts; nirmal-studio/tests/installerArtAndSplash.test.ts enforces that alignment.",
+  "source": {
+    "tokens": "nirmal-studio/src/styles/tokens.css",
+    "themes": "nirmal-studio/src/scene/themes.ts",
+    "icon": "nirmal-studio/src-tauri/icons/icon.svg",
+    "splash": "nirmal-studio/splash/index.html"
+  },
+  "backgroundVoid": "#090A0D",
+  "backgroundMatte": "#07080A",
+  "glassSurface1": "rgba(17, 20, 27, 0.78)",
+  "glassSurface2": "rgba(25, 29, 39, 0.86)",
+  "glassSurface3": "rgba(34, 40, 53, 0.95)",
+  "specularRim": "rgba(255, 255, 255, 0.09)",
+  "borderSubtle": "rgba(148, 163, 184, 0.14)",
+  "borderStrong": "rgba(148, 163, 184, 0.32)",
+  "inkPrimary": "#F1F4F9",
+  "inkMuted": "#9AA6B8",
+  "inkFaint": "#6B7688",
+  "success": "#34D399",
+  "warning": "#FBBF24",
+  "danger": "#F87171",
+  "grainOpacity": 0.015,
+  "accents": {
+    "demosaic": "#22D3EE",
+    "deblur": "#F59E0B",
+    "upscale": "#A78BFA",
+    "convertSubtitles": "#10B981"
+  },
+  "spectral": {
+    "incomingWhite": "#FFFFFF",
+    "cyan": "#22D3EE",
+    "emerald": "#10B981",
+    "amber": "#F59E0B",
+    "violet": "#A78BFA"
+  },
+  "springCurve": "cubic-bezier(0.22, 1, 0.36, 1)",
+  "durationsMs": {
+    "fast": 140,
+    "med": 220,
+    "panel": 280
+  },
+  "fontSans": "'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif",
+  "fontMono": "'Cascadia Code', 'Cascadia Mono', ui-monospace, Consolas, monospace",
+  "startupMilestones": [
+    { "order": 1, "phase": "checking_rtx_driver", "label": "Checking local GPU runtime" },
+    { "order": 2, "phase": "loading_trt_cache", "label": "Checking TensorRT cache" },
+    { "order": 3, "phase": "starting_instant_frame_worker", "label": "Starting Instant Frame worker" },
+    { "order": 4, "phase": "ready", "label": "Core service ready", "terminal": true },
+    { "order": 4, "phase": "degraded_ready", "label": "Studio ready · processing setup needed", "terminal": true }
+  ],
+  "art": {
+    "wizardBanner": "wizard-banner.bmp",
+    "wizardBanner2x": "wizard-banner@2x.bmp",
+    "wizardSmall": "wizard-small.bmp",
+    "wizardSmall2x": "wizard-small@2x.bmp",
+    "format": "24-bit BI_RGB BMP"
+  }
+}
