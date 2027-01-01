@@ -44,7 +44,7 @@ const SPAN_TRACK_CSS = `
 .nrm-span-track-revision {
   font-variant-numeric: tabular-nums;
 }
-.nrm-span-track {
+.nrm-mosaic-span-panel .nrm-span-track {
   position: relative;
   height: 18px;
   overflow: hidden;
@@ -52,16 +52,36 @@ const SPAN_TRACK_CSS = `
   border-radius: var(--nrm-radius-xs, 2px);
   background: var(--nrm-bg-matte, #101214);
 }
-.nrm-span-track-empty {
+.nrm-mosaic-span-panel .nrm-span-track.nrm-span-track-empty {
   display: flex;
   align-items: center;
   gap: 8px;
+  height: auto;
   min-height: 26px;
-  padding: 0 8px;
+  padding: 2px 10px;
   border-color: var(--nrm-border);
+  background: var(--nrm-bg-matte, #101214);
   color: var(--nrm-text-muted);
   font-size: 12px;
   line-height: 1.4;
+}
+.nrm-mosaic-span-panel .nrm-span-track.nrm-span-track-empty > * {
+  position: static;
+  top: auto;
+  bottom: auto;
+  min-width: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  flex-shrink: 0;
+}
+.nrm-mosaic-span-panel .nrm-span-track.nrm-span-track-empty > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .nrm-span-marker {
   position: absolute;

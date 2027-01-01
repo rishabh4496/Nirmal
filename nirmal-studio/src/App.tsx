@@ -1453,16 +1453,22 @@ export default function App({
     ? { type: 'spring' as const, stiffness: 320, damping: 28, mass: 0.72 }
     : { duration: 0 }
 
+  const activeLayoutDescriptor = useMemo(
+    () => getStudioLayoutDescriptor(studioLayoutId),
+    [studioLayoutId],
+  )
+
   return (
     <StudioVisualFxContext.Provider value={visualFxState}>
       <MotionConfig reducedMotion={suspendWebgl ? 'always' : 'user'}>
         <motion.main
           className="studio-frame m3-studio-frame pro-studio-shell"
+          data-active-layout={studioLayoutId}
           initial={false}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0 }}
         >
-          <div className="m3-workspace-shell">
+          <div className="m3-workspace-shell" data-layout={studioLayoutId}>
             {/* Material Design 3 Navigation Rail (desktop left rail -> responsive bottom bar) */}
             <aside className="m3-nav-rail" aria-label="Workspace navigation rail">
               <a
@@ -1546,8 +1552,8 @@ export default function App({
               </div>
             </aside>
 
-            {/* Fluid Main Canvas */}
-            <div className="m3-main-canvas">
+            {/* Fluid Main Canvas with 3D spatial perspective stage */}
+            <div className="m3-main-canvas m3-stage-3d" data-layout={studioLayoutId}>
               <UpdateNotificationBanner
                 checkResult={updateCheckResult}
                 updateState={updateState}
@@ -1657,7 +1663,8 @@ export default function App({
                   <button
                     type="button"
                     className="nrm-style-topbar-btn"
-                    title="Switch between all 10 Nirmal Studio layouts in Settings → Style"
+                    data-active-layout={studioLayoutId}
+                    title={`Layout ${activeLayoutDescriptor.number}: ${activeLayoutDescriptor.name} — switch between all 10 Studio layouts`}
                     onClick={() => {
                       window.dispatchEvent(new CustomEvent('nirmal:open-style-settings'))
                     }}
@@ -1668,7 +1675,7 @@ export default function App({
                       <span className="nrm-orbit-ring nrm-orbit-ring-c" />
                       <span className="nrm-orbit-core" />
                     </span>
-                    <span>Style: {getStudioLayoutDescriptor(studioLayoutId).shortName}</span>
+                    <span className="nrm-style-topbar-label">Style: {activeLayoutDescriptor.shortName}</span>
                   </button>
 
                   <MaterialRippleButton
@@ -1697,10 +1704,6 @@ export default function App({
                     <IconBolt size={15} />
                     <span>Lite</span>
                   </MaterialRippleButton>
-
-                  <div className="topbar-meta">
-                    <span className="version-label">v{status.appVersion}</span>
-                  </div>
                 </div>
               </header>
 
@@ -1737,7 +1740,7 @@ export default function App({
                   {activeTab === 'overview' && (
                     <motion.div
                       key="panel-overview"
-                      className="studio-panel-stack"
+                      className="studio-panel-stack studio-panel-stack-studio"
                       initial={animateTabs ? { opacity: 0, y: 14, rotateX: 2.5, scale: 0.986 } : false}
                       animate={{ opacity: 1, y: 0, rotateX: 0, scale: 1 }}
                       exit={animateTabs ? { opacity: 0, y: -10, rotateX: -2, scale: 0.988 } : { opacity: 1 }}

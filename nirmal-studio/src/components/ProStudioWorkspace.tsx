@@ -65,6 +65,11 @@ import {
   type PreviewUpscaleParams,
   type PreviewVideoInfo,
 } from '../lib/previewClient'
+import {
+  isStudioLayoutId,
+  loadStudioLayout,
+  type StudioLayoutId,
+} from '../lib/studioLayouts'
 import { ConvertStageCard, formatBytes } from './ConvertStageCard'
 import { ArtifactTypePickerModal } from './ArtifactTypePickerModal'
 import { MosaicSpanTrack } from './MosaicSpanTrack'
@@ -340,10 +345,12 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const [frame, setFrame] = useState<FrameState>(EMPTY_FRAME)
   const [frameIndex, setFrameIndex] = useState(0)
   const [playing, setPlaying] = useState(false)
-  const [autoRender, setAutoRender] = useState(true)
+  const [autoRender, setAutoRender] = useState(false)
   const [splitPercent, setSplitPercent] = useState(50)
-  const [viewMode, setViewMode] = useState<ViewMode>('split')
+  const [viewMode, setViewMode] = useState<ViewMode>('player')
   const [zoom, setZoom] = useState<ZoomLevel>(100)
+  const [activeLayout, setActiveLayout] = useState<StudioLayoutId>(() => loadStudioLayout())
+  const [oledDrawerOpen, setOledDrawerOpen] = useState(false)
   const frameSeqRef = useRef(0)
   const frameAbortRef = useRef<AbortController | null>(null)
   const wipeDraggingRef = useRef(false)
@@ -351,6 +358,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const wipeOverlayRef = useRef<HTMLDivElement | null>(null)
   const wipeHandleRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const wantPlayRef = useRef(false)
   const mediaBoxRef = useRef<HTMLDivElement | null>(null)
   const [mediaBoxSize, setMediaBoxSize] = useState<{ width: number; height: number } | null>(null)
 
@@ -467,6 +475,26 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     setCustomProfiles(loadCustomProfiles())
   }, [])
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const handleLayoutChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ layoutId?: unknown }>).detail
+      if (detail && isStudioLayoutId(detail.layoutId)) {
+        setActiveLayout(detail.layoutId)
+      } else {
+        setActiveLayout(loadStudioLayout())
+      }
+    }
+    window.addEventListener('nirmal:layout-changed', handleLayoutChanged)
+    return () => window.removeEventListener('nirmal:layout-changed', handleLayoutChanged)
+  }, [])
+
+  useEffect(() => {
+    if (activeLayout !== 'oled-focus') {
+      setOledDrawerOpen(false)
+    }
+  }, [activeLayout])
+
   useEffect(() => () => {
     frameAbortRef.current?.abort()
     artifactAbortRef.current?.abort()
@@ -511,9 +539,16 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const fallbackAssetSource = primaryPath ? (desktopShell ? convertFileSrc(primaryPath) : browserUrl) : null
   const nativeSource = mediaStream.url ?? fallbackAssetSource
   const showRenderedFrame = coreReady && frame.original !== null
-  const useNativeVideoPlayer = !showRenderedFrame || viewMode === 'player' || (playing && nativeSource !== null)
+  const showingVideo = !showRenderedFrame || viewMode === 'player' || playing
+  const hasNativePlayer = nativeSource !== null
   const scaleFactor = scaleFactorOf(upscaleSettings.scale)
   const pipelineLabel = useMemo(() => pipelineModeLabel(mode, scaleFactor), [mode, scaleFactor])
+
+  useEffect(() => {
+    if (activeLayout === 'dual-bay' && primarySource !== null) {
+      setViewMode('side')
+    }
+  }, [activeLayout, primarySource])
 
   const syncFrameFromVideo = useCallback((video: HTMLVideoElement) => {
     const fps = info?.fps ?? 0
@@ -572,7 +607,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     const observer = new ResizeObserver(updateSize)
     observer.observe(node)
     return () => observer.disconnect()
-  }, [primaryPath, useNativeVideoPlayer, viewMode, zoom])
+  }, [primaryPath, showingVideo, viewMode, zoom])
 
   const demosaicParams: PreviewDemosaicParams = useMemo(() => ({
     enabled: stages.demosaic,
@@ -687,6 +722,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   useEffect(() => {
     frameAbortRef.current?.abort()
     frameSeqRef.current += 1
+    wantPlayRef.current = false
     setPlaying(false)
     setFrameIndex(0)
     setFrame(EMPTY_FRAME)
@@ -747,7 +783,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     if (!video) return
     video.playbackRate = playbackRate
     video.muted = muted
-  }, [playbackRate, muted, nativeSource, useNativeVideoPlayer])
+  }, [playbackRate, muted, nativeSource, showingVideo])
 
   // Pausing (or a settings or frame change while paused) requests the frame. Auto-render
   // debounces longer so scrubbing renders only the frame the user settles on.
@@ -831,6 +867,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
 
   useEffect(() => {
     if (!primaryPath || !coreReady || playing) return
+    if (viewMode === 'player' && !autoRender) return
     const timer = window.setTimeout(
       () => {
         void requestFrame(autoRender)
@@ -839,13 +876,12 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     )
     return () => window.clearTimeout(timer)
     // requestFrame reads the latest render values; every input it depends on is listed here.
-  }, [primaryPath, coreReady, playing, autoRender, frameIndex, renderKey, hasVisualStage, connection])
+  }, [primaryPath, coreReady, playing, viewMode, autoRender, frameIndex, renderKey, hasVisualStage, connection])
 
-  // Keep native <video> playback synced with `playing` and `frameIndex`.
+  // Keep native <video> playback synced with `playing` and `frameIndex` without ever unmounting <video>.
   useEffect(() => {
-    if (!useNativeVideoPlayer) return
     const video = videoRef.current
-    if (!video) return
+    if (!video || !nativeSource) return
     if (playing) {
       if (info && info.fps > 0 && video.readyState >= 1) {
         const targetTime = frameIndex / info.fps
@@ -857,26 +893,38 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
           }
         }
       }
-      if (video.paused) {
-        void video.play().catch(() => setPlaying(false))
+      if (video.readyState < 2) {
+        wantPlayRef.current = true
+        return
       }
-    } else if (!video.paused) {
-      video.pause()
+      wantPlayRef.current = false
+      if (video.paused) {
+        void video.play().catch((err) => {
+          if (err instanceof DOMException && err.name === 'AbortError') return
+          wantPlayRef.current = false
+          setPlaying(false)
+        })
+      }
+    } else {
+      wantPlayRef.current = false
+      if (!video.paused) {
+        video.pause()
+      }
     }
-  }, [playing, useNativeVideoPlayer])
+  }, [playing, nativeSource])
 
   // Fallback timer stepping only when native <video> source is unavailable.
   useEffect(() => {
-    if (!playing || !info || useNativeVideoPlayer) return
+    if (!playing || !info || hasNativePlayer) return
     const intervalId = window.setInterval(() => {
       setFrameIndex((previous) => Math.min(previous + 1, maxFrame))
     }, playbackIntervalMs(info.fps))
     return () => window.clearInterval(intervalId)
-  }, [playing, info, maxFrame, useNativeVideoPlayer])
+  }, [playing, info, maxFrame, hasNativePlayer])
 
   useEffect(() => {
-    if (playing && info && !useNativeVideoPlayer && frameIndex >= maxFrame) setPlaying(false)
-  }, [playing, info, frameIndex, maxFrame, useNativeVideoPlayer])
+    if (playing && info && !hasNativePlayer && frameIndex >= maxFrame) setPlaying(false)
+  }, [playing, info, frameIndex, maxFrame, hasNativePlayer])
 
   const handleBrowseClick = () => {
     if (desktopShell) {
@@ -938,6 +986,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   }
 
   const stepFrame = (delta: number) => {
+    wantPlayRef.current = false
     setPlaying(false)
     const nextFrame = clampFrame(frameIndex + delta, maxFrame)
     setFrameIndex(nextFrame)
@@ -946,11 +995,34 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
 
   const togglePlayback = () => {
     if (!info && !nativeSource) return
-    if (!playing && info && frameIndex >= maxFrame) {
+    if (playing) {
+      wantPlayRef.current = false
+      setPlaying(false)
+      return
+    }
+    if (info && frameIndex >= maxFrame) {
       setFrameIndex(0)
       seekVideoToFrame(0)
     }
-    setPlaying((previous) => !previous)
+    if (viewMode !== 'player') {
+      setViewMode('player')
+    }
+    const video = videoRef.current
+    if (video && nativeSource) {
+      if (video.readyState < 2) {
+        wantPlayRef.current = true
+      } else {
+        wantPlayRef.current = false
+        if (video.paused) {
+          void video.play().catch((err) => {
+            if (err instanceof DOMException && err.name === 'AbortError') return
+            wantPlayRef.current = false
+            setPlaying(false)
+          })
+        }
+      }
+    }
+    setPlaying(true)
   }
 
   const handleStageToggle = (stage: StudioStageId) => {
@@ -1480,12 +1552,282 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     </ul>
   )
 
+  const megapixelsText = useMemo(() => {
+    const w = info?.width ?? (nativeMeta && nativeMeta.path === primaryPath ? nativeMeta.width : 0)
+    const h = info?.height ?? (nativeMeta && nativeMeta.path === primaryPath ? nativeMeta.height : 0)
+    if (w > 0 && h > 0) return `${((w * h) / 1_000_000).toFixed(2)} MP`
+    return '—'
+  }, [info?.height, info?.width, nativeMeta, primaryPath])
+
+  const fftCurvePath = useMemo(() => {
+    const boost = frame.sharpnessDeltaPct !== null ? Math.max(-20, Math.min(80, frame.sharpnessDeltaPct)) / 100 : 0.28
+    const yMid = Math.max(12, Math.min(60, 44 - boost * 32))
+    const yPeak = Math.max(8, Math.min(54, 30 - boost * 28))
+    const yTail = Math.max(16, Math.min(64, 52 - boost * 24))
+    return `M 4 64 C 28 58, 52 ${yMid}, 86 ${yPeak} S 148 ${yMid + 4}, 196 ${yTail}`
+  }, [frame.sharpnessDeltaPct])
+
+  const renderGpuOrbitCard = (label: string, sublabel: string) => (
+    <div
+      className="pro-aux-orbit-card"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: '10px',
+        padding: '10px',
+        border: '1px solid var(--nrm-border)',
+        borderRadius: 'var(--nrm-radius-sm, 6px)',
+        background: 'var(--nrm-bg-raised)',
+      }}
+    >
+      <div className={`nrm-orbit-3d${connection.connected ? '' : ' paused'}`} aria-hidden="true">
+        <span className="nrm-orbit-ring" />
+        <span className="nrm-orbit-ring nrm-orbit-ring-b" />
+        <span className="nrm-orbit-ring nrm-orbit-ring-c" />
+        <span className="nrm-orbit-core" />
+      </div>
+      <div style={{ display: 'grid', gap: '2px', minWidth: 0 }}>
+        <strong style={{ fontSize: '0.72rem', letterSpacing: '0.06em', textTransform: 'uppercase' }}>{label}</strong>
+        <span style={{ fontSize: '0.7rem', color: 'var(--nrm-text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {sublabel}
+        </span>
+      </div>
+    </div>
+  )
+
   return (
     <div
       className="pro-studio-workspace"
+      data-layout={activeLayout}
+      data-drawer-open={oledDrawerOpen ? 'true' : 'false'}
       data-active-scan-job-id={activeScanJobId ?? undefined}
       data-legacy-render-label="⚡ Render Frame"
     >
+      <aside className="pro-aux-panel" aria-label="Workspace auxiliary panel" data-aux-layout={activeLayout}>
+        {activeLayout === 'swiss-hardware' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', height: '100%', minHeight: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+              <strong style={{ fontSize: '0.72rem', letterSpacing: '0.1em', fontFamily: 'var(--nrm-font-mono)' }}>INPUT RACK</strong>
+              <span className="pro-hud-pill">{sources.length}</span>
+            </div>
+            <button type="button" className="pro-btn-tonal" onClick={handleBrowseClick} style={{ width: '100%', justifyContent: 'center' }}>
+              + Add Clip
+            </button>
+            <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'grid', gap: '6px', overflowY: 'auto', flex: '1 1 0', alignContent: 'start' }}>
+              {sources.length === 0 ? (
+                <li style={{ fontSize: '0.74rem', color: 'var(--nrm-text-muted)', padding: '8px', border: '1px dashed var(--nrm-border)', borderRadius: 'var(--nrm-radius-sm, 4px)' }}>
+                  No clips mounted.
+                </li>
+              ) : (
+                sources.map((item, idx) => {
+                  const name = extractBaseName(item.path) || item.path
+                  const ext = item.kind === 'directory' ? 'DIR' : extractVideoExtension(item.path)
+                  const isPrimary = item.id === primarySource?.id
+                  return (
+                    <li
+                      key={item.id}
+                      title={item.path}
+                      style={{
+                        display: 'grid',
+                        gap: '3px',
+                        padding: '7px 8px',
+                        border: isPrimary ? '1px solid var(--nrm-accent)' : '1px solid var(--nrm-border)',
+                        borderRadius: 'var(--nrm-radius-sm, 4px)',
+                        background: 'var(--nrm-bg-raised)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', minWidth: 0 }}>
+                        <span style={{ fontSize: '0.68rem', fontFamily: 'var(--nrm-font-mono)', color: 'var(--nrm-accent)' }}>
+                          {String(idx + 1).padStart(2, '0')} · {ext}
+                        </span>
+                        <strong style={{ fontSize: '0.74rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+                          {name}
+                        </strong>
+                      </div>
+                      <span style={{ fontSize: '0.68rem', color: 'var(--nrm-text-muted)', fontFamily: 'var(--nrm-font-mono)' }}>
+                        {isPrimary ? `${resolutionText} · ${info?.codec ?? '—'}` : (item.kind === 'directory' ? 'Batch folder' : 'Queued clip')}
+                      </span>
+                    </li>
+                  )
+                })
+              )}
+            </ul>
+            {renderGpuOrbitCard(
+              'GPU ORBIT',
+              connection.connected
+                ? `${frame.activeModelId ?? 'CORE ONLINE'} · ${frame.renderMs !== null ? `${Math.round(frame.renderMs)} ms` : 'READY'}`
+                : 'CORE OFFLINE',
+            )}
+          </div>
+        )}
+
+        {activeLayout === 'batch-filmstrip' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', height: '100%', minHeight: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+              <strong style={{ fontSize: '0.72rem', letterSpacing: '0.09em', fontFamily: 'var(--nrm-font-mono)' }}>CLIP FILMSTRIP</strong>
+              <span className="pro-hud-pill">{sources.length}</span>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+              <button type="button" className="pro-btn-tonal" onClick={handleBrowseClick} style={{ fontSize: '0.72rem', padding: '0 8px' }}>
+                + Add Clip
+              </button>
+              <button type="button" className="pro-btn-ghost" onClick={onBrowseFolder} style={{ fontSize: '0.72rem', padding: '0 8px' }}>
+                + Add Folder
+              </button>
+            </div>
+            <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'grid', gap: '6px', overflowY: 'auto', flex: '1 1 0', alignContent: 'start' }}>
+              {sources.length === 0 ? (
+                <li style={{ fontSize: '0.74rem', color: 'var(--nrm-text-muted)', padding: '10px 8px', border: '1px dashed var(--nrm-border)', borderRadius: 'var(--nrm-radius-sm, 6px)' }}>
+                  Add clips or folders to build a batch filmstrip.
+                </li>
+              ) : (
+                sources.map((item, idx) => {
+                  const name = extractBaseName(item.path) || item.path
+                  const ext = item.kind === 'directory' ? 'DIR' : extractVideoExtension(item.path)
+                  const isPrimary = item.id === primarySource?.id
+                  return (
+                    <li
+                      key={item.id}
+                      title={item.path}
+                      style={{
+                        display: 'grid',
+                        gap: '5px',
+                        padding: '7px 8px',
+                        border: isPrimary ? '1px solid var(--nrm-accent)' : '1px solid var(--nrm-border)',
+                        borderRadius: 'var(--nrm-radius-sm, 6px)',
+                        background: 'var(--nrm-bg-raised)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                        <span style={{ fontSize: '0.68rem', fontFamily: 'var(--nrm-font-mono)', color: 'var(--nrm-text-muted)' }}>
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
+                        <span className="pro-source-ext">{ext}</span>
+                        <strong style={{ fontSize: '0.74rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+                          {name}
+                        </strong>
+                        <button
+                          type="button"
+                          className="pro-chip-remove"
+                          onClick={() => onRemoveSource(item.id)}
+                          aria-label={`Remove filmstrip item ${name}`}
+                        >
+                          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true" focusable="false">
+                            <path d="m7 7 10 10M17 7 7 17" />
+                          </svg>
+                        </button>
+                      </div>
+                      <div
+                        className="pro-aux-mini-span"
+                        aria-hidden="true"
+                        style={{
+                          height: '4px',
+                          borderRadius: '999px',
+                          background: 'var(--nrm-bg-matte, #070a0f)',
+                          overflow: 'hidden',
+                          display: 'flex',
+                          gap: '2px',
+                        }}
+                      >
+                        <span style={{ width: isPrimary ? '62%' : '35%', background: 'var(--nrm-accent)', borderRadius: '999px' }} />
+                        <span style={{ width: isPrimary ? '22%' : '18%', background: 'var(--nrm-success)', borderRadius: '999px' }} />
+                      </div>
+                    </li>
+                  )
+                })
+              )}
+            </ul>
+            {sources.length > 1 && (
+              <button type="button" className="pro-link-btn" onClick={onClearSources} style={{ alignSelf: 'flex-start', fontSize: '0.72rem' }}>
+                Clear filmstrip
+              </button>
+            )}
+          </div>
+        )}
+
+        {activeLayout === 'optics-hud' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', height: '100%', minHeight: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+              <strong style={{ fontSize: '0.72rem', letterSpacing: '0.1em', fontFamily: 'var(--nrm-font-mono)', color: 'var(--nrm-accent)' }}>
+                OPTICS SCOPE
+              </strong>
+              <span className="pro-hud-pill">Rec.709</span>
+            </div>
+            <div
+              style={{
+                padding: '8px',
+                border: '1px solid var(--nrm-border)',
+                borderRadius: 'var(--nrm-radius-sm, 6px)',
+                background: 'var(--nrm-bg-matte, #030507)',
+                display: 'grid',
+                gap: '6px',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.68rem', fontFamily: 'var(--nrm-font-mono)' }}>
+                <span style={{ color: 'var(--nrm-text-muted)' }}>FFT SHARPNESS</span>
+                <strong style={{ color: 'var(--nrm-accent)' }}>
+                  {frame.sharpnessDeltaPct !== null
+                    ? (frame.sharpnessDeltaPct >= 0 ? `+${frame.sharpnessDeltaPct}%` : `${frame.sharpnessDeltaPct}%`)
+                    : '—'}
+                </strong>
+              </div>
+              <svg viewBox="0 0 200 72" width="100%" height="72" aria-label="FFT sharpness curve" role="img">
+                <line x1="0" y1="18" x2="200" y2="18" stroke="rgba(255,255,255,0.08)" strokeDasharray="3 3" />
+                <line x1="0" y1="36" x2="200" y2="36" stroke="rgba(255,255,255,0.08)" strokeDasharray="3 3" />
+                <line x1="0" y1="54" x2="200" y2="54" stroke="rgba(255,255,255,0.08)" strokeDasharray="3 3" />
+                <path
+                  d="M 4 64 C 36 60, 62 52, 96 46 S 154 50, 196 58"
+                  fill="none"
+                  stroke="rgba(148, 163, 184, 0.45)"
+                  strokeWidth="1.5"
+                />
+                <path
+                  d={fftCurvePath}
+                  fill="none"
+                  stroke="var(--nrm-accent, #00E5A0)"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </div>
+            <dl
+              style={{
+                display: 'grid',
+                gridTemplateColumns: '1fr 1fr',
+                gap: '6px',
+                margin: 0,
+                fontSize: '0.7rem',
+                fontFamily: 'var(--nrm-font-mono)',
+              }}
+            >
+              <div style={{ padding: '6px 8px', border: '1px solid var(--nrm-border)', borderRadius: '4px', background: 'var(--nrm-bg-raised)' }}>
+                <dt style={{ color: 'var(--nrm-text-muted)', fontSize: '0.62rem' }}>RESOLUTION</dt>
+                <dd style={{ margin: '2px 0 0', fontWeight: 600 }}>{resolutionText}</dd>
+              </div>
+              <div style={{ padding: '6px 8px', border: '1px solid var(--nrm-border)', borderRadius: '4px', background: 'var(--nrm-bg-raised)' }}>
+                <dt style={{ color: 'var(--nrm-text-muted)', fontSize: '0.62rem' }}>CODEC</dt>
+                <dd style={{ margin: '2px 0 0', fontWeight: 600 }}>{info?.codec ?? '—'}</dd>
+              </div>
+              <div style={{ padding: '6px 8px', border: '1px solid var(--nrm-border)', borderRadius: '4px', background: 'var(--nrm-bg-raised)' }}>
+                <dt style={{ color: 'var(--nrm-text-muted)', fontSize: '0.62rem' }}>FRAME RATE</dt>
+                <dd style={{ margin: '2px 0 0', fontWeight: 600 }}>{info ? formatFps(info.fps) : '—'}</dd>
+              </div>
+              <div style={{ padding: '6px 8px', border: '1px solid var(--nrm-border)', borderRadius: '4px', background: 'var(--nrm-bg-raised)' }}>
+                <dt style={{ color: 'var(--nrm-text-muted)', fontSize: '0.62rem' }}>PIXELS</dt>
+                <dd style={{ margin: '2px 0 0', fontWeight: 600 }}>{megapixelsText}</dd>
+              </div>
+            </dl>
+            <div style={{ marginTop: 'auto' }}>
+              {renderGpuOrbitCard(
+                'OPTICS CORE',
+                connection.connected
+                  ? `${modelText} · ${frame.renderMs !== null ? `${Math.round(frame.renderMs)} ms` : 'LIVE'}`
+                  : 'CORE OFFLINE',
+              )}
+            </div>
+          </div>
+        )}
+      </aside>
       <section className="pro-monitor-pane" aria-label="Preview monitor">
         <h1 className="visually-hidden">Pro Studio workspace</h1>
         {primarySource === null ? (
@@ -1534,9 +1876,24 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
             <header className="pro-monitor-header">
               <div className="pro-monitor-title">
                 <h2>Preview Monitor</h2>
-                <span className="pro-source-name" title={primaryPath ?? undefined}>
-                  {extractBaseName(primaryPath ?? '') || primaryPath}
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', minWidth: 0 }}>
+                  <span className="pro-source-name" title={primaryPath ?? undefined}>
+                    {extractBaseName(primaryPath ?? '') || primaryPath}
+                  </span>
+                  {sources.length === 1 && primarySource && (
+                    <button
+                      type="button"
+                      className="pro-chip-remove"
+                      onClick={() => onRemoveSource(primarySource.id)}
+                      aria-label={`Remove ${extractBaseName(primarySource.path) || primarySource.path}`}
+                      title="Remove loaded clip"
+                    >
+                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true" focusable="false">
+                        <path d="m7 7 10 10M17 7 7 17" />
+                      </svg>
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="pro-hud" aria-label="Video and render details">
                 <span className="pro-hud-pill">{resolutionText}</span>
@@ -1643,18 +2000,39 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               <span className="pro-kinetic-node">05 Mux</span>
             </div>
 
+            <div className="pro-dual-ribbon" aria-label="Dual bay pipeline stages">
+              <span className="pro-dual-stage pro-dual-stage-active">01 Scout</span>
+              <span className="pro-dual-arrow" aria-hidden="true">→</span>
+              <span className={`pro-dual-stage${stages.demosaic ? ' pro-dual-stage-active' : ''}`}>02 Demosaic</span>
+              <span className="pro-dual-arrow" aria-hidden="true">→</span>
+              <span className={`pro-dual-stage${stages.upscale ? ' pro-dual-stage-active' : ''}`}>03 Upscale</span>
+              <span className="pro-dual-arrow" aria-hidden="true">→</span>
+              <span className="pro-dual-stage">04 Mux</span>
+            </div>
+
             <div className="pro-instant-bar" role="toolbar" aria-label="Instant frame rendering controls">
               <button
                 type="button"
-                className="pro-instant-cta"
+                className="pro-btn-primary pro-render-btn"
                 disabled={renderDisabled}
                 onClick={() => void requestFrame(true, { switchToSplit: true })}
                 title="Instantly render the current frame with all active AI stages and compare Before vs After"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  whiteSpace: 'nowrap',
+                  minHeight: '30px',
+                  padding: '4px 12px',
+                  borderRadius: '999px',
+                  fontSize: '0.78rem',
+                  fontWeight: 700,
+                }}
               >
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true" focusable="false">
                   <path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z" />
                 </svg>
-                {frame.status === 'loading' ? 'Rendering Frame…' : 'Instant Render Frame'}
+                {frame.status === 'loading' ? 'Rendering…' : 'Render Frame'}
               </button>
               <button
                 type="button"
@@ -1709,17 +2087,167 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               {mediaStream.status === 'loading' && (
                 <span className="pro-hud-pill" role="status">Preparing stream…</span>
               )}
+              <button
+                type="button"
+                className="pro-oled-controls-btn pro-drawer-toggle pro-quick-pill"
+                aria-expanded={oledDrawerOpen}
+                aria-pressed={oledDrawerOpen}
+                onClick={() => setOledDrawerOpen((open) => !open)}
+                title="Toggle pipeline controls drawer"
+                style={activeLayout === 'oled-focus' ? { marginLeft: 'auto' } : { display: 'none' }}
+              >
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                  <path d="M4 6h16M4 12h16M4 18h16" />
+                  <circle cx="9" cy="6" r="2" fill="currentColor" />
+                  <circle cx="15" cy="12" r="2" fill="currentColor" />
+                  <circle cx="11" cy="18" r="2" fill="currentColor" />
+                </svg>
+                Controls
+              </button>
             </div>
 
             <div className="pro-monitor-stage">
               {frame.status === 'loading' && <div className="pro-instant-scan-beam" aria-hidden="true" />}
-              {!useNativeVideoPlayer && frame.original ? (
-                <div className="pro-frame-viewport">
-                  <div className="pro-frame-zoom" style={{ transform: `scale(${zoom / 100})` }}>
+
+              {/* Always-mounted playable video layer: never unmounts when toggling Play or switching compare views */}
+              <div
+                ref={showingVideo ? mediaBoxRef : undefined}
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  width: '100%',
+                  height: '100%',
+                  opacity: showingVideo ? 1 : 0,
+                  zIndex: showingVideo ? 2 : 0,
+                  pointerEvents: showingVideo ? 'auto' : 'none',
+                }}
+              >
+                <video
+                  ref={videoRef}
+                  key={primaryPath ?? 'none'}
+                  className="pro-native-video"
+                  src={nativeSource ?? undefined}
+                  controls
+                  playsInline
+                  muted={muted}
+                  preload="auto"
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'contain',
+                  }}
+                  onLoadedMetadata={(event) => {
+                    const video = event.currentTarget
+                    video.playbackRate = playbackRate
+                    video.muted = muted
+                    if (primaryPath) {
+                      setNativeMeta({
+                        path: primaryPath,
+                        width: video.videoWidth,
+                        height: video.videoHeight,
+                      })
+                    }
+                    if (info && info.fps > 0 && frameIndex > 0) {
+                      const targetTime = frameIndex / info.fps
+                      if (Number.isFinite(targetTime)) {
+                        try {
+                          video.currentTime = targetTime
+                        } catch {
+                          // Ignore if media cannot seek yet.
+                        }
+                      }
+                    }
+                    if ((wantPlayRef.current || playing) && video.readyState >= 2 && video.paused) {
+                      wantPlayRef.current = false
+                      void video.play().catch((err) => {
+                        if (err instanceof DOMException && err.name === 'AbortError') return
+                        setPlaying(false)
+                      })
+                    }
+                  }}
+                  onLoadedData={(event) => {
+                    const video = event.currentTarget
+                    if ((wantPlayRef.current || playing) && video.paused) {
+                      wantPlayRef.current = false
+                      void video.play().catch((err) => {
+                        if (err instanceof DOMException && err.name === 'AbortError') return
+                        setPlaying(false)
+                      })
+                    }
+                  }}
+                  onCanPlay={(event) => {
+                    const video = event.currentTarget
+                    if ((wantPlayRef.current || playing) && video.paused) {
+                      wantPlayRef.current = false
+                      void video.play().catch((err) => {
+                        if (err instanceof DOMException && err.name === 'AbortError') return
+                        setPlaying(false)
+                      })
+                    }
+                  }}
+                  onError={() => {
+                    if (primaryPath && connection.connected && mediaStream.status === 'idle') {
+                      setMediaStream({ status: 'loading', url: null, transcoded: false, message: 'Retrying via Core media stream…' })
+                      void requestPlayableMediaStream(connection, primaryPath).then((res) => {
+                        if (res.ok) {
+                          setMediaStream({ status: 'ready', url: res.value.streamUrl, transcoded: res.value.transcoded, message: null })
+                        } else {
+                          setMediaStream({ status: 'error', url: null, transcoded: false, message: res.message })
+                        }
+                      })
+                    }
+                  }}
+                  onTimeUpdate={(event) => syncFrameFromVideo(event.currentTarget)}
+                  onSeeked={(event) => syncFrameFromVideo(event.currentTarget)}
+                  onPlay={() => {
+                    wantPlayRef.current = false
+                    setPlaying(true)
+                  }}
+                  onPause={(event) => {
+                    syncFrameFromVideo(event.currentTarget)
+                    if (!wantPlayRef.current) {
+                      setPlaying(false)
+                    }
+                  }}
+                  onEnded={(event) => {
+                    wantPlayRef.current = false
+                    syncFrameFromVideo(event.currentTarget)
+                    setPlaying(false)
+                  }}
+                />
+                {showingVideo && renderArtifactOverlayLayer()}
+              </div>
+
+              {/* Zero-cropping frame comparison overlay (hidden while playing or in Video mode) */}
+              {showRenderedFrame && frame.original && (
+                <div
+                  className="pro-frame-viewport"
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    width: '100%',
+                    height: '100%',
+                    display: showingVideo ? 'none' : 'block',
+                    zIndex: 3,
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div
+                    className="pro-frame-zoom"
+                    style={{
+                      position: 'relative',
+                      width: '100%',
+                      height: '100%',
+                      transform: `scale(${zoom / 100})`,
+                    }}
+                  >
                     {viewMode === 'split' && frame.rendered ? (
                       <div
-                        ref={mediaBoxRef}
+                        ref={!showingVideo ? mediaBoxRef : undefined}
                         className="pro-wipe"
+                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
                         onPointerDown={(event) => {
                           if (!pickBlurMode) handleWipePointer(event, 'down')
                         }}
@@ -1729,131 +2257,100 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                         onPointerUp={finishWipeDrag}
                         onPointerCancel={finishWipeDrag}
                       >
-                        <img className="pro-wipe-base" src={frame.rendered} alt="Rendered frame" draggable={false} />
+                        <img
+                          className="pro-wipe-base"
+                          src={frame.rendered}
+                          alt="Rendered frame"
+                          draggable={false}
+                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
+                        />
                         <div
                           ref={wipeOverlayRef}
                           className="pro-wipe-overlay"
-                          style={{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }}
+                          style={{
+                            position: 'absolute',
+                            inset: 0,
+                            width: '100%',
+                            height: '100%',
+                            clipPath: `inset(0 ${100 - splitPercent}% 0 0)`,
+                          }}
                         >
-                          <img src={frame.original} alt="Original decoded frame" draggable={false} />
+                          <img
+                            src={frame.original}
+                            alt="Original decoded frame"
+                            draggable={false}
+                            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
+                          />
                         </div>
                         <div ref={wipeHandleRef} className="pro-wipe-handle" style={{ left: `${splitPercent}%` }} aria-hidden="true" />
-                        {renderArtifactOverlayLayer()}
+                        {!showingVideo && renderArtifactOverlayLayer()}
                       </div>
                     ) : viewMode === 'side' ? (
-                      <div className="pro-side-by-side">
-                        <figure>
+                      <div
+                        className="pro-side-by-side"
+                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
+                      >
+                        <figure style={{ minHeight: 0, minWidth: 0, width: '100%', height: '100%' }}>
                           <div
-                            ref={mediaBoxRef}
-                            style={{ position: 'relative', width: '100%', height: '100%', minHeight: 0, display: 'grid', placeItems: 'center' }}
+                            ref={!showingVideo ? mediaBoxRef : undefined}
+                            style={{ position: 'relative', minHeight: 0, width: '100%', height: '100%' }}
                           >
-                            <img src={frame.original} alt="Original decoded frame" draggable={false} />
-                            {renderArtifactOverlayLayer()}
+                            <img
+                              src={frame.original}
+                              alt="Original decoded frame"
+                              draggable={false}
+                              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
+                            />
+                            {!showingVideo && renderArtifactOverlayLayer()}
                           </div>
                           <figcaption>Original</figcaption>
                         </figure>
-                        <figure>
-                          {frame.rendered ? (
-                            <img src={frame.rendered} alt="Rendered frame" draggable={false} />
-                          ) : (
-                            <div className="pro-render-placeholder">Render to compare</div>
-                          )}
+                        <figure style={{ minHeight: 0, minWidth: 0, width: '100%', height: '100%' }}>
+                          <div style={{ position: 'relative', minHeight: 0, width: '100%', height: '100%' }}>
+                            {frame.rendered ? (
+                              <img
+                                src={frame.rendered}
+                                alt="Rendered frame"
+                                draggable={false}
+                                style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
+                              />
+                            ) : (
+                              <div className="pro-render-placeholder" style={{ position: 'absolute', inset: 0 }}>
+                                Render to compare
+                              </div>
+                            )}
+                          </div>
                           <figcaption>Rendered</figcaption>
                         </figure>
                       </div>
                     ) : viewMode === 'rendered' && frame.rendered ? (
                       <div
-                        ref={mediaBoxRef}
-                        style={{ position: 'relative', width: '100%', height: '100%', display: 'grid', placeItems: 'center' }}
+                        ref={!showingVideo ? mediaBoxRef : undefined}
+                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
                       >
                         <img
                           src={frame.rendered}
                           alt="Rendered frame"
                           draggable={false}
-                          style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}
+                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
                         />
-                        {renderArtifactOverlayLayer()}
+                        {!showingVideo && renderArtifactOverlayLayer()}
                       </div>
                     ) : (
                       <div
-                        ref={mediaBoxRef}
-                        style={{ position: 'relative', width: '100%', height: '100%', display: 'grid', placeItems: 'center' }}
+                        ref={!showingVideo ? mediaBoxRef : undefined}
+                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
                       >
                         <img
                           src={frame.original}
                           alt="Original decoded frame"
                           draggable={false}
-                          style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}
+                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
                         />
-                        {renderArtifactOverlayLayer()}
+                        {!showingVideo && renderArtifactOverlayLayer()}
                       </div>
                     )}
                   </div>
-                </div>
-              ) : (
-                <div
-                  ref={mediaBoxRef}
-                  style={{ position: 'relative', width: '100%', height: '100%', display: 'grid', placeItems: 'center' }}
-                >
-                  <video
-                    ref={videoRef}
-                    key={`${primaryPath ?? 'none'}|${nativeSource ?? 'none'}`}
-                    className="pro-native-video"
-                    src={nativeSource ?? undefined}
-                    controls
-                    playsInline
-                    muted={muted}
-                    preload="auto"
-                    onLoadedMetadata={(event) => {
-                      const video = event.currentTarget
-                      video.playbackRate = playbackRate
-                      video.muted = muted
-                      if (primaryPath) {
-                        setNativeMeta({
-                          path: primaryPath,
-                          width: video.videoWidth,
-                          height: video.videoHeight,
-                        })
-                      }
-                      if (info && info.fps > 0 && frameIndex > 0) {
-                        const targetTime = frameIndex / info.fps
-                        if (Number.isFinite(targetTime)) {
-                          try {
-                            video.currentTime = targetTime
-                          } catch {
-                            // Ignore if media cannot seek yet.
-                          }
-                        }
-                      }
-                      if (playing && video.paused) {
-                        void video.play().catch(() => setPlaying(false))
-                      }
-                    }}
-                    onError={() => {
-                      if (primaryPath && connection.connected && mediaStream.status === 'idle') {
-                        setMediaStream({ status: 'loading', url: null, transcoded: false, message: 'Retrying via Core media stream…' })
-                        void requestPlayableMediaStream(connection, primaryPath).then((res) => {
-                          if (res.ok) {
-                            setMediaStream({ status: 'ready', url: res.value.streamUrl, transcoded: res.value.transcoded, message: null })
-                          } else {
-                            setMediaStream({ status: 'error', url: null, transcoded: false, message: res.message })
-                          }
-                        })
-                      }
-                    }}
-                    onTimeUpdate={(event) => syncFrameFromVideo(event.currentTarget)}
-                    onSeeked={(event) => syncFrameFromVideo(event.currentTarget)}
-                    onPlay={() => setPlaying(true)}
-                    onPause={(event) => {
-                      syncFrameFromVideo(event.currentTarget)
-                      setPlaying(false)
-                    }}
-                    onEnded={(event) => {
-                      syncFrameFromVideo(event.currentTarget)
-                      setPlaying(false)
-                    }}
-                  />
-                  {renderArtifactOverlayLayer()}
                 </div>
               )}
 
@@ -1933,7 +2430,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 </div>
               )}
 
-              {viewMode === 'split' && frame.rendered && !useNativeVideoPlayer && (
+              {viewMode === 'split' && frame.rendered && !showingVideo && (
                 <input
                   type="range"
                   className="pro-wipe-slider"
@@ -1950,7 +2447,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               )}
             </div>
 
-            {sourceStrip}
+            {sources.length > 1 ? sourceStrip : null}
 
             <div className="pro-timeline-bar">
               <div className="pro-timeline-transport">
@@ -1966,7 +2463,13 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 <button type="button" className="pro-icon-btn" onClick={() => stepFrame(-1)} disabled={!info} aria-label="Step back one frame">
                   -1f
                 </button>
-                <button type="button" className="pro-btn-tonal" onClick={togglePlayback} disabled={!info && !nativeSource}>
+                <button
+                  type="button"
+                  className="pro-btn-tonal"
+                  onClick={togglePlayback}
+                  disabled={!info && !nativeSource}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', whiteSpace: 'nowrap' }}
+                >
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
                     {playing ? <path d="M9 6v12M15 6v12" /> : <path d="m8 5 11 7-11 7z" />}
                   </svg>
@@ -2005,6 +2508,27 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                   {muted ? 'Muted' : 'Audio'}
                 </button>
                 <span className="pro-timecode">{formatFrameReadout(frameIndex, info?.frameCount ?? null, info?.fps ?? 0)}</span>
+                <label
+                  className="pro-auto-render"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap', fontSize: '0.75rem', marginLeft: 'auto' }}
+                >
+                  <input type="checkbox" checked={autoRender} onChange={(event) => setAutoRender(event.currentTarget.checked)} />
+                  Auto-render on scrub
+                </label>
+                <span
+                  className={`pro-timeline-note${frame.status === 'error' ? ' pro-timeline-note-error' : ''}`}
+                  role="status"
+                  title={timelineNote}
+                  style={{
+                    flex: '0 1 240px',
+                    fontSize: '0.75rem',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {timelineNote}
+                </span>
               </div>
               <input
                 type="range"
@@ -2014,6 +2538,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 value={info ? frameIndex : 0}
                 disabled={!info}
                 onChange={(event) => {
+                  wantPlayRef.current = false
                   setPlaying(false)
                   const nextFrame = clampFrame(Number(event.currentTarget.value), maxFrame)
                   setFrameIndex(nextFrame)
@@ -2021,27 +2546,6 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 }}
                 aria-label="Frame scrubber"
               />
-              <div className="pro-render-controls">
-                <button
-                  type="button"
-                  className="pro-btn-primary pro-render-btn"
-                  onClick={() => void requestFrame(true, { switchToSplit: true })}
-                  disabled={renderDisabled}
-                >
-                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-                    <rect x="4" y="4" width="16" height="16" rx="2" />
-                    <path d="M8 15l3-3 2 2 3-4 2 5H8z" />
-                  </svg>
-                  Render Frame
-                </button>
-                <label className="pro-auto-render">
-                  <input type="checkbox" checked={autoRender} onChange={(event) => setAutoRender(event.currentTarget.checked)} />
-                  Auto-render on scrub
-                </label>
-                <p className={`pro-timeline-note${frame.status === 'error' ? ' pro-timeline-note-error' : ''}`} role="status">
-                  {timelineNote}
-                </p>
-              </div>
             </div>
             <div className="pro-span-track-slot">
               {spanTrackSlot !== undefined ? spanTrackSlot : (

@@ -1284,6 +1284,8 @@ def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRout
         base_headers = {
             "Accept-Ranges": "bytes",
             "Cache-Control": "private, max-age=3600",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "Accept-Ranges, Content-Range, Content-Length",
         }
         if byte_range == (-1, -1):
             return Response(

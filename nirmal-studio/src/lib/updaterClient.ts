@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 
-export const CURRENT_APP_VERSION = '1.5.0'
+export const CURRENT_APP_VERSION = '1.6.0'
 export const CUSTOM_UPDATE_FEED_URL_STORAGE_KEY = 'nirmal.updater-feed-url.v1'
 
 export type UpdateCheckStatus =

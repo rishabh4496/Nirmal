@@ -581,14 +581,25 @@
     display: block;
     width: 100%;
     min-width: 0;
-    height: 8px;
+    height: 18px;
     overflow: hidden;
     border: 1px solid var(--nrm-border-strong);
     border-radius: var(--nrm-radius-sm);
     background: var(--nrm-bg-app);
   }
 
-  .nrm-span-track > *,
+  .nrm-span-track.nrm-span-track-empty {
+    display: flex;
+    height: auto;
+    min-height: 28px;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    color: var(--nrm-text-muted);
+    font-size: 0.75rem;
+    line-height: 1.4;
+  }
+
   .nrm-span-marker {
     position: absolute;
     top: 0;
@@ -599,17 +610,14 @@
     background: var(--nrm-warning);
   }
 
-  .nrm-span-track [data-kind='clean'],
   .nrm-span-marker[data-kind='clean'] {
     background: var(--nrm-success);
   }
 
-  .nrm-span-track [data-kind='mosaic'],
   .nrm-span-marker[data-kind='mosaic'] {
     background: var(--nrm-warning);
   }
 
-  .nrm-span-track [data-kind='rescue'],
   .nrm-span-marker[data-kind='rescue'] {
     background: var(--nrm-danger);
   }
@@ -858,8 +866,8 @@
     position: relative;
     display: grid;
     min-width: 0;
-    min-height: 240px;
-    flex: 1 1 auto;
+    min-height: 260px;
+    flex: 1 1 0;
     place-items: center;
     overflow: hidden;
     border-bottom: 1px solid var(--nrm-border);
@@ -869,15 +877,32 @@
 
   .pro-frame-viewport,
   .pro-frame-zoom {
+    position: absolute;
+    inset: 0;
     display: grid;
     width: 100%;
     height: 100%;
     min-width: 0;
     min-height: 0;
+    overflow: hidden;
     place-items: center;
   }
 
+  .pro-frame-zoom {
+    transform-origin: center center;
+  }
+
+  .pro-frame-zoom > div {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
   .pro-frame-zoom > img,
+  .pro-frame-zoom img,
   .pro-wipe,
   .pro-side-by-side,
   .pro-native-video {
@@ -887,11 +912,13 @@
   }
 
   .pro-wipe {
-    position: relative;
+    position: absolute;
+    inset: 0;
     display: grid;
     width: 100%;
     height: 100%;
-    min-height: 200px;
+    min-width: 0;
+    min-height: 0;
     place-items: center;
     overflow: hidden;
   }
@@ -916,9 +943,14 @@
   }
 
   .pro-side-by-side {
+    position: absolute;
+    inset: 0;
     display: grid;
     width: 100%;
     height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--nrm-space-2);
     padding: var(--nrm-space-2);
@@ -957,8 +989,13 @@
   }
 
   .pro-native-video {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
     background: var(--nrm-viewer-matte);
   }
 
@@ -1116,17 +1153,22 @@
     font-size: 0.8125rem;
   }
 
+  .pro-profiles-list,
   .pro-profile-chips {
     display: flex;
-    flex-wrap: wrap;
-    gap: var(--nrm-space-1);
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 6px;
     margin: var(--nrm-space-2) 0 0;
-    padding: 0;
+    padding: 0 0 4px;
     list-style: none;
+    scrollbar-width: thin;
   }
 
   .pro-profile-chip-wrap {
-    padding: 0 2px 0 var(--nrm-space-2);
+    flex: 0 0 auto;
+    padding: 0 4px 0 var(--nrm-space-2);
+    white-space: nowrap;
   }
 
   .pro-profile-chip {
@@ -1348,7 +1390,13 @@
   .nirmal-prefs-primary-button,
   .m3-hub-btn-primary,
   .m3-deck-launch {
+    display: inline-flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
     min-height: var(--nrm-control-height);
+    height: 32px;
     padding: 0 var(--nrm-space-3);
     border: 1px solid var(--nrm-accent);
     border-radius: var(--nrm-radius-sm);
@@ -1356,6 +1404,7 @@
     color: var(--nrm-on-accent);
     font-size: 0.8125rem;
     font-weight: 600;
+    white-space: nowrap;
   }
 
   .pro-btn-primary:hover:not(:disabled),
@@ -1372,6 +1421,7 @@
   .pro-btn-tonal,
   .pro-btn-ghost,
   .pro-icon-btn,
+  .pro-timeline-transport button,
   .m3-btn-tonal,
   .m3-btn-ghost,
   .nirmal-prefs-secondary-button,
@@ -1379,7 +1429,13 @@
   .m3-hub-btn,
   .m3-hub-icon-btn,
   .pipeline-viz-btn {
+    display: inline-flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
     min-height: var(--nrm-control-height);
+    height: 32px;
     padding: 0 var(--nrm-space-3);
     border: 1px solid var(--nrm-control-border);
     border-radius: var(--nrm-radius-sm);
@@ -1387,6 +1443,15 @@
     color: var(--nrm-text-primary);
     font-size: 0.8125rem;
     font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .pro-btn-primary svg,
+  .pro-start-btn svg,
+  .pro-btn-tonal svg,
+  .pro-btn-ghost svg,
+  .pro-timeline-transport button svg {
+    flex-shrink: 0;
   }
 
   .pro-btn-ghost {
@@ -1397,9 +1462,10 @@
   .nirmal-prefs-icon-button,
   .m3-hub-icon-btn,
   .pipeline-viz-btn {
-    display: inline-grid;
+    display: inline-flex;
     min-width: var(--nrm-control-height);
-    place-items: center;
+    align-items: center;
+    justify-content: center;
     padding: 0 var(--nrm-space-2);
   }
 
