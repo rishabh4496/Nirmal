@@ -20,6 +20,7 @@ import { SUPPORTED_SUBTITLE_CHECKPOINTS } from './types.ts';
 import type {
   BackendAvailability,
   ConvertSettings,
+  DraftSourceItem,
   OutputContainer,
   OutputSettings,
   PreflightCheck,
@@ -49,6 +50,94 @@ export const NIR014_CONTRACT_SUBTITLE_MODES: readonly SubtitleMode[] = [
 
 /** Pinned checkpoint supported by backend NIR-013 (`engine.py`) and NIR-014 (`models_v2.py`). */
 export const NIR013_PINNED_CHECKPOINT = 'faster-whisper-small' as const;
+
+export interface DraftSourcesGateResult {
+  allowed: boolean;
+  message: string | null;
+}
+
+/**
+ * Blocks queue submission until every source is an absolute local path whose
+ * desktop path inspection has completed successfully.
+ */
+export function evaluateDraftSourcesGate(sources: readonly DraftSourceItem[]): DraftSourcesGateResult {
+  if (sources.length === 0) {
+    return { allowed: false, message: 'Add at least one file or folder before submitting.' };
+  }
+
+  const pendingSource = sources.find((source) => {
+    const status = source.localCheck?.status;
+    return status === 'checking'
+      || (status === 'unchecked' && /\bchecking\b/i.test(source.localCheck?.message ?? ''));
+  });
+  if (pendingSource) {
+    return { allowed: false, message: 'Validating source file paths…' };
+  }
+
+  for (const source of sources) {
+    const path = typeof source.path === 'string' ? source.path.trim() : '';
+    const name = draftSourceName(source, path);
+    if (!path) {
+      return { allowed: false, message: `Source "${name}" has an empty path. Select a local file or folder and add it again.` };
+    }
+    if (!isAbsoluteLocalSourcePath(path)) {
+      return {
+        allowed: false,
+        message: `Source "${name}" is not an absolute local disk path. Select a local file or folder, or enter its full path.`,
+      };
+    }
+
+    const check = source.localCheck;
+    if (!check) {
+      return {
+        allowed: false,
+        message: `Source "${name}" has not been validated. Add it from the desktop file picker or check that the local path exists.`,
+      };
+    }
+    if (check.ok === false || check.status === 'missing' || check.status === 'unreadable'
+      || check.status === 'reparse_blocked' || check.status === 'invalid') {
+      const detail = check.message?.trim() || localCheckFailureDetail(check.status);
+      return {
+        allowed: false,
+        message: `Cannot use source "${name}": ${detail} Choose an existing readable local file or folder and add it again.`,
+      };
+    }
+    if (check.status !== 'exists') {
+      const browserFallback = /desktop shell/i.test(check.message ?? '');
+      return {
+        allowed: false,
+        message: browserFallback
+          ? `Source "${name}" needs a local disk path check. Use the Nirmal Studio desktop app and select an existing local file or folder.`
+          : `Source "${name}" is not validated yet. Wait for local path validation to finish before submitting.`,
+      };
+    }
+  }
+
+  return { allowed: true, message: null };
+}
+
+function isAbsoluteLocalSourcePath(path: string): boolean {
+  return path.startsWith('/')
+    || /^[A-Za-z]:[\\/]/.test(path)
+    || path.startsWith('\\\\')
+    || path.startsWith('//');
+}
+
+function draftSourceName(source: DraftSourceItem, trimmedPath: string): string {
+  const normalized = trimmedPath.replace(/[\\/]+$/, '');
+  const lastSeparator = Math.max(normalized.lastIndexOf('\\'), normalized.lastIndexOf('/'));
+  return lastSeparator >= 0 ? normalized.slice(lastSeparator + 1) || source.kind : normalized || source.kind;
+}
+
+function localCheckFailureDetail(status: NonNullable<DraftSourceItem['localCheck']>['status']): string {
+  switch (status) {
+    case 'missing': return 'The path does not exist.';
+    case 'unreadable': return 'The path could not be read.';
+    case 'reparse_blocked': return 'The path contains a Windows reparse point.';
+    case 'invalid': return 'The path is invalid.';
+    default: return 'The path check failed.';
+  }
+}
 
 export const MODE_LABELS: Record<UpscaleMode, string> = {
   upscale_only: 'Standalone upscaling',

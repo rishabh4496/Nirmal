@@ -24,6 +24,7 @@ import {
   NIR013_PINNED_CHECKPOINT,
   buildBatchQueueModeSummary,
   describeSubtitleContainerBehavior,
+  evaluateDraftSourcesGate,
   isSubtitleMode,
 } from './subtitleWorkflow';
 import {
@@ -74,7 +75,7 @@ export type BatchQueuePanelProps = {
   onResumeItem?: (jobId: string) => void;
   onStopItem?: (jobId: string) => void;
   /** Optional desktop file opener; called only after lexical + non-following shell validation passes. */
-  onOpenOutputFile?: (validatedPath: string) => void | Promise<void>;
+  onOpenOutputFile?: (validatedPath: string) => void | DesktopOutputOpenResult | Promise<void | DesktopOutputOpenResult>;
   /** Optional 1-click route to load a completed output into Convert & Compress. */
   onSendToConverter?: (validatedPath: string) => void;
 };
@@ -118,6 +119,7 @@ function mergeLegacyProgress(
   return { ...item, progress: legacy };
 }
 
+type DesktopOutputOpenResult = { ok: boolean; message: string };
 type PathActionState = { status: 'verifying' | 'valid' | 'blocked' | 'copied'; message: string };
 
 function VerifiedPathActions({
@@ -135,7 +137,7 @@ function VerifiedPathActions({
   allowedRoot?: string | null;
   lexicalValid: boolean;
   lexicalReason?: string;
-  onOpenOutputFile?: (validatedPath: string) => void | Promise<void>;
+  onOpenOutputFile?: (validatedPath: string) => void | DesktopOutputOpenResult | Promise<void | DesktopOutputOpenResult>;
 }) {
   const [actionState, setActionState] = useState<PathActionState | null>(null);
   const mountedRef = useRef(true);
@@ -154,11 +156,22 @@ function VerifiedPathActions({
     const requestId = ++requestIdRef.current;
     const isCurrent = () => mountedRef.current && requestIdRef.current === requestId;
     setActionState({ status: 'verifying', message: 'Validating local path…' });
-    const result = await verifyLocalOutputBeforeOpen(path, {
-      sourceInputPath,
-      allowedRoot: allowedRoot ?? null,
-      requireAllowedRoot: true,
-    });
+    let result: Awaited<ReturnType<typeof verifyLocalOutputBeforeOpen>>;
+    try {
+      result = await verifyLocalOutputBeforeOpen(path, {
+        sourceInputPath,
+        allowedRoot: allowedRoot ?? null,
+        requireAllowedRoot: true,
+      });
+    } catch (error) {
+      if (isCurrent()) {
+        setActionState({
+          status: 'blocked',
+          message: error instanceof Error ? error.message : 'Could not validate this output path.',
+        });
+      }
+      return;
+    }
     if (!isCurrent()) return;
     if (!result.valid) {
       setActionState({ status: 'blocked', message: result.reason });
@@ -166,9 +179,11 @@ function VerifiedPathActions({
     }
     if (openAfter && onOpenOutputFile) {
       try {
-        await onOpenOutputFile(result.normalizedPath);
+        const openResult = await onOpenOutputFile(result.normalizedPath);
         if (isCurrent()) {
-          setActionState({ status: 'valid', message: 'Validated and sent to desktop opener.' });
+          setActionState(openResult && !openResult.ok
+            ? { status: 'blocked', message: openResult.message || 'Desktop file opener failed.' }
+            : { status: 'valid', message: openResult?.message || 'Opened in Explorer.' });
         }
       } catch (error) {
         if (isCurrent()) {
@@ -324,7 +339,7 @@ function PartArtifactRow({
 }: {
   part: JobPartView;
   item: BatchItemView;
-  onOpenOutputFile?: (validatedPath: string) => void | Promise<void>;
+  onOpenOutputFile?: (validatedPath: string) => void | DesktopOutputOpenResult | Promise<void | DesktopOutputOpenResult>;
 }) {
   const partRoot = item.temp_root ?? item.output_root ?? null;
   const validation = validateVerifiedPartOutput(part, {
@@ -391,7 +406,7 @@ function ItemCard({
   onPauseItem?: (jobId: string) => void;
   onResumeItem?: (jobId: string) => void;
   onStopItem?: (jobId: string) => void;
-  onOpenOutputFile?: (validatedPath: string) => void | Promise<void>;
+  onOpenOutputFile?: (validatedPath: string) => void | DesktopOutputOpenResult | Promise<void | DesktopOutputOpenResult>;
   onSendToConverter?: (validatedPath: string) => void;
 }) {
   const label = fileNameFromPath(item.input);
@@ -774,10 +789,11 @@ export function BatchQueuePanel({
   const [manualKind, setManualKind] = useState<'file' | 'directory'>('file');
   const backendBlocker = availabilityBlocker(backendAvailability);
   const checksBlocker = preflightBlocker(preflightChecks);
-  const draftBlocker = draftSources.length === 0 ? 'Add at least one file or folder before submitting.' : null;
-  const submitBlocker = backendBlocker ?? checksBlocker ?? draftBlocker;
+  const draftSourcesGate = evaluateDraftSourcesGate(draftSources);
+  const sourceBlocker = draftSourcesGate.allowed ? null : draftSourcesGate.message;
+  const submitBlocker = sourceBlocker ?? backendBlocker ?? checksBlocker;
   const hasOneExplicitFile = draftSources.length === 1 && draftSources[0]?.kind === 'file';
-  const singleBlocker = backendBlocker ?? checksBlocker ?? (hasOneExplicitFile ? null : 'Single-job submission requires exactly one explicit file.');
+  const singleBlocker = sourceBlocker ?? backendBlocker ?? checksBlocker ?? (hasOneExplicitFile ? null : 'Single-job submission requires exactly one explicit file.');
   const canSubmitBatch = submitBlocker === null;
   const canSubmitSingle = singleBlocker === null;
   const subtitleOnly = mode === 'subtitle_only';

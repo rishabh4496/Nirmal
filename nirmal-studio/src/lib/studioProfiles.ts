@@ -23,7 +23,11 @@ import type {
   UpscaleMode,
   UpscaleSettings,
 } from '../components/upscale/types'
-import type { RestorationSettingsSubset } from './upscaleApiV2'
+import type {
+  CapabilitiesV2Response,
+  ModelDescriptorV2,
+  RestorationSettingsSubset,
+} from './upscaleApiV2'
 
 export const STUDIO_PROFILES_STORAGE_KEY = 'nirmal.studio.profiles.v2'
 export const MAX_CUSTOM_STUDIO_PROFILES = 50
@@ -31,6 +35,94 @@ const STORAGE_SCHEMA_VERSION = 2
 
 export const RESTORATION_MODEL_IDS = ['kiyo-v4', 'kiyo-ltx-v1.2'] as const
 export type RestorationModelId = (typeof RESTORATION_MODEL_IDS)[number]
+
+/** API v2 readiness snapshot used by model selectors. `models` comes from /api/v2/models. */
+export type CapabilitiesV2Snapshot = Pick<CapabilitiesV2Response, 'pipeline'> & {
+  models?: readonly Pick<ModelDescriptorV2, 'model_id' | 'family' | 'selectable'>[]
+}
+
+export type ReadyModelIds = {
+  restoration: string[]
+  upscale: string[]
+}
+
+const PREFERRED_RESTORATION_MODEL_IDS = ['kiyo-v4', 'kiyo-ltx-v1.2'] as const
+const PREFERRED_UPSCALE_MODEL_IDS = ['fast.span', 'fast.realplksr', 'fast.realesrgan-x4plus'] as const
+
+/**
+ * Selects a ready restoration model without overriding a user selection or a
+ * current model that is already in the installed-and-ready list.
+ */
+export function resolveReadyRestorationModel(
+  currentModelId: string,
+  availableModels: readonly string[] | null | undefined,
+  explicitUserSelection: boolean,
+): string {
+  if (explicitUserSelection) return currentModelId
+  const readyModels = cleanModelIds(availableModels)
+  if (readyModels.includes(currentModelId)) return currentModelId
+  return PREFERRED_RESTORATION_MODEL_IDS.find((modelId) => readyModels.includes(modelId))
+    ?? readyModels[0]
+    ?? currentModelId
+}
+
+/**
+ * Selects a ready upscale model without overriding a user selection or a
+ * current model that is already in the installed-and-ready list.
+ */
+export function resolveReadyUpscaleModel(
+  currentModelId: string,
+  availableModels: readonly string[] | null | undefined,
+  explicitUserSelection: boolean,
+): string {
+  if (explicitUserSelection) return currentModelId
+  const readyModels = cleanModelIds(availableModels)
+  if (readyModels.includes(currentModelId)) return currentModelId
+  return PREFERRED_UPSCALE_MODEL_IDS.find((modelId) => readyModels.includes(modelId))
+    ?? readyModels[0]
+    ?? currentModelId
+}
+
+/** Extracts ready restoration IDs from mode readiness and selectable upscale IDs from the model list. */
+export function extractReadyModelIds(capabilities: CapabilitiesV2Snapshot | null | undefined): ReadyModelIds {
+  if (!capabilities) return { restoration: [], upscale: [] }
+
+  const restoration = new Set<string>()
+  const modes = capabilities.pipeline.modes
+  if (modes) {
+    for (const mode of Object.values(modes)) {
+      for (const modelId of cleanModelIds(mode.restoration_models_ready)) restoration.add(modelId)
+    }
+  }
+
+  const upscale = new Set<string>()
+  for (const model of capabilities.models ?? []) {
+    if (model.selectable && typeof model.model_id === 'string' && model.model_id.trim()) {
+      upscale.add(model.model_id.trim())
+    }
+  }
+
+  // Newer capability producers expose these IDs directly; keep support for
+  // that shape so callers can use one snapshot without a parallel model list.
+  const rawPipeline = capabilities.pipeline as unknown as Record<string, unknown>
+  for (const modelId of cleanModelIds(rawPipeline.upscale_models_ready)) upscale.add(modelId)
+  const rawComponents = rawPipeline.components
+  if (isRecord(rawComponents) && isRecord(rawComponents.upscale)) {
+    for (const modelId of cleanModelIds(rawComponents.upscale.verified_models)) upscale.add(modelId)
+    for (const modelId of cleanModelIds(rawComponents.upscale.models_ready)) upscale.add(modelId)
+  }
+
+  return { restoration: [...restoration], upscale: [...upscale] }
+}
+
+function cleanModelIds(modelIds: unknown): string[] {
+  if (!Array.isArray(modelIds)) return []
+  const unique = new Set<string>()
+  for (const modelId of modelIds) {
+    if (typeof modelId === 'string' && modelId.trim()) unique.add(modelId.trim())
+  }
+  return [...unique]
+}
 
 export const RESCUE_MODES = ['auto_guided', 'direct_diffusion', 'two_stage'] as const
 export type RescueMode = (typeof RESCUE_MODES)[number]
