@@ -83,9 +83,24 @@ discarding fields.
 
 ## Readiness boundary
 
-Service readiness is not processing readiness. The current server has no bound
-production v2 executor and the current verified model registry does not admit
-the required models. API health may report a ready local service while processing
-capability is false. Submission must remain fail-closed until the exact worker,
-model/license evidence, device path, durable Stop/recovery, mux and verification
-paths are implemented and verified.
+Service readiness is not processing readiness. API health reports local service
+status alongside live 4-Rung GPU preflight (`RUNG_1_TENSORRT_RTX` through
+`RUNG_4_DIAGNOSTIC_CPU`) and per-mode readiness. Submission remains fail-closed
+when required verified weights or GPU runtimes are absent, and silent CPU
+fallback is forbidden when a healthy CUDA GPU is present.
+
+## Revamp v2 Verification & Coverage Policy
+
+- **Non-destructive verification default (`telemetry_only`, `strict_auto_revert=false`):**
+  Stage 3 verification computes span quality metrics and attaches review badges
+  to the timeline/job result, without silently discarding restored spans or
+  reverting them to degraded source frames unless `strict_auto_revert=true` is
+  explicitly requested.
+- **Coverage modes:** Jobs and Instant Frame requests declare one of
+  `auto_spans`, `manual_brush`, or `full_frame`.
+- **Instant Frame WebSocket:** `/api/v2/preview/ws` uses monotonic
+  `request_seq: uint64` cancellation with two-tier progressive output
+  (`tier: 1` fast pass, `tier: 2` 9-to-17-frame temporal pass).
+- **VRAM tiers:** Legacy canonical tiers (`TIER_6GB_RTX3060`, `TIER_12GB_RTX4070`)
+  are preserved alongside revamp v2 capacity tiers (`TIER_8GB`, `TIER_12GB`,
+  `TIER_16GB`, `TIER_24GB_PLUS`) for resident model pool budgeting.

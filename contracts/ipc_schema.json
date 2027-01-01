@@ -221,7 +221,207 @@
         "skipped_frames": {"type": "integer", "minimum": 0},
         "reconstructed_frames": {"type": "integer", "minimum": 0},
         "bottleneck_stage": {"type": ["string", "null"]},
-        "worker_pid": {"type": ["integer", "null"], "minimum": 1}
+        "worker_pid": {"type": ["integer", "null"], "minimum": 1},
+        "gpu_rung": {"oneOf": [{"$ref": "#/$defs/gpuAccelerationRung"}, {"type": "null"}]},
+        "vram_tier": {"oneOf": [{"$ref": "#/$defs/vramTier"}, {"type": "null"}]}
+      }
+    },
+    "gpuAccelerationRung": {
+      "type": "string",
+      "enum": [
+        "RUNG_1_TENSORRT_RTX",
+        "RUNG_2_TORCH_COMPILE_OR_ORT_CUDA",
+        "RUNG_3_PYTORCH_CUDA_FP16",
+        "RUNG_4_DIAGNOSTIC_CPU"
+      ]
+    },
+    "vramTier": {
+      "type": "string",
+      "enum": [
+        "TIER_6GB_RTX3060",
+        "TIER_8GB",
+        "TIER_12GB_RTX4070",
+        "TIER_12GB",
+        "TIER_16GB",
+        "TIER_24GB_PLUS"
+      ]
+    },
+    "gpuPreflightStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "active_rung",
+        "preferred_rung",
+        "cuda_available",
+        "diagnostic_cpu_fallback_allowed",
+        "diagnostic_cpu_active",
+        "device_name",
+        "driver_version",
+        "vram_total_mb",
+        "vram_free_mb",
+        "vram_tier",
+        "wddm_mode",
+        "trt_rtx_available",
+        "ort_cuda_available",
+        "pynv_codec_available",
+        "degraded_reason"
+      ],
+      "properties": {
+        "active_rung": {"$ref": "#/$defs/gpuAccelerationRung"},
+        "preferred_rung": {"$ref": "#/$defs/gpuAccelerationRung"},
+        "cuda_available": {"type": "boolean"},
+        "diagnostic_cpu_fallback_allowed": {"type": "boolean"},
+        "diagnostic_cpu_active": {"type": "boolean"},
+        "device_name": {"type": ["string", "null"]},
+        "driver_version": {"type": ["string", "null"]},
+        "vram_total_mb": {"type": ["number", "null"], "minimum": 0},
+        "vram_free_mb": {"type": ["number", "null"], "minimum": 0},
+        "vram_tier": {"oneOf": [{"$ref": "#/$defs/vramTier"}, {"type": "null"}]},
+        "wddm_mode": {"type": ["string", "null"]},
+        "trt_rtx_available": {"type": "boolean"},
+        "ort_cuda_available": {"type": "boolean"},
+        "pynv_codec_available": {"type": "boolean"},
+        "degraded_reason": {"type": ["string", "null"]}
+      }
+    },
+    "coverageMode": {
+      "type": "string",
+      "enum": ["auto_spans", "manual_brush", "full_frame"]
+    },
+    "manualBrushStroke": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stroke_id", "frame_index", "points", "radius_px", "erase"],
+      "properties": {
+        "stroke_id": {"type": "string", "minLength": 1},
+        "frame_index": {"type": "integer", "minimum": 0},
+        "start_frame": {"type": ["integer", "null"], "minimum": 0},
+        "end_frame": {"type": ["integer", "null"], "minimum": 0},
+        "propagate_mode": {"type": "string", "enum": ["none", "bbox_track", "optical_flow"]},
+        "points": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {"type": "number", "minimum": 0, "maximum": 1}
+          }
+        },
+        "radius_px": {"type": "number", "exclusiveMinimum": 0},
+        "erase": {"type": "boolean"}
+      }
+    },
+    "faceIdentityPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["face_enhancement_enabled", "face_backend", "face_identity_lock_enabled", "fidelity"],
+      "properties": {
+        "face_enhancement_enabled": {"type": "boolean"},
+        "face_backend": {"type": "string", "enum": ["auto", "codeformer", "gfpgan"]},
+        "face_identity_lock_enabled": {"type": "boolean"},
+        "allow_non_commercial_identity_models": {"type": "boolean"},
+        "reference_face_path": {"type": ["string", "null"]},
+        "reference_frame_index": {"type": ["integer", "null"], "minimum": 0},
+        "fidelity": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+    "loraModulePayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "strength", "enabled"],
+      "properties": {
+        "module_id": {"type": ["string", "null"]},
+        "path": {"type": "string", "minLength": 1},
+        "strength": {"type": "number", "minimum": 0, "maximum": 2},
+        "enabled": {"type": "boolean"}
+      }
+    },
+    "spliceMode": {
+      "type": "string",
+      "enum": ["auto", "smart_gop", "full_reencode"]
+    },
+    "verificationPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "strict_auto_revert"],
+      "properties": {
+        "mode": {"type": "string", "enum": ["telemetry_only", "strict_auto_revert"]},
+        "strict_auto_revert": {"type": "boolean", "default": false},
+        "residual_block_threshold": {"type": "number", "minimum": 0, "maximum": 1},
+        "minimum_sharpness_gain": {"type": "number", "minimum": 0}
+      }
+    },
+    "instantFrameTier": {
+      "type": "integer",
+      "enum": [1, 2]
+    },
+    "instantFrameWsRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_seq", "path", "media_kind", "render_mode", "coverage_mode"],
+      "properties": {
+        "type": {"const": "preview.request"},
+        "request_seq": {"type": "integer", "minimum": 1},
+        "path": {"type": "string", "minLength": 1},
+        "media_kind": {"type": "string", "enum": ["video", "image"]},
+        "frame_index": {"type": ["integer", "null"], "minimum": 0},
+        "timestamp_seconds": {"type": ["number", "null"], "minimum": 0},
+        "render_mode": {"type": "string"},
+        "coverage_mode": {"$ref": "#/$defs/coverageMode"},
+        "tiers": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/instantFrameTier"},
+          "minItems": 1,
+          "maxItems": 2
+        },
+        "temporal_window_frames": {"type": "integer", "minimum": 1, "maximum": 17},
+        "roi_box": {
+          "oneOf": [
+            {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "items": {"type": "number", "minimum": 0, "maximum": 1}
+            },
+            {"type": "null"}
+          ]
+        },
+        "manual_strokes": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/manualBrushStroke"}
+        },
+        "restoration_model_id": {"type": "string"},
+        "restoration_strength": {"type": "number", "minimum": 0.2, "maximum": 1.5},
+        "blur_backend": {"type": "string"},
+        "face_identity": {"oneOf": [{"$ref": "#/$defs/faceIdentityPayload"}, {"type": "null"}]},
+        "lora_modules": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/loraModulePayload"}
+        },
+        "upscale_model_id": {"type": ["string", "null"]},
+        "scale_factor": {"type": ["number", "null"]},
+        "non_commercial_accepted": {"type": "boolean"}
+      }
+    },
+    "instantFrameWsResponseHeader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_seq", "tier", "frame_index", "width", "height", "mime_type", "elapsed_ms", "gpu_rung", "temporal_window_used", "cancelled"],
+      "properties": {
+        "type": {"type": "string", "enum": ["preview.frame", "preview.cancelled", "preview.error"]},
+        "request_seq": {"type": "integer", "minimum": 1},
+        "tier": {"oneOf": [{"$ref": "#/$defs/instantFrameTier"}, {"type": "null"}]},
+        "frame_index": {"type": "integer", "minimum": 0},
+        "width": {"type": "integer", "minimum": 0},
+        "height": {"type": "integer", "minimum": 0},
+        "mime_type": {"type": "string", "enum": ["image/webp", "image/png", "application/octet-stream"]},
+        "elapsed_ms": {"type": "number", "minimum": 0},
+        "gpu_rung": {"oneOf": [{"$ref": "#/$defs/gpuAccelerationRung"}, {"type": "null"}]},
+        "temporal_window_used": {"type": "integer", "minimum": 0},
+        "cancelled": {"type": "boolean"},
+        "asset_url": {"type": ["string", "null"]},
+        "error": {"oneOf": [{"$ref": "#/$defs/apiError"}, {"type": "null"}]}
       }
     }
   }

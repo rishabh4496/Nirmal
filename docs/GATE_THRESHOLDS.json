@@ -1,0 +1,23 @@
+{
+  "gate_mode": "BALANCED",
+  "tier_a_hard_blockers": {
+    "require_clean_compile_and_types": true,
+    "forbid_silent_cpu_fallback_when_cuda_present": true,
+    "forbid_mock_passthrough_in_production_paths": true,
+    "forbid_silent_source_revert_in_verified_muxer": true,
+    "require_tauri_handshake_and_job_object_cleanup": true
+  },
+  "tier_b_adjustable_targets": {
+    "ui_shell_target_max_loc": 350,
+    "ui_complex_canvas_hard_max_loc": 650,
+    "gpu_acceleration_min_rung": "RUNG_3_PYTORCH_CUDA_FP16",
+    "gpu_acceleration_preferred_rung": "RUNG_1_TENSORRT_RTX",
+    "instant_frame_tier1_target_ms_rtx": 220,
+    "missing_local_weights_policy": "SYNTHETIC_TENSOR_CONTRACT_PASS_AND_FLAG",
+    "missing_host_installer_compiler_policy": "VALIDATE_SCRIPTS_MANIFESTS_AND_FLAG"
+  },
+  "tier_c_retry_and_quarantine": {
+    "max_autofix_loops_per_gate": 2,
+    "quarantine_non_critical_edge_tests_to_ledger": true
+  }
+}
