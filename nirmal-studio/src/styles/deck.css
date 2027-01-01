@@ -58,6 +58,12 @@
     transform: rotate(90deg);
   }
 
+  .op-deck-section-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
   /* ---- Presets + coverage -------------------------------------------------------------- */
   .op-preset-bar {
     display: flex;
@@ -136,12 +142,12 @@
 
   /* ---- Model cards + rung tags --------------------------------------------------------- */
   .op-model-card {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 4px 8px;
-    align-items: center;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
     width: 100%;
-    padding: 8px 10px;
+    padding: 10px;
     border: 1px solid var(--op-border-subtle);
     border-radius: var(--op-radius-md);
     background: var(--op-well);
@@ -153,9 +159,36 @@
     transform: translate3d(0, -1px, 0);
   }
 
-  .op-model-card:is([aria-pressed='true'], [aria-checked='true'], [data-active='true']) {
+  .op-model-card:is([aria-pressed='true'], [aria-checked='true'], [data-active='true'], [data-selected='true']) {
     border-color: var(--op-accent);
     background: var(--op-accent-soft);
+  }
+
+  .op-model-select {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--op-ink);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .op-model-select > small {
+    color: var(--op-ink-muted);
+    font-size: 0.75rem;
+    line-height: 1.35;
+  }
+
+  .op-model-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
   }
 
   .op-model-card[data-installed='false'] {
@@ -240,6 +273,7 @@
     z-index: 2;
     display: flex;
     flex: none;
+    flex-wrap: wrap;
     gap: 8px;
     margin: auto -12px 0;
     padding: 10px 12px;
@@ -248,9 +282,15 @@
     box-shadow: inset 0 1px 0 var(--op-rim-specular);
   }
 
-  .op-cta-bar > *,
-  .op-deck-cta > * {
-    flex: 1;
+  .op-cta-bar > .op-note,
+  .op-deck-cta > .op-note {
+    flex: 1 1 100%;
+    margin: 0;
+  }
+
+  .op-cta-bar > button,
+  .op-deck-cta > button {
+    flex: 1 1 120px;
   }
 
   .op-deck-scroll {
@@ -307,7 +347,21 @@
     font-size: 0.8125rem;
   }
 
-  .op-toggle,
+  .op-toggle {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 0.8125rem;
+    line-height: 1.35;
+    cursor: pointer;
+  }
+
+  .op-toggle > input[type='checkbox'] {
+    margin-top: 2px;
+    flex: none;
+  }
+
   .op-slider-field {
     display: flex;
     flex-direction: column;
