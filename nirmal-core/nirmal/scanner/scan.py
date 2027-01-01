@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import time
+from typing import Any
 
 from .detector import RfdetrDetector
 from .artifact_sampler import (
@@ -13,12 +14,21 @@ from .artifact_sampler import (
     filter_detections_by_artifact_selection,
     selection_needs_exact_subtype_filtering,
 )
-from .frequency import Sensitivity
-from .grouping import coarse_sample_indices, fine_sample_indices, group_positive_spans
+from .frequency import Sensitivity, get_sensitivity_calibration, normalize_sensitivity
+from .grouping import (
+    CoverageMode,
+    apply_span_toggles,
+    build_full_frame_spans,
+    coarse_sample_indices,
+    fine_sample_indices,
+    group_positive_spans,
+    manual_brush_strokes_to_spans,
+    validate_coverage_mode,
+)
 from .journal import ScanJournal
 from .manifest import ScanCheckpoint, SpanManifest, sha256_file
 from .probe import MediaProbeError, probe_media
-from .types import Detection, ManualROI, MediaProbe
+from .types import Detection, ManualROI, MediaProbe, PositiveSpanKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +242,14 @@ def scan_video(
     minimum_area_percent: float = 2.0,
     roi_ema_alpha: float = 0.55,
     manual_rois: tuple[ManualROI, ...] = (),
+    coverage_mode: CoverageMode = "auto_spans",
+    manual_brush_strokes: Sequence[Mapping[str, Any]] = (),
+    span_include_ids: Sequence[str] | None = None,
+    span_exclude_ids: Sequence[str] | None = None,
+    full_frame_start: int | None = None,
+    full_frame_end: int | None = None,
+    full_frame_kind: PositiveSpanKind = "mosaic_ltx",
+    brush_frames: Mapping[int, Any] | Callable[[int], Any | None] | None = None,
     revision: int = 1,
     journal_path: str | Path | None = None,
     probe: MediaProbe | None = None,
@@ -242,16 +260,19 @@ def scan_video(
 ) -> ScanResult:
     """Decode continuously, refine local neighborhoods, and persist exact timeline.
 
-    If `journal_path` is supplied and the journal schema can represent the
-    detector/manual ROI kinds, every detector frame commits its detections and
-    completion marker together. A restart reuses only rows with matching source
-    SHA-256, detector weight identity, and scanner settings.
+    Supports all three explicit coverage modes:
+    - ``"auto_spans"``: Stage-1 detection + hysteresis smoothing + span toggles.
+    - ``"manual_brush"``: converts ``ManualBrushStroke`` payloads with optional
+      ``bbox_track`` or ``optical_flow`` propagation across frame ranges.
+    - ``"full_frame"``: emits full-frame ``[0, 0, width, height]`` restoration
+      spans across ``[full_frame_start, full_frame_end]`` bypassing ROI skip.
     """
 
+    validated_mode = validate_coverage_mode(coverage_mode)
+    canonical_sensitivity = normalize_sensitivity(prior_demosaic_sensitivity)
+    sensitivity_cal = get_sensitivity_calibration(canonical_sensitivity)
     if coarse_stride < 1 or not 0.0 <= threshold <= 1.0:
         raise ValueError("coarse_stride or detector threshold is invalid")
-    if prior_demosaic_sensitivity not in {"normal", "high"}:
-        raise ValueError("prior_demosaic_sensitivity must be normal or high")
     allowed_span_kinds = allowed_span_kinds_for_artifacts(selected_artifact_types)
     exact_subtype_filtering = selection_needs_exact_subtype_filtering(selected_artifact_types)
     normalized_artifact_selection = (
@@ -290,6 +311,187 @@ def scan_video(
         raise MediaProbeError("source width/height are required for ROI clipping")
 
     source_sha256 = sha256_file(probe.path)
+    if validated_mode == "full_frame":
+        resolved_start = 0 if full_frame_start is None else full_frame_start
+        resolved_end = probe.frame_count - 1 if full_frame_end is None else full_frame_end
+        spans = build_full_frame_spans(
+            frame_count=probe.frame_count,
+            frame_width=video.width,
+            frame_height=video.height,
+            start_frame=resolved_start,
+            end_frame=resolved_end,
+            kind=full_frame_kind,
+            hard_cut_frames=tuple(sorted(set(hard_cut_frames))),
+            context_padding_frames=context_padding_frames,
+        )
+        manifest = SpanManifest.from_probe(
+            job_id=job_id,
+            probe=probe,
+            source_sha256=source_sha256,
+            revision=revision,
+            spans=spans,
+        )
+        checkpoint = ScanCheckpoint.create(
+            manifest,
+            coarse_stride=1,
+            coarse_completed_through=probe.frame_count - 1,
+            positive_coarse_frames=(),
+            refined_ranges=(),
+            hard_cut_frames=tuple(sorted(set(hard_cut_frames))),
+        )
+        if progress_callback is not None:
+            progress_callback({
+                "phase": "complete",
+                "progress_scope": "stage",
+                "processed_samples": probe.frame_count,
+                "total_samples": probe.frame_count,
+                "progress_percent": 100.0,
+                "elapsed_seconds": 0.0,
+                "samples_per_second": None,
+                "phase_eta_seconds": 0.0,
+                "last_processed_frame": probe.frame_count - 1,
+                "decoded_frame": probe.frame_count - 1,
+                "total_frames": probe.frame_count,
+                "detector_fps": None,
+                "positive_count": resolved_end - resolved_start + 1,
+                "skipped_frame_count": sum(
+                    item.end_frame - item.start_frame + 1
+                    for item in spans
+                    if item.kind == "clean_passthrough"
+                ),
+                "source_sha256": source_sha256,
+                "detector_identity": "coverage:full_frame",
+                "journal_path": None,
+            })
+        return ScanResult(
+            probe,
+            manifest,
+            checkpoint,
+            tuple(sorted(set(hard_cut_frames))),
+            0,
+        )
+
+    if validated_mode == "manual_brush":
+        needs_frames = any(
+            str(stroke.get("propagate_mode", "none")) == "optical_flow"
+            for stroke in manual_brush_strokes
+        )
+        resolved_brush_frames: Mapping[int, Any] | Callable[[int], Any | None] | None = brush_frames
+        if needs_frames and resolved_brush_frames is None:
+            needed_indices: set[int] = set()
+            for stroke in manual_brush_strokes:
+                if str(stroke.get("propagate_mode", "none")) != "optical_flow":
+                    continue
+                fi = int(stroke.get("frame_index", 0))
+                sf = int(stroke.get("start_frame") if stroke.get("start_frame") is not None else fi)
+                ef = int(stroke.get("end_frame") if stroke.get("end_frame") is not None else fi)
+                needed_indices.update(range(max(0, sf), min(probe.frame_count, ef + 1)))
+            if needed_indices:
+                decoded_map: dict[int, Any] = {}
+                for fi, frame_img in iter_pyav_rgb_frames(
+                    probe.path,
+                    probe.video_stream_index,
+                    require_cuda_decode=require_cuda_decode,
+                    cuda_device_index=cuda_device_index,
+                ):
+                    if fi in needed_indices:
+                        decoded_map[fi] = (
+                            frame_img.detach().cpu().numpy()
+                            if getattr(getattr(frame_img, "device", None), "type", None) == "cuda"
+                            else frame_img
+                        )
+                    if control_callback is not None and fi % control_interval_frames == 0:
+                        control_callback()
+                resolved_brush_frames = decoded_map
+
+        brush_spans = manual_brush_strokes_to_spans(
+            manual_brush_strokes,
+            frame_count=probe.frame_count,
+            frame_width=video.width,
+            frame_height=video.height,
+            forced_kind=full_frame_kind,
+            frames=resolved_brush_frames,
+            hard_cut_frames=tuple(sorted(set(hard_cut_frames))),
+            context_padding_frames=context_padding_frames,
+        )
+        if manual_rois:
+            manual_det = _manual_detections(
+                manual_rois, frame_count=probe.frame_count, width=video.width, height=video.height
+            )
+            brush_dets = [
+                Detection(fi, span.kind, 1.0, box)
+                for span in brush_spans
+                if span.kind != "clean_passthrough"
+                for fi, box in span.rois
+            ]
+            brush_spans = group_positive_spans(
+                (*brush_dets, *manual_det),
+                frame_count=probe.frame_count,
+                frame_width=video.width,
+                frame_height=video.height,
+                gap_bridge_frames=0,
+                context_padding_frames=context_padding_frames,
+                hard_cut_frames=tuple(sorted(set(hard_cut_frames))),
+                minimum_area_percent=0.0,
+                roi_ema_alpha=1.0,
+            )
+        if span_include_ids is not None or span_exclude_ids is not None:
+            brush_spans = apply_span_toggles(
+                brush_spans,
+                include_span_ids=span_include_ids,
+                exclude_span_ids=span_exclude_ids,
+            )
+        manifest = SpanManifest.from_probe(
+            job_id=job_id,
+            probe=probe,
+            source_sha256=source_sha256,
+            revision=revision,
+            spans=brush_spans,
+        )
+        checkpoint = ScanCheckpoint.create(
+            manifest,
+            coarse_stride=1,
+            coarse_completed_through=probe.frame_count - 1,
+            positive_coarse_frames=(),
+            refined_ranges=(),
+            hard_cut_frames=tuple(sorted(set(hard_cut_frames))),
+        )
+        if progress_callback is not None:
+            progress_callback({
+                "phase": "complete",
+                "progress_scope": "stage",
+                "processed_samples": probe.frame_count,
+                "total_samples": probe.frame_count,
+                "progress_percent": 100.0,
+                "elapsed_seconds": 0.0,
+                "samples_per_second": None,
+                "phase_eta_seconds": 0.0,
+                "last_processed_frame": probe.frame_count - 1,
+                "decoded_frame": probe.frame_count - 1,
+                "total_frames": probe.frame_count,
+                "detector_fps": None,
+                "positive_count": sum(
+                    item.end_frame - item.start_frame + 1
+                    for item in brush_spans
+                    if item.kind != "clean_passthrough"
+                ),
+                "skipped_frame_count": sum(
+                    item.end_frame - item.start_frame + 1
+                    for item in brush_spans
+                    if item.kind == "clean_passthrough"
+                ),
+                "source_sha256": source_sha256,
+                "detector_identity": "coverage:manual_brush",
+                "journal_path": None,
+            })
+        return ScanResult(
+            probe,
+            manifest,
+            checkpoint,
+            tuple(sorted(set(hard_cut_frames))),
+            0,
+        )
+
     identity = {
         "source_path": probe.path,
         "detector": _detector_identity(detector),
@@ -405,6 +607,7 @@ def scan_video(
                     cpu_image,
                     exclude_boxes=existing_boxes,
                     min_area_percent=max(0.5, min(float(minimum_area_percent), 2.0)),
+                    sensitivity=prior_demosaic_sensitivity,
                 ):
                     evidence = assess_prior_demosaic(
                         cpu_image,
@@ -413,7 +616,7 @@ def scan_video(
                     )
                     if evidence is not None and evidence.confidence > 0.0:
                         score = min(float(candidate.confidence), float(evidence.confidence))
-                    elif float(candidate.confidence) >= (0.45 if prior_demosaic_sensitivity == "high" else 0.55):
+                    elif float(candidate.confidence) >= sensitivity_cal.smudge_confidence_min:
                         score = float(candidate.confidence)
                     else:
                         continue
@@ -746,6 +949,12 @@ def scan_video(
             minimum_area_percent=minimum_area_percent,
             roi_ema_alpha=roi_ema_alpha,
         )
+        if span_include_ids is not None or span_exclude_ids is not None:
+            spans = apply_span_toggles(
+                spans,
+                include_span_ids=span_include_ids,
+                exclude_span_ids=span_exclude_ids,
+            )
         if sha256_file(probe.path) != source_sha256:
             raise MediaProbeError("source SHA-256 changed during scanning; refusing to commit this scan result")
         manifest = SpanManifest.from_probe(

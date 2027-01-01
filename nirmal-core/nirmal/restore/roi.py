@@ -5,11 +5,23 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from nirmal.core.models import PolygonShape, RectShape, SpanRecord
 
 from .types import CropRect, RestoreContractError, RestoreUnavailableError
+
+FeatherMode = Literal["raised_cosine", "gaussian"]
+VALID_FEATHER_MODES: frozenset[str] = frozenset({"raised_cosine", "gaussian"})
+DEFAULT_ROI_PAD_PX = 48
+DEFAULT_MODEL_STRIDE = 16
+
+
+def _is_torch_tensor(value: Any) -> bool:
+    """Detect PyTorch tensors without importing torch at module import time."""
+
+    cls = type(value)
+    return cls.__module__.startswith("torch") and hasattr(value, "ndim") and hasattr(value, "device")
 
 
 def _require_numpy() -> Any:
@@ -202,6 +214,117 @@ def _align_span_1d(lo: int, hi: int, limit: int, multiple: int) -> tuple[int, in
     return nlo, nhi
 
 
+def _resolve_mosaic_pitch(mosaic_pitch: int | tuple[int, int] | None) -> tuple[int, int]:
+    if mosaic_pitch is None:
+        return (1, 1)
+    if isinstance(mosaic_pitch, tuple):
+        if len(mosaic_pitch) != 2:
+            raise RestoreContractError("mosaic_pitch tuple must contain (pitch_x, pitch_y)")
+        px, py = mosaic_pitch
+    else:
+        px = py = mosaic_pitch
+    for name, val in (("pitch_x", px), ("pitch_y", py)):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise RestoreContractError(f"mosaic_pitch {name} must be a positive integer")
+    return (px, py)
+
+
+def _axis_snap_unit(stride: int, pitch: int, limit: int) -> int:
+    if stride <= 1 and pitch <= 1:
+        return 1
+    combined = math.lcm(max(1, stride), max(1, pitch))
+    if combined <= limit:
+        return combined
+    if stride <= limit:
+        return max(1, stride)
+    return 1
+
+
+def _pad_and_snap_1d(lo: int, hi: int, limit: int, pad_px: int, snap: int) -> tuple[int, int]:
+    """Pad ``[lo, hi)`` by ``pad_px``, snap origin & size to ``snap``, and clamp to ``[0, limit]``."""
+
+    plo = max(0, lo - pad_px)
+    phi = min(limit, hi + pad_px)
+    if snap <= 1:
+        return plo, phi
+    if (phi - plo) >= limit:
+        return 0, limit
+
+    # Snap outward so both coordinates and span size are multiples of ``snap``.
+    slo = (plo // snap) * snap
+    shi = ((phi + snap - 1) // snap) * snap
+    if shi > limit:
+        shift = shi - limit
+        shi = limit
+        slo = max(0, ((slo - shift) // snap) * snap)
+    if shi - slo > limit:
+        return 0, limit
+    # Guarantee width/height divisible by ``snap`` when ``snap <= limit``.
+    size = shi - slo
+    rem = size % snap
+    if rem != 0:
+        grow = snap - rem
+        if shi + grow <= limit:
+            shi += grow
+        elif slo - grow >= 0:
+            slo -= grow
+        else:
+            # Shrink symmetrically by ``rem`` only if we cannot grow inside frame bounds.
+            shi = max(slo + snap, shi - rem) if shi - rem >= slo + snap else limit
+    if slo < 0:
+        slo = 0
+    if shi > limit:
+        shi = limit
+    return slo, shi
+
+
+def pad_and_snap_crop_rect(
+    rect: CropRect | tuple[int, int, int, int] | Any,
+    frame_width: int,
+    frame_height: int,
+    *,
+    pad_px: int = DEFAULT_ROI_PAD_PX,
+    stride: int = DEFAULT_MODEL_STRIDE,
+    mosaic_pitch: int | tuple[int, int] | None = None,
+) -> CropRect:
+    """Pad an ROI by ``pad_px`` (default 48px), snap to model stride & mosaic pitch, and clamp.
+
+    Accepts a ``CropRect``, ``(x0, y0, x1, y1)`` sequence, or box-like object
+    with ``x0, y0, x1, y1`` attributes.
+    """
+
+    if frame_width <= 0 or frame_height <= 0:
+        raise RestoreContractError("frame dimensions must be positive")
+    if isinstance(pad_px, bool) or not isinstance(pad_px, int) or pad_px < 0:
+        raise RestoreContractError("pad_px must be a non-negative integer")
+    if isinstance(stride, bool) or not isinstance(stride, int) or stride < 1:
+        raise RestoreContractError("stride must be a positive integer")
+
+    if isinstance(rect, CropRect):
+        x0, y0, x1, y1 = rect.x0, rect.y0, rect.x1, rect.y1
+    elif hasattr(rect, "x0") and hasattr(rect, "y0") and hasattr(rect, "x1") and hasattr(rect, "y1"):
+        x0 = int(math.floor(float(rect.x0)))
+        y0 = int(math.floor(float(rect.y0)))
+        x1 = int(math.ceil(float(rect.x1)))
+        y1 = int(math.ceil(float(rect.y1)))
+    else:
+        rx0, ry0, rx1, ry1 = rect
+        x0 = int(math.floor(float(rx0)))
+        y0 = int(math.floor(float(ry0)))
+        x1 = int(math.ceil(float(rx1)))
+        y1 = int(math.ceil(float(ry1)))
+
+    if x1 <= x0 or y1 <= y0:
+        raise RestoreContractError("ROI rectangle must have positive area")
+
+    pitch_x, pitch_y = _resolve_mosaic_pitch(mosaic_pitch)
+    snap_x = _axis_snap_unit(stride, pitch_x, frame_width)
+    snap_y = _axis_snap_unit(stride, pitch_y, frame_height)
+    sx0, sx1 = _pad_and_snap_1d(x0, x1, frame_width, pad_px, snap_x)
+    sy0, sy1 = _pad_and_snap_1d(y0, y1, frame_height, pad_px, snap_y)
+    return CropRect(sx0, sy0, sx1, sy1)
+
+
 def compute_window_crop_rect(
     per_frame_boxes: Sequence[tuple[Sequence[CropRect], Sequence[PolygonShape]]],
     frame_width: int,
@@ -209,6 +332,7 @@ def compute_window_crop_rect(
     *,
     margin_px: int = 16,
     align_multiple: int = 1,
+    mosaic_pitch: int | tuple[int, int] | None = None,
 ) -> CropRect:
     """Compute one fixed same-shape crop rectangle covering every ROI in a window."""
     if frame_width <= 0 or frame_height <= 0:
@@ -234,8 +358,12 @@ def compute_window_crop_rect(
     x1 = min(frame_width, union.x1 + margin_px)
     y1 = min(frame_height, union.y1 + margin_px)
 
-    x0, x1 = _align_span_1d(x0, x1, frame_width, align_multiple)
-    y0, y1 = _align_span_1d(y0, y1, frame_height, align_multiple)
+    pitch_x, pitch_y = _resolve_mosaic_pitch(mosaic_pitch)
+    align_x = _axis_snap_unit(align_multiple, pitch_x, frame_width) if mosaic_pitch is not None else align_multiple
+    align_y = _axis_snap_unit(align_multiple, pitch_y, frame_height) if mosaic_pitch is not None else align_multiple
+
+    x0, x1 = _align_span_1d(x0, x1, frame_width, align_x)
+    y0, y1 = _align_span_1d(y0, y1, frame_height, align_y)
     return CropRect(x0, y0, x1, y1)
 
 
@@ -385,6 +513,77 @@ def _apply_interior_border_taper(
     return out
 
 
+def _distance_to_alpha_np(
+    np: Any,
+    dist: Any,
+    feather_px: int,
+    *,
+    mode: FeatherMode = "raised_cosine",
+    sigma_px: float | None = None,
+) -> Any:
+    if mode not in VALID_FEATHER_MODES:
+        raise RestoreContractError(f"feather mode must be one of {sorted(VALID_FEATHER_MODES)}; got {mode!r}")
+    if feather_px <= 0:
+        return (dist <= 0.0).astype(np.float32)
+    f = float(feather_px)
+    if mode == "raised_cosine":
+        t = np.clip(1.0 - dist / f, 0.0, 1.0)
+        return (0.5 - 0.5 * np.cos(np.pi * t)).astype(np.float32)
+    # Truncated, renormalized Gaussian ramp: strictly 1.0 inside, strictly 0.0 at dist >= feather_px.
+    sigma = f / 2.5 if sigma_px is None else float(sigma_px)
+    if not math.isfinite(sigma) or sigma <= 0.0:
+        raise RestoreContractError("sigma_px must be a positive finite number")
+    g_edge = math.exp(-0.5 * (f / sigma) ** 2)
+    denom = max(1e-7, 1.0 - g_edge)
+    g = np.exp(-0.5 * np.square(np.minimum(dist, f) / sigma))
+    alpha = np.where(dist <= 0.0, 1.0, np.where(dist >= f, 0.0, (g - g_edge) / denom))
+    return np.clip(alpha, 0.0, 1.0).astype(np.float32)
+
+
+def _ramp_1d_np(np: Any, length: int, border_px: int, mode: FeatherMode, sigma_px: float | None) -> Any:
+    if border_px <= 0:
+        return np.ones(length, dtype=np.float32)
+    eff = min(border_px, max(1, length // 2))
+    coords = np.arange(length, dtype=np.float32)
+    edge_dist = np.minimum(coords, (length - 1) - coords)
+    if eff <= 1:
+        ramp = np.where(edge_dist <= 0.0, 0.0, 1.0).astype(np.float32)
+        return ramp
+    d = np.clip(float(eff) - edge_dist, 0.0, float(eff))
+    return _distance_to_alpha_np(np, d, eff, mode=mode, sigma_px=sigma_px)
+
+
+def build_2d_raised_cosine_window(
+    height: int,
+    width: int,
+    *,
+    border_px: int | None = None,
+    mode: FeatherMode = "raised_cosine",
+    sigma_px: float | None = None,
+) -> Any:
+    """Build a separable 2D raised-cosine (Hann-like) or Gaussian border window ``(H, W, 1)``.
+
+    Guarantees smooth C1 tapering to ``0.0`` at all four outer borders with
+    plateau ``1.0`` in the interior beyond ``border_px``.
+    """
+
+    np = _require_numpy()
+    if height <= 0 or width <= 0:
+        raise RestoreContractError("window dimensions must be positive")
+    if mode not in VALID_FEATHER_MODES:
+        raise RestoreContractError(f"feather mode must be one of {sorted(VALID_FEATHER_MODES)}; got {mode!r}")
+    if border_px is None:
+        resolved_border = max(1, min(DEFAULT_ROI_PAD_PX, min(height, width) // 4))
+    else:
+        if isinstance(border_px, bool) or not isinstance(border_px, int) or border_px < 0:
+            raise RestoreContractError("border_px must be a non-negative integer")
+        resolved_border = border_px
+    wy = _ramp_1d_np(np, height, resolved_border, mode, sigma_px)
+    wx = _ramp_1d_np(np, width, resolved_border, mode, sigma_px)
+    window = (wy[:, None] * wx[None, :]).astype(np.float32)
+    return np.clip(window, 0.0, 1.0)[..., None]
+
+
 def build_feather_mask(
     crop_rect: CropRect,
     boxes: Sequence[CropRect],
@@ -393,18 +592,22 @@ def build_feather_mask(
     frame_height: int,
     feather_px: int = 16,
     polygons: Sequence[PolygonShape] = (),
+    mode: FeatherMode = "raised_cosine",
+    sigma_px: float | None = None,
 ) -> Any:
-    """Build a deterministic float32 raised-cosine feather mask of shape ``(H_crop, W_crop, 1)``.
+    """Build a deterministic float32 feather mask of shape ``(H_crop, W_crop, 1)``.
 
-    Every pixel inside an active ROI rectangle or polygon receives weight
-    ``1.0`` (unless attenuated by an interior crop edge when ``margin_px < feather_px``),
-    every pixel at Euclidean distance ``>= feather_px`` outside the active ROIs
-    receives exact ``0.0``, and intermediate pixels follow a smooth C1
-    raised-cosine transition.
+    Supports ``mode="raised_cosine"`` (default C1 Hann-like transition) and
+    ``mode="gaussian"`` (truncated normalized Gaussian transition).
+    Every pixel inside an active ROI receives ``1.0`` (unless attenuated by an
+    interior crop edge when ``margin_px < feather_px``), and every pixel at
+    Euclidean distance ``>= feather_px`` outside receives exact ``0.0``.
     """
     np = _require_numpy()
     if feather_px < 0:
         raise RestoreContractError("feather_px must be non-negative")
+    if mode not in VALID_FEATHER_MODES:
+        raise RestoreContractError(f"feather mode must be one of {sorted(VALID_FEATHER_MODES)}; got {mode!r}")
     h, w = crop_rect.height, crop_rect.width
     alpha = np.zeros((h, w), dtype=np.float32)
 
@@ -424,8 +627,7 @@ def build_feather_mask(
         dx = np.maximum(np.maximum(float(lx0) - xs, xs - float(lx1 - 1)), 0.0)
         dy = np.maximum(np.maximum(float(ly0) - ys, ys - float(ly1 - 1)), 0.0)
         dist = np.hypot(dx, dy)
-        t = np.clip(1.0 - dist / float(feather_px), 0.0, 1.0)
-        rect_alpha = (0.5 - 0.5 * np.cos(np.pi * t)).astype(np.float32)
+        rect_alpha = _distance_to_alpha_np(np, dist, feather_px, mode=mode, sigma_px=sigma_px)
         np.maximum(alpha, rect_alpha, out=alpha)
 
     for poly in polygons:
@@ -439,6 +641,252 @@ def build_feather_mask(
     return alpha[..., None]
 
 
+def _distance_to_alpha_torch(
+    torch: Any,
+    dist: Any,
+    feather_px: int,
+    *,
+    mode: FeatherMode = "raised_cosine",
+    sigma_px: float | None = None,
+) -> Any:
+    if mode not in VALID_FEATHER_MODES:
+        raise RestoreContractError(f"feather mode must be one of {sorted(VALID_FEATHER_MODES)}; got {mode!r}")
+    if feather_px <= 0:
+        return (dist <= 0.0).to(dtype=dist.dtype)
+    f = float(feather_px)
+    if mode == "raised_cosine":
+        t = torch.clamp(1.0 - dist / f, 0.0, 1.0)
+        return 0.5 - 0.5 * torch.cos(math.pi * t)
+    sigma = f / 2.5 if sigma_px is None else float(sigma_px)
+    if not math.isfinite(sigma) or sigma <= 0.0:
+        raise RestoreContractError("sigma_px must be a positive finite number")
+    g_edge = math.exp(-0.5 * (f / sigma) ** 2)
+    denom = max(1e-7, 1.0 - g_edge)
+    g = torch.exp(-0.5 * torch.square(torch.clamp_max(dist, f) / sigma))
+    raw = (g - g_edge) / denom
+    zeros = torch.zeros_like(dist)
+    ones = torch.ones_like(dist)
+    return torch.clamp(torch.where(dist <= 0.0, ones, torch.where(dist >= f, zeros, raw)), 0.0, 1.0)
+
+
+def _ramp_1d_torch(torch: Any, length: int, border_px: int, mode: FeatherMode, sigma_px: float | None, device: Any, dtype: Any) -> Any:
+    if border_px <= 0:
+        return torch.ones(length, device=device, dtype=dtype)
+    eff = min(border_px, max(1, length // 2))
+    coords = torch.arange(length, device=device, dtype=dtype)
+    edge_dist = torch.minimum(coords, (length - 1) - coords)
+    if eff <= 1:
+        return torch.where(edge_dist <= 0.0, torch.zeros_like(edge_dist), torch.ones_like(edge_dist))
+    d = torch.clamp(float(eff) - edge_dist, 0.0, float(eff))
+    return _distance_to_alpha_torch(torch, d, eff, mode=mode, sigma_px=sigma_px)
+
+
+def build_2d_raised_cosine_window_torch(
+    height: int,
+    width: int,
+    *,
+    border_px: int | None = None,
+    mode: FeatherMode = "raised_cosine",
+    sigma_px: float | None = None,
+    device: Any = None,
+    dtype: Any = None,
+) -> Any:
+    """Build a zero-copy PyTorch 2D feather window of shape ``(1, 1, H, W)``."""
+
+    import torch
+
+    if height <= 0 or width <= 0:
+        raise RestoreContractError("window dimensions must be positive")
+    if mode not in VALID_FEATHER_MODES:
+        raise RestoreContractError(f"feather mode must be one of {sorted(VALID_FEATHER_MODES)}; got {mode!r}")
+    resolved_dtype = torch.float32 if dtype is None else dtype
+    if border_px is None:
+        resolved_border = max(1, min(DEFAULT_ROI_PAD_PX, min(height, width) // 4))
+    else:
+        if isinstance(border_px, bool) or not isinstance(border_px, int) or border_px < 0:
+            raise RestoreContractError("border_px must be a non-negative integer")
+        resolved_border = border_px
+    wy = _ramp_1d_torch(torch, height, resolved_border, mode, sigma_px, device, resolved_dtype)
+    wx = _ramp_1d_torch(torch, width, resolved_border, mode, sigma_px, device, resolved_dtype)
+    return torch.clamp(wy[:, None] * wx[None, :], 0.0, 1.0).unsqueeze(0).unsqueeze(0)
+
+
+def build_feather_mask_torch(
+    crop_rect: CropRect,
+    boxes: Sequence[CropRect],
+    *,
+    frame_width: int,
+    frame_height: int,
+    feather_px: int = 16,
+    mode: FeatherMode = "raised_cosine",
+    sigma_px: float | None = None,
+    device: Any = None,
+    dtype: Any = None,
+) -> Any:
+    """Build an on-device PyTorch feather mask of shape ``(1, 1, H_crop, W_crop)``."""
+
+    import torch
+
+    if feather_px < 0:
+        raise RestoreContractError("feather_px must be non-negative")
+    if mode not in VALID_FEATHER_MODES:
+        raise RestoreContractError(f"feather mode must be one of {sorted(VALID_FEATHER_MODES)}; got {mode!r}")
+    resolved_dtype = torch.float32 if dtype is None else dtype
+    h, w = crop_rect.height, crop_rect.width
+    alpha = torch.zeros((h, w), device=device, dtype=resolved_dtype)
+    ys = torch.arange(h, device=device, dtype=resolved_dtype)[:, None]
+    xs = torch.arange(w, device=device, dtype=resolved_dtype)[None, :]
+    zeros = torch.zeros((1,), device=device, dtype=resolved_dtype)
+
+    for box in boxes:
+        lx0 = max(0, box.x0 - crop_rect.x0)
+        ly0 = max(0, box.y0 - crop_rect.y0)
+        lx1 = min(w, box.x1 - crop_rect.x0)
+        ly1 = min(h, box.y1 - crop_rect.y0)
+        if lx1 <= lx0 or ly1 <= ly0:
+            continue
+        if feather_px == 0:
+            alpha[ly0:ly1, lx0:lx1] = 1.0
+            continue
+        dx = torch.maximum(torch.maximum(float(lx0) - xs, xs - float(lx1 - 1)), zeros)
+        dy = torch.maximum(torch.maximum(float(ly0) - ys, ys - float(ly1 - 1)), zeros)
+        dist = torch.hypot(dx, dy)
+        rect_alpha = _distance_to_alpha_torch(torch, dist, feather_px, mode=mode, sigma_px=sigma_px)
+        alpha = torch.maximum(alpha, rect_alpha)
+
+    if feather_px > 0:
+        if crop_rect.x0 > 0:
+            rw = min(feather_px, w)
+            t = torch.arange(rw, device=device, dtype=resolved_dtype) / float(rw)
+            ramp = (0.5 - 0.5 * torch.cos(math.pi * t))[None, :]
+            alpha[:, :rw] = alpha[:, :rw] * ramp
+        if crop_rect.x1 < frame_width:
+            rw = min(feather_px, w)
+            t = torch.arange(rw - 1, -1, -1, device=device, dtype=resolved_dtype) / float(rw)
+            ramp = (0.5 - 0.5 * torch.cos(math.pi * t))[None, :]
+            alpha[:, w - rw :] = alpha[:, w - rw :] * ramp
+        if crop_rect.y0 > 0:
+            rh = min(feather_px, h)
+            t = torch.arange(rh, device=device, dtype=resolved_dtype) / float(rh)
+            ramp = (0.5 - 0.5 * torch.cos(math.pi * t))[:, None]
+            alpha[:rh, :] = alpha[:rh, :] * ramp
+        if crop_rect.y1 < frame_height:
+            rh = min(feather_px, h)
+            t = torch.arange(rh - 1, -1, -1, device=device, dtype=resolved_dtype) / float(rh)
+            ramp = (0.5 - 0.5 * torch.cos(math.pi * t))[:, None]
+            alpha[h - rh :, :] = alpha[h - rh :, :] * ramp
+
+    return torch.clamp(alpha, 0.0, 1.0).unsqueeze(0).unsqueeze(0)
+
+
+def composite_crop_into_frame_torch(
+    original_frame: Any,
+    restored_crop: Any,
+    crop_rect: CropRect,
+    alpha_mask: Any | None = None,
+    *,
+    feather_px: int = 16,
+    mode: FeatherMode = "raised_cosine",
+    sigma_px: float | None = None,
+) -> Any:
+    """Composite a PyTorch ROI crop ``[B, 3, H_c, W_c]`` or ``[3, H_c, W_c]`` with zero CPU copy.
+
+    Preserves device, dtype, and tensor rank; never mutates ``original_frame``.
+    If ``alpha_mask`` is omitted, builds a smooth 2D interior-border feather
+    mask on ``original_frame.device`` automatically.
+    """
+
+    import torch
+
+    if original_frame.ndim == 3:
+        if original_frame.shape[0] != 3:
+            raise RestoreContractError(f"original_frame tensor must be [3, H, W] or [B, 3, H, W], got {tuple(original_frame.shape)}")
+        orig_4d = original_frame.unsqueeze(0)
+        squeeze_out = True
+    elif original_frame.ndim == 4 and original_frame.shape[1] == 3:
+        orig_4d = original_frame
+        squeeze_out = False
+    else:
+        raise RestoreContractError(f"original_frame tensor must be [3, H, W] or [B, 3, H, W], got {tuple(original_frame.shape)}")
+
+    if restored_crop.ndim == 3:
+        if restored_crop.shape[0] != 3:
+            raise RestoreContractError(f"restored_crop tensor must be [3, H_c, W_c] or [B, 3, H_c, W_c], got {tuple(restored_crop.shape)}")
+        rest_4d = restored_crop.unsqueeze(0)
+    elif restored_crop.ndim == 4 and restored_crop.shape[1] == 3:
+        rest_4d = restored_crop
+    else:
+        raise RestoreContractError(f"restored_crop tensor must be [3, H_c, W_c] or [B, 3, H_c, W_c], got {tuple(restored_crop.shape)}")
+
+    if rest_4d.device != orig_4d.device:
+        raise RestoreContractError(f"device mismatch: original={orig_4d.device}, restored={rest_4d.device}")
+    b, _, frame_h, frame_w = orig_4d.shape
+    if rest_4d.shape[0] != b:
+        raise RestoreContractError(f"batch mismatch: original={b}, restored={rest_4d.shape[0]}")
+    if crop_rect.x1 > frame_w or crop_rect.y1 > frame_h:
+        raise RestoreContractError(
+            f"crop_rect {crop_rect.as_tuple()} exceeds frame bounds ({frame_w}, {frame_h})"
+        )
+    if rest_4d.shape[2] != crop_rect.height or rest_4d.shape[3] != crop_rect.width:
+        raise RestoreContractError(
+            f"restored_crop shape {tuple(rest_4d.shape[2:])} does not match crop {(crop_rect.height, crop_rect.width)}"
+        )
+
+    blend_dtype = orig_4d.dtype if orig_4d.is_floating_point() else torch.float32
+    if alpha_mask is None:
+        mask_4d = build_feather_mask_torch(
+            crop_rect,
+            [crop_rect],
+            frame_width=frame_w,
+            frame_height=frame_h,
+            feather_px=feather_px,
+            mode=mode,
+            sigma_px=sigma_px,
+            device=orig_4d.device,
+            dtype=blend_dtype,
+        )
+    else:
+        if alpha_mask.device != orig_4d.device:
+            raise RestoreContractError(f"alpha_mask device {alpha_mask.device} != frame device {orig_4d.device}")
+        if alpha_mask.ndim == 2:
+            mask_4d = alpha_mask.unsqueeze(0).unsqueeze(0)
+        elif alpha_mask.ndim == 3:
+            if alpha_mask.shape[0] == 1:
+                mask_4d = alpha_mask.unsqueeze(0)
+            elif alpha_mask.shape[0] == b:
+                mask_4d = alpha_mask.unsqueeze(1)
+            else:
+                raise RestoreContractError(f"alpha_mask shape {tuple(alpha_mask.shape)} incompatible with batch {b}")
+        elif alpha_mask.ndim == 4 and alpha_mask.shape[1] == 1 and alpha_mask.shape[0] in (1, b):
+            mask_4d = alpha_mask
+        else:
+            raise RestoreContractError(f"alpha_mask shape {tuple(alpha_mask.shape)} is invalid")
+        if tuple(mask_4d.shape[2:]) != (crop_rect.height, crop_rect.width):
+            raise RestoreContractError(
+                f"alpha_mask spatial shape {tuple(mask_4d.shape[2:])} != crop {(crop_rect.height, crop_rect.width)}"
+            )
+        mask_4d = mask_4d.to(dtype=blend_dtype)
+        if not bool(torch.isfinite(mask_4d).all().item()):
+            raise RestoreContractError("alpha_mask contains non-finite values")
+        if float(mask_4d.min().item()) < 0.0 or float(mask_4d.max().item()) > 1.0:
+            raise RestoreContractError("alpha_mask values must lie within [0.0, 1.0]")
+
+    out = orig_4d.clone()
+    orig_patch = orig_4d[:, :, crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1]
+    if orig_4d.is_floating_point():
+        rest_f = rest_4d.to(dtype=blend_dtype)
+        blended = orig_patch * (1.0 - mask_4d) + rest_f * mask_4d
+        blended = torch.where(mask_4d == 0.0, orig_patch, torch.where(mask_4d == 1.0, rest_f, blended))
+        out[:, :, crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1] = blended
+    else:
+        orig_f = orig_patch.to(dtype=torch.float32)
+        rest_f = rest_4d.to(dtype=torch.float32)
+        blended = torch.round(orig_f * (1.0 - mask_4d) + rest_f * mask_4d).clamp(0.0, 255.0).to(dtype=orig_4d.dtype)
+        blended = torch.where(mask_4d == 0.0, orig_patch, torch.where(mask_4d == 1.0, rest_4d.to(dtype=orig_4d.dtype), blended))
+        out[:, :, crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1] = blended
+    return out.squeeze(0) if squeeze_out else out
+
+
 def composite_crop_into_frame(
     original_frame: Any,
     restored_crop: Any,
@@ -447,9 +895,13 @@ def composite_crop_into_frame(
 ) -> Any:
     """Composite a validated restored RGB crop back onto a copy of ``original_frame``.
 
+    Supports both legacy NumPy ``uint8 (H, W, 3)`` arrays and zero-copy PyTorch
+    ``[B, 3, H, W]`` / ``[3, H, W]`` tensors on CPU or CUDA.
     Never mutates ``original_frame``. Pixels outside ``crop_rect`` and pixels
     where ``alpha_mask == 0.0`` remain bit-for-bit identical to ``original_frame``.
     """
+    if _is_torch_tensor(original_frame):
+        return composite_crop_into_frame_torch(original_frame, restored_crop, crop_rect, alpha_mask)
     np = _require_numpy()
     orig = validate_rgb_frame(original_frame, label="original_frame")
     frame_h, frame_w = int(orig.shape[0]), int(orig.shape[1])

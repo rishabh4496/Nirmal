@@ -9,12 +9,162 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Literal
 
 from .types import Box
 
 
-Sensitivity = Literal["normal", "high"]
+Sensitivity = Literal["low", "normal", "balanced", "high", "aggressive"]
+CanonicalSensitivity = Literal["low", "balanced", "aggressive"]
+BlurArtifactType = Literal["defocus_blur", "motion_blur", "prior_demosaic_smear", "none"]
+
+
+class SensitivityPreset(str, Enum):
+    """Named scanner sensitivity presets preserving legacy NORMAL/HIGH aliases."""
+
+    LOW = "low"
+    BALANCED = "balanced"
+    NORMAL = "normal"
+    AGGRESSIVE = "aggressive"
+    HIGH = "high"
+
+
+VALID_SENSITIVITIES: frozenset[str] = frozenset({"low", "normal", "balanced", "high", "aggressive"})
+
+_SENSITIVITY_ALIASES: dict[str, CanonicalSensitivity] = {
+    "low": "low",
+    "normal": "balanced",
+    "balanced": "balanced",
+    "high": "aggressive",
+    "aggressive": "aggressive",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SensitivityCalibration:
+    """Calibrated thresholds for mosaic grid, blur, and frequency-collapse detection."""
+
+    preset: CanonicalSensitivity
+    laplacian_ratio_limit: float
+    high_frequency_ratio_limit: float
+    surrounding_laplacian_min: float
+    surrounding_high_min: float
+    mosaic_ratio_threshold: float
+    mosaic_edge_threshold: float
+    mosaic_grid_score_min: float
+    mosaic_confidence_min: float
+    mosaic_min_area_percent: float
+    blur_global_factor: float
+    blur_local_factor: float
+    blur_side_contrast_factor: float
+    blur_outside_ratio_min: float
+    blur_min_area_percent: float
+    blur_dir_norm_limit: float
+    blur_dir_anisotropy_limit: float
+    motion_coherence_min: float
+    detector_threshold: float
+    smudge_confidence_min: float
+    global_blur_laplacian_max: float
+    global_blur_high_freq_max: float
+
+
+SENSITIVITY_CALIBRATIONS: dict[CanonicalSensitivity, SensitivityCalibration] = {
+    "low": SensitivityCalibration(
+        preset="low",
+        laplacian_ratio_limit=0.24,
+        high_frequency_ratio_limit=0.32,
+        surrounding_laplacian_min=12.0,
+        surrounding_high_min=0.10,
+        mosaic_ratio_threshold=3.8,
+        mosaic_edge_threshold=10.0,
+        mosaic_grid_score_min=0.86,
+        mosaic_confidence_min=0.20,
+        mosaic_min_area_percent=0.40,
+        blur_global_factor=0.34,
+        blur_local_factor=0.42,
+        blur_side_contrast_factor=1.70,
+        blur_outside_ratio_min=1.90,
+        blur_min_area_percent=1.50,
+        blur_dir_norm_limit=0.32,
+        blur_dir_anisotropy_limit=0.34,
+        motion_coherence_min=0.46,
+        detector_threshold=0.45,
+        smudge_confidence_min=0.65,
+        global_blur_laplacian_max=20.0,
+        global_blur_high_freq_max=0.22,
+    ),
+    "balanced": SensitivityCalibration(
+        preset="balanced",
+        laplacian_ratio_limit=0.35,
+        high_frequency_ratio_limit=0.45,
+        surrounding_laplacian_min=8.0,
+        surrounding_high_min=0.08,
+        mosaic_ratio_threshold=3.0,
+        mosaic_edge_threshold=7.5,
+        mosaic_grid_score_min=0.74,
+        mosaic_confidence_min=0.12,
+        mosaic_min_area_percent=0.25,
+        blur_global_factor=0.44,
+        blur_local_factor=0.54,
+        blur_side_contrast_factor=1.40,
+        blur_outside_ratio_min=1.50,
+        blur_min_area_percent=1.00,
+        blur_dir_norm_limit=0.46,
+        blur_dir_anisotropy_limit=0.48,
+        motion_coherence_min=0.35,
+        detector_threshold=0.35,
+        smudge_confidence_min=0.55,
+        global_blur_laplacian_max=40.0,
+        global_blur_high_freq_max=0.35,
+    ),
+    "aggressive": SensitivityCalibration(
+        preset="aggressive",
+        laplacian_ratio_limit=0.55,
+        high_frequency_ratio_limit=0.65,
+        surrounding_laplacian_min=5.5,
+        surrounding_high_min=0.055,
+        mosaic_ratio_threshold=2.4,
+        mosaic_edge_threshold=5.5,
+        mosaic_grid_score_min=0.62,
+        mosaic_confidence_min=0.08,
+        mosaic_min_area_percent=0.12,
+        blur_global_factor=0.56,
+        blur_local_factor=0.66,
+        blur_side_contrast_factor=1.22,
+        blur_outside_ratio_min=1.28,
+        blur_min_area_percent=0.50,
+        blur_dir_norm_limit=0.60,
+        blur_dir_anisotropy_limit=0.62,
+        motion_coherence_min=0.26,
+        detector_threshold=0.25,
+        smudge_confidence_min=0.45,
+        global_blur_laplacian_max=80.0,
+        global_blur_high_freq_max=0.50,
+    ),
+}
+
+
+def normalize_sensitivity(sensitivity: Sensitivity | SensitivityPreset | str) -> CanonicalSensitivity:
+    """Resolve a preset name or alias into ``low``, ``balanced``, or ``aggressive``."""
+
+    raw = sensitivity.value if isinstance(sensitivity, SensitivityPreset) else sensitivity
+    if not isinstance(raw, str):
+        raise ValueError("sensitivity must be one of: low, normal, balanced, high, aggressive")
+    canonical = _SENSITIVITY_ALIASES.get(raw.strip().lower())
+    if canonical is None:
+        raise ValueError(
+            f"sensitivity must be one of low, normal, balanced, high, or aggressive; got {raw!r}"
+        )
+    return canonical
+
+
+def get_sensitivity_calibration(
+    sensitivity: Sensitivity | SensitivityPreset | str = "balanced",
+) -> SensitivityCalibration:
+    """Return calibrated thresholds for the requested sensitivity preset."""
+
+    return SENSITIVITY_CALIBRATIONS[normalize_sensitivity(sensitivity)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +174,87 @@ class FrequencyCollapseEvidence:
     surrounding_laplacian_variance: float
     surrounding_high_frequency_energy: float
     confidence: float
+    artifact_type: BlurArtifactType = "prior_demosaic_smear"
+    directional_coherence: float = 0.0
+    motion_angle_deg: float | None = None
+    sensitivity_preset: CanonicalSensitivity = "balanced"
+
+
+@dataclass(frozen=True, slots=True)
+class FrameBlurAssessment:
+    """Explicit full-frame blur assessment with artifact type and confidence."""
+
+    is_blurred: bool
+    artifact_type: Literal["sharp", "defocus_blur", "motion_blur"]
+    confidence: float
+    laplacian_variance: float
+    high_frequency_ratio: float
+    directional_coherence: float
+    motion_angle_deg: float | None
+    sensitivity_preset: CanonicalSensitivity
+
+
+def classify_blur_artifact(
+    patch_gray: Any,
+    *,
+    motion_coherence_min: float = 0.35,
+    min_gradient_energy: float = 2.0,
+) -> tuple[Literal["defocus_blur", "motion_blur"], float, float | None]:
+    """Classify a grayscale patch as directional ``motion_blur`` or ``defocus_blur``.
+
+    Uses the 2D gradient structure tensor ``J = [[Jxx, Jxy], [Jxy, Jyy]]``.
+    Under directional motion blur, edges parallel to the motion axis remain
+    sharper than edges along it, raising eigenvalue coherence ``(l1 - l2)/(l1 + l2)``.
+    The returned ``motion_angle_deg`` is perpendicular to the dominant gradient
+    orientation, wrapped to ``[-90, 90)``.
+    """
+
+    if getattr(getattr(patch_gray, "device", None), "type", None) == "cuda":
+        import torch
+
+        if patch_gray.ndim != 2 or min(patch_gray.shape) < 8:
+            return "defocus_blur", 0.0, None
+        patch = patch_gray.to(dtype=torch.float32)
+        gx = torch.diff(patch, dim=1)
+        gy = torch.diff(patch, dim=0)
+        h = min(gx.shape[0], gy.shape[0])
+        w = min(gx.shape[1], gy.shape[1])
+        gx = gx[:h, :w]
+        gy = gy[:h, :w]
+        jxx = float((gx * gx).to(dtype=torch.float64).mean().item())
+        jyy = float((gy * gy).to(dtype=torch.float64).mean().item())
+        jxy = float((gx * gy).to(dtype=torch.float64).mean().item())
+    else:
+        import numpy as np
+
+        patch = np.asarray(patch_gray, dtype=np.float32)
+        if patch.ndim != 2 or min(patch.shape) < 8:
+            return "defocus_blur", 0.0, None
+        gx = np.diff(patch, axis=1)
+        gy = np.diff(patch, axis=0)
+        h = min(gx.shape[0], gy.shape[0])
+        w = min(gx.shape[1], gy.shape[1])
+        gx = gx[:h, :w]
+        gy = gy[:h, :w]
+        jxx = float(np.mean(gx * gx, dtype=np.float64))
+        jyy = float(np.mean(gy * gy, dtype=np.float64))
+        jxy = float(np.mean(gx * gy, dtype=np.float64))
+
+    trace = jxx + jyy
+    if trace <= 1e-8:
+        return "defocus_blur", 0.0, None
+    delta = math.sqrt(max(0.0, (jxx - jyy) ** 2 + 4.0 * jxy * jxy))
+    coherence = min(1.0, max(0.0, delta / trace))
+    grad_rms = math.sqrt(trace)
+    if coherence >= motion_coherence_min and grad_rms >= min_gradient_energy:
+        grad_angle = 0.5 * math.atan2(2.0 * jxy, jxx - jyy)
+        motion_deg = math.degrees(grad_angle) + 90.0
+        while motion_deg >= 90.0:
+            motion_deg -= 180.0
+        while motion_deg < -90.0:
+            motion_deg += 180.0
+        return "motion_blur", coherence, round(motion_deg, 2)
+    return "defocus_blur", coherence, None
 
 
 def _gray(image: Any):
@@ -106,21 +337,94 @@ def _energy(patch: Any) -> tuple[Any, Any]:
     return laplacian_variance, fraction
 
 
+def assess_frame_blur(
+    image: Any,
+    *,
+    sensitivity: Sensitivity | SensitivityPreset | str = "balanced",
+) -> FrameBlurAssessment:
+    """Assess global frame blur (defocus vs directional motion blur) with confidence."""
+
+    cal = get_sensitivity_calibration(sensitivity)
+    gray = _gray(image)
+    is_cuda = getattr(getattr(gray, "device", None), "type", None) == "cuda"
+    lap_var_raw, high_freq_raw = _energy(gray)
+    if is_cuda:
+        import torch
+
+        lap_var, high_freq = (float(v) for v in torch.stack((lap_var_raw, high_freq_raw)).detach().cpu().tolist())
+    else:
+        lap_var, high_freq = float(lap_var_raw), float(high_freq_raw)
+
+    artifact, coherence, angle_deg = classify_blur_artifact(
+        gray,
+        motion_coherence_min=cal.motion_coherence_min,
+        min_gradient_energy=1.5,
+    )
+    lap_score = max(0.0, min(1.0, 1.0 - lap_var / max(cal.global_blur_laplacian_max, 1e-6)))
+    hf_score = max(0.0, min(1.0, 1.0 - high_freq / max(cal.global_blur_high_freq_max, 1e-6)))
+    # Motion blur preserves edges perpendicular to the blur vector, so strong
+    # directional coherence combined with attenuated high-frequency detail
+    # signals motion blur even when Laplacian variance remains moderate.
+    motion_hint = (
+        artifact == "motion_blur"
+        and coherence >= max(0.65, cal.motion_coherence_min + 0.28)
+        and high_freq < cal.global_blur_high_freq_max * 2.0
+        and lap_var < cal.global_blur_laplacian_max * 8.0
+    )
+    is_blurred = (lap_var < cal.global_blur_laplacian_max and high_freq < cal.global_blur_high_freq_max) or motion_hint
+    if not is_blurred:
+        return FrameBlurAssessment(
+            is_blurred=False,
+            artifact_type="sharp",
+            confidence=0.0,
+            laplacian_variance=lap_var,
+            high_frequency_ratio=high_freq,
+            directional_coherence=coherence,
+            motion_angle_deg=None,
+            sensitivity_preset=cal.preset,
+        )
+    if motion_hint:
+        motion_conf = max(
+            0.0,
+            min(1.0, 0.5 * coherence + 0.5 * max(hf_score, lap_score)),
+        )
+        return FrameBlurAssessment(
+            is_blurred=True,
+            artifact_type="motion_blur",
+            confidence=max(motion_conf, min(1.0, 0.5 * (lap_score + hf_score))),
+            laplacian_variance=lap_var,
+            high_frequency_ratio=high_freq,
+            directional_coherence=coherence,
+            motion_angle_deg=angle_deg,
+            sensitivity_preset=cal.preset,
+        )
+    defocus_conf = max(0.0, min(1.0, 0.5 * (lap_score + hf_score)))
+    return FrameBlurAssessment(
+        is_blurred=True,
+        artifact_type=artifact,
+        confidence=defocus_conf,
+        laplacian_variance=lap_var,
+        high_frequency_ratio=high_freq,
+        directional_coherence=coherence,
+        motion_angle_deg=angle_deg,
+        sensitivity_preset=cal.preset,
+    )
+
+
 def assess_prior_demosaic(
     image: Any,
     box: Box,
     *,
-    sensitivity: Sensitivity = "normal",
+    sensitivity: Sensitivity | SensitivityPreset | str = "normal",
 ) -> FrequencyCollapseEvidence | None:
     """Return evidence when a localized target is markedly smoother than context.
 
-    A candidate must have a sufficiently textured surrounding ring. This makes the
-    metric abstain on uniformly soft scenes where it cannot distinguish a restored
-    target from natural defocus or a low-detail background.
+    Supports ``"low"``, ``"balanced"`` (alias ``"normal"``), and ``"aggressive"``
+    (alias ``"high"``) sensitivity presets. A candidate must have a sufficiently
+    textured surrounding ring so uniformly soft scenes abstain safely.
     """
 
-    if sensitivity not in {"normal", "high"}:
-        raise ValueError("sensitivity must be normal or high")
+    cal = get_sensitivity_calibration(sensitivity)
     import numpy as np
 
     gray = _gray(image if getattr(getattr(image, "device", None), "type", None) == "cuda" else np.asarray(image))
@@ -147,49 +451,65 @@ def assess_prior_demosaic(
     if not ring_metrics:
         return None
 
-    candidate_laplacian, candidate_high = _energy(gray[y0:y1, x0:x1])
+    roi_patch = gray[y0:y1, x0:x1]
+    candidate_laplacian, candidate_high = _energy(roi_patch)
+    lap_limit, high_limit = cal.laplacian_ratio_limit, cal.high_frequency_ratio_limit
     if getattr(getattr(gray, "device", None), "type", None) == "cuda":
         import torch
 
         metrics = torch.stack([torch.stack((lap, high)) for lap, high in ring_metrics])
         surrounding_values = torch.median(metrics, dim=0).values
         surrounding_laplacian_t, surrounding_high_t = surrounding_values.unbind()
-        lap_limit, high_limit = (0.55, 0.65) if sensitivity == "high" else (0.35, 0.45)
         laplacian_ratio_t = candidate_laplacian / surrounding_laplacian_t
         high_ratio_t = candidate_high / surrounding_high_t
         scalars = torch.stack((surrounding_laplacian_t, surrounding_high_t, laplacian_ratio_t, high_ratio_t))
         surrounding_laplacian, surrounding_high, laplacian_ratio, high_ratio = (
             float(value) for value in scalars.detach().cpu().tolist()
         )
-        if surrounding_laplacian < 8.0 or surrounding_high < 0.08:
+        if surrounding_laplacian < cal.surrounding_laplacian_min or surrounding_high < cal.surrounding_high_min:
             return None
         if laplacian_ratio >= lap_limit or high_ratio >= high_limit:
             return None
         confidence = max(0.0, min(1.0, 1.0 - max(laplacian_ratio / lap_limit, high_ratio / high_limit)))
+        artifact_type, coherence, motion_angle = classify_blur_artifact(
+            roi_patch,
+            motion_coherence_min=cal.motion_coherence_min,
+        )
         return FrequencyCollapseEvidence(
             laplacian_ratio=laplacian_ratio,
             high_frequency_ratio=high_ratio,
             surrounding_laplacian_variance=surrounding_laplacian,
             surrounding_high_frequency_energy=surrounding_high,
             confidence=confidence,
+            artifact_type=artifact_type,
+            directional_coherence=coherence,
+            motion_angle_deg=motion_angle,
+            sensitivity_preset=cal.preset,
         )
 
     surrounding_laplacian = float(np.median([item[0] for item in ring_metrics]))
     surrounding_high = float(np.median([item[1] for item in ring_metrics]))
-    if surrounding_laplacian < 8.0 or surrounding_high < 0.08:
+    if surrounding_laplacian < cal.surrounding_laplacian_min or surrounding_high < cal.surrounding_high_min:
         return None
 
     laplacian_ratio = candidate_laplacian / surrounding_laplacian
     high_ratio = candidate_high / surrounding_high
-    lap_limit, high_limit = (0.55, 0.65) if sensitivity == "high" else (0.35, 0.45)
     if laplacian_ratio >= lap_limit or high_ratio >= high_limit:
         return None
 
     confidence = max(0.0, min(1.0, 1.0 - max(laplacian_ratio / lap_limit, high_ratio / high_limit)))
+    artifact_type, coherence, motion_angle = classify_blur_artifact(
+        roi_patch,
+        motion_coherence_min=cal.motion_coherence_min,
+    )
     return FrequencyCollapseEvidence(
         laplacian_ratio=laplacian_ratio,
         high_frequency_ratio=high_ratio,
         surrounding_laplacian_variance=surrounding_laplacian,
         surrounding_high_frequency_energy=surrounding_high,
         confidence=confidence,
+        artifact_type=artifact_type,
+        directional_coherence=coherence,
+        motion_angle_deg=motion_angle,
+        sensitivity_preset=cal.preset,
     )
