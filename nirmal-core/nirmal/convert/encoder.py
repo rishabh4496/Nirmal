@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from nirmal.adapters.gpu_video import terminate_process_tree
 from nirmal.core.media_tools import resolve_media_tool
 from nirmal.core.models_v2 import ConvertSettings
 
@@ -83,6 +84,11 @@ class ConvertOutcome:
     quality_metric: str | None
     vmaf_floor_warning: bool
     faststart_verified: bool
+
+    @property
+    def io_backend(self) -> str:
+        """Name the FFmpeg encoder path used for this conversion result."""
+        return "ffmpeg_nvenc" if self.encoder.endswith("_nvenc") else "ffmpeg_software"
 
 
 @dataclass(frozen=True)
@@ -186,29 +192,24 @@ def _run_command(
 
 def _terminate_process_tree(process: subprocess.Popen[Any], grace_seconds: float = 5.0) -> None:
     """Stop the complete local process tree and reap its FFmpeg parent."""
-    if process.poll() is not None:
-        return
-    if os.name == "nt":
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                timeout=max(1.0, grace_seconds),
-                check=False,
-            )
-    else:
-        with contextlib.suppress(OSError):
-            process.terminate()
-    try:
-        process.wait(timeout=grace_seconds)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            process.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=grace_seconds)
+    terminate_process_tree(process, grace_seconds)
+
+
+def _is_nvenc_unsupported_error(error: ConvertExecutionError) -> bool:
+    message = str(error).casefold()
+    return any(
+        marker in message
+        for marker in (
+            "unsupported codec",
+            "unsupported profile",
+            "no capable devices found",
+            "no nvenc capable devices",
+            "cannot load nvidia",
+            "cannot load nvenc",
+            "openencodesessionex failed",
+            "driver does not support the required nvenc",
+        )
+    )
 
 
 def _available_encoders() -> set[str]:
@@ -874,10 +875,14 @@ def run_convert_encode(
         with contextlib.suppress(OSError):
             output_path.unlink(missing_ok=True)
         raise
-    except ConvertExecutionError:
+    except ConvertExecutionError as exc:
         with contextlib.suppress(OSError):
             output_path.unlink(missing_ok=True)
-        if plan.encoder.endswith("_nvenc") and settings.encoder_preference == "auto":
+        if (
+            plan.encoder.endswith("_nvenc")
+            and settings.encoder_preference == "auto"
+            and _is_nvenc_unsupported_error(exc)
+        ):
             cpu_settings = settings.model_copy(update={"encoder_preference": "cpu"})
             cpu_plan = resolve_convert_plan(
                 cpu_settings,

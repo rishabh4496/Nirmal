@@ -8,6 +8,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from nirmal.adapters.gpu_video import VideoFrame
+
 from .types import RestoreCancelledError, RestoreContractError, RestoreUnavailableError
 
 
@@ -204,3 +206,62 @@ def decode_frame_range(
             cancel_check=cancel_check,
         )
     ]
+
+
+def iter_device_frame_range(
+    path: str | Path,
+    start_frame: int,
+    end_frame: int,
+    *,
+    video_stream_index: int | None = None,
+    device_index: int = 0,
+    backend: str = "auto",
+    cancel_check: Callable[[], bool] | None = None,
+) -> Iterator[VideoFrame]:
+    """Yield CUDA RGB frames with exact source timestamps for one inclusive range.
+
+    The legacy ``iter_frame_range`` remains an RGB24 CPU API. GPU callers opt in
+    here so existing restoration clients keep their current dtype and shape.
+    """
+    if isinstance(start_frame, bool) or not isinstance(start_frame, int) or start_frame < 0:
+        raise DecodeRangeError("start_frame must be a non-negative integer")
+    if isinstance(end_frame, bool) or not isinstance(end_frame, int) or end_frame < start_frame:
+        raise DecodeRangeError("end_frame must be an integer >= start_frame")
+    try:
+        from nirmal.adapters.gpu_video import iter_video_frames
+
+        count = 0
+        frames = iter_video_frames(
+            path,
+            stream_index=video_stream_index,
+            output_device="cuda",
+            device_index=device_index,
+            backend=backend,
+            cancel_check=cancel_check,
+        )
+        try:
+            for item in frames:
+                if item.index < start_frame:
+                    continue
+                if item.index > end_frame:
+                    break
+                pixels = item.pixels
+                if getattr(pixels, "device", None) is None or pixels.device.type != "cuda":
+                    raise DecodeRangeError("GPU decode backend did not return a CUDA tensor")
+                count += 1
+                yield item
+        finally:
+            frames.close()
+        if count != end_frame - start_frame + 1:
+            raise DecodeRangeError(
+                f"Requested inclusive frame range [{start_frame}, {end_frame}] "
+                f"but received {count} frames"
+            )
+    except DecodeRangeError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, RestoreCancelledError):
+            raise
+        if type(exc).__name__ == "GpuVideoIOError":
+            raise DecodeRangeError(f"GPU frame decode failed: {exc}") from exc
+        raise DecodeRangeError(f"GPU frame decode failed ({type(exc).__name__}): {exc}") from exc

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from typing import Any, Literal
 from fractions import Fraction
 
 import av
@@ -23,7 +24,11 @@ def iter_windows(
     *,
     window_size: int,
     context: int,
-) -> Iterator[tuple[WindowSpec, list[FrameIdentity], list[np.ndarray]]]:
+    output_device: Literal["cpu", "cuda"] = "cpu",
+    device_index: int = 0,
+    io_backend: str = "auto",
+    cancel_check: Callable[[], bool] | None = None,
+) -> Iterator[tuple[WindowSpec, list[FrameIdentity], list[Any]]]:
     """Decode RGB uint8 frames into core windows plus clipped context frames.
 
     Each core window has at most ``window_size`` frames. Context frames before
@@ -38,19 +43,39 @@ def iter_windows(
         raise ValueError("context must be non-negative")
 
     probe = probe_video(path)
-    buffered: deque[tuple[FrameIdentity, np.ndarray]] = deque()
+    if output_device not in {"cpu", "cuda"}:
+        raise ValueError("output_device must be 'cpu' or 'cuda'")
+    buffered: deque[tuple[FrameIdentity, Any]] = deque()
     buffer_start = 0
     decoded_count = 0
     core_start = 0
     previous_pts: int | None = None
     reached_eof = False
+    decoded_frames: Any = None
 
     try:
-        with av.open(path, mode="r") as container:
+        if output_device == "cuda":
+            from nirmal.adapters.gpu_video import iter_video_frames
+
+            decoded_frames = iter(
+                iter_video_frames(
+                    path,
+                    output_device="cuda",
+                    device_index=device_index,
+                    backend=io_backend,
+                    cancel_check=cancel_check,
+                )
+            )
+            stream_time_base = probe.time_base or Fraction(1, 1)
+            tb_num, tb_den = int(stream_time_base.numerator), int(stream_time_base.denominator)
+        else:
+            container = av.open(path, mode="r")
             stream = container.streams.video[0]
             stream_time_base = stream.time_base or Fraction(1, 1)
             tb_num, tb_den = int(stream_time_base.numerator), int(stream_time_base.denominator)
             decoded_frames = iter(container.decode(stream))
+
+        with container if output_device == "cpu" else _NullContext():
 
             def append_next_frame() -> bool:
                 nonlocal decoded_count, previous_pts
@@ -58,24 +83,34 @@ def iter_windows(
                     frame = next(decoded_frames)
                 except StopIteration:
                     return False
-                pts = frame.pts
+                if output_device == "cuda":
+                    pts = frame.pts
+                    pixels = frame.pixels
+                    frame_index = frame.index
+                    frame_time_base = frame.time_base
+                else:
+                    pts = frame.pts
+                    frame_index = decoded_count
+                    frame_time_base = frame.time_base
+                    rgb_frame = frame.reformat(
+                        format="rgb24",
+                        src_colorspace=Colorspace.ITU709,
+                        dst_colorspace=Colorspace.ITU709,
+                    )
+                    pixels = np.asarray(rgb_frame.to_ndarray(), dtype=np.uint8)
+                if frame_index != decoded_count:
+                    raise DecodeError("Decoder returned a discontinuous presentation frame index.")
                 if pts is not None and previous_pts is not None and pts <= previous_pts:
                     raise DecodeError(
                         f"Video PTS is not strictly increasing at decoded frame {decoded_count}."
                     )
                 if pts is not None:
                     previous_pts = int(pts)
-                rgb_frame = frame.reformat(
-                    format="rgb24",
-                    src_colorspace=Colorspace.ITU709,
-                    dst_colorspace=Colorspace.ITU709,
-                )
-                pixels = np.asarray(rgb_frame.to_ndarray(), dtype=np.uint8)
                 identity = FrameIdentity(
                     decoded_count,
                     int(pts) if pts is not None else None,
-                    tb_num,
-                    tb_den,
+                    int(frame_time_base.numerator) if frame_time_base else tb_num,
+                    int(frame_time_base.denominator) if frame_time_base else tb_den,
                 )
                 buffered.append((identity, pixels))
                 decoded_count += 1
@@ -98,7 +133,7 @@ def iter_windows(
                 window_start = max(0, core_start - context)
                 window_end = min(decoded_count, core_end + context)
                 identities: list[FrameIdentity] = []
-                pixels: list[np.ndarray] = []
+                pixels: list[Any] = []
                 for index in range(window_start, window_end):
                     offset = index - buffer_start
                     if offset < 0 or offset >= len(buffered):
@@ -130,3 +165,17 @@ def iter_windows(
         raise
     except Exception as exc:
         raise DecodeError(f"Could not decode video {path}: {exc}") from exc
+    finally:
+        close = getattr(decoded_frames, "close", None)
+        if callable(close):
+            close()
+
+
+class _NullContext:
+    """Context manager used when the GPU iterator owns its decoder lifetime."""
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_: object) -> None:
+        return None
