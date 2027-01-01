@@ -93,6 +93,16 @@ V2_MODE_STAGES: dict[str, tuple[str, ...]] = {
 SUBTITLE_CHECKPOINT = "faster-whisper-small"
 
 
+def _has_restoration_action(settings: RestorationSettings) -> bool:
+    return bool(
+        settings.restore_general_enabled
+        or settings.face_enhancement_enabled
+        or settings.face_identity_lock_enabled
+        or settings.coverage_mode != "auto_spans"
+        or any(module.get("enabled") is True for module in settings.lora_modules)
+    )
+
+
 def _absolute_local_path(value: str, field: str) -> str:
     if not value or "\x00" in value or value.startswith(("\\\\", "//")) or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):
         raise ValueError(f"{field} must be an absolute local path")
@@ -172,6 +182,12 @@ class RestorationSettings(StrictV2Model):
     face_identity_lock_enabled: bool = False
     allow_non_commercial_identity_models: bool = False
     reference_face_path: str | None = None
+    coverage_mode: Literal["auto_spans", "manual_brush", "full_frame"] = "auto_spans"
+    manual_strokes: list[dict[str, Any]] = Field(default_factory=list)
+    face_fidelity: Annotated[float, Field(strict=True, ge=0.0, le=1.0, allow_inf_nan=False)] = 0.7
+    reference_frame_index: Annotated[int, Field(strict=True, ge=0)] | None = None
+    lora_modules: list[dict[str, Any]] = Field(default_factory=list)
+    strict_auto_revert: bool = False
     non_commercial_accepted: bool = Field(default=False, exclude_if=lambda value: value is False)
     sensitivity: Sensitivity = Sensitivity.NORMAL
     prior_demosaic_sensitivity: Sensitivity = Sensitivity.NORMAL
@@ -201,6 +217,57 @@ class RestorationSettings(StrictV2Model):
     @classmethod
     def valid_reference_face_path(cls, value: str | None) -> str | None:
         return _absolute_local_path(value, "restoration_settings.reference_face_path") if value is not None else None
+
+    @field_validator("manual_strokes")
+    @classmethod
+    def valid_manual_strokes(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for index, stroke in enumerate(value):
+            required = {"stroke_id", "frame_index", "points", "radius_px", "erase"}
+            if not required.issubset(stroke):
+                raise ValueError(f"manual_strokes[{index}] is missing required brush fields")
+            if not isinstance(stroke["stroke_id"], str) or not stroke["stroke_id"]:
+                raise ValueError(f"manual_strokes[{index}].stroke_id must be a non-empty string")
+            if type(stroke["frame_index"]) is not int or stroke["frame_index"] < 0:
+                raise ValueError(f"manual_strokes[{index}].frame_index must be a non-negative integer")
+            if type(stroke["erase"]) is not bool:
+                raise ValueError(f"manual_strokes[{index}].erase must be a bool")
+            radius = stroke["radius_px"]
+            if isinstance(radius, bool) or not isinstance(radius, (int, float)) or not 0.0 < float(radius) < float("inf"):
+                raise ValueError(f"manual_strokes[{index}].radius_px must be finite and positive")
+            points = stroke["points"]
+            if not isinstance(points, list) or not points:
+                raise ValueError(f"manual_strokes[{index}].points must be a non-empty list")
+            for point in points:
+                if not isinstance(point, (list, tuple)) or len(point) != 2:
+                    raise ValueError(f"manual_strokes[{index}] points must contain x/y pairs")
+                if any(isinstance(coord, bool) or not isinstance(coord, (int, float)) or not 0.0 <= float(coord) <= 1.0 for coord in point):
+                    raise ValueError(f"manual_strokes[{index}] point coordinates must be in [0, 1]")
+            start = stroke.get("start_frame")
+            end = stroke.get("end_frame")
+            if start is not None and (type(start) is not int or start < 0):
+                raise ValueError(f"manual_strokes[{index}].start_frame must be a non-negative integer")
+            if end is not None and (type(end) is not int or end < 0):
+                raise ValueError(f"manual_strokes[{index}].end_frame must be a non-negative integer")
+            if start is not None and end is not None and start > end:
+                raise ValueError(f"manual_strokes[{index}] frame interval is reversed")
+            if stroke.get("propagate_mode", "none") not in {"none", "bbox_track", "optical_flow"}:
+                raise ValueError(f"manual_strokes[{index}].propagate_mode is unsupported")
+        return value
+
+    @field_validator("lora_modules")
+    @classmethod
+    def valid_lora_modules(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for index, module in enumerate(value):
+            path = module.get("path")
+            if not isinstance(path, str):
+                raise ValueError(f"lora_modules[{index}].path must be a local path")
+            _absolute_local_path(path, f"restoration_settings.lora_modules[{index}].path")
+            if type(module.get("enabled")) is not bool:
+                raise ValueError(f"lora_modules[{index}].enabled must be a bool")
+            strength = module.get("strength")
+            if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 0.0 <= float(strength) <= 2.0:
+                raise ValueError(f"lora_modules[{index}].strength must be in [0, 2]")
+        return value
 
     @field_validator("selected_artifact_types")
     @classmethod
@@ -236,6 +303,12 @@ class RestorationSettings(StrictV2Model):
                 "face_identity_lock_enabled",
                 "allow_non_commercial_identity_models",
                 "reference_face_path",
+                "coverage_mode",
+                "manual_strokes",
+                "face_fidelity",
+                "reference_frame_index",
+                "lora_modules",
+                "strict_auto_revert",
             ):
                 values.pop(name, None)
             for name in ("ltx_strength", "ltx_window_frames", "ltx_overlap_frames", "tail_reflect_pad_frames"):
@@ -489,11 +562,11 @@ class BatchCreateRequest(StrictV2Model):
             convert=self.convert,
             profile_id=self.profile_id,
         )
-        if self.mode in RESTORATION_MODES and self.restoration_settings is not None and not any((
-            self.restoration_settings.restore_general_enabled,
-            self.restoration_settings.face_enhancement_enabled,
-            self.restoration_settings.face_identity_lock_enabled,
-        )):
+        if (
+            self.mode in RESTORATION_MODES
+            and self.restoration_settings is not None
+            and not _has_restoration_action(self.restoration_settings)
+        ):
             raise ValueError("restoration modes require at least one restoration toggle enabled")
         if self.segmentation is not None and self.upscale is not None and self.segmentation != self.upscale.segmentation:
             raise ValueError("top-level and upscale segmentation settings must match")
@@ -522,11 +595,11 @@ class JobCreateV2Request(StrictV2Model):
             subtitle=self.subtitle,
             convert=self.convert,
         )
-        if self.mode in RESTORATION_MODES and self.restoration_settings is not None and not any((
-            self.restoration_settings.restore_general_enabled,
-            self.restoration_settings.face_enhancement_enabled,
-            self.restoration_settings.face_identity_lock_enabled,
-        )):
+        if (
+            self.mode in RESTORATION_MODES
+            and self.restoration_settings is not None
+            and not _has_restoration_action(self.restoration_settings)
+        ):
             raise ValueError("restoration modes require at least one restoration toggle enabled")
         if self.segmentation is not None and self.upscale is not None and self.segmentation != self.upscale.segmentation:
             raise ValueError("top-level and upscale segmentation settings must match")

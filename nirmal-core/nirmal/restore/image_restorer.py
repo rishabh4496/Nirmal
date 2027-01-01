@@ -89,6 +89,7 @@ class ImageRestoreConfig:
     restore_general_enabled: bool = True
     face_enhancement_enabled: bool = True
     face_backend: str = "auto"
+    face_fidelity: float = 0.7
     face_identity_lock_enabled: bool = False
     reference_face_path: str | None = None
     allow_non_commercial_identity_models: bool = False
@@ -110,6 +111,10 @@ class ImageRestoreConfig:
                 raise TypeError(f"{name} must be bool")
         if self.face_backend not in _FACE_BACKENDS:
             raise ValueError(f"unsupported face_backend: {self.face_backend!r}")
+        if isinstance(self.face_fidelity, bool) or not isinstance(self.face_fidelity, (int, float)):
+            raise TypeError("face_fidelity must be a number")
+        if not math.isfinite(float(self.face_fidelity)) or not 0.0 <= float(self.face_fidelity) <= 1.0:
+            raise ValueError("face_fidelity must be finite and in [0, 1]")
         if self.reference_face_path is not None and not isinstance(self.reference_face_path, str):
             raise TypeError("reference_face_path must be a string or None")
         threshold = self.detect_threshold
@@ -455,6 +460,7 @@ def _default_orchestrator(cfg: ImageRestoreConfig) -> MultiSpecialistOrchestrato
             performance_mode=cfg.performance_mode,
             restore_general_enabled=cfg.restore_general_enabled,
             face_backend=cfg.face_backend if cfg.face_enhancement_enabled else "off",
+            face_fidelity=float(cfg.face_fidelity),
             reference_face_path=cfg.reference_face_path,
             # Video LTX windows need many consecutive frames; a single still never qualifies.
             unified_ltx_subject=False,

@@ -725,6 +725,8 @@ class FaceRestorerClient:
             raise ValueError(f"The face model input must have shape (B, 3, 512, 512), got {shape}.")
         batch_size = int(batch_t.shape[0])
         tensor = batch_t.to(device=self.config.device, dtype=torch.float32) / 255.0
+        if str(tensor.device).startswith("cuda"):
+            tensor = tensor.contiguous(memory_format=torch.channels_last)
         # Official CodeFormer and GFPGAN checkpoints are trained on [-1, 1] RGB inputs
         # and produce [-1, 1] outputs. Only normalize real Spandrel models (fake test
         # stubs operating in [0, 1] remain compatible when _descriptor is None).
@@ -831,15 +833,44 @@ class FaceRestorerClient:
             raise ValueError("blend_opacity must be finite and in [0, 1].")
         with self._lock:
             self._ensure_open()
-            model_face = self._resize_rgb(face, 512, 512)
-            restored = self._run_model(model_face, fidelity_weight=fidelity_weight, use_fp16=use_fp16)
-            native = self._resize_rgb(restored, face.shape[0], face.shape[1])
-            if blend_opacity < 1.0:
-                native = (
-                    face.astype(np.float32) * (1.0 - blend_opacity)
-                    + native * blend_opacity
-                )
-            return np.clip(np.rint(native), 0, 255).astype(np.uint8)
+            torch = self._torch
+            assert torch is not None
+            source = torch.from_numpy(np.array(face, copy=True, order="C"))
+            source = source.permute(2, 0, 1).unsqueeze(0).to(
+                device=self.config.device, dtype=torch.float32
+            ).div_(255.0)
+            if str(source.device).startswith("cuda"):
+                source = source.contiguous(memory_format=torch.channels_last)
+            model_input = torch.nn.functional.interpolate(
+                source,
+                size=(512, 512),
+                mode="bicubic",
+                align_corners=False,
+                antialias=True,
+            ).mul_(255.0)
+            restored = self._run_model_batch(
+                model_input,
+                fidelity_weight=fidelity_weight,
+                use_fp16=use_fp16,
+            ).div_(255.0)
+            native = torch.nn.functional.interpolate(
+                restored,
+                size=tuple(int(value) for value in face.shape[:2]),
+                mode="bicubic",
+                align_corners=False,
+                antialias=True,
+            )
+            blended = source.mul(1.0 - blend_opacity).add_(native, alpha=blend_opacity)
+            return (
+                blended[0]
+                .clamp(0.0, 1.0)
+                .mul(255.0)
+                .round()
+                .to(device="cpu", dtype=torch.uint8)
+                .permute(1, 2, 0)
+                .numpy()
+                .copy()
+            )
 
     def restore_face_crop(
         self,

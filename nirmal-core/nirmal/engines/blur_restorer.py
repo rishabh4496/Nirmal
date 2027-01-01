@@ -706,6 +706,8 @@ class BlurRestorerClient:
         batch = np.stack([np.ascontiguousarray(tile) for tile in tiles_rgb], axis=0)
         image = torch.from_numpy(batch).permute(0, 3, 1, 2)
         image = image.to(device=self.device, dtype=torch.float32).div_(255.0)
+        if self.device.type == "cuda":
+            image = image.contiguous(memory_format=torch.channels_last)
         with torch.inference_mode():
             if self._autocast_fp16:
                 try:

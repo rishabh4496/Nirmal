@@ -102,6 +102,80 @@ class _SpandrelFrameAdapter:
         except (AttributeError, RuntimeError, TypeError, ValueError):
             return False
 
+    def _run_descriptor(self, image: object) -> object:
+        torch = self._torch
+        autocast_fp16 = bool(getattr(self, "_autocast_fp16", False))
+        with torch.inference_mode():
+            if autocast_fp16:
+                try:
+                    with torch.autocast(device_type="cuda", dtype=torch.float16):
+                        result = self._descriptor(image)
+                    if not bool(torch.isfinite(result).all()):
+                        self._autocast_fp16 = False
+                        self._descriptor.model.to(dtype=torch.float32)
+                        self._model_dtype = torch.float32
+                        self._precision = "fp32"
+                        result = self._descriptor(image.to(dtype=torch.float32))
+                except (NotImplementedError, RuntimeError, TypeError) as exc:
+                    if not self._is_dtype_error(exc):
+                        raise
+                    self._autocast_fp16 = False
+                    self._descriptor.model.to(dtype=torch.float32)
+                    self._model_dtype = torch.float32
+                    self._precision = "fp32"
+                    result = self._descriptor(image.to(dtype=torch.float32))
+            else:
+                result = self._descriptor(image)
+        if not bool(torch.isfinite(result).all()):
+            raise ValueError("Spandrel descriptor returned non-finite output (NaN or Inf).")
+        return result
+
+    def _run_tiled(self, image: object, tile_size: int) -> object:
+        torch = self._torch
+        height, width = int(image.shape[-2]), int(image.shape[-1])
+        scale = self._scale
+        overlap = min(32, max(8, tile_size // 16))
+        output = torch.empty(
+            (int(image.shape[0]), 3, height * scale, width * scale),
+            device=image.device,
+            dtype=torch.float32,
+        )
+        for top in range(0, height, tile_size):
+            core_bottom = min(height, top + tile_size)
+            crop_top = max(0, top - overlap)
+            crop_bottom = min(height, core_bottom + overlap)
+            for left in range(0, width, tile_size):
+                core_right = min(width, left + tile_size)
+                crop_left = max(0, left - overlap)
+                crop_right = min(width, core_right + overlap)
+                predicted = self._run_descriptor(image[..., crop_top:crop_bottom, crop_left:crop_right])
+                y0 = (top - crop_top) * scale
+                y1 = y0 + (core_bottom - top) * scale
+                x0 = (left - crop_left) * scale
+                x1 = x0 + (core_right - left) * scale
+                output[..., top * scale:core_bottom * scale, left * scale:core_right * scale] = predicted[..., y0:y1, x0:x1].to(dtype=torch.float32)
+                del predicted
+        return output
+
+    def _run_with_oom_tiles(self, image: object) -> object:
+        torch = self._torch
+        try:
+            return self._run_descriptor(image)
+        except torch.cuda.OutOfMemoryError:
+            if self._device.type != "cuda" or not torch.cuda.is_available():
+                raise
+            torch.cuda.empty_cache()
+        last_error: BaseException | None = None
+        for tile_size in (1024, 768, 512, 256):
+            try:
+                return self._run_tiled(image, tile_size)
+            except torch.cuda.OutOfMemoryError as exc:
+                last_error = exc
+                torch.cuda.empty_cache()
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Spandrel OOM tile step-down did not run.")
+
     def capabilities(self) -> AdapterCapabilities:
         """Return runtime facts from the loaded descriptor and registry record."""
         return AdapterCapabilities(
@@ -166,29 +240,9 @@ class _SpandrelFrameAdapter:
                 dtype=self._torch.float32 if autocast_fp16 else model_dtype,
             )
             image = image.div(255.0)
-            with self._torch.inference_mode():
-                if autocast_fp16:
-                    try:
-                        with self._torch.autocast(device_type="cuda", dtype=self._torch.float16):
-                            result = self._descriptor(image)
-                        if not bool(self._torch.isfinite(result).all()):
-                            self._autocast_fp16 = False
-                            self._descriptor.model.to(dtype=self._torch.float32)
-                            self._model_dtype = self._torch.float32
-                            self._precision = "fp32"
-                            result = self._descriptor(image.to(dtype=self._torch.float32))
-                    except (NotImplementedError, RuntimeError, TypeError) as exc:
-                        if not self._is_dtype_error(exc):
-                            raise
-                        self._autocast_fp16 = False
-                        self._descriptor.model.to(dtype=self._torch.float32)
-                        self._model_dtype = self._torch.float32
-                        self._precision = "fp32"
-                        result = self._descriptor(image.to(dtype=self._torch.float32))
-                else:
-                    result = self._descriptor(image)
-            if not bool(self._torch.isfinite(result).all()):
-                raise ValueError("Spandrel descriptor returned non-finite output (NaN or Inf).")
+            if self._device.type == "cuda":
+                image = image.contiguous(memory_format=self._torch.channels_last)
+            result = self._run_with_oom_tiles(image)
             result_array = (
                 result[0]
                 .detach()

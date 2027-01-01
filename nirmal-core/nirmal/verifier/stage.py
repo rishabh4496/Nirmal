@@ -92,10 +92,30 @@ class VerificationResult:
     thresholds_calibrated: bool = False
     start_frame: int = 0
     source_sha256: str | None = None
+    strict_auto_revert: bool = False
 
     @property
     def end_frame(self) -> int:
         return self.start_frame + self.frame_count - 1
+
+    @property
+    def verification_policy(self) -> str:
+        """Policy recorded with this span's quality evidence."""
+        return "strict_auto_revert" if self.strict_auto_revert else "telemetry_only"
+
+    @property
+    def telemetry_badges(self) -> tuple[str, ...]:
+        """Compact timeline badges that preserve review context for each span."""
+        if self.status is VerificationStatus.PASS:
+            return ("quality_passed",)
+        if self.status is VerificationStatus.UNAVAILABLE:
+            return ("verification_unavailable", "review_required")
+        return ("quality_review", "review_required")
+
+    @property
+    def quality_scores(self) -> dict[str, float | None]:
+        """Measured score values for timeline/job telemetry."""
+        return {name: check.value for name, check in self.metrics.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +202,7 @@ def verify_frame_pairs(
     settings: VerificationSettings | None = None,
     calibrated: bool = False,
     span_kind: str | None = None,
+    strict_auto_revert: bool = False,
 ) -> VerificationResult:
     """Verify aligned HxWx3 RGB frame iterables without retaining a clip.
 
@@ -201,6 +222,8 @@ def verify_frame_pairs(
         raise ValueError("start_frame must be a non-negative integer")
     if isinstance(retries_used, bool) or not isinstance(retries_used, int) or retries_used < 0:
         raise ValueError("retries_used must be a non-negative integer")
+    if type(strict_auto_revert) is not bool:
+        raise ValueError("strict_auto_revert must be a bool")
     if source_sha256 is not None:
         if not isinstance(source_sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", source_sha256):
             raise ValueError("source_sha256 must be a 64-character hexadecimal digest")
@@ -410,6 +433,7 @@ def verify_frame_pairs(
         thresholds_calibrated=bool(calibrated),
         start_frame=start_frame,
         source_sha256=source_sha256,
+        strict_auto_revert=strict_auto_revert,
     )
 
 

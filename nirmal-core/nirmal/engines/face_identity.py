@@ -1226,17 +1226,26 @@ def select_self_reference_anchor(
     max_abs_yaw_deg: float = 22.0,
     min_face_size_px: float = 140.0,
     cluster_cosine_threshold: float = 0.45,
+    reference_frame_index: int | None = None,
 ) -> IdentityAnchor:
     """Select a medoid anchor from restored frames, without reading ground truth."""
     if reference_face_path is not None:
         return load_reference_face_anchor(reference_face_path, detector, embedder)
     if len(restored_frames_rgb) == 0:
         raise ValueError("At least one restored frame is required for self-anchoring.")
+    if reference_frame_index is not None and (
+        isinstance(reference_frame_index, bool)
+        or not isinstance(reference_frame_index, int)
+        or not 0 <= reference_frame_index < len(restored_frames_rgb)
+    ):
+        raise ValueError("reference_frame_index must identify a frame in the restored sequence.")
     if not 0.0 <= score_threshold <= 1.0 or not 0.0 <= cluster_cosine_threshold <= 1.0:
         raise ValueError("Anchor score and cosine thresholds must be in [0, 1].")
     eligible: list[_AnchorCandidate] = []
     visible: list[_AnchorCandidate] = []
-    for frame_index, raw_frame in enumerate(restored_frames_rgb):
+    selected_indices = range(len(restored_frames_rgb)) if reference_frame_index is None else (reference_frame_index,)
+    for frame_index in selected_indices:
+        raw_frame = restored_frames_rgb[frame_index]
         frame = np.asarray(raw_frame)
         if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
             raise ValueError(f"restored_frames_rgb[{frame_index}] must be an HxWx3 uint8 RGB frame.")
@@ -1310,6 +1319,8 @@ class FaceIdentityConfig:
     restore_aligned_faces: bool = True
     restoration_backend: Literal["auto", "codeformer", "gfpgan"] = "auto"
     restoration_device: str = "cuda"
+    reference_frame_index: int | None = None
+    face_fidelity: float = 0.7
 
     def __post_init__(self) -> None:
         if self.swapper_backend not in ("off", "hyperswap_1a_256", "ghost_2_256", "inswapper_128_fp16"):
@@ -1322,6 +1333,14 @@ class FaceIdentityConfig:
             raise ValueError("anchor_max_abs_yaw_deg must be finite and non-negative.")
         if not math.isfinite(self.anchor_min_face_size_px) or self.anchor_min_face_size_px <= 0.0:
             raise ValueError("anchor_min_face_size_px must be finite and positive.")
+        if self.reference_frame_index is not None and (
+            isinstance(self.reference_frame_index, bool)
+            or not isinstance(self.reference_frame_index, int)
+            or self.reference_frame_index < 0
+        ):
+            raise ValueError("reference_frame_index must be a non-negative integer or None.")
+        if not math.isfinite(self.face_fidelity) or not 0.0 <= self.face_fidelity <= 1.0:
+            raise ValueError("face_fidelity must be finite and in [0, 1].")
 
 
 @dataclass
@@ -1536,6 +1555,7 @@ class FaceIdentityLocker:
         restored_frames_rgb: Sequence[np.ndarray],
         *,
         reference_face_path: str | Path | None = None,
+        reference_frame_index: int | None = None,
     ) -> IdentityAnchor:
         if self.embedder is None:
             raise RuntimeError("An ArcFace embedder is required to select an identity anchor.")
@@ -1544,6 +1564,11 @@ class FaceIdentityLocker:
             self.detector,
             self.embedder,
             reference_face_path=reference_face_path,
+            reference_frame_index=(
+                self.config.reference_frame_index
+                if reference_frame_index is None
+                else reference_frame_index
+            ),
             score_threshold=self.config.anchor_score_threshold,
             max_abs_yaw_deg=self.config.anchor_max_abs_yaw_deg,
             min_face_size_px=self.config.anchor_min_face_size_px,
@@ -1565,7 +1590,11 @@ class FaceIdentityLocker:
                 checkpoint_dir = root
                 break
         self.restorer = FaceRestorerClient(
-            FaceRestoreConfig(backend=self.config.restoration_backend, device=self.config.restoration_device),
+            FaceRestoreConfig(
+                backend=self.config.restoration_backend,
+                device=self.config.restoration_device,
+                fidelity_weight=self.config.face_fidelity,
+            ),
             checkpoint_dir=checkpoint_dir,
         )
         return self._own(self.restorer)
@@ -1662,7 +1691,8 @@ class FaceIdentityLocker:
                 candidate = source * (1.0 - swap_mask[..., None]) + swapped * swap_mask[..., None]
         restorer = self._ensure_restorer()
         if restorer is not None:
-            fidelity_weight, blend_opacity = _restoration_settings(face.face_size_px)
+            _, blend_opacity = _restoration_settings(face.face_size_px)
+            fidelity_weight = self.config.face_fidelity
             if blend_opacity > 0.0:
                 restored = np.asarray(
                     restorer.restore_aligned_face(
@@ -1708,6 +1738,7 @@ class FaceIdentityLocker:
         *,
         hard_cut_frames: Sequence[int] = (),
         reference_face_path: str | Path | None = None,
+        reference_frame_index: int | None = None,
         anchor: IdentityAnchor | None = None,
     ) -> list[np.ndarray]:
         """Select a self-anchor if needed, then process a sequence with cut resets."""
@@ -1719,7 +1750,11 @@ class FaceIdentityLocker:
             if anchor is not None:
                 self.set_anchor(anchor)
             elif self.anchor is None:
-                self.select_anchor(frames_rgb, reference_face_path=reference_face_path)
+                self.select_anchor(
+                    frames_rgb,
+                    reference_face_path=reference_face_path,
+                    reference_frame_index=reference_frame_index,
+                )
         hard_cuts = {int(index) for index in hard_cut_frames}
         return [
             self.process_frame(frame, frame_index=index, hard_cut=index in hard_cuts)
@@ -1734,16 +1769,29 @@ class FaceIdentityLocker:
         hard_cut_frames: Sequence[int] = (),
         cancel_check: object | None = None,
         reference_face_path: str | Path | None = None,
+        reference_frame_index: int | None = None,
     ) -> list[np.ndarray]:
         """Adapter matching MultiSpecialistOrchestrator's face_identity_refiner hook."""
         del regions
         if len(frames_rgb) == 0:
             return []
         if self.swapper is not None and self.anchor is None:
-            # Sample every 4th frame during anchor discovery so 577-frame videos anchor in ~2s
-            stride = max(1, len(frames_rgb) // 150)
-            sample = [np.asarray(frames_rgb[i]) for i in range(0, len(frames_rgb), stride)]
-            self.select_anchor(sample, reference_face_path=reference_face_path)
+            selected_reference_index = (
+                self.config.reference_frame_index
+                if reference_frame_index is None
+                else reference_frame_index
+            )
+            if selected_reference_index is not None or reference_face_path is not None:
+                self.select_anchor(
+                    frames_rgb,
+                    reference_face_path=reference_face_path,
+                    reference_frame_index=selected_reference_index,
+                )
+            else:
+                # Sample at most 150 frames for a default self-anchor.
+                stride = max(1, len(frames_rgb) // 150)
+                sample = [np.asarray(frames_rgb[i]) for i in range(0, len(frames_rgb), stride)]
+                self.select_anchor(sample, reference_face_path=reference_face_path)
         hard_cuts = {int(index) for index in hard_cut_frames}
         out: list[np.ndarray] = []
         for index in range(len(frames_rgb)):

@@ -43,7 +43,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from fractions import Fraction
 from pathlib import Path
@@ -133,6 +133,21 @@ def _restoration_execution_kwargs(settings: Mapping[str, Any], performance_mode:
         "reference_face_path": settings.get("reference_face_path"),
         "performance_mode": performance_mode if performance_mode in {"turbo_trt", "balanced", "cinema"} else "balanced",
     }
+    optional_execution_fields = (
+        "reference_frame_index",
+        "face_fidelity",
+        "manual_strokes",
+        "lora_modules",
+        "lora_paths",
+        "strict_auto_revert",
+    )
+    for name in optional_execution_fields:
+        if name in settings:
+            options[name] = settings[name]
+    if "coverage_mode" in settings:
+        options["coverage_mode"] = settings["coverage_mode"]
+    elif settings.get("full_frame") is True:
+        options["coverage_mode"] = "full_frame"
     if "selected_artifact_types" in settings:
         options["selected_artifact_types"] = settings.get("selected_artifact_types")
     if "blur_backend" in settings:
@@ -140,8 +155,10 @@ def _restoration_execution_kwargs(settings: Mapping[str, Any], performance_mode:
     return options
 
 
-def _requires_ltx_license_acceptance(model_id: str, performance_mode: str) -> bool:
-    return model_id == "kiyo-ltx-v1.2" and performance_mode != "turbo_trt"
+def _requires_ltx_license_acceptance(
+    model_id: str, performance_mode: str, *, adapter_selected: bool = False
+) -> bool:
+    return model_id == "kiyo-ltx-v1.2" and (performance_mode != "turbo_trt" or adapter_selected)
 
 
 def _restoration_status_model_id(model_id: str, performance_mode: str) -> str:
@@ -215,12 +232,34 @@ def _restore_with_optional_specialist_adapter(
         specialist_kwargs.get("face_identity_lock_enabled", specialist_kwargs.get("enable_face_identity_lock", False))
         is True
     )
+    coverage_mode = str(specialist_kwargs.get("coverage_mode", "auto_spans"))
+    lora_modules = specialist_kwargs.get("lora_modules")
+    active_lora_modules = (
+        [module for module in lora_modules if isinstance(module, Mapping) and module.get("enabled") is True]
+        if isinstance(lora_modules, Sequence) and not isinstance(lora_modules, (str, bytes))
+        else []
+    )
+    legacy_lora_paths = specialist_kwargs.get("lora_paths", ())
+    active_lora_paths = (
+        [str(path) for path in legacy_lora_paths if isinstance(path, str)]
+        if isinstance(legacy_lora_paths, Sequence) and not isinstance(legacy_lora_paths, (str, bytes))
+        else []
+    )
+    manifest_has_deep_mosaic = any(
+        str(getattr(getattr(span, "kind", ""), "value", getattr(span, "kind", "")))
+        in {"mosaic_ltx", "prior_demosaic_rescue", "face_mosaic"}
+        for span in manifest_spans
+    )
     performance_mode = str(specialist_kwargs.get("performance_mode", "balanced"))
     if (
         performance_mode != "turbo_trt"
         and restore_general
         and not face_enhancement
         and not face_identity_lock
+        and not active_lora_modules
+        and not active_lora_paths
+        and coverage_mode == "auto_spans"
+        and not manifest_has_deep_mosaic
     ):
         return _call_with_supported_kwargs(fallback, **restore_kwargs_for_selection)
 
@@ -325,6 +364,13 @@ def _restore_with_optional_specialist_adapter(
         face_backend=face_backend,
         enable_face_identity_lock=face_identity_lock,
         reference_face_path=specialist_kwargs.get("reference_face_path"),
+        reference_frame_index=specialist_kwargs.get("reference_frame_index"),
+        face_fidelity=float(specialist_kwargs.get("face_fidelity", 0.7)),
+        adapter_path=(
+            str(active_lora_modules[0]["path"])
+            if active_lora_modules
+            else (active_lora_paths[0] if active_lora_paths else None)
+        ),
         ltx_strength=ltx_strength,
         blur_backend=blur_backend,
     )
@@ -338,6 +384,8 @@ def _restore_with_optional_specialist_adapter(
                 allow_non_commercial_identity_models=(
                     specialist_kwargs.get("allow_non_commercial_identity_models", False) is True
                 ),
+                reference_frame_index=specialist_kwargs.get("reference_frame_index"),
+                face_fidelity=float(specialist_kwargs.get("face_fidelity", 0.7)),
             )
         )
     orchestrator = MultiSpecialistOrchestrator(
@@ -391,6 +439,100 @@ class _SubtitleExecutionError(_ExecutionError):
 
 class _StopRequested(Exception):
     """A durable Stop/Cancel (or shutdown) reached a work boundary."""
+
+
+def _manual_scan_rois(
+    settings: Mapping[str, Any], *, frame_count: int, width: int, height: int
+) -> tuple[Any, ...]:
+    """Convert normalized editor brush strokes to the scanner's local ROI type."""
+    from nirmal.scanner.types import Box, ManualROI
+
+    mode = str(settings.get("coverage_mode", "auto_spans"))
+    if mode == "auto_spans":
+        return ()
+    if frame_count < 1 or width < 1 or height < 1:
+        raise _ExecutionError("manual_coverage_invalid", "Manual coverage needs a non-empty source video.", stage="scan")
+    if mode == "full_frame":
+        return (ManualROI(0, frame_count - 1, "mosaic_ltx", Box(0.0, 0.0, float(width), float(height))),)
+    if mode != "manual_brush":
+        raise _ExecutionError("coverage_mode_unsupported", "The selected coverage mode is unsupported.", stage="scan")
+    strokes = settings.get("manual_strokes", [])
+    if not isinstance(strokes, Sequence) or isinstance(strokes, (str, bytes)) or not strokes:
+        raise _ExecutionError("manual_strokes_required", "Manual Brush coverage needs at least one brush stroke.", stage="scan")
+
+    parsed: list[tuple[int, int, bool, tuple[float, float, float, float]]] = []
+    for stroke in strokes:
+        if not isinstance(stroke, Mapping):
+            raise _ExecutionError("manual_stroke_invalid", "A manual brush stroke is malformed.", stage="scan")
+        start = stroke.get("start_frame", stroke.get("frame_index"))
+        end = stroke.get("end_frame", stroke.get("frame_index"))
+        points = stroke.get("points")
+        radius = stroke.get("radius_px")
+        propagate = stroke.get("propagate_mode", "none")
+        if (
+            type(start) is not int or type(end) is not int or start < 0 or end < start or end >= frame_count
+            or not isinstance(points, Sequence) or isinstance(points, (str, bytes)) or not points
+            or isinstance(radius, bool) or not isinstance(radius, (int, float)) or not math.isfinite(float(radius)) or radius <= 0
+        ):
+            raise _ExecutionError("manual_stroke_invalid", "A manual brush stroke has invalid frame, point, or radius data.", stage="scan")
+        if propagate == "optical_flow":
+            raise _ExecutionError(
+                "manual_optical_flow_unavailable",
+                "Optical-flow brush propagation is unavailable in this local worker build; use no propagation or bbox tracking.",
+                stage="scan",
+            )
+        if propagate not in {"none", "bbox_track"}:
+            raise _ExecutionError("manual_stroke_invalid", "A manual brush propagation mode is unsupported.", stage="scan")
+        if propagate == "none":
+            start = end = stroke.get("frame_index")
+        normalized: list[tuple[float, float]] = []
+        for point in points:
+            if not isinstance(point, Sequence) or isinstance(point, (str, bytes)) or len(point) != 2:
+                raise _ExecutionError("manual_stroke_invalid", "Manual brush points must be normalized x/y pairs.", stage="scan")
+            x, y = point
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or not 0.0 <= float(v) <= 1.0 for v in (x, y)):
+                raise _ExecutionError("manual_stroke_invalid", "Manual brush point coordinates must be in [0, 1].", stage="scan")
+            normalized.append((float(x) * width, float(y) * height))
+        x0 = max(0.0, min(x for x, _ in normalized) - float(radius))
+        y0 = max(0.0, min(y for _, y in normalized) - float(radius))
+        x1 = min(float(width), max(x for x, _ in normalized) + float(radius) + 1.0)
+        y1 = min(float(height), max(y for _, y in normalized) + float(radius) + 1.0)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        parsed.append((int(start), int(end), stroke.get("erase") is True, (x0, y0, x1, y1)))
+
+    if not any(not erase for _, _, erase, _ in parsed):
+        raise _ExecutionError("manual_strokes_required", "Manual Brush coverage has no active paint strokes.", stage="scan")
+
+    boundaries = sorted({point for start, end, _, _ in parsed for point in (start, end + 1)})
+    output: list[Any] = []
+    for left, right_exclusive in zip(boundaries, boundaries[1:]):
+        right = right_exclusive - 1
+        if right < left:
+            continue
+        active = [item for item in parsed if item[0] <= left and item[1] >= right]
+        erasers = [item[3] for item in active if item[2]]
+        for _, _, is_erase, raw_box in active:
+            if is_erase:
+                continue
+            fragments = [raw_box]
+            for ex0, ey0, ex1, ey1 in erasers:
+                next_fragments: list[tuple[float, float, float, float]] = []
+                for x0, y0, x1, y1 in fragments:
+                    ix0, iy0, ix1, iy1 = max(x0, ex0), max(y0, ey0), min(x1, ex1), min(y1, ey1)
+                    if ix1 <= ix0 or iy1 <= iy0:
+                        next_fragments.append((x0, y0, x1, y1))
+                        continue
+                    next_fragments.extend((piece for piece in (
+                        (x0, y0, x1, iy0), (x0, iy1, x1, y1),
+                        (x0, iy0, ix0, iy1), (ix1, iy0, x1, iy1),
+                    ) if piece[2] > piece[0] and piece[3] > piece[1]))
+                fragments = next_fragments
+            for x0, y0, x1, y1 in fragments:
+                output.append(ManualROI(left, right, "mosaic_ltx", Box(x0, y0, x1, y1)))
+    if not output:
+        raise _ExecutionError("manual_strokes_empty", "The eraser removed every manual brush region.", stage="scan")
+    return tuple(output)
 
 
 # ---------------------------------------------------------------------------
@@ -2108,6 +2250,50 @@ class ProductionV2Executor:
         from nirmal.scanner.manifest import sha256_file
 
         settings = dict(ctx.request["restoration_settings"])
+        coverage_mode = str(settings.get("coverage_mode", "full_frame" if settings.get("full_frame") is True else "auto_spans"))
+        if coverage_mode not in {"auto_spans", "manual_brush", "full_frame"}:
+            raise _ExecutionError("coverage_mode_invalid", "The selected coverage mode is unsupported.", stage="scan")
+        settings["coverage_mode"] = coverage_mode
+        settings["full_frame"] = coverage_mode == "full_frame"
+
+        legacy_lora_paths = settings.get("lora_paths") or []
+        if not isinstance(legacy_lora_paths, list) or any(not isinstance(path, str) for path in legacy_lora_paths):
+            raise _ExecutionError("lora_module_invalid", "LoRA paths must be local file paths.", stage="restore")
+        active_lora_modules: list[Mapping[str, Any]] = []
+        raw_lora_modules = settings.get("lora_modules") or []
+        if not isinstance(raw_lora_modules, list):
+            raise _ExecutionError("lora_module_invalid", "LoRA module selection is malformed.", stage="restore")
+        for module in raw_lora_modules:
+            if not isinstance(module, Mapping):
+                raise _ExecutionError("lora_module_invalid", "A selected LoRA module is malformed.", stage="restore")
+            if module.get("enabled") is not True:
+                continue
+            path = module.get("path")
+            strength_value = module.get("strength", 1.0)
+            if not isinstance(path, str) or not Path(path).is_absolute():
+                raise _ExecutionError("lora_module_invalid", "Enabled LoRA modules need an absolute local weight path.", stage="restore")
+            if isinstance(strength_value, bool) or not isinstance(strength_value, (int, float)) or not math.isfinite(float(strength_value)) or not 0.0 <= float(strength_value) <= 2.0:
+                raise _ExecutionError("lora_module_invalid", "LoRA strength must be in [0, 2].", stage="restore")
+            if float(strength_value) != 1.0:
+                raise _ExecutionError(
+                    "lora_strength_unsupported",
+                    "This local LTX worker accepts one verified adapter at its checkpoint strength; the requested LoRA strength cannot be applied safely.",
+                    stage="restore",
+                    remediation="Use a strength of 1.0 or select a worker build with explicit LoRA scale support.",
+                    recoverable=True,
+                )
+            active_lora_modules.append(module)
+        selected_lora_paths = [*legacy_lora_paths, *(str(module["path"]) for module in active_lora_modules)]
+        selected_lora_paths = list(dict.fromkeys(selected_lora_paths))
+        if len(selected_lora_paths) > 1:
+            raise _ExecutionError(
+                "lora_stacking_unsupported",
+                "The selected restoration worker can load one verified LoRA adapter at a time.",
+                stage="restore",
+                remediation="Disable all but one LoRA module and submit again.",
+                recoverable=True,
+            )
+        settings["lora_paths"] = selected_lora_paths
         model_id = settings.get("model_id", "kiyo-ltx-v1.2")
         performance_mode = ctx.request.get("performance_mode")
         if performance_mode not in {"turbo_trt", "balanced", "cinema"}:
@@ -2115,11 +2301,18 @@ class ProductionV2Executor:
                 ctx.job_id,
                 settings.get("performance_mode", "balanced"),
             )
-        status_model_id = _restoration_status_model_id(model_id, performance_mode)
+        adapter_selected = bool(selected_lora_paths)
+        status_model_id = (
+            model_id
+            if adapter_selected and model_id == "kiyo-ltx-v1.2"
+            else _restoration_status_model_id(model_id, performance_mode)
+        )
         status_settings = {**settings, "model_id": status_model_id}
         uses_kiyo_v4 = status_model_id == "kiyo-v4"
         if (
-            _requires_ltx_license_acceptance(model_id, performance_mode)
+            _requires_ltx_license_acceptance(
+                model_id, performance_mode, adapter_selected=adapter_selected
+            )
             and settings.get("non_commercial_accepted") is not True
             and not self._runtime.manifest.non_commercial_accepted()
         ):
@@ -2144,8 +2337,6 @@ class ProductionV2Executor:
                 remediation=remediation,
                 recoverable=True,
             )
-        if settings.get("full_frame") is True:
-            raise _ExecutionError("full_frame_unsupported", "Full-frame restoration is unavailable in the selected worker contract.", stage="scan")
         if settings.get("respect_hard_cuts", True) is not True:
             raise _ExecutionError("hard_cut_protection_required", "Stage 1 requires hard-cut protection to remain enabled.", stage="scan")
 
@@ -2155,6 +2346,12 @@ class ProductionV2Executor:
         device = _resolve_scan_device(settings)
         detector = self._bindings.load_detector(status.weights_root, device, str(ctx.workdir))
         probe = probe_media(ctx.source)
+        manual_rois = _manual_scan_rois(
+            settings,
+            frame_count=int(probe.frame_count),
+            width=int(probe.video_stream.width),
+            height=int(probe.video_stream.height),
+        )
 
         def scan_progress(progress: dict[str, object]) -> None:
             decoded = progress.get("decoded_frame")
@@ -2167,14 +2364,16 @@ class ProductionV2Executor:
             )
 
         try:
-            result = self._bindings.scan_video(
-                ctx.source,
+            scan_kwargs = dict(
                 job_id=ctx.job_id,
                 detector=detector,
                 coarse_stride=6,
                 threshold=0.25 if settings.get("sensitivity") == "high" else 0.35,
                 prior_demosaic_sensitivity=settings.get("prior_demosaic_sensitivity", "normal"),
-                selected_artifact_types=settings.get("selected_artifact_types"),
+                selected_artifact_types=(
+                    [] if coverage_mode != "auto_spans" else settings.get("selected_artifact_types")
+                ),
+                manual_rois=manual_rois,
                 require_cuda_decode=performance_mode == "turbo_trt" and device.casefold().startswith("cuda"),
                 cuda_device_index=(
                     int(device.partition(":")[2])
@@ -2190,6 +2389,7 @@ class ProductionV2Executor:
                 progress_callback=scan_progress,
                 control_callback=lambda: ctx.control.check("scan"),
             )
+            result = _call_with_supported_kwargs(self._bindings.scan_video, ctx.source, **scan_kwargs)
         finally:
             del detector
             _release_cuda_memory()
@@ -2424,6 +2624,7 @@ class ProductionV2Executor:
                     height,
                     manifest,
                     retry_index=attempt,
+                    strict_auto_revert=settings.get("strict_auto_revert", False) is True,
                 )
                 failed_result = next((item for item in verified.results if item.status is not VerificationStatus.PASS), None)
                 if failed_result is None:
@@ -2450,6 +2651,46 @@ class ProductionV2Executor:
                     ctx.metrics["restore"]["verification_retries"] = attempt
                     ctx.metrics["restore"]["final_strength"] = current_strength
                     ctx.metrics["restore"]["final_rescue_mode"] = current_rescue_mode
+                    return verified
+                if settings.get("strict_auto_revert", False) is not True:
+                    logger.warning(
+                        "Stage 3 quality needs review; preserving restored frames under telemetry_only policy.",
+                        extra={"source": "job", "job_id": ctx.job_id, "stage": "verify"},
+                    )
+                    review_payload = {
+                        "verification_policy": "telemetry_only",
+                        "strict_auto_revert": False,
+                        "verified_span_count": len(verified.results),
+                        "verified_frame_count": sum(item.frame_count for item in verified.results),
+                        "statuses": [item.status.value for item in verified.results],
+                        "telemetry_badges": [
+                            {
+                                "start_frame": item.start_frame,
+                                "end_frame": item.end_frame,
+                                "badges": list(item.telemetry_badges),
+                                "quality_scores": item.quality_scores,
+                            }
+                            for item in verified.results
+                        ],
+                    }
+                    self._store.complete_v2_stage(ctx.job_id, "verify", review_payload)
+                    self._store.complete_v2_stage(ctx.job_id, "restore", {
+                        "replacement_frame_count": len(replacements.frame_indices),
+                        "verification_retries": attempt,
+                        "final_strength": current_strength,
+                        "final_rescue_mode": current_rescue_mode,
+                        "verification_policy": "telemetry_only",
+                    })
+                    ctx.metrics["restore"] = {
+                        **(ctx.metrics.get("restore") or {}),
+                        "verification_retries": attempt,
+                        "final_strength": current_strength,
+                        "final_rescue_mode": current_rescue_mode,
+                        "verification_policy": "telemetry_only",
+                        "telemetry_badges": review_payload["telemetry_badges"],
+                    }
+                    ctx.telemetry.report("restore", len(replacements.frame_indices), reconstructed, force=True)
+                    ctx.telemetry.finish_stage("restore", len(replacements.frame_indices))
                     return verified
                 plan = plan_verification_escalation(
                     failed_result,
@@ -2481,13 +2722,28 @@ class ProductionV2Executor:
                 replacements.close()
             raise
 
-    def _run_verification(self, ctx, settings, weights_root, device, records, replacements, source_sha, width, height, manifest, *, retry_index: int = 0) -> _RestoreOutcome:  # type: ignore[no-untyped-def]
+    def _run_verification(self, ctx, settings, weights_root, device, records, replacements, source_sha, width, height, manifest, *, retry_index: int = 0, strict_auto_revert: bool = False) -> _RestoreOutcome:  # type: ignore[no-untyped-def]
         from nirmal.core.models import SpanKind, SpanROI, VerificationSettings
         from nirmal.restore import compute_window_crop_rect, effective_roi_for_frame, iter_frame_range, resolve_span_rois
         from nirmal.verifier import VerificationStatus
 
         ctx.control.boundary("verify")
-        detector = self._bindings.load_verification_detector(settings, weights_root, device, str(ctx.workdir))
+        detector_load_error: str | None = None
+        try:
+            detector = self._bindings.load_verification_detector(
+                settings, weights_root, device, str(ctx.workdir)
+            )
+        except Exception as exc:
+            if strict_auto_revert:
+                raise _ExecutionError(
+                    "verification_detector_unavailable",
+                    "Strict verification could not load the residual mosaic detector.",
+                    stage="verify",
+                    remediation="Restore the pinned local verification detector or turn off strict auto-revert.",
+                    recoverable=True,
+                ) from exc
+            detector = None
+            detector_load_error = type(exc).__name__
         verification_settings = VerificationSettings.model_validate(settings.get("verification") or {})
         results: list[Any] = []
         verified_frames = 0
@@ -2525,6 +2781,7 @@ class ProductionV2Executor:
                     "settings": verification_settings,
                     "span_kind": str(getattr(span.kind, "value", span.kind)),
                     "calibrated": False,
+                    "strict_auto_revert": strict_auto_revert,
                 }
                 result = _call_with_supported_kwargs(
                     self._bindings.verify_frame_pairs,
@@ -2539,8 +2796,6 @@ class ProductionV2Executor:
                     "thresholds_calibrated": result.thresholds_calibrated,
                     "retry_index": retry_index,
                 })
-                if result.status is not VerificationStatus.PASS:
-                    break
         finally:
             del detector
             _release_cuda_memory()
@@ -2549,8 +2804,6 @@ class ProductionV2Executor:
             for span in manifest.spans
             if str(getattr(span.kind, "value", span.kind)) == SpanKind.CLEAN_PASSTHROUGH.value
         )
-        if any(result.status is not VerificationStatus.PASS for result in results):
-            return _RestoreOutcome(replacements, tuple(results), source_sha, {}, clean)
         expected = sorted(index for result in results for index in range(result.start_frame, result.end_frame + 1))
         if expected != list(replacements.frame_indices):
             raise _ExecutionError("verification_coverage_mismatch", "Verified frame coverage does not match restored frames.", stage="verify")
@@ -2560,6 +2813,18 @@ class ProductionV2Executor:
             "verified_frame_count": verified_frames,
             "thresholds_calibrated": all(result.thresholds_calibrated for result in results),
             "statuses": [result.status.value for result in results],
+            "verification_policy": "strict_auto_revert" if strict_auto_revert else "telemetry_only",
+            "strict_auto_revert": strict_auto_revert,
+            "telemetry_badges": [
+                {
+                    "start_frame": result.start_frame,
+                    "end_frame": result.end_frame,
+                    "badges": list(result.telemetry_badges),
+                    "quality_scores": result.quality_scores,
+                }
+                for result in results
+            ],
+            "detector_load_error": detector_load_error,
         })
         ctx.telemetry.report("verify", verified_frames, total_frames, force=True)
         ctx.telemetry.finish_stage("verify", verified_frames)
@@ -2672,6 +2937,9 @@ class ProductionV2Executor:
             source_sha256=restore.source_sha256,
             config=config,
             expected_replacement_sha256=restore.replacement_sha256,
+            strict_auto_revert=(
+                ctx.request.get("restoration_settings", {}).get("strict_auto_revert", False) is True
+            ),
             cancel_check=ctx.control.stop_requested,
             progress_callback=progress,
         )
@@ -2721,6 +2989,15 @@ class ProductionV2Executor:
                     with contextlib.suppress(OSError):
                         encoded.unlink(missing_ok=True)
         details = getattr(result, "details", {})
+        verification_policy = (
+            details.get("verification_policy")
+            if isinstance(details, Mapping)
+            else None
+        ) or (
+            "strict_auto_revert"
+            if ctx.request.get("restoration_settings", {}).get("strict_auto_revert", False) is True
+            else "telemetry_only"
+        )
         smart_splice = details.get("smart_splice") if isinstance(details, Mapping) else None
         if isinstance(smart_splice, Mapping):
             smart_splice = {**smart_splice, "clean_passthrough_packet_copied": bool(getattr(result, "clean_passthrough_packet_copied", False))}
@@ -2734,6 +3011,10 @@ class ProductionV2Executor:
             "packet_copied_frame_count": int(getattr(result, "packet_copied_frame_count", 0)),
             "reencoded_frame_count": int(getattr(result, "reencoded_frame_count", result.replaced_frame_count)),
             "fallback_reasons": list(getattr(result, "fallback_reasons", ())),
+            "verification_policy": verification_policy,
+            "strict_auto_revert": verification_policy == "strict_auto_revert",
+            "telemetry_badges": details.get("telemetry_badges", []) if isinstance(details, Mapping) else [],
+            "span_quality": details.get("span_quality", []) if isinstance(details, Mapping) else [],
             "smart_splice": smart_splice,
         }
         ctx.metrics["assembly" if not intermediate_output else "restored_intermediate"] = assembly

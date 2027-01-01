@@ -1,12 +1,11 @@
-"""Stage 4 assembly gate: frame-replacement muxing only after Stage 3 PASS.
+"""Stage 4 assembly gate with non-destructive Stage 3 quality telemetry.
 
-``assemble_verified_output`` is the public entry point. It accepts one or more real
-Stage 3 ``VerificationResult`` values only when every result and metric passed, each
-result names the same source SHA-256, and the exact union of verified absolute frame
-ranges matches the replacement store. Rejected verification calls fail before opening
-the source or creating an output. Accepted calls verify the source hash before muxing
-and again immediately before atomic publication while holding the source stable
-against writes, replacement, and deletion on Windows.
+``assemble_verified_output`` is the public entry point. By default it preserves every
+restored replacement and carries Stage 3 quality metrics and review badges into the
+assembly result. Source identity, verified frame coverage, and replacement digests
+remain mandatory. Callers can opt into the former all-metrics-must-pass rejection
+gate with ``strict_auto_revert=True``. Accepted calls verify the source hash before
+muxing and again immediately before publication while holding the source stable.
 
 Limits of this gate:
 - Stage 3 thresholds are uncalibrated (``thresholds_calibrated`` is False on every
@@ -23,6 +22,7 @@ import hashlib
 import os
 import re
 import threading
+from dataclasses import replace
 from contextlib import contextmanager
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -152,8 +152,8 @@ def _cancelled_result(source: Path, config: FrameMuxConfig) -> FrameMuxResult:
     )
 
 
-def _require_passed(verification: object) -> tuple[VerificationResult, ...]:
-    """Return verified spans, or raise unless every result is a full PASS."""
+def _normalize_results(verification: object) -> tuple[VerificationResult, ...]:
+    """Validate the identity and frame-range evidence common to both policies."""
     if verification is None:
         raise _reject("verification_missing", "no Stage 3 verification was supplied")
     if isinstance(verification, VerificationResult):
@@ -168,6 +168,20 @@ def _require_passed(verification: object) -> tuple[VerificationResult, ...]:
             "Stage 3 verification must contain one or more VerificationResult values",
         )
     for result in results:
+        if not isinstance(result.status, VerificationStatus):
+            raise _reject("verification_missing", "Stage 3 result has an invalid verification status")
+        if isinstance(result.frame_count, bool) or not isinstance(result.frame_count, int) or result.frame_count <= 0:
+            raise _reject("verification_missing", "Stage 3 verification must cover at least one frame")
+        if isinstance(result.start_frame, bool) or not isinstance(result.start_frame, int) or result.start_frame < 0:
+            raise _reject("verification_missing", "Stage 3 verification has an invalid absolute start frame")
+        if not isinstance(result.source_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", result.source_sha256):
+            raise _reject("verification_source_mismatch", "Stage 3 result has no valid source SHA-256")
+    return results
+
+
+def _require_passed(results: Sequence[VerificationResult]) -> None:
+    """Raise unless every result and required metric is a full PASS."""
+    for result in results:
         status = result.status
         if status is VerificationStatus.UNAVAILABLE:
             raise _reject("verification_unavailable", "Stage 3 verification is unavailable; assembly is refused")
@@ -176,13 +190,9 @@ def _require_passed(verification: object) -> tuple[VerificationResult, ...]:
                 "verification_not_passed",
                 f"Stage 3 verification status is {getattr(status, 'value', status)!r}; only 'pass' may be assembled",
             )
-        if isinstance(result.frame_count, bool) or not isinstance(result.frame_count, int) or result.frame_count <= 0:
-            raise _reject("verification_missing", "Stage 3 verification must cover at least one frame")
-        if isinstance(result.start_frame, bool) or not isinstance(result.start_frame, int) or result.start_frame < 0:
-            raise _reject("verification_missing", "Stage 3 verification has an invalid absolute start frame")
-        if not isinstance(result.source_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", result.source_sha256):
-            raise _reject("verification_source_mismatch", "Stage 3 result has no valid source SHA-256")
         metrics = result.metrics or {}
+        if not isinstance(metrics, Mapping):
+            raise _reject("verification_missing", "Stage 3 verification metrics are malformed")
         for name in REQUIRED_VERIFICATION_METRICS:
             if metrics.get(name) is None:
                 raise _reject("verification_not_passed", f"Stage 3 verification is missing required metric {name!r}")
@@ -193,7 +203,44 @@ def _require_passed(verification: object) -> tuple[VerificationResult, ...]:
                     "verification_not_passed",
                     f"Stage 3 metric {name!r} is {getattr(check_status, 'value', check_status)!r}; all metrics must pass",
                 )
-    return results
+
+
+def _verification_telemetry(
+    results: Sequence[VerificationResult], *, strict_auto_revert: bool
+) -> dict[str, object]:
+    policy = "strict_auto_revert" if strict_auto_revert else "telemetry_only"
+    span_quality: list[dict[str, object]] = []
+    telemetry_badges: list[dict[str, object]] = []
+    for result in results:
+        metrics = result.metrics if isinstance(result.metrics, Mapping) else {}
+        scores: dict[str, dict[str, object]] = {}
+        for name, check in metrics.items():
+            check_status = getattr(getattr(check, "status", None), "value", getattr(check, "status", None))
+            scores[str(name)] = {
+                "value": getattr(check, "value", None),
+                "threshold": getattr(check, "threshold", None),
+                "status": check_status,
+            }
+        badge_names = list(result.telemetry_badges)
+        if not badge_names:
+            badge_names = ["quality_passed" if result.status is VerificationStatus.PASS else "review_required"]
+        span_quality.append({
+            "start_frame": result.start_frame,
+            "end_frame": result.end_frame,
+            "status": result.status.value,
+            "scores": scores,
+        })
+        telemetry_badges.append({
+            "start_frame": result.start_frame,
+            "end_frame": result.end_frame,
+            "badges": badge_names,
+        })
+    return {
+        "verification_policy": policy,
+        "strict_auto_revert": strict_auto_revert,
+        "span_quality": span_quality,
+        "telemetry_badges": telemetry_badges,
+    }
 
 
 def require_verified_assembly(
@@ -202,17 +249,23 @@ def require_verified_assembly(
     *,
     source_sha256: str,
     expected_replacement_sha256: Mapping[int, str] | None = None,
-) -> None:
-    """Raise ``VerifiedAssemblyRejectedError`` unless ``verification`` authorizes ``replacements``.
+    strict_auto_revert: bool = False,
+) -> dict[str, object]:
+    """Validate source identity, quality evidence, coverage, and replacement contents.
 
-    Performs no I/O. Accepts only full PASS results whose absolute frame ranges exactly
-    cover the replacement indices, with no gaps, extras, or overlaps.
+    Performs no I/O. In the default telemetry-only policy, quality failures are
+    returned as review telemetry while source identity, absolute frame coverage,
+    and replacement digests remain mandatory. Explicit strict mode requires PASS.
     """
     if not isinstance(replacements, ReplacementFrameStore):
         raise TypeError("replacements must be a ReplacementFrameStore")
     if not isinstance(source_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", source_sha256):
         raise _reject("verification_source_mismatch", "expected source SHA-256 must be lowercase hexadecimal")
-    results = _require_passed(verification)
+    if type(strict_auto_revert) is not bool:
+        raise TypeError("strict_auto_revert must be a bool")
+    results = _normalize_results(verification)
+    if strict_auto_revert:
+        _require_passed(results)
     for result in results:
         if result.source_sha256 != source_sha256:
             raise _reject("verification_source_mismatch", "Stage 3 result does not match the assembly source SHA-256")
@@ -260,6 +313,7 @@ def require_verified_assembly(
                     "replacement_content_mismatch",
                     f"replacement frame {frame_index} changed after Stage 3 verification",
                 )
+    return _verification_telemetry(results, strict_auto_revert=strict_auto_revert)
 
 
 def assemble_verified_output(
@@ -271,22 +325,25 @@ def assemble_verified_output(
     source_sha256: str,
     config: FrameMuxConfig,
     expected_replacement_sha256: Mapping[int, str] | None = None,
+    strict_auto_revert: bool = False,
     cancel_event: threading.Event | None = None,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
 ) -> FrameMuxResult:
-    """Mux verified replacement frames into ``output_path``; refuse unless Stage 3 PASSed.
+    """Mux restored replacement frames with Stage 3 quality telemetry.
 
-    The gate runs first and performs no I/O. Muxing uses the supplied config and writes
-    to a private sibling output. On Windows, a read-only shared handle that denies
-    writes/deletes is held from the initial hash through publication, and the source
-    identity is rechecked after muxing before the staged result can be published.
+    The gate runs first and performs no I/O. Quality failures reject only when
+    ``strict_auto_revert=True``; source identity and replacement coverage are always
+    enforced. Muxing uses the supplied config and writes to a private sibling output.
+    On Windows, a read-only shared handle that denies writes/deletes is held from the
+    initial hash through publication, and the source identity is rechecked after muxing.
     """
-    require_verified_assembly(
+    telemetry = require_verified_assembly(
         replacements,
         verification,
         source_sha256=source_sha256,
         expected_replacement_sha256=expected_replacement_sha256,
+        strict_auto_revert=strict_auto_revert,
     )
 
     def is_cancelled() -> bool:
@@ -346,4 +403,7 @@ def assemble_verified_output(
             "verification_source_unavailable",
             "source identity could not be read during Stage 4 assembly",
         )
+    if isinstance(result, FrameMuxResult):
+        details = result.details if isinstance(result.details, Mapping) else {}
+        result = replace(result, details={**details, **telemetry})
     return result
