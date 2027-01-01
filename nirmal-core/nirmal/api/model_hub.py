@@ -44,7 +44,24 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 logger = logging.getLogger(__name__)
 
 CORE_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_MODELS_ROOT = CORE_ROOT / "models"
+
+
+def _resolve_default_models_root() -> Path:
+    configured = os.environ.get("NIRMAL_MODELS_ROOT", "").strip()
+    if configured:
+        return Path(configured)
+    # Dev source checkouts use <repo>/nirmal-core/models; installed wheels under
+    # site-packages or Program Files use persistent %LOCALAPPDATA%\Nirmal\models
+    # so downloaded weights stay writable and survive in-app updates.
+    if (CORE_ROOT / "pyproject.toml").is_file() and "site-packages" not in CORE_ROOT.parts:
+        return CORE_ROOT / "models"
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        return Path(local_app_data) / "Nirmal" / "models"
+    return Path.home() / ".nirmal" / "models"
+
+
+DEFAULT_MODELS_ROOT = _resolve_default_models_root()
 MANIFEST_NAME = "model-hub.json"
 DOCUMENTED_KUKKIRI_MODELS_ROOT = Path("F:/kukkiri/models")
 RESTORATION_MODEL_ID = "kiyo-ltx-v1.2"
@@ -1018,22 +1035,55 @@ class ModelDownloadManager:
 
     def _execute(self, record: _DownloadRecord, target: DownloadTarget) -> None:
         assert target.run is not None
+        logger.info(
+            "Starting pinned model download: %s (%s)",
+            record.model_id,
+            target.category,
+            extra={"source": "job", "stage": "model_download"},
+        )
         try:
             state, reason = target.run(record)
+            logger.info(
+                "Model download %s finished: %s (%s)",
+                record.model_id,
+                state,
+                reason,
+                extra={"source": "job", "stage": "model_download"},
+            )
             with self._lock:
                 record.state = state
                 record.reason_code = None if state == "completed" else reason
                 record.reason = None if state == "completed" else reason
         except _DownloadCancelled:
+            logger.info(
+                "Model download %s cancelled.",
+                record.model_id,
+                extra={"source": "job", "stage": "model_download"},
+            )
             with self._lock:
                 record.state, record.reason_code, record.reason = "cancelled", "cancelled", "The download was cancelled."
         except _DownloadFailed as exc:
+            logger.error(
+                "Model download %s failed (%s): %s",
+                record.model_id,
+                exc.code,
+                exc,
+                extra={"source": "job", "stage": "model_download"},
+            )
             with self._lock:
                 record.state, record.reason_code, record.reason = "failed", exc.code, str(exc)
         except Exception as exc:  # noqa: BLE001 - background failures become a truthful failed state
-            logger.warning("Model download %s failed (%s).", record.model_id, type(exc).__name__)
+            logger.error(
+                "Model download %s failed unexpectedly (%s): %s",
+                record.model_id,
+                type(exc).__name__,
+                exc,
+                exc_info=exc,
+                extra={"source": "job", "stage": "model_download"},
+            )
+            detail = str(exc).strip()[:240] or f"The download failed ({type(exc).__name__})."
             with self._lock:
-                record.state, record.reason_code, record.reason = "failed", "download_failed", "The download failed."
+                record.state, record.reason_code, record.reason = "failed", "download_failed", detail
         finally:
             with self._lock:
                 record.finished_at = _now()

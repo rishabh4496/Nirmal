@@ -162,14 +162,14 @@ def test_api_registry_assigns_truthful_artifact_scoped_verified_licenses_and_hf_
         assert by_name[gpl_name].license.license_id == "GPL-3.0-only"
         assert by_name[gpl_name].license.status == "verified"
         assert by_name[gpl_name].source_repository == "treehog/kukkiri"
-        assert by_name[gpl_name].pinned_revision == "45e2a45fc8d1d87e624a6474c1c96c9191c9dedc"
+        assert by_name[gpl_name].pinned_revision == "83ba3df794b5831a6be37b6e9c8cc4713a8b2ed7"
         assert by_name[gpl_name].download_url is not None
 
     for ltx_name in ("transformer.safetensors", "vae.safetensors", "prompt.safetensors", "lora.safetensors"):
         assert by_name[ltx_name].license.license_id == "LTX-2.x-Community"
         assert by_name[ltx_name].license.status == "verified"
         assert by_name[ltx_name].source_repository == "treehog/kukkiri"
-        assert by_name[ltx_name].pinned_revision == "45e2a45fc8d1d87e624a6474c1c96c9191c9dedc"
+        assert by_name[ltx_name].pinned_revision == "83ba3df794b5831a6be37b6e9c8cc4713a8b2ed7"
 
     assert api_registry.BY_ID["kiyo-v4"].license_id == "GPL-3.0-only"
     assert api_registry.BY_ID["rfdetr-seg-medium"].license_id == "GPL-3.0-only"

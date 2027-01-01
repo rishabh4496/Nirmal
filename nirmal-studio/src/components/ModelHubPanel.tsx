@@ -2306,8 +2306,8 @@ export function ModelHubPanel({
     [authHeaders, coreBaseUrl, coreConnected, refreshHub],
   )
 
-  const handleImportKukkiri = useCallback(async () => {
-    const trimmedRoot = kukkiriRoot.trim()
+  const handleImportKukkiri = useCallback(async (overrideRoot?: string) => {
+    const trimmedRoot = (typeof overrideRoot === 'string' ? overrideRoot : kukkiriRoot).trim()
     if (!trimmedRoot) {
       setStatusMessage('Enter the path to an existing weights folder to import it read-only.')
       return
@@ -2586,6 +2586,18 @@ export function ModelHubPanel({
               >
                 {downloadButton.label}
               </button>
+              {!isDownloading &&
+              model.local_path &&
+              (model.reason === 'discovered_in_unadopted_root' ||
+                model.reason_code === 'discovered_in_unadopted_root') ? (
+                <button
+                  type="button"
+                  className="m3-hub-btn"
+                  onClick={() => void handleImportKukkiri(model.local_path ?? undefined)}
+                >
+                  Adopt Local Weights
+                </button>
+              ) : null}
               {isDownloading ? (
                 <button
                   type="button"
@@ -2618,7 +2630,11 @@ export function ModelHubPanel({
           </div>
         ) : null}
 
-        {!model.ready && (model.reason || model.reason_code) ? (
+        {model.download_state === 'failed' ? (
+          <p className="m3-model-reason" role="alert">
+            Download failed: {model.reason ?? model.reason_code ?? 'Check the Live Terminal for details and retry.'}
+          </p>
+        ) : !model.ready && (model.reason || model.reason_code) ? (
           <p className="m3-model-reason">
             Status note: {model.reason ?? model.reason_code}
           </p>
@@ -2671,7 +2687,7 @@ export function ModelHubPanel({
               placeholder={String.raw`Optional path (e.g. F:\kukkiri\models)`}
               aria-label="Kukkiri weights folder"
             />
-            <button type="button" className="m3-hub-btn m3-hub-btn-primary" onClick={handleImportKukkiri}>
+            <button type="button" className="m3-hub-btn m3-hub-btn-primary" onClick={() => void handleImportKukkiri()}>
               Import from Kukkiri
             </button>
           </div>

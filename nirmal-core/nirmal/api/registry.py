@@ -8,7 +8,7 @@ from pathlib import Path
 
 HF_ORIGIN = "https://huggingface.co"
 KUKKIRI_HF_REPO = "treehog/kukkiri"
-KUKKIRI_HF_REVISION = "45e2a45fc8d1d87e624a6474c1c96c9191c9dedc"
+KUKKIRI_HF_REVISION = "83ba3df794b5831a6be37b6e9c8cc4713a8b2ed7"
 OPEN_JASNA_HF_REPO = "ppphhh26/PH-SR-Studio"
 OPEN_JASNA_HF_REVISION = "fe7b38bc33f795f8775a42265fdd603959c4a440"
 SEEDVR2_HF_REPO = "ByteDance-Seed/SeedVR2-3B"
