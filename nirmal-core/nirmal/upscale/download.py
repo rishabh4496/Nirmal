@@ -309,7 +309,18 @@ def _hash_existing_file(path: Path) -> tuple[str, int] | None:
     return digest.hexdigest(), total
 
 
+def _fsync_file(path: Path) -> None:
+    # Windows requires a writable handle for fsync; "r+b" never truncates.
+    try:
+        with path.open("r+b") as stream:
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError as exc:
+        raise _Failure("io_error", f"Could not flush {path.name} to disk: {exc}") from exc
+
+
 def _rename_into_place(src: Path, dst: Path) -> None:
+    _fsync_file(src)
     attempts = max(1, int(_RENAME_MAX_ATTEMPTS))
     for attempt in range(attempts):
         try:

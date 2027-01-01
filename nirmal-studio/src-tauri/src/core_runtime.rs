@@ -500,7 +500,23 @@ struct RuntimeInner {
     config: UserRuntimeConfig,
     active_python: Option<PathBuf>,
     active_weights_roots: Vec<String>,
+    /// Bumped by every configuration change so a superseded build is discarded.
+    generation: u64,
+    /// Warning from loading the saved configuration; consumed by the first startup.
+    config_warning: Option<String>,
 }
+
+/// Cancellation and progress hooks handed to a session build. The bounded subprocess
+/// runner observes `cancel` and terminates the whole job tree, so a slow first-run
+/// bootstrap can be stopped cleanly.
+pub(crate) struct BuildControl<'a> {
+    pub(crate) cancel: &'a std::sync::atomic::AtomicBool,
+    pub(crate) progress: &'a dyn Fn(&str),
+}
+
+const STARTING_MESSAGE: &str = "Starting the local Nirmal core runtime…";
+/// Component row that the packaged first-run bootstrap reports progress against.
+const BOOTSTRAP_PROGRESS_COMPONENT: &str = "uv_python";
 
 pub struct CoreRuntime {
     inner: Mutex<RuntimeInner>,
@@ -508,15 +524,24 @@ pub struct CoreRuntime {
     runtime_present: bool,
     resource_dir: Option<PathBuf>,
     app_data_dir: Option<PathBuf>,
+    /// Serializes session builds so two never bootstrap the same runtime directory.
+    build_gate: Mutex<()>,
+    building: std::sync::atomic::AtomicBool,
+    build_cancel: std::sync::atomic::AtomicBool,
 }
 
 impl CoreRuntime {
+    /// Synchronous startup for tests; the app uses `new_pending` + `spawn_startup`.
     #[cfg(test)]
     pub fn start(resource_dir: Option<PathBuf>, app_data_dir: Option<PathBuf>) -> Self {
-        Self::start_with_app_handle(resource_dir, app_data_dir, None)
+        let runtime = Self::new_pending(resource_dir, app_data_dir, None);
+        runtime.run_startup();
+        runtime
     }
 
-    pub fn start_with_app_handle(
+    /// Creates the runtime without starting a session, so the native window can be
+    /// managed and painted before any packaged bootstrap work begins.
+    pub fn new_pending(
         resource_dir: Option<PathBuf>,
         app_data_dir: Option<PathBuf>,
         app_handle: Option<tauri::AppHandle>,
@@ -531,45 +556,184 @@ impl CoreRuntime {
         if let Some(warning) = &config_warning {
             logs.push_system("warn", warning, "");
         }
-        match start_session(
-            resource_dir.as_deref(),
-            app_data_dir.as_deref(),
-            &config,
-            &logs,
-        ) {
-            Ok((session, location)) => Self {
-                inner: Mutex::new(RuntimeInner {
-                    session: Some(session),
-                    status_message: config_warning.unwrap_or_else(|| {
-                        "Connected to the local Nirmal core runtime.".to_owned()
-                    }),
-                    config,
-                    active_python: Some(location.python),
-                    active_weights_roots: location.weights_roots,
-                }),
-                logs,
-                runtime_present: true,
-                resource_dir,
-                app_data_dir,
+        Self {
+            inner: Mutex::new(RuntimeInner {
+                session: None,
+                status_message: STARTING_MESSAGE.to_owned(),
+                config,
+                active_python: None,
+                active_weights_roots: Vec::new(),
+                generation: 0,
+                config_warning,
+            }),
+            logs,
+            runtime_present,
+            resource_dir,
+            app_data_dir,
+            build_gate: Mutex::new(()),
+            building: std::sync::atomic::AtomicBool::new(false),
+            build_cancel: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Starts the core session on a background thread. A first-run packaged bootstrap
+    /// can take minutes; running it here keeps the Tauri setup thread and window free.
+    pub fn spawn_startup(self: &Arc<Self>) {
+        let runtime = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("nirmal-core-startup".to_owned())
+            .spawn(move || runtime.run_startup());
+        if let Err(error) = spawned {
+            let message = format!("Could not start the core runtime thread: {error}");
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.status_message = message.clone();
+            }
+            self.logs.push_system("error", &message, "");
+        }
+    }
+
+    fn run_startup(&self) {
+        let (generation, config, warning) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            (
+                inner.generation,
+                inner.config.clone(),
+                inner.config_warning.take(),
+            )
+        };
+        let result = self.run_build(|control| {
+            start_session(
+                self.resource_dir.as_deref(),
+                self.app_data_dir.as_deref(),
+                &config,
+                &self.logs,
+                control,
+            )
+        });
+        self.install_session(generation, result, warning);
+    }
+
+    /// Whether a session build (packaged bootstrap or restart) is running right now.
+    pub fn is_session_building(&self) -> bool {
+        self.building.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Cancels an in-flight session build (startup bootstrap or restart). Returns false
+    /// when no build is running.
+    pub fn cancel_session_build(&self) -> bool {
+        let building = self.building.load(std::sync::atomic::Ordering::Acquire);
+        if building {
+            self.build_cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        building
+    }
+
+    /// Runs one session build with the gate held and no state lock held, so status
+    /// polling (`connection()`) stays responsive while a slow bootstrap runs.
+    fn run_build<F>(&self, build: F) -> Result<(CoreSession, RuntimeLocation), String>
+    where
+        F: FnOnce(&BuildControl<'_>) -> Result<(CoreSession, RuntimeLocation), String>,
+    {
+        use std::sync::atomic::Ordering;
+        let Ok(_gate) = self.build_gate.lock() else {
+            return Err("The core runtime build lock is unavailable.".to_owned());
+        };
+        self.build_cancel.store(false, Ordering::Release);
+        self.building.store(true, Ordering::Release);
+        let reported = std::cell::Cell::new(false);
+        let progress = |message: &str| {
+            reported.set(true);
+            self.report_progress(message);
+        };
+        let control = BuildControl {
+            cancel: &self.build_cancel,
+            progress: &progress,
+        };
+        let result = build(&control);
+        self.building.store(false, Ordering::Release);
+        if reported.get() {
+            match &result {
+                Ok(_) => self.emit_bootstrap_event("Nirmal core runtime is ready.", true, None),
+                Err(message) => self.emit_bootstrap_event(message, true, Some(message)),
+            }
+        }
+        result
+    }
+
+    fn report_progress(&self, message: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.status_message = redact_log_text(message);
+        }
+        self.logs.push_system("info", message, "");
+        self.emit_bootstrap_event(message, false, None);
+    }
+
+    fn emit_bootstrap_event(&self, message: &str, done: bool, error: Option<&str>) {
+        use tauri::Emitter;
+        let Some(app) = &self.logs.app_handle else {
+            return;
+        };
+        let stage = match (done, error.is_some()) {
+            (false, _) => "bootstrap",
+            (true, false) => "complete",
+            (true, true) => "failed",
+        };
+        let _ = app.emit(
+            "bootstrap-progress",
+            &crate::bootstrap::BootstrapProgressEvent {
+                component: BOOTSTRAP_PROGRESS_COMPONENT.to_owned(),
+                stage: stage.to_owned(),
+                percent: None,
+                message: redact_log_text(message),
+                done,
+                error: error.map(redact_log_text),
             },
-            Err(message) => {
-                logs.push_system("error", &message, "");
-                Self {
-                    inner: Mutex::new(RuntimeInner {
-                        session: None,
-                        status_message: config_warning
-                            .map_or(message.clone(), |warning| format!("{warning} {message}")),
-                        config,
-                        active_python: None,
-                        active_weights_roots: Vec::new(),
-                    }),
-                    logs,
-                    runtime_present,
-                    resource_dir,
-                    app_data_dir,
+        );
+    }
+
+    /// Swaps a finished build into place. The state update runs under the lock; any
+    /// superseded or replaced session is dropped only after the lock is released.
+    fn install_session(
+        &self,
+        generation: u64,
+        result: Result<(CoreSession, RuntimeLocation), String>,
+        warning: Option<String>,
+    ) {
+        let mut discarded: Option<CoreSession> = None;
+        let mut replaced: Option<CoreSession> = None;
+        {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            if inner.generation != generation {
+                // A newer configuration superseded this build; never install it.
+                discarded = result.ok().map(|(session, _)| session);
+            } else {
+                match result {
+                    Ok((session, location)) => {
+                        replaced = inner.session.replace(session);
+                        inner.active_python = Some(location.python);
+                        inner.active_weights_roots = location.weights_roots;
+                        inner.status_message = warning.unwrap_or_else(|| {
+                            "Connected to the local Nirmal core runtime.".to_owned()
+                        });
+                    }
+                    Err(message) => {
+                        self.logs.push_system("error", &message, "");
+                        replaced = inner.session.take();
+                        inner.active_python = None;
+                        inner.active_weights_roots.clear();
+                        inner.status_message = warning
+                            .map_or(message.clone(), |warning| format!("{warning} {message}"));
+                    }
                 }
             }
         }
+        drop(discarded);
+        drop(replaced);
     }
 
     pub fn get_log_tail(&self, after_seq: Option<u64>, limit: Option<usize>) -> CoreLogTailResponse {
@@ -623,37 +787,49 @@ impl CoreRuntime {
     }
 
     fn restart_with_config(&self, config: UserRuntimeConfig) -> Result<CoreConnection, String> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| "Core runtime state is unavailable.".to_owned())?;
-        inner.session.take();
-        inner.active_python = None;
-        inner.active_weights_roots.clear();
-        inner.config = config.clone();
+        let build_config = config.clone();
+        self.restart_with_builder(config, |control| {
+            start_session(
+                self.resource_dir.as_deref(),
+                self.app_data_dir.as_deref(),
+                &build_config,
+                &self.logs,
+                control,
+            )
+        })
+    }
+
+    /// Applies a configuration change. The new session is built with no state lock
+    /// held; the lock is taken only to swap it in, and the replaced session is dropped
+    /// after the lock is released, so `connection()` never waits on a restart.
+    fn restart_with_builder<F>(
+        &self,
+        config: UserRuntimeConfig,
+        build: F,
+    ) -> Result<CoreConnection, String>
+    where
+        F: FnOnce(&BuildControl<'_>) -> Result<(CoreSession, RuntimeLocation), String>,
+    {
+        let generation = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| "Core runtime state is unavailable.".to_owned())?;
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.config = config;
+            inner.status_message = "Restarting the local Nirmal core runtime…".to_owned();
+            inner.generation
+        };
         self.logs.push_system(
             "info",
             "Restarting Nirmal core runtime with updated configuration.",
             "",
         );
-        match start_session(
-            self.resource_dir.as_deref(),
-            self.app_data_dir.as_deref(),
-            &config,
-            &self.logs,
-        ) {
-            Ok((session, location)) => {
-                inner.session = Some(session);
-                inner.status_message = "Connected to the local Nirmal core runtime.".to_owned();
-                inner.active_python = Some(location.python);
-                inner.active_weights_roots = location.weights_roots;
-            }
-            Err(message) => {
-                self.logs.push_system("error", &message, "");
-                inner.status_message = message;
-            }
-        }
-        drop(inner);
+        // A build still in flight belongs to the previous configuration; stop it so the
+        // new build can take the gate promptly.
+        self.cancel_session_build();
+        let result = self.run_build(build);
+        self.install_session(generation, result, None);
         Ok(self.connection())
     }
 
@@ -718,9 +894,10 @@ fn start_session(
     app_data_dir: Option<&Path>,
     config: &UserRuntimeConfig,
     log_sink: &CoreLogSink,
+    control: &BuildControl<'_>,
 ) -> Result<(CoreSession, RuntimeLocation), String> {
     validate_user_runtime_config(config)?;
-    let runtime = runtime_location(resource_dir, app_data_dir, config)?;
+    let runtime = runtime_location(resource_dir, app_data_dir, config, control)?;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let log_start_seq = log_sink.next_seq();
     log_sink.push_system(
@@ -1128,15 +1305,16 @@ fn runtime_location(
     resource_dir: Option<&Path>,
     app_data_dir: Option<&Path>,
     config: &UserRuntimeConfig,
+    control: &BuildControl<'_>,
 ) -> Result<RuntimeLocation, String> {
     if let Some(payload_dir) = packaged_payload_directory(resource_dir) {
         #[cfg(windows)]
         {
-            return packaged_runtime_location(&payload_dir, app_data_dir, config);
+            return packaged_runtime_location(&payload_dir, app_data_dir, config, control);
         }
         #[cfg(not(windows))]
         {
-            let _ = payload_dir;
+            let _ = (payload_dir, control);
             return Err(
                 "The bundled Windows core runtime is not supported on this platform.".to_owned(),
             );
@@ -1188,6 +1366,7 @@ fn packaged_runtime_location(
     payload_dir: &Path,
     app_data_dir: Option<&Path>,
     config: &UserRuntimeConfig,
+    control: &BuildControl<'_>,
 ) -> Result<RuntimeLocation, String> {
     let core_root = payload_dir.join("nirmal-core");
     if !is_core_directory(&core_root)
@@ -1272,6 +1451,7 @@ fn packaged_runtime_location(
             lock_hash,
             payload_hash,
             &manifest_hash,
+            control,
         )?;
     }
     if !python.is_file() {
@@ -1482,7 +1662,9 @@ fn bootstrap_packaged_core(
     expected_lock_hash: &str,
     expected_payload_hash: &str,
     expected_manifest_hash: &str,
+    control: &BuildControl<'_>,
 ) -> Result<(), String> {
+    (control.progress)("Preparing the isolated Nirmal core runtime…");
     fs::create_dir_all(runtime_root).map_err(|_| {
         "Nirmal Studio could not create its private core-runtime app-data folder.".to_owned()
     })?;
@@ -1524,9 +1706,10 @@ fn bootstrap_packaged_core(
         );
     }
 
+    ensure_not_cancelled(control)?;
     let uv_path = crate::bootstrap::ensure_uv(
         &crate::bootstrap::BootstrapPaths::default(),
-        &std::sync::atomic::AtomicBool::new(false),
+        control.cancel,
         |_, _| {},
     )?;
     let mut uv_command = Command::new(&uv_path);
@@ -1548,6 +1731,7 @@ fn bootstrap_packaged_core(
         );
     }
 
+    (control.progress)("Creating the isolated Python 3.12 environment…");
     let mut venv_command = packaged_uv_command(&uv_path, runtime_root, venv, &build_core);
     venv_command
         .args(["venv", "--managed-python", "--python", "3.12", "--clear"])
@@ -1555,13 +1739,18 @@ fn bootstrap_packaged_core(
     run_packaged_uv_step(
         &mut venv_command,
         "Nirmal Studio could not create its isolated Python 3.12 environment with uv. Check network access and restart the app.",
+        control.cancel,
     )?;
 
+    (control.progress)(
+        "Installing the locked Nirmal core dependencies. The first run can take several minutes…",
+    );
     let mut sync_command = packaged_uv_command(&uv_path, runtime_root, venv, &build_core);
     sync_command.args(["sync", "--locked", "--no-editable", "--no-dev"]);
     run_packaged_uv_step(
         &mut sync_command,
         "Nirmal Studio could not install the locked Python core dependencies. Check network access and restart; the Kukkiri and Pinokio environments are not used.",
+        control.cancel,
     )?;
 
     let python = venv.join("Scripts").join("python.exe");
@@ -1597,10 +1786,28 @@ fn packaged_uv_command(uv: &Path, runtime_root: &Path, venv: &Path, build_core: 
 }
 
 #[cfg(windows)]
-fn run_packaged_uv_step(command: &mut Command, failure_message: &str) -> Result<(), String> {
-    let result = run_command_with_timeout(command, BOOTSTRAP_TIMEOUT).map_err(|_| {
-        "Nirmal Studio could not start uv to prepare its isolated Python core runtime.".to_owned()
-    })?;
+fn ensure_not_cancelled(control: &BuildControl<'_>) -> Result<(), String> {
+    if control.cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Installation cancelled by user.".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_packaged_uv_step(
+    command: &mut Command,
+    failure_message: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    let result = run_command_with_timeout_cancellable(command, BOOTSTRAP_TIMEOUT, Some(cancel))
+        .map_err(|_| {
+            "Nirmal Studio could not start uv to prepare its isolated Python core runtime."
+                .to_owned()
+        })?;
+    // Cancellation kills the whole job (uv and its descendants) before this returns.
+    if result.cancelled {
+        return Err("Installation cancelled by user.".to_owned());
+    }
     if result.timed_out {
         return Err(
             "Nirmal Studio core setup exceeded 10 minutes. Check network access, then restart Studio to retry."
@@ -1937,11 +2144,30 @@ struct TimedCommandOutput {
     #[allow(dead_code)]
     stderr: Vec<u8>,
     timed_out: bool,
+    cancelled: bool,
 }
 
 fn run_command_with_timeout(
     command: &mut Command,
     timeout: Duration,
+) -> io::Result<TimedCommandOutput> {
+    run_command_with_timeout_cancellable(command, timeout, None)
+}
+
+/// Runs a short probe through the job-managed, timeout-bounded runner. Returns the
+/// trimmed stdout only when the probe starts, exits successfully, and finishes in time.
+pub(crate) fn run_bounded_probe(command: &mut Command, timeout: Duration) -> Option<String> {
+    let output = run_command_with_timeout(command, timeout).ok()?;
+    (!output.timed_out && output.status.success())
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Like `run_command_with_timeout`, but also stops early when `cancel` is set. Either
+/// way the whole job tree is terminated before this returns.
+fn run_command_with_timeout_cancellable(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<TimedCommandOutput> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -1972,19 +2198,24 @@ fn run_command_with_timeout(
     let stdout_reader = thread::spawn(move || read_capped_output(stdout));
     let stderr_reader = thread::spawn(move || read_capped_output(stderr));
 
+    let cancel_requested =
+        || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
     let started = Instant::now();
-    let (status, timed_out) = loop {
+    let (status, timed_out, cancelled) = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break (status, false),
-            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(25)),
+            Ok(Some(status)) => break (status, false, false),
+            Ok(None) if !cancel_requested() && started.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(25))
+            }
             Ok(None) => {
+                let cancelled = cancel_requested();
                 // Terminate the entire job before waiting so descendants cannot linger
                 // or keep captured stdout/stderr pipes open.
                 #[cfg(windows)]
                 drop(job.take());
                 let _ = child.kill();
                 let status = child.wait()?;
-                break (status, true);
+                break (status, !cancelled, cancelled);
             }
             Err(error) => {
                 #[cfg(windows)]
@@ -2008,6 +2239,7 @@ fn run_command_with_timeout(
         stdout,
         stderr,
         timed_out,
+        cancelled,
     })
 }
 
@@ -2773,9 +3005,53 @@ mod tests {
     #[test]
     fn packaged_uv_bootstrap_uses_job_managed_timeout_cleanup() {
         let source = include_str!("core_runtime.rs");
-        assert!(source.contains("run_command_with_timeout(command, BOOTSTRAP_TIMEOUT)"));
+        assert!(source.contains(
+            "run_command_with_timeout_cancellable(command, BOOTSTRAP_TIMEOUT, Some(cancel))"
+        ));
         assert!(source.contains("spawn_in_windows_job(command, WINDOWS_CREATE_NO_WINDOW)"));
         assert!(source.contains("TerminateJobObject(self.0, 1)"));
+    }
+
+    #[test]
+    fn connection_does_not_block_while_a_restart_builds_a_session() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // new_pending starts no session, so the assertion below does not depend on
+        // whether NIRMAL_CORE_PYTHON or a local venv is available on this machine.
+        let runtime = std::sync::Arc::new(CoreRuntime::new_pending(None, None, None));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let restarting = std::sync::Arc::clone(&runtime);
+        let restart = std::thread::spawn(move || {
+            restarting.restart_with_builder(UserRuntimeConfig::default(), move |_control| {
+                entered_tx.send(()).expect("signal that the build started");
+                release_rx
+                    .recv()
+                    .expect("wait until the test releases the build");
+                Err("test build finished without a session".to_owned())
+            })
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the restart build should start");
+
+        // While the build is parked, status polling must still answer promptly.
+        let polling = std::sync::Arc::clone(&runtime);
+        let (connection_tx, connection_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = connection_tx.send(polling.connection());
+        });
+        let connection = connection_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("connection() must not block while a restart is building");
+        assert!(!connection.connected);
+
+        release_tx.send(()).expect("release the parked build");
+        restart
+            .join()
+            .expect("restart thread should not panic")
+            .expect("restart should return the current connection");
     }
 
     // Run the compiled test executable with a system-only PATH, redirected
