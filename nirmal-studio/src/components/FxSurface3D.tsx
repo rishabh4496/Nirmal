@@ -1,10 +1,12 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useState,
   type CSSProperties,
   type HTMLAttributes,
+  type MouseEvent,
   type ReactNode,
 } from 'react'
 
@@ -62,6 +64,12 @@ function readEnvironmentMotionBlocked(): boolean {
   )
 }
 
+const INTENSITY_MAX_DEG: Record<NonNullable<FxSurface3DProps['intensity']>, number> = {
+  subtle: 1.5,
+  medium: 2.6,
+  hero: 3.8,
+}
+
 export function FxSurface3D({
   children,
   accent = 'cyan',
@@ -77,6 +85,7 @@ export function FxSurface3D({
 }: FxSurface3DProps) {
   const { hoverFxEnabled, liteMode, gpuSaverActive, effectiveMotion } = useStudioVisualFx()
   const [envBlocked, setEnvBlocked] = useState(false)
+  const [tilt, setTilt] = useState<{ rx: number; ry: number; gx: number; gy: number } | null>(null)
 
   useEffect(() => {
     const sync = () => setEnvBlocked(readEnvironmentMotionBlocked())
@@ -111,22 +120,71 @@ export function FxSurface3D({
     effectiveMotion === 'full' &&
     !envBlocked
 
-  // Pro Reference Monitor flat hierarchy: rock-steady panels with 1px borders,
-  // zero 3D tilt, zero neon border sheen, zero spotlight, and zero blur overhead.
-  const fxStyle: CSSProperties = {
-    backdropFilter: 'none',
-    WebkitBackdropFilter: 'none',
-    boxShadow: 'none',
-    transform: 'none',
-    transition: motionAllowed ? 'border-color 100ms ease-out' : 'none',
-    ...style,
-  }
+  useEffect(() => {
+    if (!motionAllowed) {
+      setTilt(null)
+    }
+  }, [motionAllowed])
+
+  const handleMouseMove = useCallback(
+    (event: MouseEvent<HTMLDivElement>) => {
+      if (motionAllowed) {
+        const rect = event.currentTarget.getBoundingClientRect()
+        if (rect.width > 0 && rect.height > 0) {
+          const nx = (event.clientX - rect.left) / rect.width
+          const ny = (event.clientY - rect.top) / rect.height
+          const maxDeg = INTENSITY_MAX_DEG[intensity]
+          const rx = Number(((0.5 - ny) * maxDeg).toFixed(2))
+          const ry = Number(((nx - 0.5) * maxDeg).toFixed(2))
+          setTilt({
+            rx,
+            ry,
+            gx: Math.round(nx * 100),
+            gy: Math.round(ny * 100),
+          })
+        }
+      }
+      onMouseMove?.(event)
+    },
+    [intensity, motionAllowed, onMouseMove],
+  )
+
+  const handleMouseLeave = useCallback(
+    (event: MouseEvent<HTMLDivElement>) => {
+      if (tilt !== null) {
+        setTilt(null)
+      }
+      onMouseLeave?.(event)
+    },
+    [onMouseLeave, tilt],
+  )
+
+  // Allow CSS refractive acrylic, elevation shadows, and subtle 3D tilt when motion is allowed;
+  // enforce instant zero-motion, zero-blur fallback in Lite / GPU Saver / Reduced / Off modes.
+  const fxStyle: CSSProperties | undefined = motionAllowed
+    ? tilt
+      ? ({
+          ...style,
+          transform: `perspective(900px) rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg) translateZ(1px)`,
+          '--fx-glow-x': `${tilt.gx}%`,
+          '--fx-glow-y': `${tilt.gy}%`,
+        } as CSSProperties)
+      : style
+    : {
+        backdropFilter: 'none',
+        WebkitBackdropFilter: 'none',
+        boxShadow: 'none',
+        transform: 'none',
+        transition: 'none',
+        ...style,
+      }
 
   const classes = [
     'fx-surface-3d',
     `fx-accent-${accent}`,
     `fx-intensity-${intensity}`,
-    'fx-static',
+    motionAllowed ? 'fx-motion-active' : 'fx-static',
+    tilt ? 'fx-surface-tilting' : '',
     className,
   ]
     .filter(Boolean)
@@ -137,10 +195,10 @@ export function FxSurface3D({
     <Tag
       className={classes}
       style={fxStyle}
-      data-fx-motion={motionAllowed ? 'subtle' : 'off'}
-      onMouseMove={onMouseMove}
+      data-fx-motion={motionAllowed ? 'active' : 'off'}
+      onMouseMove={handleMouseMove}
       onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
+      onMouseLeave={handleMouseLeave}
       {...rest}
     >
       <div className="fx-surface-content">{children}</div>

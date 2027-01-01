@@ -1,2110 +1,2393 @@
 /* ==========================================================================
    Nirmal Studio — 10 Distinct Switchable Workstation Layouts,
-   Top-Dock vs Left-Rail Shell Architecture, Viewport-Locked Video Monitor,
-   and 3D Spatial Motion Choreography
+   Cascade-Safe Theme Layering, Unified Top-Dock vs Left-Rail Shell,
+   True Flex Viewport-Locked Video Monitor, and 3D Spatial Motion Choreography
    Default layout: data-nirmal-layout="spatial-glass" (02 — Spatial Glass 2027)
    ========================================================================== */
 
 /* ==========================================================================
-   1. SHARED DEFAULTS: LAYOUT-SPECIFIC PANELS, VIEWPORT LOCK & COMPACT UI
+   LAYER 1: LAYOUT COLOR PALETTES (@layer layout)
+   Lives below @layer theme-override in studio-tokens.css so explicit user
+   themes (paper, slate, high-contrast) ALWAYS override layout palettes cleanly.
    ========================================================================== */
-.pro-aux-panel,
-.pro-dual-ribbon,
-.pro-kinetic-ribbon,
-.pro-oled-drawer-btn,
-.pro-oled-controls-btn,
-.pro-drawer-toggle {
-  display: none;
-}
-
-.studio-panel-stack-studio {
-  padding: 10px 14px;
-  gap: 10px;
-}
-
-/* Horizontal icon+label alignment for all transport & action buttons */
-.pro-btn-primary,
-.pro-start-btn,
-.pro-btn-tonal,
-.pro-btn-ghost,
-.pro-oled-drawer-btn,
-.pro-timeline-transport button {
-  display: inline-flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  white-space: nowrap;
-  height: 32px;
-}
-
-.pro-btn-primary svg,
-.pro-start-btn svg,
-.pro-btn-tonal svg,
-.pro-btn-ghost svg,
-.pro-oled-drawer-btn svg,
-.pro-timeline-transport button svg {
-  flex-shrink: 0;
-}
-
-/* Sleek single-row horizontal scrollable saved profiles bar */
-.pro-profiles-list,
-.pro-profile-chips {
-  display: flex;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  gap: 6px;
-  padding-bottom: 4px;
-  scrollbar-width: thin;
-}
-
-.pro-profiles-list > *,
-.pro-profile-chips > * {
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
-.pro-profile-chip-wrap {
-  border-radius: 999px;
-  padding: 0 4px 0 10px;
-}
-
-.pro-profile-chip {
-  white-space: nowrap;
-  font-weight: 500;
-}
-
-/* Zero-overflow, zero-crop video monitor lock */
-.pro-monitor-stage {
-  position: relative;
-  flex: 1 1 0;
-  min-height: 260px;
-  max-height: 100%;
-  overflow: hidden;
-  background: var(--nrm-viewer-matte, #05070b);
-}
-
-.pro-frame-viewport,
-.pro-frame-zoom,
-.pro-wipe,
-.pro-side-by-side {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.pro-frame-viewport,
-.pro-frame-zoom {
-  display: grid;
-  place-items: center;
-}
-
-.pro-frame-zoom {
-  transform-origin: center center;
-}
-
-.pro-frame-zoom > div {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.pro-frame-zoom img,
-.pro-wipe-base,
-.pro-wipe-overlay img,
-.pro-side-by-side img,
-.pro-native-video {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-}
-
-.pro-native-video {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  background: #04060a;
-}
-
-/* Desktop viewport lock (>= 960px) */
-@media (min-width: 960px) {
-  .pro-studio-workspace {
-    height: calc(100vh - 116px);
-    min-height: 540px;
-    max-height: calc(100vh - 96px);
-    grid-template-columns: minmax(0, 1fr) 336px;
-    transition:
-      grid-template-columns 260ms cubic-bezier(0.22, 1, 0.36, 1),
-      gap 240ms ease,
-      padding 240ms ease,
-      background-color 240ms ease,
-      border-color 240ms ease;
+@layer layout {
+  /* 01 — Obsidian NLE Cinema */
+  html[data-nirmal-layout='obsidian-nle'] {
+    color-scheme: dark;
+    --nrm-bg-app: #0B0D10;
+    --nrm-bg-panel: #12151B;
+    --nrm-bg-raised: #191E26;
+    --nrm-bg-matte: #050709;
+    --nrm-viewer-matte: #050709;
+    --nrm-inspector-bg: #101318;
+    --nrm-control-bg: #161B22;
+    --nrm-control-hover: #1E242E;
+    --nrm-text-primary: #F1F5F9;
+    --nrm-text-muted: #8B95A5;
+    --nrm-border: rgba(255, 255, 255, 0.09);
+    --nrm-border-strong: rgba(255, 255, 255, 0.19);
+    --nrm-control-border: rgba(255, 255, 255, 0.22);
+    --nrm-accent: #F59E0B;
+    --nrm-accent-hover: #FBBF24;
+    --nrm-on-accent: #0B0D10;
+    --nrm-success: #10B981;
+    --nrm-warning: #F59E0B;
+    --nrm-danger: #F43F5E;
+    --nrm-hud-bg: rgba(11, 13, 16, 0.90);
+    --nrm-rail-bg: #0D1015;
+    --nrm-topbar-bg: #10141A;
+    --nrm-radius-sm: 2px;
+    --nrm-radius-md: 4px;
+    --nrm-radius-lg: 6px;
   }
 
-  .pro-monitor-pane {
+  /* 02 — Spatial Glass 2027 (Default) */
+  html[data-nirmal-layout='spatial-glass'],
+  html:not([data-nirmal-layout]) {
+    color-scheme: dark;
+    --nrm-bg-app: #080E1E;
+    --nrm-bg-panel: rgba(16, 26, 48, 0.78);
+    --nrm-bg-raised: rgba(27, 42, 74, 0.74);
+    --nrm-bg-matte: #040710;
+    --nrm-viewer-matte: #040710;
+    --nrm-inspector-bg: rgba(15, 24, 46, 0.74);
+    --nrm-control-bg: rgba(22, 35, 64, 0.82);
+    --nrm-control-hover: rgba(36, 56, 98, 0.88);
+    --nrm-text-primary: #F0F6FF;
+    --nrm-text-muted: #93A7C6;
+    --nrm-border: rgba(125, 211, 252, 0.22);
+    --nrm-border-strong: rgba(125, 211, 252, 0.36);
+    --nrm-control-border: rgba(148, 197, 255, 0.30);
+    --nrm-accent: #38BDF8;
+    --nrm-accent-hover: #7DD3FC;
+    --nrm-on-accent: #06111E;
+    --nrm-success: #34D399;
+    --nrm-warning: #FBBF24;
+    --nrm-danger: #FB7185;
+    --nrm-hud-bg: rgba(10, 18, 36, 0.86);
+    --nrm-rail-bg: rgba(14, 24, 48, 0.76);
+    --nrm-topbar-bg: rgba(15, 25, 48, 0.76);
+    --nrm-shadow-popover: 0 22px 48px rgba(2, 6, 18, 0.62);
+    --nrm-radius-sm: 8px;
+    --nrm-radius-md: 12px;
+    --nrm-radius-lg: 16px;
+  }
+
+  /* 03 — Dual-View Grading Bay */
+  html[data-nirmal-layout='dual-bay'] {
+    color-scheme: dark;
+    --nrm-bg-app: #111215;
+    --nrm-bg-panel: #181A1F;
+    --nrm-bg-raised: #21242C;
+    --nrm-bg-matte: #08090C;
+    --nrm-viewer-matte: #08090C;
+    --nrm-inspector-bg: #15171C;
+    --nrm-control-bg: #1E2128;
+    --nrm-control-hover: #282C36;
+    --nrm-text-primary: #F3F4F6;
+    --nrm-text-muted: #9CA3AF;
+    --nrm-border: rgba(255, 255, 255, 0.10);
+    --nrm-border-strong: rgba(16, 185, 129, 0.34);
+    --nrm-control-border: rgba(255, 255, 255, 0.20);
+    --nrm-accent: #10B981;
+    --nrm-accent-hover: #34D399;
+    --nrm-on-accent: #041A12;
+    --nrm-success: #10B981;
+    --nrm-warning: #F59E0B;
+    --nrm-danger: #F43F5E;
+    --nrm-hud-bg: rgba(17, 18, 21, 0.92);
+    --nrm-rail-bg: #14161B;
+    --nrm-topbar-bg: #181A1F;
+    --nrm-radius-sm: 4px;
+    --nrm-radius-md: 8px;
+    --nrm-radius-lg: 10px;
+  }
+
+  /* 04 — Swiss Precision Hardware (Braun Rack) */
+  html[data-nirmal-layout='swiss-hardware'] {
+    color-scheme: dark;
+    --nrm-bg-app: #141413;
+    --nrm-bg-panel: #1C1C1A;
+    --nrm-bg-raised: #262623;
+    --nrm-bg-matte: #0A0A09;
+    --nrm-viewer-matte: #0A0A09;
+    --nrm-inspector-bg: #181816;
+    --nrm-control-bg: #22221F;
+    --nrm-control-hover: #2E2E2A;
+    --nrm-text-primary: #F4F3EE;
+    --nrm-text-muted: #9C9B94;
+    --nrm-border: rgba(244, 243, 238, 0.14);
+    --nrm-border-strong: rgba(244, 243, 238, 0.30);
+    --nrm-control-border: rgba(244, 243, 238, 0.34);
+    --nrm-accent: #FF5500;
+    --nrm-accent-hover: #FF7326;
+    --nrm-on-accent: #FFFFFF;
+    --nrm-success: #22C55E;
+    --nrm-warning: #EAB308;
+    --nrm-danger: #EF4444;
+    --nrm-hud-bg: rgba(20, 20, 19, 0.94);
+    --nrm-rail-bg: #181816;
+    --nrm-topbar-bg: #1C1C1A;
+    --nrm-radius-xs: 2px;
+    --nrm-radius-sm: 3px;
+    --nrm-radius-md: 4px;
+    --nrm-radius-lg: 4px;
+  }
+
+  /* 05 — Daylight Ceramic Atelier */
+  html[data-nirmal-layout='daylight-atelier'] {
+    color-scheme: light;
+    --nrm-bg-app: #ECEEF2;
+    --nrm-bg-panel: #FFFFFF;
+    --nrm-bg-raised: #F4F6F9;
+    --nrm-bg-matte: #09090B;
+    --nrm-viewer-matte: #09090B;
+    --nrm-viewer-text: #F8FAFC;
+    --nrm-viewer-muted: #94A3B8;
+    --nrm-inspector-bg: #FFFFFF;
+    --nrm-control-bg: #F8FAFC;
+    --nrm-control-hover: #E8EDF4;
+    --nrm-text-primary: #0F172A;
+    --nrm-text-muted: #475569;
+    --nrm-border: rgba(15, 23, 42, 0.12);
+    --nrm-border-strong: rgba(15, 23, 42, 0.22);
+    --nrm-control-border: rgba(15, 23, 42, 0.24);
+    --nrm-accent: #2563EB;
+    --nrm-accent-hover: #1D4ED8;
+    --nrm-on-accent: #FFFFFF;
+    --nrm-success: #059669;
+    --nrm-warning: #B45309;
+    --nrm-danger: #DC2626;
+    --nrm-hud-bg: rgba(255, 255, 255, 0.94);
+    --nrm-rail-bg: #F3F5F8;
+    --nrm-topbar-bg: #FFFFFF;
+    --nrm-shadow-popover: 0 12px 30px rgba(15, 23, 42, 0.12);
+    --nrm-radius-sm: 8px;
+    --nrm-radius-md: 12px;
+    --nrm-radius-lg: 14px;
+  }
+
+  /* 06 — Wide Cinema + Lower Deck */
+  html[data-nirmal-layout='wide-deck'] {
+    color-scheme: dark;
+    --nrm-bg-app: #0D1015;
+    --nrm-bg-panel: #141922;
+    --nrm-bg-raised: #1C2330;
+    --nrm-bg-matte: #06080C;
+    --nrm-viewer-matte: #06080C;
+    --nrm-inspector-bg: #121720;
+    --nrm-control-bg: #1A212E;
+    --nrm-control-hover: #232D3F;
+    --nrm-text-primary: #ECFEFF;
+    --nrm-text-muted: #8899AA;
+    --nrm-border: rgba(255, 255, 255, 0.10);
+    --nrm-border-strong: rgba(20, 184, 166, 0.36);
+    --nrm-control-border: rgba(20, 184, 166, 0.28);
+    --nrm-accent: #14B8A6;
+    --nrm-accent-hover: #2DD4BF;
+    --nrm-on-accent: #041A18;
+    --nrm-success: #10B981;
+    --nrm-warning: #F59E0B;
+    --nrm-danger: #F43F5E;
+    --nrm-hud-bg: rgba(13, 16, 21, 0.90);
+    --nrm-rail-bg: #10151D;
+    --nrm-topbar-bg: #141922;
+    --nrm-radius-sm: 6px;
+    --nrm-radius-md: 10px;
+    --nrm-radius-lg: 12px;
+  }
+
+  /* 07 — Kinetic 3D Stage-Flow */
+  html[data-nirmal-layout='kinetic-3d'] {
+    color-scheme: dark;
+    --nrm-bg-app: #080A12;
+    --nrm-bg-panel: #111626;
+    --nrm-bg-raised: #1A2238;
+    --nrm-bg-matte: #04060C;
+    --nrm-viewer-matte: #04060C;
+    --nrm-inspector-bg: #0E1322;
+    --nrm-control-bg: #172036;
+    --nrm-control-hover: #212D4A;
+    --nrm-text-primary: #F0FDFA;
+    --nrm-text-muted: #8FA3BF;
+    --nrm-border: rgba(6, 182, 212, 0.26);
+    --nrm-border-strong: rgba(236, 72, 153, 0.42);
+    --nrm-control-border: rgba(6, 182, 212, 0.34);
+    --nrm-accent: #06B6D4;
+    --nrm-accent-hover: #22D3EE;
+    --nrm-on-accent: #04151B;
+    --nrm-success: #22D3EE;
+    --nrm-warning: #F59E0B;
+    --nrm-danger: #EC4899;
+    --nrm-hud-bg: rgba(8, 10, 18, 0.90);
+    --nrm-rail-bg: #0B0F1C;
+    --nrm-topbar-bg: #101526;
+    --nrm-radius-sm: 6px;
+    --nrm-radius-md: 10px;
+    --nrm-radius-lg: 14px;
+  }
+
+  /* 08 — OLED Focus Canvas */
+  html[data-nirmal-layout='oled-focus'] {
+    color-scheme: dark;
+    --nrm-bg-app: #050507;
+    --nrm-bg-panel: #0C0C11;
+    --nrm-bg-raised: #15151D;
+    --nrm-bg-matte: #000000;
+    --nrm-viewer-matte: #000000;
+    --nrm-inspector-bg: rgba(10, 10, 15, 0.94);
+    --nrm-control-bg: #121219;
+    --nrm-control-hover: #1C1C26;
+    --nrm-text-primary: #FAFAFA;
+    --nrm-text-muted: #8E8E98;
+    --nrm-border: rgba(255, 255, 255, 0.09);
+    --nrm-border-strong: rgba(234, 179, 8, 0.42);
+    --nrm-control-border: rgba(234, 179, 8, 0.28);
+    --nrm-accent: #EAB308;
+    --nrm-accent-hover: #FACC15;
+    --nrm-on-accent: #09090B;
+    --nrm-success: #22C55E;
+    --nrm-warning: #EAB308;
+    --nrm-danger: #EF4444;
+    --nrm-hud-bg: rgba(5, 5, 7, 0.92);
+    --nrm-rail-bg: rgba(8, 8, 12, 0.92);
+    --nrm-topbar-bg: #08080C;
+    --nrm-radius-sm: 6px;
+    --nrm-radius-md: 10px;
+    --nrm-radius-lg: 14px;
+  }
+
+  /* 09 — Batch Filmstrip Studio */
+  html[data-nirmal-layout='batch-filmstrip'] {
+    color-scheme: dark;
+    --nrm-bg-app: #0F131A;
+    --nrm-bg-panel: #161C26;
+    --nrm-bg-raised: #1F2735;
+    --nrm-bg-matte: #070A0F;
+    --nrm-viewer-matte: #070A0F;
+    --nrm-inspector-bg: #141923;
+    --nrm-control-bg: #1C2331;
+    --nrm-control-hover: #263042;
+    --nrm-text-primary: #F1F5F9;
+    --nrm-text-muted: #94A3B8;
+    --nrm-border: rgba(255, 255, 255, 0.10);
+    --nrm-border-strong: rgba(99, 102, 241, 0.42);
+    --nrm-control-border: rgba(99, 102, 241, 0.30);
+    --nrm-accent: #6366F1;
+    --nrm-accent-hover: #818CF8;
+    --nrm-on-accent: #FFFFFF;
+    --nrm-success: #22C55E;
+    --nrm-warning: #F59E0B;
+    --nrm-danger: #F43F5E;
+    --nrm-hud-bg: rgba(15, 19, 26, 0.90);
+    --nrm-rail-bg: #121720;
+    --nrm-topbar-bg: #161C26;
+    --nrm-radius-sm: 6px;
+    --nrm-radius-md: 10px;
+    --nrm-radius-lg: 12px;
+  }
+
+  /* 10 — Optics Colorist HUD */
+  html[data-nirmal-layout='optics-hud'] {
+    color-scheme: dark;
+    --nrm-bg-app: #080A0D;
+    --nrm-bg-panel: #0F141B;
+    --nrm-bg-raised: #161E29;
+    --nrm-bg-matte: #030507;
+    --nrm-viewer-matte: #030507;
+    --nrm-inspector-bg: #0D1218;
+    --nrm-control-bg: #141C26;
+    --nrm-control-hover: #1D2836;
+    --nrm-text-primary: #E6FFF6;
+    --nrm-text-muted: #7E9490;
+    --nrm-border: rgba(0, 229, 160, 0.20);
+    --nrm-border-strong: rgba(0, 229, 160, 0.42);
+    --nrm-control-border: rgba(0, 229, 160, 0.30);
+    --nrm-accent: #00E5A0;
+    --nrm-accent-hover: #34F5BB;
+    --nrm-on-accent: #041610;
+    --nrm-success: #00E5A0;
+    --nrm-warning: #FFB020;
+    --nrm-danger: #FF5C77;
+    --nrm-hud-bg: rgba(8, 10, 13, 0.94);
+    --nrm-rail-bg: #0B0F15;
+    --nrm-topbar-bg: #0F141B;
+    --nrm-radius-sm: 3px;
+    --nrm-radius-md: 6px;
+    --nrm-radius-lg: 8px;
+  }
+}
+
+/* ==========================================================================
+   LAYER 2: LAYOUT GEOMETRY, SHELLS, WORKSPACE & MOTION (@layer components)
+   ========================================================================== */
+@layer components {
+  /* ---- 1. SHARED DEFAULTS: LAYOUT-SPECIFIC PANELS & MONITOR LOCK ---- */
+  .pro-aux-panel,
+  .pro-dual-ribbon,
+  .pro-kinetic-ribbon,
+  .pro-oled-drawer-btn,
+  .pro-oled-controls-btn,
+  .pro-drawer-toggle {
+    display: none;
+  }
+
+  .studio-panel-stack.studio-panel-stack-studio {
+    padding: 8px 12px 10px;
+    gap: 8px;
+  }
+
+  /* Horizontal icon+label alignment for all transport & action buttons */
+  .pro-btn-primary,
+  .pro-start-btn,
+  .pro-btn-tonal,
+  .pro-btn-ghost,
+  .pro-oled-drawer-btn,
+  .pro-timeline-transport button {
+    display: inline-flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+    height: 32px;
+  }
+
+  .pro-btn-primary svg,
+  .pro-start-btn svg,
+  .pro-btn-tonal svg,
+  .pro-btn-ghost svg,
+  .pro-oled-drawer-btn svg,
+  .pro-timeline-transport button svg {
+    flex-shrink: 0;
+  }
+
+  /* Sleek single-row horizontal scrollable saved profiles bar */
+  .pro-profiles-list,
+  .pro-profile-chips {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 6px;
+    padding-bottom: 4px;
+    scrollbar-width: thin;
+  }
+
+  .pro-profiles-list > *,
+  .pro-profile-chips > * {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .pro-profile-chip-wrap {
+    border-radius: 999px;
+    padding: 0 4px 0 10px;
+  }
+
+  .pro-profile-chip {
+    white-space: nowrap;
+    font-weight: 500;
+  }
+
+  /* Zero-overflow, zero-crop video monitor lock */
+  .pro-monitor-stage {
+    position: relative;
+    flex: 1 1 0;
+    min-height: 220px;
+    max-height: 100%;
+    overflow: hidden;
+    background: var(--nrm-viewer-matte, #05070b);
+  }
+
+  .pro-frame-viewport,
+  .pro-frame-zoom,
+  .pro-wipe,
+  .pro-side-by-side {
+    position: absolute;
+    inset: 0;
+    width: 100%;
     height: 100%;
+    min-width: 0;
     min-height: 0;
     overflow: hidden;
-    display: flex;
-    flex-direction: column;
   }
 
-  .pro-inspector-pane {
-    height: 100%;
-    min-height: 0;
-    overflow-y: auto;
-    scrollbar-width: thin;
-  }
-
-  .pro-aux-panel {
-    height: 100%;
-    min-height: 0;
-    overflow-y: auto;
-    scrollbar-width: thin;
-  }
-}
-
-/* Shared Auxiliary Left Panel styling (visible in 04, 09, 10) */
-.pro-aux-panel {
-  flex-direction: column;
-  gap: 10px;
-  padding: 10px;
-  min-width: 0;
-  border-right: 1px solid var(--nrm-border);
-  background: var(--nrm-bg-panel);
-  color: var(--nrm-text-primary);
-}
-
-.pro-aux-header,
-.pro-aux-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--nrm-border);
-}
-
-.pro-aux-header h3,
-.pro-aux-head h3,
-.pro-aux-title {
-  margin: 0;
-  font-size: 0.78rem;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--nrm-text-primary);
-}
-
-.pro-aux-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: 999px;
-  border: 1px solid var(--nrm-border-strong);
-  background: color-mix(in srgb, var(--nrm-accent) 16%, var(--nrm-bg-raised));
-  color: var(--nrm-accent);
-  font-family: var(--nrm-font-mono);
-  font-size: 0.68rem;
-  font-weight: 700;
-}
-
-.pro-aux-section,
-.pro-aux-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 9px;
-  border: 1px solid var(--nrm-border);
-  border-radius: var(--nrm-radius-md);
-  background: var(--nrm-bg-raised);
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease;
-}
-
-.pro-aux-card:hover {
-  border-color: var(--nrm-accent);
-  transform: translateY(-1px);
-}
-
-.pro-aux-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.pro-aux-meter-bar {
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
-  overflow: hidden;
-  background: var(--nrm-bg-app);
-  border: 1px solid var(--nrm-border);
-}
-
-.pro-aux-meter-fill {
-  height: 100%;
-  background: var(--nrm-accent);
-  border-radius: 999px;
-  transition: width 220ms ease;
-}
-
-/* ==========================================================================
-   2. STRUCTURAL SHELL TRANSFORM: TOP-DOCK vs LEFT-RAIL
-   ========================================================================== */
-
-/* ---- TOP-DOCK SHELL: 02 spatial-glass, 03 dual-bay, 05 daylight-atelier, 06 wide-deck, 08 oled-focus ---- */
-html[data-nirmal-layout='spatial-glass'] .m3-workspace-shell,
-html:not([data-nirmal-layout]) .m3-workspace-shell,
-html[data-nirmal-layout='dual-bay'] .m3-workspace-shell,
-html[data-nirmal-layout='daylight-atelier'] .m3-workspace-shell,
-html[data-nirmal-layout='wide-deck'] .m3-workspace-shell,
-html[data-nirmal-layout='oled-focus'] .m3-workspace-shell {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto minmax(0, 1fr);
-  min-height: 100vh;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-main-canvas,
-html:not([data-nirmal-layout]) .m3-main-canvas,
-html[data-nirmal-layout='dual-bay'] .m3-main-canvas,
-html[data-nirmal-layout='daylight-atelier'] .m3-main-canvas,
-html[data-nirmal-layout='wide-deck'] .m3-main-canvas,
-html[data-nirmal-layout='oled-focus'] .m3-main-canvas {
-  min-height: 0;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-nav-rail,
-html:not([data-nirmal-layout]) .m3-nav-rail,
-html[data-nirmal-layout='dual-bay'] .m3-nav-rail,
-html[data-nirmal-layout='daylight-atelier'] .m3-nav-rail,
-html[data-nirmal-layout='wide-deck'] .m3-nav-rail,
-html[data-nirmal-layout='oled-focus'] .m3-nav-rail {
-  width: auto;
-  min-height: 44px;
-  height: 44px;
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 4px 12px;
-  border-right: none;
-  border-bottom: 1px solid var(--nrm-border);
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-rail-fab,
-html:not([data-nirmal-layout]) .m3-rail-fab,
-html[data-nirmal-layout='dual-bay'] .m3-rail-fab,
-html[data-nirmal-layout='daylight-atelier'] .m3-rail-fab,
-html[data-nirmal-layout='wide-deck'] .m3-rail-fab,
-html[data-nirmal-layout='oled-focus'] .m3-rail-fab {
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
-  border-radius: 999px;
-  font-size: 0.85rem;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-rail-nav,
-html:not([data-nirmal-layout]) .m3-rail-nav,
-html[data-nirmal-layout='dual-bay'] .m3-rail-nav,
-html[data-nirmal-layout='daylight-atelier'] .m3-rail-nav,
-html[data-nirmal-layout='wide-deck'] .m3-rail-nav,
-html[data-nirmal-layout='oled-focus'] .m3-rail-nav {
-  width: auto;
-  flex: 1 1 auto;
-  flex-direction: row;
-  align-items: center;
-  justify-content: center;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-rail-tablist,
-html:not([data-nirmal-layout]) .m3-rail-tablist,
-html[data-nirmal-layout='dual-bay'] .m3-rail-tablist,
-html[data-nirmal-layout='daylight-atelier'] .m3-rail-tablist,
-html[data-nirmal-layout='wide-deck'] .m3-rail-tablist,
-html[data-nirmal-layout='oled-focus'] .m3-rail-tablist {
-  flex-direction: row;
-  align-items: center;
-  gap: 4px;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-rail-tab,
-html:not([data-nirmal-layout]) .m3-rail-tab,
-html[data-nirmal-layout='dual-bay'] .m3-rail-tab,
-html[data-nirmal-layout='daylight-atelier'] .m3-rail-tab,
-html[data-nirmal-layout='wide-deck'] .m3-rail-tab,
-html[data-nirmal-layout='oled-focus'] .m3-rail-tab {
-  min-height: 32px;
-  height: 32px;
-  flex-direction: row;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 5px 12px;
-  border-radius: 999px;
-  white-space: nowrap;
-  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease, border-color 150ms ease, color 150ms ease;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-rail-tab-active,
-html:not([data-nirmal-layout]) .m3-rail-tab-active,
-html[data-nirmal-layout='dual-bay'] .m3-rail-tab-active,
-html[data-nirmal-layout='daylight-atelier'] .m3-rail-tab-active,
-html[data-nirmal-layout='wide-deck'] .m3-rail-tab-active,
-html[data-nirmal-layout='oled-focus'] .m3-rail-tab-active {
-  border-color: var(--nrm-accent);
-  background: color-mix(in srgb, var(--nrm-accent) 18%, var(--nrm-bg-raised));
-  color: var(--nrm-text-primary);
-  box-shadow: 0 4px 14px -6px color-mix(in srgb, var(--nrm-accent) 70%, transparent);
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-rail-pill-slot,
-html:not([data-nirmal-layout]) .m3-rail-pill-slot,
-html[data-nirmal-layout='dual-bay'] .m3-rail-pill-slot,
-html[data-nirmal-layout='daylight-atelier'] .m3-rail-pill-slot,
-html[data-nirmal-layout='wide-deck'] .m3-rail-pill-slot,
-html[data-nirmal-layout='oled-focus'] .m3-rail-pill-slot {
-  width: auto;
-  height: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-active-pill,
-html:not([data-nirmal-layout]) .m3-active-pill,
-html[data-nirmal-layout='dual-bay'] .m3-active-pill,
-html[data-nirmal-layout='daylight-atelier'] .m3-active-pill,
-html[data-nirmal-layout='wide-deck'] .m3-active-pill,
-html[data-nirmal-layout='oled-focus'] .m3-active-pill {
-  display: none;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-rail-icon,
-html:not([data-nirmal-layout]) .m3-rail-icon,
-html[data-nirmal-layout='dual-bay'] .m3-rail-icon,
-html[data-nirmal-layout='daylight-atelier'] .m3-rail-icon,
-html[data-nirmal-layout='wide-deck'] .m3-rail-icon,
-html[data-nirmal-layout='oled-focus'] .m3-rail-icon {
-  width: 15px;
-  height: 15px;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-rail-label,
-html:not([data-nirmal-layout]) .m3-rail-label,
-html[data-nirmal-layout='dual-bay'] .m3-rail-label,
-html[data-nirmal-layout='daylight-atelier'] .m3-rail-label,
-html[data-nirmal-layout='wide-deck'] .m3-rail-label,
-html[data-nirmal-layout='oled-focus'] .m3-rail-label {
-  max-width: none;
-  font-size: 0.78rem;
-  font-weight: 600;
-}
-
-html[data-nirmal-layout='spatial-glass'] .studio-tab-badge,
-html:not([data-nirmal-layout]) .studio-tab-badge,
-html[data-nirmal-layout='dual-bay'] .studio-tab-badge,
-html[data-nirmal-layout='daylight-atelier'] .studio-tab-badge,
-html[data-nirmal-layout='wide-deck'] .studio-tab-badge,
-html[data-nirmal-layout='oled-focus'] .studio-tab-badge {
-  position: static;
-  margin-left: 2px;
-  min-width: 16px;
-  height: 16px;
-  border-radius: 999px;
-  font-size: 0.68rem;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-rail-footer,
-html:not([data-nirmal-layout]) .m3-rail-footer,
-html[data-nirmal-layout='dual-bay'] .m3-rail-footer,
-html[data-nirmal-layout='daylight-atelier'] .m3-rail-footer,
-html[data-nirmal-layout='wide-deck'] .m3-rail-footer,
-html[data-nirmal-layout='oled-focus'] .m3-rail-footer {
-  padding: 0 4px;
-  gap: 6px;
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
-/* ---- LEFT-RAIL SHELL: 01 obsidian-nle, 04 swiss-hardware, 07 kinetic-3d, 09 batch-filmstrip, 10 optics-hud ---- */
-html[data-nirmal-layout='obsidian-nle'] .m3-workspace-shell,
-html[data-nirmal-layout='swiss-hardware'] .m3-workspace-shell,
-html[data-nirmal-layout='kinetic-3d'] .m3-workspace-shell,
-html[data-nirmal-layout='batch-filmstrip'] .m3-workspace-shell,
-html[data-nirmal-layout='optics-hud'] .m3-workspace-shell {
-  grid-template-columns: 56px minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-}
-
-html[data-nirmal-layout='obsidian-nle'] .m3-nav-rail,
-html[data-nirmal-layout='swiss-hardware'] .m3-nav-rail,
-html[data-nirmal-layout='kinetic-3d'] .m3-nav-rail,
-html[data-nirmal-layout='batch-filmstrip'] .m3-nav-rail,
-html[data-nirmal-layout='optics-hud'] .m3-nav-rail {
-  width: 56px;
-  min-height: 100vh;
-  flex-direction: column;
-  align-items: center;
-  padding: 10px 4px;
-  border-right: 1px solid var(--nrm-border);
-  border-bottom: none;
-}
-
-html[data-nirmal-layout='obsidian-nle'] .m3-rail-label,
-html[data-nirmal-layout='swiss-hardware'] .m3-rail-label,
-html[data-nirmal-layout='kinetic-3d'] .m3-rail-label,
-html[data-nirmal-layout='batch-filmstrip'] .m3-rail-label,
-html[data-nirmal-layout='optics-hud'] .m3-rail-label {
-  max-width: 48px;
-  font-size: 0.68rem;
-}
-
-/* ==========================================================================
-   3. LAYOUT 01 — OBSIDIAN NLE CINEMA
-   Slim 56px left rail, sharp edge-to-edge zero-gap 2-column NLE workstation
-   ========================================================================== */
-html[data-nirmal-layout='obsidian-nle'] {
-  color-scheme: dark;
-  --nrm-bg-app: #0B0D10;
-  --nrm-bg-panel: #12151B;
-  --nrm-bg-raised: #191E26;
-  --nrm-bg-matte: #050709;
-  --nrm-viewer-matte: #050709;
-  --nrm-inspector-bg: #101318;
-  --nrm-control-bg: #161B22;
-  --nrm-control-hover: #1E242E;
-  --nrm-text-primary: #F1F5F9;
-  --nrm-text-muted: #8B95A5;
-  --nrm-border: rgba(255, 255, 255, 0.09);
-  --nrm-border-strong: rgba(255, 255, 255, 0.19);
-  --nrm-control-border: rgba(255, 255, 255, 0.22);
-  --nrm-accent: #F59E0B;
-  --nrm-on-accent: #0B0D10;
-  --nrm-success: #10B981;
-  --nrm-warning: #F59E0B;
-  --nrm-danger: #F43F5E;
-  --nrm-hud-bg: rgba(11, 13, 16, 0.9);
-  --nrm-rail-bg: #0D1015;
-  --nrm-topbar-bg: #10141A;
-  --nrm-radius-sm: 2px;
-  --nrm-radius-md: 4px;
-  --nrm-radius-lg: 6px;
-}
-
-html[data-nirmal-layout='obsidian-nle'] .studio-panel-stack-studio {
-  padding: 0;
-  gap: 0;
-}
-
-html[data-nirmal-layout='obsidian-nle'] .m3-rail-tab {
-  border-radius: 3px;
-}
-
-html[data-nirmal-layout='obsidian-nle'] .m3-rail-tab-active {
-  border-left: 2px solid var(--nrm-accent);
-  border-color: rgba(245, 158, 11, 0.45);
-  background: rgba(245, 158, 11, 0.12);
-}
-
-html[data-nirmal-layout='obsidian-nle'] .pro-aux-panel {
-  display: none;
-}
-
-@media (min-width: 960px) {
-  html[data-nirmal-layout='obsidian-nle'] .pro-studio-workspace {
-    height: calc(100vh - 82px);
-    max-height: calc(100vh - 76px);
-    grid-template-columns: minmax(0, 1fr) 336px;
-    gap: 0;
-    border-radius: 0;
-    border-inline: none;
-    border-top: none;
-  }
-}
-
-/* ==========================================================================
-   4. LAYOUT 02 — SPATIAL GLASS 2027 (DEFAULT)
-   Floating frosted acrylic top capsule nav + floating Monitor & Inspector islands
-   ========================================================================== */
-html[data-nirmal-layout='spatial-glass'],
-html:not([data-nirmal-layout]) {
-  color-scheme: dark;
-  --nrm-bg-app: #080E1E;
-  --nrm-bg-panel: rgba(16, 26, 48, 0.72);
-  --nrm-bg-raised: rgba(27, 42, 74, 0.68);
-  --nrm-bg-matte: #040710;
-  --nrm-viewer-matte: #040710;
-  --nrm-inspector-bg: rgba(15, 24, 46, 0.68);
-  --nrm-control-bg: rgba(22, 35, 64, 0.78);
-  --nrm-control-hover: rgba(36, 56, 98, 0.85);
-  --nrm-text-primary: #F0F6FF;
-  --nrm-text-muted: #93A7C6;
-  --nrm-border: rgba(125, 211, 252, 0.22);
-  --nrm-border-strong: rgba(125, 211, 252, 0.36);
-  --nrm-control-border: rgba(148, 197, 255, 0.30);
-  --nrm-accent: #38BDF8;
-  --nrm-on-accent: #06111E;
-  --nrm-success: #34D399;
-  --nrm-warning: #FBBF24;
-  --nrm-danger: #FB7185;
-  --nrm-hud-bg: rgba(10, 18, 36, 0.84);
-  --nrm-rail-bg: rgba(14, 24, 48, 0.72);
-  --nrm-topbar-bg: rgba(15, 25, 48, 0.74);
-  --nrm-shadow-popover: 0 22px 48px rgba(2, 6, 18, 0.62);
-  --nrm-radius-sm: 8px;
-  --nrm-radius-md: 14px;
-  --nrm-radius-lg: 18px;
-}
-
-html[data-nirmal-layout='spatial-glass'] body,
-html:not([data-nirmal-layout]) body {
-  background:
-    radial-gradient(ellipse 72% 52% at 15% 4%, rgba(56, 189, 248, 0.18), transparent 60%),
-    radial-gradient(ellipse 68% 55% at 88% 96%, rgba(129, 140, 248, 0.20), transparent 62%),
-    radial-gradient(ellipse 50% 40% at 50% 42%, rgba(59, 130, 246, 0.08), transparent 65%),
-    linear-gradient(155deg, #060B18 0%, #0E1730 50%, #070C1A 100%);
-  background-attachment: fixed;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-studio-frame,
-html[data-nirmal-layout='spatial-glass'] .m3-workspace-shell,
-html[data-nirmal-layout='spatial-glass'] .m3-main-canvas,
-html[data-nirmal-layout='spatial-glass'] .studio-tabpanel,
-html:not([data-nirmal-layout]) .m3-studio-frame,
-html:not([data-nirmal-layout]) .m3-workspace-shell,
-html:not([data-nirmal-layout]) .m3-main-canvas,
-html:not([data-nirmal-layout]) .studio-tabpanel {
-  background: transparent;
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-nav-rail,
-html:not([data-nirmal-layout]) .m3-nav-rail {
-  margin: 10px 16px 0;
-  border: 1px solid rgba(125, 211, 252, 0.28);
-  border-radius: 999px;
-  background: rgba(15, 25, 48, 0.72);
-  backdrop-filter: blur(20px) saturate(145%);
-  box-shadow:
-    0 12px 32px -14px rgba(0, 0, 0, 0.72),
-    inset 0 1px 0 rgba(255, 255, 255, 0.16);
-}
-
-html[data-nirmal-layout='spatial-glass'] .m3-top-app-bar,
-html:not([data-nirmal-layout]) .m3-top-app-bar {
-  margin: 8px 16px 0;
-  border: 1px solid rgba(125, 211, 252, 0.22);
-  border-radius: 16px;
-  background: rgba(15, 25, 48, 0.68);
-  backdrop-filter: blur(20px) saturate(145%);
-  box-shadow:
-    0 12px 30px -16px rgba(0, 0, 0, 0.65),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12);
-}
-
-html[data-nirmal-layout='spatial-glass'] .studio-panel-stack-studio,
-html:not([data-nirmal-layout]) .studio-panel-stack-studio {
-  padding: 12px 0 0;
-}
-
-html[data-nirmal-layout='spatial-glass'] .pro-aux-panel,
-html:not([data-nirmal-layout]) .pro-aux-panel {
-  display: none;
-}
-
-html[data-nirmal-layout='spatial-glass'] .pro-studio-workspace,
-html:not([data-nirmal-layout]) .pro-studio-workspace {
-  gap: 14px;
-  padding: 0 14px 14px;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  overflow: visible;
-}
-
-@media (min-width: 960px) {
-  html[data-nirmal-layout='spatial-glass'] .pro-studio-workspace,
-  html:not([data-nirmal-layout]) .pro-studio-workspace {
-    height: calc(100vh - 122px);
-    min-height: 540px;
-    grid-template-columns: minmax(0, 1fr) 356px;
-  }
-}
-
-html[data-nirmal-layout='spatial-glass'] .pro-monitor-pane,
-html[data-nirmal-layout='spatial-glass'] .pro-inspector-pane,
-html:not([data-nirmal-layout]) .pro-monitor-pane,
-html:not([data-nirmal-layout]) .pro-inspector-pane {
-  border: 1px solid rgba(125, 211, 252, 0.26);
-  border-radius: 18px;
-  background: linear-gradient(165deg, rgba(19, 31, 58, 0.78) 0%, rgba(12, 20, 40, 0.74) 100%);
-  backdrop-filter: blur(20px) saturate(145%);
-  box-shadow:
-    0 24px 54px -24px rgba(0, 0, 0, 0.78),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  overflow: hidden;
-}
-
-html[data-nirmal-layout='spatial-glass'] .pro-inspector-pane,
-html:not([data-nirmal-layout]) .pro-inspector-pane {
-  overflow-y: auto;
-}
-
-html[data-nirmal-layout='spatial-glass'] .pro-stage-card,
-html[data-nirmal-layout='spatial-glass'] .pro-profiles-bar,
-html[data-nirmal-layout='spatial-glass'] .pro-output-row,
-html:not([data-nirmal-layout]) .pro-stage-card,
-html:not([data-nirmal-layout]) .pro-profiles-bar,
-html:not([data-nirmal-layout]) .pro-output-row {
-  border-radius: 14px;
-  background: rgba(18, 30, 56, 0.62);
-  border-color: rgba(125, 211, 252, 0.2);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
-}
-
-/* ==========================================================================
-   5. LAYOUT 03 — DUAL-VIEW GRADING BAY
-   Top nav + Dual-Bay ribbon + Full-width Top Monitor + Horizontal 3-Col Strip
-   ========================================================================== */
-html[data-nirmal-layout='dual-bay'] {
-  color-scheme: dark;
-  --nrm-bg-app: #111215;
-  --nrm-bg-panel: #181A1F;
-  --nrm-bg-raised: #21242C;
-  --nrm-bg-matte: #08090C;
-  --nrm-viewer-matte: #08090C;
-  --nrm-inspector-bg: #15171C;
-  --nrm-control-bg: #1E2128;
-  --nrm-control-hover: #282C36;
-  --nrm-text-primary: #F3F4F6;
-  --nrm-text-muted: #9CA3AF;
-  --nrm-border: rgba(255, 255, 255, 0.10);
-  --nrm-border-strong: rgba(16, 185, 129, 0.34);
-  --nrm-control-border: rgba(255, 255, 255, 0.20);
-  --nrm-accent: #10B981;
-  --nrm-on-accent: #041A12;
-  --nrm-success: #10B981;
-  --nrm-warning: #F59E0B;
-  --nrm-danger: #F43F5E;
-  --nrm-hud-bg: rgba(17, 18, 21, 0.92);
-  --nrm-rail-bg: #14161B;
-  --nrm-topbar-bg: #181A1F;
-  --nrm-radius-sm: 4px;
-  --nrm-radius-md: 8px;
-  --nrm-radius-lg: 10px;
-}
-
-html[data-nirmal-layout='dual-bay'] .pro-dual-ribbon {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 8px;
-  padding: 6px 12px;
-  border-bottom: 1px solid rgba(16, 185, 129, 0.28);
-  background: linear-gradient(90deg, rgba(16, 185, 129, 0.12), rgba(244, 63, 94, 0.10));
-  font-size: 0.74rem;
-  font-weight: 600;
-}
-
-.pro-dual-stage {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--nrm-border);
-  background: var(--nrm-bg-raised);
-  color: var(--nrm-text-muted);
-  font-family: var(--nrm-font-mono);
-  font-size: 0.7rem;
-  font-weight: 600;
-}
-
-.pro-dual-stage-active {
-  border-color: #10B981;
-  background: rgba(16, 185, 129, 0.18);
-  color: #34D399;
-}
-
-.pro-dual-arrow {
-  color: #F43F5E;
-  font-weight: 700;
-  opacity: 0.8;
-}
-
-html[data-nirmal-layout='dual-bay'] .pro-aux-panel {
-  display: none;
-}
-
-@media (min-width: 960px) {
-  html[data-nirmal-layout='dual-bay'] .pro-studio-workspace {
-    height: calc(100vh - 116px);
-    min-height: 560px;
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(320px, 1.5fr) minmax(200px, 0.85fr);
-    gap: 10px;
-    background: transparent;
-    border: none;
-  }
-
-  html[data-nirmal-layout='dual-bay'] .pro-monitor-pane {
-    border: 1px solid var(--nrm-border-strong);
-    border-radius: 10px;
-  }
-
-  html[data-nirmal-layout='dual-bay'] .pro-inspector-pane {
+  .pro-frame-viewport,
+  .pro-frame-zoom {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    align-items: start;
+    place-items: center;
+  }
+
+  .pro-frame-zoom {
+    transform-origin: center center;
+  }
+
+  .pro-frame-zoom > div {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .pro-frame-zoom img,
+  .pro-wipe-base,
+  .pro-wipe-overlay img,
+  .pro-side-by-side img,
+  .pro-native-video {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+  }
+
+  .pro-native-video {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    background: var(--nrm-viewer-matte, #04060a);
+  }
+
+  /* Keep Monitor Header crisp on a single row without wrapping zoom pills */
+  .pro-monitor-header {
+    gap: 6px 8px;
+    min-height: 38px;
+    padding: 5px 10px;
+  }
+
+  .pro-monitor-title {
+    min-width: 105px;
+    flex: 1 1 115px;
+  }
+
+  .pro-hud-pill {
+    padding: 2px 6px;
+    font-size: 0.7rem;
+  }
+
+  .pro-segment-btn {
+    padding: 2px 7px;
+    font-size: 0.71rem;
+  }
+
+  /* True Flex Viewport Lock (>= 960px) — replaces brittle calc(100vh - Npx) */
+  @media (min-width: 960px) {
+    .m3-studio-frame,
+    .m3-workspace-shell {
+      height: 100vh;
+      max-height: 100vh;
+      overflow: hidden;
+    }
+
+    .m3-main-canvas {
+      height: 100%;
+      min-height: 0;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .studio-tabpanel {
+      flex: 1 1 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: auto;
+    }
+
+    .studio-tabpanel[hidden] {
+      display: none;
+    }
+
+    .studio-panel-stack.studio-panel-stack-studio {
+      flex: 1 1 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .pro-studio-workspace {
+      flex: 1 1 0;
+      min-height: 0;
+      height: auto;
+      max-height: none;
+      grid-template-columns: minmax(0, 1fr) 336px;
+      transition:
+        grid-template-columns 260ms cubic-bezier(0.22, 1, 0.36, 1),
+        gap 240ms ease,
+        padding 240ms ease,
+        background-color 240ms ease,
+        border-color 240ms ease;
+    }
+
+    .pro-monitor-pane {
+      flex: 1 1 0;
+      height: 100%;
+      min-height: 0;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .pro-inspector-pane,
+    .pro-aux-panel {
+      height: 100%;
+      min-height: 0;
+      overflow-y: auto;
+    }
+  }
+
+  /* Shared Auxiliary Left Panel styling (visible in 04, 09, 10) */
+  .pro-aux-panel {
+    flex-direction: column;
     gap: 10px;
     padding: 10px;
+    min-width: 0;
+    border-right: 1px solid var(--nrm-border);
+    background: var(--nrm-bg-panel);
+    color: var(--nrm-text-primary);
+  }
+
+  .pro-aux-header,
+  .pro-aux-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--nrm-border);
+  }
+
+  .pro-aux-header h3,
+  .pro-aux-head h3,
+  .pro-aux-title {
+    margin: 0;
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--nrm-text-primary);
+  }
+
+  .pro-aux-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--nrm-border-strong);
+    background: color-mix(in srgb, var(--nrm-accent) 16%, var(--nrm-bg-raised));
+    color: var(--nrm-accent);
+    font-family: var(--nrm-font-mono);
+    font-size: 0.68rem;
+    font-weight: 700;
+  }
+
+  .pro-aux-section,
+  .pro-aux-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 9px;
     border: 1px solid var(--nrm-border);
-    border-top: 2px solid var(--nrm-accent);
-    border-radius: 10px;
-    background: var(--nrm-inspector-bg);
+    border-radius: var(--nrm-radius-md);
+    background: var(--nrm-bg-raised);
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease;
   }
 
-  html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-mode-row {
-    grid-column: 1 / -1;
+  .pro-aux-card:hover {
+    border-color: var(--nrm-accent);
+    transform: translateY(-1px);
   }
 
-  html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-profiles-bar {
-    grid-column: 1;
+  .pro-aux-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
   }
 
-  html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-stage-cards {
-    grid-column: 2;
+  .pro-aux-meter-bar {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--nrm-bg-app);
+    border: 1px solid var(--nrm-border);
   }
 
-  html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-output-row {
-    grid-column: 3;
+  .pro-aux-meter-fill {
+    height: 100%;
+    background: var(--nrm-accent);
+    border-radius: 999px;
+    transition: width 220ms ease;
   }
 
-  html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-inspector-footer {
-    grid-column: 1 / -1;
+  /* ==========================================================================
+     2. STRUCTURAL SHELL TRANSFORM: UNIFIED TOP-DOCK vs LEFT-RAIL
+     Top-Dock layouts fuse .m3-nav-rail (32px) + .m3-top-app-bar (32px) = ~64px
+     total cohesive top chrome with zero duplicate brand cluster.
+     ========================================================================== */
+
+  /* ---- TOP-DOCK SHELL: 02 spatial-glass, 03 dual-bay, 05 daylight-atelier, 06 wide-deck, 08 oled-focus ---- */
+  html[data-nirmal-layout='spatial-glass'] .m3-workspace-shell,
+  html:not([data-nirmal-layout]) .m3-workspace-shell,
+  html[data-nirmal-layout='dual-bay'] .m3-workspace-shell,
+  html[data-nirmal-layout='daylight-atelier'] .m3-workspace-shell,
+  html[data-nirmal-layout='wide-deck'] .m3-workspace-shell,
+  html[data-nirmal-layout='oled-focus'] .m3-workspace-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-main-canvas,
+  html:not([data-nirmal-layout]) .m3-main-canvas,
+  html[data-nirmal-layout='dual-bay'] .m3-main-canvas,
+  html[data-nirmal-layout='daylight-atelier'] .m3-main-canvas,
+  html[data-nirmal-layout='wide-deck'] .m3-main-canvas,
+  html[data-nirmal-layout='oled-focus'] .m3-main-canvas {
+    min-height: 0;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-nav-rail,
+  html:not([data-nirmal-layout]) .m3-nav-rail,
+  html[data-nirmal-layout='dual-bay'] .m3-nav-rail,
+  html[data-nirmal-layout='daylight-atelier'] .m3-nav-rail,
+  html[data-nirmal-layout='wide-deck'] .m3-nav-rail,
+  html[data-nirmal-layout='oled-focus'] .m3-nav-rail {
+    width: auto;
+    min-height: 32px;
+    height: 32px;
     flex-direction: row;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
+    padding: 2px 12px;
+    border-right: none;
+    border-bottom: 1px solid color-mix(in srgb, var(--nrm-border) 65%, transparent);
+    z-index: 32;
   }
 
-  html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-inspector-footer .pro-footer-actions {
-    width: auto;
+  /* Hide duplicate brand cluster in .m3-top-app-bar on top-dock layouts */
+  html[data-nirmal-layout='spatial-glass'] .m3-top-app-bar .nle-brand-cluster,
+  html:not([data-nirmal-layout]) .m3-top-app-bar .nle-brand-cluster,
+  html[data-nirmal-layout='dual-bay'] .m3-top-app-bar .nle-brand-cluster,
+  html[data-nirmal-layout='daylight-atelier'] .m3-top-app-bar .nle-brand-cluster,
+  html[data-nirmal-layout='wide-deck'] .m3-top-app-bar .nle-brand-cluster,
+  html[data-nirmal-layout='oled-focus'] .m3-top-app-bar .nle-brand-cluster {
+    display: none;
+  }
+
+  /* Slim unified command strip directly below top-dock nav (~64px combined chrome) */
+  html[data-nirmal-layout='spatial-glass'] .m3-top-app-bar,
+  html:not([data-nirmal-layout]) .m3-top-app-bar,
+  html[data-nirmal-layout='dual-bay'] .m3-top-app-bar,
+  html[data-nirmal-layout='daylight-atelier'] .m3-top-app-bar,
+  html[data-nirmal-layout='wide-deck'] .m3-top-app-bar,
+  html[data-nirmal-layout='oled-focus'] .m3-top-app-bar {
+    min-height: 32px;
+    height: 32px;
+    padding: 0 12px;
+    gap: 8px;
+    overflow: visible;
+    z-index: 31;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-top-app-bar .nle-command-controls,
+  html:not([data-nirmal-layout]) .m3-top-app-bar .nle-command-controls,
+  html[data-nirmal-layout='dual-bay'] .m3-top-app-bar .nle-command-controls,
+  html[data-nirmal-layout='daylight-atelier'] .m3-top-app-bar .nle-command-controls,
+  html[data-nirmal-layout='wide-deck'] .m3-top-app-bar .nle-command-controls,
+  html[data-nirmal-layout='oled-focus'] .m3-top-app-bar .nle-command-controls {
+    width: 100%;
     justify-content: flex-end;
-  }
-}
-
-/* ==========================================================================
-   6. LAYOUT 04 — SWISS PRECISION HARDWARE (BRAUN RACK)
-   Left rail + TRUE 3-COLUMN rack (215px aux + monitor + 320px inspector)
-   ========================================================================== */
-html[data-nirmal-layout='swiss-hardware'] {
-  color-scheme: dark;
-  --nrm-bg-app: #141413;
-  --nrm-bg-panel: #1C1C1A;
-  --nrm-bg-raised: #262623;
-  --nrm-bg-matte: #0A0A09;
-  --nrm-viewer-matte: #0A0A09;
-  --nrm-inspector-bg: #181816;
-  --nrm-control-bg: #22221F;
-  --nrm-control-hover: #2E2E2A;
-  --nrm-text-primary: #F4F3EE;
-  --nrm-text-muted: #9C9B94;
-  --nrm-border: rgba(244, 243, 238, 0.14);
-  --nrm-border-strong: rgba(244, 243, 238, 0.30);
-  --nrm-control-border: rgba(244, 243, 238, 0.34);
-  --nrm-accent: #FF5500;
-  --nrm-on-accent: #FFFFFF;
-  --nrm-success: #22C55E;
-  --nrm-warning: #EAB308;
-  --nrm-danger: #EF4444;
-  --nrm-hud-bg: rgba(20, 20, 19, 0.94);
-  --nrm-rail-bg: #181816;
-  --nrm-topbar-bg: #1C1C1A;
-  --nrm-radius-xs: 2px;
-  --nrm-radius-sm: 3px;
-  --nrm-radius-md: 4px;
-  --nrm-radius-lg: 4px;
-}
-
-html[data-nirmal-layout='swiss-hardware'] .m3-rail-tab {
-  border-radius: 4px;
-}
-
-html[data-nirmal-layout='swiss-hardware'] .m3-rail-tab-active {
-  background: var(--nrm-accent);
-  border-color: var(--nrm-accent);
-  color: #FFFFFF;
-}
-
-html[data-nirmal-layout='swiss-hardware'] .pro-aux-panel {
-  display: flex;
-  background-image: radial-gradient(rgba(244, 243, 238, 0.08) 1px, transparent 1px);
-  background-size: 10px 10px;
-  border: 1px solid var(--nrm-border-strong);
-  border-radius: 4px;
-}
-
-@media (min-width: 960px) {
-  html[data-nirmal-layout='swiss-hardware'] .pro-studio-workspace {
-    grid-template-columns: 215px minmax(0, 1fr) 320px;
     gap: 6px;
-    border: none;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-top-app-bar :is(.nle-fx-toggle, .nrm-gpu-trigger, .nrm-model-trigger, .nrm-terminal-toggle, .nrm-style-topbar-btn),
+  html:not([data-nirmal-layout]) .m3-top-app-bar :is(.nle-fx-toggle, .nrm-gpu-trigger, .nrm-model-trigger, .nrm-terminal-toggle, .nrm-style-topbar-btn),
+  html[data-nirmal-layout='dual-bay'] .m3-top-app-bar :is(.nle-fx-toggle, .nrm-gpu-trigger, .nrm-model-trigger, .nrm-terminal-toggle, .nrm-style-topbar-btn),
+  html[data-nirmal-layout='daylight-atelier'] .m3-top-app-bar :is(.nle-fx-toggle, .nrm-gpu-trigger, .nrm-model-trigger, .nrm-terminal-toggle, .nrm-style-topbar-btn),
+  html[data-nirmal-layout='wide-deck'] .m3-top-app-bar :is(.nle-fx-toggle, .nrm-gpu-trigger, .nrm-model-trigger, .nrm-terminal-toggle, .nrm-style-topbar-btn),
+  html[data-nirmal-layout='oled-focus'] .m3-top-app-bar :is(.nle-fx-toggle, .nrm-gpu-trigger, .nrm-model-trigger, .nrm-terminal-toggle, .nrm-style-topbar-btn) {
+    min-height: 26px;
+    height: 26px;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-rail-fab,
+  html:not([data-nirmal-layout]) .m3-rail-fab,
+  html[data-nirmal-layout='dual-bay'] .m3-rail-fab,
+  html[data-nirmal-layout='daylight-atelier'] .m3-rail-fab,
+  html[data-nirmal-layout='wide-deck'] .m3-rail-fab,
+  html[data-nirmal-layout='oled-focus'] .m3-rail-fab {
+    width: 24px;
+    height: 24px;
+    min-height: 24px;
+    flex: 0 0 24px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-rail-nav,
+  html:not([data-nirmal-layout]) .m3-rail-nav,
+  html[data-nirmal-layout='dual-bay'] .m3-rail-nav,
+  html[data-nirmal-layout='daylight-atelier'] .m3-rail-nav,
+  html[data-nirmal-layout='wide-deck'] .m3-rail-nav,
+  html[data-nirmal-layout='oled-focus'] .m3-rail-nav {
+    width: auto;
+    flex: 1 1 auto;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-rail-tablist,
+  html:not([data-nirmal-layout]) .m3-rail-tablist,
+  html[data-nirmal-layout='dual-bay'] .m3-rail-tablist,
+  html[data-nirmal-layout='daylight-atelier'] .m3-rail-tablist,
+  html[data-nirmal-layout='wide-deck'] .m3-rail-tablist,
+  html[data-nirmal-layout='oled-focus'] .m3-rail-tablist {
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-rail-tab,
+  html:not([data-nirmal-layout]) .m3-rail-tab,
+  html[data-nirmal-layout='dual-bay'] .m3-rail-tab,
+  html[data-nirmal-layout='daylight-atelier'] .m3-rail-tab,
+  html[data-nirmal-layout='wide-deck'] .m3-rail-tab,
+  html[data-nirmal-layout='oled-focus'] .m3-rail-tab {
+    position: relative;
+    min-height: 26px;
+    height: 26px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border-color: transparent;
+    background: transparent;
+    white-space: nowrap;
+    transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-rail-tab-active,
+  html:not([data-nirmal-layout]) .m3-rail-tab-active,
+  html[data-nirmal-layout='dual-bay'] .m3-rail-tab-active,
+  html[data-nirmal-layout='daylight-atelier'] .m3-rail-tab-active,
+  html[data-nirmal-layout='wide-deck'] .m3-rail-tab-active,
+  html[data-nirmal-layout='oled-focus'] .m3-rail-tab-active {
+    border-color: transparent;
+    background: transparent;
+    color: var(--nrm-text-primary);
+  }
+
+  /* Position static on pill slot lets Framer Motion layoutId="m3-active-pill" span & glide across entire tab */
+  html[data-nirmal-layout='spatial-glass'] .m3-rail-pill-slot,
+  html:not([data-nirmal-layout]) .m3-rail-pill-slot,
+  html[data-nirmal-layout='dual-bay'] .m3-rail-pill-slot,
+  html[data-nirmal-layout='daylight-atelier'] .m3-rail-pill-slot,
+  html[data-nirmal-layout='wide-deck'] .m3-rail-pill-slot,
+  html[data-nirmal-layout='oled-focus'] .m3-rail-pill-slot {
+    position: static;
+    width: auto;
+    height: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-active-pill,
+  html:not([data-nirmal-layout]) .m3-active-pill,
+  html[data-nirmal-layout='dual-bay'] .m3-active-pill,
+  html[data-nirmal-layout='daylight-atelier'] .m3-active-pill,
+  html[data-nirmal-layout='wide-deck'] .m3-active-pill,
+  html[data-nirmal-layout='oled-focus'] .m3-active-pill {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    border: 1px solid var(--nrm-accent);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--nrm-accent) 18%, var(--nrm-bg-raised));
+    box-shadow: 0 4px 14px -6px color-mix(in srgb, var(--nrm-accent) 68%, transparent);
+    pointer-events: none;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-rail-icon,
+  html:not([data-nirmal-layout]) .m3-rail-icon,
+  html[data-nirmal-layout='dual-bay'] .m3-rail-icon,
+  html[data-nirmal-layout='daylight-atelier'] .m3-rail-icon,
+  html[data-nirmal-layout='wide-deck'] .m3-rail-icon,
+  html[data-nirmal-layout='oled-focus'] .m3-rail-icon {
+    position: relative;
+    z-index: 1;
+    width: 14px;
+    height: 14px;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-rail-label,
+  html:not([data-nirmal-layout]) .m3-rail-label,
+  html[data-nirmal-layout='dual-bay'] .m3-rail-label,
+  html[data-nirmal-layout='daylight-atelier'] .m3-rail-label,
+  html[data-nirmal-layout='wide-deck'] .m3-rail-label,
+  html[data-nirmal-layout='oled-focus'] .m3-rail-label {
+    position: relative;
+    z-index: 1;
+    max-width: none;
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .studio-tab-badge,
+  html:not([data-nirmal-layout]) .studio-tab-badge,
+  html[data-nirmal-layout='dual-bay'] .studio-tab-badge,
+  html[data-nirmal-layout='daylight-atelier'] .studio-tab-badge,
+  html[data-nirmal-layout='wide-deck'] .studio-tab-badge,
+  html[data-nirmal-layout='oled-focus'] .studio-tab-badge {
+    position: relative;
+    top: auto;
+    right: auto;
+    z-index: 1;
+    margin-left: 2px;
+    min-width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    font-size: 0.66rem;
+  }
+
+  /* Reserve space on the left of .m3-rail-footer for the docked Display pill so tabs never collide */
+  html[data-nirmal-layout='spatial-glass'] .m3-rail-footer,
+  html:not([data-nirmal-layout]) .m3-rail-footer,
+  html[data-nirmal-layout='dual-bay'] .m3-rail-footer,
+  html[data-nirmal-layout='daylight-atelier'] .m3-rail-footer,
+  html[data-nirmal-layout='wide-deck'] .m3-rail-footer,
+  html[data-nirmal-layout='oled-focus'] .m3-rail-footer {
+    padding: 0 4px 0 88px;
+    gap: 6px;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  /* Relocate floating Display button cleanly into the reserved slot on top-dock layouts */
+  html[data-nirmal-layout='spatial-glass'] .nirmal-prefs-root,
+  html:not([data-nirmal-layout]) .nirmal-prefs-root,
+  html[data-nirmal-layout='dual-bay'] .nirmal-prefs-root,
+  html[data-nirmal-layout='daylight-atelier'] .nirmal-prefs-root,
+  html[data-nirmal-layout='wide-deck'] .nirmal-prefs-root,
+  html[data-nirmal-layout='oled-focus'] .nirmal-prefs-root {
+    position: fixed;
+    top: 4px;
+    right: 78px;
+    left: auto;
+    bottom: auto;
+    z-index: 40;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .nirmal-prefs-root,
+  html:not([data-nirmal-layout]) .nirmal-prefs-root,
+  html[data-nirmal-layout='oled-focus'] .nirmal-prefs-root {
+    top: 10px;
+    right: 88px;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .nirmal-prefs-trigger,
+  html:not([data-nirmal-layout]) .nirmal-prefs-trigger,
+  html[data-nirmal-layout='dual-bay'] .nirmal-prefs-trigger,
+  html[data-nirmal-layout='daylight-atelier'] .nirmal-prefs-trigger,
+  html[data-nirmal-layout='wide-deck'] .nirmal-prefs-trigger,
+  html[data-nirmal-layout='oled-focus'] .nirmal-prefs-trigger {
+    width: auto;
+    min-height: 24px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid var(--nrm-border);
+    background: color-mix(in srgb, var(--nrm-bg-raised) 82%, transparent);
+    color: var(--nrm-text-primary);
+    display: inline-flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.72rem;
+  }
+
+  /* ---- LEFT-RAIL SHELL: 01 obsidian-nle, 04 swiss-hardware, 07 kinetic-3d, 09 batch-filmstrip, 10 optics-hud ---- */
+  html[data-nirmal-layout='obsidian-nle'] .m3-workspace-shell,
+  html[data-nirmal-layout='swiss-hardware'] .m3-workspace-shell,
+  html[data-nirmal-layout='kinetic-3d'] .m3-workspace-shell,
+  html[data-nirmal-layout='batch-filmstrip'] .m3-workspace-shell,
+  html[data-nirmal-layout='optics-hud'] .m3-workspace-shell {
+    grid-template-columns: 56px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  html[data-nirmal-layout='obsidian-nle'] .m3-nav-rail,
+  html[data-nirmal-layout='swiss-hardware'] .m3-nav-rail,
+  html[data-nirmal-layout='kinetic-3d'] .m3-nav-rail,
+  html[data-nirmal-layout='batch-filmstrip'] .m3-nav-rail,
+  html[data-nirmal-layout='optics-hud'] .m3-nav-rail {
+    width: 56px;
+    min-height: 0;
+    height: 100%;
+    flex-direction: column;
+    align-items: center;
+    padding: 10px 4px;
+    border-right: 1px solid var(--nrm-border);
+    border-bottom: none;
+  }
+
+  html[data-nirmal-layout='obsidian-nle'] .m3-rail-nav,
+  html[data-nirmal-layout='swiss-hardware'] .m3-rail-nav,
+  html[data-nirmal-layout='kinetic-3d'] .m3-rail-nav,
+  html[data-nirmal-layout='batch-filmstrip'] .m3-rail-nav,
+  html[data-nirmal-layout='optics-hud'] .m3-rail-nav {
+    padding-bottom: 52px;
+  }
+
+  html[data-nirmal-layout='obsidian-nle'] .m3-rail-label,
+  html[data-nirmal-layout='swiss-hardware'] .m3-rail-label,
+  html[data-nirmal-layout='kinetic-3d'] .m3-rail-label,
+  html[data-nirmal-layout='batch-filmstrip'] .m3-rail-label,
+  html[data-nirmal-layout='optics-hud'] .m3-rail-label {
+    max-width: 48px;
+    font-size: 0.68rem;
+  }
+
+  html[data-nirmal-layout='obsidian-nle'] .nirmal-prefs-root,
+  html[data-nirmal-layout='swiss-hardware'] .nirmal-prefs-root,
+  html[data-nirmal-layout='kinetic-3d'] .nirmal-prefs-root,
+  html[data-nirmal-layout='batch-filmstrip'] .nirmal-prefs-root,
+  html[data-nirmal-layout='optics-hud'] .nirmal-prefs-root {
+    left: 4px;
+    bottom: 44px;
+  }
+
+  html[data-nirmal-layout='obsidian-nle'] .nirmal-prefs-trigger,
+  html[data-nirmal-layout='swiss-hardware'] .nirmal-prefs-trigger,
+  html[data-nirmal-layout='kinetic-3d'] .nirmal-prefs-trigger,
+  html[data-nirmal-layout='batch-filmstrip'] .nirmal-prefs-trigger,
+  html[data-nirmal-layout='optics-hud'] .nirmal-prefs-trigger {
+    width: 48px;
+    min-height: 40px;
+  }
+
+  /* ==========================================================================
+     3. LAYOUT 01 — OBSIDIAN NLE CINEMA
+     ========================================================================== */
+  html[data-nirmal-layout='obsidian-nle'] .studio-panel-stack-studio {
+    padding: 0;
+    gap: 0;
+  }
+
+  html[data-nirmal-layout='obsidian-nle'] .m3-rail-tab {
+    border-radius: 3px;
+  }
+
+  html[data-nirmal-layout='obsidian-nle'] .m3-rail-tab-active {
+    border-left: 2px solid var(--nrm-accent);
+    border-color: color-mix(in srgb, var(--nrm-accent) 45%, transparent);
+    background: color-mix(in srgb, var(--nrm-accent) 12%, transparent);
+  }
+
+  html[data-nirmal-layout='obsidian-nle'] .pro-aux-panel {
+    display: none;
+  }
+
+  @media (min-width: 960px) {
+    html[data-nirmal-layout='obsidian-nle'] .pro-studio-workspace {
+      grid-template-columns: minmax(0, 1fr) 336px;
+      gap: 0;
+      border-radius: 0;
+      border-inline: none;
+      border-top: none;
+    }
+  }
+
+  /* ==========================================================================
+     4. LAYOUT 02 — SPATIAL GLASS 2027 (DEFAULT)
+     Floating refractive acrylic fused top capsule + floating workspace islands
+     ========================================================================== */
+  html[data-nirmal-layout='spatial-glass']:not([data-nirmal-theme='paper']):not([data-nirmal-theme='high-contrast']) body,
+  html:not([data-nirmal-layout]):not([data-nirmal-theme='paper']):not([data-nirmal-theme='high-contrast']) body {
+    background:
+      radial-gradient(ellipse 72% 52% at 15% 4%, color-mix(in srgb, var(--nrm-accent) 18%, transparent), transparent 60%),
+      radial-gradient(ellipse 68% 55% at 88% 96%, rgba(129, 140, 248, 0.20), transparent 62%),
+      radial-gradient(ellipse 50% 40% at 50% 42%, rgba(59, 130, 246, 0.08), transparent 65%),
+      linear-gradient(155deg, #060B18 0%, #0E1730 50%, #070C1A 100%);
+    background-attachment: fixed;
+  }
+
+  html[data-nirmal-layout='spatial-glass']:not([data-nirmal-theme='paper']):not([data-nirmal-theme='high-contrast']) .m3-studio-frame,
+  html[data-nirmal-layout='spatial-glass']:not([data-nirmal-theme='paper']):not([data-nirmal-theme='high-contrast']) .m3-workspace-shell,
+  html[data-nirmal-layout='spatial-glass']:not([data-nirmal-theme='paper']):not([data-nirmal-theme='high-contrast']) .m3-main-canvas,
+  html[data-nirmal-layout='spatial-glass']:not([data-nirmal-theme='paper']):not([data-nirmal-theme='high-contrast']) .studio-tabpanel,
+  html:not([data-nirmal-layout]):not([data-nirmal-theme='paper']):not([data-nirmal-theme='high-contrast']) .m3-studio-frame,
+  html:not([data-nirmal-layout]):not([data-nirmal-theme='paper']):not([data-nirmal-theme='high-contrast']) .m3-workspace-shell,
+  html:not([data-nirmal-layout]):not([data-nirmal-theme='paper']):not([data-nirmal-theme='high-contrast']) .m3-main-canvas,
+  html:not([data-nirmal-layout]):not([data-nirmal-theme='paper']):not([data-nirmal-theme='high-contrast']) .studio-tabpanel {
     background: transparent;
   }
 
-  html[data-nirmal-layout='swiss-hardware'] .pro-monitor-pane,
-  html[data-nirmal-layout='swiss-hardware'] .pro-inspector-pane {
+  html[data-nirmal-layout='spatial-glass'] .m3-nav-rail,
+  html:not([data-nirmal-layout]) .m3-nav-rail {
+    margin: 6px 14px 0;
+    border: 1px solid var(--nrm-border);
+    border-bottom: 1px solid color-mix(in srgb, var(--nrm-border) 55%, transparent);
+    border-radius: 14px 14px 0 0;
+    background: color-mix(in srgb, var(--nrm-rail-bg) 88%, transparent);
+    backdrop-filter: blur(20px) saturate(145%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .m3-top-app-bar,
+  html:not([data-nirmal-layout]) .m3-top-app-bar {
+    margin: 0 14px;
+    border: 1px solid var(--nrm-border);
+    border-top: none;
+    border-radius: 0 0 14px 14px;
+    background: color-mix(in srgb, var(--nrm-topbar-bg) 84%, transparent);
+    backdrop-filter: blur(20px) saturate(145%);
+    box-shadow: 0 12px 28px -18px rgba(0, 0, 0, 0.65);
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .studio-panel-stack-studio,
+  html:not([data-nirmal-layout]) .studio-panel-stack-studio {
+    padding: 10px 0 0;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .pro-aux-panel,
+  html:not([data-nirmal-layout]) .pro-aux-panel {
+    display: none;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .pro-studio-workspace,
+  html:not([data-nirmal-layout]) .pro-studio-workspace {
+    gap: 12px;
+    padding: 0 14px 12px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    overflow: visible;
+  }
+
+  @media (min-width: 960px) {
+    html[data-nirmal-layout='spatial-glass'] .pro-studio-workspace,
+    html:not([data-nirmal-layout]) .pro-studio-workspace {
+      grid-template-columns: minmax(0, 1fr) 352px;
+    }
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .pro-monitor-pane,
+  html[data-nirmal-layout='spatial-glass'] .pro-inspector-pane,
+  html:not([data-nirmal-layout]) .pro-monitor-pane,
+  html:not([data-nirmal-layout]) .pro-inspector-pane {
+    border: 1px solid var(--nrm-border);
+    border-radius: 16px;
+    background: color-mix(in srgb, var(--nrm-bg-panel) 88%, transparent);
+    backdrop-filter: blur(20px) saturate(145%);
+    box-shadow:
+      0 20px 48px -24px rgba(0, 0, 0, 0.68),
+      inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    overflow: hidden;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .pro-inspector-pane,
+  html:not([data-nirmal-layout]) .pro-inspector-pane {
+    overflow-y: auto;
+  }
+
+  html[data-nirmal-layout='spatial-glass'] .pro-stage-card,
+  html[data-nirmal-layout='spatial-glass'] .pro-profiles-bar,
+  html[data-nirmal-layout='spatial-glass'] .pro-output-row,
+  html:not([data-nirmal-layout]) .pro-stage-card,
+  html:not([data-nirmal-layout]) .pro-profiles-bar,
+  html:not([data-nirmal-layout]) .pro-output-row {
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--nrm-bg-raised) 65%, var(--nrm-bg-panel));
+    border-color: var(--nrm-border);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+
+  /* ==========================================================================
+     5. LAYOUT 03 — DUAL-VIEW GRADING BAY
+     ========================================================================== */
+  html[data-nirmal-layout='dual-bay'] .pro-dual-ribbon {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 8px;
+    padding: 5px 12px;
+    border-bottom: 1px solid color-mix(in srgb, var(--nrm-accent) 28%, var(--nrm-border));
+    background: linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--nrm-accent) 12%, var(--nrm-bg-panel)),
+      color-mix(in srgb, var(--nrm-danger) 10%, var(--nrm-bg-panel))
+    );
+    font-size: 0.74rem;
+    font-weight: 600;
+  }
+
+  .pro-dual-stage {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--nrm-border);
+    background: var(--nrm-bg-raised);
+    color: var(--nrm-text-muted);
+    font-family: var(--nrm-font-mono);
+    font-size: 0.7rem;
+    font-weight: 600;
+  }
+
+  .pro-dual-stage-active {
+    border-color: var(--nrm-accent);
+    background: color-mix(in srgb, var(--nrm-accent) 18%, var(--nrm-bg-raised));
+    color: var(--nrm-accent);
+  }
+
+  .pro-dual-arrow {
+    color: var(--nrm-danger);
+    font-weight: 700;
+    opacity: 0.8;
+  }
+
+  html[data-nirmal-layout='dual-bay'] .pro-aux-panel {
+    display: none;
+  }
+
+  @media (min-width: 960px) {
+    html[data-nirmal-layout='dual-bay'] .pro-studio-workspace {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(220px, 1.55fr) minmax(180px, 0.85fr);
+      gap: 10px;
+      background: transparent;
+      border: none;
+    }
+
+    html[data-nirmal-layout='dual-bay'] .pro-monitor-pane {
+      border: 1px solid var(--nrm-border-strong);
+      border-radius: 10px;
+    }
+
+    html[data-nirmal-layout='dual-bay'] .pro-inspector-pane {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      align-items: start;
+      gap: 10px;
+      padding: 10px;
+      border: 1px solid var(--nrm-border);
+      border-top: 2px solid var(--nrm-accent);
+      border-radius: 10px;
+      background: var(--nrm-inspector-bg);
+    }
+
+    html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-mode-row {
+      grid-column: 1 / -1;
+    }
+
+    html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-profiles-bar {
+      grid-column: 1;
+    }
+
+    html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-stage-cards {
+      grid-column: 2;
+    }
+
+    html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-output-row {
+      grid-column: 3;
+    }
+
+    html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-inspector-footer {
+      grid-column: 1 / -1;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    html[data-nirmal-layout='dual-bay'] .pro-inspector-pane > .pro-inspector-footer .pro-footer-actions {
+      width: auto;
+      justify-content: flex-end;
+    }
+  }
+
+  /* ==========================================================================
+     6. LAYOUT 04 — SWISS PRECISION HARDWARE (BRAUN RACK)
+     ========================================================================== */
+  html[data-nirmal-layout='swiss-hardware'] .m3-rail-tab {
+    border-radius: 4px;
+  }
+
+  html[data-nirmal-layout='swiss-hardware'] .m3-rail-tab-active {
+    background: var(--nrm-accent);
+    border-color: var(--nrm-accent);
+    color: var(--nrm-on-accent);
+  }
+
+  html[data-nirmal-layout='swiss-hardware'] .pro-aux-panel {
+    display: flex;
+    background-image: radial-gradient(color-mix(in srgb, var(--nrm-text-primary) 10%, transparent) 1px, transparent 1px);
+    background-size: 10px 10px;
     border: 1px solid var(--nrm-border-strong);
     border-radius: 4px;
   }
-}
 
-html[data-nirmal-layout='swiss-hardware'] .pro-btn-primary,
-html[data-nirmal-layout='swiss-hardware'] .pro-start-btn,
-html[data-nirmal-layout='swiss-hardware'] .pro-instant-cta {
-  border-radius: 4px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  font-size: 0.74rem;
-}
+  @media (min-width: 1180px) {
+    html[data-nirmal-layout='swiss-hardware'] .pro-studio-workspace {
+      grid-template-columns: 215px minmax(0, 1fr) 320px;
+      gap: 6px;
+      border: none;
+      background: transparent;
+    }
+  }
 
-/* ==========================================================================
-   7. LAYOUT 05 — DAYLIGHT CERAMIC ATELIER
-   Apple-Pro light aluminum top nav + white floating cards + pitch-black monitor
-   ========================================================================== */
-html[data-nirmal-layout='daylight-atelier'] {
-  color-scheme: light;
-  --nrm-bg-app: #ECEEF2;
-  --nrm-bg-panel: #FFFFFF;
-  --nrm-bg-raised: #F4F6F9;
-  --nrm-bg-matte: #09090B;
-  --nrm-viewer-matte: #09090B;
-  --nrm-viewer-text: #F8FAFC;
-  --nrm-viewer-muted: #94A3B8;
-  --nrm-inspector-bg: #FFFFFF;
-  --nrm-control-bg: #F8FAFC;
-  --nrm-control-hover: #E8EDF4;
-  --nrm-text-primary: #0F172A;
-  --nrm-text-muted: #475569;
-  --nrm-border: rgba(15, 23, 42, 0.12);
-  --nrm-border-strong: rgba(15, 23, 42, 0.22);
-  --nrm-control-border: rgba(15, 23, 42, 0.24);
-  --nrm-accent: #2563EB;
-  --nrm-on-accent: #FFFFFF;
-  --nrm-success: #059669;
-  --nrm-warning: #B45309;
-  --nrm-danger: #DC2626;
-  --nrm-hud-bg: rgba(255, 255, 255, 0.94);
-  --nrm-rail-bg: linear-gradient(180deg, #F8F9FB 0%, #E7EBF0 100%);
-  --nrm-topbar-bg: rgba(255, 255, 255, 0.92);
-  --nrm-shadow-popover: 0 12px 30px rgba(15, 23, 42, 0.12);
-  --nrm-radius-sm: 8px;
-  --nrm-radius-md: 12px;
-  --nrm-radius-lg: 14px;
-}
+  @media (min-width: 960px) {
+    html[data-nirmal-layout='swiss-hardware'] .pro-studio-workspace {
+      gap: 6px;
+      border: none;
+      background: transparent;
+    }
 
-html[data-nirmal-layout='daylight-atelier'] .m3-nav-rail {
-  background: linear-gradient(180deg, #FAFBFD 0%, #E6E9EF 100%);
-  border-bottom: 1px solid rgba(15, 23, 42, 0.14);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.85) inset;
-}
+    html[data-nirmal-layout='swiss-hardware'] .pro-monitor-pane,
+    html[data-nirmal-layout='swiss-hardware'] .pro-inspector-pane {
+      border: 1px solid var(--nrm-border-strong);
+      border-radius: 4px;
+    }
+  }
 
-html[data-nirmal-layout='daylight-atelier'] .m3-rail-tab-active {
-  background: #2563EB;
-  border-color: #2563EB;
-  color: #FFFFFF;
-}
+  html[data-nirmal-layout='swiss-hardware'] .pro-btn-primary,
+  html[data-nirmal-layout='swiss-hardware'] .pro-start-btn,
+  html[data-nirmal-layout='swiss-hardware'] .pro-instant-cta {
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    font-size: 0.74rem;
+  }
 
-html[data-nirmal-layout='daylight-atelier'] .m3-top-app-bar {
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: blur(12px);
-  border-bottom: 1px solid rgba(15, 23, 42, 0.10);
-}
+  /* ==========================================================================
+     7. LAYOUT 05 — DAYLIGHT CERAMIC ATELIER
+     ========================================================================== */
+  html[data-nirmal-layout='daylight-atelier'] .m3-nav-rail {
+    background: var(--nrm-rail-bg);
+    border-bottom: 1px solid var(--nrm-border);
+  }
 
-html[data-nirmal-layout='daylight-atelier'] .pro-aux-panel {
-  display: none;
-}
+  html[data-nirmal-layout='daylight-atelier'] .m3-active-pill {
+    background: var(--nrm-accent);
+    border-color: var(--nrm-accent);
+    box-shadow: 0 3px 10px -4px color-mix(in srgb, var(--nrm-accent) 60%, transparent);
+  }
 
-html[data-nirmal-layout='daylight-atelier'] .pro-studio-workspace {
-  gap: 12px;
-  padding: 0 12px 12px;
-  border: none;
-  background: transparent;
-}
+  html[data-nirmal-layout='daylight-atelier'] .m3-rail-tab-active {
+    color: var(--nrm-on-accent);
+  }
 
-html[data-nirmal-layout='daylight-atelier'] .pro-monitor-pane,
-html[data-nirmal-layout='daylight-atelier'] .pro-inspector-pane {
-  border: 1px solid rgba(15, 23, 42, 0.10);
-  border-radius: 14px;
-  background: #FFFFFF;
-  box-shadow: 0 10px 28px -14px rgba(15, 23, 42, 0.16), 0 1px 2px rgba(15, 23, 42, 0.06);
-}
+  html[data-nirmal-layout='daylight-atelier'] .m3-top-app-bar {
+    background: color-mix(in srgb, var(--nrm-topbar-bg) 92%, transparent);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--nrm-border);
+  }
 
-/* Isolated pitch-black cinema reference screen inside light ceramic frame */
-html[data-nirmal-layout='daylight-atelier'] .pro-monitor-stage {
-  background: #09090B;
-  color: #F8FAFC;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-}
+  html[data-nirmal-layout='daylight-atelier'] .pro-aux-panel {
+    display: none;
+  }
 
-html[data-nirmal-layout='daylight-atelier'] .pro-drop-canvas {
-  background: #09090B;
-  color: #F8FAFC;
-  border-color: rgba(255, 255, 255, 0.22);
-  border-radius: 10px;
-  margin: 10px;
-}
-
-html[data-nirmal-layout='daylight-atelier'] .pro-drop-canvas h2,
-html[data-nirmal-layout='daylight-atelier'] .pro-drop-canvas p {
-  color: #E2E8F0;
-}
-
-/* ==========================================================================
-   8. LAYOUT 06 — WIDE CINEMA + LOWER DECK
-   Top nav + Full-Width Top Cinema Monitor (62%) + TRUE 3-COL Lower Console
-   ========================================================================== */
-html[data-nirmal-layout='wide-deck'] {
-  color-scheme: dark;
-  --nrm-bg-app: #0D1015;
-  --nrm-bg-panel: #141922;
-  --nrm-bg-raised: #1C2330;
-  --nrm-bg-matte: #06080C;
-  --nrm-viewer-matte: #06080C;
-  --nrm-inspector-bg: #121720;
-  --nrm-control-bg: #1A212E;
-  --nrm-control-hover: #232D3F;
-  --nrm-text-primary: #ECFEFF;
-  --nrm-text-muted: #8899AA;
-  --nrm-border: rgba(255, 255, 255, 0.10);
-  --nrm-border-strong: rgba(20, 184, 166, 0.36);
-  --nrm-control-border: rgba(20, 184, 166, 0.28);
-  --nrm-accent: #14B8A6;
-  --nrm-on-accent: #041A18;
-  --nrm-success: #10B981;
-  --nrm-warning: #F59E0B;
-  --nrm-danger: #F43F5E;
-  --nrm-hud-bg: rgba(13, 16, 21, 0.90);
-  --nrm-rail-bg: #10151D;
-  --nrm-topbar-bg: #141922;
-  --nrm-radius-sm: 6px;
-  --nrm-radius-md: 10px;
-  --nrm-radius-lg: 12px;
-}
-
-html[data-nirmal-layout='wide-deck'] .pro-aux-panel {
-  display: none;
-}
-
-@media (min-width: 960px) {
-  html[data-nirmal-layout='wide-deck'] .pro-studio-workspace {
-    height: calc(100vh - 116px);
-    min-height: 560px;
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(320px, 1.45fr) minmax(220px, 0.85fr);
-    gap: 10px;
+  html[data-nirmal-layout='daylight-atelier'] .pro-studio-workspace {
+    gap: 12px;
+    padding: 0 12px 12px;
     border: none;
     background: transparent;
   }
 
-  html[data-nirmal-layout='wide-deck'] .pro-monitor-pane {
-    border: 1px solid var(--nrm-border-strong);
-    border-radius: 12px;
-  }
-
-  html[data-nirmal-layout='wide-deck'] .pro-inspector-pane {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    align-items: start;
-    gap: 10px;
-    padding: 10px 12px;
+  html[data-nirmal-layout='daylight-atelier'] .pro-monitor-pane,
+  html[data-nirmal-layout='daylight-atelier'] .pro-inspector-pane {
     border: 1px solid var(--nrm-border);
-    border-top: 2px solid var(--nrm-accent);
-    border-radius: 12px;
-    background: linear-gradient(180deg, #151C27 0%, #10151E 100%);
+    border-radius: 14px;
+    background: var(--nrm-bg-panel);
+    box-shadow: 0 10px 28px -14px rgba(15, 23, 42, 0.16), 0 1px 2px rgba(15, 23, 42, 0.06);
   }
 
-  html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-mode-row {
-    grid-column: 1 / -1;
+  /* Isolated pitch-black cinema reference screen inside ceramic frame */
+  html[data-nirmal-layout='daylight-atelier'] .pro-monitor-stage {
+    background: var(--nrm-viewer-matte, #09090B);
+    color: var(--nrm-viewer-text, #F8FAFC);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   }
 
-  html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-profiles-bar {
-    grid-column: 1;
-  }
-
-  html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-stage-cards {
-    grid-column: 2;
-  }
-
-  html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-output-row {
-    grid-column: 3;
-  }
-
-  html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-inspector-footer {
-    grid-column: 1 / -1;
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-inspector-footer .pro-footer-actions {
-    width: auto;
-    justify-content: flex-end;
-  }
-}
-
-/* ==========================================================================
-   9. LAYOUT 07 — KINETIC 3D STAGE-FLOW
-   Left rail + 3D perspective stage-flow ribbon + 2-col monitor & inspector
-   ========================================================================== */
-html[data-nirmal-layout='kinetic-3d'] {
-  color-scheme: dark;
-  --nrm-bg-app: #080A12;
-  --nrm-bg-panel: #111626;
-  --nrm-bg-raised: #1A2238;
-  --nrm-bg-matte: #04060C;
-  --nrm-viewer-matte: #04060C;
-  --nrm-inspector-bg: #0E1322;
-  --nrm-control-bg: #172036;
-  --nrm-control-hover: #212D4A;
-  --nrm-text-primary: #F0FDFA;
-  --nrm-text-muted: #8FA3BF;
-  --nrm-border: rgba(6, 182, 212, 0.26);
-  --nrm-border-strong: rgba(236, 72, 153, 0.42);
-  --nrm-control-border: rgba(6, 182, 212, 0.34);
-  --nrm-accent: #06B6D4;
-  --nrm-on-accent: #04151B;
-  --nrm-success: #22D3EE;
-  --nrm-warning: #F59E0B;
-  --nrm-danger: #EC4899;
-  --nrm-hud-bg: rgba(8, 10, 18, 0.90);
-  --nrm-rail-bg: #0B0F1C;
-  --nrm-topbar-bg: #101526;
-  --nrm-radius-sm: 6px;
-  --nrm-radius-md: 10px;
-  --nrm-radius-lg: 14px;
-}
-
-html[data-nirmal-layout='kinetic-3d'] body {
-  background:
-    radial-gradient(ellipse 65% 45% at 15% 10%, rgba(6, 182, 212, 0.14), transparent 60%),
-    radial-gradient(ellipse 60% 45% at 90% 90%, rgba(236, 72, 153, 0.14), transparent 60%),
-    #080A12;
-  background-attachment: fixed;
-}
-
-html[data-nirmal-layout='kinetic-3d'] .m3-rail-tab-active {
-  border-color: #06B6D4;
-  box-shadow: 0 0 14px -4px rgba(6, 182, 212, 0.65);
-}
-
-html[data-nirmal-layout='kinetic-3d'] .pro-aux-panel {
-  display: none;
-}
-
-@media (min-width: 960px) {
-  html[data-nirmal-layout='kinetic-3d'] .pro-studio-workspace {
-    grid-template-columns: minmax(0, 1fr) 336px;
-    gap: 10px;
-    border: none;
-    background: transparent;
-  }
-
-  html[data-nirmal-layout='kinetic-3d'] .pro-monitor-pane,
-  html[data-nirmal-layout='kinetic-3d'] .pro-inspector-pane {
-    border: 1px solid rgba(6, 182, 212, 0.28);
-    border-radius: 12px;
-    box-shadow: 0 18px 40px -22px rgba(6, 182, 212, 0.35);
-  }
-}
-
-html[data-nirmal-layout='kinetic-3d'] .pro-kinetic-ribbon {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 14px;
-  border-bottom: 1px solid rgba(6, 182, 212, 0.28);
-  background: linear-gradient(90deg, rgba(6, 182, 212, 0.10), rgba(236, 72, 153, 0.08));
-  perspective: 900px;
-  transform-style: preserve-3d;
-}
-
-.pro-kinetic-node {
-  padding: 6px 12px;
-  border-radius: 9px;
-  border: 1px solid rgba(6, 182, 212, 0.28);
-  background: linear-gradient(150deg, rgba(26, 34, 56, 0.92), rgba(14, 19, 34, 0.92));
-  color: var(--nrm-text-muted);
-  font-size: 0.72rem;
-  font-weight: 700;
-  letter-spacing: 0.02em;
-  transform: rotateY(-9deg) translateZ(2px);
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, color 180ms ease, box-shadow 220ms ease;
-}
-
-.pro-kinetic-node:hover {
-  transform: rotateY(0deg) translateZ(12px) scale(1.03);
-  border-color: #EC4899;
-}
-
-.pro-kinetic-node-active {
-  border-color: #06B6D4;
-  color: #67E8F9;
-  transform: rotateY(0deg) translateZ(16px) scale(1.05);
-  box-shadow:
-    0 10px 24px -10px rgba(6, 182, 212, 0.72),
-    0 0 0 1px rgba(236, 72, 153, 0.38);
-}
-
-.pro-kinetic-connector {
-  flex: 1;
-  height: 2px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #06B6D4, #EC4899);
-  box-shadow: 0 0 10px rgba(6, 182, 212, 0.55);
-  opacity: 0.78;
-}
-
-html[data-nirmal-layout='kinetic-3d'] .pro-stage-card {
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease;
-}
-
-html[data-nirmal-layout='kinetic-3d'] .pro-stage-card:hover {
-  transform: translateY(-2px);
-  border-color: rgba(236, 72, 153, 0.5);
-}
-
-/* ==========================================================================
-   10. LAYOUT 08 — OLED FOCUS CANVAS
-   Ultra-minimal top nav + 100% FULL-WIDTH pitch-black canvas + 3D Slide Drawer
-   ========================================================================== */
-html[data-nirmal-layout='oled-focus'] {
-  color-scheme: dark;
-  --nrm-bg-app: #050507;
-  --nrm-bg-panel: #0C0C11;
-  --nrm-bg-raised: #15151D;
-  --nrm-bg-matte: #000000;
-  --nrm-viewer-matte: #000000;
-  --nrm-inspector-bg: rgba(10, 10, 15, 0.94);
-  --nrm-control-bg: #121219;
-  --nrm-control-hover: #1C1C26;
-  --nrm-text-primary: #FAFAFA;
-  --nrm-text-muted: #8E8E98;
-  --nrm-border: rgba(255, 255, 255, 0.09);
-  --nrm-border-strong: rgba(234, 179, 8, 0.42);
-  --nrm-control-border: rgba(234, 179, 8, 0.28);
-  --nrm-accent: #EAB308;
-  --nrm-on-accent: #09090B;
-  --nrm-success: #22C55E;
-  --nrm-warning: #EAB308;
-  --nrm-danger: #EF4444;
-  --nrm-hud-bg: rgba(5, 5, 7, 0.92);
-  --nrm-rail-bg: rgba(8, 8, 12, 0.92);
-  --nrm-topbar-bg: #08080C;
-  --nrm-radius-sm: 6px;
-  --nrm-radius-md: 10px;
-  --nrm-radius-lg: 14px;
-}
-
-html[data-nirmal-layout='oled-focus'] .m3-nav-rail {
-  margin: 6px 14px 0;
-  border: 1px solid rgba(234, 179, 8, 0.22);
-  border-radius: 999px;
-  background: rgba(10, 10, 15, 0.88);
-  backdrop-filter: blur(16px);
-}
-
-html[data-nirmal-layout='oled-focus'] .studio-panel-stack-studio {
-  padding: 6px 10px;
-}
-
-html[data-nirmal-layout='oled-focus'] .pro-aux-panel {
-  display: none;
-}
-
-html[data-nirmal-layout='oled-focus'] .pro-oled-drawer-btn,
-html[data-nirmal-layout='oled-focus'] .pro-oled-controls-btn,
-html[data-nirmal-layout='oled-focus'] .pro-drawer-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border-color: rgba(234, 179, 8, 0.52);
-  background: rgba(234, 179, 8, 0.15);
-  color: #FDE047;
-  font-weight: 600;
-}
-
-html[data-nirmal-layout='oled-focus'] .pro-oled-drawer-btn:hover,
-html[data-nirmal-layout='oled-focus'] .pro-oled-controls-btn:hover,
-html[data-nirmal-layout='oled-focus'] .pro-drawer-toggle:hover {
-  background: rgba(234, 179, 8, 0.26);
-  border-color: #EAB308;
-  color: #FEF08A;
-}
-
-html[data-nirmal-layout='oled-focus'] .pro-studio-workspace {
-  position: relative;
-  grid-template-columns: minmax(0, 1fr);
-  background: #050507;
-  border: 1px solid rgba(234, 179, 8, 0.20);
-  border-radius: 12px;
-  perspective: 1200px;
-  overflow: hidden;
-}
-
-html[data-nirmal-layout='oled-focus'] .pro-monitor-pane {
-  background: #050507;
-}
-
-html[data-nirmal-layout='oled-focus'] .pro-inspector-pane {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  bottom: 8px;
-  width: 356px;
-  max-width: calc(100% - 16px);
-  height: auto;
-  z-index: 25;
-  border: 1px solid rgba(234, 179, 8, 0.42);
-  border-radius: 14px;
-  background: rgba(11, 11, 16, 0.94);
-  backdrop-filter: blur(22px);
-  box-shadow: -18px 0 46px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  transform: translateX(108%) rotateY(-8deg);
-  transform-origin: right center;
-  opacity: 0;
-  pointer-events: none;
-  transition:
-    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 220ms ease;
-}
-
-html[data-nirmal-layout='oled-focus'] .pro-inspector-pane[data-drawer-open='true'],
-html[data-nirmal-layout='oled-focus'] .pro-studio-workspace[data-drawer-open='true'] .pro-inspector-pane {
-  transform: translateX(0) rotateY(0deg);
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/* ==========================================================================
-   11. LAYOUT 09 — BATCH FILMSTRIP STUDIO
-   Left rail + TRUE 3-COLUMN Studio (230px clip queue + monitor + 326px insp)
-   ========================================================================== */
-html[data-nirmal-layout='batch-filmstrip'] {
-  color-scheme: dark;
-  --nrm-bg-app: #0F131A;
-  --nrm-bg-panel: #161C26;
-  --nrm-bg-raised: #1F2735;
-  --nrm-bg-matte: #070A0F;
-  --nrm-viewer-matte: #070A0F;
-  --nrm-inspector-bg: #141923;
-  --nrm-control-bg: #1C2331;
-  --nrm-control-hover: #263042;
-  --nrm-text-primary: #F1F5F9;
-  --nrm-text-muted: #94A3B8;
-  --nrm-border: rgba(255, 255, 255, 0.10);
-  --nrm-border-strong: rgba(99, 102, 241, 0.42);
-  --nrm-control-border: rgba(99, 102, 241, 0.30);
-  --nrm-accent: #6366F1;
-  --nrm-on-accent: #FFFFFF;
-  --nrm-success: #22C55E;
-  --nrm-warning: #F59E0B;
-  --nrm-danger: #F43F5E;
-  --nrm-hud-bg: rgba(15, 19, 26, 0.90);
-  --nrm-rail-bg: #121720;
-  --nrm-topbar-bg: #161C26;
-  --nrm-radius-sm: 6px;
-  --nrm-radius-md: 10px;
-  --nrm-radius-lg: 12px;
-}
-
-html[data-nirmal-layout='batch-filmstrip'] .m3-rail-tab-active {
-  border-color: #6366F1;
-  background: rgba(99, 102, 241, 0.22);
-}
-
-html[data-nirmal-layout='batch-filmstrip'] .pro-aux-panel {
-  display: flex;
-  border: 1px solid rgba(99, 102, 241, 0.28);
-  border-radius: 10px;
-  background: linear-gradient(180deg, #171E2B 0%, #121722 100%);
-}
-
-@media (min-width: 960px) {
-  html[data-nirmal-layout='batch-filmstrip'] .pro-studio-workspace {
-    grid-template-columns: 230px minmax(0, 1fr) 326px;
-    gap: 8px;
-    border: none;
-    background: transparent;
-  }
-
-  html[data-nirmal-layout='batch-filmstrip'] .pro-monitor-pane,
-  html[data-nirmal-layout='batch-filmstrip'] .pro-inspector-pane {
-    border: 1px solid var(--nrm-border);
+  html[data-nirmal-layout='daylight-atelier'] .pro-drop-canvas {
+    background: var(--nrm-viewer-matte, #09090B);
+    color: var(--nrm-viewer-text, #F8FAFC);
+    border-color: rgba(255, 255, 255, 0.22);
     border-radius: 10px;
+    margin: 10px;
   }
-}
 
-/* ==========================================================================
-   12. LAYOUT 10 — OPTICS COLORIST HUD
-   Left rail + TRUE 3-COLUMN HUD (230px FFT Scope + 3D Core + monitor + insp)
-   ========================================================================== */
-html[data-nirmal-layout='optics-hud'] {
-  color-scheme: dark;
-  --nrm-bg-app: #080A0D;
-  --nrm-bg-panel: #0F141B;
-  --nrm-bg-raised: #161E29;
-  --nrm-bg-matte: #030507;
-  --nrm-viewer-matte: #030507;
-  --nrm-inspector-bg: #0D1218;
-  --nrm-control-bg: #141C26;
-  --nrm-control-hover: #1D2836;
-  --nrm-text-primary: #E6FFF6;
-  --nrm-text-muted: #7E9490;
-  --nrm-border: rgba(0, 229, 160, 0.20);
-  --nrm-border-strong: rgba(0, 229, 160, 0.42);
-  --nrm-control-border: rgba(0, 229, 160, 0.30);
-  --nrm-accent: #00E5A0;
-  --nrm-on-accent: #041610;
-  --nrm-success: #00E5A0;
-  --nrm-warning: #FFB020;
-  --nrm-danger: #FF5C77;
-  --nrm-hud-bg: rgba(8, 10, 13, 0.94);
-  --nrm-rail-bg: #0B0F15;
-  --nrm-topbar-bg: #0F141B;
-  --nrm-radius-sm: 3px;
-  --nrm-radius-md: 6px;
-  --nrm-radius-lg: 8px;
-}
+  html[data-nirmal-layout='daylight-atelier'] .pro-drop-canvas h2,
+  html[data-nirmal-layout='daylight-atelier'] .pro-drop-canvas p {
+    color: #E2E8F0;
+  }
 
-html[data-nirmal-layout='optics-hud'] .m3-rail-tab-active {
-  border-color: #00E5A0;
-  background: rgba(0, 229, 160, 0.16);
-  box-shadow: 0 0 12px -4px rgba(0, 229, 160, 0.65);
-}
+  /* ==========================================================================
+     8. LAYOUT 06 — WIDE CINEMA + LOWER DECK
+     ========================================================================== */
+  html[data-nirmal-layout='wide-deck'] .pro-aux-panel {
+    display: none;
+  }
 
-html[data-nirmal-layout='optics-hud'] .pro-aux-panel {
-  display: flex;
-  border: 1px solid rgba(0, 229, 160, 0.32);
-  border-radius: 6px;
-  background:
-    linear-gradient(180deg, rgba(0, 229, 160, 0.05) 0%, transparent 40%),
-    #0C1117;
-  font-family: var(--nrm-font-mono);
-}
+  @media (min-width: 960px) {
+    html[data-nirmal-layout='wide-deck'] .pro-studio-workspace {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(240px, 1.7fr) minmax(180px, 0.75fr);
+      gap: 10px;
+      border: none;
+      background: transparent;
+    }
 
-@media (min-width: 960px) {
-  html[data-nirmal-layout='optics-hud'] .pro-studio-workspace {
-    grid-template-columns: 230px minmax(0, 1fr) 326px;
+    html[data-nirmal-layout='wide-deck'] .pro-monitor-pane {
+      border: 1px solid var(--nrm-border-strong);
+      border-radius: 12px;
+    }
+
+    html[data-nirmal-layout='wide-deck'] .pro-inspector-pane {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      align-items: start;
+      gap: 10px;
+      padding: 10px 12px;
+      border: 1px solid var(--nrm-border);
+      border-top: 2px solid var(--nrm-accent);
+      border-radius: 12px;
+      background: var(--nrm-inspector-bg);
+    }
+
+    html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-mode-row {
+      grid-column: 1 / -1;
+    }
+
+    html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-profiles-bar {
+      grid-column: 1;
+    }
+
+    html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-stage-cards {
+      grid-column: 2;
+    }
+
+    html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-output-row {
+      grid-column: 3;
+    }
+
+    html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-inspector-footer {
+      grid-column: 1 / -1;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    html[data-nirmal-layout='wide-deck'] .pro-inspector-pane > .pro-inspector-footer .pro-footer-actions {
+      width: auto;
+      justify-content: flex-end;
+    }
+  }
+
+  /* ==========================================================================
+     9. LAYOUT 07 — KINETIC 3D STAGE-FLOW
+     ========================================================================== */
+  html[data-nirmal-layout='kinetic-3d']:not([data-nirmal-theme='paper']):not([data-nirmal-theme='high-contrast']) body {
+    background:
+      radial-gradient(ellipse 65% 45% at 15% 10%, color-mix(in srgb, var(--nrm-accent) 14%, transparent), transparent 60%),
+      radial-gradient(ellipse 60% 45% at 90% 90%, rgba(236, 72, 153, 0.14), transparent 60%),
+      var(--nrm-bg-app);
+    background-attachment: fixed;
+  }
+
+  html[data-nirmal-layout='kinetic-3d'] .m3-rail-tab-active {
+    border-color: var(--nrm-accent);
+    box-shadow: 0 0 14px -4px color-mix(in srgb, var(--nrm-accent) 65%, transparent);
+  }
+
+  html[data-nirmal-layout='kinetic-3d'] .pro-aux-panel {
+    display: none;
+  }
+
+  @media (min-width: 960px) {
+    html[data-nirmal-layout='kinetic-3d'] .pro-studio-workspace {
+      grid-template-columns: minmax(0, 1fr) 336px;
+      gap: 10px;
+      border: none;
+      background: transparent;
+    }
+
+    html[data-nirmal-layout='kinetic-3d'] .pro-monitor-pane,
+    html[data-nirmal-layout='kinetic-3d'] .pro-inspector-pane {
+      border: 1px solid var(--nrm-border);
+      border-radius: 12px;
+      box-shadow: 0 18px 40px -22px color-mix(in srgb, var(--nrm-accent) 35%, transparent);
+    }
+  }
+
+  /* Scoped 3D perspective exclusively on .pro-kinetic-ribbon */
+  html[data-nirmal-layout='kinetic-3d'] .pro-kinetic-ribbon {
+    display: flex;
+    align-items: center;
     gap: 8px;
-    border: none;
-    background: transparent;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--nrm-border);
+    background: linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--nrm-accent) 10%, var(--nrm-bg-panel)),
+      color-mix(in srgb, var(--nrm-danger) 8%, var(--nrm-bg-panel))
+    );
+    perspective: 1400px;
+    transform-style: preserve-3d;
   }
 
-  html[data-nirmal-layout='optics-hud'] .pro-monitor-pane,
-  html[data-nirmal-layout='optics-hud'] .pro-inspector-pane {
-    border: 1px solid rgba(0, 229, 160, 0.28);
-    border-radius: 6px;
+  .pro-kinetic-node {
+    padding: 5px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--nrm-border);
+    background: var(--nrm-bg-raised);
+    color: var(--nrm-text-muted);
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    transform: rotateY(-9deg) translateZ(2px);
+    transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, color 180ms ease, box-shadow 220ms ease;
   }
-}
 
-/* ==========================================================================
-   13. RESPONSIVE FALLBACK (< 960px)
-   ========================================================================== */
-@media (max-width: 959px) {
-  .pro-studio-workspace {
-    height: auto;
-    min-height: 0;
-    max-height: none;
+  .pro-kinetic-node:hover {
+    transform: rotateY(0deg) translateZ(12px) scale(1.03);
+    border-color: var(--nrm-danger);
+  }
+
+  .pro-kinetic-node-active {
+    border-color: var(--nrm-accent);
+    color: var(--nrm-accent);
+    transform: rotateY(0deg) translateZ(16px) scale(1.05);
+    box-shadow:
+      0 10px 24px -10px color-mix(in srgb, var(--nrm-accent) 72%, transparent),
+      0 0 0 1px color-mix(in srgb, var(--nrm-danger) 38%, transparent);
+  }
+
+  .pro-kinetic-connector {
+    flex: 1;
+    height: 2px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--nrm-accent), var(--nrm-danger));
+    box-shadow: 0 0 10px color-mix(in srgb, var(--nrm-accent) 55%, transparent);
+    opacity: 0.78;
+  }
+
+  html[data-nirmal-layout='kinetic-3d'] .pro-stage-card {
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease;
+  }
+
+  html[data-nirmal-layout='kinetic-3d'] .pro-stage-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--nrm-border-strong);
+  }
+
+  /* ==========================================================================
+     10. LAYOUT 08 — OLED FOCUS CANVAS
+     ========================================================================== */
+  html[data-nirmal-layout='oled-focus'] .m3-nav-rail {
+    margin: 6px 14px 0;
+    border: 1px solid var(--nrm-border);
+    border-bottom: 1px solid color-mix(in srgb, var(--nrm-border) 55%, transparent);
+    border-radius: 14px 14px 0 0;
+    background: color-mix(in srgb, var(--nrm-rail-bg) 92%, transparent);
+    backdrop-filter: blur(16px);
+  }
+
+  html[data-nirmal-layout='oled-focus'] .m3-top-app-bar {
+    margin: 0 14px;
+    border: 1px solid var(--nrm-border);
+    border-top: none;
+    border-radius: 0 0 14px 14px;
+    background: color-mix(in srgb, var(--nrm-topbar-bg) 92%, transparent);
+  }
+
+  html[data-nirmal-layout='oled-focus'] .studio-panel-stack-studio {
+    padding: 8px 14px 10px;
+  }
+
+  html[data-nirmal-layout='oled-focus'] .pro-aux-panel {
+    display: none;
+  }
+
+  html[data-nirmal-layout='oled-focus'] .pro-oled-drawer-btn,
+  html[data-nirmal-layout='oled-focus'] .pro-oled-controls-btn,
+  html[data-nirmal-layout='oled-focus'] .pro-drawer-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border-color: color-mix(in srgb, var(--nrm-accent) 52%, transparent);
+    background: color-mix(in srgb, var(--nrm-accent) 16%, var(--nrm-bg-raised));
+    color: var(--nrm-accent);
+    font-weight: 600;
+  }
+
+  html[data-nirmal-layout='oled-focus'] .pro-oled-drawer-btn:hover,
+  html[data-nirmal-layout='oled-focus'] .pro-oled-controls-btn:hover,
+  html[data-nirmal-layout='oled-focus'] .pro-drawer-toggle:hover {
+    background: color-mix(in srgb, var(--nrm-accent) 26%, var(--nrm-bg-raised));
+    border-color: var(--nrm-accent);
+    color: var(--nrm-text-primary);
+  }
+
+  html[data-nirmal-layout='oled-focus'] .pro-studio-workspace {
+    position: relative;
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto;
+    background: var(--nrm-bg-app);
+    border: 1px solid var(--nrm-border);
+    border-radius: 12px;
+    overflow: hidden;
   }
 
-  html[data-nirmal-layout='dual-bay'] .pro-inspector-pane,
-  html[data-nirmal-layout='wide-deck'] .pro-inspector-pane {
+  html[data-nirmal-layout='oled-focus'] .pro-monitor-pane {
+    background: var(--nrm-bg-app);
+  }
+
+  html[data-nirmal-layout='oled-focus'] .pro-inspector-pane {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    bottom: 8px;
+    width: 356px;
+    max-width: calc(100% - 16px);
+    height: auto;
+    z-index: 25;
+    border: 1px solid var(--nrm-border-strong);
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--nrm-bg-panel) 95%, transparent);
+    backdrop-filter: blur(22px);
+    box-shadow: -18px 0 46px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    transform: translateX(108%) rotateY(-8deg);
+    transform-origin: right center;
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 220ms ease;
+  }
+
+  html[data-nirmal-layout='oled-focus'] .pro-inspector-pane[data-drawer-open='true'],
+  html[data-nirmal-layout='oled-focus'] .pro-studio-workspace[data-drawer-open='true'] .pro-inspector-pane {
+    transform: translateX(0) rotateY(0deg);
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  /* ==========================================================================
+     11. LAYOUT 09 — BATCH FILMSTRIP STUDIO
+     ========================================================================== */
+  html[data-nirmal-layout='batch-filmstrip'] .m3-rail-tab-active {
+    border-color: var(--nrm-accent);
+    background: color-mix(in srgb, var(--nrm-accent) 22%, transparent);
+  }
+
+  html[data-nirmal-layout='batch-filmstrip'] .pro-aux-panel {
+    display: flex;
+    border: 1px solid var(--nrm-border-strong);
+    border-radius: 10px;
+    background: var(--nrm-bg-panel);
+  }
+
+  @media (min-width: 1180px) {
+    html[data-nirmal-layout='batch-filmstrip'] .pro-studio-workspace {
+      grid-template-columns: 230px minmax(0, 1fr) 326px;
+      gap: 8px;
+      border: none;
+      background: transparent;
+    }
+  }
+
+  @media (min-width: 960px) {
+    html[data-nirmal-layout='batch-filmstrip'] .pro-studio-workspace {
+      gap: 8px;
+      border: none;
+      background: transparent;
+    }
+
+    html[data-nirmal-layout='batch-filmstrip'] .pro-monitor-pane,
+    html[data-nirmal-layout='batch-filmstrip'] .pro-inspector-pane {
+      border: 1px solid var(--nrm-border);
+      border-radius: 10px;
+    }
+  }
+
+  /* ==========================================================================
+     12. LAYOUT 10 — OPTICS COLORIST HUD
+     ========================================================================== */
+  html[data-nirmal-layout='optics-hud'] .m3-rail-tab-active {
+    border-color: var(--nrm-accent);
+    background: color-mix(in srgb, var(--nrm-accent) 16%, transparent);
+    box-shadow: 0 0 12px -4px color-mix(in srgb, var(--nrm-accent) 65%, transparent);
+  }
+
+  html[data-nirmal-layout='optics-hud'] .pro-aux-panel {
+    display: flex;
+    border: 1px solid var(--nrm-border-strong);
+    border-radius: 6px;
+    background:
+      linear-gradient(180deg, color-mix(in srgb, var(--nrm-accent) 6%, transparent) 0%, transparent 40%),
+      var(--nrm-bg-panel);
+    font-family: var(--nrm-font-mono);
+  }
+
+  @media (min-width: 1180px) {
+    html[data-nirmal-layout='optics-hud'] .pro-studio-workspace {
+      grid-template-columns: 230px minmax(0, 1fr) 326px;
+      gap: 8px;
+      border: none;
+      background: transparent;
+    }
+  }
+
+  @media (min-width: 960px) {
+    html[data-nirmal-layout='optics-hud'] .pro-studio-workspace {
+      gap: 8px;
+      border: none;
+      background: transparent;
+    }
+
+    html[data-nirmal-layout='optics-hud'] .pro-monitor-pane,
+    html[data-nirmal-layout='optics-hud'] .pro-inspector-pane {
+      border: 1px solid var(--nrm-border);
+      border-radius: 6px;
+    }
+  }
+
+  /* ==========================================================================
+     13. INSTANT RENDER ACTION BAR, SHARPNESS CHIP & SUBTITLE OVERLAY
+     ========================================================================== */
+  .pro-instant-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 12px;
+    border-bottom: 1px solid var(--nrm-border);
+    background: var(--nrm-bg-raised);
+  }
+
+  .pro-instant-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 28px;
+    padding: 3px 12px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: var(--nrm-accent);
+    color: var(--nrm-on-accent);
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    box-shadow: 0 6px 18px -6px color-mix(in srgb, var(--nrm-accent) 70%, transparent);
+    transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .pro-instant-cta:hover:not(:disabled) {
+    background: var(--nrm-accent-hover, var(--nrm-accent));
+    box-shadow: 0 8px 20px -6px color-mix(in srgb, var(--nrm-accent) 80%, transparent);
+    transform: translateY(-1px);
+  }
+
+  .pro-instant-cta:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .pro-instant-cta:disabled {
+    opacity: 0.52;
+  }
+
+  .pro-quick-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 26px;
+    padding: 2px 9px;
+    border: 1px solid var(--nrm-border-strong);
+    border-radius: 999px;
+    background: var(--nrm-bg-panel);
+    color: var(--nrm-text-muted);
+    font-size: 0.72rem;
+    font-weight: 600;
+    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms ease, color 140ms ease, background 140ms ease;
+  }
+
+  .pro-quick-pill:hover:not(:disabled) {
+    border-color: var(--nrm-accent);
+    color: var(--nrm-text-primary);
+    transform: translateY(-1px);
+  }
+
+  .pro-quick-pill[aria-pressed='true'] {
+    border-color: var(--nrm-accent);
+    background: color-mix(in srgb, var(--nrm-accent) 18%, var(--nrm-bg-panel));
+    color: var(--nrm-accent);
+  }
+
+  .pro-sharpness-chip {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--nrm-success) 48%, transparent);
+    background: color-mix(in srgb, var(--nrm-success) 14%, var(--nrm-bg-panel));
+    color: var(--nrm-success);
+    font-family: var(--nrm-font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pro-subtitle-overlay {
+    position: absolute;
+    left: 50%;
+    bottom: 14px;
+    transform: translateX(-50%);
+    max-width: min(92%, 680px);
+    padding: 6px 14px;
+    border-radius: 8px;
+    background: rgba(4, 7, 14, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #f8fafc;
+    font-size: 0.86rem;
+    font-weight: 500;
+    line-height: 1.35;
+    text-align: center;
+    pointer-events: none;
+    z-index: 5;
+  }
+
+  .pro-playback-rate-select {
+    min-height: 26px;
+    height: 32px;
+    padding: 2px 26px 2px 8px;
+    border-radius: 6px;
+    font-family: var(--nrm-font-mono);
+    font-size: 0.72rem;
+  }
+
+  /* ==========================================================================
+     14. 3D MOTION CHOREOGRAPHY, SCOPED LAYOUT MORPH, LASER SWEEP & 3D ORBIT
+     Perspective is scoped ONLY to active layout morph & .pro-kinetic-ribbon
+     so position: fixed descendants inside .m3-main-canvas are never trapped.
+     ========================================================================== */
+  .m3-main-canvas {
+    transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
+  }
+
+  html[data-nirmal-layout-morph='true'] .m3-main-canvas {
+    perspective: 1400px;
+    transform-style: preserve-3d;
+    transform: rotateY(-3.5deg) rotateX(1.2deg) scale(0.986);
+    opacity: 0.86;
+  }
+
+  @keyframes nrmInstantLaserSweep {
+    0% { transform: translateX(-110%); opacity: 0; }
+    15% { opacity: 0.95; }
+    85% { opacity: 0.95; }
+    100% { transform: translateX(360%); opacity: 0; }
+  }
+
+  .pro-instant-scan-beam {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 28%;
+    background: linear-gradient(
+      90deg,
+      transparent,
+      color-mix(in srgb, var(--nrm-accent) 44%, transparent),
+      rgba(255, 255, 255, 0.78),
+      transparent
+    );
+    pointer-events: none;
+    z-index: 8;
+    animation: nrmInstantLaserSweep 950ms cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  }
+
+  @keyframes nrmOrbitSpin3d {
+    0% { transform: rotateX(24deg) rotateY(0deg); }
+    100% { transform: rotateX(24deg) rotateY(360deg); }
+  }
+
+  .nrm-orbit-3d {
+    position: relative;
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    transform-style: preserve-3d;
+    color: var(--nrm-accent);
+    animation: nrmOrbitSpin3d 7.5s linear infinite;
+  }
+
+  .nrm-orbit-ring {
+    position: absolute;
+    inset: 1px;
+    border-radius: 999px;
+    border: 1.5px solid currentColor;
+    opacity: 0.9;
+  }
+
+  .nrm-orbit-ring-b {
+    transform: rotateY(60deg) rotateX(45deg);
+    opacity: 0.55;
+  }
+
+  .nrm-orbit-ring-c {
+    transform: rotateY(-60deg) rotateX(-45deg);
+    opacity: 0.4;
+  }
+
+  .nrm-orbit-core {
+    position: absolute;
+    inset: 5px;
+    border-radius: 999px;
+    background: currentColor;
+    box-shadow: 0 0 8px currentColor;
+  }
+
+  /* ==========================================================================
+     15. SETTINGS -> STYLE TAB (10-Layout Visual Picker) & TOPBAR STYLE PILL
+     ========================================================================== */
+  .nrm-prefs-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    margin-bottom: 12px;
+    border: 1px solid var(--nrm-border);
+    border-radius: 999px;
+    background: var(--nrm-bg-app);
+  }
+
+  .nrm-prefs-tab-btn {
+    min-height: 28px;
+    padding: 3px 14px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--nrm-text-muted);
+    font-size: 0.8rem;
+    font-weight: 600;
+    transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
+  }
+
+  .nrm-prefs-tab-btn:hover {
+    color: var(--nrm-text-primary);
+  }
+
+  .nrm-prefs-tab-btn[aria-selected='true'] {
+    background: var(--nrm-accent);
+    color: var(--nrm-on-accent);
+  }
+
+  .nrm-style-picker {
     display: flex;
     flex-direction: column;
+    gap: 12px;
+  }
+
+  .nrm-style-picker-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .nrm-style-picker-head h3 {
+    margin: 0 0 2px;
+    font-size: 0.95rem;
+    font-weight: 650;
+  }
+
+  .nrm-style-picker-head p {
+    margin: 0;
+    font-size: 0.78rem;
+    color: var(--nrm-text-muted);
+  }
+
+  .nrm-style-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .nrm-style-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px;
+    border: 1.5px solid var(--nrm-border);
+    border-radius: 12px;
+    background: var(--nrm-bg-panel);
+    color: var(--nrm-text-primary);
+    text-align: left;
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease, box-shadow 200ms ease;
+  }
+
+  .nrm-style-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--nrm-accent);
+  }
+
+  .nrm-style-card-active {
+    border-color: var(--nrm-accent);
+    box-shadow: 0 0 0 1px var(--nrm-accent), 0 12px 24px -14px color-mix(in srgb, var(--nrm-accent) 55%, transparent);
+  }
+
+  .nrm-style-mini {
+    width: 100%;
+    height: 92px;
+    border-radius: 7px;
+    border: 1px solid;
+    padding: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    overflow: hidden;
+  }
+
+  .nrm-style-mini-top {
+    height: 11px;
+    border-radius: 4px;
+    border: 1px solid;
+    padding: 0 5px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .nrm-style-mini-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 99px;
+  }
+
+  .nrm-style-mini-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: 6px;
+  }
+
+  .nrm-style-mini-tabs > i {
+    display: block;
+    width: 11px;
+    height: 4px;
+    border-radius: 99px;
+  }
+
+  .nrm-style-mini-bar {
+    width: 28px;
+    height: 3px;
+    border-radius: 99px;
+    opacity: 0.7;
+  }
+
+  .nrm-style-mini-cta {
+    margin-left: auto;
+    width: 20px;
+    height: 5px;
+    border-radius: 99px;
+  }
+
+  .nrm-style-mini-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 4px;
+  }
+
+  /* Slim 7px icon rail for all 5 left-rail layouts */
+  .nrm-style-mini-rail {
+    width: 8px;
+    flex: 0 0 8px;
+    border-radius: 3px;
+    border: 1px solid;
+    padding: 2px 1.5px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .nrm-style-mini-rail > span {
+    width: 4px;
+    height: 4px;
+    border-radius: 2px;
+  }
+
+  /* Wide 18px aux column ONLY for the 3 true 3-column layouts */
+  .nrm-style-mini-left {
+    width: 18px;
+    flex: 0 0 18px;
+    border-radius: 4px;
+    border: 1px solid;
+    padding: 3px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .nrm-style-mini-left > span {
+    height: 6px;
+    border-radius: 2px;
+  }
+
+  .nrm-style-mini-center {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .nrm-style-mini-right {
+    width: 42px;
+    flex: 0 0 42px;
+    border-radius: 4px;
+    border: 1px solid;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .nrm-style-mini-right > span {
+    height: 4px;
+    border-radius: 2px;
+  }
+
+  .nrm-style-mini-screen {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    border-radius: 4px;
+    border: 1px solid;
+    overflow: hidden;
+  }
+
+  .nrm-style-mini-wipe {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 1.5px;
+  }
+
+  .nrm-style-mini-roi {
+    position: absolute;
+    left: 34%;
+    top: 22%;
+    width: 32%;
+    height: 54%;
+    border: 1px dashed;
+    border-radius: 2px;
+  }
+
+  .nrm-style-mini-spans {
+    height: 5px;
+    display: flex;
+    gap: 1.5px;
+  }
+
+  .nrm-style-mini-spans > span {
+    border-radius: 2px;
+  }
+
+  .nrm-style-mini-wide {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .nrm-style-mini-deck-row {
+    height: 18px;
+    flex: 0 0 18px;
+    display: grid;
+    grid-template-columns: 1fr 1.3fr 0.9fr;
+    gap: 4px;
+  }
+
+  .nrm-style-mini-deck-row > span {
+    border-radius: 4px;
+    border: 1px solid;
+  }
+
+  .nrm-style-mini-dual {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+  }
+
+  .nrm-style-mini-zen {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .nrm-style-mini-capsule {
+    height: 11px;
+    border-radius: 99px;
+    border: 1px solid;
+    padding: 2px 4px;
+    display: flex;
+    gap: 3px;
+  }
+
+  .nrm-style-mini-capsule > span {
+    border-radius: 99px;
+  }
+
+  .nrm-style-mini-flow {
+    height: 11px;
+    display: grid;
+    grid-template-columns: 1fr 1.2fr 1fr;
+    gap: 3px;
+  }
+
+  .nrm-style-mini-flow > span {
+    border-radius: 3px;
+    border: 1px solid;
+  }
+
+  .nrm-style-card-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .nrm-style-card-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.8rem;
+  }
+
+  .nrm-style-card-num {
+    font-family: var(--nrm-font-mono);
+    font-size: 0.7rem;
+    color: var(--nrm-accent);
+    font-weight: 700;
+  }
+
+  .nrm-style-default-badge {
+    margin-left: auto;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--nrm-accent) 20%, transparent);
+    color: var(--nrm-accent);
+    font-size: 0.65rem;
+    font-weight: 700;
+  }
+
+  .nrm-style-card-tagline {
+    margin: 0;
+    font-size: 0.72rem;
+    line-height: 1.35;
+    color: var(--nrm-text-muted);
+  }
+
+  .nrm-style-card-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-top: 2px;
+  }
+
+  .nrm-style-motion-chip {
+    font-family: var(--nrm-font-mono);
+    font-size: 0.66rem;
+    color: var(--nrm-text-muted);
+  }
+
+  .nrm-style-swatches {
+    display: inline-flex;
+    gap: 3px;
+  }
+
+  .nrm-style-swatches > i {
+    display: block;
+    width: 9px;
+    height: 9px;
+    border-radius: 99px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+  }
+
+  /* Quick Style Pill in Top Bar */
+  .nrm-style-topbar-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+    height: 30px;
+    padding: 0 10px;
+    border: 1px solid var(--nrm-control-border);
+    border-radius: var(--nrm-radius-md);
+    background: color-mix(in srgb, var(--nrm-accent) 10%, var(--nrm-control-bg));
+    color: var(--nrm-text-primary);
+    font-size: 0.78rem;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms ease, background-color 150ms ease;
+  }
+
+  .nrm-style-topbar-btn:hover {
+    border-color: var(--nrm-accent);
+    background: color-mix(in srgb, var(--nrm-accent) 18%, var(--nrm-control-hover));
+    transform: translateY(-1px);
+  }
+
+  .nrm-style-topbar-btn:active {
+    transform: scale(0.98);
   }
 }
 
 /* ==========================================================================
-   14. INSTANT RENDER ACTION BAR, SHARPNESS CHIP & SUBTITLE OVERLAY
+   LAYER 3: RESPONSIVE, LITE, MOTION & COMPACT UTILITIES (@layer utilities)
    ========================================================================== */
-.pro-instant-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--nrm-border);
-  background: var(--nrm-bg-raised);
-}
+@layer utilities {
+  /* Collapse 3-column layouts aux column cleanly below 1180px */
+  @media (max-width: 1179px) and (min-width: 960px) {
+    html[data-nirmal-layout='swiss-hardware'] .pro-aux-panel,
+    html[data-nirmal-layout='batch-filmstrip'] .pro-aux-panel,
+    html[data-nirmal-layout='optics-hud'] .pro-aux-panel {
+      display: none;
+    }
 
-.pro-instant-cta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 4px 12px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  background: var(--nrm-accent);
-  color: var(--nrm-on-accent);
-  font-size: 0.78rem;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  box-shadow: 0 6px 18px -6px color-mix(in srgb, var(--nrm-accent) 70%, transparent);
-  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), filter 150ms ease;
-}
+    html[data-nirmal-layout='swiss-hardware'] .pro-studio-workspace,
+    html[data-nirmal-layout='batch-filmstrip'] .pro-studio-workspace,
+    html[data-nirmal-layout='optics-hud'] .pro-studio-workspace {
+      grid-template-columns: minmax(0, 1fr) 316px;
+    }
+  }
 
-.pro-instant-cta:hover:not(:disabled) {
-  filter: brightness(1.08);
-  transform: translateY(-1px);
-}
+  /* Collapse 2-column & 3-column layouts to 1-column below 960px */
+  @media (max-width: 959px) {
+    .m3-studio-frame,
+    .m3-workspace-shell,
+    .m3-main-canvas,
+    .studio-panel-stack.studio-panel-stack-studio {
+      height: auto;
+      max-height: none;
+      overflow: visible;
+    }
 
-.pro-instant-cta:active:not(:disabled) {
-  transform: scale(0.97);
-}
+    .pro-studio-workspace {
+      flex: none;
+      height: auto;
+      min-height: 0;
+      max-height: none;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto;
+    }
 
-.pro-instant-cta:disabled {
-  opacity: 0.52;
-}
+    html[data-nirmal-layout='swiss-hardware'] .pro-aux-panel,
+    html[data-nirmal-layout='batch-filmstrip'] .pro-aux-panel,
+    html[data-nirmal-layout='optics-hud'] .pro-aux-panel {
+      display: none;
+    }
 
-.pro-quick-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 26px;
-  padding: 2px 9px;
-  border: 1px solid var(--nrm-border-strong);
-  border-radius: 999px;
-  background: var(--nrm-bg-panel);
-  color: var(--nrm-text-muted);
-  font-size: 0.72rem;
-  font-weight: 600;
-  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms ease, color 140ms ease, background 140ms ease;
-}
+    html[data-nirmal-layout='dual-bay'] .pro-inspector-pane,
+    html[data-nirmal-layout='wide-deck'] .pro-inspector-pane {
+      display: flex;
+      flex-direction: column;
+    }
+  }
 
-.pro-quick-pill:hover:not(:disabled) {
-  border-color: var(--nrm-accent);
-  color: var(--nrm-text-primary);
-  transform: translateY(-1px);
-}
+  @media (max-width: 640px) {
+    .nrm-style-grid {
+      grid-template-columns: 1fr;
+    }
+  }
 
-.pro-quick-pill[aria-pressed='true'] {
-  border-color: var(--nrm-accent);
-  background: color-mix(in srgb, var(--nrm-accent) 18%, var(--nrm-bg-panel));
-  color: var(--nrm-accent);
-}
+  /* Compact density adjustments for top-dock & left-rail layouts */
+  html[data-nirmal-density='compact'] .m3-nav-rail {
+    gap: 6px;
+  }
 
-.pro-sharpness-chip {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--nrm-success) 48%, transparent);
-  background: color-mix(in srgb, var(--nrm-success) 14%, var(--nrm-bg-panel));
-  color: var(--nrm-success);
-  font-family: var(--nrm-font-mono);
-  font-size: 0.72rem;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
+  html[data-nirmal-density='compact'] .nrm-style-topbar-btn {
+    min-height: 28px;
+    height: 28px;
+  }
 
-.pro-subtitle-overlay {
-  position: absolute;
-  left: 50%;
-  bottom: 14px;
-  transform: translateX(-50%);
-  max-width: min(92%, 680px);
-  padding: 6px 14px;
-  border-radius: 8px;
-  background: rgba(4, 7, 14, 0.86);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  color: #f8fafc;
-  font-size: 0.86rem;
-  font-weight: 500;
-  line-height: 1.35;
-  text-align: center;
-  pointer-events: none;
-  z-index: 5;
-}
-
-.pro-playback-rate-select {
-  min-height: 26px;
-  height: 32px;
-  padding: 2px 6px;
-  border-radius: 6px;
-  font-family: var(--nrm-font-mono);
-  font-size: 0.72rem;
-}
-
-/* ==========================================================================
-   15. 3D MOTION CHOREOGRAPHY, LAYOUT MORPH, LASER SWEEP & 3D GPU ORBIT
-   ========================================================================== */
-.m3-main-canvas,
-.m3-stage-3d {
-  perspective: 1400px;
-  transform-style: preserve-3d;
-  transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
-}
-
-html[data-nirmal-layout-morph='true'] .m3-main-canvas {
-  transform: rotateY(-3.5deg) rotateX(1.2deg) scale(0.986);
-  opacity: 0.86;
-}
-
-@keyframes nrmInstantLaserSweep {
-  0% { transform: translateX(-110%); opacity: 0; }
-  15% { opacity: 0.95; }
-  85% { opacity: 0.95; }
-  100% { transform: translateX(360%); opacity: 0; }
-}
-
-.pro-instant-scan-beam {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 28%;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    color-mix(in srgb, var(--nrm-accent) 44%, transparent),
-    rgba(255, 255, 255, 0.78),
-    transparent
-  );
-  pointer-events: none;
-  z-index: 8;
-  animation: nrmInstantLaserSweep 950ms cubic-bezier(0.22, 1, 0.36, 1) infinite;
-}
-
-@keyframes nrmOrbitSpin3d {
-  0% { transform: rotateX(24deg) rotateY(0deg); }
-  100% { transform: rotateX(24deg) rotateY(360deg); }
-}
-
-.nrm-orbit-3d {
-  position: relative;
-  width: 18px;
-  height: 18px;
-  flex-shrink: 0;
-  transform-style: preserve-3d;
-  color: var(--nrm-accent);
-  animation: nrmOrbitSpin3d 7.5s linear infinite;
-}
-
-.nrm-orbit-3d.paused,
-html[data-nirmal-motion='off'] .nrm-orbit-3d,
-html[data-nirmal-motion='reduced'] .nrm-orbit-3d,
-html[data-nirmal-lite='on'] .nrm-orbit-3d,
-html[data-nirmal-lite='true'] .nrm-orbit-3d,
-html[data-nirmal-gpu-saver='active'] .nrm-orbit-3d {
-  animation: none;
-}
-
-.nrm-orbit-ring {
-  position: absolute;
-  inset: 1px;
-  border-radius: 999px;
-  border: 1.5px solid currentColor;
-  opacity: 0.9;
-}
-
-.nrm-orbit-ring-b {
-  transform: rotateY(60deg) rotateX(45deg);
-  opacity: 0.55;
-}
-
-.nrm-orbit-ring-c {
-  transform: rotateY(-60deg) rotateX(-45deg);
-  opacity: 0.4;
-}
-
-.nrm-orbit-core {
-  position: absolute;
-  inset: 6px;
-  border-radius: 999px;
-  background: currentColor;
-  box-shadow: 0 0 8px currentColor;
-}
-
-/* Lite / Reduced-Motion / GPU-Saver safety overrides */
-html[data-nirmal-lite='on'] .m3-nav-rail,
-html[data-nirmal-lite='on'] .m3-top-app-bar,
-html[data-nirmal-lite='on'] .pro-monitor-pane,
-html[data-nirmal-lite='on'] .pro-inspector-pane,
-html[data-nirmal-gpu-saver='active'] .m3-nav-rail,
-html[data-nirmal-gpu-saver='active'] .m3-top-app-bar,
-html[data-nirmal-gpu-saver='active'] .pro-monitor-pane,
-html[data-nirmal-gpu-saver='active'] .pro-inspector-pane {
-  backdrop-filter: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .nrm-orbit-3d,
-  .pro-instant-scan-beam {
+  /* Lite / Reduced-Motion / GPU-Saver safety overrides */
+  .nrm-orbit-3d.paused,
+  html[data-nirmal-motion='off'] .nrm-orbit-3d,
+  html[data-nirmal-motion='reduced'] .nrm-orbit-3d,
+  html[data-nirmal-lite='on'] .nrm-orbit-3d,
+  html[data-nirmal-lite='true'] .nrm-orbit-3d,
+  html[data-nirmal-gpu-saver='active'] .nrm-orbit-3d,
+  html[data-nirmal-lite='on'] .pro-instant-scan-beam,
+  html[data-nirmal-motion='off'] .pro-instant-scan-beam,
+  html[data-nirmal-motion='reduced'] .pro-instant-scan-beam,
+  html[data-nirmal-gpu-saver='active'] .pro-instant-scan-beam {
     animation: none;
   }
 
-  html[data-nirmal-layout-morph='true'] .m3-main-canvas,
-  .pro-kinetic-node,
-  .pro-kinetic-node-active {
+  html[data-nirmal-lite='on'] .m3-nav-rail,
+  html[data-nirmal-lite='on'] .m3-top-app-bar,
+  html[data-nirmal-lite='on'] .pro-monitor-pane,
+  html[data-nirmal-lite='on'] .pro-inspector-pane,
+  html[data-nirmal-gpu-saver='active'] .m3-nav-rail,
+  html[data-nirmal-gpu-saver='active'] .m3-top-app-bar,
+  html[data-nirmal-gpu-saver='active'] .pro-monitor-pane,
+  html[data-nirmal-gpu-saver='active'] .pro-inspector-pane,
+  html[data-nirmal-theme='high-contrast'] .m3-nav-rail,
+  html[data-nirmal-theme='high-contrast'] .m3-top-app-bar,
+  html[data-nirmal-theme='high-contrast'] .pro-monitor-pane,
+  html[data-nirmal-theme='high-contrast'] .pro-inspector-pane {
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+
+  html[data-nirmal-lite='on'] .pro-kinetic-node,
+  html[data-nirmal-lite='on'] .pro-kinetic-node-active,
+  html[data-nirmal-motion='off'] .pro-kinetic-node,
+  html[data-nirmal-motion='off'] .pro-kinetic-node-active,
+  html[data-nirmal-motion='reduced'] .pro-kinetic-node,
+  html[data-nirmal-motion='reduced'] .pro-kinetic-node-active,
+  html[data-nirmal-gpu-saver='active'] .pro-kinetic-node,
+  html[data-nirmal-gpu-saver='active'] .pro-kinetic-node-active,
+  html[data-nirmal-lite='on'][data-nirmal-layout-morph='true'] .m3-main-canvas,
+  html[data-nirmal-motion='off'][data-nirmal-layout-morph='true'] .m3-main-canvas,
+  html[data-nirmal-motion='reduced'][data-nirmal-layout-morph='true'] .m3-main-canvas {
     transform: none;
   }
-}
 
-/* ==========================================================================
-   16. SETTINGS -> STYLE TAB (10-Layout Visual Picker) & TOPBAR STYLE PILL
-   ========================================================================== */
-.nrm-prefs-tabs {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px;
-  margin-bottom: 14px;
-  border: 1px solid var(--nrm-border);
-  border-radius: 999px;
-  background: var(--nrm-bg-app);
-}
+  @media (prefers-reduced-motion: reduce) {
+    .nrm-orbit-3d,
+    .pro-instant-scan-beam {
+      animation: none;
+    }
 
-.nrm-prefs-tab-btn {
-  min-height: 30px;
-  padding: 4px 14px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--nrm-text-muted);
-  font-size: 0.8rem;
-  font-weight: 600;
-  transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
-}
-
-.nrm-prefs-tab-btn[aria-selected='true'] {
-  background: var(--nrm-accent);
-  color: var(--nrm-on-accent);
-}
-
-.nrm-style-picker {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.nrm-style-picker-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.nrm-style-picker-head h3 {
-  margin: 0 0 2px;
-  font-size: 0.95rem;
-  font-weight: 650;
-}
-
-.nrm-style-picker-head p {
-  margin: 0;
-  font-size: 0.78rem;
-  color: var(--nrm-text-muted);
-}
-
-.nrm-style-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-@media (max-width: 640px) {
-  .nrm-style-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.nrm-style-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 9px;
-  border: 1.5px solid var(--nrm-border);
-  border-radius: 12px;
-  background: var(--nrm-bg-panel);
-  color: var(--nrm-text-primary);
-  text-align: left;
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease, box-shadow 200ms ease;
-}
-
-.nrm-style-card:hover {
-  transform: translateY(-2px);
-  border-color: var(--nrm-accent);
-}
-
-.nrm-style-card-active {
-  border-color: var(--nrm-accent);
-  box-shadow: 0 0 0 1px var(--nrm-accent), 0 12px 24px -14px color-mix(in srgb, var(--nrm-accent) 55%, transparent);
-}
-
-.nrm-style-mini {
-  width: 100%;
-  height: 92px;
-  border-radius: 7px;
-  border: 1px solid;
-  padding: 5px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  overflow: hidden;
-}
-
-.nrm-style-mini-top {
-  height: 11px;
-  border-radius: 4px;
-  border: 1px solid;
-  padding: 0 5px;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.nrm-style-mini-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 99px;
-}
-
-.nrm-style-mini-bar {
-  width: 28px;
-  height: 3px;
-  border-radius: 99px;
-  opacity: 0.7;
-}
-
-.nrm-style-mini-cta {
-  margin-left: auto;
-  width: 20px;
-  height: 5px;
-  border-radius: 99px;
-}
-
-.nrm-style-mini-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  gap: 4px;
-}
-
-.nrm-style-mini-left {
-  width: 18px;
-  border-radius: 4px;
-  border: 1px solid;
-  padding: 3px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.nrm-style-mini-left > span {
-  height: 6px;
-  border-radius: 2px;
-}
-
-.nrm-style-mini-center {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.nrm-style-mini-right {
-  width: 44px;
-  border-radius: 4px;
-  border: 1px solid;
-  padding: 4px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.nrm-style-mini-right > span {
-  height: 4px;
-  border-radius: 2px;
-}
-
-.nrm-style-mini-screen {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  border-radius: 4px;
-  border: 1px solid;
-  overflow: hidden;
-}
-
-.nrm-style-mini-wipe {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 50%;
-  width: 1.5px;
-}
-
-.nrm-style-mini-roi {
-  position: absolute;
-  left: 34%;
-  top: 22%;
-  width: 32%;
-  height: 54%;
-  border: 1px dashed;
-  border-radius: 2px;
-}
-
-.nrm-style-mini-spans {
-  height: 5px;
-  display: flex;
-  gap: 1.5px;
-}
-
-.nrm-style-mini-spans > span {
-  border-radius: 2px;
-}
-
-.nrm-style-mini-wide {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.nrm-style-mini-deck-row {
-  height: 20px;
-  display: grid;
-  grid-template-columns: 1fr 1.3fr 0.9fr;
-  gap: 4px;
-}
-
-.nrm-style-mini-deck-row > span {
-  border-radius: 4px;
-  border: 1px solid;
-}
-
-.nrm-style-mini-dual {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-}
-
-.nrm-style-mini-zen {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.nrm-style-mini-capsule {
-  height: 11px;
-  border-radius: 99px;
-  border: 1px solid;
-  padding: 2px 4px;
-  display: flex;
-  gap: 3px;
-}
-
-.nrm-style-mini-capsule > span {
-  border-radius: 99px;
-}
-
-.nrm-style-mini-flow {
-  height: 11px;
-  display: grid;
-  grid-template-columns: 1fr 1.2fr 1fr;
-  gap: 3px;
-}
-
-.nrm-style-mini-flow > span {
-  border-radius: 3px;
-  border: 1px solid;
-}
-
-.nrm-style-card-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.nrm-style-card-title-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 0.8rem;
-}
-
-.nrm-style-card-num {
-  font-family: var(--nrm-font-mono);
-  font-size: 0.7rem;
-  color: var(--nrm-accent);
-  font-weight: 700;
-}
-
-.nrm-style-default-badge {
-  margin-left: auto;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--nrm-accent) 20%, transparent);
-  color: var(--nrm-accent);
-  font-size: 0.65rem;
-  font-weight: 700;
-}
-
-.nrm-style-card-tagline {
-  margin: 0;
-  font-size: 0.72rem;
-  line-height: 1.35;
-  color: var(--nrm-text-muted);
-}
-
-.nrm-style-card-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-top: 2px;
-}
-
-.nrm-style-motion-chip {
-  font-family: var(--nrm-font-mono);
-  font-size: 0.66rem;
-  color: var(--nrm-text-muted);
-}
-
-.nrm-style-swatches {
-  display: inline-flex;
-  gap: 3px;
-}
-
-.nrm-style-swatches > i {
-  display: block;
-  width: 9px;
-  height: 9px;
-  border-radius: 99px;
-  border: 1px solid rgba(255, 255, 255, 0.25);
-}
-
-/* Quick Style Pill in Top Bar */
-.nrm-style-topbar-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  height: 30px;
-  padding: 0 11px;
-  border: 1px solid var(--nrm-border-strong);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--nrm-accent) 10%, var(--nrm-bg-raised));
-  color: var(--nrm-text-primary);
-  font-size: 0.76rem;
-  font-weight: 600;
-  white-space: nowrap;
-  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms ease, background-color 150ms ease;
-}
-
-.nrm-style-topbar-btn:hover {
-  border-color: var(--nrm-accent);
-  background: color-mix(in srgb, var(--nrm-accent) 18%, var(--nrm-bg-raised));
-  transform: translateY(-1px);
-}
-
-/* ==========================================================================
-   FINAL VISUAL POLISH OVERRIDES (verified via 1440x900 live screenshots)
-   ========================================================================== */
-
-/* Relocate floating Display button cleanly into the top bar on top-dock layouts so it NEVER overlaps Mosaic Spans */
-html[data-nirmal-layout='spatial-glass'] .nirmal-prefs-root,
-html:not([data-nirmal-layout]) .nirmal-prefs-root,
-html[data-nirmal-layout='dual-bay'] .nirmal-prefs-root,
-html[data-nirmal-layout='daylight-atelier'] .nirmal-prefs-root,
-html[data-nirmal-layout='wide-deck'] .nirmal-prefs-root,
-html[data-nirmal-layout='oled-focus'] .nirmal-prefs-root {
-  position: fixed;
-  top: 17px;
-  right: 88px;
-  left: auto;
-  bottom: auto;
-  z-index: 40;
-}
-
-html[data-nirmal-layout='dual-bay'] .nirmal-prefs-root,
-html[data-nirmal-layout='wide-deck'] .nirmal-prefs-root {
-  top: 8px;
-  right: 86px;
-}
-
-html[data-nirmal-layout='daylight-atelier'] .nirmal-prefs-root,
-html[data-nirmal-layout='oled-focus'] .nirmal-prefs-root {
-  top: 12px;
-  right: 86px;
-}
-
-html[data-nirmal-layout='spatial-glass'] .nirmal-prefs-trigger,
-html:not([data-nirmal-layout]) .nirmal-prefs-trigger,
-html[data-nirmal-layout='dual-bay'] .nirmal-prefs-trigger,
-html[data-nirmal-layout='daylight-atelier'] .nirmal-prefs-trigger,
-html[data-nirmal-layout='wide-deck'] .nirmal-prefs-trigger,
-html[data-nirmal-layout='oled-focus'] .nirmal-prefs-trigger {
-  min-height: 28px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 999px;
-  display: inline-flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 5px;
-  font-size: 0.72rem;
-}
-
-/* Keep Monitor Header crisp on a single row without wrapping zoom pills */
-.pro-monitor-header {
-  gap: 6px 8px;
-  min-height: 40px;
-  padding: 6px 10px;
-}
-
-.pro-monitor-title {
-  min-width: 105px;
-  flex: 1 1 115px;
-}
-
-.pro-hud-pill {
-  padding: 2px 6px;
-  font-size: 0.7rem;
-}
-
-.pro-segment-btn {
-  padding: 2px 7px;
-  font-size: 0.71rem;
-}
-
-/* Give Wide Deck even more vertical cinema presence & tighter 3-column lower console */
-@media (min-width: 960px) {
-  html[data-nirmal-layout='wide-deck'] .pro-studio-workspace {
-    grid-template-rows: minmax(360px, 1.7fr) minmax(200px, 0.72fr);
+    html[data-nirmal-layout-morph='true'] .m3-main-canvas,
+    .pro-kinetic-node,
+    .pro-kinetic-node-active {
+      transform: none;
+    }
   }
 }
