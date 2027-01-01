@@ -6,9 +6,645 @@ import bisect
 import math
 import uuid
 from collections import defaultdict
-from typing import Iterable, Sequence
+from collections.abc import Callable, Mapping
+from typing import Any, Iterable, Literal, Sequence
 
 from .types import Box, Detection, POSITIVE_SPAN_KINDS, PositiveSpanKind, ScanSpan
+
+CoverageMode = Literal["auto_spans", "manual_brush", "full_frame"]
+COVERAGE_MODES: frozenset[str] = frozenset({"auto_spans", "manual_brush", "full_frame"})
+PROPAGATE_MODES: frozenset[str] = frozenset({"none", "bbox_track", "optical_flow"})
+
+
+def validate_coverage_mode(mode: str) -> CoverageMode:
+    """Validate and return one of ``auto_spans``, ``manual_brush``, or ``full_frame``."""
+
+    if not isinstance(mode, str) or mode not in COVERAGE_MODES:
+        raise ValueError(
+            f"coverage_mode must be one of {sorted(COVERAGE_MODES)}; got {mode!r}"
+        )
+    return mode  # type: ignore[return-value]
+
+
+def apply_span_toggles(
+    spans: Sequence[ScanSpan],
+    *,
+    include_span_ids: Iterable[str] | None = None,
+    exclude_span_ids: Iterable[str] | None = None,
+) -> tuple[ScanSpan, ...]:
+    """Apply user include/exclude toggles to auto-detected spans.
+
+    ``exclude_span_ids`` always takes precedence over ``include_span_ids``.
+    Clean passthrough spans remain untouched so frame partitioning stays valid.
+    """
+
+    include_set = frozenset(include_span_ids) if include_span_ids is not None else None
+    exclude_set = frozenset(exclude_span_ids) if exclude_span_ids is not None else frozenset()
+    output: list[ScanSpan] = []
+    for span in spans:
+        if span.kind == "clean_passthrough":
+            output.append(span)
+            continue
+        if span.span_id in exclude_set:
+            state = "disabled"
+        elif include_set is not None:
+            state = "enabled" if span.span_id in include_set else "disabled"
+        else:
+            state = span.state
+        if state == span.state:
+            output.append(span)
+        else:
+            output.append(ScanSpan(
+                span_id=span.span_id,
+                start_frame=span.start_frame,
+                end_frame=span.end_frame,
+                kind=span.kind,
+                state=state,
+                shot_id=span.shot_id,
+                confidence=span.confidence,
+                rois=span.rois,
+                context_start_frame=span.context_start_frame,
+                context_end_frame=span.context_end_frame,
+                retry_count=span.retry_count,
+            ))
+    return tuple(output)
+
+
+def _normalize_stroke(
+    stroke: Mapping[str, Any],
+    *,
+    frame_count: int | None = None,
+) -> dict[str, Any]:
+    points_raw = stroke.get("points")
+    if not isinstance(points_raw, Sequence) or isinstance(points_raw, (str, bytes)) or not points_raw:
+        raise ValueError("manual brush stroke requires a non-empty points sequence")
+    points: list[tuple[float, float]] = []
+    for pt in points_raw:
+        if not isinstance(pt, Sequence) or isinstance(pt, (str, bytes)) or len(pt) != 2:
+            raise ValueError("each brush stroke point must be a (x, y) normalized pair")
+        nx, ny = float(pt[0]), float(pt[1])
+        if not (math.isfinite(nx) and math.isfinite(ny)) or not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
+            raise ValueError("brush stroke point coordinates must be finite and within [0, 1]")
+        points.append((nx, ny))
+
+    radius_px = float(stroke.get("radius_px", 0.0))
+    if isinstance(stroke.get("radius_px"), bool) or not math.isfinite(radius_px) or radius_px <= 0.0:
+        raise ValueError("manual brush stroke radius_px must be positive and finite")
+
+    frame_index = stroke.get("frame_index", 0)
+    if type(frame_index) is not int or frame_index < 0:
+        raise ValueError("manual brush stroke frame_index must be a non-negative integer")
+    if frame_count is not None and frame_index >= frame_count:
+        raise ValueError("manual brush stroke frame_index is outside the source frame count")
+
+    start_raw = stroke.get("start_frame")
+    end_raw = stroke.get("end_frame")
+    start_frame = frame_index if start_raw is None else start_raw
+    end_frame = frame_index if end_raw is None else end_raw
+    if type(start_frame) is not int or type(end_frame) is not int or start_frame < 0 or end_frame < start_frame:
+        raise ValueError("manual brush stroke start_frame/end_frame must form a valid inclusive range")
+    if frame_count is not None:
+        start_frame = min(start_frame, frame_count - 1)
+        end_frame = min(end_frame, frame_count - 1)
+        if end_frame < start_frame:
+            start_frame = end_frame = frame_index
+
+    propagate_mode = stroke.get("propagate_mode", "none")
+    if not isinstance(propagate_mode, str) or propagate_mode not in PROPAGATE_MODES:
+        raise ValueError(f"propagate_mode must be one of {sorted(PROPAGATE_MODES)}; got {propagate_mode!r}")
+
+    stroke_id = str(stroke.get("stroke_id") or "")
+    erase = bool(stroke.get("erase", False))
+    return {
+        "stroke_id": stroke_id,
+        "frame_index": frame_index,
+        "start_frame": start_frame,
+        "end_frame": end_frame,
+        "propagate_mode": propagate_mode,
+        "points": tuple(points),
+        "radius_px": radius_px,
+        "erase": erase,
+    }
+
+
+def brush_stroke_to_box(
+    stroke: Mapping[str, Any],
+    frame_width: int,
+    frame_height: int,
+) -> Box | None:
+    """Convert a normalized ``ManualBrushStroke`` into a clamped pixel ``Box``."""
+
+    if frame_width <= 0 or frame_height <= 0:
+        raise ValueError("frame dimensions must be positive")
+    parsed = _normalize_stroke(stroke)
+    xs = [pt[0] * frame_width for pt in parsed["points"]]
+    ys = [pt[1] * frame_height for pt in parsed["points"]]
+    r = parsed["radius_px"]
+    raw_box = Box(min(xs) - r, min(ys) - r, max(xs) + r, max(ys) + r)
+    try:
+        return raw_box.clamped(frame_width, frame_height)
+    except ValueError:
+        return None
+
+
+def _stroke_distance_mask(
+    xs: Any,
+    ys: Any,
+    points: Sequence[tuple[float, float]],
+    frame_width: int,
+    frame_height: int,
+    radius_px: float,
+) -> Any:
+    import numpy as np
+
+    r2 = radius_px * radius_px
+    mask = np.zeros((frame_height, frame_width), dtype=bool)
+    px_pts = [(pt[0] * frame_width, pt[1] * frame_height) for pt in points]
+    if len(px_pts) == 1:
+        cx, cy = px_pts[0]
+        return ((xs - cx) ** 2 + (ys - cy) ** 2) <= r2
+    for (x1, y1), (x2, y2) in zip(px_pts[:-1], px_pts[1:]):
+        vx, vy = x2 - x1, y2 - y1
+        seg_len2 = vx * vx + vy * vy
+        if seg_len2 <= 1e-12:
+            d2 = (xs - x1) ** 2 + (ys - y1) ** 2
+        else:
+            t = np.clip(((xs - x1) * vx + (ys - y1) * vy) / seg_len2, 0.0, 1.0)
+            proj_x = x1 + t * vx
+            proj_y = y1 + t * vy
+            d2 = (xs - proj_x) ** 2 + (ys - proj_y) ** 2
+        mask |= d2 <= r2
+    return mask
+
+
+def rasterize_brush_strokes_mask(
+    strokes: Sequence[Mapping[str, Any]],
+    frame_width: int,
+    frame_height: int,
+    *,
+    frame_index: int | None = None,
+) -> Any:
+    """Rasterize ordered ``ManualBrushStroke`` payloads into an ``(H, W)`` bool mask.
+
+    Additive strokes set pixels to ``True`` and ``erase=True`` strokes clear them
+    in stroke order. When ``frame_index`` is supplied, only strokes covering
+    that frame are applied.
+    """
+
+    import numpy as np
+
+    if frame_width <= 0 or frame_height <= 0:
+        raise ValueError("frame dimensions must be positive")
+    mask = np.zeros((frame_height, frame_width), dtype=bool)
+    if not strokes:
+        return mask
+    ys = (np.arange(frame_height, dtype=np.float32) + 0.5)[:, None]
+    xs = (np.arange(frame_width, dtype=np.float32) + 0.5)[None, :]
+    for raw in strokes:
+        parsed = _normalize_stroke(raw)
+        if frame_index is not None and not (parsed["start_frame"] <= frame_index <= parsed["end_frame"]):
+            continue
+        stroke_mask = _stroke_distance_mask(
+            xs, ys, parsed["points"], frame_width, frame_height, parsed["radius_px"]
+        )
+        if parsed["erase"]:
+            mask &= ~stroke_mask
+        else:
+            mask |= stroke_mask
+    return mask
+
+
+def _mask_to_box(mask: Any) -> Box | None:
+    import numpy as np
+
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return None
+    return Box(float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1))
+
+
+def propagate_brush_bbox(
+    anchor_box: Box,
+    start_frame: int,
+    end_frame: int,
+    anchor_frame: int,
+    *,
+    target_box: Box | None = None,
+    target_frame: int | None = None,
+    frame_width: int,
+    frame_height: int,
+) -> dict[int, Box]:
+    """Deterministically propagate/interpolate a brush bounding box across frames."""
+
+    if start_frame < 0 or end_frame < start_frame:
+        raise ValueError("invalid inclusive frame range")
+    clamped_anchor = anchor_box.clamped(frame_width, frame_height)
+    out: dict[int, Box] = {}
+    if target_box is None or target_frame is None or target_frame == anchor_frame:
+        for fi in range(start_frame, end_frame + 1):
+            out[fi] = clamped_anchor
+        return out
+
+    clamped_target = target_box.clamped(frame_width, frame_height)
+    lo_f, lo_b = (anchor_frame, clamped_anchor) if anchor_frame < target_frame else (target_frame, clamped_target)
+    hi_f, hi_b = (target_frame, clamped_target) if anchor_frame < target_frame else (anchor_frame, clamped_anchor)
+    span = float(hi_f - lo_f)
+    for fi in range(start_frame, end_frame + 1):
+        if fi <= lo_f:
+            out[fi] = lo_b
+        elif fi >= hi_f:
+            out[fi] = hi_b
+        else:
+            t = (fi - lo_f) / span
+            out[fi] = Box(
+                lo_b.x0 + (hi_b.x0 - lo_b.x0) * t,
+                lo_b.y0 + (hi_b.y0 - lo_b.y0) * t,
+                lo_b.x1 + (hi_b.x1 - lo_b.x1) * t,
+                lo_b.y1 + (hi_b.y1 - lo_b.y1) * t,
+            ).clamped(frame_width, frame_height)
+    return out
+
+
+def _to_gray_f32(frame: Any) -> Any:
+    import numpy as np
+
+    arr = np.asarray(frame, dtype=np.float32)
+    if arr.ndim == 2:
+        return arr
+    if arr.ndim == 3 and arr.shape[2] >= 3:
+        return arr[..., 0] * 0.299 + arr[..., 1] * 0.587 + arr[..., 2] * 0.114
+    raise ValueError("frames for optical_flow propagation must be HxW or HxWx3 arrays")
+
+
+def _track_patch_sad(
+    prev_gray: Any,
+    next_gray: Any,
+    box: Box,
+    *,
+    search_radius: int = 16,
+) -> tuple[float, float]:
+    """Estimate integer ``(dx, dy)`` motion of ``box`` using SAD block matching."""
+
+    import numpy as np
+
+    h, w = prev_gray.shape[:2]
+    x0 = max(0, int(round(box.x0)))
+    y0 = max(0, int(round(box.y0)))
+    x1 = min(w, int(round(box.x1)))
+    y1 = min(h, int(round(box.y1)))
+    pw, ph = x1 - x0, y1 - y0
+    if pw < 4 or ph < 4:
+        return 0.0, 0.0
+
+    # Downsample stride keeps large brush ROIs fast while preserving coarse-to-fine accuracy.
+    step = max(1, min(pw, ph) // 32)
+    template = prev_gray[y0:y1:step, x0:x1:step]
+    th, tw = template.shape[:2]
+    if float(np.std(template)) < 1e-3:
+        return 0.0, 0.0
+
+    best_dx = 0
+    best_dy = 0
+    best_err = float("inf")
+    coarse_step = max(1, step)
+    candidates: list[tuple[int, int]] = []
+    for dy in range(-search_radius, search_radius + 1, coarse_step):
+        ny0 = y0 + dy
+        ny1 = ny0 + th * step
+        if ny0 < 0 or ny1 > h:
+            continue
+        for dx in range(-search_radius, search_radius + 1, coarse_step):
+            nx0 = x0 + dx
+            nx1 = nx0 + tw * step
+            if nx0 < 0 or nx1 > w:
+                continue
+            cand = next_gray[ny0:ny1:step, nx0:nx1:step]
+            if cand.shape != template.shape:
+                continue
+            err = float(np.mean(np.abs(cand - template)))
+            if err < best_err - 1e-6:
+                best_err = err
+                best_dx = dx
+                best_dy = dy
+                candidates = [(dx, dy)]
+            elif abs(err - best_err) <= 1e-6:
+                candidates.append((dx, dy))
+    if candidates:
+        best_dx, best_dy = min(candidates, key=lambda d: d[0] * d[0] + d[1] * d[1])
+
+    # Local 1-pixel refinement when coarse step > 1.
+    if coarse_step > 1:
+        base_dx, base_dy = best_dx, best_dy
+        full_tpl = prev_gray[y0:y1, x0:x1]
+        best_fine_err = float("inf")
+        for dy in range(base_dy - coarse_step, base_dy + coarse_step + 1):
+            ny0, ny1 = y0 + dy, y1 + dy
+            if ny0 < 0 or ny1 > h:
+                continue
+            for dx in range(base_dx - coarse_step, base_dx + coarse_step + 1):
+                nx0, nx1 = x0 + dx, x1 + dx
+                if nx0 < 0 or nx1 > w:
+                    continue
+                cand = next_gray[ny0:ny1, nx0:nx1]
+                err = float(np.mean(np.abs(cand - full_tpl)))
+                if err < best_fine_err - 1e-6:
+                    best_fine_err = err
+                    best_dx, best_dy = dx, dy
+    return float(best_dx), float(best_dy)
+
+
+def _shift_box(box: Box, dx: float, dy: float, width: int, height: int) -> Box:
+    bw = box.x1 - box.x0
+    bh = box.y1 - box.y0
+    nx0 = min(max(box.x0 + dx, 0.0), max(0.0, width - bw))
+    ny0 = min(max(box.y0 + dy, 0.0), max(0.0, height - bh))
+    return Box(nx0, ny0, nx0 + bw, ny0 + bh).clamped(width, height)
+
+
+def propagate_brush_optical_flow(
+    anchor_box: Box,
+    anchor_frame: int,
+    start_frame: int,
+    end_frame: int,
+    *,
+    frames: Mapping[int, Any] | Callable[[int], Any | None] | None = None,
+    frame_width: int,
+    frame_height: int,
+    search_radius: int = 16,
+) -> dict[int, Box]:
+    """Track a brush ROI box across ``[start_frame, end_frame]`` via SAD block matching.
+
+    Falls back deterministically to holding the last known box whenever a frame
+    is unavailable or no frame source is provided.
+    """
+
+    if start_frame < 0 or end_frame < start_frame:
+        raise ValueError("invalid inclusive frame range")
+    if search_radius < 1:
+        raise ValueError("search_radius must be positive")
+    anchor = anchor_box.clamped(frame_width, frame_height)
+    result: dict[int, Box] = {anchor_frame: anchor}
+
+    def _get_gray(fi: int):
+        if frames is None:
+            return None
+        raw = frames(fi) if callable(frames) else frames.get(fi)
+        if raw is None:
+            return None
+        return _to_gray_f32(raw)
+
+    anchor_gray = _get_gray(anchor_frame)
+    # Forward pass.
+    curr_box = anchor
+    prev_gray = anchor_gray
+    for fi in range(anchor_frame + 1, end_frame + 1):
+        curr_gray = _get_gray(fi)
+        if prev_gray is not None and curr_gray is not None:
+            dx, dy = _track_patch_sad(prev_gray, curr_gray, curr_box, search_radius=search_radius)
+            curr_box = _shift_box(curr_box, dx, dy, frame_width, frame_height)
+            prev_gray = curr_gray
+        result[fi] = curr_box
+
+    # Backward pass.
+    curr_box = anchor
+    prev_gray = anchor_gray
+    for fi in range(anchor_frame - 1, start_frame - 1, -1):
+        curr_gray = _get_gray(fi)
+        if prev_gray is not None and curr_gray is not None:
+            dx, dy = _track_patch_sad(prev_gray, curr_gray, curr_box, search_radius=search_radius)
+            curr_box = _shift_box(curr_box, dx, dy, frame_width, frame_height)
+            prev_gray = curr_gray
+        result[fi] = curr_box
+
+    return {fi: result[fi] for fi in range(start_frame, end_frame + 1)}
+
+
+def _subtract_erase_box(box: Box, erase_box: Box, frame_width: int, frame_height: int) -> Box | None:
+    """Subtract an axis-aligned erase box conservatively via raster mask bounds."""
+
+    import numpy as np
+
+    ix0 = max(box.x0, erase_box.x0)
+    iy0 = max(box.y0, erase_box.y0)
+    ix1 = min(box.x1, erase_box.x1)
+    iy1 = min(box.y1, erase_box.y1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return box
+    # Full cover -> erase completely.
+    if ix0 <= box.x0 and iy0 <= box.y0 and ix1 >= box.x1 and iy1 >= box.y1:
+        return None
+    bx0, by0 = max(0, int(math.floor(box.x0))), max(0, int(math.floor(box.y0)))
+    bx1, by1 = min(frame_width, int(math.ceil(box.x1))), min(frame_height, int(math.ceil(box.y1)))
+    local = np.ones((by1 - by0, bx1 - bx0), dtype=bool)
+    ex0 = max(0, int(math.floor(ix0)) - bx0)
+    ey0 = max(0, int(math.floor(iy0)) - by0)
+    ex1 = min(bx1 - bx0, int(math.ceil(ix1)) - bx0)
+    ey1 = min(by1 - by0, int(math.ceil(iy1)) - by0)
+    local[ey0:ey1, ex0:ex1] = False
+    rem = _mask_to_box(local)
+    if rem is None:
+        return None
+    return Box(rem.x0 + bx0, rem.y0 + by0, rem.x1 + bx0, rem.y1 + by0).clamped(frame_width, frame_height)
+
+
+def manual_brush_strokes_to_spans(
+    strokes: Sequence[Mapping[str, Any]],
+    *,
+    frame_count: int,
+    frame_width: int,
+    frame_height: int,
+    forced_kind: PositiveSpanKind = "mosaic_ltx",
+    frames: Mapping[int, Any] | Callable[[int], Any | None] | None = None,
+    hard_cut_frames: Iterable[int] = (),
+    context_padding_frames: int = 12,
+    include_clean_spans: bool = True,
+    search_radius: int = 16,
+) -> tuple[ScanSpan, ...]:
+    """Convert ``ManualBrushStroke`` payloads into canonical per-frame ``ScanSpan`` objects.
+
+    Supports ``propagate_mode`` values ``none``, ``bbox_track`` (interpolates
+    matching ``stroke_id`` anchors or holds across ``[start_frame, end_frame]``),
+    and ``optical_flow`` (deterministic block-matching tracking when ``frames``
+    are supplied). Erase strokes subtract coverage in stroke order.
+    """
+
+    if frame_count < 0 or frame_width <= 0 or frame_height <= 0:
+        raise ValueError("frame_count must be non-negative and dimensions must be positive")
+    if forced_kind not in POSITIVE_SPAN_KINDS:
+        raise ValueError("forced_kind must be a supported positive span kind")
+    if frame_count == 0:
+        return ()
+
+    parsed_strokes = [_normalize_stroke(raw, frame_count=frame_count) for raw in strokes]
+
+    # Index additive bbox_track anchors sharing the same non-empty stroke_id for interpolation.
+    bbox_anchors: dict[str, list[tuple[int, Box]]] = defaultdict(list)
+    for item in parsed_strokes:
+        if not item["erase"] and item["propagate_mode"] == "bbox_track" and item["stroke_id"]:
+            box = brush_stroke_to_box(item, frame_width, frame_height)
+            if box is not None:
+                bbox_anchors[item["stroke_id"]].append((item["frame_index"], box))
+    for anchor_list in bbox_anchors.values():
+        anchor_list.sort(key=lambda pair: pair[0])
+
+    # Apply ordered additive and erase tracks per frame.
+    per_frame_boxes: dict[int, list[Box]] = defaultdict(list)
+    per_frame_erase_boxes: dict[int, list[Box]] = defaultdict(list)
+    for item in parsed_strokes:
+        anchor_box = brush_stroke_to_box(item, frame_width, frame_height)
+        if anchor_box is None:
+            continue
+        mode = item["propagate_mode"]
+        fi_anchor = item["frame_index"]
+        sf, ef = item["start_frame"], item["end_frame"]
+        if mode == "none":
+            tracked = {fi_anchor: anchor_box}
+        elif mode == "bbox_track":
+            sid = item["stroke_id"]
+            peers = [pair for pair in bbox_anchors.get(sid, ()) if pair[0] != fi_anchor] if sid and not item["erase"] else []
+            target = min(peers, key=lambda pair: abs(pair[0] - fi_anchor)) if peers else None
+            tracked = propagate_brush_bbox(
+                anchor_box,
+                sf,
+                ef,
+                fi_anchor,
+                target_box=target[1] if target is not None else None,
+                target_frame=target[0] if target is not None else None,
+                frame_width=frame_width,
+                frame_height=frame_height,
+            )
+        else:  # optical_flow
+            tracked = propagate_brush_optical_flow(
+                anchor_box,
+                fi_anchor,
+                sf,
+                ef,
+                frames=frames,
+                frame_width=frame_width,
+                frame_height=frame_height,
+                search_radius=search_radius,
+            )
+        if item["erase"]:
+            for fi, box in tracked.items():
+                if 0 <= fi < frame_count:
+                    per_frame_erase_boxes[fi].append(box)
+        else:
+            for fi, box in tracked.items():
+                if 0 <= fi < frame_count:
+                    per_frame_boxes[fi].append(box)
+
+    detections: list[Detection] = []
+    for fi in sorted(per_frame_boxes):
+        boxes = list(per_frame_boxes[fi])
+        for ebox in per_frame_erase_boxes.get(fi, ()):
+            updated: list[Box] = []
+            for b in boxes:
+                remainder = _subtract_erase_box(b, ebox, frame_width, frame_height)
+                if remainder is not None:
+                    updated.append(remainder)
+            boxes = updated
+        if not boxes:
+            continue
+        for b in boxes:
+            detections.append(Detection(fi, forced_kind, 1.0, b))
+
+    return group_positive_spans(
+        detections,
+        frame_count=frame_count,
+        frame_width=frame_width,
+        frame_height=frame_height,
+        gap_bridge_frames=0,
+        context_padding_frames=context_padding_frames,
+        hard_cut_frames=hard_cut_frames,
+        minimum_area_percent=0.0,
+        roi_ema_alpha=1.0,
+        include_clean_spans=include_clean_spans,
+    )
+
+
+def build_full_frame_spans(
+    *,
+    frame_count: int,
+    frame_width: int,
+    frame_height: int,
+    start_frame: int = 0,
+    end_frame: int | None = None,
+    kind: PositiveSpanKind = "mosaic_ltx",
+    hard_cut_frames: Iterable[int] = (),
+    context_padding_frames: int = 0,
+) -> tuple[ScanSpan, ...]:
+    """Emit full-frame ``[0, 0, width, height]`` restoration spans bypassing ROI skip.
+
+    Splits spans strictly at ``hard_cut_frames``. Frames outside
+    ``[start_frame, end_frame]`` (only when a sub-range is requested) are emitted
+    as ``clean_passthrough`` so the manifest still partitions the entire video.
+    """
+
+    if frame_count < 0 or frame_width <= 0 or frame_height <= 0:
+        raise ValueError("frame_count must be non-negative and dimensions must be positive")
+    if kind not in POSITIVE_SPAN_KINDS:
+        raise ValueError("kind must be a supported positive span kind")
+    if context_padding_frames < 0:
+        raise ValueError("context_padding_frames must be non-negative")
+    if frame_count == 0:
+        return ()
+
+    resolved_end = frame_count - 1 if end_frame is None else end_frame
+    if start_frame < 0 or resolved_end < start_frame or resolved_end >= frame_count:
+        raise ValueError("full_frame range must be within [0, frame_count - 1]")
+
+    boundaries = _scene_bounds(frame_count, hard_cut_frames)
+    full_box = Box(0.0, 0.0, float(frame_width), float(frame_height))
+    spans: list[ScanSpan] = []
+    for shot_index, shot_start in enumerate(boundaries[:-1]):
+        shot_end = boundaries[shot_index + 1] - 1
+        # Prefix outside requested range.
+        if start_frame > shot_start:
+            clean_end = min(shot_end, start_frame - 1)
+            if clean_end >= shot_start:
+                spans.append(ScanSpan(
+                    span_id=_span_id("clean_passthrough", shot_index, shot_start, clean_end),
+                    start_frame=shot_start,
+                    end_frame=clean_end,
+                    kind="clean_passthrough",
+                    state="detected",
+                    shot_id=shot_index,
+                    confidence=0.0,
+                    context_start_frame=shot_start,
+                    context_end_frame=clean_end,
+                ))
+        # Active full-frame restoration segment.
+        pos_start = max(shot_start, start_frame)
+        pos_end = min(shot_end, resolved_end)
+        if pos_start <= pos_end:
+            spans.append(ScanSpan(
+                span_id=_span_id(f"full_frame:{kind}", shot_index, pos_start, pos_end),
+                start_frame=pos_start,
+                end_frame=pos_end,
+                kind=kind,
+                state="enabled",
+                shot_id=shot_index,
+                confidence=1.0,
+                rois=tuple((fi, full_box) for fi in range(pos_start, pos_end + 1)),
+                context_start_frame=max(shot_start, pos_start - context_padding_frames),
+                context_end_frame=min(shot_end, pos_end + context_padding_frames),
+            ))
+        # Suffix outside requested range.
+        if resolved_end < shot_end:
+            clean_start = max(shot_start, resolved_end + 1)
+            if clean_start <= shot_end:
+                spans.append(ScanSpan(
+                    span_id=_span_id("clean_passthrough", shot_index, clean_start, shot_end),
+                    start_frame=clean_start,
+                    end_frame=shot_end,
+                    kind="clean_passthrough",
+                    state="detected",
+                    shot_id=shot_index,
+                    confidence=0.0,
+                    context_start_frame=clean_start,
+                    context_end_frame=shot_end,
+                ))
+    return tuple(sorted(spans, key=lambda span: (span.start_frame, span.end_frame, span.kind, span.span_id)))
 
 
 _SPAN_NAMESPACE = uuid.UUID("8c51de2f-83f3-4b37-8e9c-246c4bdbd46c")

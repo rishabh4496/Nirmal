@@ -17,6 +17,13 @@ import numpy as np
 
 from nirmal.model_paths import default_models_root
 
+from .frequency import (
+    Sensitivity,
+    SensitivityPreset,
+    classify_blur_artifact,
+    get_sensitivity_calibration,
+    normalize_sensitivity,
+)
 from .types import Box, Detection
 
 try:  # pragma: no cover - availability is environment-specific
@@ -31,6 +38,7 @@ class MosaicCandidate:
     block_w: int
     block_h: int
     confidence: float
+    artifact_type: str = "mosaic_coarse"
 
     def __post_init__(self) -> None:
         if self.block_w < 1 or self.block_h < 1:
@@ -43,6 +51,9 @@ class MosaicCandidate:
 class BlurCandidate:
     box: Box
     confidence: float
+    artifact_type: str = "defocus_blur"
+    directional_coherence: float = 0.0
+    motion_angle_deg: float | None = None
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.confidence) or not 0.0 <= self.confidence <= 1.0:
@@ -107,15 +118,45 @@ def _period_ratio_y(gradient: np.ndarray, period: int) -> tuple[np.ndarray, np.n
     return ratio.astype(np.float32), repeated_edge.astype(np.float32)
 
 
-def _period_support(ratio: np.ndarray, edge: np.ndarray) -> float:
+def _period_support(
+    ratio: np.ndarray,
+    edge: np.ndarray,
+    *,
+    ratio_threshold: float = 3.2,
+    edge_threshold: float = 8.0,
+) -> float:
     if ratio.size == 0:
         return 0.0
-    supported = (ratio >= 3.2) & (edge >= 8.0)
+    supported = (ratio >= ratio_threshold) & (edge >= edge_threshold)
     if not supported.any():
         return 0.0
     # The square root keeps a very small, strongly pixelated face competitive
     # with larger, lower-contrast regions when choosing candidate periods.
     return float(np.sqrt(np.count_nonzero(supported)) * np.mean(np.minimum(ratio[supported], 12.0)))
+
+
+def _binary_closing_3x3(mask: np.ndarray) -> np.ndarray:
+    """Fast 3x3 binary closing with pure-NumPy fallback when SciPy is absent."""
+
+    if _ndi is not None:
+        return _ndi.binary_closing(mask, structure=np.ones((3, 3), dtype=bool))
+    dil = _dilate_axis(_dilate_axis(mask.astype(np.uint8), 3, axis=1), 3, axis=0) > 0
+    er = ~(_dilate_axis(_dilate_axis((~dil).astype(np.uint8), 3, axis=1), 3, axis=0) > 0)
+    return er
+
+
+def _binary_opening_3x3(mask: np.ndarray) -> np.ndarray:
+    if _ndi is not None:
+        return _ndi.binary_opening(mask, structure=np.ones((3, 3), dtype=bool))
+    er = ~(_dilate_axis(_dilate_axis((~mask).astype(np.uint8), 3, axis=1), 3, axis=0) > 0)
+    return _dilate_axis(_dilate_axis(er.astype(np.uint8), 3, axis=1), 3, axis=0) > 0
+
+
+def _binary_closing_k(mask: np.ndarray, size: int) -> np.ndarray:
+    if _ndi is not None:
+        return _ndi.binary_closing(mask, structure=np.ones((size, size), dtype=bool))
+    dil = _dilate_axis(_dilate_axis(mask.astype(np.uint8), size, axis=1), size, axis=0) > 0
+    return ~(_dilate_axis(_dilate_axis((~dil).astype(np.uint8), size, axis=1), size, axis=0) > 0)
 
 
 def _dilate_axis(values: np.ndarray, size: int, axis: int) -> np.ndarray:
@@ -187,6 +228,47 @@ def _box_iou(left: Box, right: Box) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def _fundamental_pitch(gradient_1d: np.ndarray, period: int, *, min_block: int = 4) -> int:
+    """Reduce a harmonic period (e.g. 12/16/24) to its fundamental block pitch when supported."""
+
+    if period < min_block * 2 or gradient_1d.size < min_block * 2:
+        return period
+
+    def _phase_stats(p: int) -> tuple[float, float, float]:
+        best = (0.0, 0.0, 999.0)
+        for phase in range(p):
+            peaks = gradient_1d[phase::p]
+            if peaks.size < 2:
+                continue
+            mask = np.ones(gradient_1d.size, dtype=bool)
+            mask[phase::p] = False
+            interior = gradient_1d[mask]
+            if interior.size == 0:
+                continue
+            # Lower quartile rejects half-period false divisors where every other
+            # boundary line is flat (0.0) even when peaks.size is even.
+            peak_q25 = float(np.percentile(peaks, 25))
+            if peak_q25 < 2.0:
+                continue
+            peak_med = float(np.median(peaks))
+            int_med = float(np.median(interior))
+            contrast = peak_med / (int_med + 1.0)
+            if contrast > best[0]:
+                best = (contrast, peak_q25, int_med)
+        return best
+
+    base_score, _, _ = _phase_stats(period)
+    best_p = period
+    for divisor in range(min_block, period // 2 + 1):
+        if period % divisor != 0:
+            continue
+        score, peak_q25, int_med = _phase_stats(divisor)
+        if (int_med <= 0.5 and peak_q25 >= 2.5) or score >= max(2.2, base_score * 0.65):
+            best_p = divisor
+            break
+    return best_p
+
+
 def _dedupe_mosaics(candidates: Iterable[MosaicCandidate]) -> list[MosaicCandidate]:
     result: list[MosaicCandidate] = []
     for item in sorted(candidates, key=lambda candidate: (-candidate.confidence, candidate.box.area)):
@@ -201,19 +283,28 @@ def detect_mosaic_blocks(
     *,
     min_block: int = 4,
     max_block: int = 64,
-    min_area_percent: float = 0.25,
+    min_area_percent: float | None = None,
+    sensitivity: Sensitivity | SensitivityPreset | str = "balanced",
 ) -> list[MosaicCandidate]:
     """Find locally repeated horizontal/vertical step lattices.
 
-    Periods are estimated independently on each axis, so rectangular grids such
-    as 33x19 are supported. A local block-interior flatness ratio rejects most
-    natural texture that happens to contain repeated edges.
+    Supports ``"low"``, ``"balanced"`` (alias ``"normal"``), and ``"aggressive"``
+    (alias ``"high"``) sensitivity presets. Periods are estimated independently
+    on each axis down to 4px blocks, classifying each candidate as
+    ``"mosaic_fine"`` (max block <= 8px) or ``"mosaic_coarse"``.
     """
 
     if type(min_block) is not int or type(max_block) is not int or min_block < 2 or max_block < min_block:
         raise ValueError("block range must contain positive integer periods")
-    if not math.isfinite(min_area_percent) or not 0.0 <= min_area_percent <= 100.0:
+    cal = get_sensitivity_calibration(sensitivity)
+    resolved_min_area = cal.mosaic_min_area_percent if min_area_percent is None else min_area_percent
+    if not math.isfinite(resolved_min_area) or not 0.0 <= resolved_min_area <= 100.0:
         raise ValueError("min_area_percent must be in [0, 100]")
+    ratio_thresh = cal.mosaic_ratio_threshold
+    edge_thresh = cal.mosaic_edge_threshold
+    grid_score_min = cal.mosaic_grid_score_min
+    conf_min = cal.mosaic_confidence_min
+
     image = _rgb_array(image_rgb)
     gray = _gray(image)
     height, width = gray.shape
@@ -228,12 +319,12 @@ def detect_mosaic_blocks(
     rank_gy = gy[:, ::2]
     for period in range(min_block, min(max_block, width - 2) + 1):
         ratio, edge = _period_ratio_x(rank_gx, period)
-        support = _period_support(ratio, edge)
+        support = _period_support(ratio, edge, ratio_threshold=ratio_thresh, edge_threshold=edge_thresh)
         if support:
             x_periods.append((support, period))
     for period in range(min_block, min(max_block, height - 2) + 1):
         ratio, edge = _period_ratio_y(rank_gy, period)
-        support = _period_support(ratio, edge)
+        support = _period_support(ratio, edge, ratio_threshold=ratio_thresh, edge_threshold=edge_thresh)
         if support:
             y_periods.append((support, period))
     if not x_periods or not y_periods:
@@ -256,18 +347,18 @@ def detect_mosaic_blocks(
         if len(y_selected) >= 9:
             break
 
-    minimum_area = width * height * min_area_percent / 100.0
+    minimum_area = width * height * resolved_min_area / 100.0
     candidates: list[MosaicCandidate] = []
     x_maps: dict[int, np.ndarray] = {}
     y_maps: dict[int, np.ndarray] = {}
     for block_w in x_selected:
         x_ratio, x_edge = _period_ratio_x(gx, block_w)
-        x_support = np.where((x_ratio >= 3.2) & (x_edge >= 8.0), np.minimum(x_ratio / 5.0, 2.2), 0.0)
+        x_support = np.where((x_ratio >= ratio_thresh) & (x_edge >= edge_thresh), np.minimum(x_ratio / 5.0, 2.2), 0.0)
         x_support = np.pad(x_support, ((0, 0), (0, block_w + 1)))[:, :width]
         x_maps[block_w] = _dilate_axis(x_support, block_w, axis=1)
     for block_h in y_selected:
         y_ratio, y_edge = _period_ratio_y(gy, block_h)
-        y_support = np.where((y_ratio >= 3.2) & (y_edge >= 8.0), np.minimum(y_ratio / 5.0, 2.2), 0.0)
+        y_support = np.where((y_ratio >= ratio_thresh) & (y_edge >= edge_thresh), np.minimum(y_ratio / 5.0, 2.2), 0.0)
         y_support = np.pad(y_support, ((0, block_h + 1), (0, 0)))[:height, :]
         y_maps[block_h] = _dilate_axis(y_support, block_h, axis=0)
     for block_w, x_support in x_maps.items():
@@ -276,27 +367,47 @@ def detect_mosaic_blocks(
             # different pixels of the same grid. Their dilated union retains a
             # tiny face mosaic with only one or two internal edges per axis.
             grid_score = np.maximum(x_support, y_support)
-            mask = grid_score >= 0.78
+            mask = grid_score >= grid_score_min
             if not mask.any():
                 continue
-            if _ndi is not None:
-                mask = _ndi.binary_closing(mask, structure=np.ones((3, 3), dtype=bool))
+            mask = _binary_closing_3x3(mask)
+            # Require two-axis lattice agreement so isolated 1D natural stripes
+            # do not trip aggressive presets, while allowing sparse fine grids (<= 8px).
+            is_fine_pair = max(block_w, block_h) <= 8
+            if is_fine_pair:
+                two_axis_ratio = 0.01 if cal.preset == "aggressive" else 0.02
+            else:
+                two_axis_ratio = 0.015 if cal.preset == "aggressive" else 0.025
             for x0, y0, x1, y1, fill in _component_boxes(mask):
                 area = (x1 - x0) * (y1 - y0)
                 if area < minimum_area or fill < 0.22:
                     continue
+                both_axes = (x_support[y0:y1, x0:x1] >= grid_score_min) & (y_support[y0:y1, x0:x1] >= grid_score_min)
+                if float(np.count_nonzero(both_axes)) < max(1.0, area * two_axis_ratio):
+                    continue
                 region_score = float(np.mean(grid_score[y0:y1, x0:x1]))
-                confidence = float(np.clip((region_score - 0.52) / 1.35, 0.0, 1.0))
-                if confidence < 0.12:
+                confidence = float(np.clip((region_score - (grid_score_min - 0.26)) / 1.35, 0.0, 1.0))
+                if confidence < conf_min:
                     continue
                 pad_x, pad_y = block_w // 2, block_h // 2
-                box = Box(
-                    float(max(0, x0 - pad_x)),
-                    float(max(0, y0 - pad_y)),
-                    float(min(width, x1 + pad_x)),
-                    float(min(height, y1 + pad_y)),
+                bx0, by0 = max(0, x0 - pad_x), max(0, y0 - pad_y)
+                bx1, by1 = min(width, x1 + pad_x), min(height, y1 + pad_y)
+                # Estimate the true fundamental pitch strictly inside the unpadded
+                # component core so surrounding natural texture cannot hide fine divisors.
+                core = gray[y0:y1, x0:x1]
+                eff_w = (
+                    _fundamental_pitch(np.median(np.abs(np.diff(core, axis=1)), axis=0), block_w, min_block=min_block)
+                    if core.shape[1] >= 8
+                    else block_w
                 )
-                candidates.append(MosaicCandidate(box, block_w, block_h, confidence))
+                eff_h = (
+                    _fundamental_pitch(np.median(np.abs(np.diff(core, axis=0)), axis=1), block_h, min_block=min_block)
+                    if core.shape[0] >= 8
+                    else block_h
+                )
+                box = Box(float(bx0), float(by0), float(bx1), float(by1))
+                artifact_type = "mosaic_fine" if max(eff_w, eff_h) <= 8 else "mosaic_coarse"
+                candidates.append(MosaicCandidate(box, eff_w, eff_h, confidence, artifact_type))
     return _dedupe_mosaics(candidates)[:32]
 
 
@@ -442,11 +553,19 @@ def detect_localized_blur(
     image_rgb: Any,
     *,
     exclude_boxes: Sequence[Box] = (),
-    min_area_percent: float = 1.0,
+    min_area_percent: float | None = None,
+    sensitivity: Sensitivity | SensitivityPreset | str = "balanced",
 ) -> list[BlurCandidate]:
-    """Detect abrupt, spatially bounded reductions in high-frequency detail."""
+    """Detect abrupt, spatially bounded reductions in high-frequency detail or directional motion blur.
 
-    if not math.isfinite(min_area_percent) or not 0.0 <= min_area_percent <= 100.0:
+    Supports ``"low"``, ``"balanced"`` (alias ``"normal"``), and ``"aggressive"``
+    (alias ``"high"``) sensitivity presets and classifies each candidate as
+    ``"motion_blur"`` or ``"defocus_blur"`` using the 2D gradient structure tensor.
+    """
+
+    cal = get_sensitivity_calibration(sensitivity)
+    resolved_min_area = cal.blur_min_area_percent if min_area_percent is None else min_area_percent
+    if not math.isfinite(resolved_min_area) or not 0.0 <= resolved_min_area <= 100.0:
         raise ValueError("min_area_percent must be in [0, 100]")
     image = _rgb_array(image_rgb)
     gray = _gray(image)
@@ -478,9 +597,29 @@ def detect_localized_blur(
     detail = np.sqrt(np.maximum(0.0, grad_norm * lap_norm))
     frame_median = float(np.median(detail))
     local_context = _uniform(detail, max(31, (min(height, width) // 10) | 1))
-    global_low = (detail < max(0.035, frame_median * 0.42)) & (detail < np.maximum(frame_median * 0.52, local_context * 0.55))
-    local_low = (detail < local_context * 0.52) & (local_context >= max(0.15, frame_median * 0.85)) & (detail < max(0.65, frame_median * 0.72))
-    low_detail = global_low | local_low
+    g_fac = cal.blur_global_factor
+    l_fac = cal.blur_local_factor
+    global_low = (detail < max(0.035, frame_median * g_fac)) & (
+        detail < np.maximum(frame_median * (g_fac + 0.10), local_context * (l_fac + 0.03))
+    )
+    local_low = (
+        (detail < local_context * l_fac)
+        & (local_context >= max(0.15, frame_median * 0.85))
+        & (detail < max(0.65, frame_median * (l_fac + 0.18)))
+    )
+
+    # Directional motion-blur channel: catches subtle 1D blur where one gradient
+    # axis collapses while the orthogonal axis remains nearly sharp.
+    gx_ref = max(float(np.median(_uniform(gx, 15))), 1e-3)
+    gy_ref = max(float(np.median(_uniform(gy, 15))), 1e-3)
+    gx_norm = _uniform(gx, 15) / gx_ref
+    gy_norm = _uniform(gy, 15) / gy_ref
+    dir_min = np.minimum(gx_norm, gy_norm)
+    dir_max = np.maximum(gx_norm, gy_norm)
+    dir_ratio = dir_min / (dir_max + 1e-4)
+    dir_low = (dir_min < cal.blur_dir_norm_limit) & (dir_ratio < cal.blur_dir_anisotropy_limit)
+
+    low_detail = global_low | local_low | dir_low
 
     excluded = np.zeros((height, width), dtype=bool)
     for box in exclude_boxes:
@@ -491,10 +630,9 @@ def detect_localized_blur(
         x0, y0, x1, y1 = map(int, (clipped.x0, clipped.y0, clipped.x1, clipped.y1))
         excluded[y0:y1, x0:x1] = True
     low_detail[excluded] = False
-    if _ndi is not None:
-        low_detail = _ndi.binary_opening(low_detail, structure=np.ones((3, 3), dtype=bool))
-        low_detail = _ndi.binary_closing(low_detail, structure=np.ones((9, 9), dtype=bool))
-    minimum_area = width * height * min_area_percent / 100.0
+    low_detail = _binary_opening_3x3(low_detail)
+    low_detail = _binary_closing_k(low_detail, 9)
+    minimum_area = width * height * resolved_min_area / 100.0
     candidates: list[BlurCandidate] = []
     for x0, y0, x1, y1, fill in _component_boxes(low_detail):
         box_area = (x1 - x0) * (y1 - y0)
@@ -511,31 +649,62 @@ def detect_localized_blur(
         inside = detail[y0:y1, x0:x1]
         if ring_mask.any():
             outside_energy = float(np.median(outer_values[ring_mask]))
+            outside_dir_min = float(np.median(dir_min[oy0:oy1, ox0:ox1][ring_mask]))
         else:
             outside_energy = 0.0
+            outside_dir_min = 0.0
         inside_energy = float(np.median(inside))
-        if outside_energy < max(frame_median * 0.55, inside_energy * 1.55):
+        inside_dir_min = float(np.median(dir_min[y0:y1, x0:x1]))
+
+        iso_ok = outside_energy >= max(frame_median * 0.55, inside_energy * cal.blur_outside_ratio_min)
+        dir_ok = (
+            outside_dir_min >= max(0.50, inside_dir_min * cal.blur_outside_ratio_min)
+            and float(np.median(dir_ratio[y0:y1, x0:x1])) < cal.blur_dir_anisotropy_limit + 0.08
+        )
+        if not (iso_ok or dir_ok):
             continue
 
         # A censor blur usually has at least two sides where sharp context meets
         # a uniformly soft interior. Natural bokeh tends to have a curved or
         # gradual boundary and fails this side-wise contrast check.
         strip = max(2, min(8, pad))
+        metric_map = detail if iso_ok else dir_min
+        inside_ref = inside_energy if iso_ok else inside_dir_min
+        metric_median = frame_median if iso_ok else 0.70
         side_contrasts = []
         for side in (
-            detail[max(0, y0 - strip):min(height, y0 + strip), x0:x1],
-            detail[max(0, y1 - strip):min(height, y1 + strip), x0:x1],
-            detail[y0:y1, max(0, x0 - strip):min(width, x0 + strip)],
-            detail[y0:y1, max(0, x1 - strip):min(width, x1 + strip)],
+            metric_map[max(0, y0 - strip):min(height, y0 + strip), x0:x1],
+            metric_map[max(0, y1 - strip):min(height, y1 + strip), x0:x1],
+            metric_map[y0:y1, max(0, x0 - strip):min(width, x0 + strip)],
+            metric_map[y0:y1, max(0, x1 - strip):min(width, x1 + strip)],
         ):
             if side.size:
                 side_contrasts.append(float(np.median(side)))
-        strong_sides = sum(value >= max(inside_energy * 1.45, frame_median * 0.30) for value in side_contrasts)
+        strong_sides = sum(
+            value >= max(inside_ref * cal.blur_side_contrast_factor, metric_median * 0.30)
+            for value in side_contrasts
+        )
         if strong_sides < 2:
             continue
 
-        confidence = float(np.clip((outside_energy / max(inside_energy, 0.015) - 1.30) / 3.0, 0.0, 1.0))
-        candidates.append(BlurCandidate(Box(float(x0), float(y0), float(x1), float(y1)), confidence))
+        iso_conf = float(np.clip((outside_energy / max(inside_energy, 0.015) - (cal.blur_outside_ratio_min - 0.25)) / 3.0, 0.0, 1.0))
+        dir_conf = float(np.clip((outside_dir_min / max(inside_dir_min, 0.025) - (cal.blur_outside_ratio_min - 0.20)) / 3.0, 0.0, 1.0))
+        confidence = max(iso_conf, dir_conf) if dir_ok else iso_conf
+        artifact_type, coherence, motion_angle = classify_blur_artifact(
+            gray[y0:y1, x0:x1],
+            motion_coherence_min=cal.motion_coherence_min,
+        )
+        if dir_ok and not iso_ok:
+            artifact_type = "motion_blur"
+        candidates.append(
+            BlurCandidate(
+                Box(float(x0), float(y0), float(x1), float(y1)),
+                confidence,
+                artifact_type=artifact_type,
+                directional_coherence=coherence,
+                motion_angle_deg=motion_angle,
+            )
+        )
 
     # Overlapping components can result from the several analysis scales.
     result: list[BlurCandidate] = []
@@ -1233,12 +1402,13 @@ class MultiPatternScanner:
         rfdetr_detector: Any | None = None,
         *,
         face_router: YuNetFaceRouter | None = None,
-        mosaic_min_area_percent: float = 0.25,
-        blur_min_area_percent: float = 1.0,
+        mosaic_min_area_percent: float | None = None,
+        blur_min_area_percent: float | None = None,
         hysteresis_frames: int = 2,
         match_iou: float = 0.12,
         use_gpu: bool | None = None,
         require_gpu: bool = False,
+        sensitivity: Sensitivity | SensitivityPreset | str = "balanced",
     ) -> None:
         if hysteresis_frames < 0:
             raise ValueError("hysteresis_frames must be non-negative")
@@ -1246,9 +1416,15 @@ class MultiPatternScanner:
             raise ValueError("match_iou must be in [0, 1]")
         if type(require_gpu) is not bool:
             raise TypeError("require_gpu must be bool")
+        self.sensitivity = normalize_sensitivity(sensitivity)
+        cal = get_sensitivity_calibration(self.sensitivity)
         self.rfdetr_detector = rfdetr_detector
-        self.mosaic_min_area_percent = mosaic_min_area_percent
-        self.blur_min_area_percent = blur_min_area_percent
+        self.mosaic_min_area_percent = (
+            cal.mosaic_min_area_percent if mosaic_min_area_percent is None else mosaic_min_area_percent
+        )
+        self.blur_min_area_percent = (
+            cal.blur_min_area_percent if blur_min_area_percent is None else blur_min_area_percent
+        )
         self.hysteresis_frames = hysteresis_frames
         self.match_iou = match_iou
         from .gpu_kernels import gpu_scanner_available
@@ -1354,11 +1530,16 @@ class MultiPatternScanner:
                 if self.require_gpu:
                     raise RuntimeError("CUDA mosaic scan failed; CPU fallback is disabled") from exc
                 self.use_gpu = False
-                mosaic_candidates = detect_mosaic_blocks(image, min_area_percent=self.mosaic_min_area_percent)
+                mosaic_candidates = detect_mosaic_blocks(
+                    image,
+                    min_area_percent=self.mosaic_min_area_percent,
+                    sensitivity=self.sensitivity,
+                )
         else:
             mosaic_candidates = detect_mosaic_blocks(
                 image,
                 min_area_percent=self.mosaic_min_area_percent,
+                sensitivity=self.sensitivity,
             )
         self._last_mosaic_candidates = tuple(mosaic_candidates)
         explicit_face_boxes = [item.box for item in raw if item.kind == "face_mosaic"]
@@ -1399,12 +1580,14 @@ class MultiPatternScanner:
                     image,
                     exclude_boxes=tuple(mosaicked_face_boxes),
                     min_area_percent=self.blur_min_area_percent,
+                    sensitivity=self.sensitivity,
                 )
         else:
             blur_candidates = detect_localized_blur(
                 image,
                 exclude_boxes=tuple(mosaicked_face_boxes),
                 min_area_percent=self.blur_min_area_percent,
+                sensitivity=self.sensitivity,
             )
         for candidate in blur_candidates:
             # Suppress weak outer-border bokeh false positives when a subject face is present.
