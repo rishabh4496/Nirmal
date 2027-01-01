@@ -6,97 +6,122 @@
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#090A0D" />
     <title>Nirmal Studio</title>
-    <style>
-      :root {
-        color-scheme: dark;
-        font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
-        background: #090a0d;
-        color: #f3f0f5;
-      }
-      * { box-sizing: border-box; }
-      html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
-      body {
-        display: grid;
-        place-items: center;
-        background:
-          radial-gradient(ellipse at 50% 9%, rgba(97, 77, 134, .19), transparent 50%),
-          radial-gradient(ellipse at 4% 100%, rgba(39, 107, 119, .10), transparent 46%),
-          #090a0d;
-      }
-      main {
-        position: relative;
-        width: 100%;
-        height: 100%;
-        padding: 31px 38px 25px;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: space-between;
-        border: 1px solid rgba(255, 255, 255, .075);
-        background: linear-gradient(152deg, rgba(255,255,255,.035), transparent 38%, rgba(255,255,255,.012));
-      }
-      .emblem {
-        width: 84px;
-        height: 84px;
-        filter: drop-shadow(0 0 18px rgba(121, 156, 228, .16));
-      }
-      .brand { display: grid; justify-items: center; gap: 7px; margin-top: -5px; }
-      .name { font-size: 14px; letter-spacing: .24em; font-weight: 600; text-transform: uppercase; }
-      .version { color: #777780; font-size: 10px; letter-spacing: .12em; }
-      .status {
-        width: 100%;
-        display: grid;
-        gap: 12px;
-        color: #aaa9b2;
-        font-size: 11px;
-        letter-spacing: .035em;
-      }
-      .status-line { display: flex; justify-content: space-between; gap: 18px; align-items: center; }
-      .status-label { color: #e7e3ed; }
-      .status-meta { color: #777780; font-variant-numeric: tabular-nums; }
-      .track {
-        position: relative;
-        height: 2px;
-        width: 100%;
-        overflow: hidden;
-        border-radius: 2px;
-        background: rgba(218, 218, 232, .11);
-      }
-      .beam {
-        position: absolute;
-        inset: 0 auto 0 0;
-        width: 32%;
-        border-radius: inherit;
-        opacity: .9;
-        background: linear-gradient(90deg, rgba(113, 170, 208, .15), #9bbce9 45%, #ddc3fa);
-        box-shadow: 0 0 10px rgba(151, 180, 234, .38);
-        animation: prism-pass 1.65s cubic-bezier(.45,0,.55,1) infinite;
-      }
-      @keyframes prism-pass {
-        0% { transform: translateX(-110%); opacity: .18; }
-        20% { opacity: .88; }
-        80% { opacity: .88; }
-        100% { transform: translateX(325%); opacity: .18; }
-      }
-      @media (prefers-reduced-motion: reduce) {
-        .beam { animation-duration: 3s; }
-      }
-    </style>
+    <link rel="stylesheet" href="./splash.css" />
   </head>
   <body>
     <main aria-label="Nirmal Studio startup">
-      <svg class="emblem" viewBox="0 0 96 96" role="img" aria-label="Optical Prism emblem" fill="none">
-        <path d="M48 8 87 77H9L48 8Z" stroke="#C6C9DD" stroke-opacity=".84" stroke-width="1.2" />
-        <path d="M48 21 74 68H22L48 21Z" stroke="#8FB5D5" stroke-opacity=".79" stroke-width="1.2" />
-        <path d="m48 31 19 34H29l19-34Z" stroke="#D7BCEF" stroke-opacity=".84" stroke-width="1.2" />
-        <path d="M48 8v23M9 77l20-12m58 12L67 65" stroke="#A8BDD8" stroke-opacity=".48" stroke-width=".8" />
-        <circle cx="48" cy="48" r="2.2" fill="#E4D5F5" />
-        <path d="m51 48 22-8m-22 8 23 2m-23-2 20 11" stroke="#AABED9" stroke-opacity=".7" stroke-width=".8" />
+      <!-- Optical Prism emblem: geometry mirrors src-tauri/icons/icon.svg (512-unit space). -->
+      <svg class="emblem" viewBox="0 0 512 512" role="img" aria-label="Nirmal Studio Optical Prism" focusable="false">
+        <defs>
+          <radialGradient id="sp-bg" cx="50%" cy="38%" r="72%">
+            <stop offset="0%" stop-color="#141923" />
+            <stop offset="52%" stop-color="#0B0D12" />
+            <stop offset="100%" stop-color="#090A0D" />
+          </radialGradient>
+          <linearGradient id="sp-rim" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34" />
+            <stop offset="28%" stop-color="#9BD6FF" stop-opacity="0.16" />
+            <stop offset="68%" stop-color="#A78BFA" stop-opacity="0.14" />
+            <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06" />
+          </linearGradient>
+          <linearGradient id="sp-incoming" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.10" />
+            <stop offset="35%" stop-color="#E6F4FF" stop-opacity="0.72" />
+            <stop offset="100%" stop-color="#FFFFFF" stop-opacity="1.0" />
+          </linearGradient>
+          <linearGradient id="sp-ray-cyan" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#E0FCFF" stop-opacity="1" />
+            <stop offset="22%" stop-color="#22D3EE" stop-opacity="0.98" />
+            <stop offset="100%" stop-color="#22D3EE" stop-opacity="0.18" />
+          </linearGradient>
+          <linearGradient id="sp-ray-emerald" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#D8FFF0" stop-opacity="1" />
+            <stop offset="22%" stop-color="#10B981" stop-opacity="0.98" />
+            <stop offset="100%" stop-color="#10B981" stop-opacity="0.18" />
+          </linearGradient>
+          <linearGradient id="sp-ray-amber" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#FFF2D6" stop-opacity="1" />
+            <stop offset="22%" stop-color="#F59E0B" stop-opacity="0.98" />
+            <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.18" />
+          </linearGradient>
+          <linearGradient id="sp-ray-violet" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#F1EBFF" stop-opacity="1" />
+            <stop offset="22%" stop-color="#A78BFA" stop-opacity="0.98" />
+            <stop offset="100%" stop-color="#A78BFA" stop-opacity="0.18" />
+          </linearGradient>
+          <linearGradient id="sp-prism-body" x1="20%" y1="8%" x2="82%" y2="94%">
+            <stop offset="0%" stop-color="#253042" stop-opacity="0.90" />
+            <stop offset="48%" stop-color="#131924" stop-opacity="0.94" />
+            <stop offset="100%" stop-color="#0B0E14" stop-opacity="0.98" />
+          </linearGradient>
+          <linearGradient id="sp-facet-left" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#E2F2FF" stop-opacity="0.34" />
+            <stop offset="55%" stop-color="#22D3EE" stop-opacity="0.12" />
+            <stop offset="100%" stop-color="#0E131D" stop-opacity="0.05" />
+          </linearGradient>
+          <linearGradient id="sp-facet-right" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#A78BFA" stop-opacity="0.22" />
+            <stop offset="50%" stop-color="#22D3EE" stop-opacity="0.10" />
+            <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.12" />
+          </linearGradient>
+          <linearGradient id="sp-stroke" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92" />
+            <stop offset="42%" stop-color="#AEEBFF" stop-opacity="0.58" />
+            <stop offset="76%" stop-color="#A78BFA" stop-opacity="0.54" />
+            <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.46" />
+          </linearGradient>
+          <clipPath id="sp-squircle">
+            <rect x="20" y="20" width="472" height="472" rx="108" ry="108" />
+          </clipPath>
+          <filter id="sp-glow" x="-30%" y="-60%" width="160%" height="220%">
+            <feGaussianBlur stdDeviation="7" result="blur" />
+            <feMerge>
+              <feMergeNode in="blur" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+        </defs>
+
+        <rect x="20" y="20" width="472" height="472" rx="108" ry="108" fill="url(#sp-bg)" />
+        <g clip-path="url(#sp-squircle)">
+          <polygon points="256,82 406,169 406,343 256,430 106,343 106,169" fill="none" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1.5" />
+          <g filter="url(#sp-glow)">
+            <polygon points="16,256 184,234 188,248 16,274" fill="url(#sp-incoming)" />
+          </g>
+          <polygon points="16,261 185,239 187,245 16,269" fill="#FFFFFF" opacity="0.96" />
+          <g filter="url(#sp-glow)">
+            <polygon points="312,238 498,148 498,182 318,248" fill="url(#sp-ray-cyan)" />
+            <polygon points="317,247 498,214 498,246 323,257" fill="url(#sp-ray-emerald)" />
+            <polygon points="322,256 498,280 498,314 328,266" fill="url(#sp-ray-amber)" />
+            <polygon points="327,265 498,348 498,386 333,275" fill="url(#sp-ray-violet)" />
+          </g>
+          <polygon points="314,241 498,160 498,170 316,245" fill="#BFF8FF" opacity="0.82" />
+          <polygon points="319,250 498,226 498,235 322,254" fill="#BAFFE4" opacity="0.78" />
+          <polygon points="324,259 498,292 498,302 327,263" fill="#FFE7AE" opacity="0.80" />
+          <polygon points="329,268 498,360 498,371 332,272" fill="#E3D6FF" opacity="0.80" />
+          <polygon points="256,112 396,368 116,368" fill="url(#sp-prism-body)" />
+          <polygon points="184,242 313,238 318,248 184,246" fill="#22D3EE" opacity="0.45" />
+          <polygon points="184,244 318,248 323,257 184,247" fill="#10B981" opacity="0.40" />
+          <polygon points="184,245 323,257 328,266 184,249" fill="#F59E0B" opacity="0.40" />
+          <polygon points="184,247 328,266 333,275 184,250" fill="#A78BFA" opacity="0.44" />
+          <polygon points="256,112 256,282 116,368" fill="url(#sp-facet-left)" />
+          <polygon points="256,112 396,368 256,282" fill="url(#sp-facet-right)" />
+          <polygon points="116,368 256,282 396,368" fill="#0B0E14" opacity="0.52" />
+          <line x1="256" y1="112" x2="256" y2="282" stroke="#FFFFFF" stroke-opacity="0.30" stroke-width="1.5" />
+          <line x1="256" y1="282" x2="116" y2="368" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5" />
+          <line x1="256" y1="282" x2="396" y2="368" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.5" />
+          <ellipse cx="187" cy="244" rx="18" ry="11" fill="#FFFFFF" opacity="0.55" />
+          <polygon points="256,112 396,368 116,368" fill="none" stroke="url(#sp-stroke)" stroke-width="3.5" stroke-linejoin="round" />
+          <line x1="256" y1="118" x2="130" y2="350" stroke="#FFFFFF" stroke-opacity="0.48" stroke-width="2" stroke-linecap="round" />
+        </g>
+        <rect x="20.5" y="20.5" width="471" height="471" rx="107.5" ry="107.5" fill="none" stroke="url(#sp-rim)" stroke-width="2.5" />
       </svg>
+
       <section class="brand">
         <div class="name">Nirmal Studio</div>
         <div class="version">OPTICAL PRISM · 1.7.1</div>
       </section>
+
       <section class="status" aria-live="polite" aria-atomic="true">
         <div class="status-line">
           <span class="status-label" id="milestone">Checking local GPU runtime</span>
