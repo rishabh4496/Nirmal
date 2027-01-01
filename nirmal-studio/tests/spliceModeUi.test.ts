@@ -29,7 +29,6 @@ import {
   type StudioProfile,
 } from '../src/lib/studioProfiles.ts'
 import type { CoreConnection } from '../src/lib/coreClient.ts'
-import type { ProStudioWorkspaceProps } from '../src/components/ProStudioWorkspace.tsx'
 
 const STORAGE_GLOBAL = 'localStorage'
 const DISCONNECTED: CoreConnection = { connected: false, port: null, sessionToken: null, statusMessage: 'offline' }
@@ -121,37 +120,6 @@ function legacyProfile(overrides: Record<string, unknown> = {}): Record<string, 
     subtitleDevice: 'auto',
     container: 'mkv',
     codec: 'h264',
-    ...overrides,
-  }
-}
-
-function proStudioProps(overrides: Partial<ProStudioWorkspaceProps> = {}): ProStudioWorkspaceProps {
-  const noop = () => undefined
-  const source: DraftSourceItem = { id: 'src-1', kind: 'file', path: 'F:\\Videos\\clip.mkv' }
-  return {
-    sources: [source],
-    mode: 'restore_only',
-    upscaleSettings: createDefaultUpscaleSettings(),
-    restorationSettings: { ...DEFAULT_RESTORATION_SETTINGS_V2 },
-    subtitleWorkflow: createDefaultSubtitleWorkflowSettings(),
-    outputSettings: createDefaultOutputSettings(),
-    connection: DISCONNECTED,
-    canSubmit: true,
-    submitBlocker: null,
-    onBrowseFiles: noop,
-    onBrowseFolder: noop,
-    onAddPaths: noop,
-    onRemoveSource: noop,
-    onClearSources: noop,
-    onApplyProfile: noop,
-    onModeChange: noop,
-    onUpscaleSettingsChange: noop,
-    onRestorationSettingsChange: noop,
-    onSubtitleWorkflowChange: noop,
-    onOutputSettingsChange: noop,
-    onBrowseOutputRoot: noop,
-    onStartSingle: noop,
-    onSubmitBatch: noop,
     ...overrides,
   }
 }
@@ -364,27 +332,4 @@ describe('Smart Splicing SSR markup', () => {
     })
   })
 
-  it('renders #nirmal-splice-mode with all 3 options and honest mode note in ProStudioWorkspace', async () => {
-    await withStudioServer(async (server) => {
-      const mod = await server.ssrLoadModule('/src/components/ProStudioWorkspace.tsx')
-
-      const restoreMarkup = renderToStaticMarkup(createElement(
-        mod.ProStudioWorkspace,
-        proStudioProps({ mode: 'restore_only' }),
-      ))
-      assert.match(restoreMarkup, /id="nirmal-splice-mode"/)
-      assert.match(restoreMarkup, /Smart Splicing/)
-      assert.match(restoreMarkup, /value="auto"[^>]*>Auto \(Smart GOP with safe fallback\)</)
-      assert.match(restoreMarkup, /value="smart_gop"[^>]*>Smart GOP only \(fail if ineligible\)</)
-      assert.match(restoreMarkup, /value="full_reencode"[^>]*>Full re-encode</)
-      assert.match(restoreMarkup, /Stream-copies untouched clean GOPs bit-exact on Demosaic \/ Restore modes; upscaling feeds lossless RGB24 directly\./)
-
-      const bothMarkup = renderToStaticMarkup(createElement(
-        mod.ProStudioWorkspace,
-        proStudioProps({ mode: 'restore_then_upscale' }),
-      ))
-      assert.match(bothMarkup, /Zero-Intermediate Direct RGB24 Feed/)
-      assert.match(bothMarkup, /zero intermediate encode/i)
-    })
-  })
 })

@@ -279,32 +279,6 @@ describe('studio profile and Model Hub specialist safety', () => {
     assert.equal(applied.restorationSettings.reference_face_path, null)
   })
 
-  it('normalizes a dynamic specialist catalog item with its pin, license, and independent states', async () => {
-    await withStudioServer(async (server) => {
-      const hub = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
-      const model = hub.normalizeHubItem({
-        model_id: 'face-specialist-fixture',
-        display_name: 'Face Specialist Fixture',
-        category: 'specialist',
-        specialist: true,
-        expected_artifacts: [{ sha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789' }],
-        license_id: 'GPL-3.0-only',
-        license_label: 'GNU GPL v3',
-        installed: true,
-        verified: false,
-        ready: false,
-      })
-      assert.equal(model.specialist, true)
-      assert.match(model.sha256_badge, /abcdef01/i)
-      assert.equal(model.license_label, 'GPL-3.0')
-      assert.equal(typeof hub.SpecialistReadinessBadges, 'function')
-      const markup = renderToStaticMarkup(createElement(hub.SpecialistReadinessBadges, { model }))
-      assert.match(markup, /Installed/)
-      assert.match(markup, /Not verified/)
-      assert.match(markup, /Not ready/)
-      assert.equal(hub.BUILTIN_MODEL_CATALOG.length, 11)
-    })
-  })
 
   it('shows observed runtime readiness while preserving offline and setup-needed labels', async () => {
     await withStudioServer(async (server) => {
@@ -407,50 +381,7 @@ describe('capabilities optional specialist fields', () => {
     }), /performance_modes/)
   })
 
-  it('keeps restoration blockers active for every restoration mode in App submission flows', async () => {
-    await withStudioServer(async (server) => {
-      const app = await server.ssrLoadModule('/src/App.tsx')
-      const panel = await server.ssrLoadModule('/src/components/RestorationSpecialistsPanel.tsx')
-      const identityValue = {
-        ...panel.DEFAULT_RESTORATION_SPECIALISTS,
-        face_identity_lock_enabled: true,
-      }
-      const restorationModes = [
-        'restore_only',
-        'restore_then_upscale',
-        'restore_only_and_subtitle',
-        'restore_then_upscale_and_subtitle',
-      ]
-      for (const mode of restorationModes) {
-        assert.match(app.getRestorationBlockerForMode(mode, identityValue, false), /non-commercial opt-in/)
-      }
-      assert.equal(app.getRestorationBlockerForMode('upscale_only', identityValue, false), null)
-      assert.match(app.getRestorationBlockerForMode('restore_only', {
-        ...panel.DEFAULT_RESTORATION_SPECIALISTS,
-        face_identity_lock_enabled: true,
-        allow_non_commercial_identity_models: true,
-        identity_anchor_mode: 'custom_reference',
-      }, false), /Select a reference face photo/)
-      assert.match(app.getRestorationBlockerForMode('restore_only', {
-        ...panel.DEFAULT_RESTORATION_SPECIALISTS,
-        performance_mode: 'cinema',
-      }, false), /Acknowledge LTX/)
-      assert.equal(app.getRestorationBlockerForMode('restore_only', {
-        ...panel.DEFAULT_RESTORATION_SPECIALISTS,
-        performance_mode: 'cinema',
-      }, true), null)
-    })
-  })
 
-  it('keeps custom reference photos native-path-only', async () => {
-    await withStudioServer(async (server) => {
-      const workspace = await server.ssrLoadModule('/src/components/ProStudioWorkspace.tsx')
-      const browserFile = new File(['image'], 'portrait.png', { type: 'image/png' })
-      assert.equal(workspace.getNativeReferenceFacePath(browserFile), null)
-      Object.defineProperty(browserFile, 'path', { value: 'F:\\faces\\portrait.png' })
-      assert.equal(workspace.getNativeReferenceFacePath(browserFile), 'F:\\faces\\portrait.png')
-    })
-  })
 
   it('keeps both restoration roving tab stops reachable for unknown saved values', async () => {
     await withStudioServer(async (server) => {

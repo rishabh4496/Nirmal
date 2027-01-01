@@ -1,8 +1,286 @@
-// Stage 3 base stub — owned exclusively by SA-04-CLAUDE2B
-import type { OvernightQueueDrawerProps } from '../contracts/opticalStudioContract'
+/**
+ * Bottom drawer for the API v2 batch queue and Overnight Mode.
+ *
+ * Keep it mounted while closed: polling, the overnight observer and the abortable
+ * countdown all live here, and an active countdown stays visible with `open={false}`.
+ */
+import { useEffect, useState } from 'react'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { validateLocalOutputFilePath, verifyLocalOutputBeforeOpen } from '../components/upscale/outputPathValidation.ts'
+import type { BatchItemView, BatchSummaryView } from '../components/upscale/types.ts'
+import { ITEM_STATE_DISPLAY, V2ProgressBar } from '../components/upscale/V2ProgressBar.tsx'
+import {
+  BATCH_NON_PAUSEABLE_STATES,
+  BATCH_NON_STOPPABLE_STATES,
+  computeItemProgress,
+  mergeBatchSnapshot,
+  mergeJobSnapshotIntoBatch,
+  TERMINAL_ITEM_STATES,
+} from '../components/upscale/v2QueueState.ts'
+import type { OvernightModeConfig, OvernightQueueDrawerProps } from '../contracts/opticalStudioContract.ts'
+import { openValidatedOutputInExplorer } from '../lib/desktopFileOpener.ts'
+import { createUpscaleApiV2Client, type UpscaleApiV2Client } from '../lib/upscaleApiV2.ts'
+import { countQueueWork, queueActions, queueStore, useQueueStore } from '../stores/queueStore.ts'
+import { canonicalJobStateFromBatches, telemetryActions } from '../stores/telemetryStore.ts'
 
-export function OvernightQueueDrawer(props: OvernightQueueDrawerProps) {
-  if (!props.open) return null
-  return <section className="op-drawer op-overnight-drawer" data-testid="overnight-queue-drawer" />
+export type BatchAction = 'pause' | 'resume' | 'stop' | 'cancel'
+const POLL_MS = 1500
+
+/** Stop is graceful (`stopping` then `stopped`, resumable); Cancel abandons unfinished work. */
+export function availableBatchActions(batch: BatchSummaryView): Record<BatchAction, boolean> {
+  const resumable = batch.state === 'paused' || batch.state === 'stopped' || batch.items.some((item) => (
+    item.state === 'paused' || (item.state === 'stopped' && item.resume_eligible !== false)
+  ))
+  return {
+    pause: !BATCH_NON_PAUSEABLE_STATES.has(batch.state),
+    resume: resumable && batch.state !== 'stopping',
+    stop: !BATCH_NON_STOPPABLE_STATES.has(batch.state),
+    cancel: !['completed', 'failed', 'cancelled', 'no_work'].includes(batch.state),
+  }
+}
+
+export async function runBatchAction(client: UpscaleApiV2Client, batchId: string, action: BatchAction): Promise<string | null> {
+  const call = {
+    pause: client.pauseBatch, resume: client.resumeBatch, stop: client.stopBatch, cancel: client.cancelBatch,
+  }[action]
+  const result = await call(batchId)
+  if (!result.ok) return result.error.message
+  const current = queueStore.getState().batches.find((batch) => batch.batch_id === batchId)
+  queueActions.upsertBatch(mergeBatchSnapshot(current, result.data))
+  return null
+}
+
+/** Pulls one batch and the job snapshots that still carry news. */
+export async function refreshBatch(client: UpscaleApiV2Client, batchId: string): Promise<void> {
+  const latest = () => queueStore.getState().batches.find((batch) => batch.batch_id === batchId)
+  const snapshot = await client.getBatch(batchId)
+  if (!snapshot.ok || !latest()) return
+  const merged = mergeBatchSnapshot(latest(), snapshot.data)
+  queueActions.upsertBatch(merged)
+  const stale = merged.items.filter((item) => item.job_id !== null && (
+    !TERMINAL_ITEM_STATES.has(item.state) || (item.state === 'completed' && !item.output_path)
+  ))
+  const jobs = await Promise.all(stale.map((item) => client.getJob(item.job_id!)))
+  let updated = latest()
+  if (!updated) return
+  for (const job of jobs) if (job.ok) updated = mergeJobSnapshotIntoBatch(updated, job.data)
+  queueActions.upsertBatch(updated)
+}
+
+export function openableOutput(item: BatchItemView): { path: string; root: string | null } | null {
+  const partial = item.partial_output?.verified ? item.partial_output.output_path : null
+  const path = item.output_path_verified ? item.output_path : partial
+  if (!path) return null
+  const root = (path === partial ? item.temp_root ?? item.output_root : item.output_root) ?? null
+  const check = validateLocalOutputFilePath(path, {
+    allowedRoot: root, requireAllowedRoot: true, sourceInputPath: item.input,
+  })
+  return check.valid ? { path, root } : null
+}
+
+/** This desktop build registers no suspend command yet, so failure is reported, not hidden. */
+export async function requestSystemSleep(invokeImpl?: (command: string) => Promise<unknown>): Promise<string | null> {
+  const run = invokeImpl ?? (isTauri() ? invoke : null)
+  if (!run) return 'Sleep is only possible in the desktop app.'
+  try {
+    await run('sleep_system')
+    return null
+  } catch {
+    return 'This desktop build has no sleep command, so the PC was left awake.'
+  }
+}
+
+export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFile }: OvernightQueueDrawerProps) {
+  const batches = useQueueStore((s) => s.batches)
+  const overnight = useQueueStore((s) => s.overnight)
+  const remaining = useQueueStore((s) => s.overnightRemainingSeconds)
+  const [message, setMessage] = useState<string | null>(null)
+  const [confirmCancel, setConfirmCancel] = useState<string | null>(null)
+  const { connected, port, sessionToken } = connection
+  const client = connected && port !== null && sessionToken
+    ? createUpscaleApiV2Client({ baseUrl: `http://127.0.0.1:${port}`, token: sessionToken })
+    : null
+  const polling = countQueueWork(batches).pending > 0
+
+  const openOutput = async (path: string, root: string | null) => {
+    if (onOpenOutputFile) {
+      onOpenOutputFile(path)
+      return
+    }
+    const verified = await verifyLocalOutputBeforeOpen(path, { allowedRoot: root, requireAllowedRoot: true })
+    if (!verified.valid) setMessage(verified.reason)
+    else setMessage((await openValidatedOutputInExplorer(verified.normalizedPath)).message)
+  }
+
+  const finishOvernight = async (action: OvernightModeConfig['postQueueAction']) => {
+    if (action === 'sleep') setMessage(await requestSystemSleep())
+    if (action === 'notify') {
+      setMessage('Overnight queue finished.')
+      if (typeof Notification === 'undefined') return
+      if (Notification.permission === 'default') await Notification.requestPermission()
+      if (Notification.permission === 'granted') new Notification('Nirmal Studio', { body: 'Overnight queue finished.' })
+    }
+    if (action === 'open_folder') {
+      const output = queueStore.getState().batches.flatMap((batch) => batch.items).map(openableOutput).find(Boolean)
+      if (output) await openOutput(output.path, output.root)
+      else setMessage('Queue finished with no verified output to open.')
+    }
+  }
+
+  useEffect(() => queueActions.onOvernightElapsed((action) => void finishOvernight(action)), [onOpenOutputFile])
+
+  useEffect(() => {
+    const sync = (next: readonly BatchSummaryView[]) => {
+      queueActions.observeQueueForOvernight(next)
+      if (next.length > 0) telemetryActions.setJobState(canonicalJobStateFromBatches(next))
+    }
+    sync(queueStore.getState().batches)
+    return queueStore.subscribe((state, previous) => {
+      if (state.batches !== previous.batches) sync(state.batches)
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!client || !polling) return undefined
+    let inFlight = false
+    const timer = setInterval(() => {
+      if (inFlight) return
+      inFlight = true
+      void Promise.all(queueStore.getState().batches.map((batch) => (
+        countQueueWork([batch]).pending > 0 ? refreshBatch(client, batch.batch_id) : Promise.resolve()
+      ))).finally(() => { inFlight = false })
+    }, POLL_MS)
+    return () => clearInterval(timer)
+  }, [connected, port, sessionToken, polling])
+
+  const countdown = remaining === null ? null : (
+    <div className="op-overnight-countdown" role="alert">
+      <span>
+        Queue finished. {overnight.postQueueAction.replace('_', ' ')} in{' '}
+        <strong className="op-tabular">{remaining}</strong> s
+      </span>
+      <button type="button" className="op-button" onClick={queueActions.abortOvernightCountdown}>Abort</button>
+    </div>
+  )
+  if (!open) {
+    return countdown && <section className="op-overnight-floating" data-testid="overnight-countdown">{countdown}</section>
+  }
+
+  const act = async (batchId: string, action: BatchAction) => {
+    if (!client) {
+      setMessage(connection.statusMessage)
+      return
+    }
+    if (action === 'cancel' && confirmCancel !== batchId) {
+      setConfirmCancel(batchId)
+      return
+    }
+    setConfirmCancel(null)
+    setMessage(await runBatchAction(client, batchId, action))
+  }
+
+  return (
+    <section className="op-drawer op-overnight-drawer" data-testid="overnight-queue-drawer" aria-label="Batch queue">
+      <header className="op-drawer-header">
+        <h2>Batch Queue</h2>
+        <label className="op-toggle">
+          <input
+            type="checkbox"
+            checked={overnight.enabled}
+            onChange={(event) => queueActions.setOvernight({ enabled: event.currentTarget.checked })}
+          />
+          <span>Overnight Mode</span>
+        </label>
+        <label className="op-field">
+          <span>When finished</span>
+          <select
+            value={overnight.postQueueAction}
+            disabled={!overnight.enabled}
+            onChange={(event) => queueActions.setOvernight({
+              postQueueAction: event.currentTarget.value as OvernightModeConfig['postQueueAction'],
+            })}
+          >
+            <option value="none">Do nothing</option>
+            <option value="notify">Notify me</option>
+            <option value="open_folder">Open output folder</option>
+            <option value="sleep">Sleep the PC</option>
+          </select>
+        </label>
+        <label className="op-field">
+          <span>Countdown (s)</span>
+          <input
+            type="number"
+            min={5}
+            max={600}
+            value={overnight.countdownSeconds}
+            disabled={!overnight.enabled}
+            onChange={(event) => queueActions.setOvernight({ countdownSeconds: Number(event.currentTarget.value) })}
+          />
+        </label>
+        <button type="button" className="op-button" onClick={onClose}>Close</button>
+      </header>
+      {overnight.enabled && overnight.postQueueAction === 'sleep' && (
+        <p className="op-note" data-tone="warning">
+          Sleep needs a desktop command that this build does not provide yet; the PC will stay awake.
+        </p>
+      )}
+      {countdown}
+      {message && <p className="op-note" role="status">{message}</p>}
+      {batches.length === 0 && <p className="op-note">Nothing queued.</p>}
+      {batches.map((batch) => {
+        const actions = availableBatchActions(batch)
+        return (
+          <article key={batch.batch_id} className="op-queue-batch" data-state={batch.state}>
+            <header className="op-queue-batch-header">
+              <strong>{batch.mode?.replaceAll('_', ' ') ?? 'Batch'}</strong>
+              <span className="op-badge">{batch.state}</span>
+              {(['pause', 'resume', 'stop', 'cancel'] as const).map((action) => (
+                <button
+                  key={action}
+                  type="button"
+                  className="op-button"
+                  data-action={action}
+                  disabled={!client || !actions[action]}
+                  title={action === 'stop' ? 'Stop gracefully; finished parts are kept and can be resumed' : undefined}
+                  onClick={() => void act(batch.batch_id, action)}
+                >
+                  {action === 'cancel' && confirmCancel === batch.batch_id
+                    ? 'Confirm cancel'
+                    : action[0]!.toUpperCase() + action.slice(1)}
+                </button>
+              ))}
+            </header>
+            <ul className="op-queue-items">
+              {batch.items.map((item) => {
+                const output = openableOutput(item)
+                const name = item.input.split(/[\\/]/).pop() ?? item.input
+                return (
+                  <li key={item.job_id ?? item.input} className="op-queue-item" data-state={item.state}>
+                    <V2ProgressBar
+                      itemLabel={name}
+                      itemState={item.state}
+                      currentStage={item.stage}
+                      stages={item.stages}
+                      measurement={computeItemProgress(item)}
+                      showStageRail={false}
+                    />
+                    <span className="op-queue-item-name" title={item.input}>{name}</span>
+                    {/* The shared label map calls `cancelling` "Stopping"; keep Cancel visibly distinct from Stop. */}
+                    <span className="op-badge">{item.state === 'cancelling' ? 'Cancelling' : ITEM_STATE_DISPLAY[item.state].label}</span>
+                    {item.error && <span className="op-queue-item-error">{item.error.message}</span>}
+                    {output && (
+                      <button type="button" className="op-link-button" onClick={() => void openOutput(output.path, output.root)}>
+                        Open in Explorer
+                      </button>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          </article>
+        )
+      })}
+    </section>
+  )
 }
 export default OvernightQueueDrawer
