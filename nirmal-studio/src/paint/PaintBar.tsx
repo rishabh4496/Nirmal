@@ -1,5 +1,67 @@
-// Stage 3 base stub — owned exclusively by SA-03-CLAUDE2A
+/** Floating brush controls: tool, radius, temporal propagation, undo and clear. */
+import { stageStore, useStageStore } from '../stores'
+import type { StageViewportState } from '../contracts/opticalStudioContract'
+import { clearStrokes, undoStroke } from '../stage/paintStrokes'
+import { ensureStageStyles } from '../stage/baseStyles'
+
+const MIN_RADIUS = 8
+const MAX_RADIUS = 120
+
+const PROPAGATE_OPTIONS: Array<[StageViewportState['propagateMode'], string]> = [
+  ['none', 'This frame only'],
+  ['bbox_track', 'Track box'],
+  ['optical_flow', 'Optical flow'],
+]
+
 export function PaintBar() {
-  return <div className="op-paint-bar" data-testid="paint-bar" />
+  ensureStageStyles()
+  const active = useStageStore((s) => s.paintActive)
+  const radius = useStageStore((s) => s.brushRadiusPx)
+  const erase = useStageStore((s) => s.brushErase)
+  const propagate = useStageStore((s) => s.propagateMode)
+  const strokeCount = useStageStore((s) => s.manualStrokes.length)
+  const isImage = useStageStore((s) => s.activeMedia?.mediaKind === 'image')
+
+  if (!active) return null
+  return (
+    <div className="op-paint-bar op-float op-glass" data-op-chrome data-testid="paint-bar" role="toolbar" aria-label="Mask brush">
+      <button type="button" className="op-btn" aria-pressed={!erase} onClick={() => stageStore.setState({ brushErase: false })}>
+        Brush
+      </button>
+      <button type="button" className="op-btn" aria-pressed={erase} onClick={() => stageStore.setState({ brushErase: true })}>
+        Eraser
+      </button>
+      <span className="op-sep" />
+      <label className="op-row">
+        Radius
+        <input
+          type="range"
+          min={MIN_RADIUS}
+          max={MAX_RADIUS}
+          value={radius}
+          onChange={(event) => stageStore.setState({ brushRadiusPx: Number(event.target.value) })}
+        />
+        <span style={{ minWidth: '5ch' }}>{radius}px</span>
+      </label>
+      {!isImage && (
+        <>
+          <span className="op-sep" />
+          <select
+            className="op-field"
+            aria-label="Temporal propagation"
+            value={propagate}
+            onChange={(event) =>
+              stageStore.setState({ propagateMode: event.target.value as StageViewportState['propagateMode'] })}
+          >
+            {PROPAGATE_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </>
+      )}
+      <span className="op-sep" />
+      <button type="button" className="op-btn" disabled={strokeCount === 0} onClick={undoStroke}>Undo</button>
+      <button type="button" className="op-btn" disabled={strokeCount === 0} onClick={clearStrokes}>Clear masks</button>
+    </div>
+  )
 }
+
 export default PaintBar

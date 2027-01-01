@@ -1,0 +1,227 @@
+/**
+ * Transient pan/zoom controller. Gesture updates write CSS variables on the viewport node
+ * inside requestAnimationFrame; React never re-renders while the view moves.
+ * `zoom` is device pixels per source pixel, so 1 means a true 1:1 inspection view.
+ */
+import { stageStore } from '../stores'
+import type { ZoomPreset } from '../contracts/opticalStudioContract'
+
+const MAX_ZOOM = 32
+const COMMIT_DELAY_MS = 160
+
+export interface ViewportSnapshot {
+  panX: number
+  panY: number
+  zoom: number
+  preset: ZoomPreset
+  viewW: number
+  viewH: number
+  mediaW: number
+  mediaH: number
+}
+
+export interface ViewportController {
+  attach: (element: HTMLElement) => () => void
+  element: () => HTMLElement | null
+  get: () => ViewportSnapshot
+  setMediaSize: (width: number, height: number) => void
+  applyPreset: (preset: ZoomPreset) => void
+  subscribe: (listener: (snapshot: ViewportSnapshot) => void) => () => void
+}
+
+const pixelRatio = () => (typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1)
+
+export function createViewport(): ViewportController {
+  const view: ViewportSnapshot = {
+    panX: 0, panY: 0, zoom: 1, preset: 'fit', viewW: 0, viewH: 0, mediaW: 0, mediaH: 0,
+  }
+  const listeners = new Set<(snapshot: ViewportSnapshot) => void>()
+  let node: HTMLElement | null = null
+  let frame = 0
+  let commitTimer = 0
+
+  const apply = () => {
+    frame = 0
+    if (!node) return
+    const scale = view.zoom / pixelRatio()
+    node.style.setProperty('--op-pan-x', `${view.panX}px`)
+    node.style.setProperty('--op-pan-y', `${view.panY}px`)
+    node.style.setProperty('--op-scale', String(scale))
+    node.style.setProperty('--op-inv-scale', String(1 / scale))
+    node.toggleAttribute('data-pixelated', view.zoom >= 2)
+    for (const listener of listeners) listener(view)
+  }
+
+  const invalidate = (commit = true) => {
+    if (!frame) frame = requestAnimationFrame(apply)
+    if (!commit) return
+    window.clearTimeout(commitTimer)
+    commitTimer = window.setTimeout(() => {
+      const { zoom, preset, panX, panY } = view
+      stageStore.setState({ zoom, zoomPreset: preset, panX, panY })
+    }, COMMIT_DELAY_MS)
+  }
+
+  const fitZoom = () => {
+    if (!view.mediaW || !view.mediaH || !view.viewW || !view.viewH) return 1
+    return Math.min(view.viewW / view.mediaW, view.viewH / view.mediaH) * pixelRatio()
+  }
+
+  const center = () => {
+    const scale = view.zoom / pixelRatio()
+    view.panX = (view.viewW - view.mediaW * scale) / 2
+    view.panY = (view.viewH - view.mediaH * scale) / 2
+  }
+
+  const zoomAt = (nextZoom: number, x: number, y: number) => {
+    const clamped = Math.min(MAX_ZOOM, Math.max(Math.min(0.05, fitZoom() / 2), nextZoom))
+    const ratio = clamped / view.zoom
+    view.panX = x - (x - view.panX) * ratio
+    view.panY = y - (y - view.panY) * ratio
+    view.zoom = clamped
+    view.preset = clamped < 1.5 ? 1 : clamped < 3 ? 2 : 4
+    invalidate()
+  }
+
+  const applyPreset = (preset: ZoomPreset) => {
+    if (preset === 'fit') {
+      view.zoom = fitZoom()
+      center()
+    } else {
+      zoomAt(preset, view.viewW / 2, view.viewH / 2)
+    }
+    view.preset = preset
+    invalidate()
+  }
+
+  const attach = (element: HTMLElement) => {
+    node = element
+    const pointers = new Map<number, { x: number; y: number }>()
+    let spaceHeld = false
+    let hovering = false
+    let panId: number | null = null
+
+    const local = (event: MouseEvent) => {
+      const rect = element.getBoundingClientRect()
+      return { x: event.clientX - rect.left, y: event.clientY - rect.top }
+    }
+    const isChrome = (target: EventTarget | null) =>
+      target instanceof Element && target.closest('[data-op-chrome]') !== null
+    const isControl = (target: EventTarget | null) =>
+      target instanceof Element && target.closest('input,textarea,select,button,[contenteditable]') !== null
+
+    const onWheel = (event: WheelEvent) => {
+      if (isChrome(event.target)) return
+      event.preventDefault()
+      const { x, y } = local(event)
+      zoomAt(view.zoom * Math.exp(-event.deltaY * (event.ctrlKey ? 0.01 : 0.0015)), x, y)
+    }
+    const onDown = (event: PointerEvent) => {
+      if (isChrome(event.target)) return
+      if (event.pointerType === 'touch') pointers.set(event.pointerId, local(event))
+      const pan = event.button === 1 || (event.button === 0 && spaceHeld) || pointers.size === 2
+      if (!pan) return
+      event.preventDefault()
+      event.stopPropagation()
+      panId = event.pointerId
+      pointers.set(event.pointerId, local(event))
+      element.setPointerCapture(event.pointerId)
+      element.setAttribute('data-panning', '')
+    }
+    const onMove = (event: PointerEvent) => {
+      const previous = pointers.get(event.pointerId)
+      if (!previous) return
+      const next = local(event)
+      const other = [...pointers.entries()].find(([id]) => id !== event.pointerId)?.[1]
+      pointers.set(event.pointerId, next)
+      if (other) {
+        const before = Math.hypot(previous.x - other.x, previous.y - other.y)
+        const after = Math.hypot(next.x - other.x, next.y - other.y)
+        if (before > 0) zoomAt(view.zoom * (after / before), (next.x + other.x) / 2, (next.y + other.y) / 2)
+      } else if (panId === event.pointerId) {
+        view.panX += next.x - previous.x
+        view.panY += next.y - previous.y
+        if (view.preset === 'fit') view.preset = 1
+        invalidate()
+      }
+    }
+    const onUp = (event: PointerEvent) => {
+      pointers.delete(event.pointerId)
+      if (panId === event.pointerId) {
+        panId = null
+        element.removeAttribute('data-panning')
+      }
+    }
+    const onEnter = () => { hovering = true }
+    const onLeave = () => { hovering = false }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.code !== 'Space') return
+      if (event.type === 'keyup') {
+        spaceHeld = false
+      } else if (hovering && !isControl(event.target)) {
+        event.preventDefault()
+        spaceHeld = true
+      }
+    }
+    const onBlur = () => { spaceHeld = false }
+
+    const observer = new ResizeObserver(() => {
+      view.viewW = element.clientWidth
+      view.viewH = element.clientHeight
+      if (view.preset === 'fit') applyPreset('fit')
+      else invalidate(false)
+    })
+    observer.observe(element)
+    const unsubscribeStore = stageStore.subscribe((state, prev) => {
+      if (state.zoomPreset !== prev.zoomPreset && state.zoomPreset !== view.preset) applyPreset(state.zoomPreset)
+    })
+    element.addEventListener('wheel', onWheel, { passive: false })
+    element.addEventListener('pointerdown', onDown, true)
+    element.addEventListener('pointermove', onMove)
+    element.addEventListener('pointerup', onUp)
+    element.addEventListener('pointercancel', onUp)
+    element.addEventListener('pointerenter', onEnter)
+    element.addEventListener('pointerleave', onLeave)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('keyup', onKey)
+    window.addEventListener('blur', onBlur)
+
+    return () => {
+      observer.disconnect()
+      unsubscribeStore()
+      element.removeEventListener('wheel', onWheel)
+      element.removeEventListener('pointerdown', onDown, true)
+      element.removeEventListener('pointermove', onMove)
+      element.removeEventListener('pointerup', onUp)
+      element.removeEventListener('pointercancel', onUp)
+      element.removeEventListener('pointerenter', onEnter)
+      element.removeEventListener('pointerleave', onLeave)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keyup', onKey)
+      window.removeEventListener('blur', onBlur)
+      cancelAnimationFrame(frame)
+      window.clearTimeout(commitTimer)
+      frame = 0
+      node = null
+    }
+  }
+
+  return {
+    attach,
+    element: () => node,
+    get: () => view,
+    setMediaSize(width, height) {
+      if (width === view.mediaW && height === view.mediaH) return
+      view.mediaW = width
+      view.mediaH = height
+      applyPreset('fit')
+    },
+    applyPreset,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  }
+}
