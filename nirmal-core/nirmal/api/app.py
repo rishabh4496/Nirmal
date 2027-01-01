@@ -403,11 +403,16 @@ class _SecurityMiddleware:
             await send_cors({"type": "http.response.body", "body": b""})
             return
 
+        is_preview_media_stream = (
+            scope.get("method", "").upper() in {"GET", "HEAD"}
+            and path.startswith("/api/v1/preview/stream/")
+            and len(path) >= len("/api/v1/preview/stream/") + 32
+        )
         authorization = _header_values(scope, b"authorization")
         presented: bytes | None = None
         if len(authorization) == 1 and authorization[0].startswith(b"Bearer "):
             presented = authorization[0][7:]
-        if presented is None or not secrets.compare_digest(presented, self._token):
+        if not is_preview_media_stream and (presented is None or not secrets.compare_digest(presented, self._token)):
             await _error_response(send_cors, 401, "unauthorized", "A valid bearer token is required.")
             return
 

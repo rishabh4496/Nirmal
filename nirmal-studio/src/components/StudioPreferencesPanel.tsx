@@ -19,6 +19,7 @@ import {
   type UpdateCheckResult,
   type UpdateState,
 } from '../lib/updaterClient'
+import { StudioStylePicker } from './StudioStylePicker'
 
 export const PREFERENCES_STORAGE_KEY = 'nirmal.studio-preferences.v1'
 
@@ -427,6 +428,8 @@ export function StudioPreferencesPanel({
   onCustomManifestUrlChange,
 }: StudioPreferencesPanelProps) {
   const [open, setOpen] = useState(defaultOpen)
+  const [dialogTab, setDialogTab] = useState<'display' | 'style'>('display')
+  const [embeddedTab, setEmbeddedTab] = useState<'style' | 'updates'>('style')
   const [preferences, setPreferences] = useState<StudioPreferences>(() => loadStudioPreferences())
   const [osPrefersReducedMotion, setOsPrefersReducedMotion] = useState<boolean>(() =>
     readOsPrefersReducedMotion(),
@@ -682,11 +685,21 @@ export function StudioPreferencesPanel({
         return next
       })
     }
+    const onOpenStyleSettings = () => {
+      if (variant === 'floating') {
+        setDialogTab('style')
+        setOpen(true)
+      } else {
+        setEmbeddedTab('style')
+      }
+    }
     window.addEventListener('nirmal:set-lite-mode', onExternalLiteToggle)
     window.addEventListener('nirmal:set-theme', onExternalThemeToggle)
+    window.addEventListener('nirmal:open-style-settings', onOpenStyleSettings)
     return () => {
       window.removeEventListener('nirmal:set-lite-mode', onExternalLiteToggle)
       window.removeEventListener('nirmal:set-theme', onExternalThemeToggle)
+      window.removeEventListener('nirmal:open-style-settings', onOpenStyleSettings)
     }
   }, [])
 
@@ -911,7 +924,34 @@ export function StudioPreferencesPanel({
   return (
     <div className={variant === 'embedded' ? 'nirmal-prefs-embedded' : 'nirmal-prefs-root'}>
       {variant === 'embedded' ? (
-        softwareUpdatesCard
+        <div className="nrm-embedded-settings">
+          <div className="nrm-prefs-tabs" role="tablist" aria-label="Settings sections">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={embeddedTab === 'style'}
+              className="nrm-prefs-tab-btn"
+              onClick={() => setEmbeddedTab('style')}
+            >
+              Style
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={embeddedTab === 'updates'}
+              className="nrm-prefs-tab-btn"
+              onClick={() => setEmbeddedTab('updates')}
+            >
+              Software Updates
+            </button>
+          </div>
+          <div role="tabpanel" hidden={embeddedTab !== 'style'}>
+            <StudioStylePicker />
+          </div>
+          <div role="tabpanel" hidden={embeddedTab !== 'updates'}>
+            {softwareUpdatesCard}
+          </div>
+        </div>
       ) : (
         <button
           ref={triggerRef}
@@ -976,7 +1016,32 @@ export function StudioPreferencesPanel({
               They do not configure video processing or indicate backend worker readiness.
             </p>
 
-            <div className="nirmal-prefs-body">
+            <div className="nrm-prefs-tabs" role="tablist" aria-label="Preference categories">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={dialogTab === 'style'}
+                className="nrm-prefs-tab-btn"
+                onClick={() => setDialogTab('style')}
+              >
+                Style
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={dialogTab === 'display'}
+                className="nrm-prefs-tab-btn"
+                onClick={() => setDialogTab('display')}
+              >
+                Display &amp; Accessibility
+              </button>
+            </div>
+
+            <div className="nirmal-prefs-body" role="tabpanel" hidden={dialogTab !== 'style'}>
+              <StudioStylePicker compact />
+            </div>
+
+            <div className="nirmal-prefs-body" role="tabpanel" hidden={dialogTab !== 'display'}>
               <fieldset className="nirmal-prefs-fieldset">
                 <legend>Theme</legend>
                 <div className="nirmal-prefs-option-grid">

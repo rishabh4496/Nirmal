@@ -5,11 +5,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import gc
+import hashlib
 import importlib
 import json
 import os
 import re
+import secrets
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,8 +23,8 @@ from collections import deque
 from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
-from fastapi import APIRouter
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from nirmal.core.models_v2 import ConvertSettings
@@ -79,11 +83,29 @@ class _FrameBody(_PreviewBody):
     frame_index: int | None = Field(default=None, ge=0)
     timestamp_seconds: float | None = Field(default=None, ge=0)
     render_mode: Literal[
-        "original", "demosaic", "upscale", "demosaic_and_upscale", "convert"
+        "original",
+        "demosaic",
+        "deblur",
+        "face",
+        "upscale",
+        "demosaic_and_upscale",
+        "convert",
+        "subtitle",
+        "multi",
     ] = "original"
     convert_settings: dict[str, Any] | None = None
     restoration_model_id: Literal["kiyo-v4", "kiyo-ltx-v1.2"] = "kiyo-v4"
+    restoration_strength: float = Field(default=1.05, ge=0.2, le=1.5)
+    demosaic_enabled: bool | None = None
     non_commercial_accepted: bool = False
+    blur_rescue_enabled: bool = False
+    blur_backend: Literal["auto", "restormer_defocus", "restormer_motion"] = "auto"
+    face_enhancement_enabled: bool = False
+    face_backend: Literal["auto", "codeformer", "gfpgan"] = "auto"
+    subtitle_preview_enabled: bool = False
+    subtitle_checkpoint: str = "faster-whisper-small"
+    subtitle_task: Literal["transcribe", "translate"] = "transcribe"
+    roi_box: list[float] | None = None
     upscale_model_id: Literal[
         "auto", "fast.span", "fast.realplksr", "fast.realesrgan-x4plus"
     ] = "fast.span"
@@ -94,6 +116,9 @@ class _FrameBody(_PreviewBody):
     def one_frame_selector(self) -> _FrameBody:
         if (self.frame_index is None) == (self.timestamp_seconds is None):
             raise ValueError("Provide exactly one of frame_index or timestamp_seconds.")
+        if self.roi_box is not None:
+            if len(self.roi_box) != 4 or any(not (0.0 <= float(v) <= 1.0) for v in self.roi_box):
+                raise ValueError("roi_box must be four normalized coordinates in [0, 1].")
         return self
 
 
@@ -383,9 +408,10 @@ def _persisted_non_commercial_acceptance(manifest_path: str | Path | None = None
 
 
 def _ltx_acceptance_required(body: _FrameBody) -> bool:
+    needs_demosaic = body.render_mode in {"demosaic", "demosaic_and_upscale", "multi"}
     return (
         body.restoration_model_id == "kiyo-ltx-v1.2"
-        and body.render_mode in {"demosaic", "demosaic_and_upscale"}
+        and needs_demosaic
         and not body.non_commercial_accepted
     )
 
@@ -452,7 +478,7 @@ def _collect_cuda() -> bool:
 _CACHE = _PreviewCache()
 
 
-def _demosaic(frames: list[Any], *, root: Path | None) -> Any:
+def _demosaic(frames: list[Any], *, root: Path | None, strength: float = 1.0) -> Any:
     if len(frames) != 3:
         raise RuntimeError("kiyo-v4 preview requires a three-frame context window.")
     if root is None:
@@ -470,14 +496,24 @@ def _demosaic(frames: list[Any], *, root: Path | None) -> Any:
     arrays = [np.ascontiguousarray(frame, dtype=np.uint8) for frame in frames]
     client = KiyoV4WorkerClient(root, device="cuda" if torch.cuda.is_available() else "cpu")
     with torch.no_grad():
-        result = client.restore(np.stack(arrays), input_color_order="RGB", output_color_order="RGB", strength=1.0)
+        result = client.restore(
+            np.stack(arrays),
+            input_color_order="RGB",
+            output_color_order="RGB",
+            strength=float(strength),
+        )
     restored = np.frombuffer(result.data, dtype=np.uint8).reshape(result.shape)
     if restored.ndim != 4 or restored.shape[0] != 3:
         raise RuntimeError("kiyo-v4 returned an unexpected preview context shape.")
     return restored[1].copy()
 
 
-def _demosaic_ltx(frames: list[Any], *, manifest_path: str | Path | None = None) -> Any:
+def _demosaic_ltx(
+    frames: list[Any],
+    *,
+    manifest_path: str | Path | None = None,
+    strength: float = 1.05,
+) -> Any:
     if len(frames) != 3:
         raise RuntimeError("kiyo-ltx-v1.2 preview requires a three-frame context window.")
     try:
@@ -506,7 +542,7 @@ def _demosaic_ltx(frames: list[Any], *, manifest_path: str | Path | None = None)
             crops,
             input_color_order="RGB",
             output_color_order="RGB",
-            strength=1.05,
+            strength=float(strength),
         )
         restored = np.frombuffer(result.data, dtype=np.uint8).reshape(result.shape)
         if restored.ndim != 4 or restored.shape[0] != 3:
@@ -514,6 +550,341 @@ def _demosaic_ltx(frames: list[Any], *, manifest_path: str | Path | None = None)
         return restored[1].copy()
     detail = failures[0] if failures else "No local LTX worker runtime or verified weights are available."
     raise RuntimeError(detail)
+
+
+def _deblur_frame(
+    pixels: Any,
+    *,
+    backend: Literal["auto", "restormer_defocus", "restormer_motion"] = "auto",
+    roi_box: list[float] | None = None,
+) -> tuple[Any, str]:
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError("PyTorch is not installed in this runtime.") from exc
+    from nirmal.engines.blur_restorer import BlurRestoreConfig, BlurRestorerClient
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    config = BlurRestoreConfig(backend=backend, passes=1, device=device)
+    client = BlurRestorerClient(config)
+    try:
+        h, w = pixels.shape[:2]
+        if roi_box is not None and len(roi_box) == 4:
+            x0 = max(0, min(w - 1, int(round(roi_box[0] * w))))
+            y0 = max(0, min(h - 1, int(round(roi_box[1] * h))))
+            x1 = max(x0 + 8, min(w, int(round((roi_box[0] + roi_box[2]) * w))))
+            y1 = max(y0 + 8, min(h, int(round((roi_box[1] + roi_box[3]) * h))))
+            restored = client.restore_blur_sequence([pixels], [(x0, y0, x1, y1)])[0]
+        else:
+            restored = client.restore_blur_crop(pixels)
+        used = getattr(client, "active_backend", None) or getattr(client, "backend", None) or f"restormer:{backend}"
+        return restored, str(used)
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def _restore_faces_frame(
+    pixels: Any,
+    *,
+    backend: Literal["auto", "codeformer", "gfpgan"] = "auto",
+    roi_box: list[float] | None = None,
+) -> tuple[Any, str]:
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError("PyTorch is not installed in this runtime.") from exc
+    from nirmal.engines.face_restorer import FaceRestoreConfig, FaceRestorerClient
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    config = FaceRestoreConfig(backend=backend, device=device, use_fp16=(device == "cuda"))
+    with FaceRestorerClient(config) as client:
+        h, w = pixels.shape[:2]
+        if roi_box is not None and len(roi_box) == 4:
+            x0 = max(0, min(w - 1, int(round(roi_box[0] * w))))
+            y0 = max(0, min(h - 1, int(round(roi_box[1] * h))))
+            x1 = max(x0 + 16, min(w, int(round((roi_box[0] + roi_box[2]) * w))))
+            y1 = max(y0 + 16, min(h, int(round((roi_box[1] + roi_box[3]) * h))))
+            crop = pixels[y0:y1, x0:x1].copy()
+            restored_crop = client.restore_face_crop(crop)
+            out = pixels.copy()
+            out[y0:y1, x0:x1] = restored_crop
+            return out, f"face:{client.backend}"
+        return client.restore_face_crop(pixels), f"face:{client.backend}"
+
+
+def _preview_subtitle_at(
+    path: Path,
+    *,
+    timestamp_seconds: float,
+    checkpoint: str = "faster-whisper-small",
+    task: Literal["transcribe", "translate"] = "transcribe",
+) -> tuple[str | None, str | None]:
+    """Run a fast localized Faster-Whisper transcription around the current timestamp."""
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg is None:
+        raise RuntimeError("FFmpeg is not installed; cannot extract audio for subtitle preview.")
+    from nirmal.subtitles.engine import generate_subtitles
+
+    start_sec = max(0.0, float(timestamp_seconds) - 3.5)
+    duration_sec = 7.0
+    with tempfile.TemporaryDirectory(prefix="nirmal-sub-preview-") as tmpdir:
+        clip_path = Path(tmpdir) / "slice.mp4"
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{start_sec:.3f}",
+            "-t",
+            f"{duration_sec:.3f}",
+            "-i",
+            str(path),
+            "-vn",
+            "-c:a",
+            "aac",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            str(clip_path),
+        ]
+        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+        if completed.returncode != 0 or not clip_path.is_file():
+            raise RuntimeError("No playable audio track found at this timestamp for subtitle preview.")
+        srt_path = Path(tmpdir) / "slice.srt"
+        result = generate_subtitles(
+            clip_path,
+            checkpoint_id=checkpoint,
+            srt_output_path=srt_path,
+            force_task=task,
+        )
+        cues = getattr(result, "cues", ()) or ()
+        text = " ".join(str(getattr(c, "text", "")).strip() for c in cues if str(getattr(c, "text", "")).strip())
+        lang = getattr(result, "detected_language", None) or getattr(result, "language", None)
+        return (text or "(no speech detected in ±3.5s window)"), (str(lang) if lang else None)
+
+
+def _laplacian_variance(pixels: Any, np: Any) -> float:
+    gray = (
+        0.299 * pixels[..., 0].astype(np.float32)
+        + 0.587 * pixels[..., 1].astype(np.float32)
+        + 0.114 * pixels[..., 2].astype(np.float32)
+    )
+    if gray.shape[0] < 3 or gray.shape[1] < 3:
+        return 0.0
+    lap = (
+        -4.0 * gray[1:-1, 1:-1]
+        + gray[:-2, 1:-1]
+        + gray[2:, 1:-1]
+        + gray[1:-1, :-2]
+        + gray[1:-1, 2:]
+    )
+    return float(np.var(lap))
+
+
+def _sharpness_delta_pct(original: Any, rendered: Any, av: Any, np: Any) -> float | None:
+    try:
+        orig_h, orig_w = original.shape[:2]
+        comp = rendered
+        if rendered.shape[:2] != (orig_h, orig_w):
+            comp = _resize_lanczos(rendered, orig_w, orig_h, av, np)
+        base = _laplacian_variance(original, np)
+        after = _laplacian_variance(comp, np)
+        if base <= 1e-4:
+            return None
+        return round(((after - base) / base) * 100.0, 1)
+    except Exception:
+        return None
+
+
+def _find_ffmpeg() -> str | None:
+    try:
+        from nirmal.core.media_tools import resolve_ffmpeg
+
+        resolved = resolve_ffmpeg()
+        if resolved:
+            return str(resolved)
+    except Exception:
+        pass
+    return shutil.which("ffmpeg")
+
+
+_WEB_NATIVE_CONTAINERS = frozenset({".mp4", ".m4v", ".webm"})
+_WEB_NATIVE_VCODECS = frozenset({"h264", "vp8", "vp9", "av1"})
+_WEB_NATIVE_ACODECS = frozenset({"aac", "mp3", "opus", "vorbis"})
+
+
+class _MediaTicket:
+    __slots__ = ("ticket", "file_path", "media_type", "transcoded", "created_at")
+
+    def __init__(self, ticket: str, file_path: Path, media_type: str, transcoded: bool) -> None:
+        self.ticket = ticket
+        self.file_path = file_path
+        self.media_type = media_type
+        self.transcoded = transcoded
+        self.created_at = time.monotonic()
+
+
+class _MediaTicketStore:
+    """In-memory bounded registry mapping opaque random tickets to local playable media."""
+
+    TTL_SECONDS = 4 * 3600
+    MAX_TICKETS = 48
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._tickets: dict[str, _MediaTicket] = {}
+        self._proxy_cache: dict[tuple[str, int, int], Path] = {}
+        self._proxy_dir = Path(tempfile.gettempdir()) / "nirmal-studio-media-proxy"
+
+    def _prune(self, now: float) -> None:
+        expired = [k for k, v in self._tickets.items() if now - v.created_at > self.TTL_SECONDS]
+        for k in expired:
+            self._tickets.pop(k, None)
+        while len(self._tickets) > self.MAX_TICKETS:
+            oldest = min(self._tickets.values(), key=lambda item: item.created_at)
+            self._tickets.pop(oldest.ticket, None)
+
+    def _is_directly_playable(self, path: Path) -> tuple[bool, str, bool]:
+        suffix = path.suffix.lower()
+        if suffix not in _WEB_NATIVE_CONTAINERS:
+            return False, "video/mp4", False
+        av = _require_av()
+        try:
+            with av.open(str(path), mode="r") as container:
+                vstreams = list(container.streams.video)
+                if not vstreams:
+                    raise _PreviewFault(400, "invalid_video", "The file does not contain a video stream.")
+                vcodec = str(getattr(vstreams[0].codec_context, "name", "") or "").lower()
+                astreams = list(container.streams.audio)
+                acodec = str(getattr(astreams[0].codec_context, "name", "") or "").lower() if astreams else ""
+                v_ok = vcodec in _WEB_NATIVE_VCODECS
+                a_ok = (not acodec) or (acodec in _WEB_NATIVE_ACODECS)
+                media_type = "video/webm" if suffix == ".webm" else "video/mp4"
+                return (v_ok and a_ok), media_type, vcodec == "h264"
+        except _PreviewFault:
+            raise
+        except Exception:
+            return False, "video/mp4", False
+
+    def _build_playable_proxy(self, path: Path, *, copy_video: bool) -> Path:
+        st = path.stat()
+        cache_key = (str(path).lower(), int(st.st_size), int(st.st_mtime_ns))
+        with self._lock:
+            cached = self._proxy_cache.get(cache_key)
+            if cached is not None and cached.is_file() and cached.stat().st_size > 0:
+                return cached
+        ffmpeg = _find_ffmpeg()
+        if ffmpeg is None:
+            # Fallback to serving original file directly if FFmpeg is absent.
+            return path
+        self._proxy_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(f"{cache_key[0]}:{cache_key[1]}:{cache_key[2]}".encode("utf-8")).hexdigest()[:24]
+        target = self._proxy_dir / f"proxy-{digest}.mp4"
+        if target.is_file() and target.stat().st_size > 0:
+            with self._lock:
+                self._proxy_cache[cache_key] = target
+            return target
+        tmp_target = self._proxy_dir / f"proxy-{digest}.{secrets.token_hex(4)}.tmp.mp4"
+        # First try lossless stream copy if source video is H.264, else fast H.264 transcode.
+        attempts: list[list[str]] = []
+        if copy_video:
+            attempts.append([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart", str(tmp_target),
+            ])
+        attempts.append([
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", str(tmp_target),
+        ])
+        for cmd in attempts:
+            completed = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+            if completed.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
+                try:
+                    tmp_target.replace(target)
+                except OSError:
+                    if not target.is_file():
+                        raise
+                    tmp_target.unlink(missing_ok=True)
+                with self._lock:
+                    self._proxy_cache[cache_key] = target
+                return target
+            tmp_target.unlink(missing_ok=True)
+        return path
+
+    def issue(self, path: Path) -> _MediaTicket:
+        direct_ok, media_type, is_h264 = self._is_directly_playable(path)
+        if direct_ok:
+            playable = path
+            transcoded = False
+        else:
+            playable = self._build_playable_proxy(path, copy_video=is_h264)
+            media_type = "video/mp4"
+            transcoded = playable != path
+        token = secrets.token_urlsafe(32)
+        entry = _MediaTicket(token, playable, media_type, transcoded)
+        with self._lock:
+            self._prune(time.monotonic())
+            self._tickets[token] = entry
+        return entry
+
+    def resolve(self, ticket: str) -> _MediaTicket | None:
+        with self._lock:
+            self._prune(time.monotonic())
+            for key, entry in self._tickets.items():
+                if secrets.compare_digest(key, ticket):
+                    if entry.file_path.is_file():
+                        return entry
+                    self._tickets.pop(key, None)
+                    return None
+        return None
+
+
+_MEDIA_TICKETS = _MediaTicketStore()
+
+
+def _parse_byte_range(range_header: str | None, file_size: int) -> tuple[int, int] | None:
+    if not range_header or file_size <= 0:
+        return None
+    match = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", range_header)
+    if not match:
+        return None
+    start_s, end_s = match.group(1), match.group(2)
+    if not start_s and not end_s:
+        return None
+    if start_s:
+        start = int(start_s)
+        end = int(end_s) if end_s else file_size - 1
+    else:
+        suffix_len = int(end_s)
+        if suffix_len <= 0:
+            return None
+        start = max(0, file_size - suffix_len)
+        end = file_size - 1
+    if start >= file_size or end < start:
+        return (-1, -1)
+    return start, min(end, file_size - 1)
+
+
+def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 256 * 1024):
+    remaining = end - start + 1
+    with path.open("rb") as handle:
+        handle.seek(start)
+        while remaining > 0:
+            data = handle.read(min(chunk_size, remaining))
+            if not data:
+                break
+            remaining -= len(data)
+            yield data
 
 
 def _selected_upscale_model(requested: str) -> str:
@@ -625,6 +996,10 @@ def _render_frame(
         "render_error_code": None,
         "render_ms": 0,
         "model_used": None,
+        "stages_applied": [],
+        "sharpness_delta_pct": None,
+        "subtitle_text": None,
+        "subtitle_language": None,
     }
     if body.render_mode == "original":
         return result
@@ -673,6 +1048,7 @@ def _render_frame(
                 render_error_code=None,
                 render_ms=max(0, round((time.perf_counter() - started) * 1000)),
                 model_used=convert_estimate["encoder"],
+                stages_applied=[f"convert:{convert_estimate['encoder'] or 'ffmpeg'}"],
             )
         except Exception as exc:
             error = str(exc) or type(exc).__name__
@@ -689,27 +1065,68 @@ def _render_frame(
         return result
 
     try:
-        if _ltx_acceptance_required(body) and not _persisted_non_commercial_acceptance(manifest_path):
+        needs_demosaic = body.render_mode in {"demosaic", "demosaic_and_upscale"} or (
+            body.render_mode == "multi" and (
+                body.demosaic_enabled
+                if body.demosaic_enabled is not None
+                else not (
+                    body.blur_rescue_enabled
+                    or body.face_enhancement_enabled
+                    or body.subtitle_preview_enabled
+                    or body.scale_factor is not None
+                )
+            )
+        )
+        needs_deblur = body.render_mode == "deblur" or body.blur_rescue_enabled
+        needs_face = body.render_mode == "face" or body.face_enhancement_enabled
+        needs_upscale = body.render_mode in {"upscale", "demosaic_and_upscale"} or (
+            body.render_mode == "multi" and body.scale_factor is not None
+        )
+        needs_subtitle = body.render_mode == "subtitle" or body.subtitle_preview_enabled
+
+        if needs_demosaic and body.restoration_model_id == "kiyo-ltx-v1.2" and not body.non_commercial_accepted and not _persisted_non_commercial_acceptance(manifest_path):
             raise RuntimeError(
                 "non_commercial_acceptance_required: Accept the LTX non-commercial license "
                 "before using kiyo-ltx-v1.2 preview."
             )
+
+        stages_applied: list[str] = []
+        subtitle_text: str | None = None
+        subtitle_language: str | None = None
+
         with _CACHE.lock:
-            needs_demosaic = body.render_mode in {"demosaic", "demosaic_and_upscale"}
-            needs_upscale = body.render_mode in {"upscale", "demosaic_and_upscale"}
             rendered_max_edge = edge
-            # Leave room for the registry's 4x preview models in the browser transfer budget.
             input_edge = max(256, edge // 4) if needs_upscale else edge
+            rendered = _fit_edge(original, input_edge, av, np)
+
             if needs_demosaic:
                 prepared = [_fit_edge(_rgb_array(frame, av, np), input_edge, av, np) for frame in context_frames]
                 if body.restoration_model_id == "kiyo-v4":
-                    rendered = _demosaic(prepared, root=_restoration_root())
+                    rendered = _demosaic(prepared, root=_restoration_root(), strength=body.restoration_strength)
                 else:
-                    rendered = _demosaic_ltx(prepared, manifest_path=manifest_path)
-                used = body.restoration_model_id
-            else:
-                rendered = _fit_edge(original, input_edge, av, np)
-                used = None
+                    rendered = _demosaic_ltx(
+                        prepared,
+                        manifest_path=manifest_path,
+                        strength=body.restoration_strength,
+                    )
+                stages_applied.append(body.restoration_model_id)
+
+            if needs_deblur:
+                rendered, blur_tag = _deblur_frame(
+                    rendered,
+                    backend=body.blur_backend,
+                    roi_box=body.roi_box,
+                )
+                stages_applied.append(blur_tag)
+
+            if needs_face:
+                rendered, face_tag = _restore_faces_frame(
+                    rendered,
+                    backend=body.face_backend,
+                    roi_box=body.roi_box,
+                )
+                stages_applied.append(face_tag)
+
             if needs_upscale:
                 try:
                     import torch
@@ -729,8 +1146,20 @@ def _render_frame(
                         np,
                     )
                     rendered_max_edge = max(rendered_max_edge, target_width, target_height)
-                used = f"{used}+{selected_upscale}" if used else selected_upscale
+                stages_applied.append(selected_upscale)
+
+            if needs_subtitle:
+                subtitle_text, subtitle_language = _preview_subtitle_at(
+                    path,
+                    timestamp_seconds=float(selected_time or 0.0),
+                    checkpoint=body.subtitle_checkpoint,
+                    task=body.subtitle_task,
+                )
+                stages_applied.append(f"subtitle:{body.subtitle_checkpoint}")
+
             rendered = _fit_edge(rendered, rendered_max_edge, av, np)
+            sharpness_delta = _sharpness_delta_pct(original, rendered, av, np) if (needs_demosaic or needs_deblur or needs_face or needs_upscale) else None
+            used = "+".join(stages_applied) if stages_applied else None
             result.update(
                 rendered_data_url=_png_data_url(rendered),
                 render_available=True,
@@ -738,6 +1167,10 @@ def _render_frame(
                 render_error_code=None,
                 render_ms=max(0, round((time.perf_counter() - started) * 1000)),
                 model_used=used,
+                stages_applied=stages_applied,
+                sharpness_delta_pct=sharpness_delta,
+                subtitle_text=subtitle_text,
+                subtitle_language=subtitle_language,
             )
     except Exception as exc:
         error = str(exc) or type(exc).__name__
@@ -821,6 +1254,67 @@ def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRout
             return _fault_response(
                 _PreviewFault(400, "artifact_identify_failed", f"The source could not be identified ({type(exc).__name__}).")
             )
+
+    @router.post("/media-ticket")
+    async def media_ticket(body: _ProbeBody) -> Any:
+        try:
+            path = _local_video_path(body.path)
+            entry = await asyncio.to_thread(_MEDIA_TICKETS.issue, path)
+            return {
+                "ticket": entry.ticket,
+                "stream_path": f"/api/v1/preview/stream/{entry.ticket}",
+                "media_type": entry.media_type,
+                "transcoded": entry.transcoded,
+            }
+        except _PreviewFault as exc:
+            return _fault_response(exc)
+        except Exception as exc:
+            return _fault_response(
+                _PreviewFault(400, "media_stream_failed", f"Could not prepare playable stream ({type(exc).__name__}).")
+            )
+
+    @router.api_route("/stream/{ticket}", methods=["GET", "HEAD"])
+    def stream_media(ticket: str, request: Request) -> Response:
+        entry = _MEDIA_TICKETS.resolve(ticket)
+        if entry is None:
+            return _fault_response(_PreviewFault(404, "media_ticket_not_found", "Unknown or expired media ticket."))
+        file_size = entry.file_path.stat().st_size
+        range_header = request.headers.get("range")
+        byte_range = _parse_byte_range(range_header, file_size)
+        base_headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=3600",
+        }
+        if byte_range == (-1, -1):
+            return Response(
+                status_code=416,
+                headers={**base_headers, "Content-Range": f"bytes */{file_size}"},
+            )
+        if byte_range is not None:
+            start, end = byte_range
+            length = end - start + 1
+            headers = {
+                **base_headers,
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Content-Length": str(length),
+            }
+            if request.method.upper() == "HEAD":
+                return Response(status_code=206, headers=headers, media_type=entry.media_type)
+            return StreamingResponse(
+                _iter_file_range(entry.file_path, start, end),
+                status_code=206,
+                headers=headers,
+                media_type=entry.media_type,
+            )
+        headers = {**base_headers, "Content-Length": str(file_size)}
+        if request.method.upper() == "HEAD":
+            return Response(status_code=200, headers=headers, media_type=entry.media_type)
+        return StreamingResponse(
+            _iter_file_range(entry.file_path, 0, max(0, file_size - 1)),
+            status_code=200,
+            headers=headers,
+            media_type=entry.media_type,
+        )
 
     @router.post("/frame")
     def frame(body: _FrameBody) -> Any:

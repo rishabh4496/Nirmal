@@ -9,7 +9,22 @@ import type { CoreConnection } from './coreClient'
 import type { ConvertSettings, QualityPreset, UpscaleFamily } from '../components/upscale/types'
 import type { Quantization, RescueMode, Sensitivity } from './studioProfiles'
 
-export type PreviewRenderMode = 'original' | 'demosaic' | 'upscale' | 'demosaic_and_upscale' | 'convert'
+export type PreviewRenderMode =
+  | 'original'
+  | 'demosaic'
+  | 'deblur'
+  | 'face'
+  | 'upscale'
+  | 'demosaic_and_upscale'
+  | 'convert'
+  | 'subtitle'
+  | 'multi'
+
+export interface PreviewMediaStream {
+  streamUrl: string
+  mediaType: string
+  transcoded: boolean
+}
 
 export interface PreviewConvertEstimate {
   estimated_bytes: number | null
@@ -25,8 +40,9 @@ export const PREVIEW_TOKEN_HEADER = 'Authorization'
 export const PREVIEW_PROBE_PATH = '/api/v1/preview/probe'
 export const PREVIEW_FRAME_PATH = '/api/v1/preview/frame'
 export const PREVIEW_UNLOAD_PATH = '/api/v1/preview/unload'
+export const PREVIEW_MEDIA_TICKET_PATH = '/api/v1/preview/media-ticket'
 
-const TIMEOUT_MS = { probe: 20_000, frame: 45_000, unload: 10_000 } as const
+const TIMEOUT_MS = { probe: 20_000, frame: 90_000, unload: 10_000, mediaTicket: 120_000 } as const
 const MAX_MESSAGE_LENGTH = 300
 const DATA_URL_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/
 const NOT_READY_CODES = new Set(['model_not_ready', 'gpu_not_ready', 'not_ready'])
@@ -70,6 +86,22 @@ export interface PreviewUpscaleParams {
   scaleFactor: number
 }
 
+export interface PreviewBlurParams {
+  enabled: boolean
+  backend?: 'auto' | 'restormer_defocus' | 'restormer_motion'
+}
+
+export interface PreviewFaceParams {
+  enabled: boolean
+  backend?: 'auto' | 'codeformer' | 'gfpgan'
+}
+
+export interface PreviewSubtitleParams {
+  enabled: boolean
+  checkpoint?: string
+  task?: 'transcribe' | 'translate'
+}
+
 export interface PreviewFrameRequest {
   path: string
   frameIndex: number
@@ -77,6 +109,12 @@ export interface PreviewFrameRequest {
   render: boolean
   demosaic: PreviewDemosaicParams
   upscale: PreviewUpscaleParams
+  blurRescue?: PreviewBlurParams
+  faceEnhancement?: PreviewFaceParams
+  subtitlePreview?: PreviewSubtitleParams
+  roiBox?: [number, number, number, number]
+  nonCommercialAccepted?: boolean
+  strength?: number
   convert_settings?: ConvertSettings
 }
 
@@ -86,6 +124,11 @@ export interface PreviewFrameResult {
   renderedDataUrl: string | null
   renderMs: number | null
   activeModelId: string | null
+  renderError?: string | null
+  stagesApplied?: string[]
+  sharpnessDeltaPct?: number | null
+  subtitleText?: string | null
+  subtitleLanguage?: string | null
   convert_estimate?: PreviewConvertEstimate | null
 }
 
@@ -136,6 +179,43 @@ export async function renderPreviewFrame(
   return parseFrameResponse(response.value)
 }
 
+export async function requestPlayableMediaStream(
+  connection: CoreConnection,
+  path: string,
+  options: PreviewRequestOptions = {},
+): Promise<PreviewResult<PreviewMediaStream>> {
+  if (path.trim().length === 0) {
+    return failure('rejected', 'No video path to stream.', false)
+  }
+  const target = resolveTarget(connection)
+  if (!target) {
+    return failure('disconnected', 'The desktop core is not connected.', false)
+  }
+  const response = await postPreviewRoute(
+    connection,
+    PREVIEW_MEDIA_TICKET_PATH,
+    { path },
+    options.timeoutMs ?? TIMEOUT_MS.mediaTicket,
+    options,
+  )
+  if (!response.ok) return response
+  if (!isRecord(response.value)) return invalidResponse()
+  const streamPath = response.value.stream_path
+  const mediaType = response.value.media_type
+  const transcoded = response.value.transcoded === true
+  if (typeof streamPath !== 'string' || !streamPath.startsWith('/api/v1/preview/stream/')) {
+    return invalidResponse()
+  }
+  return {
+    ok: true,
+    value: {
+      streamUrl: `${target.baseUrl}${streamPath}`,
+      mediaType: typeof mediaType === 'string' && mediaType ? mediaType : 'video/mp4',
+      transcoded,
+    },
+  }
+}
+
 export async function unloadPreviewModels(
   connection: CoreConnection,
   options: PreviewRequestOptions = {},
@@ -152,9 +232,30 @@ export async function unloadPreviewModels(
 
 /** Snake-case wire body for POST /api/v1/preview/frame matching nirmal-core preview.py. */
 export function buildPreviewFrameBody(request: PreviewFrameRequest): Record<string, unknown> {
+  const wantBlur = Boolean(request.blurRescue?.enabled)
+  const wantFace = Boolean(request.faceEnhancement?.enabled)
+  const wantSub = Boolean(request.subtitlePreview?.enabled)
+  const hasExtended = wantBlur || wantFace || wantSub
+
   let renderMode: PreviewRenderMode = 'original'
   if (request.render) {
-    if (request.demosaic.enabled && request.upscale.enabled) {
+    if (hasExtended) {
+      const enabledCount =
+        (request.demosaic.enabled ? 1 : 0)
+        + (wantBlur ? 1 : 0)
+        + (wantFace ? 1 : 0)
+        + (request.upscale.enabled ? 1 : 0)
+        + (wantSub ? 1 : 0)
+      if (enabledCount === 1 && wantBlur) {
+        renderMode = 'deblur'
+      } else if (enabledCount === 1 && wantFace) {
+        renderMode = 'face'
+      } else if (enabledCount === 1 && wantSub) {
+        renderMode = 'subtitle'
+      } else {
+        renderMode = 'multi'
+      }
+    } else if (request.demosaic.enabled && request.upscale.enabled) {
       renderMode = 'demosaic_and_upscale'
     } else if (request.demosaic.enabled) {
       renderMode = 'demosaic'
@@ -178,6 +279,17 @@ export function buildPreviewFrameBody(request: PreviewFrameRequest): Record<stri
       ? { scale_factor: request.upscale.scaleFactor }
       : {}),
     ...(request.convert_settings !== undefined ? { convert_settings: request.convert_settings } : {}),
+    ...(request.nonCommercialAccepted !== undefined ? { non_commercial_accepted: request.nonCommercialAccepted } : {}),
+    ...(typeof request.strength === 'number' && Number.isFinite(request.strength) ? { restoration_strength: request.strength } : {}),
+    ...(hasExtended ? { demosaic_enabled: request.demosaic.enabled } : {}),
+    ...(wantBlur ? { blur_rescue_enabled: true, blur_backend: request.blurRescue?.backend ?? 'auto' } : {}),
+    ...(wantFace ? { face_enhancement_enabled: true, face_backend: request.faceEnhancement?.backend ?? 'auto' } : {}),
+    ...(wantSub ? {
+      subtitle_preview_enabled: true,
+      subtitle_checkpoint: request.subtitlePreview?.checkpoint ?? 'faster-whisper-small',
+      subtitle_task: request.subtitlePreview?.task ?? 'transcribe',
+    } : {}),
+    ...(request.roiBox ? { roi_box: request.roiBox } : {}),
   }
 }
 
@@ -260,6 +372,18 @@ export function parseFrameResponse(payload: unknown): PreviewResult<PreviewFrame
       return invalidResponse()
     }
   }
+  const renderError = typeof payload.render_error === 'string' && payload.render_error.trim().length > 0
+    ? payload.render_error.trim()
+    : null
+  const stagesApplied = Array.isArray(payload.stages_applied)
+    ? payload.stages_applied.filter((s): s is string => typeof s === 'string')
+    : undefined
+  const sharpnessDeltaPct = typeof payload.sharpness_delta_pct === 'number' && Number.isFinite(payload.sharpness_delta_pct)
+    ? payload.sharpness_delta_pct
+    : null
+  const subtitleText = typeof payload.subtitle_text === 'string' ? payload.subtitle_text : null
+  const subtitleLanguage = typeof payload.subtitle_language === 'string' ? payload.subtitle_language : null
+
   return {
     ok: true,
     value: {
@@ -268,6 +392,11 @@ export function parseFrameResponse(payload: unknown): PreviewResult<PreviewFrame
       renderedDataUrl,
       renderMs,
       activeModelId,
+      ...(renderError !== null ? { renderError } : {}),
+      ...(stagesApplied !== undefined ? { stagesApplied } : {}),
+      ...(sharpnessDeltaPct !== null ? { sharpnessDeltaPct } : {}),
+      ...(subtitleText !== null ? { subtitleText } : {}),
+      ...(subtitleLanguage !== null ? { subtitleLanguage } : {}),
       ...(convertEstimate === undefined ? {} : { convert_estimate: convertEstimate }),
     },
   }

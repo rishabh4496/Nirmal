@@ -59,6 +59,7 @@ import {
 import {
   probeVideoPreview,
   renderPreviewFrame,
+  requestPlayableMediaStream,
   type PreviewConvertEstimate,
   type PreviewDemosaicParams,
   type PreviewUpscaleParams,
@@ -151,9 +152,20 @@ interface FrameState {
   rendered: string | null
   renderMs: number | null
   activeModelId: string | null
+  stagesApplied: string[]
+  sharpnessDeltaPct: number | null
+  subtitleText: string | null
+  subtitleLanguage: string | null
   convertEstimate: PreviewConvertEstimate | null
   /** Render settings key the rendered frame was produced with, used to flag stale renders. */
   renderedKey: string | null
+  message: string | null
+}
+
+interface MediaStreamState {
+  status: 'idle' | 'loading' | 'ready' | 'error'
+  url: string | null
+  transcoded: boolean
   message: string | null
 }
 
@@ -164,6 +176,7 @@ interface NativeMeta {
 }
 
 const IDLE_PROBE: ProbeState = { status: 'idle', info: null, message: null }
+const EMPTY_MEDIA_STREAM: MediaStreamState = { status: 'idle', url: null, transcoded: false, message: null }
 const EMPTY_FRAME: FrameState = {
   status: 'idle',
   frameIndex: null,
@@ -171,6 +184,10 @@ const EMPTY_FRAME: FrameState = {
   rendered: null,
   renderMs: null,
   activeModelId: null,
+  stagesApplied: [],
+  sharpnessDeltaPct: null,
+  subtitleText: null,
+  subtitleLanguage: null,
   convertEstimate: null,
   renderedKey: null,
   message: null,
@@ -463,6 +480,12 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   }, [browserUrl])
 
   const [localConvertSettings, setLocalConvertSettings] = useState<ConvertSettings>(createDefaultConvertSettings)
+  const [mediaStream, setMediaStream] = useState<MediaStreamState>(EMPTY_MEDIA_STREAM)
+  const [playbackRate, setPlaybackRate] = useState<number>(1)
+  const [muted, setMuted] = useState<boolean>(false)
+  const [instantDeblur, setInstantDeblur] = useState<boolean>(false)
+  const [instantFace, setInstantFace] = useState<boolean>(false)
+  const [instantSubtitle, setInstantSubtitle] = useState<boolean>(false)
   const convertSettings = convertSettingsProp ?? localConvertSettings
   const handleConvertSettingsChange = (next: ConvertSettings) => {
     setLocalConvertSettings(next)
@@ -472,12 +495,21 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const primaryPath = primarySource?.path ?? null
   const stages = useMemo(() => togglesFromMode(mode), [mode])
   const convertActive = Boolean(convertEnabledProp ?? stages.convert ?? (mode === 'convert_only' || mode === 'convert_and_subtitle'))
-  const convertOnlyVisual = convertActive && !stages.demosaic && !stages.upscale
-  const hasVisualStage = stages.demosaic || stages.upscale || convertOnlyVisual
+  const convertOnlyVisual = convertActive && !stages.demosaic && !stages.upscale && !instantDeblur && !instantFace && !instantSubtitle
+  const effectiveFaceInstant = instantFace || Boolean(restorationSettings.face_enhancement_enabled)
+  const effectiveSubtitleInstant = instantSubtitle || stages.subtitles
+  const hasVisualStage =
+    stages.demosaic
+    || stages.upscale
+    || convertOnlyVisual
+    || instantDeblur
+    || effectiveFaceInstant
+    || effectiveSubtitleInstant
   const info = probe.status === 'ready' ? probe.info : null
   const coreReady = connection.connected && info !== null
   const maxFrame = info ? Math.max(0, info.frameCount - 1) : 0
-  const nativeSource = primaryPath ? (desktopShell ? convertFileSrc(primaryPath) : browserUrl) : null
+  const fallbackAssetSource = primaryPath ? (desktopShell ? convertFileSrc(primaryPath) : browserUrl) : null
+  const nativeSource = mediaStream.url ?? fallbackAssetSource
   const showRenderedFrame = coreReady && frame.original !== null
   const useNativeVideoPlayer = !showRenderedFrame || viewMode === 'player' || (playing && nativeSource !== null)
   const scaleFactor = scaleFactorOf(upscaleSettings.scale)
@@ -567,14 +599,32 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     demosaic: {
       enabled: stages.demosaic,
       modelId: stages.demosaic ? restorationSettings.model_id : null,
+      strength: stages.demosaic ? restorationSettings.ltx_strength : null,
     },
+    deblur: instantDeblur,
+    face: effectiveFaceInstant ? (restorationSettings.face_backend ?? 'auto') : false,
+    subtitle: effectiveSubtitleInstant ? subtitleWorkflow.checkpoint : false,
     upscale: {
       enabled: stages.upscale,
       modelId: stages.upscale ? upscaleSettings.model_id : null,
       scaleFactor: stages.upscale ? scaleFactor : null,
     },
     convert: convertOnlyVisual ? convertSettings : null,
-  }), [stages.demosaic, restorationSettings.model_id, stages.upscale, upscaleSettings.model_id, scaleFactor, convertOnlyVisual, convertSettings])
+  }), [
+    stages.demosaic,
+    restorationSettings.model_id,
+    restorationSettings.ltx_strength,
+    restorationSettings.face_backend,
+    instantDeblur,
+    effectiveFaceInstant,
+    effectiveSubtitleInstant,
+    subtitleWorkflow.checkpoint,
+    stages.upscale,
+    upscaleSettings.model_id,
+    scaleFactor,
+    convertOnlyVisual,
+    convertSettings,
+  ])
   const renderedStale = frame.rendered !== null && frame.renderedKey !== renderKey
 
   const runArtifactSample = useCallback(async (
@@ -663,40 +713,115 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     }
   }, [connection, primaryPath])
 
+  // Mint a playable HTTP Range stream (with automatic FFmpeg proxy for .mkv/.ts/HEVC) whenever a video is loaded.
+  useEffect(() => {
+    if (!primaryPath || !connection.connected) {
+      setMediaStream(EMPTY_MEDIA_STREAM)
+      return
+    }
+    let active = true
+    const controller = new AbortController()
+    setMediaStream({ status: 'loading', url: null, transcoded: false, message: 'Preparing playable video stream…' })
+    void requestPlayableMediaStream(connection, primaryPath, { signal: controller.signal }).then((result) => {
+      if (!active) return
+      if (result.ok) {
+        setMediaStream({
+          status: 'ready',
+          url: result.value.streamUrl,
+          transcoded: result.value.transcoded,
+          message: null,
+        })
+      } else if (result.code !== 'cancelled') {
+        setMediaStream({ status: 'error', url: null, transcoded: false, message: result.message })
+      }
+    })
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [connection, primaryPath])
+
+  // Sync playbackRate and mute state to the active video element.
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video) return
+    video.playbackRate = playbackRate
+    video.muted = muted
+  }, [playbackRate, muted, nativeSource, useNativeVideoPlayer])
+
   // Pausing (or a settings or frame change while paused) requests the frame. Auto-render
   // debounces longer so scrubbing renders only the frame the user settles on.
-  const requestFrame = async (render: boolean) => {
+  const requestFrame = async (
+    render: boolean,
+    overrides?: {
+      switchToSplit?: boolean
+      demosaic?: boolean
+      deblur?: boolean
+      face?: boolean
+      upscale?: boolean
+      subtitle?: boolean
+    },
+  ) => {
     if (!primaryPath || !coreReady) return
+    if (render && overrides?.switchToSplit) {
+      setPlaying(false)
+      setViewMode((current) => (current === 'side' || current === 'rendered' ? current : 'split'))
+    }
     const seq = frameSeqRef.current + 1
     frameSeqRef.current = seq
     frameAbortRef.current?.abort()
     const controller = new AbortController()
     frameAbortRef.current = controller
     setFrame((previous) => ({ ...previous, status: 'loading', message: null }))
+    const useDemosaic = overrides?.demosaic ?? demosaicParams.enabled
+    const useDeblur = overrides?.deblur ?? instantDeblur
+    const useFace = overrides?.face ?? effectiveFaceInstant
+    const useUpscale = overrides?.upscale ?? upscaleParams.enabled
+    const useSubtitle = overrides?.subtitle ?? effectiveSubtitleInstant
+    const rawFaceBackend = restorationSettings.face_backend
+    const safeFaceBackend: 'auto' | 'codeformer' | 'gfpgan' =
+      rawFaceBackend === 'codeformer' || rawFaceBackend === 'gfpgan' ? rawFaceBackend : 'auto'
     const result = await renderPreviewFrame(
       connection,
       {
         path: primaryPath,
         frameIndex,
-        render: render && hasVisualStage,
-        demosaic: demosaicParams,
-        upscale: upscaleParams,
-        ...(convertOnlyVisual ? { convert_settings: convertSettings } : {}),
+        render: render && (useDemosaic || useDeblur || useFace || useUpscale || useSubtitle || convertOnlyVisual),
+        demosaic: { ...demosaicParams, enabled: useDemosaic },
+        upscale: { ...upscaleParams, enabled: useUpscale },
+        ...(useDeblur ? { blurRescue: { enabled: true, backend: 'auto' } } : {}),
+        ...(useFace ? { faceEnhancement: { enabled: true, backend: safeFaceBackend } } : {}),
+        ...(useSubtitle ? {
+          subtitlePreview: {
+            enabled: true,
+            checkpoint: subtitleWorkflow.checkpoint,
+            task: subtitleWorkflow.task ?? 'transcribe',
+          },
+        } : {}),
+        nonCommercialAccepted: restorationSettings.non_commercial_accepted ?? licenseAccepted(),
+        strength: restorationSettings.ltx_strength ?? 1.05,
+        ...(convertOnlyVisual && !useDemosaic && !useDeblur && !useFace && !useUpscale && !useSubtitle
+          ? { convert_settings: convertSettings }
+          : {}),
       },
       { signal: controller.signal },
     )
     if (seq !== frameSeqRef.current) return
     if (result.ok) {
       setFrame({
-        status: 'ready',
+        status: result.value.renderError ? 'error' : 'ready',
         frameIndex: result.value.frameIndex,
         original: result.value.originalDataUrl,
         rendered: result.value.renderedDataUrl,
         renderMs: result.value.renderMs,
         activeModelId: result.value.activeModelId,
+        stagesApplied: result.value.stagesApplied ?? [],
+        sharpnessDeltaPct: result.value.sharpnessDeltaPct ?? null,
+        subtitleText: result.value.subtitleText ?? null,
+        subtitleLanguage: result.value.subtitleLanguage ?? null,
         convertEstimate: result.value.convert_estimate ?? null,
         renderedKey: result.value.renderedDataUrl ? renderKey : null,
-        message: null,
+        message: result.value.renderError ?? null,
       })
       return
     }
@@ -1506,7 +1631,88 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               </div>
             </header>
 
+            <div className="pro-kinetic-ribbon" aria-label="3D pipeline stages">
+              <span className="pro-kinetic-node pro-kinetic-node-active">01 Scout</span>
+              <span className="pro-kinetic-connector" aria-hidden="true" />
+              <span className={`pro-kinetic-node${stages.demosaic ? ' pro-kinetic-node-active' : ''}`}>02 Demosaic</span>
+              <span className="pro-kinetic-connector" aria-hidden="true" />
+              <span className={`pro-kinetic-node${instantDeblur || effectiveFaceInstant ? ' pro-kinetic-node-active' : ''}`}>03 Deblur &amp; Face</span>
+              <span className="pro-kinetic-connector" aria-hidden="true" />
+              <span className={`pro-kinetic-node${stages.upscale ? ' pro-kinetic-node-active' : ''}`}>04 Upscale</span>
+              <span className="pro-kinetic-connector" aria-hidden="true" />
+              <span className="pro-kinetic-node">05 Mux</span>
+            </div>
+
+            <div className="pro-instant-bar" role="toolbar" aria-label="Instant frame rendering controls">
+              <button
+                type="button"
+                className="pro-instant-cta"
+                disabled={renderDisabled}
+                onClick={() => void requestFrame(true, { switchToSplit: true })}
+                title="Instantly render the current frame with all active AI stages and compare Before vs After"
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true" focusable="false">
+                  <path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z" />
+                </svg>
+                {frame.status === 'loading' ? 'Rendering Frame…' : 'Instant Render Frame'}
+              </button>
+              <button
+                type="button"
+                className="pro-quick-pill"
+                aria-pressed={stages.demosaic}
+                onClick={() => handleStageToggle('demosaic')}
+                title="Include Demosaic (kiyo-v4 / LTX) in instant frame render"
+              >
+                Demosaic
+              </button>
+              <button
+                type="button"
+                className="pro-quick-pill"
+                aria-pressed={instantDeblur}
+                onClick={() => setInstantDeblur((v) => !v)}
+                title="Include Restormer Blur Removal on the instant frame preview"
+              >
+                Remove Blur
+              </button>
+              <button
+                type="button"
+                className="pro-quick-pill"
+                aria-pressed={effectiveFaceInstant}
+                onClick={() => setInstantFace((v) => !v)}
+                title="Include GFPGAN / CodeFormer Face Enhancement on the instant frame preview"
+              >
+                Face Restore
+              </button>
+              <button
+                type="button"
+                className="pro-quick-pill"
+                aria-pressed={stages.upscale}
+                onClick={() => handleStageToggle('upscale')}
+                title="Include 4× / 2× AI Upscaling in instant frame render"
+              >
+                Upscale
+              </button>
+              <button
+                type="button"
+                className="pro-quick-pill"
+                aria-pressed={effectiveSubtitleInstant}
+                onClick={() => setInstantSubtitle((v) => !v)}
+                title="Include live Faster-Whisper subtitle preview around current timestamp"
+              >
+                Subtitles
+              </button>
+              {frame.sharpnessDeltaPct !== null && (
+                <span className="pro-sharpness-chip" title="Measured Laplacian variance sharpness change">
+                  {frame.sharpnessDeltaPct >= 0 ? `+${frame.sharpnessDeltaPct}%` : `${frame.sharpnessDeltaPct}%`} sharpness
+                </span>
+              )}
+              {mediaStream.status === 'loading' && (
+                <span className="pro-hud-pill" role="status">Preparing stream…</span>
+              )}
+            </div>
+
             <div className="pro-monitor-stage">
+              {frame.status === 'loading' && <div className="pro-instant-scan-beam" aria-hidden="true" />}
               {!useNativeVideoPlayer && frame.original ? (
                 <div className="pro-frame-viewport">
                   <div className="pro-frame-zoom" style={{ transform: `scale(${zoom / 100})` }}>
@@ -1591,13 +1797,17 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 >
                   <video
                     ref={videoRef}
-                    key={primaryPath ?? 'none'}
+                    key={`${primaryPath ?? 'none'}|${nativeSource ?? 'none'}`}
                     className="pro-native-video"
                     src={nativeSource ?? undefined}
                     controls
-                    preload="metadata"
+                    playsInline
+                    muted={muted}
+                    preload="auto"
                     onLoadedMetadata={(event) => {
                       const video = event.currentTarget
+                      video.playbackRate = playbackRate
+                      video.muted = muted
                       if (primaryPath) {
                         setNativeMeta({
                           path: primaryPath,
@@ -1619,6 +1829,18 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                         void video.play().catch(() => setPlaying(false))
                       }
                     }}
+                    onError={() => {
+                      if (primaryPath && connection.connected && mediaStream.status === 'idle') {
+                        setMediaStream({ status: 'loading', url: null, transcoded: false, message: 'Retrying via Core media stream…' })
+                        void requestPlayableMediaStream(connection, primaryPath).then((res) => {
+                          if (res.ok) {
+                            setMediaStream({ status: 'ready', url: res.value.streamUrl, transcoded: res.value.transcoded, message: null })
+                          } else {
+                            setMediaStream({ status: 'error', url: null, transcoded: false, message: res.message })
+                          }
+                        })
+                      }
+                    }}
                     onTimeUpdate={(event) => syncFrameFromVideo(event.currentTarget)}
                     onSeeked={(event) => syncFrameFromVideo(event.currentTarget)}
                     onPlay={() => setPlaying(true)}
@@ -1632,6 +1854,12 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                     }}
                   />
                   {renderArtifactOverlayLayer()}
+                </div>
+              )}
+
+              {frame.subtitleText && (
+                <div className="pro-subtitle-overlay" role="status" aria-label="Instant subtitle preview">
+                  {frame.subtitleLanguage ? `[${frame.subtitleLanguage.toUpperCase()}] ` : ''}{frame.subtitleText}
                 </div>
               )}
 
@@ -1726,6 +1954,15 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
 
             <div className="pro-timeline-bar">
               <div className="pro-timeline-transport">
+                <button
+                  type="button"
+                  className="pro-icon-btn"
+                  onClick={() => stepFrame(-Math.max(1, Math.round((info?.fps ?? 24) * 5)))}
+                  disabled={!info}
+                  aria-label="Jump back five seconds"
+                >
+                  -5s
+                </button>
                 <button type="button" className="pro-icon-btn" onClick={() => stepFrame(-1)} disabled={!info} aria-label="Step back one frame">
                   -1f
                 </button>
@@ -1737,6 +1974,35 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 </button>
                 <button type="button" className="pro-icon-btn" onClick={() => stepFrame(1)} disabled={!info} aria-label="Step forward one frame">
                   +1f
+                </button>
+                <button
+                  type="button"
+                  className="pro-icon-btn"
+                  onClick={() => stepFrame(Math.max(1, Math.round((info?.fps ?? 24) * 5)))}
+                  disabled={!info}
+                  aria-label="Jump forward five seconds"
+                >
+                  +5s
+                </button>
+                <select
+                  aria-label="Playback speed"
+                  className="pro-playback-rate-select"
+                  value={String(playbackRate)}
+                  onChange={(event) => setPlaybackRate(Number(event.currentTarget.value))}
+                >
+                  <option value="0.5">0.5×</option>
+                  <option value="1">1×</option>
+                  <option value="1.5">1.5×</option>
+                  <option value="2">2×</option>
+                </select>
+                <button
+                  type="button"
+                  className="pro-icon-btn"
+                  aria-pressed={muted}
+                  aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+                  onClick={() => setMuted((v) => !v)}
+                >
+                  {muted ? 'Muted' : 'Audio'}
                 </button>
                 <span className="pro-timecode">{formatFrameReadout(frameIndex, info?.frameCount ?? null, info?.fps ?? 0)}</span>
               </div>
@@ -1759,7 +2025,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 <button
                   type="button"
                   className="pro-btn-primary pro-render-btn"
-                  onClick={() => void requestFrame(true)}
+                  onClick={() => void requestFrame(true, { switchToSplit: true })}
                   disabled={renderDisabled}
                 >
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">

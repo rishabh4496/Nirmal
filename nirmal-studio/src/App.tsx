@@ -109,6 +109,12 @@ import {
   type StudioPreferences,
   type StudioTheme,
 } from './components/StudioPreferencesPanel'
+import {
+  applyStudioLayoutToRoot,
+  getStudioLayoutDescriptor,
+  loadStudioLayout,
+  type StudioLayoutId,
+} from './lib/studioLayouts'
 import { UpdateNotificationBanner } from './components/UpdateNotificationBanner'
 import {
   checkForUpdates,
@@ -294,6 +300,19 @@ export default function App({
   initialTab = 'overview',
 }: AppProps = {}) {
   const [activeTab, setActiveTab] = useState<StudioTabId>(initialTab)
+  const [studioLayoutId, setStudioLayoutId] = useState<StudioLayoutId>(() => loadStudioLayout())
+
+  useEffect(() => {
+    applyStudioLayoutToRoot(studioLayoutId)
+    const onLayoutChanged = (event: Event) => {
+      const next = (event as CustomEvent<{ layoutId?: StudioLayoutId }>).detail?.layoutId
+      if (next) {
+        setStudioLayoutId(next)
+      }
+    }
+    window.addEventListener('nirmal:layout-changed', onLayoutChanged)
+    return () => window.removeEventListener('nirmal:layout-changed', onLayoutChanged)
+  }, [studioLayoutId])
   const tabRefs = useRef<Partial<Record<StudioTabId, HTMLButtonElement | null>>>({})
   const [status, setStatus] = useState(initialStatus)
   const [connection, setConnection] = useState<CoreConnection>(disconnectedCore)
@@ -1635,6 +1654,23 @@ export default function App({
                     onModelsChanged={refreshApiV2Now}
                   />
 
+                  <button
+                    type="button"
+                    className="nrm-style-topbar-btn"
+                    title="Switch between all 10 Nirmal Studio layouts in Settings → Style"
+                    onClick={() => {
+                      window.dispatchEvent(new CustomEvent('nirmal:open-style-settings'))
+                    }}
+                  >
+                    <span className={`nrm-orbit-3d${processingActive ? ' paused' : ''}`} aria-hidden="true">
+                      <span className="nrm-orbit-ring" />
+                      <span className="nrm-orbit-ring nrm-orbit-ring-b" />
+                      <span className="nrm-orbit-ring nrm-orbit-ring-c" />
+                      <span className="nrm-orbit-core" />
+                    </span>
+                    <span>Style: {getStudioLayoutDescriptor(studioLayoutId).shortName}</span>
+                  </button>
+
                   <MaterialRippleButton
                     variant="pill"
                     accent={isLightTheme ? 'amber' : 'violet'}
@@ -1702,9 +1738,9 @@ export default function App({
                     <motion.div
                       key="panel-overview"
                       className="studio-panel-stack"
-                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      initial={animateTabs ? { opacity: 0, y: 14, rotateX: 2.5, scale: 0.986 } : false}
+                      animate={{ opacity: 1, y: 0, rotateX: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, rotateX: -2, scale: 0.988 } : { opacity: 1 }}
                       transition={tabSpring}
                     >
                       <ProStudioWorkspace
@@ -1856,9 +1892,9 @@ export default function App({
                     <motion.div
                       key="panel-scan"
                       className="studio-panel-stack"
-                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      initial={animateTabs ? { opacity: 0, y: 14, rotateX: 2.5, scale: 0.986 } : false}
+                      animate={{ opacity: 1, y: 0, rotateX: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, rotateX: -2, scale: 0.988 } : { opacity: 1 }}
                       transition={tabSpring}
                     >
                       <section className="scan-launch panel" aria-labelledby="scan-launch-title">
@@ -1991,9 +2027,9 @@ export default function App({
                     <motion.div
                       key="panel-workflow"
                       className="studio-panel-stack"
-                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      initial={animateTabs ? { opacity: 0, y: 14, rotateX: 2.5, scale: 0.986 } : false}
+                      animate={{ opacity: 1, y: 0, rotateX: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, rotateX: -2, scale: 0.988 } : { opacity: 1 }}
                       transition={tabSpring}
                     >
                       <MediaDropzone
@@ -2128,9 +2164,9 @@ export default function App({
                     <motion.div
                       key="panel-queue"
                       className="studio-panel-stack"
-                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      initial={animateTabs ? { opacity: 0, y: 14, rotateX: 2.5, scale: 0.986 } : false}
+                      animate={{ opacity: 1, y: 0, rotateX: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, rotateX: -2, scale: 0.988 } : { opacity: 1 }}
                       transition={tabSpring}
                     >
                       <div className="studio-queue-summary-strip" role="status">
@@ -2192,9 +2228,9 @@ export default function App({
                     <motion.div
                       key="panel-adapters"
                       className="studio-panel-stack"
-                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      initial={animateTabs ? { opacity: 0, y: 14, rotateX: 2.5, scale: 0.986 } : false}
+                      animate={{ opacity: 1, y: 0, rotateX: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, rotateX: -2, scale: 0.988 } : { opacity: 1 }}
                       transition={tabSpring}
                     >
                       <ModelHubPanel
@@ -2233,9 +2269,9 @@ export default function App({
                     <motion.div
                       key="panel-system"
                       className="studio-panel-stack"
-                      initial={animateTabs ? { opacity: 0, y: 16, scale: 0.992 } : false}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={animateTabs ? { opacity: 0, y: -10, scale: 0.992 } : { opacity: 1 }}
+                      initial={animateTabs ? { opacity: 0, y: 14, rotateX: 2.5, scale: 0.986 } : false}
+                      animate={{ opacity: 1, y: 0, rotateX: 0, scale: 1 }}
+                      exit={animateTabs ? { opacity: 0, y: -10, rotateX: -2, scale: 0.988 } : { opacity: 1 }}
                       transition={tabSpring}
                     >
                       <RuntimeSetupCard
