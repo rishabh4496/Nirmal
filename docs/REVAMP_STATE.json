@@ -127,7 +127,9 @@
           "model": "gpt-6-luna (xhigh)",
           "branch": "t3/sa-05-codex1a-stage-1-gpu-ladder-and-trt",
           "worktree": "F:/T3-worktrees/Nirmal/t3-2294f467-a365bd5bf0f9ac6a",
-          "status": "in_progress"
+          "merged_commit": "1dabcea",
+          "verification": "81 passed, 2 skipped in worktree; 44/44 merged GPU preflight + capabilities + health tests passed on main; uv.lock synced with onnxruntime-gpu 1.32.0",
+          "status": "completed"
         },
         "s1-media-splice": {
           "agent": "SA-06-CODEX1B",
