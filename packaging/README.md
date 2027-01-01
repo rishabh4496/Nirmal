@@ -6,6 +6,7 @@ Updated: 2026-12-29 (NIR-007 packaged-core bootstrap implementation)
 
 - **No CUDA via PyInstaller.** The Python core runs in an isolated Python 3.12 environment; optional GPU/AI stacks (`detect`, `video`, `upscale`, `cuda-windows`) are not bundled into the desktop app or PyInstaller archives.
 - **No model weights in assets.** Weights are never downloaded by packaging scripts or copied into staged outputs, ZIP archives, or Tauri bundles.
+- **Model downloads happen after install.** The first-run Model Setup experience lets the user choose supported pinned models and a source path after the managed core is connected. The Studio shows per-model and aggregate progress, active/selected counts, observed transfer rate, and ETA when enough transfer samples and byte totals are available; SHA-256 verification has its own status. Selected network downloads use the runtime Model Hub downloader and its size/SHA-256 verification; model weights remain outside the installer.
 - **No secrets or credentials in assets.** `.env*`, tokens, private keys, signing certificates, `.sqlite3` databases, caches, and media files are rejected by [`validate_windows_assets.ps1`](validate_windows_assets.ps1).
 - **Truthful build claims only.** Do not claim a Windows installer (`.msi` or NSIS setup `.exe`) exists unless `tauri build` actually produces it and it passes asset validation.
 

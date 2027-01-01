@@ -295,15 +295,15 @@ function etaLabel(state: string, seconds: number | null): string {
 
 const styles = `
 .installer-model-progress {
-  --imp-panel: var(--nrm-bg-panel, #202428);
-  --imp-raised: var(--nrm-bg-raised, #292E33);
-  --imp-text: var(--nrm-text-primary, #F2F4F6);
-  --imp-muted: var(--nrm-text-muted, #A8B0B8);
-  --imp-line: var(--nrm-border, #3B4249);
-  --imp-accent: var(--nrm-accent, #79BFFF);
-  --imp-success: var(--nrm-success, #56C596);
-  --imp-warning: var(--nrm-warning, #E6B45E);
-  --imp-danger: var(--nrm-danger, #F47D7D);
+  --imp-panel: var(--m3-surface-container, #202428);
+  --imp-raised: var(--m3-surface-container-high, #292E33);
+  --imp-text: var(--m3-on-surface, #F2F4F6);
+  --imp-muted: var(--m3-on-surface-variant, #A8B0B8);
+  --imp-line: var(--m3-outline, #3B4249);
+  --imp-accent: var(--m3-primary, #79BFFF);
+  --imp-success: var(--m3-success, #56C596);
+  --imp-warning: var(--m3-warning, #E6B45E);
+  --imp-danger: var(--m3-danger, #F47D7D);
   display: grid;
   gap: 14px;
   padding: 18px;
@@ -501,14 +501,17 @@ export function InstallerModelProgress({
         : summary.activeCount > 0
           ? 'Calculating'
           : '—'
+  const aggregatePercent = allComplete ? 100 : summary.percent
   const aggregateBytes = summary.bytesDone === null
     ? 'Completed bytes unavailable'
     : summary.bytesTotal === null
       ? `${formatInstallerBytes(summary.bytesDone)} completed · total unknown`
       : `${formatInstallerBytes(summary.bytesDone)} / ${formatInstallerBytes(summary.bytesTotal)}`
-  const aggregateProgressLabel = summary.percent === null
+  const aggregateProgressLabel = aggregatePercent === null
     ? `${summary.completedCount} of ${summary.modelCount} models complete; transfer total is unknown`
-    : `${Math.round(summary.percent)} percent of known transfer bytes complete`
+    : allComplete
+      ? 'All selected models are installed and verified'
+      : `${Math.round(aggregatePercent)} percent of known transfer bytes complete`
 
   return (
     <section className="installer-model-progress" aria-labelledby={headingId}>
@@ -530,12 +533,12 @@ export function InstallerModelProgress({
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuetext={aggregateProgressLabel}
-            {...(summary.percent === null ? {} : { 'aria-valuenow': summary.percent })}
+            {...(aggregatePercent === null ? {} : { 'aria-valuenow': aggregatePercent })}
           >
             <div
               className="installer-model-progress__fill"
-              data-indeterminate={summary.percent === null ? 'true' : 'false'}
-              style={summary.percent === null ? undefined : { width: `${summary.percent}%` }}
+              data-indeterminate={aggregatePercent === null ? 'true' : 'false'}
+              style={aggregatePercent === null ? undefined : { width: `${aggregatePercent}%` }}
             />
           </div>
           <div className="installer-model-progress__summary-grid">

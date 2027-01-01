@@ -33,6 +33,7 @@
 - **Instant `☀ Light` / `🌙 Dark` Mode + 4 Accessibility Themes:** Material You Daylight (`paper`), Material 3 Obsidian Dark (`mineral`), Stealth Slate (`slate`), and High Contrast (`high-contrast`) with 85%–135% display scaling.
 - **Zero-GPU Overhead Controls (`3D Hover FX`, `Lite Mode`, & `Auto GPU Saver`):** One-click **Lite Mode** strips all WebGL, glass blur, and animations into a crisp flat basic UI. **Auto GPU Saver** automatically disposes Three.js WebGL contexts (including the 3D Pipeline Visualizer's 54 energy particles and dual emissive rings) the instant CUDA processing begins.
 - **Pro NLE Tools:** Quick Processing Deck, 4-mode Before/After Preview (`Split Wipe`, `Side-by-Side`, `Original Only`, `Restored Only`) with manual ROI box painting, Continuous Span Heatmap Timeline, Dual-Sync Start/End/Duration Time Picker + 5-second preview, 6-Category Advanced Settings Studio, and searchable 11-Model Hub with 1-click read-only Kukkiri import and Custom LoRA Stacker.
+- **First-Run Model Setup:** After the managed runtime is installed, choose model weights to download from pinned official sources or import from an existing Kukkiri folder. The installer shows per-model and overall progress bars, active/queued counts, bytes, observed transfer rate, and ETA when calculable. Downloads support cancellation/resume and verify file size and SHA-256 before activation. Catalog entries without complete pins remain disabled and link to their upstream page.
 - **Zero-PowerShell Native Rust Shell:** Uses native `rfd` file/folder dialogs, native Rust staged-core bootstrap via `uv` directly, and a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for guaranteed child-tree cleanup and VRAM release on exit.
 
 ---
@@ -41,17 +42,17 @@
 
 | Model ID | Category | License | Status / Notes |
 | --- | --- | --- | --- |
-| `kiyo-ltx-v1.2` | Generative LTX Restore | `LTX-2.x Community (Non-Commercial)` + `GPL-3.0-only` | Default; 1-click read-only import from `F:\kukkiri\models` or HF download |
-| `rfdetr-seg-medium` | Mosaic Detector / Verifier | `GPL-3.0-only` (+ NVIDIA Exception) / `Apache-2.0` base | Stage 1 CUDA/TRT block detector & Stage 3 residual verifier |
-| `kiyo-v4` | Fast Classic Restore | `GPL-3.0-only` (+ NVIDIA Exception) / `Apache-2.0` base | BasicVSR++ fast restoration |
+| `kiyo-ltx-v1.2` | Generative LTX Restore | `LTX-2.x Community (Non-Commercial)` + `GPL-3.0-only` | Default; pinned in-app download or read-only Kukkiri import; requires non-commercial terms acknowledgement |
+| `rfdetr-seg-medium` | Mosaic Detector / Verifier | `GPL-3.0-only` (+ NVIDIA Exception) / `Apache-2.0` base | Pinned in-app download; Stage 1 CUDA/TRT block detector & Stage 3 residual verifier |
+| `kiyo-v4` | Fast Classic Restore | `GPL-3.0-only` (+ NVIDIA Exception) / `Apache-2.0` base | Pinned in-app download; BasicVSR++ fast restoration |
 | `fast.realesrgan-x4plus` | 4× AI Upscaler | `BSD-3-Clause` | Pinned `.safetensors` (`Comfy-Org/Real-ESRGAN`), CUDA verified |
 | `fast.span` | 4× Ultra-Fast Upscaler | `CC-BY-4.0` / `Apache-2.0` | Pinned `.safetensors` (`Phips/4xNomosUni_span_multijpg`), 4.3 MB, 6 GB safe |
 | `fast.realplksr` | 4× Texture Upscaler | `Apache-2.0` | Pinned `.safetensors` (`xocialize/4x_webphoto_realplksr`), CUDA verified |
 | `faster-whisper-small` | Subtitles & Translation | `MIT` | Pinned CTranslate2 (`Systran/faster-whisper-small`), lossless MKV mux verified |
-| `open-jasna-ltx` | Alternate Generative LTX | `LTX-2.x Community (Non-Commercial)` | 121-frame / 17-overlap PH-SR Studio |
-| `seedvr2-3b` | One-Step Diffusion Rescue | `Apache-2.0` | Windows pure-PyTorch normalization (no Linux `apex`) |
-| `flashvsr-plus` | Streaming Diffusion VSR | `Apache-2.0` | Windows PyTorch SDPA (`--hardware-profile generic`, mod-128) |
-| `ltx-2.5-ic-loras` | Official IC-LoRAs | `LTX-2.x Community (Non-Commercial)` | Optional; requires user `HF_TOKEN` |
+| `open-jasna-ltx` | Alternate Generative LTX | `LTX-2.x Community (Non-Commercial)` | Official source linked; download disabled until exact checkpoint size and SHA-256 are verified |
+| `seedvr2-3b` | One-Step Diffusion Rescue | `Apache-2.0` | Pinned weight download; Windows runtime is still marked unavailable |
+| `flashvsr-plus` | Streaming Diffusion VSR | `Apache-2.0` | Pinned weight download; Windows runtime is still marked unavailable |
+| `ltx-2.5-ic-loras` | Official IC-LoRAs | `LTX-2.x Community (Non-Commercial)` | Official gated source linked; download requires a verified artifact pin and Hugging Face access token |
 
 ---
 

@@ -92,6 +92,19 @@ describe('InstallerModelProgress', () => {
     })
   })
 
+  it('marks the aggregate complete when every selected model verifies, even if exact totals were not reported', async () => {
+    await withStudioServer(async (server) => {
+      const { InstallerModelProgress } = await server.ssrLoadModule(
+        '/src/components/InstallerModelProgress.tsx',
+      )
+      const html = renderToStaticMarkup(createElement(InstallerModelProgress, {
+        models: [item('done-a', 'completed', null, null), item('done-b', 'completed', null, null)],
+      }))
+      assert.match(html, /aria-label="Overall model download progress"[^>]*aria-valuenow="100"/)
+      assert.match(html, /All selected models are installed and verified/)
+    })
+  })
+
   it('calculates throughput from monotonic byte deltas and resets on stale, rollback, or phase change', async () => {
     await withStudioServer(async (server) => {
       const { InstallerDownloadRateTracker } = await server.ssrLoadModule(

@@ -36,11 +36,13 @@ winget install --id Gyan.FFmpeg -e
    - On first launch, the native Rust launcher verifies the SHA-256 integrity of the immutable staged `nirmal-core` payload and creates an isolated Python 3.12 `.venv` under `%LOCALAPPDATA%\Nirmal Studio\core-runtime\` using `uv` directly (zero hidden PowerShell scripts, zero modification to Kukkiri or Pinokio environments).
    - Closing Nirmal Studio terminates the entire child process tree via a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), releasing 100% of VRAM immediately.
 
-### Step 3: Enable Full CUDA 13 AI Stack & Download / Import Models
-Run the included bootstrap script from the release (or repository root) to install all locked AI extras (`torch+cu130`, `tensorrt-cu13`, `triton-windows`, `spandrel`, pinned `faster-whisper`, `rfdetr`, `av`, `PyNvVideoCodec`) and fetch verified open-license checkpoints:
+### Step 3: Finish First-Run Runtime Setup and Choose Models
+On first launch, Nirmal Studio installs its isolated Python runtime, FFmpeg, core AI stack, and (on NVIDIA systems) the optional LTX worker from their pinned package sources. After the core connects, open **Choose Models & Downloads** to select which model weights to install. The installer shows a progress bar for every selected model and an overall progress bar, plus active/queued/completed counts, bytes transferred, live observed download rate, and ETA when enough samples are available. Verification is shown separately from network transfer. The rate reflects the model downloads Nirmal is receiving; it is not a separate ISP speed test. Selected supported models download from checked-in official HTTPS sources and are verified against pinned size and SHA-256 values. Existing Kukkiri weights can be selected as a read-only import source instead of downloading another copy.
+
+The explicit bootstrap script remains available for source/developer installs. Its `-DownloadModels` option downloads the verified subtitle checkpoint and three upscalers; it does not download every restoration model:
 
 ```powershell
-# Full CUDA 13 AI environment + download verified Subtitle & 3 Upscaler safetensors models
+# Full CUDA 13 AI environment + verified Subtitle & 3 Upscaler models
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap_cuda_env.ps1 -DownloadModels
 
 # Optional: Also link existing Kukkiri weights read-only without re-downloading ~17 GB
@@ -85,14 +87,15 @@ Pop-Location
 
 ---
 
-## In-App Model Hub & Custom LoRAs
+## In-App Model Setup, Model Hub & Custom LoRAs
 
-Inside **Nirmal Studio → Adapters (Model Hub & LoRA)**:
+On a new install, choose **Choose Models & Downloads** after runtime setup to select a bundle and watch each selected download and the combined install progress. Later, open **Nirmal Studio → Adapters (Model Hub & LoRA)** to manage it:
 - **Zero-Login Default Models:**
   - **Subtitles:** `faster-whisper-small` (`MIT`, 461 MB) — 1-click **Download & Verify (SHA-256)**.
   - **4× Upscalers (`.safetensors`):** `Real-ESRGAN x4plus` (`BSD-3-Clause`, 63.8 MB), `4xNomosUni SPAN` (`CC-BY-4.0`, 4.3 MB), `4x WebPhoto RealPLKSR` (`Apache-2.0`, 28.2 MB) — 1-click **Download & Verify (SHA-256)**.
-  - **Restoration & Detector:** `kiyo-ltx-v1.2`, `kiyo-v4`, `rfdetr-seg-medium` — 1-click **Import from Kukkiri (`F:\kukkiri\models`)** read-only, or download from `treehog/kukkiri`.
-  - **Alternate Generative Engines:** `open-jasna-ltx` (PH-SR Studio), `seedvr2-3b` (`Apache-2.0`, Windows pure-PyTorch), `flashvsr-plus` (`Apache-2.0`, Windows PyTorch SDPA).
+  - **Restoration & Detector:** `kiyo-ltx-v1.2`, `kiyo-v4`, and `rfdetr-seg-medium` can be downloaded from the pinned Kukkiri Hugging Face source or imported read-only from an existing Kukkiri models folder.
+  - **Alternate Engines:** `seedvr2-3b` and `flashvsr-plus` are experimental, require additional runtime work, and are not ready for normal processing. Their weights can be downloaded and verified, but download completion alone does not make those engines runnable.
+- **Official source links:** Each catalog card links to its upstream model/source page. Nirmal's automatic downloader only starts a download when the source, revision, size, SHA-256, and license checks are pinned in the catalog. Unpinned models show the official page and the reason the verified download is unavailable.
 - **Optional Gated Lightricks LTX-2.5 IC-LoRAs:** Enter your personal Hugging Face token (`HF_TOKEN`) in the Model Hub panel to unlock gated downloads.
 - **Custom LoRA Stacking:** Click **+ Add Custom LoRA** to register any local `.safetensors` LoRA file with SHA-256 verification and adjustable strength (`0.20–1.50`).
 

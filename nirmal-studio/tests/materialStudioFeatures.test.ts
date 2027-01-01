@@ -239,6 +239,10 @@ describe('ModelHubPanel (11 AI models, search, badges & LoRA stacker)', () => {
       assert.match(html, /Unavailable: verified download pin is not published/)
       assert.match(html, /https:\/\/huggingface\.co\/treehog\/kukkiri/)
       assert.match(html, /https:\/\/huggingface\.co\/Lightricks\/LTX-2\.5/)
+      assert.match(html, /Installing models/)
+      assert.match(html, /aria-label="Overall model download progress"/)
+      assert.match(html, /Kiyo LTX v1\.2 \(Default Generative\) download progress/)
+      assert.match(html, /RF-DETR Seg Medium v2 download progress/)
       const withInstallerProgress = renderToStaticMarkup(
         createElement(ModelHubPanel, {
           coreBaseUrl: null,

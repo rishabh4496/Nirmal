@@ -2,6 +2,7 @@ import { licenseAccepted, pushLicenseChoice, storeLicenseChoice } from '../lib/l
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { FxSurface3D } from './FxSurface3D'
+import { InstallerModelProgress, type InstallerModelProgressItem } from './InstallerModelProgress'
 
 export type ModelCategory = 'all' | 'restoration' | 'detector' | 'upscale' | 'subtitle' | 'lora'
 
@@ -3467,6 +3468,33 @@ export function ModelHubPanel({
     () => setupSelectableModels.filter((model) => setupSelectedIds.includes(model.model_id)),
     [setupSelectableModels, setupSelectedIds],
   )
+  const installerProgressModels = useMemo<InstallerModelProgressItem[]>(() => {
+    return setupSelectedIds.flatMap((modelId) => {
+      const model = models.find((item) => item.model_id === modelId)
+      if (!model) return []
+
+      const queueEntry = setupQueueStatuses[modelId]
+      const state: string = model.ready ? 'completed' : queueEntry?.state ?? model.download_state
+      const bytesTotal = model.download_bytes_total ?? model.size_bytes ?? null
+      const bytesDone = model.download_bytes_done
+        ?? (state === 'queued' || state === 'idle' ? 0 : null)
+
+      return [{
+        modelId,
+        label: model.display_name,
+        sizeLabel: model.size_label,
+        sizeBytes: model.size_bytes,
+        download: {
+          state,
+          bytes_done: bytesDone,
+          bytes_total: bytesTotal,
+          percent: model.download_percent,
+          reason_code: model.download_reason_code ?? null,
+          reason: queueEntry?.message ?? model.download_reason ?? null,
+        },
+      }]
+    })
+  }, [models, setupQueueStatuses, setupSelectedIds])
   const selectedSetupSize = useMemo(() => {
     let bytes = 0
     let unknownCount = 0
@@ -3566,10 +3594,10 @@ export function ModelHubPanel({
           setSetupQueueStatuses((previous) => ({ ...previous, [modelId]: { state: 'cancelled', message: result.message } }))
           setCardMessage(modelId, result.message, 'warning')
         } else {
-          const message = `Download failed: ${result.message}`
+          const message = result.message
           setSetupQueueStatuses((previous) => ({ ...previous, [modelId]: { state: 'failed', message } }))
-          setCardMessage(modelId, message, 'error')
-          setStatusMessage(`${model.display_name}: ${message}`)
+          setCardMessage(modelId, `Download failed: ${message}`, 'error')
+          setStatusMessage(`${model.display_name}: Download failed: ${message}`)
         }
         setupQueueCurrentModelIdRef.current = null
         setSetupQueueCurrentModelId(null)
@@ -4027,6 +4055,20 @@ export function ModelHubPanel({
             </p>
           )}
         </div>
+
+        {setupSource === 'nirmal' ? (
+          <InstallerModelProgress
+            models={installerProgressModels}
+            onCancel={(modelId) => {
+              if (setupQueueCurrentModelIdRef.current === modelId) {
+                void stopSetupQueue()
+              } else {
+                void handleCancelDownload(modelId)
+              }
+            }}
+            onRetry={!setupQueueRunning ? (modelId) => void runSetupQueue([modelId]) : undefined}
+          />
+        ) : null}
 
         {installerProgressSlot ? (
           <div data-installer-progress-slot="model-install-queue">{installerProgressSlot}</div>
