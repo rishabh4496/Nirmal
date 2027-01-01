@@ -193,9 +193,10 @@ try {
 if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
     throw "Nirmal's isolated Python executable was not created: $venvPython"
 }
-Invoke-Checked -FilePath $venvPython -Arguments @(
-    '-c', 'import struct,sys; assert sys.version_info[:2] == (3, 12); assert struct.calcsize("P") * 8 == 64; print(sys.version)'
-) -FailureMessage 'Nirmal .venv failed its Python 3.12 x64 probe'
+'import struct,sys; assert sys.version_info[:2] == (3, 12); assert struct.calcsize("P") * 8 == 64; print(sys.version)' | & $venvPython -
+if ($LASTEXITCODE -ne 0) {
+    throw "Nirmal .venv failed its Python 3.12 x64 probe (exit code $LASTEXITCODE)"
+}
 $ortDistributionCheck = @'
 import importlib.metadata as metadata
 import sys
@@ -213,7 +214,10 @@ if cpu and gpu:
     raise SystemExit(1)
 print(f"ONNX Runtime distribution check passed (CPU={cpu or 'absent'}, GPU={gpu or 'absent'}).")
 '@
-Invoke-Checked -FilePath $venvPython -Arguments @('-c', $ortDistributionCheck) -FailureMessage 'ONNX Runtime CPU/GPU distribution conflict detected'
+$ortDistributionCheck | & $venvPython -
+if ($LASTEXITCODE -ne 0) {
+    throw "ONNX Runtime CPU/GPU distribution conflict detected (exit code $LASTEXITCODE)"
+}
 
 if ($DownloadModels) {
     $subtitleTarget = Join-Path $coreDir 'models\subtitles\faster-whisper-small'
@@ -266,7 +270,10 @@ else:
             verify(target)
         print(f"Downloaded and verified subtitle checkpoint: {target}")
 '@
-    Invoke-Checked -FilePath $venvPython -Arguments @('-c', $subtitleCode, $subtitleTarget) -FailureMessage 'Verified faster-whisper-small download failed'
+    $subtitleCode | & $venvPython - $subtitleTarget
+    if ($LASTEXITCODE -ne 0) {
+        throw "Verified faster-whisper-small download failed (exit code $LASTEXITCODE)"
+    }
 
     $upscaleTarget = Join-Path $coreDir 'models\upscale'
     $upscaleCode = @'
@@ -418,7 +425,10 @@ for pin in pins:
             verify(final_path, pin)
         print(f"Downloaded and verified {pin['filename']} ({pin['license']})")
 '@
-    Invoke-Checked -FilePath $venvPython -Arguments @('-c', $upscaleCode, $upscaleTarget) -FailureMessage 'Verified upscaler model download failed'
+    $upscaleCode | & $venvPython - $upscaleTarget
+    if ($LASTEXITCODE -ne 0) {
+        throw "Verified upscaler model download failed (exit code $LASTEXITCODE)"
+    }
 }
 
 Write-Host "Nirmal bootstrap complete. Python: $venvPython"

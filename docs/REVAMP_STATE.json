@@ -3,12 +3,14 @@
   "spec_path": "docs/MASTER_REVAMP_SPEC.md",
   "gate_thresholds_path": "docs/GATE_THRESHOLDS.json",
   "started_at": "2027-01-02T02:06:36+05:30",
-  "updated_at": "2027-01-02T03:54:00+05:30",
+  "updated_at": "2027-01-02T04:40:00+05:30",
   "base_commit": "893735f",
   "stage0_lock_commit": "0dc1aef",
   "stage1_gate_commit": "7bbb65e",
   "stage2_gate_commit": "8d79d2d",
-  "current_stage": "STAGE_4",
+  "stage3_gate_commit": "e72885e",
+  "stage4_gate_commit": "5cb1f94",
+  "current_stage": "STAGE_5",
   "host_environment": {
     "os": "Windows",
     "gpu": "NVIDIA GeForce RTX 4070",
@@ -137,13 +139,19 @@
       }
     },
     "STAGE_4": {
-      "status": "in_progress",
+      "status": "completed",
+      "commit": "5cb1f94",
+      "gate_summary": "All 3 Stage 4 worktrees merged cleanly on main; fixed PowerShell 5.1 stdin piping for Python inline checks in setup_core.ps1 and bootstrap_cuda_env.ps1; packaging/test_windows_packaged_core.ps1 passed end-to-end (110-file core-stage validation, read-only ACL uv --locked bootstrap, 15/15 smoke_core_bootstrap checks, partial venv repair); pytest test_packaging_stage4.py 6/6 passed; cargo test --lib 50/50 passed; npm test 433/433 passed across 95 suites. External host compilers (.NET 8 SDK, ISCC.exe) flagged PASSED_CONTRACT_PENDING_LOCAL_ASSET per GATE_THRESHOLDS.json.",
       "tasks": {
         "s4-bootstrapper-iss": {
           "agent": "SA-08-CODEX2B",
           "providerInstanceId": "codex",
           "model": "gpt-6-luna (xhigh)",
-          "status": "in_progress"
+          "branch": "t3/sa-08-codex2b-stage-4-windows",
+          "merged_commit": "35d03a2",
+          "compiler_gate_status": "PASSED_CONTRACT_PENDING_LOCAL_ASSET (.NET SDK & ISCC.exe external on host; source, manifests, AST, offline stager, and packaged-core smoke all passed)",
+          "verification": "6/6 test_packaging_stage4.py passed; test_windows_packaged_core.ps1 exit 0 (15/15 smoke checks)",
+          "status": "completed"
         },
         "s4-installer-art": {
           "agent": "SA-02-CLAUDE1B",
@@ -166,9 +174,22 @@
       }
     },
     "STAGE_5": {
-      "status": "pending",
+      "status": "in_progress",
       "tasks": {
-        "s5-final-verification": { "agent": "SA-12-AG2B", "branch": "revamp/s5-final-verification", "status": "pending" }
+        "s5-gpu-and-perceptual-proof": {
+          "agent": "SA-12-AG2B",
+          "providerInstanceId": "antigravity_antigravity_premlata",
+          "model": "gemini-helium (high)",
+          "branch": "revamp/s5-final-verification",
+          "status": "in_progress"
+        },
+        "s5-visual-qa-5themes": {
+          "agent": "SA-00-PROBE",
+          "providerInstanceId": "claudeAgent_rish_royal",
+          "model": "claude-haiku-5-5 (high)",
+          "branch": "revamp/s5-visual-qa",
+          "status": "in_progress"
+        }
       }
     }
   },

@@ -336,7 +336,10 @@ if cpu and gpu:
     raise SystemExit(1)
 print(f"ONNX Runtime distribution check passed (CPU={cpu or 'absent'}, GPU={gpu or 'absent'}).")
 '@
-Invoke-Checked -FilePath $python -Arguments @('-c', $ortDistributionCheck) -FailureMessage 'ONNX Runtime CPU/GPU distribution conflict detected'
+$ortDistributionCheck | & $python -
+if ($LASTEXITCODE -ne 0) {
+    throw "ONNX Runtime CPU/GPU distribution conflict detected (exit code $LASTEXITCODE)"
+}
 
 $probeScript = @'
 import json
