@@ -3,10 +3,11 @@
   "spec_path": "docs/MASTER_REVAMP_SPEC.md",
   "gate_thresholds_path": "docs/GATE_THRESHOLDS.json",
   "started_at": "2027-01-02T02:06:36+05:30",
-  "updated_at": "2027-01-02T02:58:00+05:30",
+  "updated_at": "2027-01-02T03:28:00+05:30",
   "base_commit": "893735f",
   "stage0_lock_commit": "0dc1aef",
-  "current_stage": "STAGE_2",
+  "stage1_gate_commit": "7bbb65e",
+  "current_stage": "STAGE_3",
   "host_environment": {
     "os": "Windows",
     "gpu": "NVIDIA GeForce RTX 4070",
@@ -41,7 +42,7 @@
         { "model": "claude-sonnet-5-6", "options": { "effort": "high" } },
         { "model": "claude-haiku-5-5", "options": { "effort": "high" } }
       ],
-      "status": "verified_live"
+      "status": "verified_live_active_stage3"
     },
     "claude_acct_2": {
       "providerInstanceId": "claudeAgent_rish_royal",
@@ -51,7 +52,7 @@
         { "model": "claude-sonnet-5-6", "options": { "effort": "high" } },
         { "model": "claude-haiku-5-5", "options": { "effort": "high" } }
       ],
-      "status": "verified_live"
+      "status": "verified_live_active_stage3"
     },
     "codex_acct_1": {
       "providerInstanceId": "codex_2",
@@ -114,87 +115,36 @@
       "status": "completed",
       "commit": "0dc1aef",
       "tasks": {
-        "S0-SYNC-CONTRACTS": { "agent": "ORCHESTRATOR", "status": "completed", "audit_fixes": ["D1", "D2", "D3", "D4", "D6"] },
+        "S0-SYNC-CONTRACTS": { "agent": "ORCHESTRATOR", "status": "completed" },
         "S0-PROBE": { "agent": "SA-00-PROBE", "status": "completed" }
       }
     },
     "STAGE_1": {
       "status": "completed",
-      "gate_summary": "All 4 Stage 1 worktrees merged cleanly; host ltx_worker wired to SharedFrameRing; 273/273 Stage 1 CUDA backend & regression tests + 14/14 CUDA gpu_kernels parity tests passed on RTX 4070; missing multi-GB model checkpoints flagged PASSED_CONTRACT_PENDING_LOCAL_ASSET per GATE_THRESHOLDS.json.",
+      "commit": "7bbb65e",
       "tasks": {
-        "s1-gpu-ladder": {
-          "agent": "SA-05-CODEX1A",
-          "providerInstanceId": "codex_2",
-          "model": "gpt-6-luna (xhigh)",
-          "branch": "t3/sa-05-codex1a-stage-1-gpu-ladder-and-trt",
-          "merged_commit": "1dabcea",
-          "status": "completed"
-        },
-        "s1-media-splice": {
-          "agent": "SA-06-CODEX1B",
-          "providerInstanceId": "codex_2",
-          "model": "gpt-6-luna (xhigh)",
-          "branch": "t3/sa-06-codex1b-stage-1-gpu-video-shm-ipc",
-          "merged_commit": "7671721",
-          "status": "completed"
-        },
-        "s1-pipeline-truth": {
-          "agent": "SA-07-CODEX2A",
-          "providerInstanceId": "codex",
-          "model": "gpt-6-luna (xhigh)",
-          "branch": "t3/sa-07-codex2a-stage-1-restoration",
-          "merged_commit": "1d4a4b0",
-          "weights_gate_status": "PASSED_CONTRACT_PENDING_LOCAL_ASSET",
-          "status": "completed"
-        },
-        "s1-scanner-roi": {
-          "agent": "SA-11-AG2A",
-          "providerInstanceId": "antigravity_antigravity_premlata",
-          "model": "gemini-helium (high)",
-          "branch": "t3/sa-11-ag2a-stage-1-scanner-calibration",
-          "merged_commit": "bcdd22c",
-          "status": "completed"
-        }
+        "s1-gpu-ladder": { "agent": "SA-05-CODEX1A", "merged_commit": "1dabcea", "status": "completed" },
+        "s1-media-splice": { "agent": "SA-06-CODEX1B", "merged_commit": "7671721", "status": "completed" },
+        "s1-pipeline-truth": { "agent": "SA-07-CODEX2A", "merged_commit": "1d4a4b0", "weights_gate_status": "PASSED_CONTRACT_PENDING_LOCAL_ASSET", "status": "completed" },
+        "s1-scanner-roi": { "agent": "SA-11-AG2A", "merged_commit": "bcdd22c", "status": "completed" }
       }
     },
     "STAGE_2": {
-      "status": "in_progress",
+      "status": "completed",
+      "gate_summary": "All 3 Stage 2 worktrees merged cleanly; cargo test --lib 45/45 passed (incl. real Win32 Job Object child+grandchild kill test), bootstrap_e2e 6/6, updater_e2e 8/8; Instant Frame WS + preview pytest 52 passed, 1 skipped; frontend Stage 2 tests 18/18 passed; multi-page Vite build (dist/index.html + dist/splash/index.html) passed.",
       "tasks": {
-        "s2-instant-frame": {
-          "agent": "SA-09-AG1A",
-          "providerInstanceId": "antigravity_crishabh",
-          "model": "gemini-4-neon (high)",
-          "branch": "t3/sa-09-ag1a-stage-2-two-tier-instant",
-          "merged_commit": "6a448f8",
-          "verification": "52 passed, 1 skipped in pytest Instant Frame WS & preview tests on RTX 4070; 11/11 instantFrameAndCompareRuns.test.ts passed; npm run typecheck passed",
-          "status": "completed"
-        },
-        "s2-tauri-desktop": {
-          "agent": "SA-08-CODEX2B",
-          "providerInstanceId": "codex",
-          "model": "gpt-6-luna (xhigh)",
-          "branch": "t3/sa-08-codex2b-stage-2-tauri-win32-job",
-          "worktree": "F:/T3-worktrees/Nirmal/t3-42ad379a-1ded41592bb0feb5",
-          "status": "in_progress"
-        },
-        "s2-scene-icons": {
-          "agent": "SA-10-AG1B",
-          "providerInstanceId": "antigravity_crishabh",
-          "model": "gemini-helium (high)",
-          "branch": "t3/sa-10-ag1b-stage-2-optical-prism-scene",
-          "merged_commit": "90d1c8b",
-          "verification": "7/7 opticalSceneAndIcons.test.ts passed; npm run typecheck passed; 6 RGBA PNGs + 7-layer icon.ico + icon.svg verified",
-          "status": "completed"
-        }
+        "s2-instant-frame": { "agent": "SA-09-AG1A", "merged_commit": "6a448f8", "status": "completed" },
+        "s2-tauri-desktop": { "agent": "SA-08-CODEX2B", "merged_commit": "5c0d4ce", "status": "completed" },
+        "s2-scene-icons": { "agent": "SA-10-AG1B", "merged_commit": "90d1c8b", "status": "completed" }
       }
     },
     "STAGE_3": {
-      "status": "pending",
+      "status": "in_progress",
       "tasks": {
-        "s3-optical-styles": { "agent": "SA-02-CLAUDE1B", "branch": "revamp/s3-optical-styles", "status": "pending" },
-        "s3-stores-deck-tests": { "agent": "SA-04-CLAUDE2B", "branch": "revamp/s3-stores-deck-tests", "status": "pending" },
-        "s3-studio-shell": { "agent": "SA-01-CLAUDE1A", "branch": "revamp/s3-studio-shell", "status": "pending" },
-        "s3-optical-stage": { "agent": "SA-03-CLAUDE2A", "branch": "revamp/s3-optical-stage", "status": "pending" }
+        "s3-optical-styles": { "agent": "SA-02-CLAUDE1B", "providerInstanceId": "claudeAgent", "model": "claude-sonnet-5-6 (high)", "status": "in_progress" },
+        "s3-stores-deck-tests": { "agent": "SA-04-CLAUDE2B", "providerInstanceId": "claudeAgent_rish_royal", "model": "claude-sonnet-5-6 (high)", "status": "in_progress" },
+        "s3-studio-shell": { "agent": "SA-01-CLAUDE1A", "providerInstanceId": "claudeAgent", "model": "claude-sonnet-5-6 (high)", "status": "in_progress" },
+        "s3-optical-stage": { "agent": "SA-03-CLAUDE2A", "providerInstanceId": "claudeAgent_rish_royal", "model": "claude-sonnet-5-6 (high)", "status": "in_progress" }
       }
     },
     "STAGE_4": {
