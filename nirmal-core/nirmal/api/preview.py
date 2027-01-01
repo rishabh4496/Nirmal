@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 import secrets
@@ -27,6 +30,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from nirmal.core.media_tools import resolve_media_tool
 from nirmal.core.models_v2 import ConvertSettings
 
 from .model_hub import DEFAULT_MODELS_ROOT, MANIFEST_NAME, LocalModelManifest, LocalRuntime
@@ -82,6 +86,7 @@ class _IdentifyArtifactBody(_ArtifactPathBody):
 class _FrameBody(_PreviewBody):
     frame_index: int | None = Field(default=None, ge=0)
     timestamp_seconds: float | None = Field(default=None, ge=0)
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
     render_mode: Literal[
         "original",
         "demosaic",
@@ -120,6 +125,12 @@ class _FrameBody(_PreviewBody):
             if len(self.roi_box) != 4 or any(not (0.0 <= float(v) <= 1.0) for v in self.roi_box):
                 raise ValueError("roi_box must be four normalized coordinates in [0, 1].")
         return self
+
+
+class _CancelBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    request_id: str = Field(min_length=1, max_length=128)
 
 
 def _fault_response(exc: _PreviewFault) -> JSONResponse:
@@ -169,6 +180,59 @@ def _require_av() -> Any:
     return av
 
 
+class _CancellationRegistry:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._events: dict[str, threading.Event] = {}
+
+    def begin(self, request_id: str) -> threading.Event:
+        event = threading.Event()
+        with self._lock:
+            if request_id in self._events:
+                raise _PreviewFault(409, "duplicate_request_id", "A preview request with this ID is already active.")
+            self._events[request_id] = event
+        return event
+
+    def cancel(self, request_id: str) -> bool:
+        with self._lock:
+            event = self._events.get(request_id)
+            if event is None:
+                return False
+            event.set()
+            return True
+
+    def end(self, request_id: str, event: threading.Event) -> None:
+        with self._lock:
+            if self._events.get(request_id) is event:
+                self._events.pop(request_id, None)
+
+    def check(self, request_id: str | None) -> None:
+        if request_id is None:
+            return
+        with self._lock:
+            event = self._events.get(request_id)
+        if event is not None and event.is_set():
+            raise _PreviewFault(409, "preview_cancelled", "The preview request was cancelled.")
+
+
+_CANCELLATIONS = _CancellationRegistry()
+_PREVIEW_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="nirmal-preview")
+_PREVIEW_CAPACITY = threading.BoundedSemaphore(8)
+
+
+async def _run_preview(function: Any, *args: Any) -> Any:
+    if not _PREVIEW_CAPACITY.acquire(blocking=False):
+        raise _PreviewFault(503, "preview_busy", "Preview workers are busy. Try again shortly.")
+    loop = asyncio.get_running_loop()
+    try:
+        future = loop.run_in_executor(_PREVIEW_EXECUTOR, function, *args)
+    except Exception:
+        _PREVIEW_CAPACITY.release()
+        raise
+    future.add_done_callback(lambda _future: _PREVIEW_CAPACITY.release())
+    return await asyncio.shield(future)
+
+
 def _rate(stream: Any) -> float | None:
     value = stream.average_rate or stream.guessed_rate or stream.base_rate
     if value is None or not value.denominator:
@@ -176,11 +240,154 @@ def _rate(stream: Any) -> float | None:
     return int(value.numerator) / int(value.denominator)
 
 
-def _media_metadata(path: Path) -> dict[str, Any]:
+def _fraction_rate(value: Any) -> float | None:
+    if value in (None, "", "N/A", "0/0"):
+        return None
+    try:
+        if isinstance(value, str) and "/" in value:
+            numerator, denominator = value.split("/", 1)
+            result = float(numerator) / float(denominator)
+        else:
+            result = float(value)
+        return result if result > 0 and math.isfinite(result) else None
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _classify_media(path: Path, video_codec: str | None, audio_codec: str | None) -> tuple[bool, bool]:
+    suffix = path.suffix.lower()
+    codec = (video_codec or "").lower()
+    audio = (audio_codec or "").lower()
+    if suffix == ".webm":
+        video_ok = codec in {"vp8", "vp9", "av1"}
+        audio_ok = not audio or audio in {"opus", "vorbis"}
+    else:
+        video_ok = codec in {"h264", "av1"}
+        audio_ok = not audio or audio in {"aac", "mp3"}
+    direct = suffix in _WEB_NATIVE_CONTAINERS and video_ok and audio_ok
+    return direct, not direct
+
+
+def _metadata_result(
+    path: Path,
+    *,
+    width: int,
+    height: int,
+    fps: float | None,
+    duration: float | None,
+    frame_count: int | None,
+    codec: str | None,
+    audio_codec: str | None,
+    container: str | None,
+    pixel_format: str | None,
+    r_frame_rate: float | None = None,
+    avg_frame_rate: float | None = None,
+) -> dict[str, Any]:
+    if width <= 0 or height <= 0:
+        raise _PreviewFault(400, "invalid_video", "The video stream has invalid frame dimensions.")
+    if fps is None:
+        fps = avg_frame_rate or r_frame_rate
+    if frame_count is not None and frame_count <= 0:
+        frame_count = None
+    estimated = False
+    if frame_count is None and duration is not None and duration > 0 and fps is not None:
+        frame_count = max(1, round(duration * fps))
+        estimated = True
+    if duration is None or duration <= 0:
+        duration = (frame_count / fps) if frame_count and fps else None
+    if not fps or fps <= 0 or duration is None or duration < 0 or frame_count is None:
+        raise _PreviewFault(400, "invalid_video", "The video stream has incomplete timing metadata.")
+    is_vfr = bool(
+        r_frame_rate and avg_frame_rate
+        and abs(r_frame_rate - avg_frame_rate) > max(0.001, r_frame_rate * 0.001)
+    )
+    can_direct_play, needs_transcode = _classify_media(path, codec, audio_codec)
+    return {
+        "path": str(path),
+        "width": int(width),
+        "height": int(height),
+        "fps": float(fps),
+        "frame_count": int(frame_count),
+        "duration_seconds": float(duration),
+        "codec": codec or "unknown",
+        "size_bytes": path.stat().st_size,
+        "frame_count_estimated": estimated,
+        "is_vfr": is_vfr,
+        "can_direct_play": can_direct_play,
+        "needs_transcode": needs_transcode,
+        "audio_codec": audio_codec,
+        "container": container or path.suffix.lstrip(".").lower() or None,
+        "has_audio": audio_codec is not None,
+        "pixel_format": pixel_format,
+    }
+
+
+def _metadata_from_ffprobe(path: Path) -> dict[str, Any] | None:
+    ffprobe = resolve_media_tool("ffprobe")
+    if ffprobe is None:
+        return None
+    command = [
+        ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(path),
+    ]
+    kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 5, "check": False}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        completed = subprocess.run(command, **kwargs)
+        if completed.returncode != 0:
+            return None
+        payload = json.loads(completed.stdout)
+        streams = payload.get("streams", [])
+        video = next((item for item in streams if item.get("codec_type") == "video"), None)
+        if not isinstance(video, dict):
+            raise _PreviewFault(400, "invalid_video", "The file does not contain a video stream.")
+        audio = next((item for item in streams if item.get("codec_type") == "audio"), None)
+        fmt = payload.get("format") if isinstance(payload.get("format"), dict) else {}
+        r_rate = _fraction_rate(video.get("r_frame_rate"))
+        avg_rate = _fraction_rate(video.get("avg_frame_rate"))
+        fps = avg_rate or r_rate
+        duration = _fraction_rate(video.get("duration")) or _fraction_rate(fmt.get("duration"))
+        frame_count_raw = video.get("nb_frames")
+        try:
+            frame_count = int(frame_count_raw) if frame_count_raw not in (None, "N/A", "") else None
+        except (TypeError, ValueError):
+            frame_count = None
+        format_name = str(fmt.get("format_name") or "")
+        if "matroska" in format_name:
+            container_name = "mkv"
+        elif "mpegts" in format_name:
+            container_name = "ts"
+        elif "webm" in format_name:
+            container_name = "webm"
+        elif "mp4" in format_name or "mov" in format_name:
+            container_name = "mp4"
+        else:
+            container_name = path.suffix.lstrip(".").lower() or None
+        return _metadata_result(
+            path,
+            width=int(video.get("width") or 0),
+            height=int(video.get("height") or 0),
+            fps=fps,
+            duration=duration,
+            frame_count=frame_count,
+            codec=video.get("codec_name"),
+            audio_codec=audio.get("codec_name") if isinstance(audio, dict) else None,
+            container=container_name,
+            pixel_format=video.get("pix_fmt"),
+            r_frame_rate=r_rate,
+            avg_frame_rate=avg_rate,
+        )
+    except _PreviewFault:
+        raise
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        return None
+
+
+def _metadata_from_pyav(path: Path) -> dict[str, Any]:
     av = _require_av()
     try:
-        with av.open(str(path), mode="r") as container:
-            videos = list(container.streams.video)
+        with av.open(str(path), mode="r") as source:
+            videos = list(source.streams.video)
             if not videos:
                 raise _PreviewFault(400, "invalid_video", "The file does not contain a video stream.")
             stream = videos[0]
@@ -190,37 +397,39 @@ def _media_metadata(path: Path) -> dict[str, Any]:
             stream_duration = None
             if stream.duration is not None and stream.time_base is not None:
                 stream_duration = float(stream.duration * stream.time_base)
-            container_duration = (
-                float(container.duration / av.time_base)
-                if container.duration is not None
-                else None
+            container_duration = float(source.duration / av.time_base) if source.duration else None
+            audio = next(iter(source.streams.audio), None)
+            audio_codec = str(getattr(getattr(audio, "codec_context", None), "name", "") or "") or None
+            return _metadata_result(
+                path,
+                width=int(context.width or stream.width or 0),
+                height=int(context.height or stream.height or 0),
+                fps=fps,
+                duration=stream_duration or container_duration,
+                frame_count=frame_count,
+                codec=getattr(context, "name", None),
+                audio_codec=audio_codec,
+                container=path.suffix.lstrip(".").lower() or None,
+                pixel_format=getattr(getattr(context, "format", None), "name", None),
+                r_frame_rate=_fraction_rate(stream.base_rate),
+                avg_frame_rate=_fraction_rate(stream.average_rate),
             )
-            duration = stream_duration or container_duration
-            if frame_count is None:
-                frame_count = sum(1 for _ in container.decode(stream))
-            if (duration is None or duration <= 0) and fps and fps > 0 and frame_count:
-                duration = frame_count / fps
-            pixel_format = getattr(getattr(context, "format", None), "name", None)
-            width = int(context.width or stream.width or 0)
-            height = int(context.height or stream.height or 0)
-            if width <= 0 or height <= 0:
-                raise _PreviewFault(400, "invalid_video", "The video stream has invalid frame dimensions.")
-            return {
-                "path": str(path),
-                "width": width,
-                "height": height,
-                "fps": fps,
-                "duration_seconds": duration,
-                "frame_count": frame_count,
-                "codec": getattr(context, "name", None),
-                "has_audio": bool(container.streams.audio),
-                "pixel_format": pixel_format,
-                "size_bytes": path.stat().st_size,
-            }
     except _PreviewFault:
         raise
     except Exception as exc:
         raise _PreviewFault(400, "invalid_video", f"The file could not be probed as video ({type(exc).__name__}).") from exc
+
+
+def _media_metadata(path: Path) -> dict[str, Any]:
+    result = _metadata_from_ffprobe(path)
+    return result if result is not None else _metadata_from_pyav(path)
+
+
+def _quick_media_metadata(path: Path) -> dict[str, Any]:
+    try:
+        return _metadata_from_pyav(path)
+    except _PreviewFault:
+        return _media_metadata(path)
 
 
 def _frame_seconds(frame: Any, stream: Any) -> float | None:
@@ -230,89 +439,101 @@ def _frame_seconds(frame: Any, stream: Any) -> float | None:
     return float((frame.pts - offset) * stream.time_base)
 
 
-def _decode_by_index(path: Path, frame_index: int) -> tuple[Any, list[Any], int, float | None]:
+def _decode_near_timestamp(
+    path: Path,
+    timestamp: float,
+    *,
+    frame_index: int | None = None,
+    request_id: str | None = None,
+) -> tuple[Any, list[Any], int, float | None]:
     av = _require_av()
     try:
         with av.open(str(path), mode="r") as container:
             stream = next(iter(container.streams.video), None)
             if stream is None:
                 raise _PreviewFault(400, "invalid_video", "The file does not contain a video stream.")
-            context: deque[tuple[int, Any]] = deque(maxlen=3)
-            target = None
-            for index, frame in enumerate(container.decode(stream)):
-                context.append((index, frame))
-                if index == frame_index:
-                    target = frame
-                elif index == frame_index + 1 and target is not None:
-                    break
-            if target is None:
-                raise _PreviewFault(400, "frame_out_of_range", "frame_index is outside the video frame range.")
-            by_index = dict(context)
-            previous = by_index.get(frame_index - 1, target)
-            following = by_index.get(frame_index + 1, target)
-            return target, [previous, target, following], frame_index, _frame_seconds(target, stream)
-    except _PreviewFault:
-        raise
-    except Exception as exc:
-        raise _PreviewFault(400, "media_decode_failed", f"The requested video frame could not be decoded ({type(exc).__name__}).") from exc
-
-
-def _decode_by_timestamp(path: Path, timestamp: float) -> tuple[Any, list[Any], int, float | None]:
-    av = _require_av()
-    try:
-        with av.open(str(path), mode="r") as container:
-            stream = next(iter(container.streams.video), None)
-            if stream is None:
-                raise _PreviewFault(400, "invalid_video", "The file does not contain a video stream.")
-            if stream.time_base is None:
-                raise _PreviewFault(400, "media_decode_failed", "The video stream has no usable timestamp time base.")
+            fps = _rate(stream)
+            if fps is None or stream.time_base is None:
+                raise _PreviewFault(400, "media_decode_failed", "The video stream has no usable frame rate or timestamp time base.")
             duration = None
             if stream.duration is not None:
                 duration = float(stream.duration * stream.time_base)
             elif container.duration is not None:
                 duration = float(container.duration / av.time_base)
-            if duration is not None and timestamp >= duration:
-                raise _PreviewFault(400, "frame_out_of_range", "timestamp_seconds is outside the video frame range.")
-            offset = int(stream.start_time or 0) + int(timestamp / float(stream.time_base))
-            container.seek(max(0, offset), stream=stream, backward=True, any_frame=False)
-            nearby: deque[tuple[Any, float | None]] = deque(maxlen=4)
-            chosen: tuple[Any, float | None] | None = None
-            after: tuple[Any, float | None] | None = None
-            for frame in container.decode(stream):
-                seconds = _frame_seconds(frame, stream)
-                nearby.append((frame, seconds))
-                if seconds is not None and seconds >= timestamp:
-                    after = (frame, seconds)
-                    before = list(nearby)[:-1]
-                    previous = next((item for item in reversed(before) if item[1] is not None), None)
-                    if previous is None or abs(timestamp - previous[1]) >= abs(seconds - timestamp):
-                        chosen = (frame, seconds)
-                    else:
-                        chosen = previous
-                    break
-            if chosen is None:
-                if after is not None:
-                    chosen = after
-                elif nearby:
-                    chosen = nearby[-1]
-                else:
-                    raise _PreviewFault(400, "frame_out_of_range", "timestamp_seconds is outside the video frame range.")
-            frame, seconds = chosen
-            frames = [item[0] for item in nearby]
-            if not any(item is frame for item in frames):
-                frames.append(frame)
-                frames.sort(key=lambda item: item.pts if item.pts is not None else -1)
-            position = next((index for index, item in enumerate(frames) if item is frame), len(frames) - 1)
-            previous = frames[position - 1] if position > 0 else frame
-            following = frames[position + 1] if position + 1 < len(frames) else frame
-            context = [previous, frame, following]
-            fps = _rate(stream)
-            frame_index = max(0, round((seconds or timestamp) * fps)) if fps else 0
-            return frame, context, frame_index, seconds
+            if timestamp < 0 or (duration is not None and timestamp >= duration):
+                raise _PreviewFault(400, "frame_out_of_range", "The requested frame is outside the video frame range.")
+            if timestamp > 0:
+                offset = int(stream.start_time or 0) + round(timestamp / float(stream.time_base))
+                try:
+                    container.seek(max(0, offset), stream=stream, backward=True, any_frame=False)
+                except Exception:
+                    # Some short or damaged clips do not expose a seekable index.
+                    is_tiny_clip = duration is not None and duration <= 5.0
+                    if frame_index != 0 and not (is_tiny_clip and timestamp <= 2.0):
+                        raise
+            recent: deque[Any] = deque(maxlen=4)
+            before: tuple[Any, float] | None = None
+            after: tuple[Any, float] | None = None
+            following: Any | None = None
+            decoded_frames = iter(container.decode(stream))
+            for decoded in decoded_frames:
+                _CANCELLATIONS.check(request_id)
+                recent.append(decoded)
+                seconds = _frame_seconds(decoded, stream)
+                if seconds is None:
+                    continue
+                if seconds < timestamp:
+                    before = (decoded, seconds)
+                    continue
+                after = (decoded, seconds)
+                try:
+                    following = next(decoded_frames, None)
+                except Exception:
+                    following = None
+                _CANCELLATIONS.check(request_id)
+                if following is not None:
+                    recent.append(following)
+                break
+            if after is None:
+                if before is None:
+                    raise _PreviewFault(400, "frame_out_of_range", "The requested frame is outside the video frame range.")
+                chosen = before
+            elif before is not None and timestamp - before[1] < after[1] - timestamp:
+                chosen = before
+            else:
+                chosen = after
+            target = chosen[0]
+            frames = list(recent)
+            position = next((index for index, item in enumerate(frames) if item is target), len(frames) - 1)
+            previous = frames[position - 1] if position > 0 else target
+            next_frame = frames[position + 1] if position + 1 < len(frames) else target
+            seconds = _frame_seconds(target, stream)
+            selected_index = max(0, round((seconds if seconds is not None else timestamp) * fps))
+            return target, [previous, target, next_frame], selected_index, seconds
     except _PreviewFault:
         raise
     except Exception as exc:
         raise _PreviewFault(400, "media_decode_failed", f"The requested video frame could not be decoded ({type(exc).__name__}).") from exc
+
+
+def _decode_by_index(
+    path: Path,
+    frame_index: int,
+    request_id: str | None = None,
+) -> tuple[Any, list[Any], int, float | None]:
+    _CANCELLATIONS.check(request_id)
+    metadata = _quick_media_metadata(path)
+    if frame_index >= int(metadata["frame_count"]):
+        raise _PreviewFault(400, "frame_out_of_range", "frame_index is outside the video frame range.")
+    return _decode_near_timestamp(path, frame_index / float(metadata["fps"]), frame_index=frame_index, request_id=request_id)
+
+
+def _decode_by_timestamp(
+    path: Path,
+    timestamp: float,
+    request_id: str | None = None,
+) -> tuple[Any, list[Any], int, float | None]:
+    return _decode_near_timestamp(path, timestamp, request_id=request_id)
 
 
 def _rgb_array(frame: Any, av: Any, np: Any) -> Any:
@@ -333,6 +554,107 @@ def _fit_edge(pixels: Any, max_edge: int, av: Any, np: Any) -> Any:
     height_out = max(1, int(round(height * scale)))
     frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(pixels), format="rgb24")
     return np.ascontiguousarray(frame.reformat(width=width_out, height=height_out, format="rgb24").to_ndarray(), dtype=np.uint8)
+
+
+class _BoundedLRU:
+    def __init__(self, max_entries: int, max_bytes: int) -> None:
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self._lock = threading.RLock()
+        self._items: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
+        self._bytes = 0
+
+    def get(self, key: Any) -> Any | None:
+        with self._lock:
+            item = self._items.get(key)
+            if item is None:
+                return None
+            self._items.move_to_end(key)
+            return item[0]
+
+    def put(self, key: Any, value: Any, size: int) -> None:
+        if size < 0 or size > self.max_bytes:
+            return
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._bytes -= old[1]
+            self._items[key] = (value, size)
+            self._bytes += size
+            while len(self._items) > self.max_entries or self._bytes > self.max_bytes:
+                _, (_, removed_size) = self._items.popitem(last=False)
+                self._bytes -= removed_size
+
+
+_DECODED_FRAME_CACHE = _BoundedLRU(max_entries=32, max_bytes=64 * 1024 * 1024)
+_RENDERED_FRAME_CACHE = _BoundedLRU(max_entries=24, max_bytes=64 * 1024 * 1024)
+
+
+def _source_fingerprint(path: Path) -> tuple[str, int, int]:
+    stat = path.stat()
+    return (str(path.resolve()).casefold(), int(stat.st_size), int(stat.st_mtime_ns))
+
+
+def _cached_decode(
+    path: Path,
+    *,
+    frame_index: int | None,
+    timestamp_seconds: float | None,
+    max_preview_edge: int,
+    request_id: str | None,
+) -> tuple[Any, list[Any], int, float | None, bool, float]:
+    av = _require_av()
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise _PreviewFault(503, "media_runtime_unavailable", "NumPy is not installed in this runtime.") from exc
+    edge = min(2048, max(256, max_preview_edge))
+    selector: tuple[str, int] = (
+        ("index", frame_index) if frame_index is not None
+        else ("timestamp_us", round(float(timestamp_seconds or 0.0) * 1_000_000))
+    )
+    try:
+        cache_key: tuple[Any, ...] | None = (*_source_fingerprint(path), selector, edge)
+    except OSError:
+        cache_key = None
+    cached = _DECODED_FRAME_CACHE.get(cache_key) if cache_key is not None else None
+    if cached is not None:
+        original, context, selected_index, selected_time = cached
+        return original.copy(), [item.copy() for item in context], selected_index, selected_time, True, 0.0
+
+    started = time.perf_counter()
+    _CANCELLATIONS.check(request_id)
+    if frame_index is not None:
+        target, context_frames, selected_index, selected_time = _decode_by_index(path, frame_index, request_id)
+    else:
+        assert timestamp_seconds is not None
+        target, context_frames, selected_index, selected_time = _decode_by_timestamp(path, timestamp_seconds, request_id)
+    _CANCELLATIONS.check(request_id)
+    original = _fit_edge(_rgb_array(target, av, np), edge, av, np)
+    context = [_fit_edge(_rgb_array(frame, av, np), edge, av, np) for frame in context_frames]
+    size = original.nbytes + sum(item.nbytes for item in context)
+    if cache_key is not None:
+        _DECODED_FRAME_CACHE.put(cache_key, (original.copy(), [item.copy() for item in context], selected_index, selected_time), size)
+    decode_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+    return original, context, selected_index, selected_time, False, decode_ms
+
+
+def _render_cache_key(body: _FrameBody, path: Path) -> tuple[Any, ...]:
+    payload = body.model_dump(mode="json", exclude={"request_id"})
+    payload["path"] = str(path.resolve())
+    normalized = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return (*_source_fingerprint(path), normalized)
+
+
+def _safe_render_error(exc: Exception) -> str:
+    message = str(exc).strip()
+    if message.startswith("non_commercial_acceptance_required:"):
+        return message
+    if "weight" in message.casefold():
+        return "Required local model weights are unavailable."
+    if isinstance(exc, _PreviewFault):
+        return exc.message
+    return f"Preview render failed ({type(exc).__name__})."
 
 
 def _png_data_url(pixels: Any) -> str:
@@ -652,7 +974,10 @@ def _preview_subtitle_at(
             "16000",
             str(clip_path),
         ]
-        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+        run_kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 20, "check": False}
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        completed = subprocess.run(cmd, **run_kwargs)
         if completed.returncode != 0 or not clip_path.is_file():
             raise RuntimeError("No playable audio track found at this timestamp for subtitle preview.")
         srt_path = Path(tmpdir) / "slice.srt"
@@ -703,9 +1028,7 @@ def _sharpness_delta_pct(original: Any, rendered: Any, av: Any, np: Any) -> floa
 
 def _find_ffmpeg() -> str | None:
     try:
-        from nirmal.core.media_tools import resolve_ffmpeg
-
-        resolved = resolve_ffmpeg()
+        resolved = resolve_media_tool("ffmpeg")
         if resolved:
             return str(resolved)
     except Exception:
@@ -714,19 +1037,23 @@ def _find_ffmpeg() -> str | None:
 
 
 _WEB_NATIVE_CONTAINERS = frozenset({".mp4", ".m4v", ".webm"})
-_WEB_NATIVE_VCODECS = frozenset({"h264", "vp8", "vp9", "av1"})
-_WEB_NATIVE_ACODECS = frozenset({"aac", "mp3", "opus", "vorbis"})
 
 
 class _MediaTicket:
-    __slots__ = ("ticket", "file_path", "media_type", "transcoded", "created_at")
+    __slots__ = ("ticket", "file_path", "media_type", "transcoded", "mode", "status", "message", "created_at")
 
-    def __init__(self, ticket: str, file_path: Path, media_type: str, transcoded: bool) -> None:
+    def __init__(self, ticket: str, file_path: Path, media_type: str, transcoded: bool, mode: str, status: str, message: str | None) -> None:
         self.ticket = ticket
         self.file_path = file_path
         self.media_type = media_type
         self.transcoded = transcoded
+        self.mode = mode
+        self.status = status
+        self.message = message
         self.created_at = time.monotonic()
+
+
+_PROXY_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nirmal-proxy")
 
 
 class _MediaTicketStore:
@@ -734,12 +1061,17 @@ class _MediaTicketStore:
 
     TTL_SECONDS = 4 * 3600
     MAX_TICKETS = 48
+    PROXY_TTL_SECONDS = 24 * 3600
+    PROXY_MAX_BYTES = 2 * 1024 * 1024 * 1024
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._tickets: dict[str, _MediaTicket] = {}
         self._proxy_cache: dict[tuple[str, int, int], Path] = {}
+        self._proxy_inflight: set[tuple[str, int, int]] = set()
+        self._active_temps: set[Path] = set()
         self._proxy_dir = Path(tempfile.gettempdir()) / "nirmal-studio-media-proxy"
+        self._prune_proxy_cache()
 
     def _prune(self, now: float) -> None:
         expired = [k for k, v in self._tickets.items() if now - v.created_at > self.TTL_SECONDS]
@@ -749,48 +1081,80 @@ class _MediaTicketStore:
             oldest = min(self._tickets.values(), key=lambda item: item.created_at)
             self._tickets.pop(oldest.ticket, None)
 
-    def _is_directly_playable(self, path: Path) -> tuple[bool, str, bool]:
-        suffix = path.suffix.lower()
-        if suffix not in _WEB_NATIVE_CONTAINERS:
-            return False, "video/mp4", False
-        av = _require_av()
-        try:
-            with av.open(str(path), mode="r") as container:
-                vstreams = list(container.streams.video)
-                if not vstreams:
-                    raise _PreviewFault(400, "invalid_video", "The file does not contain a video stream.")
-                vcodec = str(getattr(vstreams[0].codec_context, "name", "") or "").lower()
-                astreams = list(container.streams.audio)
-                acodec = str(getattr(astreams[0].codec_context, "name", "") or "").lower() if astreams else ""
-                v_ok = vcodec in _WEB_NATIVE_VCODECS
-                a_ok = (not acodec) or (acodec in _WEB_NATIVE_ACODECS)
-                media_type = "video/webm" if suffix == ".webm" else "video/mp4"
-                return (v_ok and a_ok), media_type, vcodec == "h264"
-        except _PreviewFault:
-            raise
-        except Exception:
-            return False, "video/mp4", False
+    def _cache_key(self, path: Path) -> tuple[str, int, int]:
+        stat = path.stat()
+        return (str(path.resolve()).casefold(), int(stat.st_size), int(stat.st_mtime_ns))
 
-    def _build_playable_proxy(self, path: Path, *, copy_video: bool) -> Path:
-        st = path.stat()
-        cache_key = (str(path).lower(), int(st.st_size), int(st.st_mtime_ns))
+    def _target_for(self, cache_key: tuple[str, int, int]) -> Path:
+        digest = hashlib.sha256(f"{cache_key[0]}:{cache_key[1]}:{cache_key[2]}".encode("utf-8")).hexdigest()[:24]
+        return self._proxy_dir / f"proxy-{digest}.mp4"
+
+    def _prune_proxy_cache(self) -> None:
+        try:
+            self._proxy_dir.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            candidates: list[tuple[Path, int, float]] = []
+            for candidate in self._proxy_dir.glob("proxy-*"):
+                try:
+                    if not candidate.is_file():
+                        continue
+                    stat = candidate.stat()
+                    if candidate.name.endswith(".tmp.mp4"):
+                        if candidate not in self._active_temps:
+                            candidate.unlink(missing_ok=True)
+                    elif candidate.suffix.lower() == ".mp4":
+                        if now - stat.st_mtime > self.PROXY_TTL_SECONDS:
+                            candidate.unlink(missing_ok=True)
+                        else:
+                            candidates.append((candidate, int(stat.st_size), stat.st_mtime))
+                except OSError:
+                    continue
+            total = sum(size for _, size, _ in candidates)
+            for candidate, size, _ in sorted(candidates, key=lambda item: item[2]):
+                if total <= self.PROXY_MAX_BYTES:
+                    break
+                try:
+                    candidate.unlink(missing_ok=True)
+                    total -= size
+                except OSError:
+                    pass
+            with self._lock:
+                self._proxy_cache = {key: value for key, value in self._proxy_cache.items() if value.is_file()}
+        except OSError:
+            return
+
+    def _cached_proxy(self, path: Path) -> Path | None:
+        try:
+            cache_key = self._cache_key(path)
+        except OSError:
+            return None
         with self._lock:
             cached = self._proxy_cache.get(cache_key)
             if cached is not None and cached.is_file() and cached.stat().st_size > 0:
                 return cached
-        ffmpeg = _find_ffmpeg()
-        if ffmpeg is None:
-            # Fallback to serving original file directly if FFmpeg is absent.
-            return path
-        self._proxy_dir.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256(f"{cache_key[0]}:{cache_key[1]}:{cache_key[2]}".encode("utf-8")).hexdigest()[:24]
-        target = self._proxy_dir / f"proxy-{digest}.mp4"
+        target = self._target_for(cache_key)
         if target.is_file() and target.stat().st_size > 0:
             with self._lock:
                 self._proxy_cache[cache_key] = target
             return target
-        tmp_target = self._proxy_dir / f"proxy-{digest}.{secrets.token_hex(4)}.tmp.mp4"
-        # First try lossless stream copy if source video is H.264, else fast H.264 transcode.
+        return None
+
+    def _build_playable_proxy(self, path: Path, *, copy_video: bool) -> Path | None:
+        try:
+            cache_key = self._cache_key(path)
+        except OSError:
+            return None
+        cached = self._cached_proxy(path)
+        if cached is not None:
+            return cached
+        ffmpeg = _find_ffmpeg()
+        if ffmpeg is None:
+            return None
+        self._proxy_dir.mkdir(parents=True, exist_ok=True)
+        target = self._target_for(cache_key)
+        tmp_target = self._proxy_dir / f"{target.stem}.{secrets.token_hex(4)}.tmp.mp4"
+        with self._lock:
+            self._active_temps.add(tmp_target)
         attempts: list[list[str]] = []
         if copy_video:
             attempts.append([
@@ -806,32 +1170,77 @@ class _MediaTicketStore:
             "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart", str(tmp_target),
         ])
-        for cmd in attempts:
-            completed = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
-            if completed.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
+        try:
+            for command in attempts:
+                run_kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 180, "check": False}
+                if sys.platform == "win32":
+                    run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
                 try:
-                    tmp_target.replace(target)
-                except OSError:
-                    if not target.is_file():
-                        raise
+                    completed = subprocess.run(command, **run_kwargs)
+                except subprocess.TimeoutExpired:
                     tmp_target.unlink(missing_ok=True)
-                with self._lock:
-                    self._proxy_cache[cache_key] = target
-                return target
+                    continue
+                if completed.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
+                    if tmp_target.stat().st_size > self.PROXY_MAX_BYTES:
+                        tmp_target.unlink(missing_ok=True)
+                        return None
+                    try:
+                        tmp_target.replace(target)
+                    except OSError:
+                        if not target.is_file():
+                            raise
+                        tmp_target.unlink(missing_ok=True)
+                    with self._lock:
+                        self._proxy_cache[cache_key] = target
+                    self._prune_proxy_cache()
+                    return target if target.is_file() else None
+                tmp_target.unlink(missing_ok=True)
+            return None
+        finally:
             tmp_target.unlink(missing_ok=True)
-        return path
+            with self._lock:
+                self._active_temps.discard(tmp_target)
 
-    def issue(self, path: Path) -> _MediaTicket:
-        direct_ok, media_type, is_h264 = self._is_directly_playable(path)
-        if direct_ok:
-            playable = path
-            transcoded = False
+    def _schedule_proxy(self, path: Path, *, copy_video: bool) -> None:
+        try:
+            key = self._cache_key(path)
+        except OSError:
+            return
+        with self._lock:
+            if key in self._proxy_inflight or len(self._proxy_inflight) >= 4 or self._cached_proxy(path) is not None:
+                return
+            self._proxy_inflight.add(key)
+
+        def build() -> None:
+            try:
+                self._build_playable_proxy(path, copy_video=copy_video)
+            finally:
+                with self._lock:
+                    self._proxy_inflight.discard(key)
+
+        try:
+            _PROXY_EXECUTOR.submit(build)
+        except RuntimeError:
+            with self._lock:
+                self._proxy_inflight.discard(key)
+
+    def issue(self, path: Path, metadata: dict[str, Any]) -> _MediaTicket:
+        media_type = "video/webm" if path.suffix.lower() == ".webm" else "video/mp4"
+        if metadata["can_direct_play"]:
+            playable, transcoded, mode, status, message = path, False, "direct", "ready", None
         else:
-            playable = self._build_playable_proxy(path, copy_video=is_h264)
-            media_type = "video/mp4"
-            transcoded = playable != path
+            cached = self._cached_proxy(path)
+            if cached is not None:
+                playable, transcoded, mode, status, message = cached, True, "cached_proxy", "ready", None
+            else:
+                playable, transcoded = path, True
+                mode = "remux" if str(metadata.get("codec", "")).lower() == "h264" else "live_transcode"
+                status = "ready" if _find_ffmpeg() is not None else "error"
+                message = None if status == "ready" else "FFmpeg is not available for this video format."
+                if status == "ready":
+                    self._schedule_proxy(path, copy_video=mode == "remux")
         token = secrets.token_urlsafe(32)
-        entry = _MediaTicket(token, playable, media_type, transcoded)
+        entry = _MediaTicket(token, playable, media_type, transcoded, mode, status, message)
         with self._lock:
             self._prune(time.monotonic())
             self._tickets[token] = entry
@@ -885,6 +1294,54 @@ def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 256 * 1
                 break
             remaining -= len(data)
             yield data
+
+
+def _iter_live_ffmpeg(entry: _MediaTicket):
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg is None:
+        return
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-fflags", "+genpts", "-i", str(entry.file_path)]
+    command.extend(["-map", "0:v:0", "-map", "0:a:0?"])
+    if entry.mode == "remux":
+        command.extend(["-c:v", "copy"])
+    else:
+        command.extend(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"])
+    command.extend([
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-frag_duration", "1000000", "-f", "mp4", "pipe:1",
+    ])
+    popen_kwargs: dict[str, Any] = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL, "bufsize": 0}
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    process = subprocess.Popen(command, **popen_kwargs)
+    try:
+        if process.stdout is None:
+            return
+        while True:
+            chunk = process.stdout.read(256 * 1024)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+        if process.poll() is None:
+            try:
+                process.terminate()
+                process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
 
 
 def _selected_upscale_model(requested: str) -> str:
@@ -976,14 +1433,15 @@ def _render_frame(
     except ImportError as exc:
         raise _PreviewFault(503, "media_runtime_unavailable", "NumPy is not installed in this runtime.") from exc
 
-    if body.frame_index is not None:
-        target, context_frames, selected_index, selected_time = _decode_by_index(path, body.frame_index)
-    else:
-        assert body.timestamp_seconds is not None
-        target, context_frames, selected_index, selected_time = _decode_by_timestamp(path, body.timestamp_seconds)
-
+    _CANCELLATIONS.check(body.request_id)
     edge = min(2048, max(256, body.max_preview_edge))
-    original = _fit_edge(_rgb_array(target, av, np), edge, av, np)
+    original, context_pixels, selected_index, selected_time, cache_hit, decode_ms = _cached_decode(
+        path,
+        frame_index=body.frame_index,
+        timestamp_seconds=body.timestamp_seconds,
+        max_preview_edge=edge,
+        request_id=body.request_id,
+    )
     original_url = _png_data_url(original)
     result: dict[str, Any] = {
         "path": str(path),
@@ -1000,12 +1458,15 @@ def _render_frame(
         "sharpness_delta_pct": None,
         "subtitle_text": None,
         "subtitle_language": None,
+        "cache_hit": cache_hit,
+        "decode_ms": round(decode_ms, 2),
     }
     if body.render_mode == "original":
         return result
 
     started = time.perf_counter()
     if body.render_mode == "convert":
+        _CANCELLATIONS.check(body.request_id)
         try:
             encoder = importlib.import_module("nirmal.convert.encoder")
             preview_convert_frame = encoder.preview_convert_frame
@@ -1038,6 +1499,7 @@ def _render_frame(
                 "encoder",
                 "vmaf_floor_warning",
             )
+            _CANCELLATIONS.check(body.request_id)
             convert_estimate = {field: payload.get(field) for field in estimate_fields}
             result.update(
                 rendered_data_url=image_data_url,
@@ -1050,8 +1512,10 @@ def _render_frame(
                 model_used=convert_estimate["encoder"],
                 stages_applied=[f"convert:{convert_estimate['encoder'] or 'ffmpeg'}"],
             )
+        except _PreviewFault:
+            raise
         except Exception as exc:
-            error = str(exc) or type(exc).__name__
+            error = _safe_render_error(exc)
             result.update(
                 rendered_data_url=None,
                 image_data_url=None,
@@ -1084,6 +1548,7 @@ def _render_frame(
         )
         needs_subtitle = body.render_mode == "subtitle" or body.subtitle_preview_enabled
 
+        _CANCELLATIONS.check(body.request_id)
         if needs_demosaic and body.restoration_model_id == "kiyo-ltx-v1.2" and not body.non_commercial_accepted and not _persisted_non_commercial_acceptance(manifest_path):
             raise RuntimeError(
                 "non_commercial_acceptance_required: Accept the LTX non-commercial license "
@@ -1100,7 +1565,8 @@ def _render_frame(
             rendered = _fit_edge(original, input_edge, av, np)
 
             if needs_demosaic:
-                prepared = [_fit_edge(_rgb_array(frame, av, np), input_edge, av, np) for frame in context_frames]
+                _CANCELLATIONS.check(body.request_id)
+                prepared = [_fit_edge(pixels, input_edge, av, np) for pixels in context_pixels]
                 if body.restoration_model_id == "kiyo-v4":
                     rendered = _demosaic(prepared, root=_restoration_root(), strength=body.restoration_strength)
                 else:
@@ -1112,6 +1578,7 @@ def _render_frame(
                 stages_applied.append(body.restoration_model_id)
 
             if needs_deblur:
+                _CANCELLATIONS.check(body.request_id)
                 rendered, blur_tag = _deblur_frame(
                     rendered,
                     backend=body.blur_backend,
@@ -1120,6 +1587,7 @@ def _render_frame(
                 stages_applied.append(blur_tag)
 
             if needs_face:
+                _CANCELLATIONS.check(body.request_id)
                 rendered, face_tag = _restore_faces_frame(
                     rendered,
                     backend=body.face_backend,
@@ -1128,6 +1596,7 @@ def _render_frame(
                 stages_applied.append(face_tag)
 
             if needs_upscale:
+                _CANCELLATIONS.check(body.request_id)
                 try:
                     import torch
                 except ImportError as exc:
@@ -1148,15 +1617,6 @@ def _render_frame(
                     rendered_max_edge = max(rendered_max_edge, target_width, target_height)
                 stages_applied.append(selected_upscale)
 
-            if needs_subtitle:
-                subtitle_text, subtitle_language = _preview_subtitle_at(
-                    path,
-                    timestamp_seconds=float(selected_time or 0.0),
-                    checkpoint=body.subtitle_checkpoint,
-                    task=body.subtitle_task,
-                )
-                stages_applied.append(f"subtitle:{body.subtitle_checkpoint}")
-
             rendered = _fit_edge(rendered, rendered_max_edge, av, np)
             sharpness_delta = _sharpness_delta_pct(original, rendered, av, np) if (needs_demosaic or needs_deblur or needs_face or needs_upscale) else None
             used = "+".join(stages_applied) if stages_applied else None
@@ -1173,7 +1633,9 @@ def _render_frame(
                 subtitle_language=subtitle_language,
             )
     except Exception as exc:
-        error = str(exc) or type(exc).__name__
+        if isinstance(exc, _PreviewFault):
+            raise
+        error = _safe_render_error(exc)
         result.update(
             rendered_data_url=None,
             render_available=False,
@@ -1186,19 +1648,74 @@ def _render_frame(
             render_ms=max(0, round((time.perf_counter() - started) * 1000)),
             model_used=None,
         )
+    if needs_subtitle:
+        _CANCELLATIONS.check(body.request_id)
+        try:
+            subtitle_text, subtitle_language = _preview_subtitle_at(
+                path,
+                timestamp_seconds=float(selected_time or 0.0),
+                checkpoint=body.subtitle_checkpoint,
+                task=body.subtitle_task,
+            )
+            stages_applied.append(f"subtitle:{body.subtitle_checkpoint}")
+            result.update(subtitle_text=subtitle_text, subtitle_language=subtitle_language, stages_applied=stages_applied)
+        except _PreviewFault:
+            raise
+        except Exception as exc:
+            result.update(
+                rendered_data_url=None,
+                render_available=False,
+                render_error=_safe_render_error(exc),
+                render_error_code="subtitle_preview_failed",
+            )
+    _CANCELLATIONS.check(body.request_id)
     return result
+
+
+def _render_frame_request(
+    body: _FrameBody,
+    path: Path,
+    manifest_path: str | Path | None,
+    request_event: threading.Event | None,
+) -> dict[str, Any]:
+    request_id = body.request_id
+    try:
+        _CANCELLATIONS.check(request_id)
+        key = _render_cache_key(body, path)
+        cached = _RENDERED_FRAME_CACHE.get(key)
+        if cached is not None:
+            result = dict(cached)
+            _CANCELLATIONS.check(request_id)
+            result["cache_hit"] = True
+            result["decode_ms"] = 0.0
+            return result
+        result = _render_frame(body, path, manifest_path=manifest_path)
+        if result.get("render_available") is not False:
+            size = len(json.dumps(result, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+            _RENDERED_FRAME_CACHE.put(key, dict(result), size)
+        return result
+    finally:
+        if request_id is not None and request_event is not None:
+            _CANCELLATIONS.end(request_id, request_event)
+
+
+def _issue_media_ticket(path: Path) -> _MediaTicket:
+    metadata = _quick_media_metadata(path)
+    return _MEDIA_TICKETS.issue(path, metadata)
 
 
 def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRouter:
     router = APIRouter(prefix="/api/v1/preview", tags=["preview"])
 
     @router.post("/probe")
-    def probe(body: _ProbeBody) -> Any:
+    async def probe(body: _ProbeBody) -> Any:
         try:
             path = _local_video_path(body.path)
-            return _media_metadata(path)
+            return await _run_preview(_media_metadata, path)
         except _PreviewFault as exc:
             return _fault_response(exc)
+        except Exception as exc:
+            return _fault_response(_PreviewFault(400, "invalid_video", f"The file could not be probed ({type(exc).__name__})."))
 
     @router.post("/sample-artifacts")
     async def sample_artifacts(body: _ArtifactSampleBody) -> Any:
@@ -1259,12 +1776,15 @@ def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRout
     async def media_ticket(body: _ProbeBody) -> Any:
         try:
             path = _local_video_path(body.path)
-            entry = await asyncio.to_thread(_MEDIA_TICKETS.issue, path)
+            entry = await _run_preview(_issue_media_ticket, path)
             return {
                 "ticket": entry.ticket,
                 "stream_path": f"/api/v1/preview/stream/{entry.ticket}",
                 "media_type": entry.media_type,
                 "transcoded": entry.transcoded,
+                "mode": entry.mode,
+                "status": entry.status,
+                "message": entry.message,
             }
         except _PreviewFault as exc:
             return _fault_response(exc)
@@ -1278,6 +1798,28 @@ def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRout
         entry = _MEDIA_TICKETS.resolve(ticket)
         if entry is None:
             return _fault_response(_PreviewFault(404, "media_ticket_not_found", "Unknown or expired media ticket."))
+        if entry.status == "error":
+            return _fault_response(_PreviewFault(503, "media_runtime_unavailable", entry.message or "Playable media is unavailable."))
+        proxy = _MEDIA_TICKETS._cached_proxy(entry.file_path) if entry.mode not in {"direct", "cached_proxy"} else None
+        if proxy is not None:
+            entry.file_path = proxy
+            entry.mode = "cached_proxy"
+        live = entry.mode in {"remux", "live_transcode"}
+        if live:
+            headers = {
+                "Accept-Ranges": "none",
+                "Cache-Control": "no-store",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Expose-Headers": "Accept-Ranges",
+            }
+            if request.method.upper() == "HEAD":
+                return Response(status_code=200, headers=headers, media_type=entry.media_type)
+            return StreamingResponse(
+                _iter_live_ffmpeg(entry),
+                status_code=200,
+                headers=headers,
+                media_type=entry.media_type,
+            )
         file_size = entry.file_path.stat().st_size
         range_header = request.headers.get("range")
         byte_range = _parse_byte_range(range_header, file_size)
@@ -1319,12 +1861,24 @@ def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRout
         )
 
     @router.post("/frame")
-    def frame(body: _FrameBody) -> Any:
+    async def frame(body: _FrameBody) -> Any:
+        request_event: threading.Event | None = None
         try:
+            request_event = _CANCELLATIONS.begin(body.request_id) if body.request_id is not None else None
             path = _local_video_path(body.path)
-            return _render_frame(body, path, manifest_path=manifest_path)
+            return await _run_preview(_render_frame_request, body, path, manifest_path, request_event)
         except _PreviewFault as exc:
+            if body.request_id is not None and request_event is not None:
+                _CANCELLATIONS.end(body.request_id, request_event)
             return _fault_response(exc)
+        except Exception as exc:
+            if body.request_id is not None and request_event is not None:
+                _CANCELLATIONS.end(body.request_id, request_event)
+            return _fault_response(_PreviewFault(500, "preview_failed", f"Preview processing failed ({type(exc).__name__})."))
+
+    @router.post("/cancel")
+    def cancel(body: _CancelBody) -> dict[str, bool]:
+        return {"cancelled": _CANCELLATIONS.cancel(body.request_id)}
 
     @router.post("/unload")
     def unload() -> dict[str, Any]:

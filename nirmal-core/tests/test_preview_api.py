@@ -4,6 +4,8 @@ import base64
 import shutil
 import struct
 import subprocess
+import sys
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from nirmal.api.app import create_app
+from nirmal.api import preview as preview_api
 from nirmal.core import JobStore
 
 
@@ -67,7 +70,10 @@ def generated_videos(tmp_path_factory):
             "aac",
             str(path),
         ]
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        run_kwargs = {"capture_output": True, "text": True, "check": False}
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        result = subprocess.run(command, **run_kwargs)
         assert result.returncode == 0, f"FFmpeg failed ({result.returncode}): {result.stderr}"
         assert path.is_file() and path.stat().st_size > 0
         videos[suffix] = path
@@ -104,7 +110,9 @@ def test_preview_routes_require_v1_bearer_auth(api, generated_videos):
 
 @pytest.mark.parametrize("suffix", ["mp4", "mkv"])
 def test_probe_reads_real_video_and_audio_metadata(api, generated_videos, suffix):
+    started = time.perf_counter()
     response = api.post("/api/v1/preview/probe", headers=auth(), json={"path": str(generated_videos[suffix])})
+    probe_ms = (time.perf_counter() - started) * 1000
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["path"] == str(generated_videos[suffix].resolve())
@@ -116,6 +124,39 @@ def test_probe_reads_real_video_and_audio_metadata(api, generated_videos, suffix
     assert body["codec"] == "mpeg4"
     assert body["has_audio"] is True
     assert isinstance(body["pixel_format"], str)
+    assert isinstance(body["frame_count_estimated"], bool)
+    assert isinstance(body["is_vfr"], bool)
+    assert isinstance(body["can_direct_play"], bool)
+    assert isinstance(body["needs_transcode"], bool)
+    assert body["audio_codec"] == "aac"
+    assert body["container"] in {"mp4", "mkv"}
+    assert probe_ms < 200
+
+
+def test_frame_result_cache_reports_hits_and_decode_time(api, generated_videos):
+    payload = {"path": str(generated_videos["mp4"]), "frame_index": 4, "max_preview_edge": 256}
+    first = api.post("/api/v1/preview/frame", headers=auth(), json=payload)
+    second = api.post("/api/v1/preview/frame", headers=auth(), json=payload)
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json()["cache_hit"] is False
+    assert second.json()["cache_hit"] is True
+    assert first.json()["decode_ms"] >= 0
+    assert second.json()["decode_ms"] == 0
+
+
+def test_cancel_route_sets_active_request_event(api):
+    request_id = "preview-cancel-test"
+    event = preview_api._CANCELLATIONS.begin(request_id)
+    response = api.post("/api/v1/preview/cancel", headers=auth(), json={"request_id": request_id})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"cancelled": True}
+    assert event.is_set()
+    preview_api._CANCELLATIONS.end(request_id, event)
+
+    missing = api.post("/api/v1/preview/cancel", headers=auth(), json={"request_id": request_id})
+    assert missing.status_code == 200
+    assert missing.json() == {"cancelled": False}
 
 
 def test_path_validation_rejects_relative_unc_traversal_and_missing_files(api, tmp_path):
