@@ -95,6 +95,12 @@ include = ["nirmal", "nirmal.*"]
 [tool.setuptools.package-data]
 "*" = ["*.json", "*.sql"]
 
+# Tests import the repo-level proof tooling as `scripts.proof.*`, which lives one
+# directory above nirmal-core/. Putting both roots on sys.path lets `pytest` succeed
+# whether it is launched from nirmal-core/ or from the repository root.
+[tool.pytest.ini_options]
+pythonpath = ["..", "."]
+
 [[tool.uv.index]]
 name = "pytorch-cu130"
 url = "https://download.pytorch.org/whl/cu130"
