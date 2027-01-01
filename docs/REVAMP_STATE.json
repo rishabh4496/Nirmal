@@ -160,8 +160,23 @@
     "STAGE_2": {
       "status": "in_progress",
       "tasks": {
-        "s2-instant-frame": { "agent": "SA-09-AG1A", "providerInstanceId": "antigravity_crishabh", "model": "gemini-4-neon (high)", "status": "in_progress" },
-        "s2-tauri-desktop": { "agent": "SA-08-CODEX2B", "providerInstanceId": "codex", "model": "gpt-6-luna (xhigh)", "status": "in_progress" },
+        "s2-instant-frame": {
+          "agent": "SA-09-AG1A",
+          "providerInstanceId": "antigravity_crishabh",
+          "model": "gemini-4-neon (high)",
+          "branch": "t3/sa-09-ag1a-stage-2-two-tier-instant",
+          "merged_commit": "6a448f8",
+          "verification": "52 passed, 1 skipped in pytest Instant Frame WS & preview tests on RTX 4070; 11/11 instantFrameAndCompareRuns.test.ts passed; npm run typecheck passed",
+          "status": "completed"
+        },
+        "s2-tauri-desktop": {
+          "agent": "SA-08-CODEX2B",
+          "providerInstanceId": "codex",
+          "model": "gpt-6-luna (xhigh)",
+          "branch": "t3/sa-08-codex2b-stage-2-tauri-win32-job",
+          "worktree": "F:/T3-worktrees/Nirmal/t3-42ad379a-1ded41592bb0feb5",
+          "status": "in_progress"
+        },
         "s2-scene-icons": {
           "agent": "SA-10-AG1B",
           "providerInstanceId": "antigravity_crishabh",
