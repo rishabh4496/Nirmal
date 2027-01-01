@@ -1,1 +1,235 @@
-/* Stage 3 base stub — owned exclusively by SA-02-CLAUDE1B */
+/* Optical Prism Darkroom — design tokens.
+ * Custom properties only. Component rules live in the sibling stylesheets.
+ * Theme:  [data-optical-theme="frosted-silica"] (all other theme ids use the dark defaults).
+ * Accent: [data-workflow-mode="demosaic|deblur|upscale|convert_subtitles"] (see scene/themes.ts).
+ */
+
+/* Parity with the retired studio-tokens.css for Tailwind utilities used by legacy TSX. */
+@theme inline {
+  --spacing: 4px;
+  --font-sans: var(--op-font-sans);
+  --font-mono: var(--op-font-mono);
+}
+
+/* ---- Static (theme independent) -------------------------------------------------------- */
+:root {
+  /* 120 Hz critically damped optical springs (no overshoot). */
+  --op-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --op-dur-fast: 140ms;
+  --op-dur-med: 220ms;
+  --op-dur-panel: 280ms;
+
+  /* Static film grain, 1.5% opacity. Rasterised as a tile; never animated. */
+  --op-grain-tile: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23g)' opacity='0.015'/%3E%3C/svg%3E");
+
+  /* Type */
+  --op-font-sans: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --op-font-mono: 'Cascadia Code', 'Cascadia Mono', ui-monospace, Consolas, monospace;
+  --op-numeric: tabular-nums;
+  --nirmal-base-font-size: 16px; /* overwritten at runtime by studio preferences */
+
+  /* Geometry */
+  --op-radius-sm: 4px;
+  --op-radius-md: 8px;
+  --op-radius-lg: 12px;
+  --op-radius-pill: 9999px;
+  --op-topbar-h: 48px;
+  --op-control-h: 32px;
+
+  /* Layout — stores overwrite these from requestAnimationFrame. */
+  --op-left-bin-w: 256px;
+  --op-right-deck-w: 344px;
+  --op-bottom-drawer-h: 240px;
+  --op-split-x: 50%;
+  --op-loupe-x: 50%;
+  --op-loupe-y: 50%;
+
+  /* Stacking */
+  --op-z-hud: 20;
+  --op-z-drawer: 60;
+  --op-z-modal: 90;
+
+  /* Timeline / review semantics */
+  --op-span-mosaic: #22d3ee;
+  --op-span-blur: #f59e0b;
+  --op-span-face: #f472b6;
+  --op-span-manual: #a78bfa;
+}
+
+/* ---- Dark darkroom (default) ----------------------------------------------------------- */
+:root,
+[data-optical-theme]:not([data-optical-theme='frosted-silica']) {
+  color-scheme: dark;
+
+  --op-bg-void: #090a0d;
+  --op-bg-matte: #07080a;
+  --op-glass-1: rgba(17, 20, 27, 0.78);
+  --op-glass-2: rgba(25, 29, 39, 0.86);
+  --op-glass-3: rgba(34, 40, 53, 0.95);
+  --op-well: rgba(0, 0, 0, 0.32);
+  --op-rim-specular: rgba(255, 255, 255, 0.09);
+  --op-border-subtle: rgba(148, 163, 184, 0.14);
+  --op-border-strong: rgba(148, 163, 184, 0.32);
+  --op-hover: rgba(255, 255, 255, 0.06);
+  --op-scrim: rgba(3, 4, 6, 0.66);
+  --op-hud-bg: rgba(12, 14, 19, 0.88);
+  --op-shadow-pop: 0 18px 48px rgba(0, 0, 0, 0.52);
+
+  --op-ink: #f1f4f9;
+  --op-ink-muted: #9aa6b8;
+  --op-ink-faint: #6b7688;
+  --op-on-accent: #05070a;
+  --op-success: #34d399;
+  --op-warning: #fbbf24;
+  --op-danger: #f87171;
+
+  /* Share of the raw accent used for accent-coloured text. */
+  --op-accent-ink-mix: 100%;
+}
+
+/* ---- Frosted Silica (daylight) --------------------------------------------------------- */
+[data-optical-theme='frosted-silica'],
+html:has(.op-studio-root[data-optical-theme='frosted-silica']),
+html[data-nirmal-theme='paper'] {
+  color-scheme: light;
+
+  --op-bg-void: #f3f5f8;
+  --op-bg-matte: #e7ecf2;
+  --op-glass-1: rgba(255, 255, 255, 0.72);
+  --op-glass-2: rgba(248, 250, 252, 0.86);
+  --op-glass-3: rgba(255, 255, 255, 0.97);
+  --op-well: rgba(15, 23, 42, 0.05);
+  --op-rim-specular: rgba(255, 255, 255, 0.72);
+  --op-border-subtle: rgba(15, 23, 42, 0.14);
+  --op-border-strong: rgba(15, 23, 42, 0.38);
+  --op-hover: rgba(15, 23, 42, 0.05);
+  --op-scrim: rgba(30, 41, 59, 0.34);
+  --op-hud-bg: rgba(248, 250, 252, 0.94);
+  --op-shadow-pop: 0 16px 40px rgba(15, 23, 42, 0.16);
+
+  --op-ink: #0b1220;
+  --op-ink-muted: #3d4a5c;
+  --op-ink-faint: #5b6779;
+  --op-success: #047857;
+  --op-warning: #92500a;
+  --op-danger: #b42318;
+
+  --op-accent-ink-mix: 52%;
+}
+
+/* ---- Workflow mode spectral accents ---------------------------------------------------- */
+:root,
+[data-workflow-mode='demosaic'] {
+  --op-accent: #22d3ee;
+  --op-accent-soft: rgba(34, 211, 238, 0.16);
+  --op-accent-glow: rgba(34, 211, 238, 0.38);
+}
+
+[data-workflow-mode='deblur'] {
+  --op-accent: #f59e0b;
+  --op-accent-soft: rgba(245, 158, 11, 0.16);
+  --op-accent-glow: rgba(245, 158, 11, 0.38);
+}
+
+[data-workflow-mode='upscale'] {
+  --op-accent: #a78bfa;
+  --op-accent-soft: rgba(167, 139, 250, 0.16);
+  --op-accent-glow: rgba(167, 139, 250, 0.38);
+}
+
+[data-workflow-mode='convert_subtitles'] {
+  --op-accent: #10b981;
+  --op-accent-soft: rgba(16, 185, 129, 0.16);
+  --op-accent-glow: rgba(16, 185, 129, 0.38);
+}
+
+/* Legacy high-contrast preference stays honoured. */
+html[data-nirmal-theme='high-contrast'] {
+  --op-bg-void: #000000;
+  --op-bg-matte: #000000;
+  --op-glass-1: #0b0d10;
+  --op-glass-2: #12151a;
+  --op-glass-3: #161a20;
+  --op-border-subtle: #8ca0b5;
+  --op-border-strong: #ffffff;
+  --op-ink: #ffffff;
+  --op-ink-muted: #d8e0e8;
+  --op-ink-faint: #c3ced9;
+}
+
+/* ---- Derived tokens + legacy bridge ----------------------------------------------------
+ * Re-declared wherever theme or mode changes so var() chains resolve at that element.
+ * --nrm-* / --pro-* keep components/upscale/upscale.css and not-yet-retired TSX styled.
+ */
+:root,
+[data-optical-theme],
+[data-workflow-mode],
+[data-nirmal-theme] {
+  --op-accent-ink: color-mix(in srgb, var(--op-accent) var(--op-accent-ink-mix), #0b1220);
+  --op-focus-ring: 0 0 0 2px var(--op-bg-void), 0 0 0 4px var(--op-accent-ink);
+
+  --nrm-bg-app: var(--op-bg-void);
+  --nrm-bg-panel: var(--op-glass-1);
+  --nrm-bg-raised: var(--op-glass-2);
+  --nrm-bg-matte: var(--op-bg-matte);
+  --nrm-text-primary: var(--op-ink);
+  --nrm-text-muted: var(--op-ink-muted);
+  --nrm-border: var(--op-border-subtle);
+  --nrm-border-strong: var(--op-border-strong);
+  --nrm-control-border: var(--op-border-strong);
+  --nrm-control-bg: var(--op-well);
+  --nrm-control-hover: var(--op-hover);
+  --nrm-accent: var(--op-accent-ink);
+  --nrm-accent-hover: var(--op-accent-ink);
+  --nrm-on-accent: var(--op-bg-void);
+  --nrm-success: var(--op-success);
+  --nrm-warning: var(--op-warning);
+  --nrm-danger: var(--op-danger);
+  --nrm-hud-bg: var(--op-hud-bg);
+  --nrm-shadow-popover: var(--op-shadow-pop);
+  --nrm-focus-ring: var(--op-focus-ring);
+  --nrm-viewer-text: #f2f4f6;
+  --nrm-font-sans: var(--op-font-sans);
+  --nrm-font-mono: var(--op-font-mono);
+  --nrm-font-scale: var(--nirmal-font-scale, 1);
+  --nrm-control-height: var(--op-control-h);
+  --nrm-control-height-compact: 28px;
+  --nrm-radius-xs: 2px;
+  --nrm-radius-sm: var(--op-radius-sm);
+  --nrm-radius-md: 6px;
+  --nrm-radius-lg: var(--op-radius-md);
+  --nrm-radius-pill: var(--op-radius-pill);
+  --nrm-space-1: 4px;
+  --nrm-space-2: 8px;
+  --nrm-space-3: 12px;
+  --nrm-space-4: 16px;
+  --nrm-space-6: 24px;
+
+  --pro-accent: var(--op-accent-ink);
+  --pro-border: var(--op-border-subtle);
+  --pro-border-strong: var(--op-border-strong);
+  --pro-hover: var(--op-hover);
+  --pro-popover-bg: var(--op-glass-3);
+  --pro-shadow-popover: var(--op-shadow-pop);
+  --pro-surface: var(--op-glass-1);
+  --pro-text: var(--op-ink);
+  --pro-text-muted: var(--op-ink-muted);
+}
+
+/* ---- Reduced motion: collapse every duration token ------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --op-dur-fast: 0.01ms;
+    --op-dur-med: 0.01ms;
+    --op-dur-panel: 0.01ms;
+  }
+}
+
+html[data-nirmal-motion='reduced'],
+html[data-nirmal-motion='off'],
+html[data-nirmal-lite='on'],
+html[data-nirmal-gpu-saver='active'] {
+  --op-dur-fast: 0.01ms;
+  --op-dur-med: 0.01ms;
+  --op-dur-panel: 0.01ms;
+}

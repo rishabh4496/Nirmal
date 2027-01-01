@@ -1,1 +1,197 @@
-/* Stage 3 base stub — owned exclusively by SA-02-CLAUDE1B */
+/* Optical Prism Darkroom — Model Hub slide-over, preferences modal, bottom dock drawers.
+ * backdrop-filter is only ever static; motion is transform/opacity. */
+
+@layer components {
+  /* ---- Model Hub slide-over ------------------------------------------------------------ */
+  .op-slide-drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: var(--op-z-drawer);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: min(560px, 100vw);
+    padding: 16px;
+    overflow: hidden auto;
+    overscroll-behavior: contain;
+    border-left: 1px solid var(--op-border-subtle);
+    background-color: var(--op-glass-3);
+    background-image: var(--op-grain-tile);
+    box-shadow:
+      inset 1px 0 0 var(--op-rim-specular),
+      var(--op-shadow-pop);
+    backdrop-filter: blur(18px);
+    color: var(--op-ink);
+    transform: translate3d(100%, 0, 0);
+    /* visibility flips after the slide-out so the closed drawer leaves the tab order. */
+    visibility: hidden;
+    transition:
+      transform var(--op-dur-panel) var(--op-ease-spring),
+      visibility 0s linear var(--op-dur-panel);
+  }
+
+  .op-slide-drawer:is([data-open='true'], [data-state='open']) {
+    transform: translate3d(0, 0, 0);
+    visibility: visible;
+    transition:
+      transform var(--op-dur-panel) var(--op-ease-spring),
+      visibility 0s;
+  }
+
+  .op-drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--op-z-drawer) - 1);
+    background: var(--op-scrim);
+    animation: op-fade-in var(--op-dur-med) var(--op-ease-spring);
+  }
+
+  /* ---- Preferences modal --------------------------------------------------------------- */
+  .op-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--op-z-modal);
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: var(--op-scrim);
+    backdrop-filter: blur(6px);
+    animation: op-fade-in var(--op-dur-med) var(--op-ease-spring);
+  }
+
+  .op-modal-card {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    width: min(640px, 100%);
+    max-height: 100%;
+    padding: 20px;
+    overflow: auto;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-lg);
+    background-color: var(--op-glass-3);
+    background-image: var(--op-grain-tile);
+    box-shadow:
+      inset 0 1px 0 var(--op-rim-specular),
+      var(--op-shadow-pop);
+    color: var(--op-ink);
+    animation: op-modal-in var(--op-dur-panel) var(--op-ease-spring);
+  }
+
+  /* ---- Bottom dock drawers ------------------------------------------------------------- */
+  .op-drawer:not(.op-slide-drawer),
+  .op-bottom-drawer {
+    display: flex;
+    flex-direction: column;
+    grid-area: drawer;
+    gap: 8px;
+    height: var(--op-bottom-drawer-h);
+    min-width: 0;
+    min-height: 0;
+    padding: 10px 12px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    border-top: 1px solid var(--op-border-subtle);
+    background-color: var(--op-glass-2);
+    background-image: var(--op-grain-tile);
+    box-shadow: inset 0 1px 0 var(--op-rim-specular);
+    animation: op-drawer-up var(--op-dur-panel) var(--op-ease-spring);
+  }
+
+  .op-overnight-drawer {
+    font-variant-numeric: var(--op-numeric);
+  }
+
+  .op-countdown {
+    font-family: var(--op-font-mono);
+    font-size: 1.5rem;
+    font-variant-numeric: var(--op-numeric);
+  }
+
+  .op-queue-row,
+  .op-problem-item {
+    display: grid;
+    flex: none;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 12px;
+    align-items: center;
+    padding: 8px 10px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-md);
+    background: var(--op-well);
+  }
+
+  .op-problem-item {
+    border-left: 3px solid var(--op-accent);
+  }
+
+  .op-problem-item[data-severity='warning'] {
+    border-left-color: var(--op-warning);
+  }
+
+  .op-problem-item[data-severity='error'] {
+    border-left-color: var(--op-danger);
+  }
+
+  .op-terminal-drawer {
+    gap: 0;
+    background-color: var(--op-bg-matte);
+    font-family: var(--op-font-mono);
+    font-size: 0.75rem;
+    font-variant-numeric: var(--op-numeric);
+    user-select: text;
+  }
+
+  .op-terminal-line {
+    flex: none;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 18px;
+  }
+
+  .op-terminal-line[data-level='warn'] {
+    color: var(--op-warning);
+  }
+
+  .op-terminal-line[data-level='error'] {
+    color: var(--op-danger);
+  }
+}
+
+@keyframes op-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes op-modal-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.975);
+  }
+}
+
+@keyframes op-drawer-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .op-drawer:not(.op-slide-drawer),
+  .op-bottom-drawer,
+  .op-drawer-backdrop,
+  .op-modal-backdrop,
+  .op-modal-card {
+    animation: none;
+  }
+
+  .op-slide-drawer,
+  .op-slide-drawer:is([data-open='true'], [data-state='open']) {
+    transition: none;
+  }
+}
