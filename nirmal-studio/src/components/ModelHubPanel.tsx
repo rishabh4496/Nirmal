@@ -201,6 +201,39 @@ function extractDownloadSnapshot(
   }
 }
 
+export const DIRECT_DOWNLOAD_WHISPER_IDS = new Set<string>([
+  'faster-whisper-tiny',
+  'faster-whisper-base',
+  'faster-whisper-small',
+  'faster-whisper-medium',
+  'faster-whisper-large-v3-turbo',
+])
+
+export const DIRECT_DOWNLOAD_SPECIALIST_IDS = new Set<string>([
+  'yunet-face-router',
+  'codeformer-face',
+  'gfpgan-v1.4',
+  'restormer-defocus',
+  'restormer-motion',
+  'arcface-w600k-r50',
+  'edgeface-base',
+  'hyperswap-1a-256',
+  'xseg-3',
+])
+
+export const UNPINNED_CANDIDATE_MODEL_IDS = new Set<string>([
+  'open-jasna-ltx',
+  'ltx-2.5-ic-loras',
+])
+
+export function defaultDownloadSupported(modelId: string, existing?: HubModelEntry): boolean {
+  if (UNPINNED_CANDIDATE_MODEL_IDS.has(modelId)) return false
+  if (DIRECT_DOWNLOAD_WHISPER_IDS.has(modelId) || DIRECT_DOWNLOAD_SPECIALIST_IDS.has(modelId)) {
+    return true
+  }
+  return existing?.download_supported ?? true
+}
+
 export function normalizeHubItem(
   incoming: RawHubModelItem,
   existing?: HubModelEntry,
@@ -265,7 +298,7 @@ export function normalizeHubItem(
     download_supported:
       typeof incoming.download_supported === 'boolean'
         ? incoming.download_supported
-        : (existing?.download_supported ?? true),
+        : defaultDownloadSupported(incoming.model_id, existing),
     download_state: download.state,
     download_percent: download.percent,
     download_bytes_done: download.bytesDone,
@@ -801,10 +834,10 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     verified: false,
     ready: false,
     requires_hf_token: false,
-    size_label: '~17.0 GB (Auto-import from Kukkiri)',
+    size_label: '~17.0 GB (1-Click or Optional Import)',
     vram_badge: '12 GB FP8',
     sha256_badge: 'SHA-256 43e7d04b…bfb09',
-    local_path: 'F:\\kukkiri\\models\\ltx-v1.2',
+    local_path: null,
     download_supported: true,
     download_state: 'idle',
     download_percent: 0,
@@ -824,7 +857,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     size_label: '141 MB + FP16 ONNX/TRT',
     vram_badge: '6 GB Safe',
     sha256_badge: 'SHA-256 43a37ca6…1327',
-    local_path: 'F:\\kukkiri\\models\\ltx-v1.2\\detector.safetensors',
+    local_path: null,
     download_supported: true,
     download_state: 'idle',
     download_percent: 0,
@@ -923,12 +956,12 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     requires_hf_token: false,
     size_label: '~15.7 GB',
     vram_badge: '12 GB FP8',
-    sha256_badge: 'Repo fe7b38bc (Pin on fetch)',
+    sha256_badge: 'Unpinned (Download unavailable)',
     local_path: null,
-    download_supported: true,
+    download_supported: false,
     download_state: 'idle',
     download_percent: 0,
-    description: 'Alternate all-region generative LTX model with 121-frame / 17-frame temporal overlap for long continuous scenes.',
+    description: 'Alternate all-region generative LTX candidate (121-frame / 17-frame overlap). Exact checkpoint SHA-256 is not pinned yet, so in-app download is disabled.',
   },
   {
     model_id: 'seedvr2-3b',
@@ -985,12 +1018,12 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     requires_hf_token: true,
     size_label: 'Quantized FP8/INT8 IC-LoRAs',
     vram_badge: '12 GB FP8',
-    sha256_badge: 'Auth SHA-256 on fetch',
+    sha256_badge: 'Unpinned (Auth pin pending)',
     local_path: null,
-    download_supported: true,
+    download_supported: false,
     download_state: 'idle',
     download_percent: 0,
-    description: 'Deblur, Restore, Decompression, and Refine-Details IC-LoRAs with stage-1 reference anchoring (requires HF_TOKEN).',
+    description: 'Gated Lightricks IC-LoRA candidate weights (Deblur, Restore, Decompression, Refine-Details). Exact SHA-256 pin is pending authenticated verification, so in-app download is disabled.',
   },
   {
     model_id: 'kiyo-v4',
@@ -1006,7 +1039,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     size_label: '39 MB',
     vram_badge: '6 GB Safe',
     sha256_badge: 'SHA-256 c7480977…f766',
-    local_path: 'F:\\kukkiri\\models\\ltx-v1.2\\restorer.safetensors',
+    local_path: null,
     download_supported: true,
     download_state: 'idle',
     download_percent: 0,
@@ -1880,7 +1913,7 @@ export function ModelHubPanel({
   const [models, setModels] = useState<HubModelEntry[]>(initialModels ?? BUILTIN_MODEL_CATALOG)
   const [expandedCategories, setExpandedCategories] = useState<Record<string, boolean>>({})
   const [expandedFamilies, setExpandedFamilies] = useState<Record<string, boolean>>({})
-  const [kukkiriRoot, setKukkiriRoot] = useState('F:\\kukkiri\\models')
+  const [kukkiriRoot, setKukkiriRoot] = useState('')
   const [hfTokenInput, setHfTokenInput] = useState('')
   const [hfTokenSaved, setHfTokenSaved] = useState(false)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
@@ -2163,7 +2196,7 @@ export function ModelHubPanel({
     async (modelId: string) => {
       if (!coreConnected || !coreBaseUrl || !authHeaders) {
         setStatusMessage(
-          `Core runtime is not connected in browser preview. Launch Nirmal Studio desktop or run scripts/bootstrap_cuda_env.ps1 -DownloadModels to fetch ${modelId}.`,
+          `Core runtime is not connected. Open Standalone Runtime Setup inside Nirmal Studio desktop to 1-click install the managed runtime and download ${modelId} directly in-app (no external scripts required).`,
         )
         return
       }
@@ -2274,16 +2307,21 @@ export function ModelHubPanel({
   )
 
   const handleImportKukkiri = useCallback(async () => {
-    if (!coreConnected || !coreBaseUrl || !authHeaders) {
-      setStatusMessage(`Read-only Kukkiri root configured: ${kukkiriRoot}. Connect to Nirmal Core to run live SHA-256 adoption.`)
+    const trimmedRoot = kukkiriRoot.trim()
+    if (!trimmedRoot) {
+      setStatusMessage('Enter the path to an existing weights folder to import it read-only.')
       return
     }
-    setStatusMessage(`Scanning ${kukkiriRoot} read-only and verifying SHA-256 pins…`)
+    if (!coreConnected || !coreBaseUrl || !authHeaders) {
+      setStatusMessage(`Optional weights folder staged: ${trimmedRoot}. Connect to Nirmal Core to run live SHA-256 adoption.`)
+      return
+    }
+    setStatusMessage(`Scanning ${trimmedRoot} read-only and verifying SHA-256 pins…`)
     try {
       const res = await fetch(`${coreBaseUrl}/api/v1/models/import-kukkiri`, {
         method: 'POST',
         headers: authHeaders,
-        body: JSON.stringify({ root_path: kukkiriRoot }),
+        body: JSON.stringify({ root_path: trimmedRoot }),
       })
       const data = (await res.json().catch(() => ({}))) as {
         matched_count?: number
@@ -2307,7 +2345,7 @@ export function ModelHubPanel({
               : ''
           : ''
         setStatusMessage(
-          `Adopted Kukkiri weights read-only from ${kukkiriRoot} (${matchedPins} SHA-256 pin(s) verified).${readyNote}`,
+          `Adopted weights read-only from ${trimmedRoot} (${matchedPins} SHA-256 pin(s) verified).${readyNote}`,
         )
         await refreshHub()
       }
@@ -2616,13 +2654,13 @@ export function ModelHubPanel({
     <div className="m3-hub-scope nle-model-hub">
       <style>{M3_HUB_CSS}</style>
 
-      {/* Top Action Bar: Import Kukkiri + Optional HF Token */}
+      {/* Top Action Bar: Optional Existing Weights Import + Optional HF Token */}
       <div className="nle-hub-top-grid">
         <FxSurface3D accent="emerald" intensity="subtle" className="nle-hub-utility-card">
-          <p className="nle-eyebrow">Zero-Redownload Weight Adoption</p>
-          <h4>1-Click Import from Kukkiri (F:\kukkiri\models)</h4>
+          <p className="nle-eyebrow">Optional Legacy Migration</p>
+          <h4>Import Existing Weights Folder (Optional)</h4>
           <p className="nle-muted-text">
-            Reads existing Kiyo LTX v1.2, RF-DETR v2, and BasicVSR++ weights read-only without copying 17+ GB.
+            Optional utility for existing local weights. Reads a folder read-only without copying 17+ GB — new installs can download verified models directly in-app.
           </p>
           <div className="nle-inline-form">
             <input
@@ -2630,6 +2668,7 @@ export function ModelHubPanel({
               className="m3-hub-input"
               value={kukkiriRoot}
               onChange={(e) => setKukkiriRoot(e.target.value)}
+              placeholder={String.raw`Optional path (e.g. F:\kukkiri\models)`}
               aria-label="Kukkiri weights folder"
             />
             <button type="button" className="m3-hub-btn m3-hub-btn-primary" onClick={handleImportKukkiri}>

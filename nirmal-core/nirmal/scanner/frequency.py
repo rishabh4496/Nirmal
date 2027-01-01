@@ -27,6 +27,15 @@ class FrequencyCollapseEvidence:
 
 
 def _gray(image: Any):
+    if getattr(getattr(image, "device", None), "type", None) == "cuda":
+        import torch
+
+        if image.ndim == 2:
+            return image.to(dtype=torch.float32)
+        if image.ndim != 3 or image.shape[2] < 3:
+            raise ValueError("frequency analysis requires a grayscale or RGB image")
+        rgb = image[..., :3].to(dtype=torch.float32)
+        return rgb[..., 0] * 0.2126 + rgb[..., 1] * 0.7152 + rgb[..., 2] * 0.0722
     import numpy as np
 
     pixels = np.asarray(image)
@@ -38,7 +47,37 @@ def _gray(image: Any):
     return rgb[..., 0] * 0.2126 + rgb[..., 1] * 0.7152 + rgb[..., 2] * 0.0722
 
 
-def _energy(patch: Any) -> tuple[float, float]:
+def _energy(patch: Any) -> tuple[Any, Any]:
+    if getattr(getattr(patch, "device", None), "type", None) == "cuda":
+        import torch
+
+        if patch.ndim != 2 or min(patch.shape) < 16:
+            return 0.0, 0.0
+        patch = patch.to(dtype=torch.float32)
+        center = patch[1:-1, 1:-1]
+        laplacian = (
+            patch[:-2, 1:-1]
+            + patch[2:, 1:-1]
+            + patch[1:-1, :-2]
+            + patch[1:-1, 2:]
+            - 4.0 * center
+        )
+        laplacian_variance = laplacian.to(dtype=torch.float64).var(unbiased=False)
+
+        centered = patch - patch.mean(dtype=torch.float64).to(dtype=patch.dtype)
+        spectrum = torch.fft.rfft2(centered, norm="ortho")
+        power = spectrum.abs().to(dtype=torch.float64).square()
+        fy = torch.fft.fftfreq(patch.shape[0], device=patch.device)[:, None]
+        fx = torch.fft.rfftfreq(patch.shape[1], device=patch.device)[None, :]
+        radius = torch.sqrt(fy.square() + fx.square())
+        total_energy = power[radius >= 0.04].sum()
+        high_energy = power[radius >= 0.22].sum()
+        fraction = torch.where(
+            total_energy > 1e-12,
+            high_energy / total_energy.clamp_min(1e-12),
+            torch.zeros_like(total_energy),
+        )
+        return laplacian_variance, fraction
     import numpy as np
 
     if patch.ndim != 2 or min(patch.shape) < 16:
@@ -84,7 +123,7 @@ def assess_prior_demosaic(
         raise ValueError("sensitivity must be normal or high")
     import numpy as np
 
-    gray = _gray(np.asarray(image))
+    gray = _gray(image if getattr(getattr(image, "device", None), "type", None) == "cuda" else np.asarray(image))
     height, width = gray.shape
     try:
         bounded = box.clamped(width, height)
@@ -109,6 +148,32 @@ def assess_prior_demosaic(
         return None
 
     candidate_laplacian, candidate_high = _energy(gray[y0:y1, x0:x1])
+    if getattr(getattr(gray, "device", None), "type", None) == "cuda":
+        import torch
+
+        metrics = torch.stack([torch.stack((lap, high)) for lap, high in ring_metrics])
+        surrounding_values = torch.median(metrics, dim=0).values
+        surrounding_laplacian_t, surrounding_high_t = surrounding_values.unbind()
+        lap_limit, high_limit = (0.55, 0.65) if sensitivity == "high" else (0.35, 0.45)
+        laplacian_ratio_t = candidate_laplacian / surrounding_laplacian_t
+        high_ratio_t = candidate_high / surrounding_high_t
+        scalars = torch.stack((surrounding_laplacian_t, surrounding_high_t, laplacian_ratio_t, high_ratio_t))
+        surrounding_laplacian, surrounding_high, laplacian_ratio, high_ratio = (
+            float(value) for value in scalars.detach().cpu().tolist()
+        )
+        if surrounding_laplacian < 8.0 or surrounding_high < 0.08:
+            return None
+        if laplacian_ratio >= lap_limit or high_ratio >= high_limit:
+            return None
+        confidence = max(0.0, min(1.0, 1.0 - max(laplacian_ratio / lap_limit, high_ratio / high_limit)))
+        return FrequencyCollapseEvidence(
+            laplacian_ratio=laplacian_ratio,
+            high_frequency_ratio=high_ratio,
+            surrounding_laplacian_variance=surrounding_laplacian,
+            surrounding_high_frequency_energy=surrounding_high,
+            confidence=confidence,
+        )
+
     surrounding_laplacian = float(np.median([item[0] for item in ring_metrics]))
     surrounding_high = float(np.median([item[1] for item in ring_metrics]))
     if surrounding_laplacian < 8.0 or surrounding_high < 0.08:

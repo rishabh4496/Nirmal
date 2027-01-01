@@ -95,6 +95,7 @@ def test_configured_python_probes_are_top_level_and_exclude_rtx_video_sdk() -> N
 def test_unavailable_backends_when_specs_missing(monkeypatch: pytest.MonkeyPatch, system_name: str) -> None:
     _stub_host_probes(monkeypatch, system_name)
     monkeypatch.setattr(capabilities.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(capabilities, "resolve_media_tool", lambda _name: None)
     probed: list[str] = []
 
     def fake_find_spec(name: str):

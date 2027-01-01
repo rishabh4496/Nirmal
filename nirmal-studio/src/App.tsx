@@ -80,6 +80,8 @@ import {
 } from './components/RestorationSpecialistsPanel'
 import { RuntimeSetupCard } from './components/RuntimeSetupCard'
 import { IconBolt, IconMoon, IconSun, IconUpload } from './components/StudioIcons'
+import { IconTerminal, LiveTerminalLog } from './components/LiveTerminalLog'
+import { useLiveTerminalLogs, type LogStreamConnection } from './lib/logClient'
 import { TopBarGpuPill } from './components/TopBarGpuPill'
 import { TopBarModelPopover } from './components/TopBarModelPopover'
 import { applyProfileToDraft, type StudioProfile } from './lib/studioProfiles'
@@ -91,6 +93,7 @@ import {
   extractBaseName,
 } from './components/MediaDropzone'
 import {
+  StudioPreferencesPanel,
   applyStudioPreferencesToRoot,
   loadStudioPreferences,
   readOsPrefersReducedMotion,
@@ -100,6 +103,19 @@ import {
   type StudioPreferences,
   type StudioTheme,
 } from './components/StudioPreferencesPanel'
+import { UpdateNotificationBanner } from './components/UpdateNotificationBanner'
+import {
+  checkForUpdates,
+  getUpdateState,
+  listenUpdateProgress,
+  loadCustomManifestUrl,
+  saveCustomManifestUrl,
+  setAutoUpdateCheck,
+  shouldShowUpdateNotification,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+  type UpdateState,
+} from './lib/updaterClient'
 
 const PipelineVisualizer3D = lazy(() => import('./components/PipelineVisualizer3D'))
 const LoraModulesPanel = lazy(() => import('./components/LoraModulesPanel').then((module) => ({ default: module.LoraModulesPanel })))
@@ -322,6 +338,59 @@ export default function App({
   const [effectiveMotion, setEffectiveMotion] = useState<EffectiveMotion>(() =>
     resolveEffectiveMotion(loadStudioPreferences().animation, readOsPrefersReducedMotion()),
   )
+  const [terminalOpen, setTerminalOpen] = useState(false)
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null)
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null)
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null)
+  const [checkingForUpdates, setCheckingForUpdates] = useState(false)
+  const [customManifestUrl, setCustomManifestUrl] = useState<string>(() => loadCustomManifestUrl())
+  const customManifestUrlRef = useRef(customManifestUrl)
+  customManifestUrlRef.current = customManifestUrl
+  const lastUiLogSigRef = useRef<string | null>(null)
+  const lastAutoOpenedSyntaxIdRef = useRef<string | null>(null)
+  const userCollapsedDuringRunRef = useRef(false)
+  const prevProcessingActiveRef = useRef(false)
+
+  const logStreamConnection = useMemo<LogStreamConnection | null>(() => (
+    connection.connected && connection.port !== null && connection.sessionToken
+      ? {
+          baseUrl: `http://127.0.0.1:${connection.port}`,
+          token: connection.sessionToken,
+        }
+      : null
+  ), [connection.connected, connection.port, connection.sessionToken])
+
+  const liveLogs = useLiveTerminalLogs(logStreamConnection)
+  const { pushUiLog } = liveLogs
+
+  const pushDedupedUiLog = useCallback((
+    level: 'debug' | 'info' | 'warn' | 'error',
+    source: string,
+    message: string,
+    extra?: { stage?: string | null; jobId?: string | null; code?: string | null },
+  ) => {
+    const trimmed = message.trim()
+    if (!trimmed) return
+    const sig = `${level}|${source}|${extra?.stage ?? ''}|${extra?.code ?? ''}|${trimmed}`
+    if (lastUiLogSigRef.current === sig) return
+    lastUiLogSigRef.current = sig
+    pushUiLog({
+      level,
+      source,
+      message: trimmed,
+      stage: extra?.stage ?? null,
+      jobId: extra?.jobId ?? null,
+      code: extra?.code ?? null,
+    })
+  }, [pushUiLog])
+
+  useEffect(() => {
+    if (liveLogs.syntaxErrorCount === 0 || !liveLogs.latestCriticalEntry?.isSyntaxError) return
+    const id = liveLogs.latestCriticalEntry.id
+    if (lastAutoOpenedSyntaxIdRef.current === id) return
+    lastAutoOpenedSyntaxIdRef.current = id
+    setTerminalOpen(true)
+  }, [liveLogs.latestCriticalEntry, liveLogs.syntaxErrorCount])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -489,8 +558,143 @@ export default function App({
   const capabilitiesProbe: CapabilitiesProbe = apiV2Client === null
     ? { state: 'failed', message: 'API v2 is not connected, so host media capabilities were not requested.' }
     : currentProbe?.capabilities ?? { state: 'pending' }
-  const apiV2Readiness = buildApiV2Readiness(healthProbe, modelsProbe, upscaleSettings, upscaleMode, subtitleWorkflow, capabilitiesProbe)
+  const apiV2Readiness = buildApiV2Readiness(
+    healthProbe,
+    modelsProbe,
+    upscaleSettings,
+    upscaleMode,
+    subtitleWorkflow,
+    capabilitiesProbe,
+    restorationSettings,
+  )
+  const liveProcessingWorkersReady = healthProbe.kind === 'valid'
+    ? healthProbe.processingWorkersReady
+    : status.processingWorkersReady
   const upscalePreflightChecks = apiV2Readiness.checks
+
+  useEffect(() => {
+    if (!isTauri()) return
+    let active = true
+    let unlistenProgress: (() => void) | null = null
+
+    void listenUpdateProgress((event) => {
+      if (active) setUpdateProgress(event)
+    }).then((unlisten) => {
+      if (!active) {
+        unlisten()
+      } else {
+        unlistenProgress = unlisten
+      }
+    }).catch(() => {})
+
+    void getUpdateState().then((loadedState) => {
+      if (!active) return
+      setUpdateState(loadedState)
+      if (!customManifestUrlRef.current && loadedState.feed_url) {
+        setCustomManifestUrl(loadedState.feed_url)
+        saveCustomManifestUrl(loadedState.feed_url)
+      }
+      if (!loadedState.auto_check_enabled) return
+      setCheckingForUpdates(true)
+      const feedUrl = customManifestUrlRef.current || loadedState.feed_url || undefined
+      void checkForUpdates({ manual: false, manifestUrl: feedUrl })
+        .then((result) => {
+          if (!active) return
+          setUpdateCheckResult(result)
+          return getUpdateState().then((refreshed) => {
+            if (active) setUpdateState(refreshed)
+          })
+        })
+        .finally(() => {
+          if (active) setCheckingForUpdates(false)
+        })
+    })
+
+    return () => {
+      active = false
+      unlistenProgress?.()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onExternalCheck = (event: Event) => {
+      const detail = (event as CustomEvent<{ result?: UpdateCheckResult; state?: UpdateState }>).detail
+      if (detail?.result) setUpdateCheckResult(detail.result)
+      if (detail?.state) setUpdateState(detail.state)
+    }
+    const onExternalState = (event: Event) => {
+      const detail = (event as CustomEvent<{ state?: UpdateState }>).detail
+      if (detail?.state) setUpdateState(detail.state)
+    }
+    const onExternalFeed = (event: Event) => {
+      const detail = (event as CustomEvent<{ manifestUrl?: string }>).detail
+      if (typeof detail?.manifestUrl === 'string') setCustomManifestUrl(detail.manifestUrl)
+    }
+    window.addEventListener('nirmal:updater-check-result', onExternalCheck)
+    window.addEventListener('nirmal:updater-state-changed', onExternalState)
+    window.addEventListener('nirmal:updater-feed-changed', onExternalFeed)
+    return () => {
+      window.removeEventListener('nirmal:updater-check-result', onExternalCheck)
+      window.removeEventListener('nirmal:updater-state-changed', onExternalState)
+      window.removeEventListener('nirmal:updater-feed-changed', onExternalFeed)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+    window.dispatchEvent(
+      new CustomEvent('nirmal:updater-sync', {
+        detail: {
+          appVersion: status.appVersion,
+          updateState,
+          updateCheckResult,
+          checkingForUpdates,
+          customManifestUrl,
+        },
+      }),
+    )
+  }, [checkingForUpdates, customManifestUrl, status.appVersion, updateCheckResult, updateState])
+
+  const handleManualUpdateCheck = useCallback(async (manifestOverride?: string) => {
+    setCheckingForUpdates(true)
+    const feedUrl = manifestOverride !== undefined
+      ? manifestOverride
+      : (customManifestUrlRef.current || undefined)
+    try {
+      const result = await checkForUpdates({ manual: true, manifestUrl: feedUrl })
+      setUpdateCheckResult(result)
+      const nextState = await getUpdateState()
+      setUpdateState(nextState)
+    } finally {
+      setCheckingForUpdates(false)
+    }
+  }, [])
+
+  const handleToggleAutoUpdateCheck = useCallback(async (enabled: boolean) => {
+    const nextState = await setAutoUpdateCheck(enabled)
+    setUpdateState(nextState)
+  }, [])
+
+  const handleCustomManifestUrlChange = useCallback((url: string) => {
+    setCustomManifestUrl(url)
+    saveCustomManifestUrl(url)
+  }, [])
+
+  const handleUpdateSnoozed = useCallback((nextState: UpdateState) => {
+    setUpdateState(nextState)
+    setUpdateCheckResult((current) => (
+      current
+        ? {
+            ...current,
+            should_notify: false,
+            snoozed_until: nextState.snoozed_until,
+          }
+        : current
+    ))
+  }, [])
+
+  const hasAvailableUpdate = shouldShowUpdateNotification(updateCheckResult, updateState)
 
   useEffect(() => {
     let active = true
@@ -499,6 +703,10 @@ export default function App({
       setStatus(loadedStatus)
       setConnection(loadedConnection)
       setMessage(loadedConnection.connected ? 'Core connected. Ready to start a scan.' : loadedConnection.statusMessage)
+      if (isTauri() && !loadedConnection.connected) {
+        pushDedupedUiLog('error', 'system', loadedConnection.statusMessage || 'Core failed to start.', { stage: 'startup' })
+        setTerminalOpen(true)
+      }
     })
     return () => {
       active = false
@@ -1070,6 +1278,47 @@ export default function App({
   const queueBadgeCount = batches.length > 0 ? batches.length : draftSources.length
   const processingActive = jobStatus === 'running' || hasActiveBatches
   const gpuSaverActive = processingActive
+
+  useEffect(() => {
+    const wasActive = prevProcessingActiveRef.current
+    prevProcessingActiveRef.current = processingActive
+    if (!wasActive && processingActive) {
+      userCollapsedDuringRunRef.current = false
+      setTerminalOpen(true)
+    } else if (wasActive && !processingActive) {
+      userCollapsedDuringRunRef.current = false
+    }
+  }, [processingActive])
+
+  useEffect(() => {
+    if (jobStatus !== 'failed') return
+    pushDedupedUiLog('error', 'jobs', message || 'Scan job failed.', { stage: 'scan', jobId: activeJobId })
+    setTerminalOpen(true)
+  }, [activeJobId, jobStatus, message, pushDedupedUiLog])
+
+  useEffect(() => {
+    if (streamStatus.state !== 'failed') return
+    pushDedupedUiLog('error', 'core', streamStatus.message || 'API v2 event stream failed.', { stage: 'stream' })
+    setTerminalOpen(true)
+  }, [pushDedupedUiLog, streamStatus.message, streamStatus.state])
+
+  useEffect(() => {
+    if (!upscaleActionError) return
+    pushDedupedUiLog('error', 'jobs', upscaleActionError.message, {
+      stage: 'upscale',
+      code: upscaleActionError.code,
+    })
+    setTerminalOpen(true)
+  }, [pushDedupedUiLog, upscaleActionError])
+
+  useEffect(() => {
+    if (!upscaleSubmitError) return
+    pushDedupedUiLog('error', 'jobs', upscaleSubmitError.message, {
+      stage: 'submit',
+      code: upscaleSubmitError.code,
+    })
+    setTerminalOpen(true)
+  }, [pushDedupedUiLog, upscaleSubmitError])
   const suspendWebgl = liteMode || gpuSaverActive || effectiveMotion !== 'full'
   const animateTabs = !liteMode && !gpuSaverActive && effectiveMotion === 'full'
   const isLightTheme = theme === 'paper'
@@ -1185,6 +1434,7 @@ export default function App({
                     const isSelected = activeTab === tab.id
                     const showLiveDot = tab.id === 'scan' && jobStatus === 'running'
                     const showQueueBadge = tab.id === 'queue' && queueBadgeCount > 0
+                    const showUpdateDot = tab.id === 'system' && hasAvailableUpdate
                     return (
                       <button
                         key={tab.id}
@@ -1219,6 +1469,7 @@ export default function App({
                             <StudioTabIcon id={tab.id} />
                           </span>
                           {showLiveDot && <span className="studio-tab-dot" aria-label="Scan running" />}
+                          {showUpdateDot && <span className="studio-tab-update-dot" aria-label="Software update available" />}
                           {showQueueBadge && (
                             <span
                               className="studio-tab-badge"
@@ -1247,6 +1498,14 @@ export default function App({
 
             {/* Fluid Main Canvas */}
             <div className="m3-main-canvas">
+              <UpdateNotificationBanner
+                checkResult={updateCheckResult}
+                updateState={updateState}
+                manifestUrl={customManifestUrl || undefined}
+                progress={updateProgress}
+                onSnoozed={handleUpdateSnoozed}
+              />
+
               <header className="topbar nle-command-bar m3-top-app-bar">
                 <div className="nle-brand-cluster">
                   <a
@@ -1291,6 +1550,32 @@ export default function App({
                     onOpenSystem={() => setActiveTab('system')}
                     onVramUnloaded={() => setMessage('GPU preview VRAM cache released.')}
                   />
+
+                  <button
+                    type="button"
+                    className={`nrm-terminal-toggle${terminalOpen ? ' nrm-terminal-toggle-open' : ''}${liveLogs.errorCount > 0 ? ' nrm-terminal-toggle-has-errors' : ''}`}
+                    aria-pressed={terminalOpen}
+                    aria-label={`Live Terminal${liveLogs.errorCount > 0 ? ` (${liveLogs.errorCount} errors)` : ''}`}
+                    title={terminalOpen ? 'Collapse Live Terminal dock' : 'Open Live Terminal dock'}
+                    onClick={() => {
+                      setTerminalOpen((prev) => {
+                        const next = !prev
+                        if (!next && processingActive) {
+                          userCollapsedDuringRunRef.current = true
+                        }
+                        return next
+                      })
+                    }}
+                  >
+                    <IconTerminal size={15} />
+                    <span>Terminal</span>
+                    {processingActive && <span className="nrm-terminal-live-dot" aria-hidden="true" />}
+                    {liveLogs.errorCount > 0 && (
+                      <span className="nrm-terminal-error-pill" aria-hidden="true">
+                        {liveLogs.errorCount}
+                      </span>
+                    )}
+                  </button>
 
                   <TopBarModelPopover
                     connection={connection}
@@ -1423,7 +1708,7 @@ export default function App({
                               jobStatus={jobStatus}
                               batches={batches}
                               coreConnected={connection.connected}
-                              processingWorkersReady={status.processingWorkersReady}
+                              processingWorkersReady={liveProcessingWorkersReady}
                               capabilities={capabilitiesProbe}
                               suspendWebgl={suspendWebgl}
                             />
@@ -1929,16 +2214,45 @@ export default function App({
                           </div>
                           <div className="status-row">
                             <dt>Full processing workers</dt>
-                            <dd><StatusValue ready={status.processingWorkersReady}>{status.processingWorkersReady ? 'Ready' : 'Later pipeline stages unavailable'}</StatusValue></dd>
+                            <dd><StatusValue ready={liveProcessingWorkersReady}>{liveProcessingWorkersReady ? 'Ready' : 'Later pipeline stages unavailable'}</StatusValue></dd>
                           </div>
                         </dl>
 
                         <p className="status-message">{status.statusMessage}</p>
                       </section>
+
+                      <StudioPreferencesPanel
+                        variant="embedded"
+                        appVersion={status.appVersion}
+                        updateState={updateState}
+                        updateCheckResult={updateCheckResult}
+                        checkingForUpdates={checkingForUpdates}
+                        customManifestUrl={customManifestUrl}
+                        onToggleAutoUpdateCheck={handleToggleAutoUpdateCheck}
+                        onCheckForUpdatesNow={handleManualUpdateCheck}
+                        onCustomManifestUrlChange={handleCustomManifestUrlChange}
+                      />
                     </motion.div>
                   )}
                 </AnimatePresence>
               </div>
+
+              <LiveTerminalLog
+                entries={liveLogs.entries}
+                connectionState={liveLogs.connectionState}
+                errorCount={liveLogs.errorCount}
+                syntaxErrorCount={liveLogs.syntaxErrorCount}
+                latestCriticalEntry={liveLogs.latestCriticalEntry}
+                isOpen={terminalOpen}
+                onClose={() => {
+                  if (processingActive) {
+                    userCollapsedDuringRunRef.current = true
+                  }
+                  setTerminalOpen(false)
+                }}
+                onClear={liveLogs.clearAllLogs}
+                processingActive={processingActive}
+              />
 
               <footer className="stage-note">
                 <span className="note-marker" aria-hidden="true">01</span>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import re
 import shutil
@@ -12,6 +13,10 @@ from pathlib import Path, PureWindowsPath
 
 from .errors import PrerequisiteUnavailableError, ValidationFailure
 from .models import JobCreateRequest
+
+logger = logging.getLogger(__name__)
+
+TEMP_ROOT_ENV = "NIRMAL_TEMP_ROOT"
 
 
 def _local_absolute(value: str) -> bool:
@@ -80,9 +85,31 @@ def validate_job_paths(request: JobCreateRequest) -> None:
         _readable_file(value, f"settings.lora_paths.{index}")
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _local_appdata_temp_root() -> str:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return str(Path(base) / "Nirmal" / "temp")
+
+
 def resolve_temp_root() -> str:
-    """Choose a writable fixed local volume outside the Windows system drive."""
-    if os.name != "nt":
+    """Choose a writable local temporary directory.
+
+    An absolute ``NIRMAL_TEMP_ROOT`` is honored first. On Windows, the fixed
+    non-system volume with the most free space is used (``<drive>\\NirmalTemp``).
+    A Windows machine with no such volume (C:-only) falls back to
+    ``%LOCALAPPDATA%\\Nirmal\\temp`` with a warning. Other hosts use
+    ``<tempdir>/nirmal-temp``.
+    """
+    override = os.environ.get(TEMP_ROOT_ENV, "").strip()
+    if override:
+        if _local_absolute(override):
+            return str(Path(override))
+        logger.warning("Ignoring %s: the value must be an absolute local path.", TEMP_ROOT_ENV)
+
+    if not _is_windows():
         return str(Path(tempfile.gettempdir()).resolve() / "nirmal-temp")
 
     system_drive = PureWindowsPath(os.environ.get("SystemDrive", Path.home().drive)).drive.upper()
@@ -113,9 +140,13 @@ def resolve_temp_root() -> str:
         if free_bytes > 0:
             candidates.append((free_bytes, root))
     if not candidates:
-        raise PrerequisiteUnavailableError(
-            "No non-system fixed local volume is available for temporary files",
-            details={"field": "settings.temp_root"},
+        fallback = _local_appdata_temp_root()
+        logger.warning(
+            "No non-system fixed local volume is available for temporary files; using %s. "
+            "Set %s to choose another location.",
+            fallback,
+            TEMP_ROOT_ENV,
         )
+        return fallback
     _, root = max(candidates)
     return str(Path(root) / "NirmalTemp")

@@ -15,6 +15,7 @@ from pathlib import Path
 
 from uvicorn import Config
 from uvicorn.server import Server
+from nirmal.core.log_buffer import LogRingBuffer, format_exception_detail, install_process_logging
 
 _URLSAFE_TOKEN = re.compile(r"^[A-Za-z0-9_-]{43,}$")
 _HEX_TOKEN = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -104,7 +105,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     from .app import create_app
 
-    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s", force=True)
+    log_buffer = LogRingBuffer()
+    install_process_logging(log_buffer, secrets=(token,))
+    logging.getLogger().setLevel(logging.INFO)
     listener: socket.socket | None = None
     try:
         data_dir = _data_directory(args.data_dir)
@@ -143,8 +146,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         code = exc.code if isinstance(exc.code, int) else 1
         return code if code != 0 else 1
     except BaseException as exc:  # noqa: BLE001 — startup errors are sanitized at the process boundary.
-        # Do not include exception text because path or environment details may be sensitive.
-        print(f"Nirmal server startup failed ({type(exc).__name__}).", file=sys.stderr)
+        detail = format_exception_detail(exc)
+        logging.getLogger(__name__).critical("Nirmal server startup failed.", exc_info=exc, extra={"source": "startup"})
+        sys.__stderr__.write("Nirmal server startup failed.\n")
+        sys.__stderr__.write(detail["traceback"])
+        if detail["syntax_error"] is not None:
+            sys.__stderr__.write("Syntax error details: " + json.dumps(detail["syntax_error"], ensure_ascii=False) + "\n")
+        sys.__stderr__.flush()
         return 1
     finally:
         if listener is not None:

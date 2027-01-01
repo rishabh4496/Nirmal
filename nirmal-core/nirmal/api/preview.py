@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import gc
 import importlib
@@ -42,6 +43,36 @@ class _PreviewBody(BaseModel):
 
 class _ProbeBody(_PreviewBody):
     pass
+
+
+class _ArtifactPathBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    path: str | None = Field(default=None, min_length=1, max_length=32768)
+    source_path: str | None = Field(default=None, min_length=1, max_length=32768)
+
+    @model_validator(mode="after")
+    def one_consistent_path(self) -> _ArtifactPathBody:
+        if self.path is None and self.source_path is None:
+            raise ValueError("Provide path or source_path.")
+        if self.path is not None and self.source_path is not None and self.path != self.source_path:
+            raise ValueError("path and source_path must identify the same file when both are provided.")
+        return self
+
+    @property
+    def resolved_path(self) -> str:
+        return self.path if self.path is not None else str(self.source_path)
+
+
+class _ArtifactSampleBody(_ArtifactPathBody):
+    num_samples: int = 12
+    seed: int = 42
+
+
+class _IdentifyArtifactBody(_ArtifactPathBody):
+    frame_index: int = Field(ge=0)
+    x_norm: float = Field(ge=0.0, le=1.0)
+    y_norm: float = Field(ge=0.0, le=1.0)
 
 
 class _FrameBody(_PreviewBody):
@@ -735,6 +766,61 @@ def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRout
             return _media_metadata(path)
         except _PreviewFault as exc:
             return _fault_response(exc)
+
+    @router.post("/sample-artifacts")
+    async def sample_artifacts(body: _ArtifactSampleBody) -> Any:
+        try:
+            path = _local_video_path(body.resolved_path)
+            from nirmal.scanner.artifact_sampler import sample_video_artifacts
+
+            return await asyncio.to_thread(
+                sample_video_artifacts,
+                path,
+                num_samples=min(24, max(1, body.num_samples)),
+                seed=body.seed,
+            )
+        except _PreviewFault as exc:
+            return _fault_response(exc)
+        except RuntimeError as exc:
+            if " is required " in str(exc):
+                return _fault_response(
+                    _PreviewFault(503, "media_runtime_unavailable", str(exc))
+                )
+            return _fault_response(
+                _PreviewFault(400, "artifact_sample_failed", f"The source could not be sampled ({type(exc).__name__}).")
+            )
+        except Exception as exc:
+            return _fault_response(
+                _PreviewFault(400, "artifact_sample_failed", f"The source could not be sampled ({type(exc).__name__}).")
+            )
+
+    @router.post("/identify-artifact")
+    async def identify_artifact(body: _IdentifyArtifactBody) -> Any:
+        try:
+            path = _local_video_path(body.resolved_path)
+            from nirmal.scanner.artifact_sampler import identify_artifact_at_point
+
+            return await asyncio.to_thread(
+                identify_artifact_at_point,
+                path,
+                frame_index=body.frame_index,
+                x_norm=body.x_norm,
+                y_norm=body.y_norm,
+            )
+        except _PreviewFault as exc:
+            return _fault_response(exc)
+        except RuntimeError as exc:
+            if " is required " in str(exc):
+                return _fault_response(
+                    _PreviewFault(503, "media_runtime_unavailable", str(exc))
+                )
+            return _fault_response(
+                _PreviewFault(400, "artifact_identify_failed", f"The source could not be identified ({type(exc).__name__}).")
+            )
+        except Exception as exc:
+            return _fault_response(
+                _PreviewFault(400, "artifact_identify_failed", f"The source could not be identified ({type(exc).__name__}).")
+            )
 
     @router.post("/frame")
     def frame(body: _FrameBody) -> Any:

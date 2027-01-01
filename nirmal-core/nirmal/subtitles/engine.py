@@ -172,7 +172,11 @@ _CHECKPOINT_BY_ID: dict[str, SubtitleCheckpointSpec] = {
     model.checkpoint_id: model for model in SUPPORTED_SUBTITLE_CHECKPOINTS
 }
 _VALID_DEVICES = frozenset({"auto", "cpu", "cuda"})
-_PINNED_CHECKPOINT_FILES = frozenset(filename for filename, _ in _PINNED_FILE_SHA256)
+_PINNED_CHECKPOINT_FILES = frozenset(
+    filename
+    for spec in SUPPORTED_SUBTITLE_CHECKPOINTS
+    for filename, _ in spec.file_sha256
+)
 _ALLOWED_CHECKPOINT_ENTRIES = _PINNED_CHECKPOINT_FILES | frozenset(
     {"nirmal-revision.txt", ".gitattributes"}
 )

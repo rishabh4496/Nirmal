@@ -6,12 +6,14 @@ import asyncio
 import ctypes
 from dataclasses import dataclass
 import importlib.util
+import inspect
 import platform
 import shutil
 import subprocess
 import time
 from typing import Any
 
+from nirmal.core.media_tools import resolve_media_tool
 from nirmal.engines.trt_cache import probe_trt_runtime
 
 
@@ -176,9 +178,14 @@ def _gpu_probe() -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
 
 def _tool_version(name: str) -> dict[str, Any]:
-    executable = shutil.which(name)
+    executable = resolve_media_tool(name) if name in {"ffmpeg", "ffprobe"} else shutil.which(name)
     if executable is None:
-        return {"available": False, "path": None, "version": None, "reason": f"{name} was not found on PATH."}
+        return {
+            "available": False,
+            "path": None,
+            "version": None,
+            "reason": f"{name} was not found on PATH or in managed tool directories.",
+        }
     result = _run([executable, "-version"])
     version = result.stdout.splitlines()[0] if result and result.returncode == 0 and result.stdout else None
     return {
@@ -398,6 +405,10 @@ def _optional_backend(
 
 
 def probe_capabilities(runtime: Any | None = None, *, executor_bound: bool = True) -> dict[str, Any]:
+    if runtime is None:
+        from .model_hub import LocalRuntime
+
+        runtime = LocalRuntime()
     current_system = platform.system()
     ffmpeg = _tool_version("ffmpeg")
     ffprobe = _tool_version("ffprobe")
@@ -468,6 +479,7 @@ def probe_capabilities(runtime: Any | None = None, *, executor_bound: bool = Tru
         "media_tools": {"ffmpeg": ffmpeg, "ffprobe": ffprobe, "ffmpeg_features": ffmpeg_features},
         "nvenc_available": bool(ffmpeg_features["nvenc_encoders"]),
         "subtitle_checkpoints": list(SUBTITLE_CHECKPOINTS),
+        "subtitle_checkpoint_availability": _subtitle_checkpoint_availability_or_unknown(runtime),
         "optional_backends": optional_backends,
         "pipeline": pipeline,
         "face_enhancement": face_enhancement,
@@ -481,6 +493,47 @@ def _safe_reason(value: Any, default: str) -> str:
     import re
 
     return value if isinstance(value, str) and re.fullmatch(r"[a-z0-9_.-]{1,80}", value) else default
+
+
+_DEFAULT_SUBTITLE_CHECKPOINT = "faster-whisper-small"
+
+
+def _accepts_keyword(function: Any, name: str) -> bool:
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+
+
+def _subtitle_checkpoint_availability(runtime: Any) -> dict[str, dict[str, Any]]:
+    """Probe every supported Faster-Whisper checkpoint; each one fails closed on its own.
+
+    A runtime whose ``subtitle_status`` takes no ``checkpoint`` argument is probed once
+    for the default checkpoint only, so no other checkpoint is reported from that result.
+    """
+    per_checkpoint = _accepts_keyword(runtime.subtitle_status, "checkpoint")
+    names = list(SUBTITLE_CHECKPOINTS) if per_checkpoint else [_DEFAULT_SUBTITLE_CHECKPOINT]
+    report: dict[str, dict[str, Any]] = {}
+    for checkpoint in names:
+        try:
+            status = runtime.subtitle_status(checkpoint=checkpoint) if per_checkpoint else runtime.subtitle_status()
+            available = bool(status.available)
+            reason = None if available else _safe_reason(status.reason_code, "subtitle_engine_unavailable")
+        except Exception:  # noqa: BLE001 - readiness must not leak engine detail
+            available, reason = False, "subtitle_engine_unavailable"
+        report[checkpoint] = {"available": available, "reason_code": reason}
+    return report
+
+
+def _subtitle_checkpoint_availability_or_unknown(runtime: Any) -> dict[str, dict[str, Any]]:
+    try:
+        return _subtitle_checkpoint_availability(runtime)
+    except Exception:  # noqa: BLE001 - a broken probe reports every checkpoint unavailable
+        return {
+            name: {"available": False, "reason_code": "subtitle_engine_unavailable"}
+            for name in SUBTITLE_CHECKPOINTS
+        }
 
 
 def _readiness_inputs(runtime: Any) -> dict[str, Any]:
@@ -497,8 +550,8 @@ def _readiness_inputs(runtime: Any) -> dict[str, Any]:
         "restoration_models_ready": [],
         "detector_ready": False,
         "detector_reason": "detector_missing",
-        "ffmpeg": shutil.which("ffmpeg") is not None,
-        "ffprobe": shutil.which("ffprobe") is not None,
+        "ffmpeg": resolve_media_tool("ffmpeg") is not None,
+        "ffprobe": resolve_media_tool("ffprobe") is not None,
         "spandrel": False,
     }
     try:
@@ -506,9 +559,13 @@ def _readiness_inputs(runtime: Any) -> dict[str, Any]:
     except (ImportError, ValueError, AttributeError, OSError):
         facts["spandrel"] = False
     try:
-        subtitle = runtime.subtitle_status()
-        facts["subtitle_ready"] = bool(subtitle.available)
-        facts["subtitle_reason"] = None if subtitle.available else _safe_reason(subtitle.reason_code, "subtitle_engine_unavailable")
+        availability = _subtitle_checkpoint_availability(runtime)
+        ready_checkpoints = [name for name, item in availability.items() if item["available"]]
+        facts["subtitle_ready"] = bool(ready_checkpoints)
+        facts["subtitle_reason"] = None if ready_checkpoints else next(
+            (item["reason_code"] for item in availability.values() if item["reason_code"]),
+            "subtitle_engine_unavailable",
+        )
     except Exception:  # noqa: BLE001 - readiness is fail-closed
         pass
     try:

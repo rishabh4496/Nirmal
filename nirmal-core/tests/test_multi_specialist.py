@@ -25,6 +25,12 @@ from nirmal.restore.multi_specialist import (  # noqa: E402
     union_mask_for_frame,
 )
 from nirmal.restore import multi_specialist as multi_specialist_module  # noqa: E402
+from nirmal.verifier.stage import (  # noqa: E402
+    RetryRecommendation,
+    VerificationResult,
+    VerificationStatus,
+    plan_verification_escalation,
+)
 
 
 def _make_clip(path: Path, *, frame_count: int = 6, with_audio: bool = False) -> list[np.ndarray]:
@@ -165,6 +171,53 @@ def test_performance_modes_default_and_balanced_selective_ltx_route() -> None:
     assert [tuple(item.kind for item in frame.regions) for frame in specialist_regions] == [
         ("mosaic_ltx",), ("localized_blur",), (), ()
     ]
+
+
+def test_turbo_keeps_prior_demosaic_rescue_on_generative_ltx_route() -> None:
+    regions = _plans(
+        3,
+        {
+            0: (RegionPlan("mosaic_ltx", (2, 2, 18, 18)),),
+            1: (RegionPlan("prior_demosaic_rescue", (8, 8, 40, 40)),),
+            2: (RegionPlan("localized_blur", (2, 2, 22, 22)),),
+        },
+    )
+
+    ltx_regions, specialist_regions = _partition_tier_regions(
+        regions,
+        width=64,
+        height=48,
+        performance_mode="turbo_trt",
+        restore_general_enabled=True,
+    )
+
+    assert [tuple(item.kind for item in frame.regions) for frame in ltx_regions] == [
+        (), ("prior_demosaic_rescue",), ()
+    ]
+    assert [tuple(item.kind for item in frame.regions) for frame in specialist_regions] == [
+        ("mosaic_ltx",), (), ("localized_blur",)
+    ]
+
+
+@pytest.mark.parametrize("unified_ltx_subject", [True, False])
+def test_turbo_fails_closed_when_prior_demosaic_has_no_unified_ltx_restorer(
+    unified_ltx_subject: bool,
+) -> None:
+    orchestrator = MultiSpecialistOrchestrator(
+        MultiSpecialistConfig(
+            performance_mode="turbo_trt",
+            unified_ltx_subject=unified_ltx_subject,
+        ),
+        body_restorer=_KiyoCropClient(),
+    )
+    frames = [np.zeros((8, 8, 3), dtype=np.uint8) for _ in range(2)]
+    regions = _plans(
+        2,
+        {0: (RegionPlan("prior_demosaic_rescue", (2, 2, 6, 6)),)},
+    )
+
+    with pytest.raises(RuntimeError, match="refusing to pass the blurry input through unchanged"):
+        orchestrator.restore_frames_to_sink(frames, regions, lambda *_: None)
 
 
 def test_general_toggle_keeps_face_lane_and_forwards_reference_face() -> None:
@@ -1442,6 +1495,47 @@ class _FakeUnifiedLtxClient:
             }
         )
         return np.full_like(crops, self.colors[min(call_index, len(self.colors) - 1)])
+
+
+@pytest.mark.parametrize("strength", [True, "1.15"])
+def test_multi_specialist_rejects_non_numeric_ltx_strength(strength: object) -> None:
+    with pytest.raises(TypeError, match="ltx_strength"):
+        MultiSpecialistConfig(ltx_strength=strength)  # type: ignore[arg-type]
+
+
+def test_stage3_escalated_strength_reaches_unified_ltx_invocation() -> None:
+    retry_plan = plan_verification_escalation(
+        VerificationResult(
+            status=VerificationStatus.FAIL,
+            metrics={},
+            frame_count=1,
+            retry=RetryRecommendation(True, retries_used=0, max_retries=2, reason="test retry"),
+        ),
+        current_strength=1.05,
+        current_rescue_mode="auto_guided",
+    )
+    assert retry_plan.next_strength == 1.15
+
+    client = _FakeUnifiedLtxClient()
+    orchestrator = MultiSpecialistOrchestrator(
+        MultiSpecialistConfig(
+            device="cpu",
+            ltx_strength=retry_plan.next_strength,
+            ltx_window_frames=9,
+            ltx_overlap_frames=0,
+            ltx_crop_margin_px=0,
+            ltx_feather_px=0,
+        ),
+        body_restorer=client,
+        memory_cleanup_hook=lambda: None,
+    )
+    frame = np.zeros((16, 16, 3), dtype=np.uint8)
+    regions = _plans(1, {0: (RegionPlan("mosaic_ltx", (2, 2, 12, 12)),)})
+
+    orchestrator.restore_frames_to_sink([frame], regions, lambda *_: None)
+
+    assert len(client.calls) == 1
+    assert client.calls[0]["strength"] == retry_plan.next_strength
 
 
 class _PersistentFakeLtxClient(_FakeUnifiedLtxClient):

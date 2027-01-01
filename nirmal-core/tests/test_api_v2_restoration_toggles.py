@@ -23,6 +23,17 @@ from nirmal.scanner.types import Box, Detection
 TOKEN = "v2-restoration-toggle-test-token"
 
 
+def test_active_replacement_sink_does_not_persist_clean_passthrough_frames() -> None:
+    saved: dict[int, object] = {}
+    sink = executor_module._active_replacement_sink(saved.__setitem__, {2, 3, 7})
+
+    for frame_index in range(9):
+        sink(frame_index, bytes([frame_index]))
+
+    assert tuple(saved) == (2, 3, 7)
+    assert saved == {2: b"\x02", 3: b"\x03", 7: b"\x07"}
+
+
 class _ReadyExecutor:
     supported_modes = {"restore_only"}
 
@@ -417,6 +428,25 @@ def test_turbo_mosaic_only_default_path_uses_specialist_adapter(
 ) -> None:
     av = pytest.importorskip("av")
     from nirmal.restore import multi_specialist as multi_specialist_module
+    from nirmal.restore import RestoreConfig
+    from nirmal.verifier.stage import (
+        RetryRecommendation,
+        VerificationResult,
+        VerificationStatus,
+        plan_verification_escalation,
+    )
+
+    retry_plan = plan_verification_escalation(
+        VerificationResult(
+            status=VerificationStatus.FAIL,
+            metrics={},
+            frame_count=1,
+            retry=RetryRecommendation(True, retries_used=0, max_retries=2, reason="test retry"),
+        ),
+        current_strength=1.05,
+        current_rescue_mode="auto_guided",
+    )
+    assert retry_plan.next_strength == 1.15
 
     source = tmp_path / "turbo-default.mkv"
     with av.open(str(source), mode="w", format="matroska") as output:
@@ -438,6 +468,7 @@ def test_turbo_mosaic_only_default_path_uses_specialist_adapter(
             observed["performance_mode"] = config.performance_mode
             observed["face_backend"] = config.face_backend
             observed["restore_general_enabled"] = config.restore_general_enabled
+            observed["ltx_strength"] = config.ltx_strength
 
         def restore_frames_to_sink(self, frames, regions, frame_sink, **_kwargs):
             observed["regions"] = regions
@@ -464,6 +495,7 @@ def test_turbo_mosaic_only_default_path_uses_specialist_adapter(
             ),)),
             "source_path": source,
             "device": "cpu",
+            "config": RestoreConfig(strength=retry_plan.next_strength),
             "frame_sink": lambda index, frame: written.append((index, frame)),
             "cancel_check": lambda: False,
         },
@@ -480,6 +512,7 @@ def test_turbo_mosaic_only_default_path_uses_specialist_adapter(
     assert observed["performance_mode"] == "turbo_trt"
     assert observed["face_backend"] == "off"
     assert observed["restore_general_enabled"] is True
+    assert observed["ltx_strength"] == retry_plan.next_strength
     assert len(observed["regions"]) == 1
     assert observed["regions"][0].regions[0].kind == "mosaic_ltx"
     assert len(written) == 1 and written[0][0] == 0

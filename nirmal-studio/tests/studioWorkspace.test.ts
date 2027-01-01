@@ -90,7 +90,7 @@ describe('Studio workspace tabs and preserved controls', () => {
     })
   })
 
-  it('preserves all seven workflow mode options with honest unavailable labels in PresetModePanel', async () => {
+  it('preserves all nine workflow mode options with honest unavailable labels in PresetModePanel', async () => {
     await withStudioServer(async (server) => {
       const mod = await server.ssrLoadModule('/src/components/upscale/PresetModePanel.tsx')
       const { PresetModePanel } = mod
@@ -102,6 +102,8 @@ describe('Studio workspace tabs and preserved controls', () => {
         'restore_only_and_subtitle',
         'upscale_only_and_subtitle',
         'restore_then_upscale_and_subtitle',
+        'convert_only',
+        'convert_and_subtitle',
       ]
 
       const html = renderToStaticMarkup(createElement(PresetModePanel, {

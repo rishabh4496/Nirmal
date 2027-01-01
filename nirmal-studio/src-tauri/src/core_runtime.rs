@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -10,9 +11,10 @@ use std::net::TcpStream;
 use std::path::Prefix;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::Emitter;
 use uuid::Uuid;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -20,6 +22,11 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_CAPTURED_OUTPUT: usize = 64 * 1024;
+const CORE_LOG_CAPACITY: usize = 3000;
+const DEFAULT_LOG_TAIL_LIMIT: usize = 500;
+const STARTUP_STDERR_TAIL_LINES: usize = 8;
+const STARTUP_STDERR_TAIL_CHARS: usize = 800;
+const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
 const USER_RUNTIME_CONFIG_FILE: &str = "runtime_config.json";
 const PACKAGED_ENV_DENYLIST: &[&str] = &[
     "NIRMAL_CORE_DIR",
@@ -38,7 +45,7 @@ const PACKAGED_ENV_DENYLIST: &[&str] = &[
     "CONDA_DEFAULT_ENV",
 ];
 const PACKAGED_ENV_PREFIX_DENYLIST: &[&str] = &["UV_", "PYTHON", "PIP_", "PY_PYTHON", "CONDA_"];
-const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +70,408 @@ pub struct RuntimeConfigSnapshot {
     pub config: UserRuntimeConfig,
     pub active_python_executable: Option<String>,
     pub active_weights_roots: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CoreLogEntry {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub stream: String, // "stdout" | "stderr" | "system"
+    pub level: String,  // "info" | "warn" | "error"
+    pub line: String,
+    pub is_syntax_error: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CoreLogTailResponse {
+    pub entries: Vec<CoreLogEntry>,
+    pub next_seq: u64,
+    pub dropped_count: u64,
+}
+
+struct CoreLogBuffer {
+    entries: VecDeque<CoreLogEntry>,
+    capacity: usize,
+    next_seq: u64,
+    dropped_count: u64,
+}
+
+impl CoreLogBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(capacity.min(CORE_LOG_CAPACITY)),
+            capacity,
+            next_seq: 1,
+            dropped_count: 0,
+        }
+    }
+
+    fn push(&mut self, stream: &str, level: &str, line: String, is_syntax_error: bool) -> CoreLogEntry {
+        let entry = CoreLogEntry {
+            seq: self.next_seq,
+            ts_ms: now_ts_ms(),
+            stream: stream.to_owned(),
+            level: level.to_owned(),
+            line,
+            is_syntax_error,
+        };
+        self.next_seq = self.next_seq.saturating_add(1);
+        if self.capacity > 0 {
+            if self.entries.len() == self.capacity {
+                self.entries.pop_front();
+                self.dropped_count = self.dropped_count.saturating_add(1);
+            }
+            self.entries.push_back(entry.clone());
+        } else {
+            self.dropped_count = self.dropped_count.saturating_add(1);
+        }
+        entry
+    }
+
+    fn tail(&self, after_seq: Option<u64>, limit: Option<usize>) -> CoreLogTailResponse {
+        let limit = limit
+            .unwrap_or(DEFAULT_LOG_TAIL_LIMIT)
+            .min(CORE_LOG_CAPACITY);
+        let entries = match after_seq {
+            None => {
+                let skip = self.entries.len().saturating_sub(limit);
+                self.entries.iter().skip(skip).cloned().collect()
+            }
+            Some(seq) => self
+                .entries
+                .iter()
+                .filter(|entry| entry.seq > seq)
+                .take(limit)
+                .cloned()
+                .collect(),
+        };
+        CoreLogTailResponse {
+            entries,
+            next_seq: self.next_seq,
+            dropped_count: self.dropped_count,
+        }
+    }
+
+    fn clear(&mut self) -> u64 {
+        self.entries.clear();
+        self.dropped_count = 0;
+        self.next_seq
+    }
+
+    fn recent_stderr_summary(&self, since_seq: u64, max_lines: usize, max_chars: usize) -> Option<String> {
+        let stderr_entries: Vec<&CoreLogEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.seq >= since_seq && entry.stream == "stderr" && !entry.line.trim().is_empty()
+            })
+            .collect();
+        if stderr_entries.is_empty() {
+            return None;
+        }
+
+        let start = stderr_entries.len().saturating_sub(max_lines);
+        let mut selected: Vec<&CoreLogEntry> = Vec::new();
+
+        // Ensure earlier syntax error or traceback header lines aren't dropped out of the summary.
+        if let Some(important) = stderr_entries[..start]
+            .iter()
+            .rev()
+            .find(|entry| entry.is_syntax_error)
+            .copied()
+        {
+            selected.push(important);
+        } else if let Some(traceback) = stderr_entries[..start]
+            .iter()
+            .rev()
+            .find(|entry| entry.line.contains("Traceback (most recent call last):"))
+            .copied()
+        {
+            selected.push(traceback);
+        }
+        selected.extend_from_slice(&stderr_entries[start..]);
+
+        let joined = selected
+            .into_iter()
+            .map(|entry| entry.line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if joined.len() <= max_chars {
+            return Some(joined);
+        }
+        let mut cut = joined.len().saturating_sub(max_chars);
+        while cut < joined.len() && !joined.is_char_boundary(cut) {
+            cut += 1;
+        }
+        Some(format!("...{}", &joined[cut..]))
+    }
+}
+
+#[derive(Clone)]
+struct CoreLogSink {
+    buffer: Arc<Mutex<CoreLogBuffer>>,
+    app_handle: Option<tauri::AppHandle>,
+}
+
+impl CoreLogSink {
+    fn new(app_handle: Option<tauri::AppHandle>) -> Self {
+        Self {
+            buffer: Arc::new(Mutex::new(CoreLogBuffer::new(CORE_LOG_CAPACITY))),
+            app_handle,
+        }
+    }
+
+    fn push_raw(&self, stream: &str, level: &str, line: &str, session_token: &str, is_syntax_error: bool) {
+        let redacted = redact_secrets(line, session_token);
+        let entry = {
+            let Ok(mut buffer) = self.buffer.lock() else {
+                return;
+            };
+            buffer.push(stream, level, redacted, is_syntax_error)
+        };
+        if let Some(app) = &self.app_handle {
+            let _ = app.emit("core-log", &entry);
+        }
+    }
+
+    fn push_system(&self, level: &str, message: &str, session_token: &str) {
+        self.push_raw("system", level, message, session_token, false);
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.buffer
+            .lock()
+            .map(|buffer| buffer.next_seq)
+            .unwrap_or(1)
+    }
+
+    fn recent_stderr_summary(&self, since_seq: u64) -> Option<String> {
+        let buffer = self.buffer.lock().ok()?;
+        buffer.recent_stderr_summary(since_seq, STARTUP_STDERR_TAIL_LINES, STARTUP_STDERR_TAIL_CHARS)
+    }
+
+    fn tail(&self, after_seq: Option<u64>, limit: Option<usize>) -> CoreLogTailResponse {
+        let Ok(buffer) = self.buffer.lock() else {
+            return CoreLogTailResponse {
+                entries: Vec::new(),
+                next_seq: 1,
+                dropped_count: 0,
+            };
+        };
+        buffer.tail(after_seq, limit)
+    }
+
+    fn clear(&self) -> u64 {
+        let Ok(mut buffer) = self.buffer.lock() else {
+            return 1;
+        };
+        buffer.clear()
+    }
+}
+
+fn now_ts_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn read_lossy_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<Option<String>> {
+    buf.clear();
+    let read = reader.read_until(b'\n', buf)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
+fn classify_log_line(stream: &str, line: &str, in_traceback: &mut bool) -> (&'static str, bool) {
+    let is_syntax_error = line.contains("SyntaxError")
+        || line.contains("IndentationError")
+        || line.contains("TabError");
+    let is_traceback_header = line.contains("Traceback (most recent call last):");
+    let is_traceback_file_line =
+        stream == "stderr" && *in_traceback && line.trim_start().starts_with("File \"");
+
+    if is_traceback_header {
+        *in_traceback = true;
+    } else if *in_traceback {
+        let trimmed = line.trim_start();
+        if !trimmed.is_empty() && !line.starts_with([' ', '\t']) && !trimmed.starts_with("File \"") {
+            *in_traceback = false;
+        }
+    }
+
+    if is_syntax_error {
+        return ("error", true);
+    }
+    if is_traceback_header
+        || is_traceback_file_line
+        || line.contains("ERROR")
+        || line.contains("CRITICAL")
+        || line.contains("Exception:")
+        || line.contains("Error:")
+        || line.contains("ModuleNotFoundError")
+        || line.contains("ImportError")
+    {
+        return ("error", false);
+    }
+    if line.contains("WARNING") || line.contains("WARN") {
+        return ("warn", false);
+    }
+    ("info", false)
+}
+
+fn redact_secrets(line: &str, session_token: &str) -> String {
+    let mut redacted = if line.starts_with("NIRMAL_READY ") {
+        redact_nirmal_ready_line(line)
+    } else {
+        line.to_owned()
+    };
+    if !session_token.is_empty() && redacted.contains(session_token) {
+        redacted = redacted.replace(session_token, REDACTED_PLACEHOLDER);
+    }
+    redacted = redact_bearer_tokens(&redacted);
+    redact_hf_tokens(&redacted)
+}
+
+pub(crate) fn redact_log_text(text: &str) -> String {
+    redact_secrets(text, "")
+}
+
+fn redact_nirmal_ready_line(line: &str) -> String {
+    let Some(json) = line.strip_prefix("NIRMAL_READY ") else {
+        return line.to_owned();
+    };
+    if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(json) {
+        if map.contains_key("token") {
+            map.insert(
+                "token".to_owned(),
+                Value::String(REDACTED_PLACEHOLDER.to_owned()),
+            );
+        }
+        if let Ok(serialized) = serde_json::to_string(&Value::Object(map)) {
+            return format!("NIRMAL_READY {serialized}");
+        }
+    }
+    format!("NIRMAL_READY {}", redact_json_token_field(json))
+}
+
+fn redact_json_token_field(input: &str) -> String {
+    let key = "\"token\"";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(key) {
+        out.push_str(&rest[..pos + key.len()]);
+        let after_key = &rest[pos + key.len()..];
+        let trimmed_ws = after_key.trim_start();
+        let ws_len = after_key.len() - trimmed_ws.len();
+        if let Some(after_colon) = trimmed_ws.strip_prefix(':') {
+            let trimmed_val_ws = after_colon.trim_start();
+            let val_ws_len = after_colon.len() - trimmed_val_ws.len();
+            if let Some(after_quote) = trimmed_val_ws.strip_prefix('"') {
+                let mut escaped = false;
+                let mut end_idx = None;
+                for (idx, ch) in after_quote.char_indices() {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        end_idx = Some(idx);
+                        break;
+                    }
+                }
+                if let Some(end_idx) = end_idx {
+                    out.push_str(&after_key[..ws_len]);
+                    out.push(':');
+                    out.push_str(&after_colon[..val_ws_len]);
+                    out.push('"');
+                    out.push_str(REDACTED_PLACEHOLDER);
+                    out.push('"');
+                    rest = &after_quote[end_idx + 1..];
+                    continue;
+                }
+            }
+        }
+        rest = after_key;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary_ok && bytes[i..].len() >= 7 && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer") {
+            let mut j = i + 6;
+            let ws_start = j;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j > ws_start {
+                let tok_start = j;
+                while j < bytes.len() && is_bearer_token_byte(bytes[j]) {
+                    j += 1;
+                }
+                if j > tok_start {
+                    out.push_str(&input[i..tok_start]);
+                    out.push_str(REDACTED_PLACEHOLDER);
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_bearer_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'/' | b'=' | b'~' | b':')
+}
+
+fn redact_hf_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+        if boundary_ok && bytes[i..].starts_with(b"hf_") {
+            let tok_start = i + 3;
+            let mut j = tok_start;
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            let followed_by_underscore = j < bytes.len() && bytes[j] == b'_';
+            if !followed_by_underscore && j - tok_start >= 6 {
+                out.push_str(REDACTED_PLACEHOLDER);
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn format_startup_error(base_message: String, log_sink: &CoreLogSink, start_seq: u64) -> String {
+    if let Some(summary) = log_sink.recent_stderr_summary(start_seq) {
+        format!("{base_message}\nRecent core stderr:\n{summary}")
+    } else {
+        base_message
+    }
 }
 
 struct CoreSession {
@@ -95,20 +504,39 @@ struct RuntimeInner {
 
 pub struct CoreRuntime {
     inner: Mutex<RuntimeInner>,
+    logs: CoreLogSink,
     runtime_present: bool,
     resource_dir: Option<PathBuf>,
     app_data_dir: Option<PathBuf>,
 }
 
 impl CoreRuntime {
+    #[cfg(test)]
     pub fn start(resource_dir: Option<PathBuf>, app_data_dir: Option<PathBuf>) -> Self {
+        Self::start_with_app_handle(resource_dir, app_data_dir, None)
+    }
+
+    pub fn start_with_app_handle(
+        resource_dir: Option<PathBuf>,
+        app_data_dir: Option<PathBuf>,
+        app_handle: Option<tauri::AppHandle>,
+    ) -> Self {
+        let logs = CoreLogSink::new(app_handle);
         let runtime_present = runtime_source_present(resource_dir.as_deref());
         let (config, config_warning) = match load_runtime_config_file(app_data_dir.as_deref()) {
             Ok(Some(config)) => (config, None),
             Ok(None) => (UserRuntimeConfig::default(), None),
             Err(message) => (UserRuntimeConfig::default(), Some(message)),
         };
-        match start_session(resource_dir.as_deref(), app_data_dir.as_deref(), &config) {
+        if let Some(warning) = &config_warning {
+            logs.push_system("warn", warning, "");
+        }
+        match start_session(
+            resource_dir.as_deref(),
+            app_data_dir.as_deref(),
+            &config,
+            &logs,
+        ) {
             Ok((session, location)) => Self {
                 inner: Mutex::new(RuntimeInner {
                     session: Some(session),
@@ -119,24 +547,44 @@ impl CoreRuntime {
                     active_python: Some(location.python),
                     active_weights_roots: location.weights_roots,
                 }),
+                logs,
                 runtime_present: true,
                 resource_dir,
                 app_data_dir,
             },
-            Err(message) => Self {
-                inner: Mutex::new(RuntimeInner {
-                    session: None,
-                    status_message: config_warning
-                        .map_or(message.clone(), |warning| format!("{warning} {message}")),
-                    config,
-                    active_python: None,
-                    active_weights_roots: Vec::new(),
-                }),
-                runtime_present,
-                resource_dir,
-                app_data_dir,
-            },
+            Err(message) => {
+                logs.push_system("error", &message, "");
+                Self {
+                    inner: Mutex::new(RuntimeInner {
+                        session: None,
+                        status_message: config_warning
+                            .map_or(message.clone(), |warning| format!("{warning} {message}")),
+                        config,
+                        active_python: None,
+                        active_weights_roots: Vec::new(),
+                    }),
+                    logs,
+                    runtime_present,
+                    resource_dir,
+                    app_data_dir,
+                }
+            }
         }
+    }
+
+    pub fn get_log_tail(&self, after_seq: Option<u64>, limit: Option<usize>) -> CoreLogTailResponse {
+        self.logs.tail(after_seq, limit)
+    }
+
+    pub fn clear_logs(&self) -> u64 {
+        self.logs.clear()
+    }
+
+    pub fn log_external_line(&self, stream: &str, line: impl Into<String>) {
+        let line = line.into();
+        let mut in_traceback = false;
+        let (level, is_syntax_error) = classify_log_line(stream, &line, &mut in_traceback);
+        self.logs.push_raw(stream, level, &line, "", is_syntax_error);
     }
 
     pub fn runtime_config_snapshot(&self) -> RuntimeConfigSnapshot {
@@ -183,10 +631,16 @@ impl CoreRuntime {
         inner.active_python = None;
         inner.active_weights_roots.clear();
         inner.config = config.clone();
+        self.logs.push_system(
+            "info",
+            "Restarting Nirmal core runtime with updated configuration.",
+            "",
+        );
         match start_session(
             self.resource_dir.as_deref(),
             self.app_data_dir.as_deref(),
             &config,
+            &self.logs,
         ) {
             Ok((session, location)) => {
                 inner.session = Some(session);
@@ -194,7 +648,10 @@ impl CoreRuntime {
                 inner.active_python = Some(location.python);
                 inner.active_weights_roots = location.weights_roots;
             }
-            Err(message) => inner.status_message = message,
+            Err(message) => {
+                self.logs.push_system("error", &message, "");
+                inner.status_message = message;
+            }
         }
         drop(inner);
         Ok(self.connection())
@@ -214,15 +671,27 @@ impl CoreRuntime {
                         status_message: inner.status_message.clone(),
                     };
                 }
-                Ok(Some(_)) => {
+                Ok(Some(status)) => {
+                    let token = session.token.clone();
                     inner.session.take();
                     inner.status_message =
                         "The core process exited. Restart Nirmal Studio to relaunch it.".to_owned();
+                    self.logs.push_system(
+                        "error",
+                        &format!("The core process exited ({status})."),
+                        &token,
+                    );
                 }
-                Err(_) => {
+                Err(error) => {
+                    let token = session.token.clone();
                     inner.session.take();
                     inner.status_message =
                         "The core process status could not be checked.".to_owned();
+                    self.logs.push_system(
+                        "error",
+                        &format!("The core process status could not be checked: {error}"),
+                        &token,
+                    );
                 }
             }
         }
@@ -248,14 +717,25 @@ fn start_session(
     resource_dir: Option<&Path>,
     app_data_dir: Option<&Path>,
     config: &UserRuntimeConfig,
+    log_sink: &CoreLogSink,
 ) -> Result<(CoreSession, RuntimeLocation), String> {
     validate_user_runtime_config(config)?;
     let runtime = runtime_location(resource_dir, app_data_dir, config)?;
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let log_start_seq = log_sink.next_seq();
+    log_sink.push_system(
+        "info",
+        &format!("Starting Nirmal core runtime ({}).", runtime.python.display()),
+        &token,
+    );
 
     let mut command = Command::new(&runtime.python);
     if runtime.packaged {
         configure_packaged_environment(&mut command);
+    }
+    let managed_ffmpeg_bin_dir = standalone_ffmpeg_bin_dir();
+    if managed_ffmpeg_bin_dir.join("ffmpeg.exe").is_file() {
+        inject_managed_ffmpeg_env(&mut command, &managed_ffmpeg_bin_dir);
     }
     if let Some(python_path) = &runtime.python_path {
         command.env("PYTHONPATH", python_path);
@@ -310,27 +790,58 @@ fn start_session(
         let _ = child.wait();
         return Err("The core process did not expose startup output.".to_owned());
     };
-    if let Some(stderr) = child.stderr.take() {
+    let mut stderr_handle = child.stderr.take().map(|stderr| {
+        let stderr_logs = log_sink.clone();
+        let stderr_token = token.clone();
         thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
-            let mut sink = io::sink();
-            let _ = io::copy(&mut reader, &mut sink);
-        });
-    }
+            let mut buf = Vec::new();
+            let mut in_traceback = false;
+            while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf) {
+                let (level, is_syntax_error) =
+                    classify_log_line("stderr", &line, &mut in_traceback);
+                stderr_logs.push_raw("stderr", level, &line, &stderr_token, is_syntax_error);
+            }
+        })
+    });
 
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let stdout_logs = log_sink.clone();
+    let stdout_token = token.clone();
     thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            if let Some(json) = line.strip_prefix("NIRMAL_READY ") {
-                let _ = ready_tx.send(parse_ready(json));
-                return;
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        let mut in_traceback = false;
+        let mut ready_tx = Some(ready_tx);
+        while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf) {
+            if ready_tx.is_some() {
+                if let Some(json) = line.strip_prefix("NIRMAL_READY ") {
+                    let parsed = parse_ready(json);
+                    let (level, is_syntax_error) =
+                        classify_log_line("stdout", &line, &mut in_traceback);
+                    stdout_logs.push_raw("stdout", level, &line, &stdout_token, is_syntax_error);
+                    match &parsed {
+                        Ok(ready) => stdout_logs.push_system(
+                            "info",
+                            &format!("Nirmal core announced readiness on port {}.", ready.port),
+                            &stdout_token,
+                        ),
+                        Err(message) => stdout_logs.push_system("error", message, &stdout_token),
+                    }
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(parsed);
+                    }
+                    continue;
+                }
             }
+            let (level, is_syntax_error) = classify_log_line("stdout", &line, &mut in_traceback);
+            stdout_logs.push_raw("stdout", level, &line, &stdout_token, is_syntax_error);
         }
-        let _ = ready_tx.send(Err(
-            "The core process exited before it announced readiness.".to_owned(),
-        ));
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(Err(
+                "The core process exited before it announced readiness.".to_owned(),
+            ));
+        }
     });
 
     let ready = match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
@@ -340,14 +851,24 @@ fn start_session(
             drop(job);
             let _ = child.kill();
             let _ = child.wait();
-            return Err(message);
+            if let Some(handle) = stderr_handle.take() {
+                let _ = handle.join();
+            }
+            return Err(format_startup_error(message, log_sink, log_start_seq));
         }
         Err(_) => {
             #[cfg(windows)]
             drop(job);
             let _ = child.kill();
             let _ = child.wait();
-            return Err("The core runtime did not become ready within 30 seconds.".to_owned());
+            if let Some(handle) = stderr_handle.take() {
+                let _ = handle.join();
+            }
+            return Err(format_startup_error(
+                "The core runtime did not become ready within 30 seconds.".to_owned(),
+                log_sink,
+                log_start_seq,
+            ));
         }
     };
     if !health_check(ready.port, &token) {
@@ -355,10 +876,15 @@ fn start_session(
         drop(job);
         let _ = child.kill();
         let _ = child.wait();
-        return Err(
+        if let Some(handle) = stderr_handle.take() {
+            let _ = handle.join();
+        }
+        return Err(format_startup_error(
             "The core runtime announced readiness but failed its authenticated health check."
                 .to_owned(),
-        );
+            log_sink,
+            log_start_seq,
+        ));
     }
 
     Ok((
@@ -963,7 +1489,9 @@ fn bootstrap_packaged_core(
         );
     }
 
-    let mut uv_command = Command::new("uv");
+    let mut uv_command = Command::new(resolve_uv_executable_with(
+        crate::bootstrap::managed_uv_executable(),
+    ));
     uv_command.arg("--version");
     configure_packaged_environment(&mut uv_command);
     let uv = run_command_with_timeout(&mut uv_command, SUBPROCESS_TIMEOUT).map_err(|_| {
@@ -1020,7 +1548,9 @@ fn bootstrap_packaged_core(
 
 #[cfg(windows)]
 fn packaged_uv_command(runtime_root: &Path, venv: &Path, build_core: &Path) -> Command {
-    let mut command = Command::new("uv");
+    let mut command = Command::new(resolve_uv_executable_with(
+        crate::bootstrap::managed_uv_executable(),
+    ));
     configure_packaged_environment(&mut command);
     command
         .current_dir(build_core)
@@ -1028,6 +1558,12 @@ fn packaged_uv_command(runtime_root: &Path, venv: &Path, build_core: &Path) -> C
         .env("UV_CACHE_DIR", runtime_root.join("uv-cache"))
         .env("UV_PYTHON_INSTALL_DIR", runtime_root.join("uv-python"));
     command
+}
+
+fn resolve_uv_executable_with(managed_uv: Option<PathBuf>) -> PathBuf {
+    managed_uv
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("uv"))
 }
 
 #[cfg(windows)]
@@ -1368,6 +1904,7 @@ fn probe_python_isolated(
 struct TimedCommandOutput {
     status: ExitStatus,
     stdout: Vec<u8>,
+    #[allow(dead_code)]
     stderr: Vec<u8>,
     timed_out: bool,
 }
@@ -1474,6 +2011,29 @@ fn configure_packaged_environment(command: &mut Command) {
         .env("PYTHONNOUSERSITE", "1");
 }
 
+fn standalone_ffmpeg_bin_dir() -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("Nirmal Studio")
+        .join("tools")
+        .join("ffmpeg")
+        .join("bin")
+}
+
+pub fn inject_managed_ffmpeg_env(command: &mut Command, ffmpeg_bin_dir: &Path) {
+    let ffmpeg = ffmpeg_bin_dir.join("ffmpeg.exe");
+    let ffprobe = ffmpeg_bin_dir.join("ffprobe.exe");
+    let mut path_entries = vec![ffmpeg_bin_dir.to_path_buf()];
+    if let Some(path) = env::var_os("PATH") {
+        path_entries.extend(env::split_paths(&path));
+    }
+    if let Ok(path) = env::join_paths(path_entries) {
+        command.env("PATH", path);
+    }
+    command.env("NIRMAL_FFMPEG", ffmpeg).env("NIRMAL_FFPROBE", ffprobe);
+}
+
 fn sanitized_packaged_environment(
     variables: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
@@ -1497,7 +2057,7 @@ fn configure_hidden_process(command: &mut Command) {
 }
 
 #[cfg(windows)]
-fn spawn_in_windows_job(
+pub(crate) fn spawn_in_windows_job(
     command: &mut Command,
     creation_flags: u32,
 ) -> io::Result<(Child, WindowsJob)> {
@@ -1608,7 +2168,7 @@ fn allowed_origins() -> &'static str {
 }
 
 #[cfg(windows)]
-struct WindowsJob(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct WindowsJob(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
 unsafe impl Send for WindowsJob {}
@@ -1680,12 +2240,13 @@ impl Drop for WindowsJob {
 #[cfg(test)]
 mod tests {
     use super::{
-        configure_packaged_environment, health_request, is_packaged_environment_denied,
-        is_supported_python_version, load_runtime_config_file, packaged_core_payload_hash,
-        packaged_core_payload_hash_for, parse_ready, project_root, remove_runtime_config_file,
-        resolve_core_directory, run_command_with_timeout, sanitized_packaged_environment,
-        sha256_file, validate_user_runtime_config, verify_packaged_payload,
-        write_runtime_config_file, CoreRuntime, UserRuntimeConfig, PACKAGED_ENV_DENYLIST,
+        classify_log_line, configure_packaged_environment, health_request,
+        is_packaged_environment_denied, is_supported_python_version, load_runtime_config_file,
+        packaged_core_payload_hash, packaged_core_payload_hash_for, parse_ready, project_root,
+        read_lossy_line, redact_log_text, redact_secrets, remove_runtime_config_file, resolve_core_directory,
+        run_command_with_timeout, sanitized_packaged_environment, sha256_file,
+        validate_user_runtime_config, verify_packaged_payload, write_runtime_config_file,
+        CoreLogBuffer, CoreRuntime, UserRuntimeConfig, PACKAGED_ENV_DENYLIST,
         PACKAGED_ENV_PREFIX_DENYLIST, WINDOWS_CREATE_NO_WINDOW,
     };
     #[cfg(windows)]
@@ -2095,6 +2656,20 @@ mod tests {
     }
 
     #[test]
+    fn packaged_uv_resolution_prefers_existing_managed_executable_without_path_lookup() {
+        let stage = TestStage::new();
+        let managed_uv = stage.0.join("tools/uv/uv.exe");
+        fs::create_dir_all(managed_uv.parent().expect("managed uv parent"))
+            .expect("create managed uv directory");
+        fs::write(&managed_uv, b"uv fixture").expect("write managed uv fixture");
+
+        assert_eq!(
+            super::resolve_uv_executable_with(Some(managed_uv.clone())),
+            managed_uv
+        );
+    }
+
+    #[test]
     fn packaged_uv_bootstrap_uses_job_managed_timeout_cleanup() {
         let source = include_str!("core_runtime.rs");
         assert!(source.contains("run_command_with_timeout(command, BOOTSTRAP_TIMEOUT)"));
@@ -2319,5 +2894,218 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         assert!(stopped, "core listener remained open after runtime drop");
+    }
+
+    #[test]
+    fn redacts_session_token_bearer_hf_and_nirmal_ready_token() {
+        let session_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // Active session token anywhere in line
+        let line = format!("debug token={session_token} end");
+        assert_eq!(
+            redact_secrets(&line, session_token),
+            "debug token=[REDACTED] end"
+        );
+
+        // Bearer token (case-insensitive)
+        assert_eq!(
+            redact_secrets("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc-123_def", session_token),
+            "Authorization: Bearer [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("header bearer tok_999!", session_token),
+            "header bearer [REDACTED]!"
+        );
+        // Should not mangle already-redacted values or words ending in bearer
+        assert_eq!(
+            redact_secrets("Authorization: Bearer [REDACTED]", session_token),
+            "Authorization: Bearer [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("torchbearer notes", session_token),
+            "torchbearer notes"
+        );
+
+        // Hugging Face token pattern (without touching Python identifiers like hf_hub_download)
+        assert_eq!(
+            redact_secrets("using key hf_AbCdEf1234567890 in env", session_token),
+            "using key [REDACTED] in env"
+        );
+        assert_eq!(
+            redact_secrets("from huggingface_hub import hf_hub_download", session_token),
+            "from huggingface_hub import hf_hub_download"
+        );
+
+        // NIRMAL_READY JSON token field redaction
+        let ready_line = r#"NIRMAL_READY {"type":"nirmal.server.ready","protocol_version":1,"session_id":"abc","port":1234,"token":"super-secret-value"}"#;
+        let redacted_ready = redact_secrets(ready_line, session_token);
+        assert!(redacted_ready.starts_with("NIRMAL_READY "));
+        assert!(!redacted_ready.contains("super-secret-value"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(redacted_ready.strip_prefix("NIRMAL_READY ").unwrap())
+                .expect("redacted NIRMAL_READY remains valid JSON");
+        assert_eq!(parsed.get("token").and_then(|v| v.as_str()), Some("[REDACTED]"));
+        assert_eq!(parsed.get("port").and_then(|v| v.as_u64()), Some(1234));
+
+        // Malformed NIRMAL_READY still redacts "token": "..."
+        let malformed_ready = r#"NIRMAL_READY {"port":1234, "token" : "secret\"part", broken"#;
+        let redacted_malformed = redact_secrets(malformed_ready, session_token);
+        assert!(!redacted_malformed.contains("secret"));
+        assert!(redacted_malformed.contains(r#""token" : "[REDACTED]""#));
+    }
+
+    #[test]
+    fn redacts_bootstrap_progress_lines_before_ui_emission() {
+        let line = "Downloading with Bearer eyJhbGciOiJIUzI1NiJ9 and token hf_AbCdEf1234567890";
+        let redacted = redact_log_text(line);
+        assert_eq!(redacted, "Downloading with Bearer [REDACTED] and token [REDACTED]");
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted.contains("hf_AbCdEf1234567890"));
+    }
+
+    #[test]
+    fn classifies_syntax_errors_tracebacks_errors_warnings_and_info() {
+        let mut in_traceback = false;
+
+        assert_eq!(
+            classify_log_line("stderr", "Traceback (most recent call last):", &mut in_traceback),
+            ("error", false)
+        );
+        assert!(in_traceback);
+
+        assert_eq!(
+            classify_log_line("stderr", "  File \"server.py\", line 42, in <module>", &mut in_traceback),
+            ("error", false)
+        );
+        assert!(in_traceback);
+
+        assert_eq!(
+            classify_log_line("stderr", "    def oops(:", &mut in_traceback),
+            ("info", false)
+        );
+        assert!(in_traceback);
+
+        assert_eq!(
+            classify_log_line("stderr", "SyntaxError: invalid syntax", &mut in_traceback),
+            ("error", true)
+        );
+        assert!(!in_traceback);
+
+        // Outside traceback, stderr File " line is plain info
+        assert_eq!(
+            classify_log_line("stderr", "  File \"notes.txt\"", &mut in_traceback),
+            ("info", false)
+        );
+
+        assert_eq!(
+            classify_log_line("stderr", "IndentationError: unexpected indent", &mut in_traceback),
+            ("error", true)
+        );
+        assert_eq!(
+            classify_log_line("stderr", "TabError: inconsistent use of tabs and spaces", &mut in_traceback),
+            ("error", true)
+        );
+        assert_eq!(
+            classify_log_line("stderr", "ModuleNotFoundError: No module named 'foo'", &mut in_traceback),
+            ("error", false)
+        );
+        assert_eq!(
+            classify_log_line("stderr", "ImportError: cannot import name 'bar'", &mut in_traceback),
+            ("error", false)
+        );
+        assert_eq!(
+            classify_log_line("stderr", "RuntimeError: boom", &mut in_traceback),
+            ("error", false)
+        );
+        assert_eq!(
+            classify_log_line("stdout", "ERROR failed to load", &mut in_traceback),
+            ("error", false)
+        );
+        assert_eq!(
+            classify_log_line("stdout", "CRITICAL out of memory", &mut in_traceback),
+            ("error", false)
+        );
+        assert_eq!(
+            classify_log_line("stderr", "WARNING slow fallback", &mut in_traceback),
+            ("warn", false)
+        );
+        assert_eq!(
+            classify_log_line("stdout", "[WARN] retrying", &mut in_traceback),
+            ("warn", false)
+        );
+        assert_eq!(
+            classify_log_line("stdout", "server listening", &mut in_traceback),
+            ("info", false)
+        );
+    }
+
+    #[test]
+    fn ring_buffer_evicts_oldest_paginates_after_seq_and_preserves_seq_on_clear() {
+        let mut buffer = CoreLogBuffer::new(3);
+        buffer.push("stdout", "info", "line 1".to_owned(), false);
+        buffer.push("stdout", "info", "line 2".to_owned(), false);
+        buffer.push("stderr", "warn", "line 3".to_owned(), false);
+        buffer.push("stderr", "error", "line 4".to_owned(), true);
+        buffer.push("stdout", "info", "line 5".to_owned(), false);
+
+        let all = buffer.tail(None, None);
+        assert_eq!(all.next_seq, 6);
+        assert_eq!(all.dropped_count, 2);
+        let seqs: Vec<u64> = all.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![3, 4, 5]);
+
+        // Initial tail with limit returns the most recent entries
+        let latest_two = buffer.tail(None, Some(2));
+        let seqs: Vec<u64> = latest_two.entries.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![4, 5]);
+
+        // after_seq pagination returns ascending entries strictly after seq
+        let page = buffer.tail(Some(3), Some(1));
+        assert_eq!(page.next_seq, 6);
+        assert_eq!(page.dropped_count, 2);
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].seq, 4);
+        assert!(page.entries[0].is_syntax_error);
+
+        let next_page = buffer.tail(Some(4), Some(10));
+        assert_eq!(next_page.entries.len(), 1);
+        assert_eq!(next_page.entries[0].seq, 5);
+
+        let empty_page = buffer.tail(Some(5), Some(10));
+        assert!(empty_page.entries.is_empty());
+
+        // Clear removes entries, preserves monotonic next_seq
+        let after_clear_seq = buffer.clear();
+        assert_eq!(after_clear_seq, 6);
+        let cleared = buffer.tail(None, None);
+        assert!(cleared.entries.is_empty());
+        assert_eq!(cleared.next_seq, 6);
+        assert_eq!(cleared.dropped_count, 0);
+
+        // Next entry continues from 6
+        let entry = buffer.push("system", "info", "after clear".to_owned(), false);
+        assert_eq!(entry.seq, 6);
+        assert_eq!(buffer.tail(Some(5), Some(10)).next_seq, 7);
+    }
+
+    #[test]
+    fn lossy_line_reader_handles_invalid_utf8_crlf_and_final_line_without_newline() {
+        let input: &[u8] = b"first line\r\nbad \xff\xfe bytes\nlast-no-newline";
+        let mut reader = std::io::Cursor::new(input);
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_lossy_line(&mut reader, &mut buf).unwrap(),
+            Some("first line".to_owned())
+        );
+        assert_eq!(
+            read_lossy_line(&mut reader, &mut buf).unwrap(),
+            Some("bad \u{FFFD}\u{FFFD} bytes".to_owned())
+        );
+        assert_eq!(
+            read_lossy_line(&mut reader, &mut buf).unwrap(),
+            Some("last-no-newline".to_owned())
+        );
+        assert_eq!(read_lossy_line(&mut reader, &mut buf).unwrap(), None);
     }
 }

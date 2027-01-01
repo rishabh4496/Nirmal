@@ -25,10 +25,10 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast
 from urllib.parse import parse_qsl
 
-from fastapi import Depends, FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -65,10 +65,10 @@ from nirmal.core.models_v2 import (
 )
 from nirmal.muxer.subtitles import resolve_subtitle_container
 
-from .capabilities import CapabilityCache
+from .capabilities import SUBTITLE_CHECKPOINTS, CapabilityCache
 from .jobs import GpuWorkGate, ScanJobDispatcher, _restore_worker
 from .lora import create_lora_router
-from .model_hub import DEFAULT_MODELS_ROOT, ModelHub, ModelHubError, autodiscovery_enabled, create_model_hub_router, detector_reason_for_root
+from .model_hub import LocalRuntime, ModelHub, ModelHubError, create_model_hub_router, detector_reason_for_root
 from .preview import create_preview_router
 from .registry import (
     BY_ID,
@@ -82,6 +82,7 @@ from .registry import (
 )
 from .v2_dispatch import V2Executor, V2JobDispatcher, V2SubmissionFailed, V2WorkerUnavailable
 from .v2_executor import ProductionV2Executor
+from nirmal.core.log_buffer import get_process_log_buffer, install_asyncio_exception_handler
 
 logger = logging.getLogger(__name__)
 
@@ -382,7 +383,7 @@ class _SecurityMiddleware:
                 if item.strip()
             }
             allowed_methods = CORS_ALLOWED_METHODS if is_v2_path else ("GET", "POST", "PUT", "PATCH", "DELETE")
-            allowed_headers = CORS_ALLOWED_REQUEST_HEADERS if is_v2_path else ("authorization", "content-type", "accept")
+            allowed_headers = CORS_ALLOWED_REQUEST_HEADERS if is_v2_path else ("authorization", "content-type", "accept", "last-event-id")
             method_ok = len(requested_method) == 1 and requested_method[0].decode("ascii", "replace").upper() in allowed_methods
             headers_ok = requested_header_names <= set(allowed_headers)
             if not method_ok or not headers_ok:
@@ -445,7 +446,7 @@ class _SecurityMiddleware:
             if not delivered:
                 delivered = True
                 return {"type": "http.request", "body": body, "more_body": False}
-            return {"type": "http.disconnect"}
+            return await receive()
 
         await self.app(scope, replay_receive, send_cors)
 
@@ -756,18 +757,24 @@ def _weight_root_candidates() -> list[str]:
     return list(dict.fromkeys(roots))
 
 
+# The hub's LocalRuntime, bound by create_app so module-level probes see the same
+# adopted roots (manifest) as the hub. Unbound, probes fall back to env-only roots.
+_ROOT_RUNTIME: LocalRuntime | None = None
+
+
+def _root_runtime() -> LocalRuntime:
+    return _ROOT_RUNTIME if _ROOT_RUNTIME is not None else LocalRuntime()
+
+
 def _upscale_root_candidates() -> list[Path]:
-    """Read-only upscaler roots: explicit upscale root, shared weight roots, then ``<core>/models/upscale``."""
-    explicit_upscale = bool(os.environ.get("NIRMAL_UPSCALE_MODEL_ROOT", "").strip())
-    explicit_weights = bool(os.environ.get("NIRMAL_WEIGHTS_ROOTS", "").strip())
-    roots = [Path(part) for part in os.environ.get("NIRMAL_UPSCALE_MODEL_ROOT", "").split(os.pathsep) if part]
-    roots.extend(Path(root) for root in _weight_root_candidates())
-    if autodiscovery_enabled() and not explicit_upscale and not explicit_weights:
-        roots.append(DEFAULT_MODELS_ROOT / "upscale")
-    unique: dict[str, Path] = {}
-    for root in roots:
-        unique.setdefault(os.path.normcase(str(root)), root)
-    return [root for root in unique.values() if root.is_dir()]
+    """Read-only upscaler roots, with the same precedence as ``LocalRuntime.upscale_roots()``.
+
+    Explicit upscale root, then ``<weights_root>/upscale`` for each configured weight
+    root plus the adopted roots, then ``<core>/models/upscale`` (autodiscovery, unless
+    an explicit upscale root is set). Setting ``NIRMAL_WEIGHTS_ROOTS`` does not
+    disable the core models tree.
+    """
+    return _root_runtime().upscale_roots()
 
 
 def _upscale_engine_status(package: Any, model_id: str) -> Any:
@@ -886,13 +893,15 @@ def _subtitle_engine_status(settings: SubtitleSettings | None) -> Any | None:
         engine = importlib.import_module("nirmal.subtitles.engine")
     except ImportError:
         return None
-    model_root = os.environ.get("NIRMAL_SUBTITLE_MODEL_ROOT")
+    # Same root precedence as LocalRuntime.subtitle_model_root(): NIRMAL_SUBTITLE_MODEL_ROOT,
+    # then <NIRMAL_WEIGHTS_ROOTS>/subtitles and <KUKKIRI_WEIGHTS_ROOT>/subtitles.
+    model_root = _root_runtime().subtitle_model_root()
     kwargs: dict[str, Any] = {
         "checkpoint": settings.checkpoint if settings is not None else engine.CHECKPOINT,
         "device": settings.device if settings is not None else "auto",
     }
-    if model_root:
-        kwargs["model_root"] = Path(model_root)
+    if model_root is not None:
+        kwargs["model_root"] = model_root
     try:
         if "use_cache" in inspect.signature(engine.engine_status).parameters:
             kwargs["use_cache"] = True
@@ -1284,6 +1293,8 @@ def create_app(
     ``engine_status_provider`` is a test seam for v2 preflight branching only; it
     is never used for inference, checkpoint validation, or output publication.
     """
+    log_buffer = get_process_log_buffer()
+    log_buffer.add_secret(session_token)
     allowed_origins = _parse_allowed_origins(os.environ.get("NIRMAL_ALLOWED_ORIGIN"))
     credentials: dict[str, str | None] = {"huggingface": None}
     model_hub = ModelHub.for_store_dir(
@@ -1291,6 +1302,8 @@ def create_app(
         hf_token_provider=lambda: credentials["huggingface"],
     )
     runtime = model_hub.runtime
+    global _ROOT_RUNTIME
+    _ROOT_RUNTIME = runtime
     import_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nirmal-model-import")
     import_stop = threading.Event()
     import_lock = asyncio.Lock()
@@ -1342,6 +1355,7 @@ def create_app(
     closing = False
 
     async def startup() -> None:
+        install_asyncio_exception_handler(asyncio.get_running_loop(), log_buffer)
         await asyncio.to_thread(store.initialize)
         await asyncio.to_thread(store.recover_interrupted)
         await v2_dispatcher.startup()
@@ -1400,6 +1414,8 @@ def create_app(
 
     @app.exception_handler(ModelHubError)
     async def model_hub_error(_: Request, exc: ModelHubError) -> JSONResponse:
+        if exc.status >= 500:
+            logger.error("Model Hub request failed.", exc_info=exc, extra={"source": "http"})
         return JSONResponse(status_code=exc.status, content=_error_content(exc.code, exc.message, exc.retryable, exc.details))
 
     @app.exception_handler(RequestValidationError)
@@ -1416,6 +1432,8 @@ def create_app(
     @app.exception_handler(NirmalError)
     async def nirmal_error(_: Request, exc: NirmalError) -> JSONResponse:
         status = _core_error_status(exc)
+        if status >= 500:
+            logger.error("Core API request failed.", exc_info=exc, extra={"source": "http"})
         # Core messages are written for clients, and 409s must carry their reason.
         message = exc.message if status != 500 else "An internal error occurred."
         retryable = bool(getattr(exc, "retryable", status == 503))
@@ -1437,7 +1455,8 @@ def create_app(
         return JSONResponse(status_code=status, content=_error_content(code, message))
 
     @app.exception_handler(Exception)
-    async def internal_error(_: Request, __: Exception) -> JSONResponse:
+    async def internal_error(_: Request, exc: Exception) -> JSONResponse:
+        logger.error("Unhandled HTTP request failure.", exc_info=exc, extra={"source": "http"})
         return JSONResponse(status_code=500, content=_error_content("internal_error", "An internal error occurred."))
 
     async def describe_models() -> list[dict[str, Any]]:
@@ -1724,6 +1743,11 @@ def create_app(
             "face_identity_lock": observed["face_identity_lock"],
             "onnx_cuda_ep": observed["onnx_cuda_ep"],
             "performance_modes": observed["performance_modes"],
+            # Missing observations fail closed (not available / unknown) rather than erroring.
+            "nvenc_available": bool(observed.get("nvenc_available", False)),
+            "subtitle_checkpoints": list(observed.get("subtitle_checkpoints", SUBTITLE_CHECKPOINTS)),
+            "subtitle_checkpoint_availability": observed.get("subtitle_checkpoint_availability", {}),
+            "optional_backends": observed.get("optional_backends", {}),
         }
 
     @app.get("/api/v2/models")
@@ -1897,6 +1921,61 @@ def create_app(
     async def health() -> dict[str, Any]:
         return {"protocol_version": 1, "session_id": session_id, "state": "ready", "core_version": __version__}
 
+    @app.get("/api/v1/logs")
+    async def terminal_logs(
+        after_seq: int = Query(0, ge=0), limit: int = Query(200), level: str | None = None,
+        source: str | None = None, job_id: str | None = None,
+    ) -> dict[str, Any]:
+        return log_buffer.snapshot(after_seq=after_seq, limit=max(1, min(limit, 1000)), level=level, source=source, job_id=job_id)
+
+    @app.get("/api/v1/logs/stream")
+    async def terminal_log_stream(
+        request: Request, after_seq: int = Query(0, ge=0), level: str | None = None,
+        source: str | None = None, job_id: str | None = None,
+        last_event_id: str | None = Header(None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        if last_event_id:
+            try:
+                after_seq = max(after_seq, int(last_event_id))
+            except ValueError:
+                pass
+        queue = log_buffer.subscribe()
+
+        async def events() -> Any:
+            cursor = after_seq
+            try:
+                while True:
+                    replay = log_buffer.snapshot(after_seq=cursor, limit=1000, level=level, source=source, job_id=job_id)
+                    for entry in replay["entries"]:
+                        cursor = entry["seq"]
+                        yield f"id: {cursor}\nevent: log\ndata: {json.dumps(entry, separators=(',', ':'))}\n\n"
+                    if not replay["truncated"] or not replay["entries"]:
+                        break
+                while not await request.is_disconnected():
+                    try:
+                        entry = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if entry["seq"] <= cursor:
+                        continue
+                    if level is not None and entry["level"] != level.upper():
+                        continue
+                    if source is not None and entry["source"] != source:
+                        continue
+                    if job_id is not None and entry["job_id"] != job_id:
+                        continue
+                    cursor = entry["seq"]
+                    yield f"id: {cursor}\nevent: log\ndata: {json.dumps(entry, separators=(',', ':'))}\n\n"
+            finally:
+                log_buffer.unsubscribe(queue)
+
+        return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.post("/api/v1/logs/clear")
+    async def clear_terminal_logs() -> dict[str, Any]:
+        return {"cleared": True, "next_seq": log_buffer.clear()}
+
     @app.get("/api/v1/capabilities")
     async def capabilities() -> dict[str, Any]:
         observed = await capability_cache.get(credentials["huggingface"] is not None)
@@ -1973,6 +2052,7 @@ def create_app(
     @app.put("/api/v1/credentials/huggingface")
     async def put_huggingface_credential(body: _CredentialBody = _V1_CREDENTIAL_BODY) -> dict[str, bool]:
         credentials["huggingface"] = body.token
+        log_buffer.add_secret(body.token)
         return {"configured": True}
 
     @app.delete("/api/v1/credentials/huggingface")

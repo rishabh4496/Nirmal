@@ -2,7 +2,12 @@ use serde::Serialize;
 use tauri::{Manager, State};
 
 mod core_runtime;
-use core_runtime::{CoreConnection, CoreRuntime, RuntimeConfigSnapshot, UserRuntimeConfig};
+use core_runtime::{
+    CoreConnection, CoreLogTailResponse, CoreRuntime, RuntimeConfigSnapshot, UserRuntimeConfig,
+};
+pub mod bootstrap;
+pub use core_runtime::inject_managed_ffmpeg_env;
+pub mod updater;
 mod upscale_picker;
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,25 +44,25 @@ fn shell_status(runtime: &CoreRuntime, connection: &CoreConnection) -> ShellStat
 }
 
 #[tauri::command]
-fn get_shell_status(runtime: State<'_, CoreRuntime>) -> ShellStatus {
+fn get_shell_status(runtime: State<'_, std::sync::Arc<CoreRuntime>>) -> ShellStatus {
     let connection = runtime.connection();
     shell_status(&runtime, &connection)
 }
 
 #[tauri::command]
-fn get_core_connection(runtime: State<'_, CoreRuntime>) -> CoreConnection {
+fn get_core_connection(runtime: State<'_, std::sync::Arc<CoreRuntime>>) -> CoreConnection {
     runtime.connection()
 }
 
 #[tauri::command]
-fn get_runtime_config(runtime: State<'_, CoreRuntime>) -> RuntimeConfigSnapshot {
+fn get_runtime_config(runtime: State<'_, std::sync::Arc<CoreRuntime>>) -> RuntimeConfigSnapshot {
     runtime.runtime_config_snapshot()
 }
 
 #[tauri::command]
 fn save_runtime_config(
     config: UserRuntimeConfig,
-    runtime: State<'_, CoreRuntime>,
+    runtime: State<'_, std::sync::Arc<CoreRuntime>>,
 ) -> Result<RuntimeRestartStatus, String> {
     let core_connection = runtime.save_runtime_config(config)?;
     Ok(RuntimeRestartStatus {
@@ -67,11 +72,205 @@ fn save_runtime_config(
 }
 
 #[tauri::command]
-fn reset_runtime_config(runtime: State<'_, CoreRuntime>) -> Result<RuntimeRestartStatus, String> {
+fn reset_runtime_config(
+    runtime: State<'_, std::sync::Arc<CoreRuntime>>,
+) -> Result<RuntimeRestartStatus, String> {
     let core_connection = runtime.reset_runtime_config()?;
     Ok(RuntimeRestartStatus {
         shell_status: shell_status(&runtime, &core_connection),
         core_connection,
+    })
+}
+
+#[tauri::command]
+fn get_core_log_tail(
+    runtime: State<'_, std::sync::Arc<CoreRuntime>>,
+    after_seq: Option<u64>,
+    limit: Option<usize>,
+) -> CoreLogTailResponse {
+    runtime.get_log_tail(after_seq, limit)
+}
+
+#[tauri::command]
+fn clear_core_logs(runtime: State<'_, std::sync::Arc<CoreRuntime>>) -> u64 {
+    runtime.clear_logs()
+}
+
+#[tauri::command]
+fn get_standalone_bootstrap_status(
+    manager: State<'_, bootstrap::BootstrapManager>,
+) -> bootstrap::StandaloneBootstrapStatus {
+    manager.status()
+}
+
+#[tauri::command]
+async fn install_standalone_component(
+    app: tauri::AppHandle,
+    runtime: State<'_, std::sync::Arc<CoreRuntime>>,
+    manager: State<'_, bootstrap::BootstrapManager>,
+    component: String,
+    profile: Option<String>,
+) -> Result<bootstrap::StandaloneBootstrapStatus, String> {
+    manager.set_app_handle(app);
+    let runtime = std::sync::Arc::clone(&runtime);
+    let manager = manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.install(&runtime, &component, profile.as_deref())
+    })
+    .await
+    .map_err(|error| format!("Standalone installation task failed: {error}"))?
+}
+
+#[tauri::command]
+fn cancel_standalone_install(manager: State<'_, bootstrap::BootstrapManager>) -> bool {
+    manager.cancel()
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    manual: Option<bool>,
+    manifest_url: Option<String>,
+) -> Result<updater::UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ctx = updater::UpdaterContext::default();
+        updater::check_for_updates_with_manifest(
+            &ctx,
+            manual.unwrap_or(false),
+            manifest_url.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| format!("Update check task failed: {error}"))
+}
+
+#[tauri::command]
+fn get_update_state() -> updater::UpdateState {
+    updater::get_update_state(&updater::UpdaterContext::default())
+}
+
+#[tauri::command]
+fn set_auto_update_check(enabled: bool) -> Result<updater::UpdateState, updater::UpdateError> {
+    updater::set_auto_update_check(&updater::UpdaterContext::default(), enabled)
+}
+
+#[tauri::command]
+fn snooze_update(
+    version: String,
+    hours: Option<u64>,
+) -> Result<updater::UpdateState, updater::UpdateError> {
+    updater::snooze_update(
+        &updater::UpdaterContext::default(),
+        version,
+        hours.unwrap_or(24),
+    )
+}
+
+#[tauri::command]
+async fn download_and_stage_update(
+    app: tauri::AppHandle,
+    manifest_url: Option<String>,
+) -> Result<updater::StagedUpdate, updater::UpdateError> {
+    use tauri::Emitter;
+    tauri::async_runtime::spawn_blocking(move || {
+        let ctx = updater::UpdaterContext::default();
+        updater::download_and_stage_update(&ctx, manifest_url.as_deref(), |progress| {
+            let _ = app.emit("update-progress", progress);
+        })
+    })
+    .await
+    .map_err(|error| updater::UpdateError {
+        code: "update_download_task_failed".to_owned(),
+        message: error.to_string(),
+    })?
+}
+
+#[tauri::command]
+async fn apply_staged_update(
+    runtime: State<'_, std::sync::Arc<CoreRuntime>>,
+    staged_id: Option<String>,
+    launch_after: Option<bool>,
+) -> Result<updater::ApplyUpdateResult, updater::UpdateError> {
+    let runtime = std::sync::Arc::clone(&runtime);
+    tauri::async_runtime::spawn_blocking(move || {
+        let staged_id = staged_id.ok_or_else(|| updater::UpdateError {
+            code: "missing_staged_id".to_owned(),
+            message: "A staged update ID is required.".to_owned(),
+        })?;
+        let staged = updater::load_staged_update(&updater::UpdaterContext::default(), &staged_id)?;
+        let install_dir = std::env::current_exe()
+            .map_err(|error| updater::UpdateError {
+                code: "install_directory_unavailable".to_owned(),
+                message: error.to_string(),
+            })?
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .ok_or_else(|| updater::UpdateError {
+                code: "install_directory_unavailable".to_owned(),
+                message: "The application executable has no parent directory.".to_owned(),
+            })?;
+        updater::verify_staged_update_payload(&updater::UpdaterContext::default(), &staged)?;
+        stop_core_runtime_for_update(&runtime)?;
+        updater::apply_staged_update(
+            &updater::UpdaterContext::default(),
+            &staged,
+            &install_dir,
+            launch_after.unwrap_or(true),
+        )
+    })
+    .await
+    .map_err(|error| updater::UpdateError {
+        code: "update_apply_task_failed".to_owned(),
+        message: error.to_string(),
+    })?
+}
+
+fn stop_core_runtime_for_update(runtime: &CoreRuntime) -> Result<(), updater::UpdateError> {
+    let connection = runtime.connection();
+    if !connection.connected {
+        return Ok(());
+    }
+    let port = connection.port.ok_or_else(|| updater::UpdateError {
+        code: "core_runtime_shutdown_failed".to_owned(),
+        message: "The running core runtime did not expose its local port.".to_owned(),
+    })?;
+    let token = connection
+        .session_token
+        .ok_or_else(|| updater::UpdateError {
+            code: "core_runtime_shutdown_failed".to_owned(),
+            message: "The running core runtime did not expose its session token.".to_owned(),
+        })?;
+    let response = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(2))
+        .timeout_read(std::time::Duration::from_secs(2))
+        .timeout_write(std::time::Duration::from_secs(2))
+        .build()
+        .post(&format!("http://127.0.0.1:{port}/api/v1/shutdown"))
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|error| updater::UpdateError {
+            code: "core_runtime_shutdown_failed".to_owned(),
+            message: format!("Could not request a clean core runtime shutdown: {error}"),
+        })?;
+    if response.status() != 202 {
+        return Err(updater::UpdateError {
+            code: "core_runtime_shutdown_failed".to_owned(),
+            message: format!(
+                "The core runtime rejected its shutdown request (HTTP {}).",
+                response.status()
+            ),
+        });
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < deadline {
+        if !runtime.connection().connected {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(updater::UpdateError {
+        code: "core_runtime_shutdown_timeout".to_owned(),
+        message: "The core runtime did not exit cleanly before the update timeout.".to_owned(),
     })
 }
 
@@ -80,7 +279,18 @@ pub fn run() {
         .setup(|app| {
             let resource_dir = app.path().resource_dir().ok();
             let app_data_dir = app.path().app_data_dir().ok();
-            app.manage(CoreRuntime::start(resource_dir, app_data_dir));
+            let app_handle = app.handle().clone();
+            app.manage(std::sync::Arc::new(CoreRuntime::start_with_app_handle(
+                resource_dir,
+                app_data_dir,
+                Some(app_handle),
+            )));
+            let bootstrap_manager = bootstrap::BootstrapManager::default();
+            bootstrap_manager.set_app_handle(app.handle().clone());
+            if let Some(app_data_dir) = app.path().app_data_dir().ok() {
+                bootstrap_manager.set_runtime_config_file(app_data_dir.join("runtime_config.json"));
+            }
+            app.manage(bootstrap_manager);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -89,6 +299,17 @@ pub fn run() {
             get_runtime_config,
             save_runtime_config,
             reset_runtime_config,
+            get_core_log_tail,
+            clear_core_logs,
+            get_standalone_bootstrap_status,
+            install_standalone_component,
+            cancel_standalone_install,
+            check_for_updates,
+            get_update_state,
+            set_auto_update_check,
+            snooze_update,
+            download_and_stage_update,
+            apply_staged_update,
             upscale_picker::pick_upscale_files,
             upscale_picker::pick_upscale_folder,
             upscale_picker::pick_output_directory,

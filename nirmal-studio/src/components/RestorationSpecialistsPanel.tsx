@@ -2,6 +2,8 @@ import { useId, useRef, type KeyboardEvent } from 'react'
 
 export type PerformanceMode = 'turbo_trt' | 'balanced' | 'cinema'
 export type FaceEnhancementBackend = 'auto' | 'codeformer' | 'gfpgan'
+export type BlurRestorationBackend = 'auto' | 'restormer_defocus' | 'restormer_motion' | 'off'
+export type PriorDemosaicSensitivity = 'normal' | 'high'
 export type IdentityAnchorMode = 'auto_closeups' | 'custom_reference'
 
 export interface RestorationSpecialistsValue {
@@ -14,6 +16,8 @@ export interface RestorationSpecialistsValue {
   identity_anchor_mode: IdentityAnchorMode
   reference_face_path: string | null
   reference_face_preview_url?: string | null
+  blur_backend?: BlurRestorationBackend
+  prior_demosaic_sensitivity?: PriorDemosaicSensitivity
 }
 
 export type RestorationBlockerCode =
@@ -312,6 +316,8 @@ export function RestorationSpecialistsPanel({
   const ids = {
     modeHint: `${uid}-mode-hint`,
     generalCheck: `${uid}-general-check`,
+    blurBackend: `${uid}-blur-backend`,
+    priorSensitivity: `${uid}-prior-sensitivity`,
     faceCheck: `${uid}-face-check`,
     faceBackend: `${uid}-face-backend`,
     faceBackendHint: `${uid}-face-backend-hint`,
@@ -456,6 +462,46 @@ export function RestorationSpecialistsPanel({
               </span>
             </span>
           </label>
+          {value.restore_general_enabled && (
+            <div className="nrm-restoration-drawer">
+              <label className="nrm-restoration-field" htmlFor={ids.blurBackend}>
+                <span className="nrm-restoration-label">Blur restoration backend</span>
+                <select
+                  id={ids.blurBackend}
+                  aria-label="Blur restoration backend"
+                  value={value.blur_backend ?? 'auto'}
+                  disabled={disabled}
+                  className="nrm-restoration-select"
+                  onChange={(event) => {
+                    const nextBlur = event.currentTarget.value as BlurRestorationBackend
+                    patch({ blur_backend: nextBlur })
+                  }}
+                >
+                  <option value="auto">Auto (defocus / motion routing)</option>
+                  <option value="restormer_defocus">Restormer Defocus Deblur</option>
+                  <option value="restormer_motion">Restormer Motion Deblur</option>
+                  <option value="off">Off (skip localized blur specialist)</option>
+                </select>
+              </label>
+              <label className="nrm-restoration-field" htmlFor={ids.priorSensitivity}>
+                <span className="nrm-restoration-label">Prior-demosaic sensitivity</span>
+                <select
+                  id={ids.priorSensitivity}
+                  aria-label="Prior-demosaic sensitivity"
+                  value={value.prior_demosaic_sensitivity ?? 'normal'}
+                  disabled={disabled}
+                  className="nrm-restoration-select"
+                  onChange={(event) => {
+                    const nextPrior = event.currentTarget.value as PriorDemosaicSensitivity
+                    patch({ prior_demosaic_sensitivity: nextPrior })
+                  }}
+                >
+                  <option value="normal">Normal</option>
+                  <option value="high">High (catch faint prior-demosaic residue)</option>
+                </select>
+              </label>
+            </div>
+          )}
         </div>
 
         <div className="nrm-restoration-item" data-active={value.face_enhancement_enabled ? 'true' : 'false'}>

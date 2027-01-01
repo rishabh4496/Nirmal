@@ -26,6 +26,7 @@ from .models import (
     TeaCache,
     VerificationSettings,
 )
+from nirmal.scanner.artifact_sampler import ARTIFACT_TYPE_CATALOG
 
 
 class StrictV2Model(BaseModel):
@@ -163,6 +164,8 @@ class RestorationSettings(StrictV2Model):
     """Restoration-only subset; output paths and final encoding stay in v2 output."""
     detector_id: Literal["rfdetr-seg-medium"] = "rfdetr-seg-medium"
     model_id: str = "kiyo-ltx-v1.2"
+    selected_artifact_types: list[str] | None = None
+    blur_backend: Literal["auto", "restormer_defocus", "restormer_motion", "off"] = "auto"
     restore_general_enabled: bool = True
     face_enhancement_enabled: bool = False
     face_backend: Literal["auto", "codeformer", "gfpgan"] = "gfpgan"
@@ -199,6 +202,21 @@ class RestorationSettings(StrictV2Model):
     def valid_reference_face_path(cls, value: str | None) -> str | None:
         return _absolute_local_path(value, "restoration_settings.reference_face_path") if value is not None else None
 
+    @field_validator("selected_artifact_types")
+    @classmethod
+    def valid_selected_artifact_types(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        selected: list[str] = []
+        seen: set[str] = set()
+        for artifact_type in value:
+            if artifact_type not in ARTIFACT_TYPE_CATALOG:
+                raise ValueError(f"unknown selected artifact type: {artifact_type}")
+            if artifact_type not in seen:
+                selected.append(artifact_type)
+                seen.add(artifact_type)
+        return selected
+
     @model_validator(mode="after")
     def valid_device_policy(self) -> RestorationSettings:
         if self.device_policy is DevicePolicy.EXPLICIT and not self.device_ids:
@@ -213,6 +231,8 @@ class RestorationSettings(StrictV2Model):
                 "restore_general_enabled",
                 "face_enhancement_enabled",
                 "face_backend",
+                "blur_backend",
+                "selected_artifact_types",
                 "face_identity_lock_enabled",
                 "allow_non_commercial_identity_models",
                 "reference_face_path",

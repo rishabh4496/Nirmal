@@ -11,12 +11,13 @@ probe cannot make processing look ready.
 from __future__ import annotations
 
 import asyncio
-import shutil
+import logging
 import threading
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 from nirmal.core import JobStore
+from nirmal.core.media_tools import resolve_media_tool
 from nirmal.core.models_v2 import (
     COMBINED_SUBTITLE_MODES,
     CONVERT_MODES,
@@ -25,6 +26,8 @@ from nirmal.core.models_v2 import (
     VIDEO_ONLY_MODES,
     VIDEO_REQUIRED_MODES,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class V2WorkerUnavailable(RuntimeError):
@@ -102,7 +105,7 @@ class V2JobDispatcher:
 
     @staticmethod
     def _muxer_ready() -> bool:
-        return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+        return resolve_media_tool("ffmpeg") is not None and resolve_media_tool("ffprobe") is not None
 
     @property
     def processing_workers_ready(self) -> bool:
@@ -274,6 +277,7 @@ class V2JobDispatcher:
                         await asyncio.to_thread(self._store.complete_v2_stop, job_id)
                 raise
             except Exception as exc:
+                logger.error("V2 worker rejected job %s.", job_id, exc_info=exc, extra={"source": "job", "job_id": job_id})
                 if self._active_jobs.get(job_id) is token:
                     self._active_jobs.pop(job_id, None)
                     stop_requested = self._store.release_v2_dispatch_claim(job_id, token)

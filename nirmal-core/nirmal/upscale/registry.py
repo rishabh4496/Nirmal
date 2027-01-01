@@ -218,7 +218,7 @@ _MODELS: tuple[ModelSpec, ...] = (
             "(not the Spandrel single-frame image loader)."
         ),
         supported_scales=(2.0, 4.0),
-        temporal_stability_modes=("off", "balanced", "high"),
+        temporal_stability_modes=("off", "flow_confidence"),
         detail_levels=("conservative", "balanced", "high"),
     ),
     _candidate("generative.flashvsr-v1-1", "FlashVSR v1.1", GENERATIVE, generative=True),
@@ -246,7 +246,7 @@ _MODELS: tuple[ModelSpec, ...] = (
             "and decode_every=8."
         ),
         supported_scales=(2.0, 4.0),
-        temporal_stability_modes=("off", "balanced", "high"),
+        temporal_stability_modes=("off", "flow_confidence"),
         detail_levels=("conservative", "balanced", "high"),
         experimental=True,
     ),

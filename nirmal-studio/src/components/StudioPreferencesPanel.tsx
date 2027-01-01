@@ -7,6 +7,18 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
+import {
+  CURRENT_APP_VERSION,
+  checkForUpdates,
+  getUpdateState,
+  loadCustomManifestUrl,
+  saveCustomManifestUrl,
+  setAutoUpdateCheck,
+  shouldShowUpdateNotification,
+  validateManifestUrl,
+  type UpdateCheckResult,
+  type UpdateState,
+} from '../lib/updaterClient'
 
 export const PREFERENCES_STORAGE_KEY = 'nirmal.studio-preferences.v1'
 
@@ -336,18 +348,112 @@ function describeEffectiveMotion(
   return 'Full interface motion is active (OS reduced motion is off).'
 }
 
+function formatUpdateTimestamp(iso: string | null | undefined): string {
+  if (!iso) return 'Never'
+  const parsed = Date.parse(iso)
+  if (!Number.isFinite(parsed)) return iso
+  try {
+    return new Date(parsed).toLocaleString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+  } catch {
+    return iso
+  }
+}
+
+export function describeUpdateCheckOutcome(result: UpdateCheckResult | null): string | null {
+  if (!result) return null
+  switch (result.status) {
+    case 'update_available':
+      return result.target_version
+        ? `Nirmal v${result.target_version} is available.`
+        : 'A newer version of Nirmal Studio is available.'
+    case 'up_to_date':
+      return `You are up to date (v${result.current_version}).`
+    case 'offline':
+      return result.message || 'Offline: could not reach the update feed.'
+    case 'unsupported':
+      return result.message || 'In-app update checks require the Nirmal Studio desktop shell.'
+    case 'error':
+      return result.error || result.message || 'Update check failed.'
+  }
+}
+
 export interface StudioPreferencesPanelProps {
   /** Opens the panel on initial render; primarily useful for SSR inspection and tests. */
   defaultOpen?: boolean
+  /** 'floating' (default) renders the fixed bottom-left trigger & modal; 'embedded' renders the Software Updates card inline. */
+  variant?: 'floating' | 'embedded'
+  /** Installed application version label. */
+  appVersion?: string
+  /** Live updater state from Tauri backend. */
+  updateState?: UpdateState | null
+  /** Most recent update check result. */
+  updateCheckResult?: UpdateCheckResult | null
+  /** True while an update check is in flight. */
+  checkingForUpdates?: boolean
+  /** Optional custom manifest feed URL override. */
+  customManifestUrl?: string
+  /** Callback when automatic launch update checking is toggled. */
+  onToggleAutoUpdateCheck?: (enabled: boolean) => void | Promise<void>
+  /** Callback when user triggers a manual update check. */
+  onCheckForUpdatesNow?: (manifestUrl?: string) => void | Promise<void>
+  /** Callback when user updates the custom manifest feed URL. */
+  onCustomManifestUrlChange?: (url: string) => void
 }
 
-export function StudioPreferencesPanel({ defaultOpen = false }: StudioPreferencesPanelProps) {
+interface UpdaterSyncDetail {
+  appVersion?: string
+  updateState?: UpdateState | null
+  updateCheckResult?: UpdateCheckResult | null
+  checkingForUpdates?: boolean
+  customManifestUrl?: string
+}
+
+export function StudioPreferencesPanel({
+  defaultOpen = false,
+  variant = 'floating',
+  appVersion,
+  updateState: propUpdateState,
+  updateCheckResult: propUpdateCheckResult,
+  checkingForUpdates: propCheckingForUpdates,
+  customManifestUrl: propCustomManifestUrl,
+  onToggleAutoUpdateCheck,
+  onCheckForUpdatesNow,
+  onCustomManifestUrlChange,
+}: StudioPreferencesPanelProps) {
   const [open, setOpen] = useState(defaultOpen)
   const [preferences, setPreferences] = useState<StudioPreferences>(() => loadStudioPreferences())
   const [osPrefersReducedMotion, setOsPrefersReducedMotion] = useState<boolean>(() =>
     readOsPrefersReducedMotion(),
   )
   const [statusNote, setStatusNote] = useState('')
+  const [syncedAppVersion, setSyncedAppVersion] = useState<string>(appVersion ?? CURRENT_APP_VERSION)
+  const [localUpdateState, setLocalUpdateState] = useState<UpdateState | null>(propUpdateState ?? null)
+  const [localCheckResult, setLocalCheckResult] = useState<UpdateCheckResult | null>(propUpdateCheckResult ?? null)
+  const [localChecking, setLocalChecking] = useState(false)
+  const [localManifestUrl, setLocalManifestUrl] = useState<string>(() =>
+    propCustomManifestUrl ?? loadCustomManifestUrl(),
+  )
+  const [feedDraft, setFeedDraft] = useState<string>(() =>
+    propCustomManifestUrl ?? loadCustomManifestUrl(),
+  )
+  const [feedValidationError, setFeedValidationError] = useState<string | null>(null)
+  const [feedSavedNote, setFeedSavedNote] = useState<string | null>(null)
+  const [autoCheckError, setAutoCheckError] = useState<string | null>(null)
+
+  const effectiveAppVersion = appVersion ?? syncedAppVersion ?? localUpdateState?.current_version ?? CURRENT_APP_VERSION
+  const effectiveUpdateState = propUpdateState !== undefined ? propUpdateState : localUpdateState
+  const effectiveCheckResult = propUpdateCheckResult !== undefined ? propUpdateCheckResult : localCheckResult
+  const effectiveChecking = propCheckingForUpdates !== undefined ? propCheckingForUpdates : localChecking
+  const effectiveManifestUrl = propCustomManifestUrl !== undefined ? propCustomManifestUrl : localManifestUrl
+  const autoCheckEnabled = effectiveUpdateState?.auto_check_enabled ?? true
+  const hasAvailableUpdate = shouldShowUpdateNotification(effectiveCheckResult, effectiveUpdateState)
+  const updateOutcomeText = describeUpdateCheckOutcome(effectiveCheckResult)
 
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const dialogRef = useRef<HTMLDivElement | null>(null)
@@ -359,6 +465,169 @@ export function StudioPreferencesPanel({ defaultOpen = false }: StudioPreference
   const titleId = `${baseId}-title`
   const descId = `${baseId}-desc`
   const scaleInputId = `${baseId}-font-scale`
+  const feedInputId = `${baseId}-update-feed-url`
+
+  useEffect(() => {
+    if (propCustomManifestUrl !== undefined) {
+      setFeedDraft(propCustomManifestUrl)
+    }
+  }, [propCustomManifestUrl])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    if (propUpdateState !== undefined || propUpdateCheckResult !== undefined) return
+    let active = true
+    void getUpdateState().then((loaded) => {
+      if (active) {
+        setLocalUpdateState(loaded)
+        if (loaded.feed_url) {
+          setLocalManifestUrl((prev) => prev || loaded.feed_url || '')
+          setFeedDraft((prev) => prev || loaded.feed_url || '')
+        }
+      }
+    })
+    const onUpdaterSync = (event: Event) => {
+      const detail = (event as CustomEvent<UpdaterSyncDetail>).detail
+      if (!detail) return
+      if (detail.appVersion) setSyncedAppVersion(detail.appVersion)
+      if (detail.updateState !== undefined) setLocalUpdateState(detail.updateState)
+      if (detail.updateCheckResult !== undefined) setLocalCheckResult(detail.updateCheckResult)
+      if (typeof detail.checkingForUpdates === 'boolean') setLocalChecking(detail.checkingForUpdates)
+      if (typeof detail.customManifestUrl === 'string') {
+        setLocalManifestUrl(detail.customManifestUrl)
+        setFeedDraft(detail.customManifestUrl)
+      }
+    }
+    window.addEventListener('nirmal:updater-sync', onUpdaterSync)
+    return () => {
+      active = false
+      window.removeEventListener('nirmal:updater-sync', onUpdaterSync)
+    }
+  }, [propUpdateCheckResult, propUpdateState])
+
+  const handleToggleAutoCheck = useCallback(async (nextEnabled: boolean) => {
+    setAutoCheckError(null)
+    try {
+      if (onToggleAutoUpdateCheck) {
+        await onToggleAutoUpdateCheck(nextEnabled)
+        return
+      }
+      const updated = await setAutoUpdateCheck(nextEnabled)
+      setLocalUpdateState(updated)
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('nirmal:updater-state-changed', { detail: { state: updated } }))
+      }
+    } catch (error) {
+      const message = error instanceof Error && error.message.trim().length > 0
+        ? error.message.trim()
+        : 'Failed to save automatic update preference.'
+      setAutoCheckError(message)
+    }
+  }, [onToggleAutoUpdateCheck])
+
+  const propagateClearFeedToBackend = useCallback(async () => {
+    if (onCheckForUpdatesNow) {
+      await onCheckForUpdatesNow('')
+      return
+    }
+    setLocalChecking(true)
+    try {
+      const result = await checkForUpdates({ manual: true, manifestUrl: '' })
+      setLocalCheckResult(result)
+      const nextState = await getUpdateState()
+      setLocalUpdateState(nextState)
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(
+          new CustomEvent('nirmal:updater-check-result', {
+            detail: { result, state: nextState },
+          }),
+        )
+      }
+    } finally {
+      setLocalChecking(false)
+    }
+  }, [onCheckForUpdatesNow])
+
+  const handleCheckUpdatesNow = useCallback(async () => {
+    const trimmedFeed = feedDraft.trim()
+    const validation = validateManifestUrl(trimmedFeed)
+    if (!validation.valid) {
+      setFeedValidationError(validation.error)
+      return
+    }
+    setFeedValidationError(null)
+    const activeFeed = validation.normalized.length > 0
+      ? validation.normalized
+      : (effectiveManifestUrl.length > 0 || effectiveUpdateState?.feed_url ? '' : undefined)
+    if (onCheckForUpdatesNow) {
+      await onCheckForUpdatesNow(activeFeed)
+      return
+    }
+    setLocalChecking(true)
+    try {
+      const result = await checkForUpdates({ manual: true, manifestUrl: activeFeed })
+      setLocalCheckResult(result)
+      const nextState = await getUpdateState()
+      setLocalUpdateState(nextState)
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(
+          new CustomEvent('nirmal:updater-check-result', {
+            detail: { result, state: nextState },
+          }),
+        )
+      }
+    } finally {
+      setLocalChecking(false)
+    }
+  }, [effectiveManifestUrl, effectiveUpdateState?.feed_url, feedDraft, onCheckForUpdatesNow])
+
+  const handleSaveFeedUrl = useCallback(async () => {
+    const validation = validateManifestUrl(feedDraft)
+    if (!validation.valid) {
+      setFeedValidationError(validation.error)
+      setFeedSavedNote(null)
+      return
+    }
+    setFeedValidationError(null)
+    setFeedDraft(validation.normalized)
+    if (onCustomManifestUrlChange) {
+      onCustomManifestUrlChange(validation.normalized)
+    } else {
+      setLocalManifestUrl(validation.normalized)
+      saveCustomManifestUrl(validation.normalized)
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(
+          new CustomEvent('nirmal:updater-feed-changed', {
+            detail: { manifestUrl: validation.normalized },
+          }),
+        )
+      }
+    }
+    if (validation.normalized === '' && (effectiveManifestUrl.length > 0 || Boolean(effectiveUpdateState?.feed_url))) {
+      await propagateClearFeedToBackend()
+    }
+    setFeedSavedNote(validation.normalized ? 'Custom update feed URL saved.' : 'Using default update feed.')
+  }, [effectiveManifestUrl, effectiveUpdateState?.feed_url, feedDraft, onCustomManifestUrlChange, propagateClearFeedToBackend])
+
+  const handleClearFeedUrl = useCallback(async () => {
+    setFeedDraft('')
+    setFeedValidationError(null)
+    if (onCustomManifestUrlChange) {
+      onCustomManifestUrlChange('')
+    } else {
+      setLocalManifestUrl('')
+      saveCustomManifestUrl('')
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(
+          new CustomEvent('nirmal:updater-feed-changed', {
+            detail: { manifestUrl: '' },
+          }),
+        )
+      }
+    }
+    await propagateClearFeedToBackend()
+    setFeedSavedNote('Cleared custom update feed URL.')
+  }, [onCustomManifestUrlChange, propagateClearFeedToBackend])
 
   const effectiveMotion = useMemo(
     () => resolveEffectiveMotion(preferences.animation, osPrefersReducedMotion),
@@ -502,25 +771,169 @@ export function StudioPreferencesPanel({ defaultOpen = false }: StudioPreference
     effectiveMotion,
   )
 
+  const softwareUpdatesCard = (
+    <section className="nrm-updates-card" aria-labelledby={`${baseId}-updates-title`}>
+      <div className="nrm-updates-card-head">
+        <div>
+          <p className="nirmal-prefs-eyebrow">Desktop updates</p>
+          <h3 id={`${baseId}-updates-title`}>Software Updates</h3>
+        </div>
+        {hasAvailableUpdate && (
+          <span className="nrm-updates-available-pill">
+            v{effectiveCheckResult?.target_version} available
+          </span>
+        )}
+      </div>
+
+      <dl className="nrm-updates-meta">
+        <div className="nrm-updates-meta-row">
+          <dt>Installed version</dt>
+          <dd>v{effectiveAppVersion}</dd>
+        </div>
+        <div className="nrm-updates-meta-row">
+          <dt>Last checked</dt>
+          <dd>{formatUpdateTimestamp(effectiveUpdateState?.last_checked_at ?? effectiveCheckResult?.checked_at)}</dd>
+        </div>
+        {effectiveUpdateState?.last_applied_version && (
+          <div className="nrm-updates-meta-row">
+            <dt>Last applied</dt>
+            <dd>
+              v{effectiveUpdateState.last_applied_version}
+              {effectiveUpdateState.last_applied_at
+                ? ` (${formatUpdateTimestamp(effectiveUpdateState.last_applied_at)})`
+                : ''}
+            </dd>
+          </div>
+        )}
+      </dl>
+
+      <label className="nirmal-prefs-toggle">
+        <input
+          type="checkbox"
+          checked={autoCheckEnabled}
+          onChange={(event) => void handleToggleAutoCheck(event.currentTarget.checked)}
+        />
+        <span className="nirmal-prefs-option-text">
+          <strong>Automatically check for updates on launch</strong>
+          <small>Non-blocking startup check against the configured desktop release manifest.</small>
+        </span>
+      </label>
+
+      {autoCheckError && (
+        <p className="nrm-updates-feed-error" role="alert">
+          {autoCheckError}
+        </p>
+      )}
+
+      <div className="nrm-updates-actions">
+        <button
+          type="button"
+          className="nirmal-prefs-primary-button"
+          disabled={effectiveChecking}
+          onClick={() => void handleCheckUpdatesNow()}
+        >
+          {effectiveChecking ? 'Checking for Updates…' : 'Check for Updates Now'}
+        </button>
+        {variant === 'embedded' && (
+          <button
+            type="button"
+            className="nirmal-prefs-secondary-button"
+            onClick={() => setOpen(true)}
+          >
+            Display &amp; Accessibility…
+          </button>
+        )}
+      </div>
+
+      {updateOutcomeText && (
+        <p
+          className={`nrm-updates-status nrm-updates-status-${effectiveCheckResult?.status ?? 'info'}`}
+          role="status"
+          aria-live="polite"
+        >
+          {updateOutcomeText}
+        </p>
+      )}
+
+      <details className="nrm-updates-advanced">
+        <summary>Advanced Update Feed URL</summary>
+        <div className="nrm-updates-advanced-body">
+          <label htmlFor={feedInputId} className="nrm-updates-feed-label">
+            Custom manifest URL (optional, for self-hosted or test feeds)
+          </label>
+          <div className="nrm-updates-feed-row">
+            <input
+              id={feedInputId}
+              type="url"
+              className="nrm-updates-feed-input"
+              value={feedDraft}
+              placeholder="https://releases.example.com/nirmal/manifest.json"
+              onChange={(event) => {
+                setFeedDraft(event.currentTarget.value)
+                setFeedValidationError(null)
+                setFeedSavedNote(null)
+              }}
+            />
+            <button
+              type="button"
+              className="nirmal-prefs-secondary-button"
+              disabled={effectiveChecking}
+              onClick={() => void handleSaveFeedUrl()}
+            >
+              Save
+            </button>
+            {(feedDraft.trim().length > 0 || effectiveManifestUrl.length > 0 || Boolean(effectiveUpdateState?.feed_url)) && (
+              <button
+                type="button"
+                className="nirmal-prefs-secondary-button"
+                disabled={effectiveChecking}
+                onClick={() => void handleClearFeedUrl()}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          {feedValidationError && (
+            <p className="nrm-updates-feed-error" role="alert">
+              {feedValidationError}
+            </p>
+          )}
+          {feedSavedNote && !feedValidationError && (
+            <p className="nrm-updates-feed-note" role="status">
+              {feedSavedNote}
+            </p>
+          )}
+        </div>
+      </details>
+    </section>
+  )
+
   return (
-    <div className="nirmal-prefs-root">
-      <button
-        ref={triggerRef}
-        type="button"
-        className="nirmal-prefs-trigger"
-        aria-label="Display and accessibility preferences"
-        aria-expanded={open}
-        aria-controls={panelId}
-        aria-haspopup="dialog"
-        onClick={() => setOpen((current) => !current)}
-      >
-        <svg className="nirmal-prefs-trigger-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-          <path d="M4 7h5m4 0h7M4 17h9m4 0h3" />
-          <circle cx="11" cy="7" r="2" />
-          <circle cx="15" cy="17" r="2" />
-        </svg>
-        <span>Display</span>
-      </button>
+    <div className={variant === 'embedded' ? 'nirmal-prefs-embedded' : 'nirmal-prefs-root'}>
+      {variant === 'embedded' ? (
+        softwareUpdatesCard
+      ) : (
+        <button
+          ref={triggerRef}
+          type="button"
+          className="nirmal-prefs-trigger"
+          aria-label="Display and accessibility preferences"
+          aria-expanded={open}
+          aria-controls={panelId}
+          aria-haspopup="dialog"
+          onClick={() => setOpen((current) => !current)}
+        >
+          <svg className="nirmal-prefs-trigger-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+            <path d="M4 7h5m4 0h7M4 17h9m4 0h3" />
+            <circle cx="11" cy="7" r="2" />
+            <circle cx="15" cy="17" r="2" />
+          </svg>
+          <span>Display</span>
+          {hasAvailableUpdate && (
+            <span className="nirmal-prefs-update-dot" aria-label="Software update available" />
+          )}
+        </button>
+      )}
 
       {open && (
         <div
@@ -753,6 +1166,8 @@ export function StudioPreferencesPanel({ defaultOpen = false }: StudioPreference
                   {motionSummary}
                 </p>
               </fieldset>
+
+              {variant === 'floating' && softwareUpdatesCard}
             </div>
 
             <footer className="nirmal-prefs-footer">

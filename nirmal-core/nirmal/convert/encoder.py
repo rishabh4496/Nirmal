@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import re
@@ -17,7 +18,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from nirmal.core.media_tools import resolve_media_tool
 from nirmal.core.models_v2 import ConvertSettings
+
+logger = logging.getLogger(__name__)
 
 
 class ConvertExecutionError(RuntimeError):
@@ -92,15 +96,11 @@ class _MediaProbe:
 
 
 def _tool(name: str) -> str:
-    override = os.environ.get(f"NIRMAL_{name.upper()}")
-    path = override or shutil.which(name)
-    if path:
-        return path
-    if os.name == "nt":
-        for candidate in (Path("D:/ffmpeg/bin") / f"{name}.exe", Path("C:/ffmpeg/bin") / f"{name}.exe"):
-            if candidate.is_file():
-                return str(candidate)
-    return name
+    if name in {"ffmpeg", "ffprobe"}:
+        resolved = resolve_media_tool(name)
+        if resolved is not None:
+            return resolved
+    return shutil.which(name) or name
 
 
 def _run_command(
@@ -137,7 +137,10 @@ def _run_command(
     def read_stderr() -> None:
         assert process.stderr is not None
         for line in process.stderr:
-            stderr_tail.append(line.rstrip())
+            value = line.rstrip()
+            stderr_tail.append(value)
+            if value:
+                logger.warning("FFmpeg stderr: %s", value[:4096], extra={"source": "encoder"})
 
     readers = [threading.Thread(target=read_stdout, daemon=True), threading.Thread(target=read_stderr, daemon=True)]
     for reader in readers:

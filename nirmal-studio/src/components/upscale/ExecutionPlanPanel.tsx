@@ -55,23 +55,45 @@ export function ExecutionPlanPanel({ mode, upscale, subtitle, output, sourceCoun
   const includesSubtitles = isSubtitleMode(mode)
 
   if (mode === 'subtitle_only') {
+    const sourceLang = subtitle?.source_language && subtitle.source_language !== 'auto'
+      ? subtitle.source_language
+      : 'Auto-detect'
+    const taskLabel = subtitle?.task === 'transcribe'
+      ? 'Transcribe source language'
+      : subtitle?.task === 'translate'
+        ? 'Translate to English (en)'
+        : 'Auto → English (en)'
+    const checkpointLabel = subtitle?.checkpoint ?? 'faster-whisper-small'
+    const deviceLabel = subtitle?.device ?? 'auto'
+    const vadLabel = subtitle?.vad_filter ? 'VAD on' : 'VAD off'
+    const sidecarLabel = subtitle?.sidecar_srt ? 'sidecar .srt enabled' : 'muxed subtitles only'
+    const subtitleReady = capabilities.state === 'loaded'
+      ? (capabilities.value.subtitle_ready ?? capabilities.value.pipeline.components.subtitles?.ready ?? null)
+      : null
+    const badgeLabel = subtitleReady === true
+      ? 'Subtitle engine ready'
+      : subtitleReady === false
+        ? 'Subtitle engine unavailable'
+        : 'Checking subtitle readiness'
     return (
       <section className="nirmal-upscale-panel nirmal-execution-plan" aria-labelledby="nirmal-execution-plan-title">
         <header className="nirmal-upscale-panel-head">
           <div>
             <p className="nirmal-upscale-eyebrow">PREFLIGHT PLAN</p>
-            <h2 id="nirmal-execution-plan-title">Subtitle draft plan</h2>
+            <h2 id="nirmal-execution-plan-title">Subtitle execution plan</h2>
           </div>
-          <span className="nirmal-upscale-protocol">Draft · readiness unverified</span>
+          <span className="nirmal-upscale-protocol">{badgeLabel}</span>
         </header>
         <div className="nirmal-execution-plan-body">
           <div className="nirmal-execution-summary-grid">
             <div><span>Inputs</span><strong>{sourceCount} selected</strong><small>{recursive ? 'Folder expansion requested' : 'Folders are not expanded recursively'}</small></div>
-            <div><span>Languages (client-captured)</span><strong>Auto → English (en)</strong><small>Draft policy; not sent or probed</small></div>
-            <div><span>Existing subtitles (client-captured)</span><strong>{subtitle?.skip_if_subtitles_exist === false ? 'No skip (unsupported)' : 'Skip if present'}</strong><small>Backend skips embedded subtitles without creating a job</small></div>
+            <div><span>Model &amp; device</span><strong>{checkpointLabel}</strong><small>Device: {deviceLabel} · {vadLabel} · {sidecarLabel}</small></div>
+            <div><span>Language &amp; task</span><strong>{sourceLang} · {taskLabel}</strong><small>Sent in <code>request.subtitle</code> to the local Faster-Whisper engine</small></div>
             <div><span>Output container</span><strong>{output.container.toUpperCase()}</strong><small>{describeSubtitleContainerBehavior(output.container)}</small></div>
           </div>
-          <p className="nirmal-upscale-muted">The connected backend does not expose subtitle execution stages or a non-mutating subtitle readiness probe. No progress stages are claimed for this draft.</p>
+          <p className="nirmal-upscale-muted">
+            Existing subtitle policy: {subtitle?.skip_if_subtitles_exist === false ? 'regenerate requested (unsupported by backend)' : 'skip/preserve existing subtitle streams'}. Runs offline without requiring video restoration or upscaling workers.
+          </p>
         </div>
       </section>
     )
@@ -95,7 +117,7 @@ export function ExecutionPlanPanel({ mode, upscale, subtitle, output, sourceCoun
         </div>
         {includesSubtitles && (
           <p className="nirmal-upscale-muted">
-            Subtitle policy (client-captured draft, not sent in <code>request.subtitle</code>): source language auto-detect → English (en), {subtitle?.skip_if_subtitles_exist === false ? 'no-skip override requested (unsupported by backend)' : 'skip/preserve existing subtitle streams'}. {describeSubtitleContainerBehavior(output.container)} Subtitle progress is not emitted or fabricated here.
+            Subtitle settings (sent in <code>request.subtitle</code>): checkpoint <code>{subtitle?.checkpoint ?? 'faster-whisper-small'}</code> ({subtitle?.device ?? 'auto'}), source language {subtitle?.source_language && subtitle.source_language !== 'auto' ? subtitle.source_language : 'auto-detect'}, task {subtitle?.task ?? 'auto'}, VAD {subtitle?.vad_filter ? 'enabled' : 'disabled'}, sidecar SRT {subtitle?.sidecar_srt ? 'enabled' : 'disabled'}. Existing subtitles: {subtitle?.skip_if_subtitles_exist === false ? 'no-skip override requested (unsupported by backend)' : 'skip/preserve existing subtitle streams'}. {describeSubtitleContainerBehavior(output.container)}
           </p>
         )}
 

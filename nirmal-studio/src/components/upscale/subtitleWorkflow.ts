@@ -134,8 +134,8 @@ export interface ModeRequestDraft {
   queueSettings: BatchQueueModeSummary;
 }
 
-// Keep the current selector default stable; validation and wire serialization accept all pinned IDs.
-export const SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = [NIR013_PINNED_CHECKPOINT] as const;
+// All 5 MIT-licensed Faster-Whisper checkpoints accepted by types.ts and backend models_v2.py.
+export const SUBTITLE_CHECKPOINTS: readonly SubtitleCheckpoint[] = SUPPORTED_SUBTITLE_CHECKPOINTS;
 const SUBTITLE_DEVICES: readonly SubtitleDevice[] = ['auto', 'cuda', 'cpu'];
 
 export function isSubtitleMode(mode: UpscaleMode): mode is SubtitleMode {
@@ -417,7 +417,7 @@ export function subtitleReadinessChecks(
     engineDetail = 'Waiting for GET /api/v2/health to report subtitle readiness.';
   } else if (health.kind !== 'valid') {
     engineDetail = 'Subtitle readiness cannot be checked while API v2 health is unavailable.';
-  } else if (!health.processingWorkersReady) {
+  } else if (mode !== 'subtitle_only' && !health.processingWorkersReady) {
     engineDetail = 'processing_workers_ready is false; the backend cannot accept this processing job.';
   } else if (health.subtitleReady === false || capabilitiesExplicitlyBlockSubtitle) {
     engineDetail = health.subtitleReady === false
@@ -603,8 +603,13 @@ export function buildApiV2Readiness(
   restorationSettings: RestorationSettingsSubset = DEFAULT_RESTORATION_SETTINGS_V2,
 ): ApiV2Readiness {
   const route = routeCheck(health);
+  const subtitleOnly = mode === 'subtitle_only';
   const convertMode = modeNeedsConvert(mode);
-  const pipelineCheck = convertMode ? muxerReadinessCheck(capabilities) : pipelineReadinessCheck(capabilities);
+  const pipelineCheck = subtitleOnly
+    ? null
+    : convertMode
+      ? muxerReadinessCheck(capabilities)
+      : pipelineReadinessCheck(capabilities);
   const restoration = restorationSettingsCheck(mode, restorationSettings);
   const restorationModel = modeNeedsRestoration(mode) ? restorationModelCheck(restorationSettings, mode, capabilities) : null;
   const needsUpscaleModel = modeNeedsUpscale(mode);
@@ -613,8 +618,8 @@ export function buildApiV2Readiness(
     : [];
   const checks = [
     route,
-    workersCheck(health),
-    pipelineCheck,
+    ...(subtitleOnly ? [] : [workersCheck(health)]),
+    ...(pipelineCheck ? [pipelineCheck] : []),
     ...(needsUpscaleModel ? [modelCheck(models, settings)] : []),
     ...(restoration ? [restoration] : []),
     ...(restorationModel ? [restorationModel] : []),
@@ -634,13 +639,15 @@ export function buildApiV2Readiness(
     ready,
     connectionLabel,
     summary: ready
-      ? isSubtitleMode(mode)
-        ? 'Subtitle engine, pipeline, and processing-worker readiness were verified.'
-        : convertMode
-          ? 'API v2 preflight passed: muxer and processing workers are ready for conversion.'
-          : needsUpscaleModel
-            ? 'API v2 preflight passed: pipeline and processing workers are ready, and the selected model is selectable.'
-            : 'API v2 preflight passed: pipeline and processing workers are ready for restoration.'
+      ? subtitleOnly
+        ? 'Subtitle engine readiness was verified.'
+        : isSubtitleMode(mode)
+          ? 'Subtitle engine, pipeline, and processing-worker readiness were verified.'
+          : convertMode
+            ? 'API v2 preflight passed: muxer and processing workers are ready for conversion.'
+            : needsUpscaleModel
+              ? 'API v2 preflight passed: pipeline and processing workers are ready, and the selected model is selectable.'
+              : 'API v2 preflight passed: pipeline and processing workers are ready for restoration.'
       : `Submission blocked. ${firstIssue ? `${firstIssue.label}: ${firstIssue.detail}` : 'Preflight has not reported.'}`,
     checks,
     backendAvailability: {

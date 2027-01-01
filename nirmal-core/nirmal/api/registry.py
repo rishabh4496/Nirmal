@@ -54,6 +54,7 @@ class ArtifactSpec:
     pinned_revision: str | None = None
     source_path: str | None = None
     gated: bool = False
+    download_url_override: str | None = None
 
     @property
     def resolved_source_path(self) -> str:
@@ -61,6 +62,8 @@ class ArtifactSpec:
 
     @property
     def download_url(self) -> str | None:
+        if isinstance(self.download_url_override, str) and self.download_url_override.strip():
+            return self.download_url_override.strip()
         if not self.source_repository or not self.pinned_revision:
             return None
         return f"{HF_ORIGIN}/{self.source_repository}/resolve/{self.pinned_revision}/{self.resolved_source_path}"
@@ -296,6 +299,7 @@ def _artifact(
     pinned_revision: str | None = None,
     source_path: str | None = None,
     gated: bool = False,
+    download_url: str | None = None,
 ) -> ArtifactSpec:
     return ArtifactSpec(
         name=name,
@@ -307,6 +311,7 @@ def _artifact(
         pinned_revision=pinned_revision,
         source_path=source_path,
         gated=gated,
+        download_url_override=download_url,
     )
 
 
@@ -623,6 +628,7 @@ SPECIALIST_MODELS: tuple[ModelSpec, ...] = (
                 YUNET_MIT_LICENSE,
                 source_repository="opencv/opencv_zoo",
                 source_path="models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+                download_url="https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
             ),
         ),
         (
@@ -644,6 +650,7 @@ SPECIALIST_MODELS: tuple[ModelSpec, ...] = (
                 CODEFORMER_NTU_S_LAB_LICENSE,
                 source_repository="sczhou/CodeFormer",
                 source_path="weights/CodeFormer/codeformer.pth",
+                download_url="https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth",
             ),
         ),
         (
@@ -665,6 +672,7 @@ SPECIALIST_MODELS: tuple[ModelSpec, ...] = (
                 GFPGAN_APACHE_LICENSE,
                 source_repository="TencentARC/GFPGAN",
                 source_path="experiments/pretrained_models/GFPGANv1.4.pth",
+                download_url="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.4/GFPGANv1.4.pth",
             ),
         ),
         (
@@ -686,6 +694,7 @@ SPECIALIST_MODELS: tuple[ModelSpec, ...] = (
                 RESTORMER_MIT_LICENSE,
                 source_repository="swz30/Restormer",
                 source_path="Defocus_Deblurring/pretrained_models/single_image_defocus_deblurring.pth",
+                download_url="https://github.com/swz30/Restormer/releases/download/v1.0/single_image_defocus_deblurring.pth",
             ),
         ),
         (
@@ -707,6 +716,7 @@ SPECIALIST_MODELS: tuple[ModelSpec, ...] = (
                 RESTORMER_MIT_LICENSE,
                 source_repository="swz30/Restormer",
                 source_path="Motion_Deblurring/pretrained_models/motion_deblurring.pth",
+                download_url="https://github.com/swz30/Restormer/releases/download/v1.0/motion_deblurring.pth",
             ),
         ),
         (
@@ -728,6 +738,7 @@ SPECIALIST_MODELS: tuple[ModelSpec, ...] = (
                 INSIGHTFACE_NON_COMMERCIAL_LICENSE,
                 source_repository="deepinsight/insightface",
                 source_path="model_zoo/arcface_w600k_r50.onnx",
+                download_url="https://huggingface.co/facefusion/models-3.0.0/resolve/728b9659bd9691bf32cbf7f61af478d94b7ba81e/arcface_w600k_r50.onnx",
             ),
         ),
         "InsightFace ArcFace identity feature extractor, pinned by local size and SHA-256.",
@@ -784,6 +795,7 @@ SPECIALIST_MODELS: tuple[ModelSpec, ...] = (
                 EDGEFACE_PERMISSIVE_LICENSE,
                 source_repository="yakhyo/edgeface-onnx",
                 source_path="weights/edgeface_base.onnx",
+                download_url="https://github.com/yakhyo/edgeface-onnx/releases/download/weights/edgeface_base.onnx",
             ),
         ),
         "EdgeFace identity scorer with the verified permissive MIT/BSD-3 provenance.",
@@ -792,11 +804,23 @@ SPECIALIST_MODELS: tuple[ModelSpec, ...] = (
 SPECIALIST_BY_ID = {model.model_id: model for model in SPECIALIST_MODELS}
 
 
-def verify_specialist_artifact(specialist_id: str, root: str | Path) -> bool:
-    """Verify a specialist's pinned artifact under a models root.
+def specialist_artifact_candidates(root: str | Path, relative_path: str) -> tuple[Path, ...]:
+    """Return candidate artifact paths under ``root`` without doubling ``restoration/``."""
+    base = Path(root)
+    candidates = [base / relative_path]
+    if base.name.casefold() == "restoration" and relative_path.startswith("restoration/"):
+        stripped = relative_path.removeprefix("restoration/")
+        if stripped:
+            candidates.append(base / stripped)
+    return tuple(candidates)
 
-    ``root`` is the models directory containing ``restoration/specialists``. Unknown
-    IDs, incomplete pins, missing files, paths that resolve outside the root, size
+
+def verify_specialist_artifact(specialist_id: str, root: str | Path) -> bool:
+    """Verify a specialist's pinned artifact under a models or restoration root.
+
+    ``root`` may be either the models directory containing ``restoration/specialists``
+    or the ``restoration`` directory itself containing ``specialists``. Unknown IDs,
+    incomplete pins, missing files, paths that resolve outside the root, size
     mismatches, and SHA-256 mismatches all fail closed.
     """
     model = SPECIALIST_BY_ID.get(specialist_id)
@@ -809,9 +833,24 @@ def verify_specialist_artifact(specialist_id: str, root: str | Path) -> bool:
 
     try:
         resolved_root = Path(root).resolve(strict=True)
-        artifact_path = (resolved_root / artifact.relative_path).resolve(strict=True)
-        artifact_path.relative_to(resolved_root)
-        if not artifact_path.is_file() or artifact_path.stat().st_size != artifact.expected_bytes:
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+    artifact_path: Path | None = None
+    for candidate in specialist_artifact_candidates(resolved_root, artifact.relative_path):
+        try:
+            resolved_candidate = candidate.resolve(strict=True)
+            resolved_candidate.relative_to(resolved_root)
+            if resolved_candidate.is_file():
+                artifact_path = resolved_candidate
+                break
+        except (OSError, RuntimeError, ValueError):
+            continue
+    if artifact_path is None:
+        return False
+
+    try:
+        if artifact_path.stat().st_size != artifact.expected_bytes:
             return False
 
         digest = hashlib.sha256()

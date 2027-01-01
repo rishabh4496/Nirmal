@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import queue
@@ -51,6 +52,8 @@ from .ltx_protocol import (
     validate_manifest_bytes,
     write_tensor_file,
 )
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ENTRY_SCRIPT = Path(__file__).resolve().with_name("ltx_subprocess_entry.py")
 _MAX_DAEMON_LINE_BYTES = 64 * 1024
@@ -143,6 +146,9 @@ class _BoundedPipeReader:
                 chunk = self._stream.read(4096)
                 if not chunk:
                     break
+                for line in chunk.decode("utf-8", errors="replace").splitlines():
+                    if line.strip():
+                        logger.warning("LTX worker stderr: %s", line[:4096], extra={"source": "worker"})
                 self._tail.extend(chunk)
                 if len(self._tail) > 4096:
                     del self._tail[: len(self._tail) - 4096]

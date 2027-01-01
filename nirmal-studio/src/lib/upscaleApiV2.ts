@@ -241,6 +241,9 @@ export interface SpliceAssemblySummary {
   fallback_reasons: string[]
 }
 
+export type BlurBackend = 'auto' | 'restormer_defocus' | 'restormer_motion' | 'off'
+export const BLUR_BACKENDS = ['auto', 'restormer_defocus', 'restormer_motion', 'off'] as const
+
 /** Restoration-only subset accepted by the v2 request models. */
 export interface RestorationSettingsSubset {
   detector_id: 'rfdetr-seg-medium'
@@ -279,7 +282,11 @@ export interface RestorationSettingsSubset {
   face_identity_lock_enabled?: boolean
   allow_non_commercial_identity_models?: boolean
   reference_face_path?: string | null
+  selected_artifact_types?: string[] | null
+  blur_backend?: BlurBackend
 }
+
+export type RestorationSettingsV2 = RestorationSettingsSubset
 
 /** Conservative API v2 defaults matching nirmal-core models_v2.RestorationSettings. */
 export const DEFAULT_RESTORATION_SETTINGS_V2: RestorationSettingsSubset = {
@@ -312,6 +319,8 @@ export const DEFAULT_RESTORATION_SETTINGS_V2: RestorationSettingsSubset = {
   gpu_memory_cap_percent: 90,
   ram_cap_bytes: null,
   gpu_time_cap_seconds: null,
+  selected_artifact_types: null,
+  blur_backend: 'auto',
 }
 
 export interface CreateBatchRequest {
@@ -1362,6 +1371,10 @@ export function serializeRestorationSettings(settings: RestorationSettingsSubset
       ? {}
       : { allow_non_commercial_identity_models: settings.allow_non_commercial_identity_models }),
     ...(settings.reference_face_path == null ? {} : { reference_face_path: settings.reference_face_path }),
+    ...(settings.selected_artifact_types == null
+      ? {}
+      : { selected_artifact_types: [...settings.selected_artifact_types] }),
+    ...(settings.blur_backend == null ? {} : { blur_backend: settings.blur_backend }),
   }
 }
 
@@ -2584,6 +2597,7 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
     'ram_cap_bytes', 'gpu_time_cap_seconds', 'non_commercial_accepted', 'restore_general_enabled',
     'face_enhancement_enabled', 'face_backend', 'face_identity_lock_enabled',
     'allow_non_commercial_identity_models', 'reference_face_path',
+    'selected_artifact_types', 'blur_backend',
   ])
   for (const key of Object.keys(settings)) {
     if (!allowedKeys.has(key)) errors.push(validationError(`restoration_settings.${key}`, 'field is not accepted by API v2 RestorationSettings.'))
@@ -2648,6 +2662,22 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
     errors.push(validationError(
       'restoration_settings.reference_face_path',
       'reference_face_path must be a local absolute path without UNC, URL, or parent-directory segments.',
+    ))
+  }
+  if (settings.selected_artifact_types !== undefined && settings.selected_artifact_types !== null) {
+    if (!Array.isArray(settings.selected_artifact_types)
+      || settings.selected_artifact_types.some((entry) => typeof entry !== 'string' || entry.trim().length === 0)) {
+      errors.push(validationError(
+        'restoration_settings.selected_artifact_types',
+        'selected_artifact_types must be null or an array of non-empty artifact type IDs.',
+      ))
+    }
+  }
+  if (settings.blur_backend !== undefined && settings.blur_backend !== null
+    && !(BLUR_BACKENDS as readonly string[]).includes(settings.blur_backend)) {
+    errors.push(validationError(
+      'restoration_settings.blur_backend',
+      'blur_backend must be auto, restormer_defocus, restormer_motion, or off.',
     ))
   }
   const restoreGeneralEnabled = settings.restore_general_enabled ?? true
@@ -3269,4 +3299,435 @@ function redactText(value: string, token: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export interface ArtifactSampleFrame {
+  frame_index: number
+  timestamp_sec: number
+  confidence: number
+  box: [number, number, number, number]
+  crop_data_url: string
+}
+
+export interface ArtifactCatalogType {
+  id: string
+  label: string
+  description: string
+  category: string
+  target_span_kind: string
+  default_selected: boolean
+}
+
+export interface ArtifactDetectedType extends ArtifactCatalogType {
+  count: number
+  max_confidence: number
+  avg_confidence: number
+  sample_frames: ArtifactSampleFrame[]
+}
+
+export interface ArtifactSampleReport {
+  source_path: string
+  duration_sec: number
+  fps: number
+  width: number
+  height: number
+  sampled_frame_count: number
+  sampled_indices: number[]
+  detected_types: ArtifactDetectedType[]
+  all_catalog_types: ArtifactCatalogType[]
+  summary_message: string
+}
+
+export type SampleArtifactsConnection =
+  | { baseUrl: string; token: string }
+  | { connected: boolean; port: number | null; sessionToken: string | null; baseUrl?: string }
+
+export interface SampleVideoArtifactsOptions {
+  numSamples?: number
+  seed?: number
+  signal?: AbortSignal
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+}
+
+function resolveArtifactSampleTarget(
+  connection: SampleArtifactsConnection,
+): { baseUrl: string; token: string } {
+  if ('baseUrl' in connection && typeof connection.baseUrl === 'string' && 'token' in connection && typeof connection.token === 'string') {
+    const normalized = normalizeLoopbackBaseUrl(connection.baseUrl)
+    if (!normalized) {
+      throw new Error('Core connection baseUrl must be a local loopback http URL.')
+    }
+    if (!isNonEmptyString(connection.token)) {
+      throw new Error('Core session token is missing.')
+    }
+    return { baseUrl: normalized, token: connection.token }
+  }
+  if ('connected' in connection) {
+    if (!connection.connected) {
+      throw new Error('The desktop core is not connected.')
+    }
+    const token = connection.sessionToken
+    if (!isNonEmptyString(token)) {
+      throw new Error('Core session token is missing.')
+    }
+    if (typeof connection.baseUrl === 'string' && connection.baseUrl.length > 0) {
+      const normalized = normalizeLoopbackBaseUrl(connection.baseUrl)
+      if (!normalized) {
+        throw new Error('Core connection baseUrl must be a local loopback http URL.')
+      }
+      return { baseUrl: normalized, token }
+    }
+    const port = connection.port
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('Core connection port is invalid.')
+    }
+    return { baseUrl: `http://127.0.0.1:${port}`, token }
+  }
+  throw new Error('Core connection is not configured.')
+}
+
+function parseArtifactCatalogType(raw: unknown, field: string): ArtifactCatalogType {
+  if (!isRecord(raw)) throw new Error(`${field} must be an object.`)
+  if (!isNonEmptyString(raw.id)) throw new Error(`${field}.id must be a non-empty string.`)
+  if (!isNonEmptyString(raw.label)) throw new Error(`${field}.label must be a non-empty string.`)
+  if (typeof raw.description !== 'string') throw new Error(`${field}.description must be a string.`)
+  if (typeof raw.category !== 'string') throw new Error(`${field}.category must be a string.`)
+  if (typeof raw.target_span_kind !== 'string') throw new Error(`${field}.target_span_kind must be a string.`)
+  if (typeof raw.default_selected !== 'boolean') throw new Error(`${field}.default_selected must be a boolean.`)
+  return {
+    id: raw.id,
+    label: raw.label,
+    description: raw.description,
+    category: raw.category,
+    target_span_kind: raw.target_span_kind,
+    default_selected: raw.default_selected,
+  }
+}
+
+function parseArtifactSampleFrame(raw: unknown, field: string): ArtifactSampleFrame {
+  if (!isRecord(raw)) throw new Error(`${field} must be an object.`)
+  if (!isNonNegativeInteger(raw.frame_index)) throw new Error(`${field}.frame_index must be a non-negative integer.`)
+  if (!isFiniteNumber(raw.timestamp_sec) || raw.timestamp_sec < 0) {
+    throw new Error(`${field}.timestamp_sec must be a non-negative finite number.`)
+  }
+  if (!isFiniteNumber(raw.confidence) || raw.confidence < 0 || raw.confidence > 1) {
+    throw new Error(`${field}.confidence must be between 0 and 1.`)
+  }
+  if (!Array.isArray(raw.box) || raw.box.length !== 4 || !raw.box.every((v) => isFiniteNumber(v))) {
+    throw new Error(`${field}.box must be a 4-number tuple.`)
+  }
+  if (typeof raw.crop_data_url !== 'string' || !raw.crop_data_url.startsWith('data:image/')) {
+    throw new Error(`${field}.crop_data_url must be a valid image data URL.`)
+  }
+  return {
+    frame_index: raw.frame_index,
+    timestamp_sec: raw.timestamp_sec,
+    confidence: raw.confidence,
+    box: [raw.box[0] as number, raw.box[1] as number, raw.box[2] as number, raw.box[3] as number],
+    crop_data_url: raw.crop_data_url,
+  }
+}
+
+export function parseArtifactSampleReport(payload: unknown): ArtifactSampleReport {
+  if (!isRecord(payload)) throw new Error('Expected JSON object from /api/v1/preview/sample-artifacts.')
+  if (typeof payload.source_path !== 'string') throw new Error('sample_report.source_path must be a string.')
+  if (!isFiniteNumber(payload.duration_sec) || payload.duration_sec < 0) {
+    throw new Error('sample_report.duration_sec must be a non-negative finite number.')
+  }
+  if (!isFiniteNumber(payload.fps) || payload.fps <= 0) {
+    throw new Error('sample_report.fps must be a positive finite number.')
+  }
+  if (!isPositiveInteger(payload.width) || !isPositiveInteger(payload.height)) {
+    throw new Error('sample_report width and height must be positive integers.')
+  }
+  if (!isNonNegativeInteger(payload.sampled_frame_count)) {
+    throw new Error('sample_report.sampled_frame_count must be a non-negative integer.')
+  }
+  if (!Array.isArray(payload.sampled_indices) || !payload.sampled_indices.every((idx) => isNonNegativeInteger(idx))) {
+    throw new Error('sample_report.sampled_indices must be an array of non-negative integers.')
+  }
+  if (!Array.isArray(payload.detected_types)) {
+    throw new Error('sample_report.detected_types must be an array.')
+  }
+  if (!Array.isArray(payload.all_catalog_types)) {
+    throw new Error('sample_report.all_catalog_types must be an array.')
+  }
+  if (typeof payload.summary_message !== 'string') {
+    throw new Error('sample_report.summary_message must be a string.')
+  }
+
+  const detected_types: ArtifactDetectedType[] = payload.detected_types.map((entry, idx) => {
+    const field = `sample_report.detected_types[${idx}]`
+    const catalog = parseArtifactCatalogType(entry, field)
+    const raw = entry as Record<string, unknown>
+    if (!isNonNegativeInteger(raw.count)) throw new Error(`${field}.count must be a non-negative integer.`)
+    if (!isFiniteNumber(raw.max_confidence) || raw.max_confidence < 0 || raw.max_confidence > 1) {
+      throw new Error(`${field}.max_confidence must be between 0 and 1.`)
+    }
+    if (!isFiniteNumber(raw.avg_confidence) || raw.avg_confidence < 0 || raw.avg_confidence > 1) {
+      throw new Error(`${field}.avg_confidence must be between 0 and 1.`)
+    }
+    if (!Array.isArray(raw.sample_frames)) throw new Error(`${field}.sample_frames must be an array.`)
+    const sample_frames = raw.sample_frames.map((frame, fIdx) =>
+      parseArtifactSampleFrame(frame, `${field}.sample_frames[${fIdx}]`),
+    )
+    return {
+      ...catalog,
+      count: raw.count,
+      max_confidence: raw.max_confidence,
+      avg_confidence: raw.avg_confidence,
+      sample_frames,
+    }
+  })
+
+  const all_catalog_types: ArtifactCatalogType[] = payload.all_catalog_types.map((entry, idx) =>
+    parseArtifactCatalogType(entry, `sample_report.all_catalog_types[${idx}]`),
+  )
+
+  return {
+    source_path: payload.source_path,
+    duration_sec: payload.duration_sec,
+    fps: payload.fps,
+    width: payload.width,
+    height: payload.height,
+    sampled_frame_count: payload.sampled_frame_count,
+    sampled_indices: [...(payload.sampled_indices as number[])],
+    detected_types,
+    all_catalog_types,
+    summary_message: payload.summary_message,
+  }
+}
+
+export async function sampleVideoArtifacts(
+  connection: SampleArtifactsConnection,
+  sourcePath: string,
+  options: SampleVideoArtifactsOptions = {},
+): Promise<ArtifactSampleReport> {
+  if (!isNonEmptyString(sourcePath)) {
+    throw new Error('sourcePath must be a non-empty local file path.')
+  }
+  const { baseUrl, token } = resolveArtifactSampleTarget(connection)
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('Fetch API is unavailable in this environment.')
+  }
+
+  const body: Record<string, unknown> = { path: sourcePath }
+  if (options.numSamples !== undefined) {
+    if (!isPositiveInteger(options.numSamples)) {
+      throw new Error('numSamples must be a positive integer.')
+    }
+    body.num_samples = options.numSamples
+  }
+  if (options.seed !== undefined) {
+    if (!Number.isSafeInteger(options.seed)) {
+      throw new Error('seed must be a safe integer.')
+    }
+    body.seed = options.seed
+  }
+
+  const controller = new AbortController()
+  const onExternalAbort = () => controller.abort(options.signal?.reason)
+  if (options.signal) {
+    if (options.signal.aborted) {
+      throw new DOMException('Artifact sampling was cancelled.', 'AbortError')
+    }
+    options.signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timeoutMs = options.timeoutMs ?? 60_000
+  const timer = timeoutMs > 0
+    ? setTimeout(() => controller.abort(new Error('Artifact sampling timed out.')), timeoutMs)
+    : null
+
+  try {
+    const response = await fetchImpl(`${baseUrl}/api/v1/preview/sample-artifacts`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    const payload = await response.json().catch(() => null) as unknown
+    if (!response.ok) {
+      const apiError = redactError(parseApiError(payload, response.status), token)
+      throw new Error(apiError.message)
+    }
+    return parseArtifactSampleReport(payload)
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err
+    }
+    const rawMessage = err instanceof Error ? err.message : 'Artifact sampling request failed.'
+    throw new Error(redactText(rawMessage, token))
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+    if (options.signal) options.signal.removeEventListener('abort', onExternalAbort)
+  }
+}
+
+export interface IdentifiedArtifactPointResult {
+  matched: boolean
+  artifact_type: string | null
+  label: string | null
+  description: string | null
+  target_span_kind: string | null
+  confidence: number | null
+  box: [number, number, number, number] | null
+  frame_width: number
+  frame_height: number
+  frame_index: number
+  crop_data_url: string | null
+  message: string
+}
+
+export interface IdentifyArtifactAtPointParams {
+  path: string
+  frameIndex: number
+  xNorm: number
+  yNorm: number
+  signal?: AbortSignal
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+}
+
+export function parseIdentifiedArtifactPointResult(payload: unknown): IdentifiedArtifactPointResult {
+  if (!isRecord(payload)) {
+    throw new Error('Expected JSON object from /api/v1/preview/identify-artifact.')
+  }
+  if (typeof payload.matched !== 'boolean') {
+    throw new Error('identify_artifact.matched must be a boolean.')
+  }
+  const artifact_type = requireNullableString(payload.artifact_type ?? null, 'identify_artifact.artifact_type')
+  const label = requireNullableString(payload.label ?? null, 'identify_artifact.label')
+  const description = requireNullableString(payload.description ?? null, 'identify_artifact.description')
+  const target_span_kind = requireNullableString(payload.target_span_kind ?? null, 'identify_artifact.target_span_kind')
+
+  let confidence: number | null = null
+  if (payload.confidence !== null && payload.confidence !== undefined) {
+    if (!isFiniteNumber(payload.confidence) || payload.confidence < 0 || payload.confidence > 1) {
+      throw new Error('identify_artifact.confidence must be between 0 and 1 or null.')
+    }
+    confidence = payload.confidence
+  }
+
+  let box: [number, number, number, number] | null = null
+  if (payload.box !== null && payload.box !== undefined) {
+    if (!Array.isArray(payload.box) || payload.box.length !== 4 || !payload.box.every((v) => isFiniteNumber(v))) {
+      throw new Error('identify_artifact.box must be a 4-number tuple or null.')
+    }
+    box = [
+      payload.box[0] as number,
+      payload.box[1] as number,
+      payload.box[2] as number,
+      payload.box[3] as number,
+    ]
+  }
+
+  if (!isNonNegativeInteger(payload.frame_width) || !isNonNegativeInteger(payload.frame_height)) {
+    throw new Error('identify_artifact frame_width and frame_height must be non-negative integers.')
+  }
+  if (!isNonNegativeInteger(payload.frame_index)) {
+    throw new Error('identify_artifact.frame_index must be a non-negative integer.')
+  }
+
+  let crop_data_url: string | null = null
+  if (payload.crop_data_url !== null && payload.crop_data_url !== undefined) {
+    if (typeof payload.crop_data_url !== 'string' || !payload.crop_data_url.startsWith('data:image/')) {
+      throw new Error('identify_artifact.crop_data_url must be a valid image data URL or null.')
+    }
+    crop_data_url = payload.crop_data_url
+  }
+
+  if (typeof payload.message !== 'string') {
+    throw new Error('identify_artifact.message must be a string.')
+  }
+
+  return {
+    matched: payload.matched,
+    artifact_type,
+    label,
+    description,
+    target_span_kind,
+    confidence,
+    box,
+    frame_width: payload.frame_width,
+    frame_height: payload.frame_height,
+    frame_index: payload.frame_index,
+    crop_data_url,
+    message: payload.message,
+  }
+}
+
+export async function identifyArtifactAtPoint(
+  connection: SampleArtifactsConnection,
+  params: IdentifyArtifactAtPointParams,
+): Promise<IdentifiedArtifactPointResult> {
+  if (!isNonEmptyString(params.path)) {
+    throw new Error('path must be a non-empty local file path.')
+  }
+  if (!isNonNegativeInteger(params.frameIndex)) {
+    throw new Error('frameIndex must be a non-negative integer.')
+  }
+  if (!isFiniteNumber(params.xNorm) || params.xNorm < 0 || params.xNorm > 1) {
+    throw new Error('xNorm must be a finite number between 0 and 1.')
+  }
+  if (!isFiniteNumber(params.yNorm) || params.yNorm < 0 || params.yNorm > 1) {
+    throw new Error('yNorm must be a finite number between 0 and 1.')
+  }
+
+  const { baseUrl, token } = resolveArtifactSampleTarget(connection)
+  const fetchImpl = params.fetchImpl ?? globalThis.fetch
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('Fetch API is unavailable in this environment.')
+  }
+
+  const controller = new AbortController()
+  const onExternalAbort = () => controller.abort(params.signal?.reason)
+  if (params.signal) {
+    if (params.signal.aborted) {
+      throw new DOMException('Artifact identification was cancelled.', 'AbortError')
+    }
+    params.signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+  const timeoutMs = params.timeoutMs ?? 30_000
+  const timer = timeoutMs > 0
+    ? setTimeout(() => controller.abort(new Error('Artifact identification timed out.')), timeoutMs)
+    : null
+
+  try {
+    const response = await fetchImpl(`${baseUrl}/api/v1/preview/identify-artifact`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        path: params.path,
+        frame_index: params.frameIndex,
+        x_norm: params.xNorm,
+        y_norm: params.yNorm,
+      }),
+      signal: controller.signal,
+    })
+    const payload = await response.json().catch(() => null) as unknown
+    if (!response.ok) {
+      const apiError = redactError(parseApiError(payload, response.status), token)
+      throw new Error(apiError.message)
+    }
+    return parseIdentifiedArtifactPointResult(payload)
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err
+    }
+    const rawMessage = err instanceof Error ? err.message : 'Artifact identification request failed.'
+    throw new Error(redactText(rawMessage, token))
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+    if (params.signal) params.signal.removeEventListener('abort', onExternalAbort)
+  }
 }

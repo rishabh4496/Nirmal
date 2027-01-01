@@ -7,12 +7,18 @@ import {
   type ChangeEvent,
   type DragEvent,
   type FormEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
 import { convertFileSrc, isTauri } from '@tauri-apps/api/core'
 import type { CoreConnection } from '../lib/coreClient'
-import type { RestorationSettingsSubset } from '../lib/upscaleApiV2'
+import {
+  identifyArtifactAtPoint,
+  sampleVideoArtifacts,
+  type ArtifactSampleReport,
+  type RestorationSettingsSubset,
+} from '../lib/upscaleApiV2'
 import {
   PRESET_FAMILY_MAP,
   SPLICE_MODES,
@@ -58,6 +64,7 @@ import {
   type PreviewVideoInfo,
 } from '../lib/previewClient'
 import { ConvertStageCard, formatBytes } from './ConvertStageCard'
+import { ArtifactTypePickerModal } from './ArtifactTypePickerModal'
 import { MosaicSpanTrack } from './MosaicSpanTrack'
 import {
   RestorationSpecialistsPanel,
@@ -75,8 +82,9 @@ const SPLIT_MIN = 5
 const SPLIT_MAX = 95
 const ZOOM_LEVELS = [100, 200, 400] as const
 type ZoomLevel = (typeof ZOOM_LEVELS)[number]
-type ViewMode = 'split' | 'side' | 'original' | 'rendered'
+type ViewMode = 'player' | 'split' | 'side' | 'original' | 'rendered'
 const VIEW_MODES: readonly { id: ViewMode; label: string }[] = [
+  { id: 'player', label: 'Video' },
   { id: 'split', label: 'Split' },
   { id: 'side', label: 'Side-by-Side' },
   { id: 'original', label: 'Original' },
@@ -204,6 +212,16 @@ const QUALITY_OPTIONS: SelectOption[] = [
   { value: 'balanced', label: 'Balanced' },
   { value: 'detail', label: 'Detail' },
 ]
+const UPSCALE_PRECISION_OPTIONS: SelectOption[] = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'fp16', label: 'FP16 (faster, lower VRAM)' },
+  { value: 'fp32', label: 'FP32 (full precision)' },
+]
+const SUBTITLE_TASK_OPTIONS: SelectOption[] = [
+  { value: 'auto', label: 'Auto → English' },
+  { value: 'transcribe', label: 'Transcribe source language' },
+  { value: 'translate', label: 'Translate to English' },
+]
 const SUBTITLE_DEVICE_OPTIONS: SelectOption[] = [
   { value: 'auto', label: 'Auto' },
   { value: 'cuda', label: 'CUDA GPU' },
@@ -314,6 +332,28 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const wipePercentRef = useRef(50)
   const wipeOverlayRef = useRef<HTMLDivElement | null>(null)
   const wipeHandleRef = useRef<HTMLDivElement | null>(null)
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const mediaBoxRef = useRef<HTMLDivElement | null>(null)
+  const [mediaBoxSize, setMediaBoxSize] = useState<{ width: number; height: number } | null>(null)
+
+  const [pickBlurMode, setPickBlurMode] = useState(false)
+  const [pickLoading, setPickLoading] = useState(false)
+  const [pickedHighlight, setPickedHighlight] = useState<{
+    artifactType: string
+    label: string
+    confidence: number | null
+    box: [number, number, number, number] | null
+    frameWidth: number
+    frameHeight: number
+    frameIndex: number
+  } | null>(null)
+  const [pickToast, setPickToast] = useState<{
+    kind: 'matched' | 'miss' | 'error'
+    message: string
+    canOpenPicker: boolean
+  } | null>(null)
+  const pickAbortRef = useRef<AbortController | null>(null)
+  const pickSeqRef = useRef(0)
 
   const [customProfiles, setCustomProfiles] = useState<StudioProfile[]>([])
   const [saveOpen, setSaveOpen] = useState(false)
@@ -326,6 +366,16 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   )
   const [referenceFacePreviewUrl, setReferenceFacePreviewUrl] = useState<string | null>(null)
   const refFaceInputRef = useRef<HTMLInputElement | null>(null)
+
+  const [artifactSample, setArtifactSample] = useState<{
+    status: 'idle' | 'loading' | 'ready' | 'error'
+    report: ArtifactSampleReport | null
+    error: string | null
+  }>({ status: 'idle', report: null, error: null })
+  const [artifactPickerOpen, setArtifactPickerOpen] = useState(false)
+  const artifactAbortRef = useRef<AbortController | null>(null)
+  const artifactSeqRef = useRef(0)
+  const autoOpenedForPathRef = useRef<string | null>(null)
 
   useEffect(() => {
     return () => {
@@ -399,7 +449,11 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     setCustomProfiles(loadCustomProfiles())
   }, [])
 
-  useEffect(() => () => frameAbortRef.current?.abort(), [])
+  useEffect(() => () => {
+    frameAbortRef.current?.abort()
+    artifactAbortRef.current?.abort()
+    pickAbortRef.current?.abort()
+  }, [])
 
   useEffect(() => {
     return () => {
@@ -422,8 +476,70 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const info = probe.status === 'ready' ? probe.info : null
   const coreReady = connection.connected && info !== null
   const maxFrame = info ? Math.max(0, info.frameCount - 1) : 0
+  const nativeSource = primaryPath ? (desktopShell ? convertFileSrc(primaryPath) : browserUrl) : null
+  const showRenderedFrame = coreReady && frame.original !== null
+  const useNativeVideoPlayer = !showRenderedFrame || viewMode === 'player' || (playing && nativeSource !== null)
   const scaleFactor = scaleFactorOf(upscaleSettings.scale)
   const pipelineLabel = useMemo(() => pipelineModeLabel(mode, scaleFactor), [mode, scaleFactor])
+
+  const syncFrameFromVideo = useCallback((video: HTMLVideoElement) => {
+    const fps = info?.fps ?? 0
+    if (fps > 0 && Number.isFinite(video.currentTime)) {
+      const nextFrame = clampFrame(Math.round(video.currentTime * fps), maxFrame)
+      setFrameIndex((previous) => (previous === nextFrame ? previous : nextFrame))
+    }
+  }, [info?.fps, maxFrame])
+
+  const seekVideoToFrame = useCallback((targetFrame: number) => {
+    const video = videoRef.current
+    if (!video || !info || info.fps <= 0) return
+    const targetTime = targetFrame / info.fps
+    if (Number.isFinite(targetTime) && Math.abs(video.currentTime - targetTime) > 0.5 / info.fps) {
+      try {
+        video.currentTime = targetTime
+      } catch {
+        // Ignore seek before metadata loads; onLoadedMetadata applies the initial frame seek.
+      }
+    }
+  }, [info])
+
+  useEffect(() => {
+    pickAbortRef.current?.abort()
+    pickSeqRef.current += 1
+    setPickBlurMode(false)
+    setPickLoading(false)
+    setPickedHighlight(null)
+    setPickToast(null)
+  }, [primaryPath])
+
+  useEffect(() => {
+    if (stages.demosaic) return
+    pickAbortRef.current?.abort()
+    setPickBlurMode(false)
+    setPickLoading(false)
+    setPickedHighlight(null)
+    setPickToast(null)
+  }, [stages.demosaic])
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return
+    const node = mediaBoxRef.current
+    if (!node) return
+    const updateSize = () => {
+      const rect = node.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0) {
+        setMediaBoxSize((prev) =>
+          prev && Math.abs(prev.width - rect.width) < 1 && Math.abs(prev.height - rect.height) < 1
+            ? prev
+            : { width: rect.width, height: rect.height },
+        )
+      }
+    }
+    updateSize()
+    const observer = new ResizeObserver(updateSize)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [primaryPath, useNativeVideoPlayer, viewMode, zoom])
 
   const demosaicParams: PreviewDemosaicParams = useMemo(() => ({
     enabled: stages.demosaic,
@@ -459,6 +575,62 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     convert: convertOnlyVisual ? convertSettings : null,
   }), [stages.demosaic, restorationSettings.model_id, stages.upscale, upscaleSettings.model_id, scaleFactor, convertOnlyVisual, convertSettings])
   const renderedStale = frame.rendered !== null && frame.renderedKey !== renderKey
+
+  const runArtifactSample = useCallback(async (
+    targetPath: string,
+    options: { numSamples?: number; seed?: number; autoOpenModal?: boolean } = {},
+  ) => {
+    if (!targetPath || !connection.connected || connection.port === null || !connection.sessionToken) return
+    const seq = artifactSeqRef.current + 1
+    artifactSeqRef.current = seq
+    artifactAbortRef.current?.abort()
+    const controller = new AbortController()
+    artifactAbortRef.current = controller
+    setArtifactSample((prev) => ({ status: 'loading', report: prev.report, error: null }))
+    try {
+      const report = await sampleVideoArtifacts(connection, targetPath, {
+        numSamples: options.numSamples,
+        seed: options.seed,
+        signal: controller.signal,
+      })
+      if (seq !== artifactSeqRef.current) return
+      setArtifactSample({ status: 'ready', report, error: null })
+      if (
+        options.autoOpenModal
+        && report.detected_types.length > 0
+        && autoOpenedForPathRef.current !== targetPath
+      ) {
+        autoOpenedForPathRef.current = targetPath
+        setArtifactPickerOpen(true)
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return
+      if (seq !== artifactSeqRef.current) return
+      const message = err instanceof Error ? err.message : 'Could not sample video artifacts.'
+      setArtifactSample((prev) => ({ status: 'error', report: prev.report, error: message }))
+    }
+  }, [connection])
+
+  // Auto-sample blur/mosaic types when a video file is loaded and the core connection is ready.
+  useEffect(() => {
+    artifactAbortRef.current?.abort()
+    artifactSeqRef.current += 1
+    setArtifactPickerOpen(false)
+    if (!primaryPath) {
+      autoOpenedForPathRef.current = null
+      setArtifactSample({ status: 'idle', report: null, error: null })
+      return
+    }
+    setArtifactSample({ status: 'idle', report: null, error: null })
+    if (!connection.connected || connection.port === null || !connection.sessionToken) return
+    const timer = window.setTimeout(() => {
+      void runArtifactSample(primaryPath, { autoOpenModal: true })
+    }, 250)
+    return () => {
+      window.clearTimeout(timer)
+      artifactAbortRef.current?.abort()
+    }
+  }, [primaryPath, connection.connected, connection.port, connection.sessionToken, runArtifactSample])
 
   // Probe the primary file whenever the core connection or the source path changes.
   useEffect(() => {
@@ -543,17 +715,42 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     // requestFrame reads the latest render values; every input it depends on is listed here.
   }, [primaryPath, coreReady, playing, autoRender, frameIndex, renderKey, hasVisualStage, connection])
 
+  // Keep native <video> playback synced with `playing` and `frameIndex`.
   useEffect(() => {
-    if (!playing || !info) return
+    if (!useNativeVideoPlayer) return
+    const video = videoRef.current
+    if (!video) return
+    if (playing) {
+      if (info && info.fps > 0 && video.readyState >= 1) {
+        const targetTime = frameIndex / info.fps
+        if (Math.abs(video.currentTime - targetTime) > Math.max(0.15, 2 / info.fps)) {
+          try {
+            video.currentTime = targetTime
+          } catch {
+            // Ignore seek before metadata is ready.
+          }
+        }
+      }
+      if (video.paused) {
+        void video.play().catch(() => setPlaying(false))
+      }
+    } else if (!video.paused) {
+      video.pause()
+    }
+  }, [playing, useNativeVideoPlayer])
+
+  // Fallback timer stepping only when native <video> source is unavailable.
+  useEffect(() => {
+    if (!playing || !info || useNativeVideoPlayer) return
     const intervalId = window.setInterval(() => {
       setFrameIndex((previous) => Math.min(previous + 1, maxFrame))
     }, playbackIntervalMs(info.fps))
     return () => window.clearInterval(intervalId)
-  }, [playing, info, maxFrame])
+  }, [playing, info, maxFrame, useNativeVideoPlayer])
 
   useEffect(() => {
-    if (playing && info && frameIndex >= maxFrame) setPlaying(false)
-  }, [playing, info, frameIndex, maxFrame])
+    if (playing && info && !useNativeVideoPlayer && frameIndex >= maxFrame) setPlaying(false)
+  }, [playing, info, frameIndex, maxFrame, useNativeVideoPlayer])
 
   const handleBrowseClick = () => {
     if (desktopShell) {
@@ -616,12 +813,17 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
 
   const stepFrame = (delta: number) => {
     setPlaying(false)
-    setFrameIndex((previous) => clampFrame(previous + delta, maxFrame))
+    const nextFrame = clampFrame(frameIndex + delta, maxFrame)
+    setFrameIndex(nextFrame)
+    seekVideoToFrame(nextFrame)
   }
 
   const togglePlayback = () => {
-    if (!info) return
-    if (!playing && frameIndex >= maxFrame) setFrameIndex(0)
+    if (!info && !nativeSource) return
+    if (!playing && info && frameIndex >= maxFrame) {
+      setFrameIndex(0)
+      seekVideoToFrame(0)
+    }
     setPlaying((previous) => !previous)
   }
 
@@ -730,6 +932,8 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     reference_face_path: restorationSettings.reference_face_path ?? null,
     reference_face_preview_url: referenceFacePreviewUrl
       ?? (desktopShell && restorationSettings.reference_face_path ? convertFileSrc(restorationSettings.reference_face_path) : null),
+    blur_backend: restorationSettings.blur_backend ?? 'auto',
+    prior_demosaic_sensitivity: restorationSettings.prior_demosaic_sensitivity ?? 'normal',
   }
   const restorationBlockers = stages.demosaic
     ? getRestorationBlockers(restorationSpecialistsValue, ltxAcknowledged)
@@ -768,6 +972,10 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
       face_identity_lock_enabled: next.face_identity_lock_enabled,
       allow_non_commercial_identity_models: next.allow_non_commercial_identity_models,
       reference_face_path: next.identity_anchor_mode === 'custom_reference' ? next.reference_face_path : null,
+      ...(next.blur_backend === undefined ? {} : { blur_backend: next.blur_backend }),
+      ...(next.prior_demosaic_sensitivity === undefined
+        ? {}
+        : { prior_demosaic_sensitivity: next.prior_demosaic_sensitivity }),
     })
   }
 
@@ -810,7 +1018,286 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     })
   }
 
-  const nativeSource = primaryPath ? (desktopShell ? convertFileSrc(primaryPath) : browserUrl) : null
+  const applyPickedArtifactSelection = useCallback((picked: {
+    artifactType: string
+    label: string
+    confidence: number | null
+    box: [number, number, number, number] | null
+    frameWidth: number
+    frameHeight: number
+    frameIndex: number
+  }) => {
+    const nextSelected = selectIdentifiedArtifactType(
+      restorationSettings.selected_artifact_types,
+      picked.artifactType,
+    )
+    onRestorationSettingsChange({
+      ...restorationSettings,
+      selected_artifact_types: nextSelected,
+    })
+    setPickedHighlight(picked)
+    setPickToast({
+      kind: 'matched',
+      message: `Selected ${picked.label} — will be detected and removed across ALL frames of this video`,
+      canOpenPicker: true,
+    })
+  }, [onRestorationSettingsChange, restorationSettings])
+
+  const handlePickSampleBox = useCallback((
+    overlay: FrameSampleBoxOverlay,
+    event: ReactMouseEvent<HTMLButtonElement>,
+  ) => {
+    event.stopPropagation()
+    if (videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause()
+    }
+    setPlaying(false)
+    applyPickedArtifactSelection({
+      artifactType: overlay.artifactType,
+      label: overlay.label,
+      confidence: overlay.confidence,
+      box: overlay.box,
+      frameWidth: overlay.frameWidth,
+      frameHeight: overlay.frameHeight,
+      frameIndex: overlay.frameIndex,
+    })
+  }, [applyPickedArtifactSelection])
+
+  const mediaNaturalWidth = info?.width
+    ?? (nativeMeta && nativeMeta.path === primaryPath ? nativeMeta.width : 0)
+    ?? artifactSample.report?.width
+    ?? 0
+  const mediaNaturalHeight = info?.height
+    ?? (nativeMeta && nativeMeta.path === primaryPath ? nativeMeta.height : 0)
+    ?? artifactSample.report?.height
+    ?? 0
+
+  const handleMonitorPickClick = useCallback(async (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (!pickBlurMode || !primaryPath) return
+    event.stopPropagation()
+
+    let activeFrameIndex = frameIndex
+    const video = videoRef.current
+    if (video) {
+      if (!video.paused) video.pause()
+      if (info && info.fps > 0 && Number.isFinite(video.currentTime)) {
+        activeFrameIndex = clampFrame(Math.round(video.currentTime * info.fps), maxFrame)
+        setFrameIndex(activeFrameIndex)
+      }
+    }
+    if (playing) setPlaying(false)
+
+    if (!connection.connected || connection.port === null || !connection.sessionToken) {
+      setPickToast({
+        kind: 'miss',
+        message: 'Connect to the Nirmal desktop core to identify blur or mosaic on this frame.',
+        canOpenPicker: false,
+      })
+      return
+    }
+
+    const rect = event.currentTarget.getBoundingClientRect()
+    const point = computeNormalizedMediaPoint(
+      event.clientX,
+      event.clientY,
+      rect,
+      mediaNaturalWidth,
+      mediaNaturalHeight,
+    )
+    if (!point) return
+
+    const seq = pickSeqRef.current + 1
+    pickSeqRef.current = seq
+    pickAbortRef.current?.abort()
+    const controller = new AbortController()
+    pickAbortRef.current = controller
+    setPickLoading(true)
+
+    try {
+      const result = await identifyArtifactAtPoint(connection, {
+        path: primaryPath,
+        frameIndex: activeFrameIndex,
+        xNorm: point.xNorm,
+        yNorm: point.yNorm,
+        signal: controller.signal,
+      })
+      if (seq !== pickSeqRef.current) return
+      setPickLoading(false)
+      if (result.matched && result.artifact_type) {
+        const displayLabel = result.label ?? result.artifact_type
+        applyPickedArtifactSelection({
+          artifactType: result.artifact_type,
+          label: displayLabel,
+          confidence: result.confidence,
+          box: result.box,
+          frameWidth: result.frame_width || mediaNaturalWidth,
+          frameHeight: result.frame_height || mediaNaturalHeight,
+          frameIndex: result.frame_index,
+        })
+      } else {
+        setPickedHighlight(null)
+        setPickToast({
+          kind: 'miss',
+          message: result.message || 'No mosaic or blur detected at that spot — try clicking directly on a pixelated or blurred area.',
+          canOpenPicker: false,
+        })
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return
+      if (seq !== pickSeqRef.current) return
+      setPickLoading(false)
+      setPickedHighlight(null)
+      setPickToast({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Could not identify blur at that spot.',
+        canOpenPicker: false,
+      })
+    }
+  }, [
+    applyPickedArtifactSelection,
+    connection,
+    frameIndex,
+    info,
+    maxFrame,
+    mediaNaturalHeight,
+    mediaNaturalWidth,
+    pickBlurMode,
+    playing,
+    primaryPath,
+  ])
+
+  const sampleBoxesForCurrentFrame = useMemo(
+    () => getSampleBoxesForFrame(artifactSample.report, frameIndex),
+    [artifactSample.report, frameIndex],
+  )
+  const activeHighlight = pickedHighlight && pickedHighlight.frameIndex === frameIndex ? pickedHighlight : null
+  const containedOverlayStyle = useMemo(() => {
+    if (!mediaBoxSize || mediaNaturalWidth <= 0 || mediaNaturalHeight <= 0) {
+      return { left: 0, top: 0, width: '100%', height: '100%' }
+    }
+    const contained = computeContainedMediaRect(
+      mediaBoxSize.width,
+      mediaBoxSize.height,
+      mediaNaturalWidth,
+      mediaNaturalHeight,
+    )
+    return {
+      left: `${contained.left}px`,
+      top: `${contained.top}px`,
+      width: `${contained.width}px`,
+      height: `${contained.height}px`,
+    }
+  }, [mediaBoxSize, mediaNaturalHeight, mediaNaturalWidth])
+
+  const renderArtifactOverlayLayer = () => {
+    const showSampleOutlines = pickBlurMode && sampleBoxesForCurrentFrame.length > 0
+    const highlightBoxPct = activeHighlight?.box
+      ? computeBoxPercentRect(activeHighlight.box, activeHighlight.frameWidth, activeHighlight.frameHeight)
+      : null
+    if (!pickBlurMode && !highlightBoxPct) return null
+    return (
+      <div
+        role={pickBlurMode ? 'button' : undefined}
+        tabIndex={pickBlurMode ? 0 : undefined}
+        aria-label={pickBlurMode ? 'Click on a mosaic or blurred area to identify it' : undefined}
+        onClick={pickBlurMode ? (event) => void handleMonitorPickClick(event) : undefined}
+        style={{
+          position: 'absolute',
+          ...containedOverlayStyle,
+          zIndex: 5,
+          pointerEvents: pickBlurMode ? 'auto' : 'none',
+          cursor: pickBlurMode ? (pickLoading ? 'wait' : 'crosshair') : 'default',
+        }}
+      >
+        {showSampleOutlines && sampleBoxesForCurrentFrame.map((overlay, idx) => {
+          const pct = computeBoxPercentRect(overlay.box, overlay.frameWidth, overlay.frameHeight)
+          if (!pct) return null
+          return (
+            <button
+              key={`${overlay.artifactType}-${overlay.frameIndex}-${idx}`}
+              type="button"
+              onClick={(event) => handlePickSampleBox(overlay, event)}
+              title={`Select ${overlay.label} (${Math.round(overlay.confidence * 100)}%)`}
+              aria-label={`Select detected ${overlay.label}`}
+              style={{
+                position: 'absolute',
+                left: `${pct.leftPct}%`,
+                top: `${pct.topPct}%`,
+                width: `${pct.widthPct}%`,
+                height: `${pct.heightPct}%`,
+                padding: 0,
+                border: '1.5px dashed rgba(34, 211, 238, 0.92)',
+                borderRadius: '4px',
+                background: 'rgba(34, 211, 238, 0.1)',
+                cursor: 'pointer',
+              }}
+            >
+              <span
+                style={{
+                  position: 'absolute',
+                  left: 0,
+                  top: '-22px',
+                  padding: '1px 6px',
+                  borderRadius: '4px',
+                  background: 'rgba(8, 18, 28, 0.88)',
+                  border: '1px solid rgba(34, 211, 238, 0.7)',
+                  color: '#67e8f9',
+                  fontSize: '0.6875rem',
+                  fontWeight: 600,
+                  whiteSpace: 'nowrap',
+                  pointerEvents: 'none',
+                }}
+              >
+                {formatIdentifiedArtifactLabel(overlay.label, overlay.artifactType, overlay.confidence)}
+              </span>
+            </button>
+          )
+        })}
+
+        {highlightBoxPct && activeHighlight && (
+          <div
+            data-testid="picked-artifact-highlight"
+            style={{
+              position: 'absolute',
+              left: `${highlightBoxPct.leftPct}%`,
+              top: `${highlightBoxPct.topPct}%`,
+              width: `${highlightBoxPct.widthPct}%`,
+              height: `${highlightBoxPct.heightPct}%`,
+              border: '2px solid #22d3ee',
+              borderRadius: '4px',
+              background: 'rgba(16, 185, 129, 0.16)',
+              boxShadow: '0 0 0 2px rgba(16, 185, 129, 0.35), 0 0 18px rgba(34, 211, 238, 0.65), inset 0 0 10px rgba(16, 185, 129, 0.22)',
+              pointerEvents: 'none',
+            }}
+          >
+            <span
+              style={{
+                position: 'absolute',
+                left: 0,
+                top: '-24px',
+                padding: '2px 8px',
+                borderRadius: '4px',
+                background: 'rgba(6, 22, 28, 0.94)',
+                border: '1px solid #34d399',
+                color: '#6ee7b7',
+                fontSize: '0.75rem',
+                fontWeight: 600,
+                whiteSpace: 'nowrap',
+                boxShadow: '0 2px 10px rgba(0, 0, 0, 0.45)',
+              }}
+            >
+              {formatIdentifiedArtifactLabel(
+                activeHighlight.label,
+                activeHighlight.artifactType,
+                activeHighlight.confidence,
+              )}
+            </span>
+          </div>
+        )}
+      </div>
+    )
+  }
+
   const resolutionText = info
     ? `${info.width}×${info.height}`
     : nativeMeta && nativeMeta.path === primaryPath
@@ -823,7 +1310,6 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
       : 'No GPU stage'
   const timelineNote = timelineStatus({ probe, frame, hasVisualStage, renderedStale, autoRender, frameIndex, playing })
   const renderDisabled = !coreReady || !hasVisualStage
-  const showRenderedFrame = coreReady && frame.original !== null
   const subtitleExt = subtitleWorkflow as SubtitleWorkflowSettings & { vad_filter?: boolean; sidecar_srt?: boolean }
   const vadFilterEnabled = subtitleExt.vad_filter ?? false
   const saveSrtSidecar = subtitleExt.sidecar_srt ?? false
@@ -938,6 +1424,52 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                     {frame.convertEstimate.estimated_vmaf !== null ? ` · VMAF ${frame.convertEstimate.estimated_vmaf.toFixed(1)}` : ''}
                   </span>
                 ) : null}
+                <button
+                  type="button"
+                  className="pro-segment-btn"
+                  aria-pressed={pickBlurMode}
+                  disabled={!stages.demosaic}
+                  title={
+                    stages.demosaic
+                      ? 'Click directly on any mosaic or blur in the video frame to select it for whole-video removal'
+                      : 'Enable the Demosaic stage to pick blur on screen'
+                  }
+                  onClick={() => {
+                    setPickBlurMode((active) => {
+                      const next = !active
+                      if (!next) {
+                        pickAbortRef.current?.abort()
+                        setPickLoading(false)
+                      }
+                      return next
+                    })
+                  }}
+                  style={
+                    pickBlurMode
+                      ? {
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '5px',
+                          borderColor: '#22d3ee',
+                          background: 'rgba(16, 185, 129, 0.18)',
+                          color: '#67e8f9',
+                          boxShadow: '0 0 10px rgba(34, 211, 238, 0.3)',
+                          fontWeight: 600,
+                        }
+                      : {
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '5px',
+                          borderColor: 'var(--nrm-border-strong)',
+                        }
+                  }
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                    <circle cx="12" cy="12" r="7" />
+                    <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+                  </svg>
+                  Pick Blur on Screen
+                </button>
               </div>
               <div className="pro-view-switch" role="group" aria-label="View mode">
                 {VIEW_MODES.map((option) => (
@@ -947,7 +1479,12 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                     className="pro-segment-btn"
                     aria-pressed={viewMode === option.id}
                     disabled={option.id === 'rendered' && frame.rendered === null}
-                    onClick={() => setViewMode(option.id)}
+                    onClick={() => {
+                      if (option.id !== 'player' && playing) {
+                        setPlaying(false)
+                      }
+                      setViewMode(option.id)
+                    }}
                   >
                     {option.label}
                   </button>
@@ -969,14 +1506,19 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
             </header>
 
             <div className="pro-monitor-stage">
-              {showRenderedFrame && frame.original ? (
+              {!useNativeVideoPlayer && frame.original ? (
                 <div className="pro-frame-viewport">
                   <div className="pro-frame-zoom" style={{ transform: `scale(${zoom / 100})` }}>
                     {viewMode === 'split' && frame.rendered ? (
                       <div
+                        ref={mediaBoxRef}
                         className="pro-wipe"
-                        onPointerDown={(event) => handleWipePointer(event, 'down')}
-                        onPointerMove={(event) => handleWipePointer(event, 'move')}
+                        onPointerDown={(event) => {
+                          if (!pickBlurMode) handleWipePointer(event, 'down')
+                        }}
+                        onPointerMove={(event) => {
+                          if (!pickBlurMode) handleWipePointer(event, 'move')
+                        }}
                         onPointerUp={finishWipeDrag}
                         onPointerCancel={finishWipeDrag}
                       >
@@ -989,11 +1531,18 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                           <img src={frame.original} alt="Original decoded frame" draggable={false} />
                         </div>
                         <div ref={wipeHandleRef} className="pro-wipe-handle" style={{ left: `${splitPercent}%` }} aria-hidden="true" />
+                        {renderArtifactOverlayLayer()}
                       </div>
                     ) : viewMode === 'side' ? (
                       <div className="pro-side-by-side">
                         <figure>
-                          <img src={frame.original} alt="Original decoded frame" draggable={false} />
+                          <div
+                            ref={mediaBoxRef}
+                            style={{ position: 'relative', width: '100%', height: '100%', minHeight: 0, display: 'grid', placeItems: 'center' }}
+                          >
+                            <img src={frame.original} alt="Original decoded frame" draggable={false} />
+                            {renderArtifactOverlayLayer()}
+                          </div>
                           <figcaption>Original</figcaption>
                         </figure>
                         <figure>
@@ -1006,31 +1555,156 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                         </figure>
                       </div>
                     ) : viewMode === 'rendered' && frame.rendered ? (
-                      <img src={frame.rendered} alt="Rendered frame" draggable={false} />
+                      <div
+                        ref={mediaBoxRef}
+                        style={{ position: 'relative', width: '100%', height: '100%', display: 'grid', placeItems: 'center' }}
+                      >
+                        <img
+                          src={frame.rendered}
+                          alt="Rendered frame"
+                          draggable={false}
+                          style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}
+                        />
+                        {renderArtifactOverlayLayer()}
+                      </div>
                     ) : (
-                      <img src={frame.original} alt="Original decoded frame" draggable={false} />
+                      <div
+                        ref={mediaBoxRef}
+                        style={{ position: 'relative', width: '100%', height: '100%', display: 'grid', placeItems: 'center' }}
+                      >
+                        <img
+                          src={frame.original}
+                          alt="Original decoded frame"
+                          draggable={false}
+                          style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}
+                        />
+                        {renderArtifactOverlayLayer()}
+                      </div>
                     )}
                   </div>
                 </div>
               ) : (
-                <video
-                  key={primaryPath ?? 'none'}
-                  className="pro-native-video"
-                  src={nativeSource ?? undefined}
-                  controls
-                  preload="metadata"
-                  onLoadedMetadata={(event) => {
-                    if (primaryPath) {
-                      setNativeMeta({
-                        path: primaryPath,
-                        width: event.currentTarget.videoWidth,
-                        height: event.currentTarget.videoHeight,
-                      })
-                    }
-                  }}
-                />
+                <div
+                  ref={mediaBoxRef}
+                  style={{ position: 'relative', width: '100%', height: '100%', display: 'grid', placeItems: 'center' }}
+                >
+                  <video
+                    ref={videoRef}
+                    key={primaryPath ?? 'none'}
+                    className="pro-native-video"
+                    src={nativeSource ?? undefined}
+                    controls
+                    preload="metadata"
+                    onLoadedMetadata={(event) => {
+                      const video = event.currentTarget
+                      if (primaryPath) {
+                        setNativeMeta({
+                          path: primaryPath,
+                          width: video.videoWidth,
+                          height: video.videoHeight,
+                        })
+                      }
+                      if (info && info.fps > 0 && frameIndex > 0) {
+                        const targetTime = frameIndex / info.fps
+                        if (Number.isFinite(targetTime)) {
+                          try {
+                            video.currentTime = targetTime
+                          } catch {
+                            // Ignore if media cannot seek yet.
+                          }
+                        }
+                      }
+                      if (playing && video.paused) {
+                        void video.play().catch(() => setPlaying(false))
+                      }
+                    }}
+                    onTimeUpdate={(event) => syncFrameFromVideo(event.currentTarget)}
+                    onSeeked={(event) => syncFrameFromVideo(event.currentTarget)}
+                    onPlay={() => setPlaying(true)}
+                    onPause={(event) => {
+                      syncFrameFromVideo(event.currentTarget)
+                      setPlaying(false)
+                    }}
+                    onEnded={(event) => {
+                      syncFrameFromVideo(event.currentTarget)
+                      setPlaying(false)
+                    }}
+                  />
+                  {renderArtifactOverlayLayer()}
+                </div>
               )}
-              {viewMode === 'split' && frame.rendered && showRenderedFrame && (
+
+              {pickBlurMode && !pickToast && (
+                <div
+                  role="status"
+                  style={{
+                    position: 'absolute',
+                    top: '10px',
+                    left: '10px',
+                    zIndex: 8,
+                    padding: '6px 10px',
+                    borderRadius: 'var(--nrm-radius-sm)',
+                    border: '1px solid rgba(34, 211, 238, 0.7)',
+                    background: 'rgba(8, 18, 28, 0.88)',
+                    color: '#a5f3fc',
+                    fontSize: '0.75rem',
+                    pointerEvents: 'none',
+                  }}
+                >
+                  {pickLoading
+                    ? 'Identifying blur/mosaic at clicked spot…'
+                    : 'Click directly on any mosaic or blurred area on the frame to select it for whole-video removal'}
+                </div>
+              )}
+
+              {pickToast && (
+                <div
+                  role="status"
+                  style={{
+                    position: 'absolute',
+                    top: '10px',
+                    left: '10px',
+                    right: '10px',
+                    zIndex: 9,
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: '8px',
+                    padding: '8px 12px',
+                    borderRadius: 'var(--nrm-radius-sm)',
+                    border: pickToast.kind === 'matched'
+                      ? '1px solid #34d399'
+                      : '1px solid var(--nrm-border-strong)',
+                    background: 'rgba(8, 18, 28, 0.94)',
+                    color: pickToast.kind === 'matched' ? '#a7f3d0' : 'var(--nrm-viewer-text)',
+                    fontSize: '0.75rem',
+                    boxShadow: '0 4px 16px rgba(0, 0, 0, 0.45)',
+                  }}
+                >
+                  <span style={{ flex: '1 1 220px' }}>{pickToast.message}</span>
+                  {pickToast.canOpenPicker && (
+                    <button
+                      type="button"
+                      className="pro-btn-tonal"
+                      onClick={() => setArtifactPickerOpen(true)}
+                      style={{ minHeight: '26px', padding: '2px 10px', fontSize: '0.75rem' }}
+                    >
+                      View / Edit All Blur Types
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="pro-btn-ghost"
+                    aria-label="Dismiss blur pick notice"
+                    onClick={() => setPickToast(null)}
+                    style={{ minHeight: '24px', padding: '0 6px', fontSize: '0.75rem' }}
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+
+              {viewMode === 'split' && frame.rendered && !useNativeVideoPlayer && (
                 <input
                   type="range"
                   className="pro-wipe-slider"
@@ -1054,7 +1728,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 <button type="button" className="pro-icon-btn" onClick={() => stepFrame(-1)} disabled={!info} aria-label="Step back one frame">
                   -1f
                 </button>
-                <button type="button" className="pro-btn-tonal" onClick={togglePlayback} disabled={!info}>
+                <button type="button" className="pro-btn-tonal" onClick={togglePlayback} disabled={!info && !nativeSource}>
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
                     {playing ? <path d="M9 6v12M15 6v12" /> : <path d="m8 5 11 7-11 7z" />}
                   </svg>
@@ -1074,7 +1748,9 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 disabled={!info}
                 onChange={(event) => {
                   setPlaying(false)
-                  setFrameIndex(clampFrame(Number(event.currentTarget.value), maxFrame))
+                  const nextFrame = clampFrame(Number(event.currentTarget.value), maxFrame)
+                  setFrameIndex(nextFrame)
+                  seekVideoToFrame(nextFrame)
                 }}
                 aria-label="Frame scrubber"
               />
@@ -1109,7 +1785,9 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                   currentFrame={frameIndex}
                   onSeekFrame={(targetFrame) => {
                     setPlaying(false)
-                    setFrameIndex(clampFrame(targetFrame, maxFrame))
+                    const nextFrame = clampFrame(targetFrame, maxFrame)
+                    setFrameIndex(nextFrame)
+                    seekVideoToFrame(nextFrame)
                   }}
                 />
               )}
@@ -1208,6 +1886,38 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               onRemoveReferenceFace={clearReferenceFace}
               gpuReadiness={restorationGpuReadiness}
             />
+            {primaryPath && (
+              <div style={{ display: 'grid', gap: 'var(--nrm-space-2)' }}>
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="pro-btn-ghost"
+                    disabled={!connection.connected}
+                    onClick={() => setArtifactPickerOpen(true)}
+                  >
+                    Open Detected Blurs Modal
+                  </button>
+                </div>
+                <ArtifactTypePickerModal
+                  variant="inline"
+                  defaultExpanded={false}
+                  report={artifactSample.report}
+                  loading={artifactSample.status === 'loading'}
+                  error={artifactSample.error}
+                  selectedTypes={restorationSettings.selected_artifact_types ?? null}
+                  onChangeSelectedTypes={(nextTypes) =>
+                    onRestorationSettingsChange({
+                      ...restorationSettings,
+                      selected_artifact_types: nextTypes,
+                    })
+                  }
+                  onSampleFrames={(opts) => {
+                    if (primaryPath) void runArtifactSample(primaryPath, opts)
+                  }}
+                  disabled={!connection.connected}
+                />
+              </div>
+            )}
             <SelectField
               label="Model"
               ariaLabel="Demosaic model"
@@ -1362,6 +2072,17 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 }
               }}
             />
+            <SelectField
+              label="Precision"
+              ariaLabel="Upscale precision"
+              value={upscaleSettings.precision ?? 'auto'}
+              options={UPSCALE_PRECISION_OPTIONS}
+              onChange={(value) => {
+                if (value === 'auto' || value === 'fp16' || value === 'fp32') {
+                  onUpscaleSettingsChange({ ...upscaleSettings, precision: value })
+                }
+              }}
+            />
           </StageCard>
 
           <StageCard
@@ -1398,6 +2119,33 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 if (device) onSubtitleWorkflowChange({ ...subtitleWorkflow, device })
               }}
             />
+            <SelectField
+              label="Task"
+              ariaLabel="Subtitle task"
+              value={subtitleWorkflow.task ?? 'auto'}
+              options={SUBTITLE_TASK_OPTIONS}
+              onChange={(value) => {
+                const nextTask: SubtitleWorkflowSettings['task'] =
+                  value === 'transcribe' || value === 'translate' ? value : undefined
+                onSubtitleWorkflowChange({ ...subtitleWorkflow, task: nextTask })
+              }}
+            />
+            <label className="pro-field">
+              <span className="pro-field-label">Source language</span>
+              <input
+                type="text"
+                aria-label="Subtitle source language"
+                value={subtitleWorkflow.source_language ?? 'auto'}
+                placeholder="auto (or ISO code, e.g. ja, en, es)"
+                onChange={(event) => {
+                  const raw = event.currentTarget.value.trim()
+                  onSubtitleWorkflowChange({
+                    ...subtitleWorkflow,
+                    source_language: raw.length === 0 ? 'auto' : raw,
+                  })
+                }}
+              />
+            </label>
             <label className="pro-auto-render" style={{ fontSize: '0.8125rem' }}>
               <input
                 type="checkbox"
@@ -1553,6 +2301,28 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
           </div>
         </footer>
       </aside>
+      {primaryPath && (
+        <ArtifactTypePickerModal
+          variant="modal"
+          open={artifactPickerOpen}
+          report={artifactSample.report}
+          loading={artifactSample.status === 'loading'}
+          error={artifactSample.error}
+          selectedTypes={restorationSettings.selected_artifact_types ?? null}
+          onChangeSelectedTypes={(nextTypes) =>
+            onRestorationSettingsChange({
+              ...restorationSettings,
+              selected_artifact_types: nextTypes,
+            })
+          }
+          onSampleFrames={(opts) => {
+            if (primaryPath) void runArtifactSample(primaryPath, opts)
+          }}
+          onApply={() => setArtifactPickerOpen(false)}
+          onClose={() => setArtifactPickerOpen(false)}
+          disabled={!connection.connected}
+        />
+      )}
     </div>
   )
 }
@@ -1747,4 +2517,167 @@ function formatFps(fps: number): string {
 
 function pad(value: number, width: number): string {
   return String(value).padStart(width, '0')
+}
+
+export interface FrameSampleBoxOverlay {
+  artifactType: string
+  label: string
+  confidence: number
+  box: [number, number, number, number]
+  frameWidth: number
+  frameHeight: number
+  frameIndex: number
+}
+
+/**
+ * Adds an identified blur/mosaic artifact type to `selected_artifact_types`.
+ * Creates a focused selection (`[artifactType]`) when previously null/unset,
+ * or appends without duplicates when a selection array already exists.
+ */
+export function selectIdentifiedArtifactType(
+  currentSelected: string[] | null | undefined,
+  artifactType: string,
+): string[] {
+  const trimmed = artifactType.trim()
+  if (!trimmed) return currentSelected ? [...currentSelected] : []
+  if (currentSelected === null || currentSelected === undefined) {
+    return [trimmed]
+  }
+  if (currentSelected.includes(trimmed)) {
+    return [...currentSelected]
+  }
+  return [...currentSelected, trimmed]
+}
+
+export function computeContainedMediaRect(
+  containerWidth: number,
+  containerHeight: number,
+  mediaWidth: number,
+  mediaHeight: number,
+): { left: number; top: number; width: number; height: number } {
+  if (
+    !Number.isFinite(containerWidth)
+    || !Number.isFinite(containerHeight)
+    || containerWidth <= 0
+    || containerHeight <= 0
+  ) {
+    return { left: 0, top: 0, width: 0, height: 0 }
+  }
+  if (
+    !Number.isFinite(mediaWidth)
+    || !Number.isFinite(mediaHeight)
+    || mediaWidth <= 0
+    || mediaHeight <= 0
+  ) {
+    return { left: 0, top: 0, width: containerWidth, height: containerHeight }
+  }
+  const containerAspect = containerWidth / containerHeight
+  const mediaAspect = mediaWidth / mediaHeight
+  if (mediaAspect > containerAspect) {
+    const renderedWidth = containerWidth
+    const renderedHeight = containerWidth / mediaAspect
+    return {
+      left: 0,
+      top: (containerHeight - renderedHeight) / 2,
+      width: renderedWidth,
+      height: renderedHeight,
+    }
+  }
+  const renderedHeight = containerHeight
+  const renderedWidth = containerHeight * mediaAspect
+  return {
+    left: (containerWidth - renderedWidth) / 2,
+    top: 0,
+    width: renderedWidth,
+    height: renderedHeight,
+  }
+}
+
+export function computeNormalizedMediaPoint(
+  clientX: number,
+  clientY: number,
+  containerRect: { left: number; top: number; width: number; height: number },
+  mediaWidth: number,
+  mediaHeight: number,
+): { xNorm: number; yNorm: number } | null {
+  if (containerRect.width <= 0 || containerRect.height <= 0) return null
+  const contained = computeContainedMediaRect(
+    containerRect.width,
+    containerRect.height,
+    mediaWidth,
+    mediaHeight,
+  )
+  if (contained.width <= 0 || contained.height <= 0) return null
+  const rawX = (clientX - (containerRect.left + contained.left)) / contained.width
+  const rawY = (clientY - (containerRect.top + contained.top)) / contained.height
+  const clamp01 = (v: number) => Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0))
+  return {
+    xNorm: Number(clamp01(rawX).toFixed(6)),
+    yNorm: Number(clamp01(rawY).toFixed(6)),
+  }
+}
+
+export function computeBoxPercentRect(
+  box: [number, number, number, number],
+  frameWidth: number,
+  frameHeight: number,
+): { leftPct: number; topPct: number; widthPct: number; heightPct: number } | null {
+  if (
+    !Number.isFinite(frameWidth)
+    || !Number.isFinite(frameHeight)
+    || frameWidth <= 0
+    || frameHeight <= 0
+  ) {
+    return null
+  }
+  const [x0, y0, x1, y1] = box
+  const left = Math.min(Math.max(0, Math.min(x0, x1)), frameWidth)
+  const top = Math.min(Math.max(0, Math.min(y0, y1)), frameHeight)
+  const right = Math.min(Math.max(0, Math.max(x0, x1)), frameWidth)
+  const bottom = Math.min(Math.max(0, Math.max(y0, y1)), frameHeight)
+  const width = Math.max(0, right - left)
+  const height = Math.max(0, bottom - top)
+  if (width <= 0 || height <= 0) return null
+  return {
+    leftPct: (left / frameWidth) * 100,
+    topPct: (top / frameHeight) * 100,
+    widthPct: (width / frameWidth) * 100,
+    heightPct: (height / frameHeight) * 100,
+  }
+}
+
+export function formatIdentifiedArtifactLabel(
+  label: string | null,
+  artifactType: string | null,
+  confidence: number | null,
+): string {
+  const base = label && label.trim().length > 0 ? label.trim() : (artifactType ?? 'Detected Blur')
+  if (confidence !== null && Number.isFinite(confidence)) {
+    return `${base} (${Math.round(confidence * 100)}%)`
+  }
+  return base
+}
+
+export function getSampleBoxesForFrame(
+  report: ArtifactSampleReport | null,
+  frameIndex: number,
+): FrameSampleBoxOverlay[] {
+  if (!report || !Array.isArray(report.detected_types)) return []
+  const matches: FrameSampleBoxOverlay[] = []
+  for (const detected of report.detected_types) {
+    for (const sample of detected.sample_frames) {
+      if (sample.frame_index === frameIndex) {
+        matches.push({
+          artifactType: detected.id,
+          label: detected.label,
+          confidence: sample.confidence,
+          box: sample.box,
+          frameWidth: report.width,
+          frameHeight: report.height,
+          frameIndex: sample.frame_index,
+        })
+      }
+    }
+  }
+  return matches
 }

@@ -171,19 +171,12 @@ def test_vfr_decoder_indices_stay_aligned_with_probe_presentation_timestamps(tmp
     )
 
 
-def test_turbo_scanner_requests_cuda_decode_without_software_fallback(
+def test_turbo_scanner_fails_closed_for_non_primary_video_stream(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = tmp_path / "strict-cuda-input.mkv"
     source.write_bytes(b"fake input, opened by the fake PyAV module")
-    observed: dict[str, object] = {}
-
-    class Frame:
-        def to_ndarray(self, *, format: str) -> np.ndarray:
-            assert format == "rgb24"
-            return np.full((3, 4, 3), 127, dtype=np.uint8)
-
     class Container:
         streams = [SimpleNamespace(index=2, type="video")]
 
@@ -193,33 +186,13 @@ def test_turbo_scanner_requests_cuda_decode_without_software_fallback(
         def __exit__(self, *_args):
             return None
 
-        def decode(self, *, streams: int):
-            assert streams == 2
-            return iter((Frame(),))
-
-    def hwaccel(**kwargs):
-        observed["hwaccel"] = kwargs
-        return object()
-
-    def open_container(path, *, mode, hwaccel):
-        observed["path"] = str(path)
-        observed["mode"] = mode
-        observed["hwaccel_instance"] = hwaccel
+    def open_container(path):
         return Container()
 
-    fake_av = SimpleNamespace(
-        codec=SimpleNamespace(hwaccel=SimpleNamespace(HWAccel=hwaccel)),
-        open=open_container,
-    )
+    fake_av = SimpleNamespace(open=open_container)
     monkeypatch.setitem(sys.modules, "av", fake_av)
 
-    frames = tuple(
-        iter_pyav_rgb_frames(source, 2, require_cuda_decode=True)
-    )
+    from nirmal.scanner.probe import MediaProbeError
 
-    assert len(frames) == 1 and frames[0][0] == 0
-    assert observed["hwaccel"] == {
-        "device_type": "cuda",
-        "allow_software_fallback": False,
-    }
-    assert observed["mode"] == "r"
+    with pytest.raises(MediaProbeError, match="requires the first video stream"):
+        tuple(iter_pyav_rgb_frames(source, 0, require_cuda_decode=True))

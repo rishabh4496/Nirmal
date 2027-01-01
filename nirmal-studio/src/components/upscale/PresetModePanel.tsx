@@ -120,6 +120,8 @@ export function PresetModePanel({
             <option value="restore_only_and_subtitle">Standalone demosaic + subtitles</option>
             <option value="upscale_only_and_subtitle">Upscale + subtitles</option>
             <option value="restore_then_upscale_and_subtitle">Restore + upscale + subtitles{combinedModesSupported ? '' : ' (unavailable)'}</option>
+            <option value="convert_only">Convert &amp; Compress</option>
+            <option value="convert_and_subtitle">Convert &amp; Compress + Subtitles</option>
           </select>
         </label>
         {showUpscaleControls && (
@@ -258,6 +260,16 @@ export function PresetModePanel({
             <li><code>restore</code> and <code>verify</code> skipped: no restoration output was requested.</li>
           </ul>
         </div>
+      ) : mode === 'convert_only' ? (
+        <div className="nirmal-upscale-notice" role="note">
+          <strong>Convert &amp; Compress</strong>
+          <p>Perceptual codec conversion and compression using the local FFmpeg/NVENC runtime. No AI restoration or upscaling models are required.</p>
+        </div>
+      ) : mode === 'convert_and_subtitle' ? (
+        <div className="nirmal-upscale-notice" role="note">
+          <strong>Convert &amp; Compress + Subtitles</strong>
+          <p>Runs perceptual video conversion and generates offline Faster-Whisper subtitles (preserving existing subtitle streams).</p>
+        </div>
       ) : (
         <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="note">
           <strong>Restore + upscale{combinedModesSupported ? '' : ' (unavailable)'}</strong>
@@ -329,6 +341,18 @@ export function PresetModePanel({
             </select>
           </label>
         )}
+        <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-precision">
+          <span>Precision</span>
+          <select
+            id="nirmal-upscale-precision"
+            value={settings.precision ?? 'auto'}
+            onChange={(event) => update('precision', event.currentTarget.value as 'auto' | 'fp16' | 'fp32')}
+          >
+            <option value="auto">Auto</option>
+            <option value="fp16">FP16 (faster, lower VRAM)</option>
+            <option value="fp32">FP32 (full precision)</option>
+          </select>
+        </label>
       </div>
       {familyLocked && (
         <div className="nirmal-upscale-notice nirmal-upscale-notice-warning" role="status">

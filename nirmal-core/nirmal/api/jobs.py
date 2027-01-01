@@ -546,7 +546,7 @@ class ScanJobDispatcher:
             if snapshot.state is JobState.CANCELLING:
                 snapshot = await asyncio.to_thread(self._store.finish_cancel, job_id)
         except Exception as exc:
-            logger.warning("Could not settle cancellation for job %s (%s)", job_id, type(exc).__name__)
+            logger.warning("Could not settle cancellation for job %s (%s)", job_id, type(exc).__name__, exc_info=exc, extra={"source": "job", "job_id": job_id})
             return
         if snapshot.state is JobState.CANCELLED:
             await asyncio.to_thread(self._release_replacement_store, job_id)
@@ -559,8 +559,8 @@ class ScanJobDispatcher:
             # an unhandled-task warning if an unexpected bug escaped that boundary.
             try:
                 task.result()
-            except Exception:
-                logger.error("Unhandled scan dispatcher failure for job %s", job_id)
+            except Exception as exc:
+                logger.error("Unhandled scan dispatcher failure for job %s", job_id, exc_info=exc, extra={"source": "job", "job_id": job_id})
 
     @contextlib.asynccontextmanager
     async def _gpu_slot_turn(self, job_id: str) -> AsyncIterator[None]:
@@ -674,7 +674,7 @@ class ScanJobDispatcher:
                 return
             except Exception as exc:
                 # Never put raw exception text or filesystem paths into events.
-                logger.warning("Scan worker failed for job %s (%s)", job_id, type(exc).__name__)
+                logger.warning("Scan worker failed for job %s (%s)", job_id, type(exc).__name__, exc_info=exc, extra={"source": "job", "job_id": job_id})
                 try:
                     latest = await asyncio.to_thread(self._store.get_job, job_id)
                     if latest.state is JobState.CANCELLING:
@@ -708,8 +708,8 @@ class ScanJobDispatcher:
                                 "details": {},
                             },
                         )
-                except Exception:
-                    logger.error("Could not persist scan worker failure for job %s", job_id)
+                except Exception as exc:
+                    logger.error("Could not persist scan worker failure for job %s", job_id, exc_info=exc, extra={"source": "job", "job_id": job_id})
             finally:
                 try:
                     await self._settle_cancelling(job_id)
@@ -744,7 +744,7 @@ class ScanJobDispatcher:
         try:
             stage = await asyncio.to_thread(self._store.start_stage, job_id, Stage.RESTORE, attempt)
         except Exception as exc:
-            logger.warning("Restore stage could not start for job %s (%s)", job_id, type(exc).__name__)
+            logger.warning("Restore stage could not start for job %s (%s)", job_id, type(exc).__name__, exc_info=exc, extra={"source": "job", "job_id": job_id})
             await self._fail_restore(job_id, "restore_stage_start_failed", attempt=attempt)
             return
         if stage.state is StageRunState.COMPLETED:
@@ -786,7 +786,7 @@ class ScanJobDispatcher:
                         SpanState.RESTORING,
                     )
         except Exception as exc:
-            logger.warning("Restore stage configuration is unavailable for job %s (%s)", job_id, type(exc).__name__)
+            logger.warning("Restore stage configuration is unavailable for job %s (%s)", job_id, type(exc).__name__, exc_info=exc, extra={"source": "job", "job_id": job_id})
             await self._fail_restore(job_id, "restore_configuration_unavailable", attempt=attempt)
             return
         cancel_event = threading.Event()
@@ -877,7 +877,7 @@ class ScanJobDispatcher:
             await self._finish_restore_cancel(job_id, attempt, "restore_cancelled")
             return
         except Exception as exc:
-            logger.warning("Restore worker failed for job %s (%s)", job_id, type(exc).__name__)
+            logger.warning("Restore worker failed for job %s (%s)", job_id, type(exc).__name__, exc_info=exc, extra={"source": "job", "job_id": job_id})
             await self._fail_restore(job_id, "restore_stage_failed", attempt=attempt)
             return
         finally:
@@ -1036,8 +1036,8 @@ class ScanJobDispatcher:
                     StageRunState.FAILED,
                     error={"code": code, "message": "Restoration was cancelled by the user.", "retryable": False, "details": {}},
                 )
-            except Exception:
-                logger.debug("Could not finalize cancelled restore stage for job %s", job_id)
+            except Exception as exc:
+                logger.debug("Could not finalize cancelled restore stage for job %s", job_id, exc_info=exc, extra={"source": "job", "job_id": job_id})
             await asyncio.to_thread(self._store.finish_cancel, job_id)
 
     async def _fail_restore(self, job_id: str, code: str, *, attempt: int = 1) -> None:
@@ -1059,8 +1059,8 @@ class ScanJobDispatcher:
                     StageRunState.FAILED,
                     error={"code": code, "message": message, "retryable": False, "details": {}},
                 )
-        except Exception:
-            logger.debug("Could not finalize failed restore stage for job %s", job_id)
+        except Exception as exc:
+            logger.debug("Could not finalize failed restore stage for job %s", job_id, exc_info=exc, extra={"source": "job", "job_id": job_id})
         if snapshot.state in {JobState.RESTORING, JobState.SCANNING}:
             await asyncio.to_thread(
                 self._store.fail_job,
@@ -1114,7 +1114,7 @@ class ScanJobDispatcher:
         try:
             stage = await asyncio.to_thread(self._store.start_stage, job_id, Stage.VERIFY, attempt)
         except Exception as exc:
-            logger.warning("Verification stage could not start for job %s (%s)", job_id, type(exc).__name__)
+            logger.warning("Verification stage could not start for job %s (%s)", job_id, type(exc).__name__, exc_info=exc, extra={"source": "job", "job_id": job_id})
             await self._fail_pipeline_stage(job_id, Stage.VERIFY, "verification_stage_start_failed", attempt)
             return
         if stage.state is StageRunState.COMPLETED:
@@ -1293,7 +1293,7 @@ class ScanJobDispatcher:
             await self._finish_pipeline_cancel(job_id, Stage.VERIFY, attempt, "verification_cancelled")
             return
         except Exception as exc:
-            logger.warning("Verification stage failed for job %s (%s)", job_id, type(exc).__name__)
+            logger.warning("Verification stage failed for job %s (%s)", job_id, type(exc).__name__, exc_info=exc, extra={"source": "job", "job_id": job_id})
             await self._fail_pipeline_stage(job_id, Stage.VERIFY, "verification_failed", attempt)
             return
         finally:
@@ -1338,7 +1338,7 @@ class ScanJobDispatcher:
         try:
             stage = await asyncio.to_thread(self._store.start_stage, job_id, Stage.ASSEMBLE, attempt)
         except Exception as exc:
-            logger.warning("Assembly stage could not start for job %s (%s)", job_id, type(exc).__name__)
+            logger.warning("Assembly stage could not start for job %s (%s)", job_id, type(exc).__name__, exc_info=exc, extra={"source": "job", "job_id": job_id})
             await self._fail_pipeline_stage(job_id, Stage.ASSEMBLE, "assembly_stage_start_failed", attempt)
             return
         if stage.state is StageRunState.COMPLETED:
@@ -1505,7 +1505,7 @@ class ScanJobDispatcher:
         except PipelineStageCancelled:
             await self._finish_pipeline_cancel(job_id, Stage.ASSEMBLE, attempt, "assembly_cancelled")
         except Exception as exc:
-            logger.warning("Assembly stage failed for job %s (%s)", job_id, type(exc).__name__)
+            logger.warning("Assembly stage failed for job %s (%s)", job_id, type(exc).__name__, exc_info=exc, extra={"source": "job", "job_id": job_id})
             await self._fail_pipeline_stage(job_id, Stage.ASSEMBLE, "assembly_failed", attempt)
         finally:
             await self._stop_control_monitor(monitor, cancel_event)
@@ -1603,8 +1603,8 @@ class ScanJobDispatcher:
                     checkpoint,
                     {"code": code, "message": message, "retryable": False, "details": {}},
                 )
-            except Exception:
-                logger.debug("Could not finalize cancelled %s stage for job %s", stage.value, job_id)
+            except Exception as exc:
+                logger.debug("Could not finalize cancelled %s stage for job %s", stage.value, job_id, exc_info=exc, extra={"source": "job", "job_id": job_id})
             await asyncio.to_thread(self._store.finish_cancel, job_id)
 
     async def _fail_pipeline_stage(self, job_id: str, stage: Stage, code: str, attempt: int) -> None:
@@ -1629,8 +1629,8 @@ class ScanJobDispatcher:
                     StageRunState.FAILED,
                     error={"code": code, "message": message, "retryable": False, "details": {}},
                 )
-        except Exception:
-            logger.debug("Could not finalize failed %s stage for job %s", stage.value, job_id)
+        except Exception as exc:
+            logger.debug("Could not finalize failed %s stage for job %s", stage.value, job_id, exc_info=exc, extra={"source": "job", "job_id": job_id})
         if snapshot.state in {JobState.RESTORING, JobState.VERIFYING, JobState.ASSEMBLING}:
             await asyncio.to_thread(
                 self._store.fail_job,

@@ -157,12 +157,20 @@ foreach ($item in $items) {
         throw "Refusing to stage reparse point/symlink: $($item.FullName)"
     }
     $rel = [System.IO.Path]::GetFullPath($item.FullName).Substring($packagePrefix.Length)
+    $relNorm = $rel.Replace('\', '/')
     $segments = @($rel -split '[\\/]')
+    # Only the flat Python source package nirmal/models/*.py is allowed under a models folder.
+    # Every other models/ or weights/ path is blocked: folders are skipped, and any file fails closed.
+    $isAllowedModelsSource = ($relNorm -match '(?i)^models/[^/]+\.py$')
     $skip = $false
+    $blockedModelPath = $false
     foreach ($seg in $segments) {
-        if ($seg -match '^(?i)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.venv|venv|models|weights)$') {
+        if ($seg -match '^(?i)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.venv|venv)$') {
             $skip = $true
             break
+        }
+        if ($seg -match '^(?i)(models|weights)$' -and -not $isAllowedModelsSource) {
+            $blockedModelPath = $true
         }
         if ($seg -match $secretNamePattern) {
             throw "Refusing to stage secret or credential-like path: $rel"
@@ -170,6 +178,12 @@ foreach ($item in $items) {
     }
     if ($skip) {
         continue
+    }
+    if ($blockedModelPath) {
+        if ($item.PSIsContainer) {
+            continue
+        }
+        throw "Refusing to stage model-weight or non-source path (only nirmal/models/*.py is allowed): $rel"
     }
     if ($item.PSIsContainer) {
         continue
@@ -189,6 +203,27 @@ foreach ($item in $items) {
     Copy-Item -LiteralPath $item.FullName -Destination $destFile -Force
     $copiedCount++
 }
+
+# Fail closed: the Python source package nirmal/models must be fully staged. The runtime imports
+# nirmal.models (kukkiri_weights, downloader), so a missing module would surface only at run time.
+$modelsSrc = Join-Path $packageSrc 'models'
+if (-not (Test-Path -LiteralPath $modelsSrc -PathType Container)) {
+    throw "Missing nirmal/models source package: $modelsSrc"
+}
+$modelsDst = Join-Path $packageDst 'models'
+$sourceModelModules = @(Get-ChildItem -LiteralPath $modelsSrc -File -Force | Where-Object { $_.Extension -eq '.py' } | ForEach-Object { $_.Name })
+foreach ($required in @('__init__.py', 'downloader.py', 'kukkiri_weights.py')) {
+    if ($sourceModelModules -notcontains $required) {
+        throw "Required nirmal/models source module missing from source tree: $required"
+    }
+}
+foreach ($name in $sourceModelModules) {
+    $stagedModel = Join-Path $modelsDst $name
+    if (-not (Test-Path -LiteralPath $stagedModel -PathType Leaf)) {
+        throw "nirmal/models source module was not staged: $name"
+    }
+}
+Write-Verbose ("Verified {0} nirmal/models source module(s) staged." -f $sourceModelModules.Count)
 
 # Write truthful staging manifest (explicitly records what is NOT bundled).
 $manifestObj = [ordered]@{

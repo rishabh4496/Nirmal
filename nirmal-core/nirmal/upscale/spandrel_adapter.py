@@ -229,21 +229,60 @@ class _SpandrelFrameAdapter:
         )
 
 
+def _device_index(value: object) -> int:
+    """Parse ``3`` or ``"3"`` or ``"cuda:3"`` into a non-negative CUDA ordinal."""
+    text = str(value).strip().casefold()
+    if text.startswith("cuda:"):
+        text = text[len("cuda:"):]
+    if not text.isdigit():
+        raise ModelLoadError("unsupported_device", f"Unsupported CUDA device id {value!r}.")
+    return int(text)
+
+
+def _resolve_device(
+    device: str | None,
+    device_policy: object | None,
+    device_ids: Sequence[object] | None,
+) -> str | None:
+    """Map UpscaleSettings device fields onto a torch device string.
+
+    * ``device_policy == "cpu"`` always resolves to ``"cpu"``.
+    * Otherwise a non-empty ``device_ids`` selects ``cuda:<first id>``, unless an
+      explicit non-CUDA ``device`` was requested (that explicit choice wins).
+    * With neither set, the caller's ``device`` is returned unchanged.
+
+    Nothing here probes or falls back: a CUDA ordinal that is absent fails later
+    in ``load_verified_model`` / the adapter, closed.
+    """
+    policy = str(getattr(device_policy, "value", device_policy) or "auto").strip().casefold()
+    if policy == "cpu":
+        return "cpu"
+    ids = list(device_ids or [])
+    if not ids:
+        return device
+    if device is not None and device.strip().casefold() != "cuda":
+        return device
+    return f"cuda:{_device_index(ids[0])}"
+
+
 def create_spandrel_adapter(
     model_id: str,
     weights_root: str | Path | None,
     input_geometry: StreamGeometry,
     device: str | None = None,
     precision: Literal["auto", "fp16", "fp32"] = "auto",
+    device_policy: str | None = None,
+    device_ids: Sequence[int] | None = None,
 ) -> EngineAdapter:
     """Create an inference adapter only from a fully verified registry load."""
     if precision not in ("auto", "fp16", "fp32"):
         raise ModelLoadError("unsupported_precision", f"Unsupported Spandrel precision {precision!r}.")
+    resolved_device = _resolve_device(device, device_policy, device_ids)
     loaded = load_verified_model(
         model_id,
         Path(weights_root) if weights_root is not None else None,
-        device=device,
+        device=resolved_device,
     )
     if not loaded.status.available or loaded.spec is None or loaded.descriptor is None:
         raise ModelLoadError(loaded.status.reason_code, loaded.status.reason)
-    return _SpandrelFrameAdapter(loaded.spec, loaded.descriptor, input_geometry, device, precision)
+    return _SpandrelFrameAdapter(loaded.spec, loaded.descriptor, input_geometry, resolved_device, precision)

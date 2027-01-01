@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any
 
 from nirmal.core import JobStore
+from nirmal.core.media_tools import resolve_media_tool
 from nirmal.core.models_v2 import (
     ALL_V2_MODES,
     COMBINED_SUBTITLE_MODES,
@@ -69,6 +70,7 @@ from nirmal.muxer.subtitles import (
     subtitle_codecs_fit_container,
 )
 from nirmal.subtitles.engine import SubtitleEngineError, generate_subtitles
+from nirmal.scanner.artifact_sampler import allowed_span_kinds_for_artifacts
 
 from .model_hub import LocalRuntime
 from .v2_dispatch import V2WorkerUnavailable
@@ -121,7 +123,7 @@ def _call_with_supported_kwargs(function: Callable[..., Any], *args: Any, **kwar
 def _restoration_execution_kwargs(settings: Mapping[str, Any], performance_mode: str) -> dict[str, Any]:
     face_enabled = settings.get("face_enhancement_enabled", False) is True
     identity_enabled = settings.get("face_identity_lock_enabled", False) is True
-    return {
+    options = {
         "restore_general_enabled": settings.get("restore_general_enabled", True) is True,
         "face_enhancement_enabled": face_enabled,
         "face_backend": str(settings.get("face_backend", "gfpgan")) if face_enabled else "off",
@@ -131,6 +133,11 @@ def _restoration_execution_kwargs(settings: Mapping[str, Any], performance_mode:
         "reference_face_path": settings.get("reference_face_path"),
         "performance_mode": performance_mode if performance_mode in {"turbo_trt", "balanced", "cinema"} else "balanced",
     }
+    if "selected_artifact_types" in settings:
+        options["selected_artifact_types"] = settings.get("selected_artifact_types")
+    if "blur_backend" in settings:
+        options["blur_backend"] = str(settings.get("blur_backend", "auto"))
+    return options
 
 
 def _requires_ltx_license_acceptance(model_id: str, performance_mode: str) -> bool:
@@ -150,6 +157,28 @@ class _SpecialistSinkResult:
     total_inference_calls: int | None = None
 
 
+def _scan_skip_bypass_payload(frame_count: int, filtered_detection_count: int) -> dict[str, Any]:
+    return {
+        "skip_bypass": True,
+        "reason": "artifact_types_not_selected" if filtered_detection_count > 0 else "no_mosaic_spans_detected",
+        "passthrough_frames": frame_count,
+        "filtered_detection_count": filtered_detection_count,
+    }
+
+
+def _active_replacement_sink(
+    frame_sink: Callable[[int, Any], Any],
+    active_frame_indices: set[int] | frozenset[int],
+) -> Callable[[int, Any], None]:
+    """Persist only active restoration frames; clean frames remain source passthrough."""
+
+    def sink(frame_index: int, frame: Any) -> None:
+        if frame_index in active_frame_indices:
+            frame_sink(frame_index, frame)
+
+    return sink
+
+
 def _restore_with_optional_specialist_adapter(
     fallback: Callable[..., Any],
     *,
@@ -157,6 +186,29 @@ def _restore_with_optional_specialist_adapter(
     specialist_kwargs: Mapping[str, Any],
 ) -> Any:
     """Use the legacy worker for general restoration and the sink adapter for specialist work."""
+    selected_artifact_types = specialist_kwargs.get(
+        "selected_artifact_types",
+        restore_kwargs.get("selected_artifact_types"),
+    )
+    allowed_span_kinds = allowed_span_kinds_for_artifacts(selected_artifact_types)
+    manifest = restore_kwargs.get("manifest")
+    manifest_spans = tuple(getattr(manifest, "spans", ()))
+    filtered_spans = tuple(
+        span
+        for span in manifest_spans
+        if allowed_span_kinds is None
+        or str(getattr(getattr(span, "kind", ""), "value", getattr(span, "kind", ""))) == "clean_passthrough"
+        or str(getattr(getattr(span, "kind", ""), "value", getattr(span, "kind", ""))) in allowed_span_kinds
+    )
+    restore_kwargs_for_selection = dict(restore_kwargs)
+    if len(filtered_spans) != len(manifest_spans):
+        if hasattr(manifest, "model_copy"):
+            restore_kwargs_for_selection["manifest"] = manifest.model_copy(update={"spans": filtered_spans})
+        elif manifest is not None:
+            restore_kwargs_for_selection["manifest"] = replace(manifest, spans=filtered_spans)
+    if manifest_spans and not filtered_spans:
+        return _SpecialistSinkResult(status="completed", error_code=None, total_inference_calls=0)
+
     restore_general = specialist_kwargs.get("restore_general_enabled", True) is True
     face_enhancement = specialist_kwargs.get("face_enhancement_enabled", False) is True
     face_identity_lock = (
@@ -170,7 +222,7 @@ def _restore_with_optional_specialist_adapter(
         and not face_enhancement
         and not face_identity_lock
     ):
-        return _call_with_supported_kwargs(fallback, **dict(restore_kwargs))
+        return _call_with_supported_kwargs(fallback, **restore_kwargs_for_selection)
 
     try:
         from nirmal.restore.multi_specialist import (
@@ -210,7 +262,13 @@ def _restore_with_optional_specialist_adapter(
                 raise _StopRequested()
             frames.append(frame.to_ndarray(format="rgb24"))
 
-    spans = getattr(restore_kwargs.get("manifest"), "spans", ())
+    spans = filtered_spans
+    active_frame_indices = frozenset(
+        frame_index
+        for span in spans
+        if str(getattr(getattr(span, "kind", ""), "value", getattr(span, "kind", ""))) != "clean_passthrough"
+        for frame_index in range(int(span.start_frame), int(span.end_frame) + 1)
+    )
     per_frame_regions: list[list[Any]] = [[] for _ in frames]
     per_frame_shots = [0 for _ in frames]
     for span in spans:
@@ -244,6 +302,22 @@ def _restore_with_optional_specialist_adapter(
     )
 
     face_backend = str(specialist_kwargs.get("face_backend", "gfpgan")) if face_enhancement else "off"
+    restore_config = restore_kwargs.get("config")
+    active_strength = getattr(restore_config, "strength", None)
+    ltx_strength = (
+        float(active_strength)
+        if isinstance(active_strength, (int, float)) and not isinstance(active_strength, bool)
+        else 1.05
+    )
+    selected = selected_artifact_types
+    blur_type_ids = {
+        "localized_censor_blur",
+        "face_blur",
+        "motion_blur",
+        "frosted_glass_blur",
+    }
+    blur_selected = selected is None or bool(blur_type_ids.intersection(selected))
+    blur_backend = str(specialist_kwargs.get("blur_backend", "auto")) if blur_selected else "off"
     specialist_config = MultiSpecialistConfig(
         device=device,
         performance_mode=performance_mode,
@@ -251,6 +325,8 @@ def _restore_with_optional_specialist_adapter(
         face_backend=face_backend,
         enable_face_identity_lock=face_identity_lock,
         reference_face_path=specialist_kwargs.get("reference_face_path"),
+        ltx_strength=ltx_strength,
+        blur_backend=blur_backend,
     )
     identity_locker = None
     if face_identity_lock:
@@ -272,7 +348,7 @@ def _restore_with_optional_specialist_adapter(
         adapter_result = orchestrator.restore_frames_to_sink(
             frames,
             regions,
-            frame_sink,
+            _active_replacement_sink(frame_sink, active_frame_indices),
             cancel_check=cancel_check if callable(cancel_check) else None,
         )
     finally:
@@ -527,9 +603,13 @@ def _clean_gop_packet_digests(
 
 
 def _tool(name: str) -> str:
-    executable = shutil.which(name)
+    executable = resolve_media_tool(name) if name in {"ffmpeg", "ffprobe"} else shutil.which(name)
     if executable is None:
-        raise _ExecutionError(f"{name}_unavailable", f"{name} is required on PATH for this v2 stage.", remediation=f"Install {name} and restart Nirmal Core.")
+        raise _ExecutionError(
+            f"{name}_unavailable",
+            f"{name} is required for this v2 stage.",
+            remediation=f"Install {name} locally or configure its Nirmal media-tool path, then restart Nirmal Core.",
+        )
     return executable
 
 
@@ -571,6 +651,16 @@ def _ffmpeg_encoders() -> frozenset[str]:
                 names.add(fields[1])
         _ENCODER_CACHE["value"] = frozenset(names)
     return _ENCODER_CACHE["value"]
+
+
+def _available_frame_mux_encoders() -> frozenset[str]:
+    """Return encoder names visible to PyAV's direct FrameMuxConfig path."""
+
+    try:
+        import av
+    except ImportError:
+        return _ffmpeg_encoders()
+    return frozenset(getattr(av, "codecs_available", ()))
 
 
 @dataclass(frozen=True)
@@ -1002,6 +1092,7 @@ class _StageControl:
         self._last_check = 0.0
         self._last_stop_probe = 0.0
         self.current_stage: str | None = None
+        self._logged_stage: str | None = None
 
     def stop_requested(self) -> bool:
         """Non-blocking Stop probe for cancel callbacks; polls the store at most every poll interval."""
@@ -1043,6 +1134,13 @@ class _StageControl:
                 continue
             if state == target and snapshot.get("stage") == stage:
                 self._last_check = time.monotonic()
+                if self._logged_stage != stage:
+                    logger.info(
+                        "Entering pipeline stage %s.",
+                        stage,
+                        extra={"source": "job", "job_id": self._job_id, "stage": stage},
+                    )
+                    self._logged_stage = stage
                 return
             if not self._store.begin_v2_stage(self._job_id, stage):
                 self._stop_event.wait(self._poll)
@@ -1072,6 +1170,7 @@ class _Telemetry:
         self._stage_started = time.monotonic()
         self._samples: deque[tuple[float, int]] = deque(maxlen=32)
         self._last_emit = 0.0
+        self._last_log = 0.0
         self.skipped_frames = 0
         self.reconstructed_frames = 0
 
@@ -1101,9 +1200,10 @@ class _Telemetry:
         now = time.monotonic()
         if done is not None:
             self._samples.append((now, int(done)))
-        if not force and now - self._last_emit < self._interval:
+        event_due = force or now - self._last_emit >= self._interval
+        log_due = force or now - self._last_log >= 2.0
+        if not event_due and not log_due:
             return
-        self._last_emit = now
         elapsed = now - self._stage_started
         fps_avg = (done / elapsed) if done and elapsed > 0 else None
         fps_current = None
@@ -1118,6 +1218,24 @@ class _Telemetry:
         eta = round((total - done) / fps_avg, 1) if fps_avg and total and done is not None and total >= done else None
         used, vram_total = _vram_sample()
         bottleneck = min(self._stage_fps, key=self._stage_fps.__getitem__) if self._stage_fps else None
+        if log_due:
+            self._last_log = now
+            logger.info(
+                "Progress: stage=%s stage_pct=%s fps_current=%s fps_avg=%s vram_mb=%s/%s skipped_frames=%s reconstructed_frames=%s eta_sec=%s",
+                stage,
+                stage_pct,
+                round(fps_current, 3) if fps_current is not None else None,
+                round(fps_avg, 3) if fps_avg is not None else None,
+                used,
+                vram_total,
+                int(self.skipped_frames),
+                int(self.reconstructed_frames),
+                eta,
+                extra={"source": "gpu", "job_id": self._job_id, "stage": stage},
+            )
+        if not event_due:
+            return
+        self._last_emit = now
         telemetry = {
             "fps_current": round(fps_current, 3) if fps_current is not None else None,
             "fps_avg": round(fps_avg, 3) if fps_avg is not None else None,
@@ -1336,6 +1454,13 @@ class ProductionV2Executor:
                 await self._run_subtitle_only(job_id, snapshot, stop_event)
             else:
                 await self._run_video(job_id, snapshot, stop_event)
+        except Exception as exc:  # noqa: BLE001 - retain an unexpected worker traceback in terminal logs
+            logger.error(
+                "v2 job runner failed unexpectedly.",
+                exc_info=exc,
+                extra={"source": "job", "job_id": job_id, "stage": "worker"},
+            )
+            raise
         finally:
             self._stop_events.pop(job_id, None)
             self.clear_performance_mode_metadata(job_id)
@@ -1343,8 +1468,12 @@ class ProductionV2Executor:
                 self._tasks.pop(job_id, None)
             try:
                 await on_finished(job_id)
-            except Exception:  # noqa: BLE001 - ownership cleanup must not become a second worker failure
-                pass
+            except Exception as exc:  # noqa: BLE001 - cleanup must not become a second worker failure
+                logger.error(
+                    "v2 job completion callback failed.",
+                    exc_info=exc,
+                    extra={"source": "job", "job_id": job_id, "stage": "cleanup"},
+                )
 
     # ------------------------------------------------------------------
     # subtitle_only (original verified path)
@@ -1356,12 +1485,18 @@ class ProductionV2Executor:
         sidecar_output: Path | None = None
         gpu_owner = f"v2-subtitle:{job_id}"
         gpu_held = False
+        stage = "start"
+        logger.info(
+            "Starting subtitle-only v2 job.",
+            extra={"source": "job", "job_id": job_id, "stage": stage},
+        )
         try:
             started = await asyncio.to_thread(self._store.begin_v2_subtitle_execution, job_id)
             if not started:
                 return
 
             request = snapshot["request"]
+            stage = "subtitle"
             source = Path(request["source"]["path"])
             output = Path(snapshot["output_path"])
             self._verify_input_identity(source, request.get("input_identity"))
@@ -1403,6 +1538,11 @@ class ProductionV2Executor:
             output.parent.mkdir(parents=True, exist_ok=True)
             subtitle_path = self._write_srt(output.parent, f".{output.stem}.nirmal-{uuid.uuid4().hex}", result.srt)
             candidate = output.with_name(f".{output.stem}.nirmal-{uuid.uuid4().hex}.candidate{output.suffix}")
+            stage = "assemble"
+            logger.info(
+                "Muxing generated subtitles into the output candidate.",
+                extra={"source": "job", "job_id": job_id, "stage": stage},
+            )
             try:
                 mux_result = await asyncio.to_thread(
                     mux_generated_english_subtitles,
@@ -1443,6 +1583,10 @@ class ProductionV2Executor:
                 )
                 if outcome == "completed":
                     candidate = None
+                    logger.info(
+                        "Subtitle-only v2 job completed.",
+                        extra={"source": "job", "job_id": job_id, "stage": "complete"},
+                    )
                     return
                 if outcome == "pause":
                     if not await self._at_work_boundary(job_id, stop_event):
@@ -1450,8 +1594,19 @@ class ProductionV2Executor:
                     continue
                 return
         except _ExecutionError as exc:
+            logger.error(
+                "Subtitle-only v2 job failed with code %s.",
+                exc.code,
+                exc_info=exc,
+                extra={"source": "job", "job_id": job_id, "stage": exc.stage or stage},
+            )
             await asyncio.to_thread(self._store.fail_v2_subtitle_execution, job_id, exc.code)
-        except Exception:  # noqa: BLE001 - persist a truthful failed job for unexpected stage errors
+        except Exception as exc:  # noqa: BLE001 - persist a truthful failed job for unexpected stage errors
+            logger.error(
+                "Subtitle-only v2 job failed unexpectedly.",
+                exc_info=exc,
+                extra={"source": "job", "job_id": job_id, "stage": stage},
+            )
             await asyncio.to_thread(self._store.fail_v2_subtitle_execution, job_id, "subtitle_execution_failed")
         finally:
             if gpu_held and self._gpu_gate is not None:
@@ -1487,6 +1642,11 @@ class ProductionV2Executor:
     async def _run_video(self, job_id: str, snapshot: dict[str, Any], stop_event: threading.Event) -> None:
         request = snapshot["request"]
         mode = str(request["mode"])
+        logger.info(
+            "Starting v2 video job mode=%s.",
+            mode,
+            extra={"source": "job", "job_id": job_id, "stage": "start"},
+        )
         output = Path(snapshot["output_path"])
         gpu_owner = f"v2-video:{job_id}"
         gpu_held = False
@@ -1521,9 +1681,23 @@ class ProductionV2Executor:
             self._verify_input_identity(ctx.source, request.get("input_identity"))
             await asyncio.to_thread(self._execute_pipeline, ctx)
             outcome = "completed"
+            logger.info(
+                "v2 video job completed; output verification and publish passed.",
+                extra={"source": "job", "job_id": job_id, "stage": "complete"},
+            )
         except _StopRequested:
             outcome = "stopped"
         except _ExecutionError as exc:
+            logger.error(
+                "v2 job failed with code %s.",
+                exc.code,
+                exc_info=exc,
+                extra={
+                    "source": "job",
+                    "job_id": job_id,
+                    "stage": exc.stage or (ctx.control.current_stage if ctx else "start"),
+                },
+            )
             failed = await asyncio.to_thread(
                 self._store.fail_v2_execution,
                 job_id,
@@ -1536,7 +1710,15 @@ class ProductionV2Executor:
             if failed.get("state") in _STOP_STATES or failed.get("requested_action") in {"stop", "cancel"}:
                 outcome = "stopped"
         except Exception as exc:  # noqa: BLE001 - persist a truthful failed job, never crash the core
-            logger.warning("v2 job %s failed in stage %s (%s).", job_id, ctx.control.current_stage if ctx else None, type(exc).__name__)
+            logger.error(
+                "v2 job failed unexpectedly.",
+                exc_info=exc,
+                extra={
+                    "source": "job",
+                    "job_id": job_id,
+                    "stage": ctx.control.current_stage if ctx else "start",
+                },
+            )
             failed = await asyncio.to_thread(
                 self._store.fail_v2_execution,
                 job_id,
@@ -1620,6 +1802,21 @@ class ProductionV2Executor:
     def _execute_pipeline(self, ctx: _JobContext) -> None:
         stop = ctx.control.stop_requested
         ctx.control.boundary(ctx.stages[0])
+        subtitle_settings = ctx.request.get("subtitle") or {}
+        output_settings = ctx.request.get("output") or {}
+        if (
+            ctx.mode in COMBINED_SUBTITLE_MODES
+            and isinstance(subtitle_settings, Mapping)
+            and subtitle_settings.get("sidecar_srt") is True
+            and output_settings.get("overwrite") != "replace"
+        ):
+            sidecar_output = ctx.output.with_suffix(".srt")
+            if sidecar_output.exists():
+                raise _ExecutionError(
+                    "output_collision",
+                    "The requested SRT sidecar already exists.",
+                    stage="assemble",
+                )
         require_cuda_media = self._turbo_gpu_required(ctx)
         source_info = _media_info(
             ctx.source,
@@ -1635,6 +1832,17 @@ class ProductionV2Executor:
             "audio_streams": source_info.audio_stream_count,
             "subtitle_streams": len(source_info.subtitle_codecs),
         }
+        logger.info(
+            "Probe summary: %sx%s frames=%s fps=%s duration_sec=%.3f audio_streams=%s subtitle_streams=%s.",
+            source_info.width,
+            source_info.height,
+            source_info.frame_count,
+            f"{source_info.fps.numerator}/{source_info.fps.denominator}",
+            source_info.duration_seconds,
+            source_info.audio_stream_count,
+            len(source_info.subtitle_codecs),
+            extra={"source": "job", "job_id": ctx.job_id, "stage": "probe"},
+        )
         restore = _RestoreOutcome()
         try:
             if "scan" in ctx.stages:
@@ -1682,6 +1890,11 @@ class ProductionV2Executor:
                 upscaled = self._run_upscale(ctx, ctx.source, source_info)
 
         ctx.control.boundary("assemble")
+        logger.info(
+            "Assembling and muxing the verified video candidate for mode=%s.",
+            ctx.mode,
+            extra={"source": "job", "job_id": ctx.job_id, "stage": "assemble"},
+        )
         subtitle_mode = ctx.mode in SUBTITLE_MODES
         convert_settings_data = ctx.request.get("convert")
         needs_conversion = isinstance(convert_settings_data, dict)
@@ -1793,6 +2006,10 @@ class ProductionV2Executor:
             "assembly": assembly_result or ctx.metrics.get("assembly"),
         })
         ctx.telemetry.finish_stage("assemble", source_info.frame_count)
+        logger.info(
+            "Mux/assemble stage completed; candidate is ready for output verification.",
+            extra={"source": "job", "job_id": ctx.job_id, "stage": "assemble"},
+        )
 
         ctx.control.boundary("output_verify")
         verification = self._verify_output(
@@ -1957,7 +2174,13 @@ class ProductionV2Executor:
                 coarse_stride=6,
                 threshold=0.25 if settings.get("sensitivity") == "high" else 0.35,
                 prior_demosaic_sensitivity=settings.get("prior_demosaic_sensitivity", "normal"),
+                selected_artifact_types=settings.get("selected_artifact_types"),
                 require_cuda_decode=performance_mode == "turbo_trt" and device.casefold().startswith("cuda"),
+                cuda_device_index=(
+                    int(device.partition(":")[2])
+                    if performance_mode == "turbo_trt" and device.casefold().startswith("cuda:")
+                    else None
+                ),
                 gap_bridge_frames=settings.get("gap_bridge_frames", 18),
                 context_padding_frames=settings.get("context_padding_frames", 12),
                 minimum_area_percent=settings.get("minimum_area_percent", 2.0),
@@ -1971,25 +2194,69 @@ class ProductionV2Executor:
             del detector
             _release_cuda_memory()
         manifest = result.manifest
+        filtered_detection_count = int(getattr(result, "filtered_detection_count", 0))
         active = [span for span in manifest.spans if str(getattr(span.kind, "value", span.kind)) != SpanKind.CLEAN_PASSTHROUGH.value]
         reconstructed = sum(span.end_frame - span.start_frame + 1 for span in active)
         ctx.telemetry.reconstructed_frames = 0
         ctx.telemetry.skipped_frames = max(0, manifest.frame_count - reconstructed)
+        logger.info(
+            "Scan summary: frames=%s spans=%s active_spans=%s active_frames=%s skipped_frames=%s hard_cuts=%s.",
+            manifest.frame_count,
+            len(manifest.spans),
+            len(active),
+            reconstructed,
+            ctx.telemetry.skipped_frames,
+            len(result.hard_cut_frames),
+            extra={"source": "job", "job_id": ctx.job_id, "stage": "scan"},
+        )
         self._store.complete_v2_stage(ctx.job_id, "scan", {
             "frame_count": manifest.frame_count,
             "span_count": len(manifest.spans),
             "active_span_count": len(active),
             "active_frame_count": reconstructed,
             "hard_cut_frames": list(result.hard_cut_frames),
+            "filtered_detection_count": filtered_detection_count,
         })
         ctx.telemetry.report("scan", manifest.frame_count, manifest.frame_count, force=True)
         ctx.telemetry.finish_stage("scan", manifest.frame_count)
         ctx.metrics["scan"] = {"active_span_count": len(active), "active_frame_count": reconstructed, "frame_count": manifest.frame_count}
+        ctx.metrics["scan"]["filtered_detection_count"] = filtered_detection_count
+        ctx.metrics["scan"]["selected_artifact_types"] = settings.get("selected_artifact_types")
         if not active:
-            bypass = {"skip_bypass": True, "reason": "no_mosaic_spans_detected", "passthrough_frames": manifest.frame_count}
+            bypass = _scan_skip_bypass_payload(manifest.frame_count, filtered_detection_count)
             self._store.complete_v2_stage(ctx.job_id, "restore", bypass)
             self._store.complete_v2_stage(ctx.job_id, "verify", bypass)
             return _RestoreOutcome(source_sha256=manifest.source_sha256)
+
+        prior_demosaic_active = any(
+            str(getattr(span.kind, "value", span.kind)) == SpanKind.PRIOR_DEMOSAIC_RESCUE.value
+            for span in active
+        )
+        if (
+            performance_mode == "turbo_trt"
+            and prior_demosaic_active
+            and settings.get("restore_general_enabled", True) is True
+        ):
+            if (
+                settings.get("non_commercial_accepted") is not True
+                and not self._runtime.manifest.non_commercial_accepted()
+            ):
+                raise _ExecutionError(
+                    "non_commercial_acceptance_required",
+                    "Turbo prior-demosaic rescue needs the local Kiyo LTX model to synthesize missing detail.",
+                    stage="restore",
+                    remediation="Accept the Kiyo LTX v1.2 non-commercial terms in the Model Hub, then submit the job again.",
+                    recoverable=True,
+                )
+            ltx_status = self._runtime.restoration_status({**settings, "model_id": "kiyo-ltx-v1.2"})
+            if not ltx_status.ready or ltx_status.weights_root is None or ltx_status.python_executable is None:
+                raise _ExecutionError(
+                    ltx_status.reason_code or "prior_demosaic_engine_unavailable",
+                    "Turbo prior-demosaic rescue cannot run without the verified local Kiyo LTX runtime and weights.",
+                    stage="restore",
+                    remediation="Configure a verified local Kiyo LTX weights root and NIRMAL_LTX_WORKER_PYTHON, then retry.",
+                    recoverable=True,
+                )
 
         # Stage 2: restore
         ctx.control.boundary("restore")
@@ -2088,6 +2355,14 @@ class ProductionV2Executor:
         try:
             for attempt in range(verification_settings.max_retries + 1):
                 ctx.control.boundary("restore")
+                logger.info(
+                    "Restoration attempt %s/%s strength=%.2f rescue_mode=%s.",
+                    attempt + 1,
+                    verification_settings.max_retries + 1,
+                    current_strength,
+                    current_rescue_mode,
+                    extra={"source": "job", "job_id": ctx.job_id, "stage": "restore"},
+                )
                 if replacements is not None:
                     replacements.close()
                 replacements = ReplacementFrameStore(
@@ -2152,6 +2427,12 @@ class ProductionV2Executor:
                 )
                 failed_result = next((item for item in verified.results if item.status is not VerificationStatus.PASS), None)
                 if failed_result is None:
+                    logger.info(
+                        "Stage 3 verification passed on attempt %s; restored_frames=%s.",
+                        attempt + 1,
+                        len(replacements.frame_indices),
+                        extra={"source": "job", "job_id": ctx.job_id, "stage": "verify"},
+                    )
                     counts: dict[str, int] = {}
                     for span_result in restored.span_results:
                         counts[span_result.status.value] = counts.get(span_result.status.value, 0) + 1
@@ -2174,6 +2455,15 @@ class ProductionV2Executor:
                     failed_result,
                     current_strength=current_strength,
                     current_rescue_mode=current_rescue_mode,
+                )
+                logger.info(
+                    "Stage 3 verification returned %s on attempt %s; escalation=%s next_strength=%.2f next_rescue_mode=%s.",
+                    failed_result.status.value,
+                    attempt + 1,
+                    plan.action.value,
+                    plan.next_strength,
+                    plan.next_rescue_mode or current_rescue_mode,
+                    extra={"source": "job", "job_id": ctx.job_id, "stage": "verify"},
                 )
                 if plan.flagged or attempt >= verification_settings.max_retries:
                     replacements.close()
@@ -2317,17 +2607,45 @@ class ProductionV2Executor:
             if codec_id not in _FRAME_MUX_CODEC:
                 raise _ExecutionError("codec_unsupported", "The requested output codec is unsupported.", stage=stage)
             turbo_gpu = self._turbo_gpu_required(ctx)
+            selected_encoder = (
+                {"h264": "h264_nvenc", "hevc": "hevc_nvenc", "av1": "av1_nvenc"}[codec_id]
+                if turbo_gpu
+                else _FRAME_MUX_CODEC[codec_id]
+            )
+            if turbo_gpu and codec_id == "av1":
+                available_encoders = _available_frame_mux_encoders()
+                if "av1_nvenc" not in available_encoders:
+                    fallback_encoder = next(
+                        (
+                            encoder
+                            for encoder in ("libsvtav1", "hevc_nvenc")
+                            if encoder in available_encoders
+                        ),
+                        None,
+                    )
+                    if fallback_encoder is None:
+                        raise _ExecutionError(
+                            "encoder_unavailable",
+                            "The local frame muxer does not expose AV1 NVENC, SVT-AV1, or HEVC NVENC.",
+                            stage=stage,
+                            remediation="Install a local FFmpeg/PyAV build with AV1 NVENC or SVT-AV1 support.",
+                            recoverable=True,
+                        )
+                    selected_encoder = fallback_encoder
+                    ctx.metrics["assembly_encoder_fallback"] = {
+                        "requested_codec": codec_id,
+                        "encoder": fallback_encoder,
+                        "reason": "av1_nvenc_unavailable",
+                    }
+            selected_encoder_is_nvenc = selected_encoder.endswith("_nvenc")
+            selected_codec_options = (
+                (("preset", "p4"), ("rc", "vbr"), ("cq", "13"))
+                if turbo_gpu and selected_encoder_is_nvenc
+                else _FRAME_MUX_OPTIONS[codec_id].get(quality, _FRAME_MUX_OPTIONS[codec_id]["same_as_source"])
+            )
             config_values = dict(
-                video_codec=(
-                    {"h264": "h264_nvenc", "hevc": "hevc_nvenc", "av1": "av1_nvenc"}[codec_id]
-                    if turbo_gpu
-                    else _FRAME_MUX_CODEC[codec_id]
-                ),
-                codec_options=(
-                    (("preset", "p4"), ("rc", "vbr"), ("cq", "13"))
-                    if turbo_gpu
-                    else _FRAME_MUX_OPTIONS[codec_id].get(quality, _FRAME_MUX_OPTIONS[codec_id]["same_as_source"])
-                ),
+                video_codec=selected_encoder,
+                codec_options=selected_codec_options,
                 require_cuda_decode=turbo_gpu,
                 preserve_audio=True,
                 preserve_subtitles=ctx.mode not in SUBTITLE_MODES,
@@ -2860,7 +3178,19 @@ class ProductionV2Executor:
         def read_errors() -> None:
             assert process.stderr is not None
             for line in process.stderr:
-                stderr_tail.append(line.rstrip())
+                message = line.rstrip()
+                if not message:
+                    continue
+                stderr_tail.append(message)
+                log_method = logger.warning if any(
+                    marker in message.casefold() for marker in ("error", "warning", "failed")
+                ) else logger.info
+                log_method(
+                    "FFmpeg %s: %s",
+                    label,
+                    message,
+                    extra={"source": "ffmpeg", "job_id": ctx.job_id, "stage": stage},
+                )
 
         readers = [threading.Thread(target=read_progress, daemon=True), threading.Thread(target=read_errors, daemon=True)]
         for reader in readers:

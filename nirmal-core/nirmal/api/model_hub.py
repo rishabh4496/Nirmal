@@ -917,7 +917,7 @@ class ModelDownloadManager:
         self._closed = False
 
     def target(self, model_id: str) -> DownloadTarget | None:
-        if model_id == SUBTITLE_CHECKPOINT:
+        if model_id in SUBTITLE_CHECKPOINTS:
             return DownloadTarget(model_id, "subtitle", True, None, self._run_subtitle)
         spec = next((model for model in self._runtime.upscale_models() if model.model_id == model_id), None)
         if spec is not None:
@@ -933,12 +933,14 @@ class ModelDownloadManager:
             ):
                 return DownloadTarget(model_id, "upscale", False, "pin_incomplete")
             return DownloadTarget(model_id, "upscale", True, None, lambda record: self._run_upscale(spec, record))
-        from .registry import BY_ID, DETECTOR_IDS, artifact_license_is_verified
+        from nirmal.models.downloader import resolve_artifact_url
+
+        from .registry import BY_ID, DETECTOR_IDS, SPECIALIST_BY_ID, artifact_license_is_verified
 
         model = BY_ID.get(model_id)
         if model is not None:
             has_complete_pins = bool(model.artifacts) and all(
-                artifact.download_url is not None
+                resolve_artifact_url(artifact) is not None
                 and type(artifact.expected_bytes) is int
                 and artifact.expected_bytes > 0
                 and bool(_SHA256.fullmatch(artifact.sha256 or ""))
@@ -949,6 +951,19 @@ class ModelDownloadManager:
             if not has_complete_pins:
                 return DownloadTarget(model_id, category, False, "pin_incomplete")
             return DownloadTarget(model_id, category, True, None, lambda record: self._run_registry(model, record))
+        specialist = SPECIALIST_BY_ID.get(model_id)
+        if specialist is not None:
+            has_complete_pins = bool(specialist.artifacts) and all(
+                resolve_artifact_url(artifact) is not None
+                and type(artifact.expected_bytes) is int
+                and artifact.expected_bytes > 0
+                and bool(_SHA256.fullmatch(artifact.sha256 or ""))
+                and artifact_license_is_verified(artifact.license)
+                for artifact in specialist.artifacts
+            )
+            if not has_complete_pins:
+                return DownloadTarget(model_id, "specialist", False, "pin_incomplete")
+            return DownloadTarget(model_id, "specialist", True, None, lambda record: self._run_specialist(specialist, record))
         return None
 
     def state(self, model_id: str) -> dict[str, Any]:
@@ -1046,7 +1061,7 @@ class ModelDownloadManager:
             done_files = sum(size for name, size in totals.items() if name != sample.filename)
             self._progress(record, done_files + int(sample.bytes_done), sum(totals.values()) or None, verifying=sample.stage != "downloading")
 
-        kwargs: dict[str, Any] = {"checkpoint": SUBTITLE_CHECKPOINT, "progress": progress, "cancel_event": record.cancel_event}
+        kwargs: dict[str, Any] = {"checkpoint": record.model_id, "progress": progress, "cancel_event": record.cancel_event}
         if self._opener is not None:
             kwargs["opener"] = self._opener
         result = download_checkpoint(root, **kwargs)
@@ -1099,9 +1114,42 @@ class ModelDownloadManager:
         if status_text != "installed" and status_text != "already_installed":
             raise _DownloadFailed(_safe_code(result.reason_code, "download_failed"), result.reason)
         self._runtime.invalidate()
+        family = str(getattr(spec, "family", "") or "").casefold()
+        if family and family != "fast":
+            artifact_path = Path(result.artifact_path) if getattr(result, "artifact_path", None) else destination / spec.artifact_filename
+            expected_bytes = int(spec.expected_bytes)
+            expected_sha = str(spec.sha256).lower()
+            if (
+                not artifact_path.is_file()
+                or artifact_path.stat().st_size != expected_bytes
+                or _sha256_file(artifact_path, record.cancel_event) != expected_sha
+            ):
+                raise _DownloadFailed("verification_failed", "The downloaded artifact did not match the pinned byte size and SHA-256.")
+            return "completed", status_text
         if not self._runtime.upscale_status(spec.model_id).available:
             raise _DownloadFailed("verification_failed", "The downloaded artifact did not pass the registry load gate.")
         return "completed", status_text
+
+    def _three_arg_opener(self) -> Callable[[str, float, dict[str, str]], Any] | None:
+        if self._opener is None:
+            return None
+        opener = self._opener
+        try:
+            params = list(inspect.signature(opener).parameters.values())
+        except (TypeError, ValueError):
+            return opener  # type: ignore[return-value]
+        accepts_three = (
+            any(param.kind is inspect.Parameter.VAR_POSITIONAL for param in params)
+            or sum(
+                1
+                for param in params
+                if param.kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}
+            )
+            >= 3
+        )
+        if accepts_three:
+            return opener  # type: ignore[return-value]
+        return lambda url, timeout, _headers: opener(url, timeout)
 
     def _run_registry(self, model: Any, record: _DownloadRecord) -> tuple[str, str]:
         from nirmal.models.downloader import download_model
@@ -1121,7 +1169,37 @@ class ModelDownloadManager:
             hf_token=token,
             progress=progress,
             cancel_event=record.cancel_event,
-            opener=self._opener,
+            opener=self._three_arg_opener(),
+        )
+        status_text = str(result.status)
+        if status_text == "cancelled":
+            raise _DownloadCancelled()
+        if status_text not in {"installed", "already_installed"}:
+            raise _DownloadFailed(_safe_code(result.reason_code, "download_failed"), result.reason)
+        self._runtime.invalidate()
+        return "completed", status_text
+
+    def _run_specialist(self, specialist: Any, record: _DownloadRecord) -> tuple[str, str]:
+        from nirmal.models.downloader import download_model
+
+        def progress(sample: Any) -> None:
+            self._progress(
+                record,
+                sample.bytes_done,
+                sample.bytes_total,
+                verifying=sample.stage != "downloading",
+            )
+
+        download_root = self._runtime.restoration_download_root()
+        target_root = download_root.parent if download_root.name.casefold() == "restoration" else download_root
+        token = self._hf_token_provider() if self._hf_token_provider is not None else None
+        result = download_model(
+            specialist.model_id,
+            target_root,
+            hf_token=token,
+            progress=progress,
+            cancel_event=record.cancel_event,
+            opener=self._three_arg_opener(),
         )
         status_text = str(result.status)
         if status_text == "cancelled":
@@ -1406,7 +1484,7 @@ class ModelHub:
         return items
 
     def _specialist_items(self) -> list[dict[str, Any]]:
-        from .registry import SPECIALIST_MODELS, verify_specialist_artifact
+        from .registry import SPECIALIST_MODELS, specialist_artifact_candidates, verify_specialist_artifact
 
         roots = self.runtime.restoration_roots()
         try:
@@ -1416,14 +1494,16 @@ class ModelHub:
             )
         except Exception:  # noqa: BLE001 - readiness must fail closed
             adapter_ready = False
+        target_fn = getattr(self.downloads, "target", None)
         result: list[dict[str, Any]] = []
         for model in SPECIALIST_MODELS:
             found_root: Path | None = None
             found_path: Path | None = None
             found_size: int | None = None
             for root in roots:
-                candidate = root / model.artifacts[0].relative_path if len(model.artifacts) == 1 else None
-                if candidate is not None:
+                if len(model.artifacts) != 1:
+                    continue
+                for candidate in specialist_artifact_candidates(root, model.artifacts[0].relative_path):
                     try:
                         metadata = candidate.stat()
                         if stat.S_ISREG(metadata.st_mode) and not _has_reparse_component(candidate):
@@ -1431,8 +1511,11 @@ class ModelHub:
                             break
                     except OSError:
                         continue
+                if found_path is not None:
+                    break
             verified = bool(found_root is not None and verify_specialist_artifact(model.model_id, found_root))
             ready = verified and adapter_ready
+            target = target_fn(model.model_id) if callable(target_fn) else None
             result.append({
                 "model_id": model.model_id,
                 "display_name": model.display_name,
@@ -1457,6 +1540,7 @@ class ModelHub:
                         "source_repository": artifact.source_repository,
                         "pinned_revision": artifact.pinned_revision,
                         "source_path": artifact.source_path,
+                        "download_url": artifact.download_url,
                     }
                     for artifact in model.artifacts
                 ],
@@ -1466,7 +1550,7 @@ class ModelHub:
                 "requires_hf_token": any(artifact.gated for artifact in model.artifacts),
                 "local_path": str(found_path) if found_path is not None else None,
                 "size_bytes": found_size,
-                "download_supported": False,
+                "download_supported": bool(target and target.supported),
                 "download_state": self.downloads.state(model.model_id),
                 "reason": None if ready else "specialist_weights_unverified" if not verified else "specialist_adapter_unavailable",
             })
@@ -1588,15 +1672,19 @@ class ModelHub:
                 local = next((root / spec.artifact_filename for root in roots if (root / spec.artifact_filename).is_file()), None)
             target = self.downloads.target(spec.model_id)
             license_label = spec.checkpoint_license or spec.code_license
+            family = str(getattr(spec, "family", "") or "").casefold()
+            verified = status.available
+            if not verified and family and family != "fast" and local is not None:
+                verified = _cached_registry_pin_matches(local, spec)
             result.append({
                 "model_id": spec.model_id,
                 "display_name": spec.display_name,
                 "category": "upscale",
-                "license_id": spec.checkpoint_license if spec.checkpoint_license and status.available else None,
+                "license_id": spec.checkpoint_license if spec.checkpoint_license and verified else None,
                 "license_label": license_label,
-                "license_status": "verified" if status.available else ("unverified" if license_label else "unknown"),
+                "license_status": "verified" if verified else ("unverified" if license_label else "unknown"),
                 "installed": local is not None,
-                "verified": status.available,
+                "verified": verified,
                 "ready": status.available,
                 "requires_hf_token": False,
                 "local_path": str(local) if local is not None else None,
@@ -1604,6 +1692,7 @@ class ModelHub:
                 "download_supported": bool(target and target.supported),
                 "download_state": self.downloads.state(spec.model_id),
                 "reason": None if status.available else status.reason_code,
+                "status_label": "Verified (Runtime Needed)" if (verified and not status.available) else None,
             })
         return result
 
@@ -1652,7 +1741,7 @@ class ModelHub:
                 "requires_hf_token": False,
                 "local_path": str(local) if installed and local is not None else None,
                 "size_bytes": size,
-                "download_supported": checkpoint == SUBTITLE_CHECKPOINT,
+                "download_supported": True,
                 "download_state": self.downloads.state(checkpoint),
                 "reason": status.reason_code,
                 "reason_code": status.reason_code,

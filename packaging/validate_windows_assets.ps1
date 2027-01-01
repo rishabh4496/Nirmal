@@ -16,6 +16,8 @@ Fails closed if any path contains:
 In `release` mode, only `.exe`, `.msi`, and `.zip` files are permitted and every
 extension in `-ExpectedExtensions` must be present. ZIP contents are inspected recursively.
 In `core-stage` mode, clean Python core source/metadata/notice/script files are permitted.
+The Python source package nirmal-core/nirmal/models (flat *.py modules only) is the one allowed
+models/ path; every other models/ or weights/ path and all weight extensions stay forbidden.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File packaging\validate_windows_assets.ps1 -Mode release -StagingDirectory nirmal-studio\src-tauri\target\release\bundle -ExpectedExtensions .exe,.msi -ManifestPath packaging\out\release.sha256
@@ -49,8 +51,16 @@ function Get-AssetIssue {
     $secretNamePattern = '(?i)(?:^\.env(?:\..*)?$|^\.(?:npmrc|pypirc|netrc)$|(?:^|[._-])(?:secret|secrets|credential|credentials|password|access[-_]?token|auth[-_]?token|refresh[-_]?token|client[-_]?secret|private[-_]?key|id_rsa|id_ed25519|id_ecdsa)(?:[._-]|$)|api[-_]?key|token)'
     $cudaPyInstallerPattern = '(?i)(?:^(?:cudart|cublas|cublaslt|cudnn|cufft|curand|cusolver|cusparse|nvrtc|nvjitlink|nvinfer|torch_cuda|c10_cuda|cupti|nvToolsExt|nccl|nvcuda|onnxruntime_providers_cuda|libcuda).*\.dll$|.*\.spec$|^pyinstaller)'
 
+    # The Python source package nirmal-core/nirmal/models (directory and flat *.py modules only) is the
+    # single allowed models/ path. Any other models/ or weights/ path, and any non-.py file under it,
+    # remains forbidden. Accepts both separators because ZIP entries use backslashes.
+    $allowedModelsSource = ($RelativePath -match '(?i)^nirmal-core[\\/]nirmal[\\/]models(?:[\\/][^\\/]+\.py)?$')
+
     foreach ($segment in $segments) {
         if ($segment -match $debrisPattern) {
+            if ($allowedModelsSource -and $segment -match '(?i)^models$') {
+                continue
+            }
             return "forbidden directory/debris path: $RelativePath"
         }
         if ($segment -match $secretNamePattern) {
@@ -319,7 +329,8 @@ try {
             }
         }
     } else {
-        foreach ($required in @('LICENSE', 'NOTICE.md', 'stage-manifest.json', 'nirmal-core/pyproject.toml', 'nirmal-core/nirmal/api/server.py', 'scripts/setup_core.ps1', 'scripts/smoke_core_bootstrap.py')) {
+        # The nirmal/models Python package is required: the runtime imports nirmal.models.
+        foreach ($required in @('LICENSE', 'NOTICE.md', 'stage-manifest.json', 'nirmal-core/pyproject.toml', 'nirmal-core/nirmal/api/server.py', 'nirmal-core/nirmal/models/__init__.py', 'nirmal-core/nirmal/models/downloader.py', 'nirmal-core/nirmal/models/kukkiri_weights.py', 'scripts/setup_core.ps1', 'scripts/smoke_core_bootstrap.py')) {
             if (-not ($validatedFiles | Where-Object { $_.RelativePath -eq $required })) {
                 throw "Required core-stage file missing: $required"
             }

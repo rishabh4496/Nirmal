@@ -250,6 +250,8 @@ class MultiSpecialistConfig:
             raise ValueError("ltx_crop_margin_px must be a non-negative integer")
         if type(self.ltx_feather_px) is not int or self.ltx_feather_px < 0:
             raise ValueError("ltx_feather_px must be a non-negative integer")
+        if isinstance(self.ltx_strength, bool) or not isinstance(self.ltx_strength, (int, float)):
+            raise TypeError("ltx_strength must be a finite number in [0.50, 1.40]")
         if not math.isfinite(float(self.ltx_strength)) or not 0.50 <= float(self.ltx_strength) <= 1.40:
             raise ValueError("ltx_strength must be finite and in [0.50, 1.40]")
         if type(self.ltx_max_crop_dim) is not int or self.ltx_max_crop_dim < 256 or self.ltx_max_crop_dim % 32 != 0:
@@ -472,6 +474,15 @@ class MultiSpecialistOrchestrator:
                 restore_general_enabled=self.config.restore_general_enabled,
             )
             if not self.config.unified_ltx_subject:
+                if self.config.performance_mode == "turbo_trt" and any(
+                    region.kind == "prior_demosaic_rescue"
+                    for item in normalized_regions
+                    for region in item.regions
+                ):
+                    raise RuntimeError(
+                        "Turbo prior-demosaic rescue requires unified LTX; "
+                        "refusing to pass the blurry input through unchanged."
+                    )
                 ltx_regions = tuple(
                     FrameRegions(item.frame_index, (), item.shot_index) for item in normalized_regions
                 )
@@ -539,6 +550,11 @@ class MultiSpecialistOrchestrator:
                 elif self.config.performance_mode in {"cinema", "balanced"}:
                     specialist_regions = _without_general_regions(
                         normalized_regions, enabled=self.config.restore_general_enabled
+                    )
+                elif self.config.performance_mode == "turbo_trt" and ltx_active_frames:
+                    raise RuntimeError(
+                        "Turbo prior-demosaic rescue requires a unified LTX restorer; "
+                        "refusing to pass the blurry input through unchanged."
                     )
                 if ltx_model is not None:
                     del ltx_model
@@ -845,6 +861,15 @@ class MultiSpecialistOrchestrator:
             restore_general_enabled=self.config.restore_general_enabled,
         )
         if not self.config.unified_ltx_subject:
+            if self.config.performance_mode == "turbo_trt" and any(
+                region.kind == "prior_demosaic_rescue"
+                for item in normalized
+                for region in item.regions
+            ):
+                raise RuntimeError(
+                    "Turbo prior-demosaic rescue requires unified LTX; "
+                    "refusing to pass the blurry input through unchanged."
+                )
             ltx_regions = tuple(
                 FrameRegions(item.frame_index, (), item.shot_index) for item in normalized
             )
@@ -922,6 +947,11 @@ class MultiSpecialistOrchestrator:
             elif self.config.performance_mode in {"cinema", "balanced"}:
                 specialist_regions = _without_general_regions(
                     normalized, enabled=self.config.restore_general_enabled
+                )
+            elif self.config.performance_mode == "turbo_trt" and ltx_active:
+                raise RuntimeError(
+                    "Turbo prior-demosaic rescue requires a unified LTX restorer; "
+                    "refusing to pass the blurry input through unchanged."
                 )
             if ltx_model is not None:
                 del ltx_model
@@ -1909,8 +1939,29 @@ def _partition_tier_regions(
     restore_general_enabled: bool,
 ) -> tuple[tuple[FrameRegions, ...], tuple[FrameRegions, ...]]:
     routed = _without_general_regions(regions, enabled=restore_general_enabled)
-    if not restore_general_enabled or performance_mode == "turbo_trt":
+    if not restore_general_enabled:
         return tuple(FrameRegions(item.frame_index, (), item.shot_index) for item in routed), routed
+    if performance_mode == "turbo_trt":
+        # BasicVSR++ is useful for block mosaics but cannot synthesize detail
+        # missing from a prior demosaic. Keep that rescue on the generative LTX
+        # path even in Turbo, and fail closed when that model cannot run.
+        ltx_regions = tuple(
+            FrameRegions(
+                item.frame_index,
+                tuple(region for region in item.regions if region.kind == "prior_demosaic_rescue"),
+                item.shot_index,
+            )
+            for item in routed
+        )
+        specialist_regions = tuple(
+            FrameRegions(
+                item.frame_index,
+                tuple(region for region in item.regions if region.kind != "prior_demosaic_rescue"),
+                item.shot_index,
+            )
+            for item in routed
+        )
+        return ltx_regions, specialist_regions
     if performance_mode == "cinema":
         return routed, tuple(FrameRegions(item.frame_index, (), item.shot_index) for item in routed)
 

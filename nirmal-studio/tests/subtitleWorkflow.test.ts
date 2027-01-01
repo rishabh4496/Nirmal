@@ -128,8 +128,16 @@ describe('NIR-015 subtitle workflow contract', () => {
       'restore_then_upscale_and_subtitle',
     ])
     assert.equal(NIR013_PINNED_CHECKPOINT, 'faster-whisper-small')
-    assert.deepEqual(SUBTITLE_CHECKPOINTS, ['faster-whisper-small'])
-    assert.equal(isValidSubtitleCheckpoint('faster-whisper-small'), true)
+    assert.deepEqual(SUBTITLE_CHECKPOINTS, [
+      'faster-whisper-tiny',
+      'faster-whisper-base',
+      'faster-whisper-small',
+      'faster-whisper-medium',
+      'faster-whisper-large-v3-turbo',
+    ])
+    for (const checkpoint of SUBTITLE_CHECKPOINTS) {
+      assert.equal(isValidSubtitleCheckpoint(checkpoint), true)
+    }
     for (const legacy of ['auto', 'large-v3', 'medium', 'tiny', '', null, undefined]) {
       assert.equal(isValidSubtitleCheckpoint(legacy), false)
     }
@@ -323,7 +331,7 @@ describe('NIR-015 fail-closed readiness gates', () => {
     assert.equal(readinessFromCapabilitiesSubtitleSignal.ready, true)
   })
 
-  it('fails closed for every mode when disconnected or processing workers are not ready', () => {
+  it('fails closed when disconnected, and requires processing workers only for video-bearing modes', () => {
     for (const mode of allModes) {
       const disconnected = buildApiV2Readiness(
         { kind: 'unavailable', message: 'offline' },
@@ -335,10 +343,12 @@ describe('NIR-015 fail-closed readiness gates', () => {
       )
       assert.equal(disconnected.ready, false, mode + ' must stay blocked while disconnected')
       assert.equal(disconnected.checks.find((check) => check.id === 'api-v2-route')?.status, 'blocked')
-      assert.equal(disconnected.checks.find((check) => check.id === 'processing-workers')?.status, 'blocked')
-      assert.equal(disconnected.checks.find((check) => check.id === 'pipeline-readiness')?.status, 'blocked')
+      if (mode !== 'subtitle_only') {
+        assert.equal(disconnected.checks.find((check) => check.id === 'processing-workers')?.status, 'blocked')
+        assert.equal(disconnected.checks.find((check) => check.id === 'pipeline-readiness')?.status, 'blocked')
+      }
 
-      const workersBlocked = buildApiV2Readiness(
+      const workersNotReady = buildApiV2Readiness(
         VALID_WORKERS_NOT_READY,
         LOADED_SELECTABLE_MODELS,
         selectedSettings,
@@ -346,12 +356,16 @@ describe('NIR-015 fail-closed readiness gates', () => {
         createDefaultSubtitleWorkflowSettings(),
         PIPELINE_READY_CAPABILITIES,
       )
-      assert.equal(workersBlocked.ready, false, mode + ' must stay blocked without processing workers')
-      assert.equal(workersBlocked.checks.find((check) => check.id === 'processing-workers')?.status, 'blocked')
+      if (mode === 'subtitle_only') {
+        assert.equal(workersNotReady.ready, true, 'subtitle_only does not require video processing workers')
+      } else {
+        assert.equal(workersNotReady.ready, false, mode + ' must stay blocked without processing workers')
+        assert.equal(workersNotReady.checks.find((check) => check.id === 'processing-workers')?.status, 'blocked')
+      }
     }
   })
 
-  it('fails closed when pipeline is unavailable or its capability probe has not loaded', () => {
+  it('fails closed when pipeline is unavailable for video modes while allowing subtitle_only when subtitle_ready is true', () => {
     const pipelineBlocked = {
       ...PIPELINE_READY_CAPABILITIES,
       value: {
@@ -366,7 +380,7 @@ describe('NIR-015 fail-closed readiness gates', () => {
       },
     }
     for (const mode of allModes) {
-      const blocked = buildApiV2Readiness(
+      const result = buildApiV2Readiness(
         VALID_WORKERS_READY,
         LOADED_SELECTABLE_MODELS,
         selectedSettings,
@@ -374,9 +388,13 @@ describe('NIR-015 fail-closed readiness gates', () => {
         createDefaultSubtitleWorkflowSettings(),
         pipelineBlocked,
       )
-      assert.equal(blocked.ready, false, mode + ' must stay blocked when pipeline.available is false')
-      assert.equal(blocked.checks.find((check) => check.id === 'pipeline-readiness')?.status, 'blocked')
-      assert.match(blocked.checks.find((check) => check.id === 'pipeline-readiness')?.detail ?? '', /v2_executor_unbound/)
+      if (mode === 'subtitle_only') {
+        assert.equal(result.ready, true, 'subtitle_only must not require video pipeline.available')
+      } else {
+        assert.equal(result.ready, false, mode + ' must stay blocked when pipeline.available is false')
+        assert.equal(result.checks.find((check) => check.id === 'pipeline-readiness')?.status, 'blocked')
+        assert.match(result.checks.find((check) => check.id === 'pipeline-readiness')?.detail ?? '', /v2_executor_unbound/)
+      }
     }
 
     const waiting = buildApiV2Readiness(VALID_WORKERS_READY, LOADED_SELECTABLE_MODELS, selectedSettings, 'restore_then_upscale')
@@ -554,7 +572,13 @@ describe('SubtitleWorkflowPanel checkpoint selector UI', () => {
       const selectMatch = html.match(/<select[^>]*id="nirmal-subtitle-checkpoint"[^>]*>([\s\S]*?)<\/select>/)
       assert.ok(selectMatch, 'expected checkpoint select element')
       const optionValues = [...selectMatch[1]!.matchAll(/<option[^>]*value="([^"]*)"/g)].map((m) => m[1])
-      assert.deepEqual(optionValues, ['faster-whisper-small'])
+      assert.deepEqual(optionValues, [
+        'faster-whisper-tiny',
+        'faster-whisper-base',
+        'faster-whisper-small',
+        'faster-whisper-medium',
+        'faster-whisper-large-v3-turbo',
+      ])
       assert.doesNotMatch(selectMatch[1]!, /value="(?:auto|large-v3|medium|tiny)"/)
       assert.match(selectMatch[0]!, /aria-invalid="false"/)
       assert.match(selectMatch[0]!, /aria-describedby="nirmal-subtitle-checkpoint-hint"/)
@@ -582,7 +606,7 @@ describe('SubtitleWorkflowPanel checkpoint selector UI', () => {
       assert.match(legacySelectMatch[0]!, /aria-invalid="true"/)
       assert.match(legacySelectMatch[0]!, /aria-describedby="nirmal-subtitle-checkpoint-error nirmal-subtitle-checkpoint-hint"/)
       assert.match(legacySelectMatch[1]!, /<option[^>]*disabled=""[^>]*value="large-v3"[^>]*>large-v3 \(unsupported legacy value\)|<option[^>]*value="large-v3"[^>]*disabled=""[^>]*>large-v3 \(unsupported legacy value\)/)
-      assert.match(legacySelectMatch[1]!, /<option[^>]*value="faster-whisper-small"[^>]*>faster-whisper-small \(pinned\)/)
+      assert.match(legacySelectMatch[1]!, /<option[^>]*value="faster-whisper-small"[^>]*>Small \(~485 MB\)/)
       assert.match(legacyHtml, /id="nirmal-subtitle-checkpoint-error"[^>]*role="alert"[^>]*>[\s\S]*Unsupported checkpoint \(large-v3\)[\s\S]*unknown_checkpoint/)
       assert.match(legacyHtml, /<button[^>]*type="button"[^>]*>Reset to faster-whisper-small<\/button>/)
 

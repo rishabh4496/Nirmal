@@ -92,7 +92,6 @@ export function SubtitleWorkflowPanel({
   const checkpointDescribedBy = checkpointSupported
     ? 'nirmal-subtitle-checkpoint-hint'
     : 'nirmal-subtitle-checkpoint-error nirmal-subtitle-checkpoint-hint';
-  const multiCheckpointEnabled = SUBTITLE_CHECKPOINTS.length > 1;
   const settingsExt = settings as SubtitleWorkflowExt;
   const vadFilterEnabled = settingsExt.vad_filter ?? false;
   const taskMode: 'auto' | 'transcribe' | 'translate' = settings.task ?? 'auto';
@@ -119,15 +118,30 @@ export function SubtitleWorkflowPanel({
       </p>
 
       <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">
+        <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-source-language">
+          <span>Source language</span>
+          <input
+            id="nirmal-subtitle-source-language"
+            type="text"
+            value={settings.source_language ?? 'auto'}
+            placeholder="auto (or ISO code, e.g. ja, ko, zh, en)"
+            onChange={(event) => {
+              const raw = event.currentTarget.value.trim();
+              update('source_language', raw.length === 0 ? 'auto' : raw);
+            }}
+          />
+          <small className="nirmal-upscale-hint">
+            Use <code>auto</code> for automatic language detection, or specify an ISO-639-1 code (e.g. <code>ja</code>, <code>ko</code>, <code>es</code>) sent in <code>request.subtitle.source_language</code>.
+          </small>
+        </label>
         <div className="nirmal-subtitle-policy-card">
-          <span className="nirmal-subtitle-policy-label">{SUBTITLE_WORKFLOW_POLICIES.sourceLanguage.label} (client-captured)</span>
-          <strong>{SUBTITLE_WORKFLOW_POLICIES.sourceLanguage.status}</strong>
-          <small>{SUBTITLE_WORKFLOW_POLICIES.sourceLanguage.detail}</small>
-        </div>
-        <div className="nirmal-subtitle-policy-card">
-          <span className="nirmal-subtitle-policy-label">{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.label} (client-captured)</span>
-          <strong>{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.status}</strong>
-          <small>{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.detail}</small>
+          <span className="nirmal-subtitle-policy-label">{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.label}</span>
+          <strong>{taskMode === 'transcribe' ? 'Source language transcript' : SUBTITLE_WORKFLOW_POLICIES.outputLanguage.status}</strong>
+          <small>
+            {taskMode === 'transcribe'
+              ? 'Transcribes spoken dialogue in its detected or specified source language.'
+              : SUBTITLE_WORKFLOW_POLICIES.outputLanguage.detail}
+          </small>
         </div>
       </div>
 
@@ -153,9 +167,9 @@ export function SubtitleWorkflowPanel({
             )}
             {SUBTITLE_CHECKPOINTS.map((checkpoint) => {
               const meta = WHISPER_META_BY_ID.get(checkpoint);
-              const optionLabel = multiCheckpointEnabled && meta
+              const optionLabel = meta
                 ? `${meta.label} (${meta.size}) — ${meta.speed}`
-                : `${checkpoint} (pinned)`;
+                : checkpoint;
               return (
                 <option key={checkpoint} value={checkpoint}>
                   {optionLabel}
@@ -166,7 +180,7 @@ export function SubtitleWorkflowPanel({
           {!checkpointSupported && (
             <div className="nirmal-subtitle-checkpoint-invalid">
               <small id="nirmal-subtitle-checkpoint-error" className="nirmal-upscale-error-text" role="alert">
-                Unsupported checkpoint ({checkpointDisplay}). Only <code>{NIR013_PINNED_CHECKPOINT}</code> is accepted; other values are rejected by the backend as <code>unknown_checkpoint</code>.
+                Unsupported checkpoint ({checkpointDisplay}). Supported checkpoints: {SUBTITLE_CHECKPOINTS.join(', ')}; unknown values are rejected by the backend as <code>unknown_checkpoint</code>.
               </small>
               <button
                 className="nirmal-upscale-button nirmal-upscale-button-small nirmal-subtitle-checkpoint-reset"
@@ -178,20 +192,8 @@ export function SubtitleWorkflowPanel({
             </div>
           )}
           <small id="nirmal-subtitle-checkpoint-hint" className="nirmal-upscale-hint">
-            {multiCheckpointEnabled ? (
-              <>All 5 MIT-licensed Faster-Whisper checkpoints are available offline (tiny, base, small, medium, large-v3-turbo).</>
-            ) : (
-              <>
-                Only <code>{NIR013_PINNED_CHECKPOINT}</code> is supported by backend NIR-013/NIR-014. Legacy values (<code>auto</code>, <code>large-v3</code>, <code>medium</code>, <code>tiny</code>) are removed because the backend rejects them as <code>unknown_checkpoint</code>.
-              </>
-            )}
+            All 5 MIT-licensed Faster-Whisper checkpoints are available offline ({SUBTITLE_CHECKPOINTS.join(', ')}). Unknown checkpoint IDs are rejected by the backend as <code>unknown_checkpoint</code>.
           </small>
-          {!multiCheckpointEnabled && (
-            <small className="nirmal-upscale-hint">
-              Free MIT Faster-Whisper catalog (unlocks automatically once advertised by the backend):{' '}
-              {FREE_MIT_WHISPER_CATALOG.map((item) => `${item.label} ${item.size}`).join(' · ')}.
-            </small>
-          )}
         </div>
         <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-device">
           <span>Subtitle device</span>
@@ -294,7 +296,7 @@ export function SubtitleWorkflowPanel({
               checked={settings.skip_if_subtitles_exist}
               onChange={(event) => update('skip_if_subtitles_exist', event.currentTarget.checked)}
             />
-            <span>{SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.label} (client-captured)</span>
+            <span>{SUBTITLE_WORKFLOW_POLICIES.existingSubtitles.label}</span>
           </label>
           <strong>
             {settings.skip_if_subtitles_exist

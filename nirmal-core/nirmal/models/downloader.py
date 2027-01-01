@@ -27,9 +27,22 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from nirmal.api.registry import BY_ID, HF_ORIGIN, ArtifactSpec, ModelSpec, artifact_license_is_verified
+from nirmal.api.registry import BY_ID, HF_ORIGIN, SPECIALIST_BY_ID, ArtifactSpec, ModelSpec, artifact_license_is_verified
+
+ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset({
+    "huggingface.co",
+    "github.com",
+    "objects.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "media.githubusercontent.com",
+})
+ALLOWED_REDIRECT_HOSTS: frozenset[str] = ALLOWED_DOWNLOAD_HOSTS | frozenset({
+    "release-assets.githubusercontent.com",
+})
 
 __all__ = [
+    "ALLOWED_DOWNLOAD_HOSTS",
+    "ALLOWED_REDIRECT_HOSTS",
     "ModelDownloadProgress",
     "ModelDownloadResult",
     "ModelDownloadTransportError",
@@ -111,8 +124,40 @@ def _is_safe_relative_path(path: str) -> bool:
     return not Path(*parts).is_absolute()
 
 
+def _is_allowed_host(hostname: str, *, allow_redirects: bool) -> bool:
+    host = hostname.strip().casefold().rstrip(".")
+    if not host:
+        return False
+    allowed = ALLOWED_REDIRECT_HOSTS if allow_redirects else ALLOWED_DOWNLOAD_HOSTS
+    if host in allowed:
+        return True
+    if allow_redirects and (host == "hf.co" or host.endswith(".hf.co")):
+        return True
+    return False
+
+
+def _is_valid_download_url(url: str, *, allow_redirects: bool = False) -> bool:
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+        and port in {None, 443}
+        and _is_allowed_host(parts.hostname or "", allow_redirects=allow_redirects)
+    )
+
+
 def resolve_artifact_url(artifact: ArtifactSpec) -> str | None:
-    """Return the validated HTTPS Hugging Face resolve URL for ``artifact``, or ``None``."""
+    """Return the validated HTTPS download URL for ``artifact``, or ``None``."""
+    explicit = getattr(artifact, "download_url_override", None)
+    if isinstance(explicit, str) and explicit.strip():
+        candidate = explicit.strip()
+        return candidate if _is_valid_download_url(candidate, allow_redirects=False) else None
     repo = artifact.source_repository
     rev = artifact.pinned_revision
     src_path = artifact.resolved_source_path
@@ -124,7 +169,8 @@ def resolve_artifact_url(artifact: ArtifactSpec) -> str | None:
         or not _is_safe_relative_path(src_path)
     ):
         return None
-    return f"{HF_ORIGIN}/{repo}/resolve/{rev}/{src_path}"
+    candidate = f"{HF_ORIGIN}/{repo}/resolve/{rev}/{src_path}"
+    return candidate if _is_valid_download_url(candidate, allow_redirects=False) else None
 
 
 def _describe(url: str) -> str:
@@ -146,10 +192,18 @@ def _close_quietly(fp: Any) -> None:
                 pass
 
 
-def _require_https(url: str) -> None:
-    parts = urlsplit(url)
+def _require_https(url: str, *, allow_redirects: bool = False) -> None:
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise ModelDownloadTransportError(f"Refusing malformed URL {_describe(url)}") from exc
     if parts.scheme != "https" or not parts.hostname:
         raise ModelDownloadTransportError(f"Refusing non-HTTPS URL {_describe(url)}")
+    if parts.username is not None or parts.password is not None or port not in {None, 443}:
+        raise ModelDownloadTransportError(f"Refusing URL with credentials or non-standard port {_describe(url)}")
+    if not _is_allowed_host(parts.hostname, allow_redirects=allow_redirects):
+        raise ModelDownloadTransportError(f"Refusing unallowlisted download host {_describe(url)}")
 
 
 def _https_only_opener() -> Any:
@@ -159,7 +213,7 @@ def _https_only_opener() -> Any:
     class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
             try:
-                _require_https(newurl)
+                _require_https(newurl, allow_redirects=True)
                 redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
                 if redirected is not None and req is not None:
                     old_host = (urlsplit(req.full_url).hostname or "").casefold()
@@ -215,7 +269,7 @@ def _open_https(url: str, timeout: float, headers: dict[str, str]) -> Any:
 
 def _open_response(opener: Opener, url: str, headers: dict[str, str]) -> Any:
     try:
-        _require_https(url)
+        _require_https(url, allow_redirects=False)
         response = opener(url, _TIMEOUT_SECONDS, headers)
     except (OSError, ValueError) as exc:
         raise _Failure(
@@ -223,7 +277,7 @@ def _open_response(opener: Opener, url: str, headers: dict[str, str]) -> Any:
             f"Could not open pinned model URL: {_redact_query_strings(str(exc))}",
         ) from exc
     try:
-        _require_https(response.geturl())
+        _require_https(response.geturl(), allow_redirects=True)
     except ModelDownloadTransportError as exc:
         response.close()
         raise _Failure("download_failed", str(exc)) from exc
@@ -393,7 +447,7 @@ def download_model(
     resolved_root: Path | None = None
     staging: Path | None = None
     try:
-        model = BY_ID.get(model_id)
+        model = BY_ID.get(model_id) or SPECIALIST_BY_ID.get(model_id)
         if model is None:
             raise _Failure("unknown_model", f"Model {model_id!r} is not registered.")
 

@@ -40,6 +40,29 @@ def test_sharpness_metric_increases_for_added_high_frequency_detail() -> None:
     assert result.metrics["sharpness_gain"].value > 0.0
 
 
+def test_prior_demosaic_repeat_fails_sharpness_gate() -> None:
+    class NoResidual:
+        def residual_fraction(self, frame_rgb, *, frame_index, rois):
+            return 0.0
+
+    y, x = np.indices((32, 32))
+    texture = ((x * 13 + y * 29 + (x * y) % 17) % 256).astype(np.uint8)
+    blurry_source = np.repeat(texture[..., None], 3, axis=2)
+    result = verify_frame_pairs(
+        [blurry_source, blurry_source.copy()],
+        [blurry_source.copy(), blurry_source.copy()],
+        detector=NoResidual(),  # type: ignore[arg-type]
+        rois=[_roi(0), _roi(1)],
+        span_kind="prior_demosaic_rescue",
+        settings=VerificationSettings(minimum_sharpness_gain=0.10),
+    )
+
+    assert result.metrics["sharpness_gain"].value == pytest.approx(0.0)
+    assert result.metrics["sharpness_gain"].status is CheckStatus.FAIL
+    assert result.status is VerificationStatus.FAIL
+    assert result.retry.recommended is True
+
+
 def test_missing_residual_detector_returns_unavailable() -> None:
     frames = [np.full((32, 32, 3), 64, dtype=np.uint8) for _ in range(2)]
     result = verify_frame_pairs(

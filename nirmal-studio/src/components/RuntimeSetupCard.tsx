@@ -1,5 +1,19 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
+import {
+  cancelStandaloneInstall,
+  createBrowserPreviewBootstrapStatus,
+  getStandaloneBootstrapStatus,
+  installStandaloneComponent,
+  listenBootstrapProgress,
+  MANAGED_COMPONENTS_META,
+  type BootstrapProgressEvent,
+  type ComponentCheckStatus,
+  type ComputeProfile,
+  type ManagedComponentId,
+  type StandaloneBootstrapStatus,
+  type StandaloneComponentId,
+} from '../lib/bootstrapClient'
 import { pickOutputDirectory } from '../lib/upscalePicker'
 import type { CapabilitiesProbe } from './upscale/subtitleWorkflow'
 
@@ -288,6 +302,254 @@ html[data-nirmal-theme="high-contrast"] .runtime-setup-card {
 
 .runtime-setup-card__banner[data-state="base-mode"] .runtime-setup-card__banner-icon {
   color: var(--rt-warning);
+}
+
+.runtime-setup-card__manager {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--rt-line);
+  border-radius: var(--rt-radius-md);
+  background: var(--rt-bg-raised);
+}
+
+.runtime-setup-card__manager-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.runtime-setup-card__manager-head h3 {
+  margin: 0;
+  color: var(--rt-text);
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+.runtime-setup-card__manager-head p {
+  margin: 4px 0 0;
+  color: var(--rt-muted);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+
+.runtime-setup-card__manager-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.runtime-setup-card__profile-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--rt-muted);
+}
+
+.runtime-setup-card select {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--rt-line);
+  border-radius: var(--rt-radius-sm);
+  background: var(--rt-bg-panel);
+  color: var(--rt-text);
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.runtime-setup-card select:focus-visible {
+  outline: none;
+  box-shadow: var(--nrm-focus-ring, 0 0 0 2px var(--rt-bg-panel), 0 0 0 4px var(--rt-accent));
+}
+
+.runtime-setup-card select:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.runtime-setup-card__install-all {
+  border-color: var(--rt-accent);
+  background: var(--rt-accent);
+  color: var(--rt-on-accent);
+}
+
+.runtime-setup-card__install-all:hover:not(:disabled) {
+  border-color: var(--rt-accent);
+  background: color-mix(in srgb, var(--rt-accent) 88%, var(--rt-text));
+}
+
+.runtime-setup-card__cancel-btn {
+  border-color: var(--rt-danger);
+  background: var(--rt-danger-bg);
+  color: var(--rt-danger);
+}
+
+.runtime-setup-card__progress {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--rt-line);
+  border-radius: var(--rt-radius-sm);
+  background: var(--rt-bg-panel);
+}
+
+.runtime-setup-card__progress[data-error="true"] {
+  border-color: var(--rt-danger);
+  background: var(--rt-danger-bg);
+}
+
+.runtime-setup-card__progress-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.runtime-setup-card__progress-head strong {
+  color: var(--rt-text);
+  font-size: 0.8125rem;
+}
+
+.runtime-setup-card__progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--rt-bg-raised);
+  border: 1px solid var(--rt-line);
+  overflow: hidden;
+}
+
+.runtime-setup-card__progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--rt-accent);
+  transition: width 160ms ease-out;
+}
+
+.runtime-setup-card__progress-fill[data-indeterminate="true"] {
+  width: 38%;
+  animation: rt-progress-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes rt-progress-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+.runtime-setup-card__progress-note {
+  margin: 0;
+  color: var(--rt-muted);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+.runtime-setup-card__progress-error {
+  margin: 0;
+  color: var(--rt-danger);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+.runtime-setup-card__managed-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15.5rem), 1fr));
+  gap: 8px;
+}
+
+.runtime-setup-card__managed-card {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--rt-line);
+  border-radius: var(--rt-radius-md);
+  background: var(--rt-bg-panel);
+  align-content: space-between;
+}
+
+.runtime-setup-card__managed-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.runtime-setup-card__managed-title {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.runtime-setup-card__managed-title strong {
+  color: var(--rt-text);
+  font-size: 0.8125rem;
+  line-height: 1.3;
+}
+
+.runtime-setup-card__managed-title span {
+  color: var(--rt-muted);
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+.runtime-setup-card__status-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--rt-line);
+  background: var(--rt-bg-raised);
+  color: var(--rt-muted);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.runtime-setup-card__status-chip[data-installed="true"] {
+  border-color: color-mix(in srgb, var(--rt-success) 45%, transparent);
+  background: var(--rt-success-bg);
+  color: var(--rt-success);
+}
+
+.runtime-setup-card__status-chip[data-installed="false"] {
+  border-color: color-mix(in srgb, var(--rt-warning) 45%, transparent);
+  background: var(--rt-warning-bg);
+  color: var(--rt-warning);
+}
+
+.runtime-setup-card__managed-meta {
+  display: grid;
+  gap: 2px;
+  font-size: 0.75rem;
+  color: var(--rt-muted);
+  overflow-wrap: anywhere;
+}
+
+.runtime-setup-card__managed-meta code {
+  font-family: var(--rt-mono);
+  font-size: 0.7rem;
+  color: var(--rt-text);
+}
+
+.runtime-setup-card__managed-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+.runtime-setup-card__managed-actions button {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 0.75rem;
 }
 
 .runtime-setup-card__form {
@@ -597,7 +859,29 @@ export function RuntimeSetupCard({ capabilities, onRuntimeChanged }: RuntimeSetu
   const [message, setMessage] = useState<string | null>(null)
   const [messageKind, setMessageKind] = useState<'info' | 'error'>('info')
   const [technicalError, setTechnicalError] = useState<string | null>(null)
+  const [bootstrapStatus, setBootstrapStatus] = useState<StandaloneBootstrapStatus>(() =>
+    createBrowserPreviewBootstrapStatus(),
+  )
+  const [bootstrapLoading, setBootstrapLoading] = useState(desktopApp)
+  const [bootstrapBusy, setBootstrapBusy] = useState(false)
+  const [computeProfile, setComputeProfile] = useState<ComputeProfile>('cuda')
+  const [progressEvent, setProgressEvent] = useState<BootstrapProgressEvent | null>(null)
   const readiness = getRuntimeReadiness(desktopApp, config, capabilities)
+
+  const refreshBootstrapStatus = useCallback(async () => {
+    if (!desktopApp) return
+    setBootstrapLoading(true)
+    try {
+      const status = await getStandaloneBootstrapStatus()
+      setBootstrapStatus(status)
+    } catch (error) {
+      setMessage('Could not check standalone environment status.')
+      setMessageKind('error')
+      setTechnicalError(errorDetail(error))
+    } finally {
+      setBootstrapLoading(false)
+    }
+  }, [desktopApp])
 
   useEffect(() => {
     if (!desktopApp) return
@@ -615,10 +899,109 @@ export function RuntimeSetupCard({ capabilities, onRuntimeChanged }: RuntimeSetu
       .finally(() => {
         if (current) setLoading(false)
       })
+    void getStandaloneBootstrapStatus()
+      .then((status) => {
+        if (current) setBootstrapStatus(status)
+      })
+      .catch((error: unknown) => {
+        if (!current) return
+        setTechnicalError(errorDetail(error))
+      })
+      .finally(() => {
+        if (current) setBootstrapLoading(false)
+      })
+
+    let unlisten: (() => void) | null = null
+    void listenBootstrapProgress((event) => {
+      if (!current) return
+      setProgressEvent(event)
+      if (event.done) {
+        setBootstrapBusy(false)
+        void getStandaloneBootstrapStatus()
+          .then((status) => {
+            if (current) setBootstrapStatus(status)
+          })
+          .catch(() => undefined)
+        if (!event.error) {
+          setMessage(event.message || 'Standalone component installation completed.')
+          setMessageKind('info')
+          onRuntimeChanged?.()
+        } else {
+          setMessage(`Installation failed (${event.component}): ${event.error}`)
+          setMessageKind('error')
+          setTechnicalError(event.error)
+        }
+      }
+    }).then((fn) => {
+      if (!current) {
+        fn()
+      } else {
+        unlisten = fn
+      }
+    })
+
     return () => {
       current = false
+      unlisten?.()
     }
-  }, [desktopApp])
+  }, [desktopApp, onRuntimeChanged])
+
+  const startInstall = async (component: StandaloneComponentId) => {
+    if (!desktopApp) return
+    setBootstrapBusy(true)
+    setMessage(null)
+    setTechnicalError(null)
+    setProgressEvent({
+      component,
+      stage: 'starting',
+      percent: null,
+      message: `Starting ${component === 'all' ? 'full standalone environment' : component} installation (${computeProfile.toUpperCase()})…`,
+      done: false,
+      error: null,
+    })
+    try {
+      const nextStatus = await installStandaloneComponent(component, computeProfile)
+      setBootstrapStatus(nextStatus)
+      if (!nextStatus.installing) {
+        setBootstrapBusy(false)
+        onRuntimeChanged?.()
+      }
+    } catch (error) {
+      setBootstrapBusy(false)
+      setProgressEvent((current) =>
+        current
+          ? { ...current, done: true, error: errorDetail(error) }
+          : null,
+      )
+      setMessage('Standalone installation could not be started.')
+      setMessageKind('error')
+      setTechnicalError(errorDetail(error))
+    }
+  }
+
+  const cancelInstall = async () => {
+    if (!desktopApp) return
+    try {
+      await cancelStandaloneInstall()
+      setMessage('Cancelling active standalone installation…')
+      setMessageKind('info')
+    } catch (error) {
+      setMessage('Could not cancel the active installation.')
+      setMessageKind('error')
+      setTechnicalError(errorDetail(error))
+    }
+  }
+
+  const isInstalling = bootstrapBusy || bootstrapStatus.installing
+  const statusById = new Map<ManagedComponentId, ComponentCheckStatus>(
+    bootstrapStatus.components.map((item) => [item.id, item]),
+  )
+  const missingRequiredCount = MANAGED_COMPONENTS_META.filter(
+    (meta) => !meta.optional && !statusById.get(meta.id)?.installed,
+  ).length
+  const missingAnyCount = MANAGED_COMPONENTS_META.filter(
+    (meta) => !statusById.get(meta.id)?.installed,
+  ).length
 
   const draft = config ?? EMPTY_RUNTIME_CONFIG
   const updateConfig = (patch: Partial<RuntimeConfig>) => {
@@ -688,9 +1071,11 @@ export function RuntimeSetupCard({ capabilities, onRuntimeChanged }: RuntimeSetu
       <style>{styles}</style>
       <header className="runtime-setup-card__head">
         <div>
-          <p className="runtime-setup-card__eyebrow">Local setup</p>
-          <h2 id="runtime-setup-title">GPU &amp; Models</h2>
-          <p className="runtime-setup-card__intro">Connect Nirmal Studio to the Python environment and model folders already on this PC.</p>
+          <p className="runtime-setup-card__eyebrow">Standalone runtime</p>
+          <h2 id="runtime-setup-title">Runtime &amp; Models</h2>
+          <p className="runtime-setup-card__intro">
+            Install the managed Python runtime, FFmpeg, core AI stack, and optional LTX worker directly inside Nirmal Studio — zero external software required.
+          </p>
         </div>
       </header>
 
@@ -718,90 +1103,269 @@ export function RuntimeSetupCard({ capabilities, onRuntimeChanged }: RuntimeSetu
         <span>{readiness.label}</span>
       </div>
 
+      <section className="runtime-setup-card__manager" aria-labelledby="standalone-manager-title">
+        <div className="runtime-setup-card__manager-head">
+          <div>
+            <h3 id="standalone-manager-title">Standalone 1-Click Environment Manager</h3>
+            <p>
+              {bootstrapLoading
+                ? 'Checking managed runtime components…'
+                : bootstrapStatus.ready_for_processing
+                  ? 'All core standalone components are installed and ready.'
+                  : missingRequiredCount > 0
+                    ? `${missingRequiredCount} core component(s) missing. Click once to install everything into Nirmal’s isolated app folder.`
+                    : `${missingAnyCount} optional component available to install.`}
+            </p>
+          </div>
+
+          <div className="runtime-setup-card__manager-controls">
+            <label className="runtime-setup-card__profile-field">
+              <span>Profile</span>
+              <select
+                aria-label="Compute profile"
+                value={computeProfile}
+                onChange={(event) => setComputeProfile(event.currentTarget.value as ComputeProfile)}
+                disabled={!desktopApp || isInstalling}
+              >
+                <option value="cuda">NVIDIA CUDA (Recommended)</option>
+                <option value="cpu">CPU Fallback</option>
+              </select>
+            </label>
+            <button
+              className="runtime-setup-card__install-all"
+              type="button"
+              onClick={() => void startInstall('all')}
+              disabled={!desktopApp || isInstalling}
+            >
+              {isInstalling ? 'Installing…' : 'Install All Missing Components'}
+            </button>
+            {isInstalling && (
+              <button
+                className="runtime-setup-card__cancel-btn"
+                type="button"
+                onClick={() => void cancelInstall()}
+              >
+                Cancel
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void refreshBootstrapStatus()}
+              disabled={!desktopApp || bootstrapLoading || isInstalling}
+            >
+              Refresh Status
+            </button>
+          </div>
+        </div>
+
+        {(isInstalling || progressEvent) && (
+          <div
+            className="runtime-setup-card__progress"
+            data-error={progressEvent?.error ? 'true' : 'false'}
+            role="status"
+            aria-live="polite"
+          >
+            <div className="runtime-setup-card__progress-head">
+              <strong>
+                {progressEvent?.component ?? bootstrapStatus.active_component ?? 'Environment'}
+                {progressEvent?.stage ? ` · ${progressEvent.stage}` : ''}
+              </strong>
+              <span>
+                {progressEvent?.percent !== null && progressEvent?.percent !== undefined
+                  ? `${Math.round(progressEvent.percent)}%`
+                  : isInstalling
+                    ? 'Working…'
+                    : progressEvent?.done
+                      ? (progressEvent.error ? 'Failed' : 'Done')
+                      : ''}
+              </span>
+            </div>
+            <div
+              className="runtime-setup-card__progress-track"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={
+                progressEvent?.percent !== null && progressEvent?.percent !== undefined
+                  ? Math.round(progressEvent.percent)
+                  : undefined
+              }
+            >
+              <div
+                className="runtime-setup-card__progress-fill"
+                data-indeterminate={
+                  isInstalling && (progressEvent?.percent === null || progressEvent?.percent === undefined)
+                    ? 'true'
+                    : 'false'
+                }
+                style={
+                  progressEvent?.percent !== null && progressEvent?.percent !== undefined
+                    ? { width: `${Math.min(100, Math.max(0, progressEvent.percent))}%` }
+                    : undefined
+                }
+              />
+            </div>
+            {progressEvent?.message && (
+              <p className="runtime-setup-card__progress-note">{progressEvent.message}</p>
+            )}
+            {progressEvent?.error && (
+              <p className="runtime-setup-card__progress-error" role="alert">{progressEvent.error}</p>
+            )}
+            <p className="runtime-setup-card__progress-note">
+              Detailed installation logs stream live in the <strong>Live Terminal</strong> dock.
+            </p>
+          </div>
+        )}
+
+        <div className="runtime-setup-card__managed-grid" aria-label="Managed standalone components">
+          {MANAGED_COMPONENTS_META.map((meta) => {
+            const status = statusById.get(meta.id)
+            const installed = Boolean(status?.installed)
+            const active = isInstalling && (bootstrapStatus.active_component === meta.id || progressEvent?.component === meta.id)
+            return (
+              <article
+                className="runtime-setup-card__managed-card"
+                key={meta.id}
+                data-component-id={meta.id}
+              >
+                <div className="runtime-setup-card__managed-top">
+                  <div className="runtime-setup-card__managed-title">
+                    <strong>
+                      {meta.label}
+                      {meta.optional ? ' (Optional)' : ''}
+                    </strong>
+                    <span>{meta.description}</span>
+                  </div>
+                  <span
+                    className="runtime-setup-card__status-chip"
+                    data-installed={installed ? 'true' : 'false'}
+                  >
+                    {active ? 'Installing…' : installed ? 'Installed' : 'Missing'}
+                  </span>
+                </div>
+
+                <div className="runtime-setup-card__managed-meta">
+                  {status?.version && <span>Version: {status.version}</span>}
+                  {status?.path && <code>{status.path}</code>}
+                  <span>{status?.detail ?? (installed ? 'Ready in managed app directory.' : 'Not installed yet.')}</span>
+                </div>
+
+                <div className="runtime-setup-card__managed-actions">
+                  <button
+                    type="button"
+                    onClick={() => void startInstall(meta.id)}
+                    disabled={!desktopApp || isInstalling}
+                  >
+                    {active ? 'Installing…' : installed ? 'Reinstall' : 'Install'}
+                  </button>
+                </div>
+              </article>
+            )
+          })}
+        </div>
+
+        {!isInstalling && !progressEvent && (
+          <p className="runtime-setup-card__progress-note">
+            {desktopApp
+              ? 'Detailed logs and download output stream live in the Live Terminal dock.'
+              : '1-click installation runs inside the Nirmal Studio desktop app. Detailed logs stream live in the Live Terminal dock.'}
+          </p>
+        )}
+      </section>
+
       {loading && <p className="runtime-setup-card__intro" aria-live="polite">Checking saved local setup…</p>}
 
-      <div className="runtime-setup-card__form">
-        <div className="runtime-setup-card__field">
-          <label htmlFor="runtime-python">CUDA Python executable</label>
-          <input
-            id="runtime-python"
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder={String.raw`F:\Nirmal\.venv\Scripts\python.exe`}
-            value={draft.python_executable ?? ''}
-            onChange={(event) => updateConfig({ python_executable: event.currentTarget.value || null })}
-            disabled={!desktopApp || loading || busy}
-          />
-          <small>Choose the local Python environment that has your CUDA packages installed.</small>
-        </div>
+      <details className="runtime-setup-card__details">
+        <summary>Advanced / Custom External Paths (Optional)</summary>
+        <div className="runtime-setup-card__detail-content">
+          <div className="runtime-setup-card__form">
+            <div className="runtime-setup-card__field">
+              <label htmlFor="runtime-python">Custom Python executable</label>
+              <input
+                id="runtime-python"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={String.raw`C:\Users\<you>\AppData\Local\Nirmal\runtime\python.exe`}
+                value={draft.python_executable ?? ''}
+                onChange={(event) => updateConfig({ python_executable: event.currentTarget.value || null })}
+                disabled={!desktopApp || loading || busy}
+              />
+              <small>Leave blank to use Nirmal’s managed runtime. Optional override example: F:\Nirmal\.venv\Scripts\python.exe.</small>
+            </div>
 
-        <div className="runtime-setup-card__field">
-          <span className="runtime-setup-card__field-label">Model folders</span>
-          <small>Common locations: F:\Nirmal\nirmal-core\models and F:\kukkiri\models. Add more folders if needed.</small>
-          <div className="runtime-setup-card__root-list">
-            {(draft.weights_roots.length > 0 ? draft.weights_roots : ['']).map((root, index) => (
-              <div className="runtime-setup-card__input-row" key={`weights-root-${index}`}>
-                <input
-                  aria-label={`Model folder ${index + 1}`}
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder={index === 0 ? 'F:\\Nirmal\\nirmal-core\\models' : 'F:\\kukkiri\\models'}
-                  value={root}
-                  onChange={(event) => {
-                    const roots = [...draft.weights_roots]
-                    roots[index] = event.currentTarget.value
-                    updateConfig({ weights_roots: roots })
-                  }}
-                  disabled={!desktopApp || loading || busy}
-                />
-                <button className="runtime-setup-card__browse" type="button" onClick={() => void browseWeights(index)} disabled={!desktopApp || loading || busy}>
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-                  </svg>
-                  <span>Browse</span>
-                </button>
+            <div className="runtime-setup-card__field">
+              <span className="runtime-setup-card__field-label">Model folders</span>
+              <small>Default managed folder: C:\Users\&lt;you&gt;\AppData\Local\Nirmal\models. Optional existing folders (e.g. F:\Nirmal\nirmal-core\models or F:\kukkiri\models) can also be added.</small>
+              <div className="runtime-setup-card__root-list">
+                {(draft.weights_roots.length > 0 ? draft.weights_roots : ['']).map((root, index) => (
+                  <div className="runtime-setup-card__input-row" key={`weights-root-${index}`}>
+                    <input
+                      aria-label={`Model folder ${index + 1}`}
+                      type="text"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder={
+                        index === 0
+                          ? String.raw`C:\Users\<you>\AppData\Local\Nirmal\models`
+                          : String.raw`C:\Users\<you>\AppData\Local\Nirmal\extra-models`
+                      }
+                      value={root}
+                      onChange={(event) => {
+                        const roots = [...draft.weights_roots]
+                        roots[index] = event.currentTarget.value
+                        updateConfig({ weights_roots: roots })
+                      }}
+                      disabled={!desktopApp || loading || busy}
+                    />
+                    <button className="runtime-setup-card__browse" type="button" onClick={() => void browseWeights(index)} disabled={!desktopApp || loading || busy}>
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                      </svg>
+                      <span>Browse</span>
+                    </button>
+                  </div>
+                ))}
               </div>
-            ))}
+              <button
+                className="runtime-setup-card__add-root"
+                type="button"
+                onClick={() => updateConfig({ weights_roots: [...draft.weights_roots, ''] })}
+                disabled={!desktopApp || loading || busy}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 5v14" />
+                  <path d="M5 12h14" />
+                </svg>
+                <span>Add another folder</span>
+              </button>
+            </div>
+
+            <div className="runtime-setup-card__field">
+              <label htmlFor="runtime-ltx-python">Optional LTX Python executable</label>
+              <input
+                id="runtime-ltx-python"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={String.raw`C:\Users\<you>\AppData\Local\Nirmal\runtime\ltx-venv\Scripts\python.exe`}
+                value={draft.ltx_worker_python ?? ''}
+                onChange={(event) => updateConfig({ ltx_worker_python: event.currentTarget.value || null })}
+                disabled={!desktopApp || loading || busy}
+              />
+            </div>
+
+            <div className="runtime-setup-card__actions">
+              <button className="runtime-setup-card__primary" type="button" onClick={() => void save()} disabled={!desktopApp || loading || busy}>
+                {busy ? 'Working…' : 'Save & Restart Core'}
+              </button>
+              <button type="button" onClick={() => void reset()} disabled={!desktopApp || loading || busy}>
+                {busy ? 'Please wait…' : 'Reset to Default'}
+              </button>
+            </div>
           </div>
-          <button
-            className="runtime-setup-card__add-root"
-            type="button"
-            onClick={() => updateConfig({ weights_roots: [...draft.weights_roots, ''] })}
-            disabled={!desktopApp || loading || busy}
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M12 5v14" />
-              <path d="M5 12h14" />
-            </svg>
-            <span>Add another folder</span>
-          </button>
         </div>
-
-        <div className="runtime-setup-card__field">
-          <label htmlFor="runtime-ltx-python">Optional LTX Python executable</label>
-          <input
-            id="runtime-ltx-python"
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder={String.raw`F:\kukkiri\python.exe`}
-            value={draft.ltx_worker_python ?? ''}
-            onChange={(event) => updateConfig({ ltx_worker_python: event.currentTarget.value || null })}
-            disabled={!desktopApp || loading || busy}
-          />
-        </div>
-
-        <div className="runtime-setup-card__actions">
-          <button className="runtime-setup-card__primary" type="button" onClick={() => void save()} disabled={!desktopApp || loading || busy}>
-            {busy ? 'Working…' : 'Save & Restart Core'}
-          </button>
-          <button type="button" onClick={() => void reset()} disabled={!desktopApp || loading || busy}>
-            {busy ? 'Please wait…' : 'Reset to Default'}
-          </button>
-        </div>
-      </div>
+      </details>
 
       {message && <p className="runtime-setup-card__message" data-kind={messageKind} role={messageKind === 'error' ? 'alert' : 'status'}>{message}</p>}
 

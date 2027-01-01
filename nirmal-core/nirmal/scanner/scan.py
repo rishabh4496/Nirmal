@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import time
 
 from .detector import RfdetrDetector
+from .artifact_sampler import (
+    allowed_span_kinds_for_artifacts,
+    filter_detections_by_artifact_selection,
+    selection_needs_exact_subtype_filtering,
+)
 from .frequency import Sensitivity
 from .grouping import coarse_sample_indices, fine_sample_indices, group_positive_spans
 from .journal import ScanJournal
@@ -22,6 +27,7 @@ class ScanResult:
     manifest: SpanManifest
     checkpoint: ScanCheckpoint
     hard_cut_frames: tuple[int, ...]
+    filtered_detection_count: int = 0
 
 
 def iter_pyav_rgb_frames(
@@ -29,38 +35,98 @@ def iter_pyav_rgb_frames(
     video_stream_index: int,
     *,
     require_cuda_decode: bool = False,
+    cuda_device_index: int | None = None,
 ) -> Iterator[tuple[int, object]]:
     """Yield decoded RGB24 frames in presentation order with continuous indices.
 
-    Turbo requests NVDEC explicitly and disables PyAV's software fallback. The
-    decoded frame is copied to host RGB for the detector API, but the video
-    codec work itself stays on the GPU.
+    Turbo uses PyNvVideoCodec NVDEC surfaces and exposes them as zero-copy CUDA
+    tensors. It never falls back to a host decoder or host RGB frames. The
+    ordinary scanner keeps the PyAV RGB24 path for portability.
     """
+
+    source = Path(path).resolve(strict=True)
+    if require_cuda_decode:
+        try:
+            import PyNvVideoCodec as nvc
+            import torch
+        except ImportError as exc:
+            raise MediaProbeError(
+                "Turbo GPU decode requires PyNvVideoCodec and CUDA-enabled PyTorch"
+            ) from exc
+        if not torch.cuda.is_available():
+            raise MediaProbeError("Turbo GPU decode was requested but CUDA is unavailable")
+        selected_gpu = torch.cuda.current_device() if cuda_device_index is None else cuda_device_index
+        if type(selected_gpu) is not int or not 0 <= selected_gpu < torch.cuda.device_count():
+            raise MediaProbeError("Turbo GPU decode was given an unavailable CUDA device index")
+        cuda_device = torch.device("cuda", selected_gpu)
+
+        # PyNvVideoCodec's simple path selects the first video stream. Refuse a
+        # different stream index instead of silently scanning the wrong video.
+        try:
+            import av
+
+            with av.open(source) as container:
+                video_indices = [item.index for item in container.streams if item.type == "video"]
+        except Exception as exc:
+            raise MediaProbeError(
+                f"video stream selection check failed ({type(exc).__name__})"
+            ) from exc
+        if not video_indices or video_stream_index != video_indices[0]:
+            raise MediaProbeError(
+                "Turbo GPU decode currently requires the first video stream; refusing an ambiguous stream selection"
+            )
+
+        decoder = None
+        try:
+            stream = torch.cuda.current_stream(device=cuda_device)
+            decoder = nvc.CreateSimpleDecoder(
+                str(source),
+                gpuid=selected_gpu,
+                cudaContext=0,
+                cudaStream=stream.cuda_stream,
+                useDeviceMemory=True,
+                needScannedStreamMetadata=True,
+                outputColorType=nvc.OutputColorType.RGB,
+            )
+            frame_index = 0
+            while batch := decoder.get_batch_frames(1):
+                decoded = batch[0]
+                device_views = decoded.cuda()
+                if not device_views:
+                    raise MediaProbeError("PyNvVideoCodec returned no CUDA RGB surface")
+                view = device_views[0]
+                image = torch.as_tensor(view, device=cuda_device)
+                if (
+                    image.device.type != "cuda"
+                    or image.dtype != torch.uint8
+                    or image.ndim != 3
+                    or image.shape[-1] != 3
+                ):
+                    raise MediaProbeError("PyNvVideoCodec returned an unsupported CUDA RGB surface")
+                interface = getattr(view, "__cuda_array_interface__", None)
+                if interface is None or int(interface["data"][0]) != image.data_ptr():
+                    raise MediaProbeError("PyNvVideoCodec CUDA RGB surface did not alias zero-copy into PyTorch")
+                yield frame_index, image
+                frame_index += 1
+            stream.synchronize()
+        except MediaProbeError:
+            raise
+        except Exception as exc:
+            raise MediaProbeError(
+                f"PyNvVideoCodec CUDA video decode failed for {source} ({type(exc).__name__})"
+            ) from exc
+        finally:
+            if decoder is not None:
+                del decoder
+            torch.cuda.synchronize(device=cuda_device)
+        return
 
     try:
         import av
     except ImportError as exc:
         raise MediaProbeError("PyAV is required for continuous scanner frame decoding") from exc
-    source = Path(path).resolve(strict=True)
     try:
-        if require_cuda_decode:
-            try:
-                hwaccel = av.codec.hwaccel.HWAccel(
-                    device_type="cuda",
-                    allow_software_fallback=False,
-                )
-            except Exception as exc:
-                raise MediaProbeError(
-                    f"CUDA video decode setup failed ({type(exc).__name__}); software fallback is disabled"
-                ) from exc
-            try:
-                opened = av.open(source, mode="r", hwaccel=hwaccel)
-            except Exception as exc:
-                raise MediaProbeError(
-                    f"CUDA video decode failed for {source}; software fallback is disabled"
-                ) from exc
-        else:
-            opened = av.open(source)
+        opened = av.open(source)
         with opened as container:
             stream = next((item for item in container.streams if item.index == video_stream_index), None)
             if stream is None or stream.type != "video":
@@ -90,16 +156,30 @@ def _compress_indices(indices: tuple[int, ...]) -> tuple[tuple[int, int], ...]:
 
 def _thumbnail_rgb(image):
     height, width = image.shape[:2]
+    if getattr(getattr(image, "device", None), "type", None) == "cuda":
+        import torch
+
+        return image[::max(1, height // 36), ::max(1, width // 64), :].to(dtype=torch.int16)
     return image[::max(1, height // 36), ::max(1, width // 64), :].astype("int16", copy=False)
 
 
-def _large_global_change(previous, current, threshold: float) -> bool:
-    import numpy as np
-
+def _large_global_change(previous, current, threshold: float, *, defer_cuda_sync: bool = False):
     if previous is None:
         return False
     if previous.shape != current.shape:
+        if defer_cuda_sync and getattr(getattr(current, "device", None), "type", None) == "cuda":
+            import torch
+
+            return torch.ones((), dtype=torch.bool, device=current.device)
         return True
+    if getattr(getattr(current, "device", None), "type", None) == "cuda":
+        import torch
+
+        difference = (current.to(torch.int16) - previous).abs().to(torch.float32).mean() / 255.0
+        changed = difference >= threshold
+        return changed if defer_cuda_sync else bool(changed.item())
+    import numpy as np
+
     difference = abs(current.astype("int16", copy=False) - previous).mean(dtype="float64") / 255.0
     return float(difference) >= threshold
 
@@ -140,7 +220,9 @@ def scan_video(
     coarse_stride: int = 1,
     threshold: float = 0.35,
     prior_demosaic_sensitivity: Sensitivity = "normal",
+    selected_artifact_types: Sequence[str] | None = None,
     require_cuda_decode: bool = False,
+    cuda_device_index: int | None = None,
     gap_bridge_frames: int = 18,
     context_padding_frames: int = 12,
     hard_cut_frames: tuple[int, ...] = (),
@@ -160,7 +242,8 @@ def scan_video(
 ) -> ScanResult:
     """Decode continuously, refine local neighborhoods, and persist exact timeline.
 
-    If `journal_path` is supplied, every detector frame commits its detections and
+    If `journal_path` is supplied and the journal schema can represent the
+    detector/manual ROI kinds, every detector frame commits its detections and
     completion marker together. A restart reuses only rows with matching source
     SHA-256, detector weight identity, and scanner settings.
     """
@@ -169,6 +252,17 @@ def scan_video(
         raise ValueError("coarse_stride or detector threshold is invalid")
     if prior_demosaic_sensitivity not in {"normal", "high"}:
         raise ValueError("prior_demosaic_sensitivity must be normal or high")
+    allowed_span_kinds = allowed_span_kinds_for_artifacts(selected_artifact_types)
+    exact_subtype_filtering = selection_needs_exact_subtype_filtering(selected_artifact_types)
+    normalized_artifact_selection = (
+        None
+        if selected_artifact_types is None
+        else sorted(set(selected_artifact_types))
+    )
+    skip_prior_demosaic_check = (
+        selected_artifact_types is not None
+        and "prior_demosaic_smear" not in selected_artifact_types
+    )
     if checkpoint_interval_frames < 1:
         raise ValueError("checkpoint_interval_frames must be positive")
     if control_interval_frames < 1:
@@ -198,7 +292,9 @@ def scan_video(
         "coarse_stride": coarse_stride,
         "threshold": threshold,
         "prior_demosaic_sensitivity": prior_demosaic_sensitivity,
-        "decode_backend": "cuda" if require_cuda_decode else "software",
+        "selected_artifact_types": normalized_artifact_selection,
+        "decode_backend": "pynv_cuda_rgb" if require_cuda_decode else "pyav_software_rgb",
+        "cuda_device_index": cuda_device_index if require_cuda_decode else None,
         "gap_bridge_frames": gap_bridge_frames,
         "context_padding_frames": context_padding_frames,
         "hard_cut_frames": list(hard_cut_frames),
@@ -219,9 +315,46 @@ def scan_video(
         ],
         "revision": revision,
     }
+    journal_supported_kinds = frozenset({"mosaic_ltx", "prior_demosaic_rescue"})
+    detector_kinds = getattr(detector, "class_to_kind", {})
+    detector_kinds_known = callable(getattr(detector_kinds, "values", None))
+    journal_can_represent_detections = detector_kinds_known and all(
+        str(getattr(kind, "value", kind)) in journal_supported_kinds for kind in detector_kinds.values()
+    )
+    journal_can_represent_manual_rois = all(
+        not item.enabled or item.forced_kind in journal_supported_kinds
+        for item in manual_rois
+    )
+    if (
+        exact_subtype_filtering
+        and journal_path is not None
+        and Path(journal_path).exists()
+        and journal_can_represent_detections
+        and journal_can_represent_manual_rois
+    ):
+        # Exact subtype scans must decode and classify the current frame, so
+        # they cannot reuse cached detections. Still open an existing journal
+        # once to reject a stale identity instead of silently reusing its path.
+        validation_journal = ScanJournal(
+            journal_path,
+            job_id=job_id,
+            source_sha256=source_sha256,
+            identity=identity,
+        )
+        validation_journal.close()
+    active_journal_path = (
+        journal_path
+        if (
+            journal_path is not None
+            and journal_can_represent_detections
+            and journal_can_represent_manual_rois
+            and not exact_subtype_filtering
+        )
+        else None
+    )
     journal = (
-        ScanJournal(journal_path, job_id=job_id, source_sha256=source_sha256, identity=identity)
-        if journal_path is not None
+        ScanJournal(active_journal_path, job_id=job_id, source_sha256=source_sha256, identity=identity)
+        if active_journal_path is not None
         else None
     )
     scan_started_at = time.monotonic()
@@ -229,16 +362,42 @@ def scan_video(
     phase_start_processed: dict[str, int] = {}
     detector_seconds_by_phase: dict[str, float] = {"coarse": 0.0, "fine": 0.0}
     detector_calls_by_phase: dict[str, int] = {"coarse": 0, "fine": 0}
+    subtype_filtered_detection_count = 0
 
     def detect_sample(phase: str, frame_index: int, image) -> tuple[Detection, ...]:
+        nonlocal subtype_filtered_detection_count
         started_at = time.perf_counter()
         try:
-            return tuple(detector.detect(
-                frame_index,
-                image,
-                threshold=threshold,
-                prior_demosaic_sensitivity=prior_demosaic_sensitivity,
-            ))
+            if skip_prior_demosaic_check and callable(getattr(detector, "predict_raw", None)):
+                raw_predictions = detector.predict_raw(frame_index, image, threshold=threshold)
+                class_to_kind = getattr(detector, "class_to_kind", {})
+                untested: list[Detection] = []
+                for prediction in raw_predictions:
+                    class_name = str(getattr(prediction, "class_name", "")).casefold()
+                    # A genital ROI is only a target proposal. The expensive
+                    # scene-relative FFT/Laplacian test is skipped when its
+                    # corresponding artifact type is disabled.
+                    if class_name == "genital":
+                        continue
+                    kind = class_to_kind.get(class_name) if callable(getattr(class_to_kind, "get", None)) else None
+                    if kind is not None:
+                        untested.append(Detection(frame_index, kind, float(prediction.score), prediction.box))
+                detections = tuple(untested)
+            else:
+                detections = tuple(detector.detect(
+                    frame_index,
+                    image,
+                    threshold=threshold,
+                    prior_demosaic_sensitivity=prior_demosaic_sensitivity,
+                ))
+            if exact_subtype_filtering:
+                detections, filtered_count = filter_detections_by_artifact_selection(
+                    detections,
+                    image,
+                    selected_artifact_types,
+                )
+                subtype_filtered_detection_count += filtered_count
+            return detections
         finally:
             detector_seconds_by_phase[phase] += max(0.0, time.perf_counter() - started_at)
             detector_calls_by_phase[phase] += 1
@@ -279,7 +438,7 @@ def scan_video(
                 "skipped_frame_count": skipped_frame_count,
                 "source_sha256": source_sha256,
                 "detector_identity": identity["detector"],
-                "journal_path": str(Path(journal_path).absolute()) if journal_path is not None else None,
+                "journal_path": str(Path(active_journal_path).absolute()) if active_journal_path is not None else None,
             })
             return
         is_complete = phase == "complete"
@@ -321,7 +480,7 @@ def scan_video(
             "skipped_frame_count": skipped_frame_count,
             "source_sha256": source_sha256,
             "detector_identity": identity["detector"],
-            "journal_path": str(Path(journal_path).absolute()) if journal_path is not None else None,
+            "journal_path": str(Path(active_journal_path).absolute()) if active_journal_path is not None else None,
         })
 
     try:
@@ -329,6 +488,11 @@ def scan_video(
             cached = journal.completed_result()
             if cached is not None:
                 manifest, checkpoint = cached
+                cached_detections = journal.detections()
+                filtered_detection_count = sum(
+                    1 for item in cached_detections
+                    if allowed_span_kinds is not None and item.kind not in allowed_span_kinds
+                )
                 cached_positives = {
                     *(item.frame_index for item in journal.detections("coarse")),
                     *(item.frame_index for item in journal.detections("fine")),
@@ -347,7 +511,13 @@ def scan_video(
                     ),
                     force=True,
                 )
-                return ScanResult(probe, manifest, checkpoint, checkpoint.hard_cut_frames)
+                return ScanResult(
+                    probe,
+                    manifest,
+                    checkpoint,
+                    checkpoint.hard_cut_frames,
+                    filtered_detection_count,
+                )
 
         coarse_indices = coarse_sample_indices(probe.frame_count, coarse_stride)
         coarse_set = set(coarse_indices)
@@ -369,21 +539,49 @@ def scan_video(
         )
         detected_cuts = set(hard_cut_frames)
         previous_thumbnail = None
+        pending_cut_flags: list[tuple[int, object]] = []
+
+        def flush_cut_flags() -> None:
+            if not pending_cut_flags:
+                return
+            if getattr(getattr(pending_cut_flags[0][1], "device", None), "type", None) == "cuda":
+                import torch
+
+                flags = torch.stack([item[1] for item in pending_cut_flags]).detach().cpu().tolist()
+                detected_cuts.update(
+                    frame_index
+                    for (frame_index, _), changed in zip(pending_cut_flags, flags, strict=True)
+                    if changed
+                )
+            else:
+                detected_cuts.update(
+                    frame_index for frame_index, changed in pending_cut_flags if bool(changed)
+                )
+            pending_cut_flags.clear()
+
         seen_frames = 0
         for frame_index, image in iter_pyav_rgb_frames(
             probe.path,
             probe.video_stream_index,
             require_cuda_decode=require_cuda_decode,
+            cuda_device_index=cuda_device_index,
         ):
             seen_frames = frame_index + 1
             last_decoded_frame = frame_index
             if control_callback is not None and frame_index % control_interval_frames == 0:
                 control_callback()
             thumbnail = _thumbnail_rgb(image)
-            if detect_hard_cuts and _large_global_change(
-                previous_thumbnail, thumbnail, hard_cut_threshold
-            ):
-                detected_cuts.add(frame_index)
+            if detect_hard_cuts:
+                if previous_thumbnail is not None:
+                    changed = _large_global_change(
+                        previous_thumbnail,
+                        thumbnail,
+                        hard_cut_threshold,
+                        defer_cuda_sync=True,
+                    )
+                    pending_cut_flags.append((frame_index, changed))
+                    if len(pending_cut_flags) >= 32:
+                        flush_cut_flags()
             previous_thumbnail = thumbnail
             if frame_index in coarse_set:
                 if frame_index in coarse_done:
@@ -404,6 +602,7 @@ def scan_video(
                     decoded_frame=last_decoded_frame,
                     positive_count=len(coarse_positive_frames),
                 )
+        flush_cut_flags()
         if seen_frames != probe.frame_count:
             raise MediaProbeError(f"decoded frame count changed between probe and scan: {probe.frame_count} -> {seen_frames}")
         if journal is not None:
@@ -443,6 +642,7 @@ def scan_video(
                 probe.path,
                 probe.video_stream_index,
                 require_cuda_decode=require_cuda_decode,
+                cuda_device_index=cuda_device_index,
             ):
                 seen_frames = frame_index + 1
                 last_decoded_frame = frame_index
@@ -480,7 +680,22 @@ def scan_video(
             refined_detections = list(journal.detections("fine"))
             positive_frames = coarse_positive_frames | {item.frame_index for item in refined_detections}
 
-        all_detections = (*coarse_detections, *refined_detections, *_manual_detections(
+        raw_detections = (*coarse_detections, *refined_detections)
+        if exact_subtype_filtering:
+            filtered_detection_count = subtype_filtered_detection_count
+            selected_detections = raw_detections
+        else:
+            filtered_detection_count = sum(
+                1 for item in raw_detections
+                if allowed_span_kinds is not None and item.kind not in allowed_span_kinds
+            )
+            selected_detections = tuple(
+                item for item in raw_detections
+                if allowed_span_kinds is None or item.kind in allowed_span_kinds
+            )
+        # Manual ROIs are user-authored instructions and remain active for every
+        # artifact selection.
+        all_detections = (*selected_detections, *_manual_detections(
             manual_rois, frame_count=probe.frame_count, width=video.width, height=video.height
         ))
         spans = group_positive_spans(
@@ -527,7 +742,13 @@ def scan_video(
             ),
             force=True,
         )
-        return ScanResult(probe, manifest, checkpoint, tuple(sorted(detected_cuts)))
+        return ScanResult(
+            probe,
+            manifest,
+            checkpoint,
+            tuple(sorted(detected_cuts)),
+            filtered_detection_count,
+        )
     finally:
         if journal is not None:
             journal.close()

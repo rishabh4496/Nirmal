@@ -237,7 +237,32 @@ class RfdetrDetector:
     def predict_raw(self, frame_index: int, image_rgb, *, threshold: float = 0.35) -> tuple[RawPrediction, ...]:
         if frame_index < 0 or not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
             raise ValueError("frame_index and threshold are invalid")
-        result = self._model.predict(image_rgb, threshold=threshold, include_source_image=False)
+        if getattr(getattr(image_rgb, "device", None), "type", None) == "cuda":
+            import torch
+
+            if image_rgb.dtype != torch.uint8 or image_rgb.ndim != 3 or image_rgb.shape[-1] != 3:
+                raise DetectorGateError("Turbo RF-DETR requires a CUDA HWC uint8 RGB frame")
+            try:
+                context = self._model._prediction_context()
+                model_device = torch.device(context.device)
+            except Exception as exc:
+                raise DetectorGateError(
+                    "Turbo RF-DETR cannot verify its installed prediction device"
+                ) from exc
+            if model_device.type != "cuda":
+                raise DetectorGateError(
+                    f"Turbo RF-DETR is configured for {model_device}; CPU inference is disabled"
+                )
+            if model_device.index is not None and image_rgb.device.index != model_device.index:
+                image_rgb = image_rgb.to(device=model_device, non_blocking=True)
+            model_input = image_rgb.permute(2, 0, 1).to(dtype=torch.float32).div_(255.0)
+            result = self._model.predict(
+                model_input,
+                threshold=threshold,
+                include_source_image=False,
+            )
+        else:
+            result = self._model.predict(image_rgb, threshold=threshold, include_source_image=False)
         if result is None:
             return ()
         if isinstance(result, (list, tuple)):

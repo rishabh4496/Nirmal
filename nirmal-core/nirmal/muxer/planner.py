@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import subprocess
 from dataclasses import dataclass
 from enum import Enum
@@ -12,6 +11,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Iterable
 
+from nirmal.core.media_tools import resolve_media_tool
 from nirmal.scanner.types import MediaProbe
 from nirmal.scanner.probe import probe_media
 
@@ -256,9 +256,9 @@ def verify_full_timeline_video(source: MediaProbe, composed: MediaProbe) -> tupl
 
 
 def _ffmpeg_executable(ffmpeg_path: str | None) -> str:
-    executable = ffmpeg_path or shutil.which("ffmpeg")
+    executable = ffmpeg_path or resolve_media_tool("ffmpeg")
     if not executable:
-        raise ValueError("ffmpeg was not found on PATH")
+        raise ValueError("ffmpeg was not found on PATH or in managed tool directories")
     return executable
 
 
@@ -352,9 +352,9 @@ class _StreamTimeline:
 
 
 def _ffprobe_executable(ffprobe_path: str | None) -> str:
-    executable = ffprobe_path or shutil.which("ffprobe")
+    executable = ffprobe_path or resolve_media_tool("ffprobe")
     if not executable:
-        raise ValueError("ffprobe was not found on PATH")
+        raise ValueError("ffprobe was not found on PATH or in managed tool directories")
     return executable
 
 
