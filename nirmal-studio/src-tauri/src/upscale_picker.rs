@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 const VIDEO_FILE_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "wmv",
 ];
-const STILL_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tiff"];
+const STILL_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
 const MEDIA_FILE_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "wmv", "png", "jpg", "jpeg", "webp",
-    "bmp", "tiff",
+    "bmp", "tif", "tiff",
 ];
+const MAX_FOLDER_MEDIA_FILES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PickerResult {
@@ -89,6 +90,68 @@ pub async fn pick_output_directory(title: Option<String>) -> Result<PickerResult
 #[tauri::command]
 pub fn inspect_upscale_source_path(path: String) -> SourcePathInspection {
     inspect_path(&path)
+}
+
+/// Enumerates top-level regular supported video and still-image files inside a validated local folder.
+#[tauri::command]
+pub async fn list_upscale_folder_media(path: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_folder_media(&path))
+        .await
+        .map_err(|error| format!("Folder media listing task failed: {error}"))?
+}
+
+fn list_folder_media(path: &str) -> Result<Vec<String>, String> {
+    let trimmed = path.trim();
+    let inspection = inspect_path(trimmed);
+    if Path::new(trimmed)
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("Folder paths must not contain '..' segments.".to_owned());
+    }
+    if !inspection.is_absolute || !inspection.exists || inspection.is_reparse_point {
+        return Err(inspection
+            .note
+            .unwrap_or_else(|| "Folder path is invalid or inaccessible.".to_owned()));
+    }
+    if inspection.kind != "directory" {
+        return Err(inspection
+            .note
+            .unwrap_or_else(|| "Selected path is not a directory.".to_owned()));
+    }
+
+    let entries = std::fs::read_dir(trimmed)
+        .map_err(|error| format!("Could not read folder contents: {error}"))?;
+    let mut files = Vec::new();
+    for entry_result in entries {
+        let Ok(entry) = entry_result else {
+            continue;
+        };
+        let entry_path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if is_reparse_point(&entry_path, &metadata) || !metadata.file_type().is_file() {
+            continue;
+        }
+        let Some(ext) = entry_path.extension().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if !MEDIA_FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        if let Ok(text) = entry_path.into_os_string().into_string() {
+            files.push(text);
+        }
+    }
+
+    files.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    files.truncate(MAX_FOLDER_MEDIA_FILES);
+    Ok(files)
 }
 
 fn pick_files_blocking(title: Option<String>) -> Result<PickerResult, String> {
@@ -307,8 +370,8 @@ fn is_reparse_point(path: &Path, metadata: &std::fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        has_uri_scheme, inspect_path, PickerResult, MEDIA_FILE_EXTENSIONS, STILL_IMAGE_EXTENSIONS,
-        VIDEO_FILE_EXTENSIONS,
+        has_uri_scheme, inspect_path, list_folder_media, PickerResult, MAX_FOLDER_MEDIA_FILES,
+        MEDIA_FILE_EXTENSIONS, STILL_IMAGE_EXTENSIONS, VIDEO_FILE_EXTENSIONS,
     };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -405,10 +468,105 @@ mod tests {
             assert!(VIDEO_FILE_EXTENSIONS.contains(&extension));
             assert!(MEDIA_FILE_EXTENSIONS.contains(&extension));
         }
-        for extension in ["png", "jpg", "jpeg", "webp", "bmp", "tiff"] {
+        for extension in ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"] {
             assert!(STILL_IMAGE_EXTENSIONS.contains(&extension));
             assert!(MEDIA_FILE_EXTENSIONS.contains(&extension));
         }
+    }
+
+    #[test]
+    fn list_folder_media_rejects_invalid_and_non_directory_paths() {
+        assert!(list_folder_media("").is_err());
+        assert!(list_folder_media("relative/dir").is_err());
+        assert!(list_folder_media("https://example.com/dir").is_err());
+        assert!(list_folder_media(r"\\server\share\dir").is_err());
+        assert!(list_folder_media("//server/share/dir").is_err());
+        assert!(list_folder_media(r"C:\media\..\other").is_err());
+
+        let directory = temp_dir();
+        let file = directory.join("clip.mp4");
+        std::fs::write(&file, b"test").expect("temporary file should be created");
+        assert!(list_folder_media(file.to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(directory).expect("temporary test directory should be removed");
+    }
+
+    #[test]
+    fn list_folder_media_filters_sorts_top_level_and_ignores_subdirs() {
+        let directory = temp_dir();
+        for name in [
+            "b_clip.MP4",
+            "a_frame.tif",
+            "c_photo.jpeg",
+            "d_anim.webm",
+            "e_raw.bmp",
+            "notes.txt",
+            "archive.zip",
+            "f_still.tiff",
+        ] {
+            std::fs::write(directory.join(name), b"data").expect("test file should be created");
+        }
+        let nested = directory.join("nested");
+        std::fs::create_dir(&nested).expect("nested directory should be created");
+        std::fs::write(nested.join("hidden.mkv"), b"data")
+            .expect("nested test file should be created");
+
+        let listed = list_folder_media(directory.to_str().unwrap()).expect("should list folder");
+        let names: Vec<_> = listed
+            .iter()
+            .map(|p| std::path::Path::new(p).file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "a_frame.tif",
+                "b_clip.MP4",
+                "c_photo.jpeg",
+                "d_anim.webm",
+                "e_raw.bmp",
+                "f_still.tiff"
+            ]
+        );
+
+        std::fs::remove_dir_all(directory).expect("temporary test directory should be removed");
+    }
+
+    #[test]
+    fn list_folder_media_caps_results_deterministically() {
+        let directory = temp_dir();
+        for index in 0..(MAX_FOLDER_MEDIA_FILES + 12) {
+            std::fs::write(directory.join(format!("item_{index:04}.png")), b"x")
+                .expect("test file should be created");
+        }
+
+        let listed = list_folder_media(directory.to_str().unwrap()).expect("should list folder");
+        assert_eq!(listed.len(), MAX_FOLDER_MEDIA_FILES);
+        assert!(listed[0].ends_with("item_0000.png"));
+        assert!(listed[MAX_FOLDER_MEDIA_FILES - 1]
+            .ends_with(&format!("item_{:04}.png", MAX_FOLDER_MEDIA_FILES - 1)));
+
+        std::fs::remove_dir_all(directory).expect("temporary test directory should be removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_folder_media_rejects_symlink_folder_and_entries() {
+        use std::os::unix::fs::symlink;
+
+        let directory = temp_dir();
+        let actual = directory.join("actual");
+        let link_dir = directory.join("link_dir");
+        std::fs::create_dir(&actual).expect("target directory should be created");
+        std::fs::write(actual.join("real.mp4"), b"data").expect("real file should be created");
+        symlink(&actual, &link_dir).expect("dir symlink should be created");
+        assert!(list_folder_media(link_dir.to_str().unwrap()).is_err());
+
+        let file_link = actual.join("alias.mkv");
+        symlink(actual.join("real.mp4"), &file_link).expect("file symlink should be created");
+        let listed = list_folder_media(actual.to_str().unwrap()).expect("should list real folder");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].ends_with("real.mp4"));
+
+        std::fs::remove_dir_all(directory).expect("temporary test directory should be removed");
     }
 
     #[cfg(windows)]

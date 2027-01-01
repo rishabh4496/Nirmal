@@ -56,6 +56,24 @@ export async function pickOutputDirectory(title?: string): Promise<PickerResult>
   }
 }
 
+export async function listUpscaleFolderMedia(folderPath: string): Promise<PickerResult> {
+  if (!isTauri()) return unavailablePicker()
+  const trimmed = folderPath.trim()
+  if (!trimmed) {
+    return { status: 'error', paths: [], message: 'Folder path is empty.' }
+  }
+  try {
+    const paths = await invoke<string[]>('list_upscale_folder_media', { path: trimmed })
+    return {
+      status: 'selected',
+      paths,
+      message: paths.length === 0 ? 'No supported media files found in this folder.' : null,
+    }
+  } catch (error) {
+    return errorPicker(error)
+  }
+}
+
 export async function inspectUpscaleSourcePath(path: string): Promise<SourcePathInspection> {
   if (!isTauri()) {
     return {

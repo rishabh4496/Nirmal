@@ -78,15 +78,21 @@ export function openableOutput(item: BatchItemView): { path: string; root: strin
   return check.valid ? { path, root } : null
 }
 
-/** This desktop build registers no suspend command yet, so failure is reported, not hidden. */
+/** Invokes the Windows sleep command when armed Overnight Mode finishes its countdown. */
 export async function requestSystemSleep(invokeImpl?: (command: string) => Promise<unknown>): Promise<string | null> {
   const run = invokeImpl ?? (isTauri() ? invoke : null)
   if (!run) return 'Sleep is only possible in the desktop app.'
   try {
-    await run('sleep_system')
+    const result = await run('request_system_sleep')
+    if (result === false) {
+      return 'Windows did not enter sleep mode, so the PC was left awake.'
+    }
     return null
-  } catch {
-    return 'This desktop build has no sleep command, so the PC was left awake.'
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    return detail
+      ? `Sleep request failed (${detail}), so the PC was left awake.`
+      : 'This desktop build has no sleep command, so the PC was left awake.'
   }
 }
 
@@ -100,6 +106,7 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
   const client = connected && port !== null && sessionToken
     ? createUpscaleApiV2Client({ baseUrl: `http://127.0.0.1:${port}`, token: sessionToken })
     : null
+  const desktopSleepAvailable = typeof window !== 'undefined' && isTauri()
   const polling = countQueueWork(batches).pending > 0
 
   const openOutput = async (path: string, root: string | null) => {
@@ -113,7 +120,12 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
   }
 
   const finishOvernight = async (action: OvernightModeConfig['postQueueAction']) => {
-    if (action === 'sleep') setMessage(await requestSystemSleep())
+    if (action === 'sleep') {
+      const current = queueStore.getState().overnight
+      if (current.enabled && current.postQueueAction === 'sleep') {
+        setMessage(await requestSystemSleep())
+      }
+    }
     if (action === 'notify') {
       setMessage('Overnight queue finished.')
       if (typeof Notification === 'undefined') return
@@ -220,8 +232,10 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
         <button type="button" className="op-button" onClick={onClose}>Close</button>
       </header>
       {overnight.enabled && overnight.postQueueAction === 'sleep' && (
-        <p className="op-note" data-tone="warning">
-          Sleep needs a desktop command that this build does not provide yet; the PC will stay awake.
+        <p className="op-note" data-tone={desktopSleepAvailable ? 'info' : 'warning'}>
+          {desktopSleepAvailable
+            ? 'When the queue finishes and the countdown ends, Nirmal Studio will request Windows sleep.'
+            : 'Sleep is only available in the desktop app; in browser preview the PC will stay awake.'}
         </p>
       )}
       {countdown}

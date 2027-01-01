@@ -1,18 +1,123 @@
 import { useEffect, useRef, useState } from 'react'
-import { MediaDropzone, extractBaseName, isLikelyImagePath, isLikelyMediaPath } from '../components/MediaDropzone'
-import type { DraftSourceItem } from '../components/upscale/types'
-import type { MediaBinItem } from '../contracts/opticalStudioContract'
-import type { CoreConnection } from '../lib/coreClient'
-import { probeMediaPreview } from '../lib/previewClient'
-import { pickUpscaleFiles, pickUpscaleFolder, type PickerResult } from '../lib/upscalePicker'
-import { stageStore, useStageStore } from '../stores/stageStore'
-import { timelineStore } from '../stores/timelineStore'
+import { isTauri } from '@tauri-apps/api/core'
+import { MediaDropzone, extractBaseName, isLikelyImagePath, isLikelyMediaPath } from '../components/MediaDropzone.tsx'
+import type { DraftSourceItem } from '../components/upscale/types.ts'
+import type { MediaBinItem } from '../contracts/opticalStudioContract.ts'
+import type { CoreConnection } from '../lib/coreClient.ts'
+import { probeMediaPreview } from '../lib/previewClient.ts'
+import {
+  inspectUpscaleSourcePath,
+  listUpscaleFolderMedia,
+  pickUpscaleFiles,
+  pickUpscaleFolder,
+  type PickerResult,
+  type SourcePathInspection,
+} from '../lib/upscalePicker.ts'
+import { stageStore, useStageStore } from '../stores/stageStore.ts'
+import { timelineStore } from '../stores/timelineStore.ts'
 
 export interface MediaBinSidebarProps {
   connection: CoreConnection
 }
 
+const FOLDER_ENUM_CAP = 512
+const EXTRA_IMAGE_EXT = new Set(['bmp', 'tif', 'tiff'])
 const samePath = (a: string, b: string) => a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase()
+
+function fileExtension(path: string): string {
+  const base = extractBaseName(path)
+  const dot = base.lastIndexOf('.')
+  return dot > 0 && dot < base.length - 1 ? base.slice(dot + 1).toLowerCase() : ''
+}
+
+export function isSupportedImagePath(path: string): boolean {
+  return isLikelyImagePath(path) || EXTRA_IMAGE_EXT.has(fileExtension(path))
+}
+
+export function isSupportedMediaPath(path: string): boolean {
+  return isLikelyMediaPath(path) || EXTRA_IMAGE_EXT.has(fileExtension(path))
+}
+
+export interface FolderImportDeps {
+  isDesktop: boolean
+  inspectPath: (path: string) => Promise<SourcePathInspection>
+  listFolderMedia: (path: string) => Promise<PickerResult>
+}
+
+export interface ResolveMediaPathsResult {
+  files: string[]
+  notice: string | null
+}
+
+/** Resolves picked or dropped file/folder paths, enumerating local folders via Tauri when available. */
+export async function resolveMediaBinPaths(
+  paths: string[],
+  kind: 'file' | 'directory',
+  deps?: Partial<FolderImportDeps>,
+): Promise<ResolveMediaPathsResult> {
+  const isDesktop = deps?.isDesktop ?? (typeof window !== 'undefined' && isTauri())
+  const inspectPath = deps?.inspectPath ?? inspectUpscaleSourcePath
+  const listFolderMedia = deps?.listFolderMedia ?? listUpscaleFolderMedia
+  const files: string[] = []
+  const skipped: string[] = []
+  const notes: string[] = []
+  const folderCounts: string[] = []
+
+  const collectFolder = async (folderPath: string) => {
+    const label = extractBaseName(folderPath) || folderPath
+    if (!isDesktop) {
+      notes.push(`Folder import (${label}) requires the Nirmal Studio desktop app.`)
+      return
+    }
+    const result = await listFolderMedia(folderPath)
+    if (result.status !== 'selected') {
+      notes.push(result.message ?? `Could not read folder ${label}.`)
+      return
+    }
+    if (result.paths.length === 0) {
+      notes.push(`No supported media files found in ${label}.`)
+      return
+    }
+    files.push(...result.paths)
+    const capNote = result.paths.length >= FOLDER_ENUM_CAP ? ` (capped at ${FOLDER_ENUM_CAP})` : ''
+    folderCounts.push(`${result.paths.length} from ${label}${capNote}`)
+  }
+
+  for (const rawPath of paths) {
+    const path = rawPath.trim()
+    if (!path) continue
+    if (kind === 'directory') {
+      await collectFolder(path)
+      continue
+    }
+    if (isSupportedMediaPath(path)) {
+      files.push(path)
+      continue
+    }
+    if (isDesktop) {
+      const inspection = await inspectPath(path)
+      if (inspection.kind === 'directory') {
+        await collectFolder(path)
+        continue
+      }
+      if (inspection.is_reparse_point) {
+        notes.push(inspection.note ?? `Skipped reparse point ${extractBaseName(path) || path}.`)
+        continue
+      }
+    }
+    skipped.push(extractBaseName(path) || path)
+  }
+
+  if (folderCounts.length > 0) notes.unshift(`Added ${folderCounts.join(', ')}.`)
+  if (skipped.length > 0) {
+    notes.push(
+      isDesktop
+        ? `Not added: ${skipped.join(', ')}. Unsupported file type.`
+        : `Not added: ${skipped.join(', ')}. Folder import requires the desktop app.`,
+    )
+  }
+  return { files, notice: notes.length > 0 ? notes.join(' ') : null }
+}
 
 function timelineFor(item: MediaBinItem | null) {
   const totalFrames = item?.frameCount ?? 0
@@ -75,6 +180,12 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
   const [notice, setNotice] = useState<string | null>(null)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const probing = useRef(new Set<string>())
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   // Probes anything still unmeasured, including files added before the core came up.
   useEffect(() => {
@@ -84,6 +195,7 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
       probing.current.add(item.id)
       void probeMediaPreview(connection, item.path).then((result) => {
         probing.current.delete(item.id)
+        if (!mountedRef.current) return
         if (!result.ok) {
           setErrors((previous) => ({ ...previous, [item.id]: result.message }))
           return
@@ -101,21 +213,26 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
       if ([...current, ...added].some((item) => samePath(item.path, path))) continue
       added.push({
         id: crypto.randomUUID(), path, name: extractBaseName(path) || path,
-        mediaKind: isLikelyImagePath(path) ? 'image' : 'video',
+        mediaKind: isSupportedImagePath(path) ? 'image' : 'video',
         width: 0, height: 0, fps: null, frameCount: 0, durationSeconds: null, codec: null, thumbnailUrl: null, sizeBytes: null,
       })
     }
-    if (added.length === 0) return
+    if (added.length === 0) return 0
     stageStore.setState({ mediaBin: [...current, ...added] })
     if (!activeMedia) activateMedia(added[0])
+    return added.length
   }
 
   const addPaths = (paths: string[], kind: 'file' | 'directory') => {
-    const files = kind === 'file' ? paths.filter(isLikelyMediaPath) : []
-    addFiles(files)
-    // Explorer drops report folders as files, so anything without a media extension lands here too.
-    const skipped = paths.filter((path) => !files.includes(path)).map((path) => extractBaseName(path) || path)
-    setNotice(skipped.length > 0 ? `Not added: ${skipped.join(', ')}. Folder batches are not supported yet; add the video or image files themselves.` : null)
+    void resolveMediaBinPaths(paths, kind).then(({ files, notice: nextNotice }) => {
+      if (!mountedRef.current) return
+      const addedCount = addFiles(files)
+      const duplicateCount = files.length - addedCount
+      const status = duplicateCount > 0 && kind === 'directory'
+        ? `${nextNotice ?? ''} (${duplicateCount} already in bin.)`.trim()
+        : nextNotice
+      setNotice(status)
+    })
   }
 
   const handlePicked = (result: PickerResult, kind: 'file' | 'directory') => {
