@@ -16,15 +16,31 @@ export interface StudioStylePickerProps {
   compact?: boolean
 }
 
+const LEFT_RAIL_LAYOUTS = new Set<StudioLayoutId>([
+  'obsidian-nle',
+  'swiss-hardware',
+  'kinetic-3d',
+  'batch-filmstrip',
+  'optics-hud',
+])
+
+const AUX_COLUMN_LAYOUTS = new Set<StudioLayoutId>([
+  'swiss-hardware',
+  'batch-filmstrip',
+  'optics-hud',
+])
+
 function LayoutMiniBlueprint({ layout }: { layout: StudioLayoutDescriptor }) {
   const [bg, panel, accent, secondary] = layout.swatches
   const isLight = layout.colorScheme === 'light'
   const line = isLight ? 'rgba(15,23,42,0.16)' : 'rgba(255,255,255,0.12)'
   const screenBg = '#090D16'
+  const hasLeftRail = LEFT_RAIL_LAYOUTS.has(layout.id)
+  const hasAuxColumn = AUX_COLUMN_LAYOUTS.has(layout.id)
 
   return (
     <div
-      className="nrm-style-mini"
+      className={`nrm-style-mini${hasLeftRail ? ' nrm-style-mini-has-rail' : ' nrm-style-mini-top-dock'}`}
       style={{
         background: bg,
         borderColor: line,
@@ -33,7 +49,15 @@ function LayoutMiniBlueprint({ layout }: { layout: StudioLayoutDescriptor }) {
     >
       <div className="nrm-style-mini-top" style={{ background: panel, borderColor: line }}>
         <span className="nrm-style-mini-dot" style={{ background: accent }} />
-        <span className="nrm-style-mini-bar" style={{ background: isLight ? '#334155' : '#cbd5e1' }} />
+        {!hasLeftRail ? (
+          <span className="nrm-style-mini-tabs">
+            <i style={{ background: accent }} />
+            <i style={{ background: line }} />
+            <i style={{ background: line }} />
+          </span>
+        ) : (
+          <span className="nrm-style-mini-bar" style={{ background: isLight ? '#334155' : '#cbd5e1' }} />
+        )}
         <span className="nrm-style-mini-cta" style={{ background: accent }} />
       </div>
 
@@ -50,12 +74,19 @@ function LayoutMiniBlueprint({ layout }: { layout: StudioLayoutDescriptor }) {
           </div>
         </div>
       ) : layout.id === 'dual-bay' ? (
-        <div className="nrm-style-mini-dual">
-          <div className="nrm-style-mini-screen" style={{ background: screenBg, borderColor: line }}>
-            <span className="nrm-style-mini-roi" style={{ borderColor: secondary }} />
+        <div className="nrm-style-mini-wide">
+          <div className="nrm-style-mini-dual">
+            <div className="nrm-style-mini-screen" style={{ background: screenBg, borderColor: line }}>
+              <span className="nrm-style-mini-roi" style={{ borderColor: secondary }} />
+            </div>
+            <div className="nrm-style-mini-screen" style={{ background: screenBg, borderColor: accent }}>
+              <span className="nrm-style-mini-roi" style={{ borderColor: accent }} />
+            </div>
           </div>
-          <div className="nrm-style-mini-screen" style={{ background: screenBg, borderColor: accent }}>
-            <span className="nrm-style-mini-roi" style={{ borderColor: accent }} />
+          <div className="nrm-style-mini-deck-row">
+            <span style={{ background: panel, borderColor: line }} />
+            <span style={{ background: panel, borderColor: accent }} />
+            <span style={{ background: panel, borderColor: secondary }} />
           </div>
         </div>
       ) : layout.id === 'oled-focus' ? (
@@ -71,7 +102,14 @@ function LayoutMiniBlueprint({ layout }: { layout: StudioLayoutDescriptor }) {
         </div>
       ) : (
         <div className={`nrm-style-mini-body nrm-style-mini-${layout.id}`}>
-          {(layout.id === 'obsidian-nle' || layout.id === 'swiss-hardware' || layout.id === 'daylight-atelier' || layout.id === 'batch-filmstrip' || layout.id === 'optics-hud') && (
+          {hasLeftRail && (
+            <div className="nrm-style-mini-rail" style={{ background: panel, borderColor: line }}>
+              <span style={{ background: accent }} />
+              <span style={{ background: line }} />
+              <span style={{ background: line }} />
+            </div>
+          )}
+          {hasAuxColumn && (
             <div className="nrm-style-mini-left" style={{ background: panel, borderColor: line }}>
               <span style={{ background: accent }} />
               <span style={{ background: line }} />

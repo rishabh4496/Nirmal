@@ -85,6 +85,25 @@ function matchesSourceFilter(entry: TerminalLogEntry, filter: LogSourceFilter): 
   return entry.category === 'core' || entry.category === 'stderr' || entry.category === 'ui'
 }
 
+function IconClose({ size = 13 }: { size?: number }) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      focusable="false"
+    >
+      <path d="M18 6 6 18M6 6l12 12" />
+    </svg>
+  )
+}
+
 export function IconTerminal({ size = 15, className }: { size?: number; className?: string }) {
   return (
     <svg
@@ -347,7 +366,7 @@ export function LiveTerminalLog({
             aria-label="Collapse Live Terminal"
             title="Collapse terminal"
           >
-            ×
+            <IconClose size={13} />
           </button>
         </div>
       </header>
@@ -404,7 +423,7 @@ export function LiveTerminalLog({
                 aria-label="Dismiss error banner"
                 onClick={() => setDismissedBannerId(latestCriticalEntry.id)}
               >
-                ×
+                <IconClose size={13} />
               </button>
             </div>
           </div>

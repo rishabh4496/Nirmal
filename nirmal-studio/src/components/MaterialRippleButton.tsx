@@ -96,23 +96,23 @@ export const MaterialRippleButton = forwardRef<HTMLButtonElement, MaterialRipple
       `m3-btn-variant-${variant}`,
       `m3-btn-accent-${accent}`,
       active ? 'm3-btn-active' : '',
-      'm3-btn-fx-static',
+      transitionsAllowed ? 'm3-btn-fx-active' : 'm3-btn-fx-static',
       'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--nrm-accent,#79BFFF)]',
       className,
     ]
       .filter(Boolean)
       .join(' ')
 
-    // Crisp flat Pro Reference Monitor button: 100ms surface transition, accessible focus ring,
-    // zero neon glow rim, zero magnetic offset, and zero ripple/motion overhead.
-    const flatStyle: CSSProperties = {
-      boxShadow: 'none',
-      transform: 'none',
-      transition: transitionsAllowed
-        ? 'background-color 100ms ease-out, border-color 100ms ease-out, color 100ms ease-out'
-        : 'none',
-      ...style,
-    }
+    // Preserve CSS elevation, hover glow, and tactile press when motion is enabled;
+    // fall back to instant zero-motion styles in Lite / GPU Saver / Reduced / Off modes.
+    const resolvedStyle: CSSProperties | undefined = transitionsAllowed
+      ? style
+      : {
+          boxShadow: 'none',
+          transform: 'none',
+          transition: 'none',
+          ...style,
+        }
 
     return (
       <button
@@ -120,7 +120,8 @@ export const MaterialRippleButton = forwardRef<HTMLButtonElement, MaterialRipple
         type={type}
         disabled={disabled}
         className={classes}
-        style={flatStyle}
+        style={resolvedStyle}
+        data-fx-motion={transitionsAllowed ? 'active' : 'off'}
         onPointerDown={onPointerDown}
         onMouseMove={onMouseMove}
         onMouseLeave={onMouseLeave}

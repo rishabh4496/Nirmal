@@ -782,10 +782,16 @@ export function evaluatePollFailure(
 
 export function SpecialistReadinessBadges({ model }: { model: HubModelEntry }) {
   return (
-    <div className="m3-hub-card-badges" aria-label="Specialist artifact states">
-      <span className="m3-tonal-pill m3-tonal-neutral">{model.installed ? 'Installed' : 'Not installed'}</span>
-      <span className="m3-tonal-pill m3-tonal-neutral">{model.verified ? 'Verified' : 'Not verified'}</span>
-      <span className={`m3-tonal-pill ${model.ready ? 'm3-tonal-ready' : 'm3-tonal-neutral'}`}>
+    <div className="m3-hub-card-badges m3-specialist-strip" aria-label="Specialist artifact states">
+      <span className={`m3-specialist-state${model.installed ? ' m3-specialist-state-on' : ''}`}>
+        {model.installed ? 'Installed' : 'Not installed'}
+      </span>
+      <span className="m3-specialist-sep" aria-hidden="true">·</span>
+      <span className={`m3-specialist-state${model.verified ? ' m3-specialist-state-on' : ''}`}>
+        {model.verified ? 'Verified' : 'Not verified'}
+      </span>
+      <span className="m3-specialist-sep" aria-hidden="true">·</span>
+      <span className={`m3-specialist-state${model.ready ? ' m3-specialist-state-ready' : ''}`}>
         {model.ready ? 'Ready' : 'Not ready'}
       </span>
     </div>
@@ -1584,6 +1590,13 @@ html[data-nirmal-theme="high-contrast"] .m3-hub-scope {
   --m3-danger: var(--nrm-danger, #FCA5A5);
 }
 
+.m3-hub-scope .nle-hub-top-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 12px;
+  align-items: stretch;
+}
+
 .m3-hub-scope .nle-hub-utility-card,
 .m3-hub-scope .nle-model-card,
 .m3-hub-scope .nle-lora-stack-card {
@@ -1856,11 +1869,41 @@ html[data-nirmal-theme="high-contrast"] .m3-hub-scope {
   background: var(--m3-primary);
   border-color: var(--m3-primary);
   color: var(--m3-on-primary);
+  box-shadow: 0 4px 12px -4px color-mix(in srgb, var(--m3-primary) 55%, transparent);
 }
 
 .m3-hub-btn-primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--m3-primary) 88%, var(--m3-on-surface));
-  border-color: var(--m3-primary);
+  background: var(--nrm-accent-hover, color-mix(in srgb, var(--m3-primary) 88%, #ffffff));
+  border-color: var(--nrm-accent-hover, var(--m3-primary));
+  color: var(--m3-on-primary);
+  box-shadow: 0 6px 18px -6px color-mix(in srgb, var(--m3-primary) 70%, transparent);
+}
+
+.m3-specialist-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--m3-radius-sm);
+  border: 1px solid var(--m3-outline);
+  background: color-mix(in srgb, var(--m3-surface-container-high) 65%, transparent);
+  color: var(--m3-on-surface-variant);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.m3-specialist-state-on {
+  color: var(--m3-on-surface);
+}
+
+.m3-specialist-state-ready {
+  color: var(--m3-success);
+  font-weight: 600;
+}
+
+.m3-specialist-sep {
+  opacity: 0.45;
 }
 
 .m3-hub-btn-danger {
@@ -2253,7 +2296,7 @@ html[data-nirmal-theme="high-contrast"] .m3-hub-scope {
   color: var(--m3-on-surface-variant);
 }
 
-.m3-hub-scope .m3-hub-card-badges {
+.m3-hub-scope .m3-hub-card-badges:not(.m3-specialist-strip) {
   border: none;
   background: transparent;
   padding: 0;
@@ -2325,6 +2368,7 @@ export interface ModelHubPanelProps {
   activeLoraPath?: string | null
   onActiveLoraChange?: (loraPath: string | null) => void
   onLicenseAcceptedChange?: (accepted: boolean) => void
+  onModelsChanged?: () => void
 }
 
 /** The job settings carry their own acceptance flag; keep it in step with the Model Hub. */
@@ -2342,10 +2386,13 @@ export function ModelHubPanel({
   activeLoraPath,
   onActiveLoraChange,
   onLicenseAcceptedChange,
+  onModelsChanged,
 }: ModelHubPanelProps) {
-  // A ref keeps refreshHub stable even when the parent passes a new function each render.
+  // Refs keep callbacks stable even when the parent passes new closures each render.
   const licenseAcceptedRef = useRef(onLicenseAcceptedChange)
   licenseAcceptedRef.current = onLicenseAcceptedChange
+  const onModelsChangedRef = useRef(onModelsChanged)
+  onModelsChangedRef.current = onModelsChanged
   const [category, setCategory] = useState<ModelCategory>(initialCategory)
   const [searchQuery, setSearchQuery] = useState(initialSearch)
   const [models, setModels] = useState<HubModelEntry[]>(initialModels ?? BUILTIN_MODEL_CATALOG)
@@ -2666,6 +2713,7 @@ export function ModelHubPanel({
               const msg = `Completed download & SHA-256 verification for ${modelId}.`
               setCardMessage(modelId, msg, 'info')
               setStatusMessage(msg)
+              onModelsChangedRef.current?.()
             } else if (updated.download_state === 'failed') {
               const detail = getDownloadFailureMessage(updated)
               setCardMessage(modelId, `Download failed: ${detail}`, 'error')
@@ -2811,6 +2859,12 @@ export function ModelHubPanel({
           }
           setStatusMessage(data.message ?? `Download ${data.status ?? 'started'} for ${modelId}.`)
           await refreshHub()
+          if (
+            (typeof snapshot === 'string' && snapshot.trim().toLowerCase() === 'completed') ||
+            (snapshot && typeof snapshot === 'object' && snapshot.state?.trim().toLowerCase() === 'completed')
+          ) {
+            onModelsChangedRef.current?.()
+          }
         }
       } catch (err) {
         if (!shouldApplyPollResult(modelActionSeqRef.current[modelId] ?? 0, seq)) {
@@ -3001,6 +3055,7 @@ export function ModelHubPanel({
         if (sourceModelId) setCardMessage(sourceModelId, msg, 'info')
         setStatusMessage(msg)
         await refreshHub()
+        onModelsChangedRef.current?.()
       }
     } catch (err) {
       const msg = `Kukkiri import error: ${String(err)}`
@@ -3057,6 +3112,7 @@ export function ModelHubPanel({
       selectActiveLora(trimmed)
       setLoraPathInput('')
       setStatusMessage(`Registered custom LoRA ${name} with SHA-256 verification.`)
+      onModelsChangedRef.current?.()
       return
     }
     setCustomLoras((prev) => [
@@ -3084,6 +3140,7 @@ export function ModelHubPanel({
     const removedPath = customLoras[idx]?.path
     setCustomLoras((prev) => prev.filter((_, i) => i !== idx))
     if (removedPath && removedPath === selectedLoraPath) selectActiveLora(null)
+    onModelsChangedRef.current?.()
   }, [customLoras, selectActiveLora, selectedLoraPath])
 
   const categoryCounts = useMemo(() => {

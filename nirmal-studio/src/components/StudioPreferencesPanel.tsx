@@ -988,7 +988,8 @@ export function StudioPreferencesPanel({
           <div
             ref={dialogRef}
             id={panelId}
-            className="nirmal-prefs-dialog"
+            className={`nirmal-prefs-dialog${dialogTab === 'style' ? ' nirmal-prefs-dialog-wide' : ''}`}
+            data-active-tab={dialogTab}
             role="dialog"
             aria-modal="true"
             aria-labelledby={titleId}
