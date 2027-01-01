@@ -5,9 +5,16 @@ import {
   type FaceEnhancementBackend,
   type PerformanceMode,
 } from '../components/upscale/types.ts'
+import type {
+  CoverageMode,
+  GpuPreflightStatus,
+  LoraModulePayload,
+  ManualBrushStroke,
+} from './telemetry_types.ts'
 
 export { PERFORMANCE_MODES }
 export type { FaceEnhancementBackend, PerformanceMode }
+export type { CoverageMode, GpuPreflightStatus, LoraModulePayload, ManualBrushStroke }
 
 export const PROTOCOL_VERSION_V2 = 2 as const
 
@@ -284,6 +291,13 @@ export interface RestorationSettingsSubset {
   reference_face_path?: string | null
   selected_artifact_types?: string[] | null
   blur_backend?: BlurBackend
+  /** Revamp v2 fields; omitted by older clients, defaulted by nirmal-core models_v2. */
+  coverage_mode?: CoverageMode
+  manual_strokes?: ManualBrushStroke[]
+  face_fidelity?: number
+  reference_frame_index?: number | null
+  lora_modules?: LoraModulePayload[]
+  strict_auto_revert?: boolean
 }
 
 export type RestorationSettingsV2 = RestorationSettingsSubset
@@ -321,6 +335,12 @@ export const DEFAULT_RESTORATION_SETTINGS_V2: RestorationSettingsSubset = {
   gpu_time_cap_seconds: null,
   selected_artifact_types: null,
   blur_backend: 'auto',
+  coverage_mode: 'auto_spans',
+  manual_strokes: [],
+  face_fidelity: 0.7,
+  reference_frame_index: null,
+  lora_modules: [],
+  strict_auto_revert: false,
 }
 
 export interface CreateBatchRequest {
@@ -513,6 +533,8 @@ export interface HealthV2Response {
   subtitle_ready?: boolean
   available_engine_count: number
   core_version: string
+  /** Present when the server was asked to include GPU preflight, or by newer servers. */
+  gpu_preflight?: GpuPreflightStatus
 }
 
 export interface ModelDescriptorV2 {
@@ -603,6 +625,7 @@ export interface CapabilitiesV2Response {
   onnx_cuda_ep?: unknown
   face_enhancement?: unknown
   face_identity_lock?: unknown
+  gpu_preflight?: GpuPreflightStatus
   pipeline: PipelineCapabilityV2
 }
 
@@ -1375,6 +1398,21 @@ export function serializeRestorationSettings(settings: RestorationSettingsSubset
       ? {}
       : { selected_artifact_types: [...settings.selected_artifact_types] }),
     ...(settings.blur_backend == null ? {} : { blur_backend: settings.blur_backend }),
+    ...(settings.coverage_mode == null ? {} : { coverage_mode: settings.coverage_mode }),
+    ...(settings.manual_strokes == null
+      ? {}
+      : {
+          manual_strokes: settings.manual_strokes.map((stroke) => ({
+            ...stroke,
+            points: stroke.points.map(([x, y]): [number, number] => [x, y]),
+          })),
+        }),
+    ...(settings.face_fidelity == null ? {} : { face_fidelity: settings.face_fidelity }),
+    ...(settings.reference_frame_index == null ? {} : { reference_frame_index: settings.reference_frame_index }),
+    ...(settings.lora_modules == null
+      ? {}
+      : { lora_modules: settings.lora_modules.map((module) => ({ ...module })) }),
+    ...(settings.strict_auto_revert == null ? {} : { strict_auto_revert: settings.strict_auto_revert }),
   }
 }
 
@@ -1455,6 +1493,48 @@ export function parseHealthV2Response(payload: unknown): HealthV2Response {
     ...(payload.subtitle_ready === undefined ? {} : { subtitle_ready: payload.subtitle_ready }),
     available_engine_count: payload.available_engine_count,
     core_version: payload.core_version,
+    ...(payload.gpu_preflight == null
+      ? {}
+      : { gpu_preflight: parseGpuPreflightStatus(payload.gpu_preflight, 'health.gpu_preflight') }),
+  }
+}
+
+const GPU_RUNGS: ReadonlySet<string> = new Set([
+  'RUNG_1_TENSORRT_RTX',
+  'RUNG_2_TORCH_COMPILE_OR_ORT_CUDA',
+  'RUNG_3_PYTORCH_CUDA_FP16',
+  'RUNG_4_DIAGNOSTIC_CPU',
+])
+
+export function parseGpuPreflightStatus(payload: unknown, field = 'gpu_preflight'): GpuPreflightStatus {
+  if (!isRecord(payload)) throw new Error(`${field} must be an object.`)
+  for (const key of ['active_rung', 'preferred_rung'] as const) {
+    if (!GPU_RUNGS.has(payload[key] as string)) throw new Error(`${field}.${key} is not a known acceleration rung.`)
+  }
+  for (const key of [
+    'cuda_available', 'diagnostic_cpu_fallback_allowed', 'diagnostic_cpu_active',
+    'trt_rtx_available', 'ort_cuda_available', 'pynv_codec_available',
+  ] as const) {
+    if (typeof payload[key] !== 'boolean') throw new Error(`${field}.${key} must be a boolean.`)
+  }
+  const text = (key: string): string | null => (typeof payload[key] === 'string' ? payload[key] as string : null)
+  const amount = (key: string): number | null => (isFiniteNumber(payload[key]) ? payload[key] as number : null)
+  return {
+    active_rung: payload.active_rung as GpuPreflightStatus['active_rung'],
+    preferred_rung: payload.preferred_rung as GpuPreflightStatus['preferred_rung'],
+    cuda_available: payload.cuda_available as boolean,
+    diagnostic_cpu_fallback_allowed: payload.diagnostic_cpu_fallback_allowed as boolean,
+    diagnostic_cpu_active: payload.diagnostic_cpu_active as boolean,
+    device_name: text('device_name'),
+    driver_version: text('driver_version'),
+    vram_total_mb: amount('vram_total_mb'),
+    vram_free_mb: amount('vram_free_mb'),
+    vram_tier: text('vram_tier') as GpuPreflightStatus['vram_tier'],
+    wddm_mode: text('wddm_mode'),
+    trt_rtx_available: payload.trt_rtx_available as boolean,
+    ort_cuda_available: payload.ort_cuda_available as boolean,
+    pynv_codec_available: payload.pynv_codec_available as boolean,
+    degraded_reason: text('degraded_reason'),
   }
 }
 
@@ -1676,6 +1756,9 @@ export function parseCapabilitiesV2Response(payload: unknown): CapabilitiesV2Res
     ...(payload.onnx_cuda_ep === undefined ? {} : { onnx_cuda_ep: payload.onnx_cuda_ep }),
     ...(payload.face_enhancement === undefined ? {} : { face_enhancement: payload.face_enhancement }),
     ...(payload.face_identity_lock === undefined ? {} : { face_identity_lock: payload.face_identity_lock }),
+    ...(payload.gpu_preflight == null
+      ? {}
+      : { gpu_preflight: parseGpuPreflightStatus(payload.gpu_preflight, 'capabilities.gpu_preflight') }),
     pipeline,
   }
 }
@@ -2597,7 +2680,8 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
     'ram_cap_bytes', 'gpu_time_cap_seconds', 'non_commercial_accepted', 'restore_general_enabled',
     'face_enhancement_enabled', 'face_backend', 'face_identity_lock_enabled',
     'allow_non_commercial_identity_models', 'reference_face_path',
-    'selected_artifact_types', 'blur_backend',
+    'selected_artifact_types', 'blur_backend', 'coverage_mode', 'manual_strokes', 'face_fidelity',
+    'reference_frame_index', 'lora_modules', 'strict_auto_revert',
   ])
   for (const key of Object.keys(settings)) {
     if (!allowedKeys.has(key)) errors.push(validationError(`restoration_settings.${key}`, 'field is not accepted by API v2 RestorationSettings.'))
@@ -2736,6 +2820,61 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
     if (settings[field] !== null && !integer(settings[field], 1, null)) {
       errors.push(validationError(`restoration_settings.${field}`, `${field} must be null or a positive integer.`))
     }
+  }
+  errors.push(...validateRevampRestorationFields(settings))
+  return errors
+}
+
+/** Mirrors the models_v2.RestorationSettings validators for the additive revamp fields. */
+function validateRevampRestorationFields(settings: RestorationSettingsSubset): ApiV2Error[] {
+  const errors: ApiV2Error[] = []
+  const reject = (field: string, message: string) => errors.push(validationError(`restoration_settings.${field}`, message))
+  const unit = (value: unknown): boolean => isFiniteNumber(value) && (value as number) >= 0 && (value as number) <= 1
+  if (settings.coverage_mode !== undefined
+    && !['auto_spans', 'manual_brush', 'full_frame'].includes(settings.coverage_mode)) {
+    reject('coverage_mode', 'coverage_mode must be auto_spans, manual_brush, or full_frame.')
+  }
+  if (settings.face_fidelity !== undefined && !unit(settings.face_fidelity)) {
+    reject('face_fidelity', 'face_fidelity must be a finite number from 0 to 1.')
+  }
+  if (settings.reference_frame_index !== undefined && settings.reference_frame_index !== null
+    && !isNonNegativeInteger(settings.reference_frame_index)) {
+    reject('reference_frame_index', 'reference_frame_index must be null or a non-negative integer.')
+  }
+  if (settings.strict_auto_revert !== undefined && typeof settings.strict_auto_revert !== 'boolean') {
+    reject('strict_auto_revert', 'strict_auto_revert must be a boolean when provided.')
+  }
+  if (settings.manual_strokes !== undefined) {
+    if (!Array.isArray(settings.manual_strokes)) reject('manual_strokes', 'manual_strokes must be an array.')
+    else settings.manual_strokes.forEach((stroke, index) => {
+      const field = `manual_strokes[${index}]`
+      const interval = [stroke.start_frame, stroke.end_frame]
+      if (!isRecord(stroke) || !isNonEmptyString(stroke.stroke_id) || !isNonNegativeInteger(stroke.frame_index)
+        || typeof stroke.erase !== 'boolean' || !isFiniteNumber(stroke.radius_px) || stroke.radius_px <= 0) {
+        reject(field, 'stroke needs an id, a frame index, an erase flag, and a positive radius.')
+      } else if (!Array.isArray(stroke.points) || stroke.points.length === 0
+        || stroke.points.some((point) => !Array.isArray(point) || point.length !== 2 || !point.every(unit))) {
+        reject(`${field}.points`, 'points must be normalized x/y pairs from 0 to 1.')
+      } else if (interval.some((frame) => frame !== undefined && frame !== null && !isNonNegativeInteger(frame))
+        || (stroke.start_frame != null && stroke.end_frame != null && stroke.start_frame > stroke.end_frame)) {
+        reject(field, 'stroke frame interval must be ordered non-negative integers.')
+      } else if (!['none', 'bbox_track', 'optical_flow'].includes(stroke.propagate_mode ?? 'none')) {
+        reject(`${field}.propagate_mode`, 'propagate_mode is not supported.')
+      }
+    })
+  }
+  if (settings.lora_modules !== undefined) {
+    if (!Array.isArray(settings.lora_modules)) reject('lora_modules', 'lora_modules must be an array.')
+    else settings.lora_modules.forEach((module, index) => {
+      const field = `lora_modules[${index}]`
+      if (!isRecord(module) || !isSafeReferenceFacePath(module.path)) {
+        reject(`${field}.path`, 'path must be a local absolute path.')
+      } else if (typeof module.enabled !== 'boolean') {
+        reject(`${field}.enabled`, 'enabled must be a boolean.')
+      } else if (!isFiniteNumber(module.strength) || module.strength < 0 || module.strength > 2) {
+        reject(`${field}.strength`, 'strength must be from 0 to 2.')
+      }
+    })
   }
   return errors
 }
@@ -3729,5 +3868,54 @@ export async function identifyArtifactAtPoint(
   } finally {
     if (timer !== null) clearTimeout(timer)
     if (params.signal) params.signal.removeEventListener('abort', onExternalAbort)
+  }
+}
+
+/** Body of POST /api/v2/restore/image; still images are not accepted by the batch/job routes. */
+export interface StillImageRestoreRequestV2 {
+  input_path: string
+  output_path: string
+  performance_mode: PerformanceMode
+  restore_general_enabled: boolean
+  face_enhancement_enabled: boolean
+  face_backend: FaceEnhancementBackend | 'off'
+  face_identity_lock_enabled: boolean
+  allow_non_commercial_identity_models: boolean
+  output_format: 'lossless' | 'match_input'
+}
+
+export async function restoreStillImageV2(
+  config: Pick<UpscaleApiV2Config, 'baseUrl' | 'token' | 'fetchImpl'>,
+  body: StillImageRestoreRequestV2,
+): Promise<ApiResult<Record<string, unknown>>> {
+  const baseUrl = normalizeLoopbackBaseUrl(config.baseUrl)
+  const token = config.token
+  if (baseUrl === null || !token) return { ok: false, status: null, error: unavailableError() }
+  for (const [field, value] of [['input_path', body.input_path], ['output_path', body.output_path]] as const) {
+    if (!isValidLocalAbsolutePath(value)) {
+      return localValidationFailure([validationError(field, `${field} must be an absolute local path.`)])
+    }
+  }
+  try {
+    const response = await (config.fetchImpl ?? fetch)(`${baseUrl}/api/v2/restore/image`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json; charset=utf-8',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+    })
+    const payload = await response.json().catch(() => undefined) as unknown
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: redactError(parseApiError(payload, response.status), token) }
+    }
+    if (!isRecord(payload)) {
+      return { ok: false, status: response.status, error: { code: 'invalid_response', message: 'Image restore returned no JSON object.' } }
+    }
+    return { ok: true, status: response.status, data: payload }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Image restore request failed.'
+    return { ok: false, status: null, error: redactError({ code: 'request_failed', message, retryable: true }, token) }
   }
 }

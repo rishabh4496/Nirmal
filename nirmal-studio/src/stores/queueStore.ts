@@ -1,16 +1,45 @@
-// Stage 3 base stub — owned exclusively by SA-04-CLAUDE2B
-import { useSyncExternalStore } from 'react'
 import {
   createDefaultConvertSettings,
   createDefaultOutputSettings,
   createDefaultSubtitleWorkflowSettings,
   createDefaultUpscaleSettings,
-} from '../components/upscale/types'
-import { DEFAULT_RESTORATION_SETTINGS_V2 } from '../lib/upscaleApiV2'
-import type { QueueWorkspaceState } from '../contracts/opticalStudioContract'
-import { createTransientStore } from './stageStore'
+  type BatchSummaryView,
+} from '../components/upscale/types.ts'
+import { toSubtitleWireSettings } from '../components/upscale/subtitleWorkflow.ts'
+import {
+  DEFAULT_RESTORATION_SETTINGS_V2,
+  type CreateBatchRequest,
+  type CreateJobRequest,
+  type RestorationSettingsSubset,
+  type UpscaleMode,
+  type UpscaleSource,
+} from '../lib/upscaleApiV2.ts'
+import type {
+  BottomDrawerId,
+  OvernightModeConfig,
+  QueueWorkspaceState,
+  SensitivityLevel,
+} from '../contracts/opticalStudioContract.ts'
+import type {
+  CoverageMode,
+  FaceIdentityPayload,
+  LoraModulePayload,
+  ManualBrushStroke,
+  SpliceMode,
+} from '../lib/telemetry_types.ts'
+import type { WorkflowMode } from '../scene/themes.ts'
+import { createTransientStore, useTransientSelector, type EqualityFn } from './stageStore.ts'
 
-export const INITIAL_QUEUE_STATE: QueueWorkspaceState = {
+/** Contract state plus the chaining toggles and countdown the deck and drawer need. */
+export interface QueueStoreState extends QueueWorkspaceState {
+  chainUpscale: boolean
+  chainSubtitles: boolean
+  convertEnabled: boolean
+  subtitlesEnabled: boolean
+  overnightRemainingSeconds: number | null
+}
+
+export const INITIAL_QUEUE_STATE: QueueStoreState = {
   workflowMode: 'demosaic',
   coverageMode: 'auto_spans',
   sensitivity: 'balanced',
@@ -28,20 +57,339 @@ export const INITIAL_QUEUE_STATE: QueueWorkspaceState = {
   upscale: createDefaultUpscaleSettings(),
   subtitle: createDefaultSubtitleWorkflowSettings(),
   convert: createDefaultConvertSettings(),
-  output: createDefaultOutputSettings(),
+  output: { ...createDefaultOutputSettings(), splice_mode: 'smart_gop' },
   batches: [],
   overnight: { enabled: false, postQueueAction: 'none', countdownSeconds: 30 },
   activeBottomDrawer: 'none',
+  chainUpscale: false,
+  chainSubtitles: false,
+  convertEnabled: true,
+  subtitlesEnabled: false,
+  overnightRemainingSeconds: null,
 }
 
-export const queueStore = createTransientStore<QueueWorkspaceState>(INITIAL_QUEUE_STATE)
+export const queueStore = createTransientStore<QueueStoreState>(INITIAL_QUEUE_STATE)
 
-export function useQueueStore<U = QueueWorkspaceState>(
-  selector: (state: QueueWorkspaceState) => U = (s) => s as unknown as U,
+export function useQueueStore<U = QueueStoreState>(
+  selector: (state: QueueStoreState) => U = (s) => s as unknown as U,
+  isEqual?: EqualityFn<U>,
 ): U {
-  return useSyncExternalStore(
-    (cb) => queueStore.subscribe(cb),
-    () => selector(queueStore.getState()),
-    () => selector(INITIAL_QUEUE_STATE),
-  )
+  return useTransientSelector(queueStore, selector, isEqual)
+}
+
+export type QuickPresetId = 'fast_clean' | 'balanced_studio' | 'cinema_archival'
+
+export const QUICK_PRESETS = [
+  {
+    id: 'fast_clean', label: 'Fast Clean', detail: 'kiyo-v4 · SPAN · Turbo',
+    performanceMode: 'turbo_trt', sensitivity: 'balanced', restorationModelId: 'kiyo-v4',
+    upscaleModelId: 'fast.span', qualityPreset: 'fast', outputQuality: 'same_as_source',
+  },
+  {
+    id: 'balanced_studio', label: 'Balanced Studio', detail: 'LTX · RealPLKSR',
+    performanceMode: 'balanced', sensitivity: 'balanced', restorationModelId: 'kiyo-ltx-v1.2',
+    upscaleModelId: 'fast.realplksr', qualityPreset: 'balanced', outputQuality: 'same_as_source',
+  },
+  {
+    id: 'cinema_archival', label: 'Cinema Archival', detail: 'LTX · x4plus · Higher quality',
+    performanceMode: 'cinema', sensitivity: 'aggressive', restorationModelId: 'kiyo-ltx-v1.2',
+    upscaleModelId: 'fast.realesrgan-x4plus', qualityPreset: 'detail', outputQuality: 'higher',
+  },
+] as const
+
+export function matchQuickPreset(state: QueueStoreState): QuickPresetId | null {
+  return QUICK_PRESETS.find((preset) => (
+    preset.performanceMode === state.performanceMode
+    && preset.sensitivity === state.sensitivity
+    && preset.restorationModelId === state.restoration.model_id
+    && preset.upscaleModelId === state.upscale.model_id
+  ))?.id ?? null
+}
+
+/** Artifact families the deblur workflow restricts auto-detected spans to. */
+export const DEBLUR_ARTIFACT_TYPES = ['localized_censor_blur', 'motion_blur', 'frosted_glass_blur']
+
+/** API v2 has only normal/high detector sensitivity; the area floor separates low from balanced. */
+const MINIMUM_AREA_PERCENT: Record<SensitivityLevel, number> = { low: 4, balanced: 2, aggressive: 0.5 }
+
+export interface V2BuildContext {
+  manualStrokes: readonly ManualBrushStroke[]
+  propagateMode: 'none' | 'bbox_track' | 'optical_flow'
+  /** Inclusive frame range bbox-tracked strokes propagate across. */
+  spanFrames: [number, number] | null
+  licenseAccepted: boolean
+}
+
+export function resolveUpscaleMode(state: QueueStoreState): UpscaleMode | null {
+  if (state.workflowMode === 'convert_subtitles') {
+    if (state.convertEnabled) return state.subtitlesEnabled ? 'convert_and_subtitle' : 'convert_only'
+    return state.subtitlesEnabled ? 'subtitle_only' : null
+  }
+  const base = state.workflowMode === 'upscale'
+    ? 'upscale_only'
+    : state.chainUpscale ? 'restore_then_upscale' : 'restore_only'
+  return state.chainSubtitles ? `${base}_and_subtitle` : base
+}
+
+export function buildRestorationSettings(state: QueueStoreState, context: V2BuildContext): RestorationSettingsSubset {
+  const { restoration, faceIdentity, coverageMode, sensitivity, workflowMode } = state
+  const faceActive = faceIdentity.face_enhancement_enabled || faceIdentity.face_identity_lock_enabled
+  const referencePath = faceActive ? faceIdentity.reference_face_path ?? null : null
+  const propagate = context.propagateMode
+  const strokes = coverageMode !== 'manual_brush' ? [] : context.manualStrokes.map((stroke) => {
+    const span = propagate === 'none' ? null : context.spanFrames
+    return {
+      ...stroke,
+      propagate_mode: propagate,
+      start_frame: span ? span[0] : null,
+      end_frame: span ? span[1] : null,
+    }
+  })
+  const deblur = workflowMode === 'deblur'
+  const detector = sensitivity === 'aggressive' ? 'high' : 'normal'
+  return {
+    ...restoration,
+    sensitivity: detector,
+    prior_demosaic_sensitivity: detector,
+    minimum_area_percent: MINIMUM_AREA_PERCENT[sensitivity],
+    // Manual/full-frame spans are mosaic-kind in the executor; a blur filter would drop them all.
+    selected_artifact_types: coverageMode !== 'auto_spans'
+      ? null
+      : deblur ? [...DEBLUR_ARTIFACT_TYPES] : restoration.selected_artifact_types ?? null,
+    blur_backend: deblur && restoration.blur_backend === 'off' ? 'auto' : restoration.blur_backend,
+    coverage_mode: coverageMode,
+    full_frame: coverageMode === 'full_frame',
+    manual_strokes: strokes,
+    face_enhancement_enabled: faceIdentity.face_enhancement_enabled,
+    face_backend: faceIdentity.face_backend,
+    face_identity_lock_enabled: faceIdentity.face_identity_lock_enabled,
+    allow_non_commercial_identity_models: faceIdentity.allow_non_commercial_identity_models === true,
+    reference_face_path: referencePath,
+    reference_frame_index: faceActive && !referencePath ? faceIdentity.reference_frame_index ?? null : null,
+    face_fidelity: faceIdentity.fidelity,
+    lora_modules: state.loraModules.map((module) => ({ ...module })),
+    strict_auto_revert: state.strictAutoRevert,
+    non_commercial_accepted: context.licenseAccepted,
+  }
+}
+
+function buildSharedRequest(state: QueueStoreState, mode: UpscaleMode, context: V2BuildContext) {
+  const converting = mode === 'convert_only' || mode === 'convert_and_subtitle'
+  return {
+    mode,
+    performance_mode: state.performanceMode,
+    restoration_settings: mode.startsWith('restore') ? buildRestorationSettings(state, context) : null,
+    upscale: mode.startsWith('upscale') || mode.startsWith('restore_then_upscale') ? state.upscale : null,
+    subtitle: mode.includes('subtitle') ? toSubtitleWireSettings(state.subtitle) : null,
+    convert: converting ? state.convert : null,
+    output: {
+      ...state.output,
+      splice_mode: state.spliceMode,
+      codec: converting ? state.convert.codec : state.output.codec,
+    },
+  }
+}
+
+export function buildJobRequestFrom(
+  state: QueueStoreState,
+  sourcePath: string,
+  context: V2BuildContext,
+): CreateJobRequest | null {
+  const mode = resolveUpscaleMode(state)
+  if (!mode) return null
+  return { source: { kind: 'file', path: sourcePath }, ...buildSharedRequest(state, mode, context) }
+}
+
+export interface FinishedCounts {
+  pending: number
+  finished: number
+  interrupted: number
+}
+
+/** `stopped` is resumable but not running, so it never counts as pending. */
+export function countQueueWork(batches: readonly BatchSummaryView[]): FinishedCounts {
+  const counts: FinishedCounts = { pending: 0, finished: 0, interrupted: 0 }
+  for (const batch of batches) {
+    for (const item of batch.items) {
+      if (item.state === 'completed' || item.state === 'failed') counts.finished += 1
+      else if (item.state === 'stopped' || item.state === 'cancelled') counts.interrupted += 1
+      else if (item.state !== 'rejected' && item.state !== 'skipped') counts.pending += 1
+    }
+  }
+  return counts
+}
+
+type ElapsedHandler = (action: OvernightModeConfig['postQueueAction']) => void
+
+let countdownTimer: ReturnType<typeof setInterval> | null = null
+let armedBaseline: FinishedCounts | null = null
+const elapsedHandlers = new Set<ElapsedHandler>()
+
+function clearCountdownTimer(): void {
+  if (countdownTimer !== null) clearInterval(countdownTimer)
+  countdownTimer = null
+}
+
+const patch = (partial: Partial<QueueStoreState>) => queueStore.setState(partial)
+const state = () => queueStore.getState()
+
+export const queueActions = {
+  setWorkflowMode(workflowMode: WorkflowMode): void {
+    patch({ workflowMode })
+  },
+  setCoverageMode(coverageMode: CoverageMode): void {
+    patch({ coverageMode })
+  },
+  setSensitivity(sensitivity: SensitivityLevel): void {
+    patch({ sensitivity })
+  },
+  setPerformanceMode(performanceMode: QueueStoreState['performanceMode']): void {
+    patch({ performanceMode })
+  },
+  setSpliceMode(spliceMode: SpliceMode): void {
+    patch({ spliceMode, output: { ...state().output, splice_mode: spliceMode } })
+  },
+  setStrictAutoRevert(strictAutoRevert: boolean): void {
+    patch({ strictAutoRevert })
+  },
+  setChain(chain: Partial<Pick<QueueStoreState, 'chainUpscale' | 'chainSubtitles' | 'convertEnabled' | 'subtitlesEnabled'>>): void {
+    patch(chain)
+  },
+  updateRestoration(update: Partial<RestorationSettingsSubset>): void {
+    patch({ restoration: { ...state().restoration, ...update } })
+  },
+  updateUpscale(update: Partial<QueueStoreState['upscale']>): void {
+    patch({ upscale: { ...state().upscale, ...update } })
+  },
+  setSubtitle(subtitle: QueueStoreState['subtitle']): void {
+    patch({ subtitle })
+  },
+  setConvert(convert: QueueStoreState['convert']): void {
+    patch({ convert })
+  },
+  setOutput(output: QueueStoreState['output']): void {
+    patch({ output, spliceMode: output.splice_mode ?? state().spliceMode })
+  },
+  updateFaceIdentity(update: Partial<FaceIdentityPayload>): void {
+    patch({ faceIdentity: { ...state().faceIdentity, ...update } })
+  },
+  /** Adds or replaces by path. The local LTX worker loads one adapter, so enabling is exclusive. */
+  addLoraModule(module: LoraModulePayload): void {
+    const others = state().loraModules
+      .filter((entry) => entry.path !== module.path)
+      .map((entry) => (module.enabled ? { ...entry, enabled: false } : entry))
+    patch({ loraModules: [...others, module] })
+  },
+  updateLoraModule(path: string, update: Partial<LoraModulePayload>): void {
+    patch({
+      loraModules: state().loraModules.map((entry) => {
+        if (entry.path === path) {
+          const strength = update.strength ?? entry.strength
+          return { ...entry, ...update, strength: Math.min(2, Math.max(0, strength)) }
+        }
+        return update.enabled ? { ...entry, enabled: false } : entry
+      }),
+    })
+  },
+  removeLoraModule(path: string): void {
+    patch({ loraModules: state().loraModules.filter((entry) => entry.path !== path) })
+  },
+  applyQuickPreset(id: QuickPresetId): void {
+    const preset = QUICK_PRESETS.find((entry) => entry.id === id)
+    if (!preset) return
+    const current = state()
+    patch({
+      performanceMode: preset.performanceMode,
+      sensitivity: preset.sensitivity,
+      restoration: { ...current.restoration, model_id: preset.restorationModelId },
+      upscale: { ...current.upscale, model_id: preset.upscaleModelId, quality_preset: preset.qualityPreset },
+      output: { ...current.output, quality: preset.outputQuality },
+    })
+  },
+  setActiveBottomDrawer(activeBottomDrawer: BottomDrawerId): void {
+    patch({ activeBottomDrawer })
+  },
+  setBatches(batches: BatchSummaryView[]): void {
+    patch({ batches })
+  },
+  upsertBatch(batch: BatchSummaryView): void {
+    const { batches } = state()
+    const exists = batches.some((entry) => entry.batch_id === batch.batch_id)
+    patch({
+      batches: exists
+        ? batches.map((entry) => (entry.batch_id === batch.batch_id ? batch : entry))
+        : [batch, ...batches],
+    })
+  },
+
+  buildJobRequest(sourcePath: string, context: V2BuildContext): CreateJobRequest | null {
+    return buildJobRequestFrom(state(), sourcePath, context)
+  },
+  buildBatchRequest(sources: UpscaleSource[], context: V2BuildContext): CreateBatchRequest | null {
+    const mode = resolveUpscaleMode(state())
+    if (!mode) return null
+    return {
+      sources, recursive: false, on_error: 'continue', profile_id: null,
+      ...buildSharedRequest(state(), mode, context),
+    }
+  },
+
+  setOvernight(update: Partial<OvernightModeConfig>): void {
+    const overnight = { ...state().overnight, ...update }
+    const seconds = Number.isFinite(overnight.countdownSeconds) ? overnight.countdownSeconds : 30
+    overnight.countdownSeconds = Math.min(600, Math.max(5, Math.round(seconds)))
+    patch({ overnight })
+    if (!overnight.enabled || overnight.postQueueAction === 'none') queueActions.abortOvernightCountdown()
+  },
+  /**
+   * Feed every queue change here. The countdown arms when pending work drains because jobs
+   * finished; a user Stop or Cancel during the run never triggers the post-queue action.
+   */
+  observeQueueForOvernight(batches: readonly BatchSummaryView[]): void {
+    const counts = countQueueWork(batches)
+    if (counts.pending > 0) {
+      armedBaseline ??= counts
+      queueActions.abortOvernightCountdown()
+      return
+    }
+    const baseline = armedBaseline
+    armedBaseline = null
+    const { overnight } = state()
+    if (!baseline || !overnight.enabled || overnight.postQueueAction === 'none') return
+    if (counts.finished > baseline.finished && counts.interrupted <= baseline.interrupted) {
+      queueActions.startOvernightCountdown()
+    }
+  },
+  startOvernightCountdown(): void {
+    clearCountdownTimer()
+    patch({ overnightRemainingSeconds: state().overnight.countdownSeconds })
+    countdownTimer = setInterval(() => queueActions.tickOvernightCountdown(), 1000)
+  },
+  tickOvernightCountdown(): void {
+    const remaining = state().overnightRemainingSeconds
+    if (remaining === null) return
+    if (remaining > 1) {
+      patch({ overnightRemainingSeconds: remaining - 1 })
+      return
+    }
+    clearCountdownTimer()
+    patch({ overnightRemainingSeconds: null })
+    const action = state().overnight.postQueueAction
+    for (const handler of elapsedHandlers) handler(action)
+  },
+  abortOvernightCountdown(): void {
+    clearCountdownTimer()
+    if (state().overnightRemainingSeconds !== null) patch({ overnightRemainingSeconds: null })
+  },
+  onOvernightElapsed(handler: ElapsedHandler): () => void {
+    elapsedHandlers.add(handler)
+    return () => {
+      elapsedHandlers.delete(handler)
+    }
+  },
+  reset(): void {
+    clearCountdownTimer()
+    armedBaseline = null
+    queueStore.setState(INITIAL_QUEUE_STATE)
+  },
 }

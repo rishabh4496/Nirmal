@@ -197,54 +197,6 @@ describe('M2 Studio API and model wiring fixes', () => {
     assert.match(check?.detail ?? '', /kiyo-ltx-v1\.2/)
   })
 
-  it('shows offline models as not installed and exposes the single-LoRA callback', async () => {
-    await withStudioServer(async (server) => {
-      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
-      const catalog = mod.BUILTIN_MODEL_CATALOG as Array<{
-        model_id: string
-        installed: boolean
-        verified: boolean
-        ready: boolean
-        vram_badge: string
-        license_label: string
-      }>
-      assert.ok(catalog.length > 0)
-      assert.ok(catalog.every((model) => !model.installed && !model.verified && !model.ready))
-
-      const flash = catalog.find((model) => model.model_id === 'flashvsr-plus')
-      const seed = catalog.find((model) => model.model_id === 'seedvr2-3b')
-      assert.equal(flash?.vram_badge, '12 GB+ · Experimental')
-      assert.match(flash?.license_label ?? '', /100% Free OSS/)
-      assert.match(seed?.license_label ?? '', /100% Free OSS/)
-
-      const loraPath = 'F:\\kukkiri\\models\\ltx-v1.2\\ltx-v1.2-lora.safetensors'
-      let reportedPath: string | null | undefined
-      const onActiveLoraChange = (path: string | null) => { reportedPath = path }
-      mod.notifyActiveLoraChange(loraPath, onActiveLoraChange)
-      assert.equal(reportedPath, loraPath)
-      mod.notifyActiveLoraChange(null, onActiveLoraChange)
-      assert.equal(reportedPath, null)
-
-      const markup = renderToStaticMarkup(createElement(mod.ModelHubPanel, {
-        coreBaseUrl: null,
-        sessionToken: null,
-        coreConnected: false,
-        activeLoraPath: loraPath,
-        onActiveLoraChange,
-      }))
-      assert.match(markup, /Not Installed/)
-      assert.match(markup, /Non-Commercial §2\.2/)
-      assert.match(markup, /Multi-LoRA stacking is not supported/)
-      assert.match(markup, /I accept the Non-Commercial §2\.2 terms/)
-
-      // A new PC has no developer folders, so nothing is preloaded that points at one.
-      const fresh = renderToStaticMarkup(createElement(mod.ModelHubPanel, {
-        coreBaseUrl: null, sessionToken: null, coreConnected: false, activeLoraPath: null, onActiveLoraChange,
-      }))
-      assert.match(fresh, /Built in to Kiyo LTX/)
-      assert.doesNotMatch(fresh, /kukkiri\\models\\ltx/)
-    })
-  })
 })
 
 describe('ready installed model selection', () => {

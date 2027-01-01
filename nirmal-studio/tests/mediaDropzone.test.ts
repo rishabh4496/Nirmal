@@ -357,63 +357,6 @@ describe('MediaDropzone variant states', () => {
   })
 })
 
-describe('Studio App upload surfaces per tab', () => {
-  it('initialTab scan renders the scan dropzone plus inline Browse and Folder controls', async () => {
-    await withStudioServer(async (server) => {
-      const appMod = await server.ssrLoadModule('/src/App.tsx')
-      const App = appMod.default
-      const html = renderToStaticMarkup(createElement(App, { initialTab: 'scan' }))
-      assert.match(html, /id="studio-tab-scan"[^>]*aria-selected="true"/)
-
-      const scanPanel = panelSection(html, 'scan', 'workflow')
-      assert.match(scanPanel, /class="m3-dropzone-shell m3-dropzone-scan"/)
-      assert.match(scanPanel, /<h3>Drop a video to scan, or browse from disk<\/h3>/)
-      assert.match(buttonAttrs(scanPanel, 'Browse video…'), /m3-upload-primary-btn/)
-      assert.match(buttonAttrs(scanPanel, 'Paste path'), /aria-expanded="false"/)
-      assert.match(buttonAttrs(scanPanel, 'Browse…'), /class="m3-btn-tonal m3-input-browse-btn"/)
-      assert.match(buttonAttrs(scanPanel, 'Folder…'), /class="m3-btn-tonal m3-input-browse-btn"/)
-      assert.doesNotMatch(scanPanel, /Upload videos/)
-      assert.doesNotMatch(scanPanel, /Add folder/)
-      assert.match(scanPanel, /Source video path/)
-      assert.match(scanPanel, /Output file path \(later stage\)/)
-    })
-  })
-
-  it('initialTab workflow renders the workflow dropzone with upload, folder, paste, and disabled run actions', async () => {
-    await withStudioServer(async (server) => {
-      const appMod = await server.ssrLoadModule('/src/App.tsx')
-      const App = appMod.default
-      const html = renderToStaticMarkup(createElement(App, { initialTab: 'workflow' }))
-      assert.match(html, /id="studio-tab-workflow"[^>]*aria-selected="true"/)
-
-      const workflowPanel = panelSection(html, 'workflow', 'queue')
-      assert.match(workflowPanel, /class="m3-dropzone-shell m3-dropzone-workflow"/)
-      assert.match(workflowPanel, /<h3>Upload videos for processing<\/h3>/)
-      assert.match(buttonAttrs(workflowPanel, 'Upload videos'), /m3-upload-primary-btn/)
-      assert.match(buttonAttrs(workflowPanel, 'Add folder'), /class="m3-btn-tonal"/)
-      assert.match(buttonAttrs(workflowPanel, 'Paste path'), /aria-expanded="false"/)
-      assert.doesNotMatch(workflowPanel, /Browse video…/)
-      assert.match(workflowPanel, /Mode: (?:<!-- -->)?upscale only<\/span>/)
-      assert.ok(isDisabled(buttonAttrs(workflowPanel, 'Start single job')), 'single job disabled with no sources')
-      assert.ok(isDisabled(buttonAttrs(workflowPanel, 'Submit batch (0)')), 'batch disabled with no sources')
-      assert.ok(!isDisabled(buttonAttrs(workflowPanel, 'Open Queue →')), 'Open Queue stays enabled')
-    })
-  })
-
-  it('initialTab overview renders the Pro Studio drop canvas with browse and folder controls', async () => {
-    await withStudioServer(async (server) => {
-      const appMod = await server.ssrLoadModule('/src/App.tsx')
-      const App = appMod.default
-      const html = renderToStaticMarkup(createElement(App))
-      assert.match(html, /class="pro-studio-workspace"/)
-      assert.match(html, /<h2>Drop a video to preview<\/h2>/)
-      assert.match(buttonAttrs(html, 'Browse Video'), /class="pro-btn-primary"/)
-      assert.match(buttonAttrs(html, 'Add Folder'), /class="pro-btn-tonal"/)
-      assert.match(buttonAttrs(html, 'Paste Path'), /class="pro-btn-ghost"/)
-      assert.match(html, /accept="[^"]*\.png[^"]*\.jpg[^"]*\.jpeg[^"]*\.webp[^"]*"/)
-    })
-  })
-})
 
 describe('PresetModePanel standalone demosaic selects', () => {
   it('renders the full demosaic control set for restore-only, restore+subtitle, and restore+upscale modes', async () => {

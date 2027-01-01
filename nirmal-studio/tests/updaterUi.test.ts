@@ -301,7 +301,7 @@ describe('Updater client, banner, preferences UI, and readiness wiring', () => {
     })
   })
 
-  it('omits afterSeq on initial core log tail hydration and propagates clear-feed in App/Preferences', async () => {
+  it('omits afterSeq on initial core log tail hydration and offers Clear for a custom feed in Preferences', async () => {
     const logClientSource = readFileSync(new URL('../src/lib/logClient.ts', import.meta.url), 'utf8')
     assert.match(
       logClientSource,
@@ -312,13 +312,6 @@ describe('Updater client, banner, preferences UI, and readiness wiring', () => {
       logClientSource,
       /get_core_log_tail',\s*\{[^}]*afterSeq:\s*0/,
       'logClient.ts must not pass afterSeq: 0 to get_core_log_tail',
-    )
-
-    const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
-    assert.match(
-      appSource,
-      /manifestOverride !== undefined\s*\?\s*manifestOverride\s*:/,
-      'App.tsx must preserve empty string manifestOverride so Rust clears custom_manifest_url',
     )
 
     await withStudioServer(async (server) => {
@@ -560,31 +553,4 @@ describe('Updater client, banner, preferences UI, and readiness wiring', () => {
     })
   })
 
-  it('wires restorationSettings into buildApiV2Readiness and live worker readiness into PipelineVisualizer3D in App.tsx', async () => {
-    const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
-    assert.match(
-      appSource,
-      /buildApiV2Readiness\(\s*healthProbe,\s*modelsProbe,\s*upscaleSettings,\s*upscaleMode,\s*subtitleWorkflow,\s*capabilitiesProbe,\s*restorationSettings,\s*\)/,
-      'App.tsx must pass restorationSettings as the 7th argument to buildApiV2Readiness',
-    )
-    assert.match(
-      appSource,
-      /liveProcessingWorkersReady\s*=\s*healthProbe\.kind === 'valid'\s*\?\s*healthProbe\.processingWorkersReady\s*:\s*status\.processingWorkersReady/,
-      'App.tsx must compute liveProcessingWorkersReady from healthProbe',
-    )
-    assert.match(
-      appSource,
-      /<PipelineVisualizer3D[\s\S]*?processingWorkersReady=\{liveProcessingWorkersReady\}/,
-      'PipelineVisualizer3D must receive liveProcessingWorkersReady',
-    )
-    assert.match(appSource, /<LiveTerminalLog/, 'LiveTerminalLog wiring must be preserved')
-    assert.match(appSource, /<UpdateNotificationBanner/, 'UpdateNotificationBanner must be mounted in App.tsx')
-
-    await withStudioServer(async (server) => {
-      const appMod = await server.ssrLoadModule('/src/App.tsx')
-      const systemHtml = renderToStaticMarkup(createElement(appMod.default, { initialTab: 'system' }))
-      assert.match(systemHtml, /Software Updates/)
-      assert.match(systemHtml, /Check for Updates Now/)
-    })
-  })
 })

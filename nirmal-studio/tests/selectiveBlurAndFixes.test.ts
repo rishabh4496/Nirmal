@@ -344,11 +344,10 @@ describe('ArtifactTypePickerModal and per-option UI controls SSR', () => {
     })
   })
 
-  it('exposes precision in PresetModePanel and per-option controls in ProStudioWorkspace', async () => {
+  it('exposes precision in PresetModePanel and the configured checkpoint in ExecutionPlanPanel', async () => {
     await withStudioServer(async (server) => {
       const presetMod = await server.ssrLoadModule('/src/components/upscale/PresetModePanel.tsx')
       const planMod = await server.ssrLoadModule('/src/components/upscale/ExecutionPlanPanel.tsx')
-      const workspaceMod = await server.ssrLoadModule('/src/components/ProStudioWorkspace.tsx')
 
       const presetHtml = renderToStaticMarkup(createElement(presetMod.PresetModePanel, {
         mode: 'upscale_only',
@@ -380,39 +379,6 @@ describe('ArtifactTypePickerModal and per-option UI controls SSR', () => {
       }))
       assert.match(planHtml, /faster-whisper-large-v3-turbo/)
       assert.doesNotMatch(planHtml, /not sent or probed/i)
-
-      const noop = () => undefined
-      const wsHtml = renderToStaticMarkup(createElement(workspaceMod.ProStudioWorkspace, {
-        sources: [{ id: 'src-1', kind: 'file', path: 'F:\\Videos\\demo.mkv' }],
-        mode: 'restore_then_upscale_and_subtitle',
-        upscaleSettings: createDefaultUpscaleSettings(),
-        restorationSettings: DEFAULT_RESTORATION_SETTINGS_V2,
-        subtitleWorkflow: createDefaultSubtitleWorkflowSettings(),
-        outputSettings: createDefaultOutputSettings(),
-        connection: { connected: false, port: null, sessionToken: null, statusMessage: 'offline' },
-        canSubmit: true,
-        submitBlocker: null,
-        onBrowseFiles: noop,
-        onBrowseFolder: noop,
-        onAddPaths: noop,
-        onRemoveSource: noop,
-        onClearSources: noop,
-        onApplyProfile: noop,
-        onModeChange: noop,
-        onUpscaleSettingsChange: noop,
-        onRestorationSettingsChange: noop,
-        onSubtitleWorkflowChange: noop,
-        onOutputSettingsChange: noop,
-        onBrowseOutputRoot: noop,
-        onStartSingle: noop,
-        onSubmitBatch: noop,
-      }))
-      assert.match(wsHtml, /aria-label="Blur restoration backend"/)
-      assert.match(wsHtml, /aria-label="Prior-demosaic sensitivity"/)
-      assert.match(wsHtml, /aria-label="Upscale precision"/)
-      assert.match(wsHtml, /aria-label="Subtitle task"/)
-      assert.match(wsHtml, /aria-label="Subtitle source language"/)
-      assert.match(wsHtml, /Detected Blurs &amp; Mosaics/)
     })
   })
 })

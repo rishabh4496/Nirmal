@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { createElement, type ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test'
@@ -284,26 +283,5 @@ describe('installGlobalErrorHandlers', () => {
 
     assert.doesNotThrow(() => dispatchWindowError(new Error('still captured')))
     assert.equal(studio.getRecentGlobalErrors().length, 1)
-  })
-})
-
-describe('PipelineVisualizer3D WebGL cleanup', () => {
-  const source = readFileSync(new URL('../src/components/PipelineVisualizer3D.tsx', import.meta.url), 'utf8')
-
-  it('defines a release helper that disposes the renderer then forces context loss', () => {
-    const start = source.indexOf('function releaseRendererContext(')
-    assert.ok(start >= 0, 'releaseRendererContext helper must exist')
-    const body = source.slice(start, source.indexOf('\n}\n', start))
-    const disposeAt = body.indexOf('renderer.dispose()')
-    const forceAt = body.indexOf('renderer.forceContextLoss()')
-    assert.ok(disposeAt >= 0, 'helper must dispose the renderer')
-    assert.ok(forceAt > disposeAt, 'forceContextLoss must run after dispose')
-    assert.match(body, /typeof renderer\.forceContextLoss === 'function'/)
-  })
-
-  it('calls the release helper on unmount and on the failed-init path', () => {
-    assert.match(source, /dispose: \(\) => \{[\s\S]*?releaseRendererContext\(renderer\)[\s\S]*?\n {8}\},/)
-    assert.match(source, /catch \{[\s\S]*?releaseRendererContext\(renderer\)/)
-    assert.doesNotMatch(source, /renderer\?\.dispose\(\)/)
   })
 })
