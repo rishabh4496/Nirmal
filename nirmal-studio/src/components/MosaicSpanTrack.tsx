@@ -60,7 +60,7 @@ const SPAN_TRACK_CSS = `
   min-height: 26px;
   padding: 2px 10px;
   border-color: var(--nrm-border);
-  background: var(--nrm-bg-matte, #101214);
+  background: var(--nrm-bg-raised, #1e222b);
   color: var(--nrm-text-muted);
   font-size: 12px;
   line-height: 1.4;
