@@ -196,6 +196,24 @@ if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
 Invoke-Checked -FilePath $venvPython -Arguments @(
     '-c', 'import struct,sys; assert sys.version_info[:2] == (3, 12); assert struct.calcsize("P") * 8 == 64; print(sys.version)'
 ) -FailureMessage 'Nirmal .venv failed its Python 3.12 x64 probe'
+$ortDistributionCheck = @'
+import importlib.metadata as metadata
+import sys
+
+def installed(name):
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+
+cpu = installed("onnxruntime")
+gpu = installed("onnxruntime-gpu")
+if cpu and gpu:
+    print(f"Conflicting ONNX Runtime distributions are installed: onnxruntime {cpu} and onnxruntime-gpu {gpu}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"ONNX Runtime distribution check passed (CPU={cpu or 'absent'}, GPU={gpu or 'absent'}).")
+'@
+Invoke-Checked -FilePath $venvPython -Arguments @('-c', $ortDistributionCheck) -FailureMessage 'ONNX Runtime CPU/GPU distribution conflict detected'
 
 if ($DownloadModels) {
     $subtitleTarget = Join-Path $coreDir 'models\subtitles\faster-whisper-small'

@@ -13,6 +13,7 @@ import subprocess
 import time
 from typing import Any
 
+from nirmal.core.gpu_preflight import GpuPreflightStatus, probe_gpu_preflight
 from nirmal.core.media_tools import resolve_media_tool
 from nirmal.engines.trt_cache import probe_trt_runtime
 
@@ -404,7 +405,12 @@ def _optional_backend(
     }
 
 
-def probe_capabilities(runtime: Any | None = None, *, executor_bound: bool = True) -> dict[str, Any]:
+def probe_capabilities(
+    runtime: Any | None = None,
+    *,
+    executor_bound: bool = True,
+    allow_diagnostic_cpu_fallback: bool | None = None,
+) -> dict[str, Any]:
     if runtime is None:
         from .model_hub import LocalRuntime
 
@@ -472,9 +478,13 @@ def probe_capabilities(runtime: Any | None = None, *, executor_bound: bool = Tru
     pipeline = _pipeline_readiness(runtime, executor_bound=executor_bound)
     face_enhancement, face_identity_lock = _specialist_readiness(runtime)
     onnx_cuda_ep = _onnx_cuda_ep()
+    gpu_preflight: GpuPreflightStatus = probe_gpu_preflight(
+        allow_diagnostic_cpu_fallback=allow_diagnostic_cpu_fallback
+    )
     return {
         "host": {"platform": platform.platform(), "python": platform.python_version(), "memory": _host_memory()},
         "gpu_probe": gpu_probe,
+        "gpu_preflight": gpu_preflight,
         "gpus": gpus,
         "media_tools": {"ffmpeg": ffmpeg, "ffprobe": ffprobe, "ffmpeg_features": ffmpeg_features},
         "nvenc_available": bool(ffmpeg_features["nvenc_encoders"]),

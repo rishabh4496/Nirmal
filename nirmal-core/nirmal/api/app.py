@@ -47,6 +47,7 @@ from nirmal.core import (
     SpanPatch,
     ValidationFailure,
 )
+from nirmal.core.gpu_preflight import probe_gpu_preflight
 from nirmal.core.models_v2 import (
     CONVERT_MODES,
     RESTORATION_MODES,
@@ -1676,12 +1677,14 @@ def create_app(
         }
 
     @app.get("/api/v2/health")
-    async def health_v2() -> dict[str, Any]:
+    async def health_v2(
+        allow_diagnostic_cpu_fallback: bool | None = Query(default=None),
+    ) -> dict[str, Any]:
         # ``state`` means the HTTP/WebSocket service is up. It does not imply that
         # video processing workers or models are ready. ``processing_workers_ready``
         # is true only when the bound executor implements video modes and at least
         # one verified video model has its runtime on this machine.
-        return {
+        health = {
             "protocol_version": 2,
             "session_id": session_id,
             "state": "ready",
@@ -1690,6 +1693,15 @@ def create_app(
             "available_engine_count": await asyncio.to_thread(_available_engine_count),
             "core_version": __version__,
         }
+        # Keep the legacy health object stable for clients that compare its exact
+        # keys. Passing the GPU preference query opts into the additive preflight
+        # field and can explicitly enable diagnostic CPU reporting.
+        if allow_diagnostic_cpu_fallback is not None:
+            health["gpu_preflight"] = await asyncio.to_thread(
+                probe_gpu_preflight,
+                allow_diagnostic_cpu_fallback=allow_diagnostic_cpu_fallback,
+            )
+        return health
 
     @app.post("/api/v2/restore/image")
     async def restore_v2_image(
@@ -1730,17 +1742,26 @@ def create_app(
         return JSONResponse(content=jsonable_encoder(result))
 
     @app.get("/api/v2/capabilities")
-    async def capabilities_v2() -> dict[str, Any]:
+    async def capabilities_v2(
+        allow_diagnostic_cpu_fallback: bool | None = Query(default=None),
+    ) -> dict[str, Any]:
         """Return observed host/media-tool facts for the Studio workflow plan.
 
         These are tool-presence and advertised encoder observations only. They do
         not certify model inference or an end-to-end mux path.
         """
         observed = await capability_cache.get(credentials["huggingface"] is not None)
+        gpu_preflight = observed.get("gpu_preflight")
+        if allow_diagnostic_cpu_fallback is not None:
+            gpu_preflight = await asyncio.to_thread(
+                probe_gpu_preflight,
+                allow_diagnostic_cpu_fallback=allow_diagnostic_cpu_fallback,
+            )
         return {
             "protocol_version": 2,
             "host": observed["host"],
             "gpu_probe": observed["gpu_probe"],
+            "gpu_preflight": gpu_preflight,
             "gpus": observed["gpus"],
             "media_tools": observed["media_tools"],
             "pipeline": observed["pipeline"],
