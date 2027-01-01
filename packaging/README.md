@@ -4,9 +4,9 @@ Updated: 2026-12-29 (NIR-007 packaged-core bootstrap implementation)
 
 ## Packaging policy
 
-- **No CUDA via PyInstaller.** The Python core runs in an isolated Python 3.12 environment; optional GPU/AI stacks (`detect`, `video`, `upscale`, `cuda-windows`) are not bundled into the desktop app or PyInstaller archives.
-- **No model weights in assets.** Weights are never downloaded by packaging scripts or copied into staged outputs, ZIP archives, or Tauri bundles.
-- **Model downloads happen after install.** The first-run Model Setup experience lets the user choose supported pinned models and a source path after the managed core is connected. The Studio shows per-model and aggregate progress, active/selected counts, observed transfer rate, and ETA when enough transfer samples and byte totals are available; SHA-256 verification has its own status. Selected network downloads use the runtime Model Hub downloader and its size/SHA-256 verification; model weights remain outside the installer.
+- **The Tauri core payload stays source-only.** `stage_core_bundle.ps1` does not include CUDA, a Python runtime, or model weights in the desktop app's resource payload or portable core ZIP.
+- **The separate Windows bootstrapper has pinned baseline assets.** Its runtime and model catalogs support online installation and an explicitly staged offline bundle. The Tauri core source payload flow remains independent of those assets.
+- **The Studio model setup remains available.** After the managed core connects, users can select supported models. The Studio shows per-model and aggregate progress, active/selected counts, observed transfer rate, and ETA when enough transfer samples and byte totals are available; SHA-256 verification has its own status. The runtime Model Hub downloader verifies selected network downloads.
 - **No secrets or credentials in assets.** `.env*`, tokens, private keys, signing certificates, `.sqlite3` databases, caches, and media files are rejected by [`validate_windows_assets.ps1`](validate_windows_assets.ps1).
 - **Truthful build claims only.** Do not claim a Windows installer (`.msi` or NSIS setup `.exe`) exists unless `tauri build` actually produces it and it passes asset validation.
 
@@ -19,6 +19,36 @@ Updated: 2026-12-29 (NIR-007 packaged-core bootstrap implementation)
 - A `--no-bundle` binary build is **shell-only**. It stages files as part of its pre-build hook, but does not produce an installer/resource bundle and does not verify the packaged first-run path.
 
 ## Commands
+
+### Stage 4 Windows bootstrapper and standalone offline bundle
+
+The frameless .NET 8 bootstrapper is built from `bootstrapper/NirmalBootstrapper.csproj` and launched by `windows/nirmal.iss`. `bootstrapper/runtime-assets.json` and `bootstrapper/model-assets.json` are strict Windows x64 catalogs: every asset has an HTTPS source, fixed size, SHA-256 digest, safe target path, and license metadata when acceptance is required. The bootstrapper offers online resumable setup, an adjacent `payloads/` offline bundle, and patch reuse after verifying installed-file digests. The optional `bootstrapper-theme.json` supplies `surface` and `accent` hex tokens; defaults are `#090A0D` and `#22D3EE`.
+
+Build and publish prerequisites are checked separately from script/manifest validation. On hosts without `ISCC.exe` or a .NET SDK, the validator checks the Inno script, source manifests, project XML, icons, splash, and any available installer artwork, then reports compilation as pending. The Stage 4 policy is `VALIDATE_SCRIPTS_MANIFESTS_AND_FLAG`.
+
+```powershell
+# Publish the self-contained bootstrapper to the path consumed by nirmal.iss.
+dotnet publish packaging\bootstrapper\NirmalBootstrapper.csproj -c Release -o packaging\bootstrapper\publish
+
+# Compile with Inno Setup after the app executable and installer artwork are available.
+ISCC.exe packaging\windows\nirmal.iss
+
+# Validate the release scripts, bootstrapper source manifests, icons, splash, and optional artwork.
+powershell -ExecutionPolicy Bypass -File packaging\validate_windows_assets.ps1 -Mode release -StagingDirectory <release-dir> -ExpectedExtensions .exe,.msi
+
+# Confirm all offline source archives match the two catalogs without writing an output bundle.
+powershell -ExecutionPolicy Bypass -File packaging\stage_offline_bundle.ps1 -PayloadDirectory <payload-dir> -OutputDirectory packaging\out\nirmal-offline -DryRun
+
+# Stage a standalone bundle containing payloads/, both catalogs, and SHA256SUMS.
+powershell -ExecutionPolicy Bypass -File packaging\stage_offline_bundle.ps1 -PayloadDirectory <payload-dir> -OutputDirectory packaging\out\nirmal-offline
+
+# Validate an already staged offline bundle without changing it.
+powershell -ExecutionPolicy Bypass -File packaging\stage_offline_bundle.ps1 -PayloadDirectory <payload-dir> -OutputDirectory packaging\out\nirmal-offline -ValidateOnly
+```
+
+The input `<payload-dir>` must contain each catalogued archive under its exact `file_name`. The stager verifies the recorded size and SHA-256 before copying. It never downloads payloads, and it refuses to replace an existing output folder. Inno Setup's optional `offline` and `patch` tasks pass `--mode=offline` and `--mode=patch`; the default launch uses `--mode=auto`.
+
+`generate_update_manifest.ps1` keeps the Tauri updater's strict `update-manifest.json` shape. When `-BootstrapperMetadataPath`, `-RuntimeAssetsManifestPath`, and `-ModelAssetsManifestPath` are supplied together, it also writes a separate patch-reuse sidecar with pinned reuse metadata.
 
 ### 1. Audit Windows prerequisites
 
