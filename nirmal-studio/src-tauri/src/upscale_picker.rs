@@ -8,6 +8,15 @@ use rfd::FileDialog;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
+const VIDEO_FILE_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "wmv",
+];
+const STILL_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tiff"];
+const MEDIA_FILE_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "wmv", "png", "jpg", "jpeg", "webp",
+    "bmp", "tiff",
+];
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PickerResult {
     pub status: String,
@@ -52,7 +61,7 @@ pub struct SourcePathInspection {
     pub note: Option<String>,
 }
 
-/// Opens the native multi-select video file picker without blocking Tauri's UI thread.
+/// Opens the native multi-select video and still-image picker without blocking Tauri's UI thread.
 #[tauri::command]
 pub async fn pick_upscale_files(title: Option<String>) -> Result<PickerResult, String> {
     tauri::async_runtime::spawn_blocking(move || pick_files_blocking(title))
@@ -86,14 +95,11 @@ fn pick_files_blocking(title: Option<String>) -> Result<PickerResult, String> {
     #[cfg(windows)]
     {
         let dialog = FileDialog::new()
-            .add_filter(
-                "Video files",
-                &[
-                    "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "wmv",
-                ],
-            )
+            .add_filter("Video files", VIDEO_FILE_EXTENSIONS)
+            .add_filter("Still image files", STILL_IMAGE_EXTENSIONS)
+            .add_filter("All media files", MEDIA_FILE_EXTENSIONS)
             .add_filter("All files", &["*"])
-            .set_title(title.unwrap_or_else(|| "Choose videos to process".to_owned()));
+            .set_title(title.unwrap_or_else(|| "Choose media to process".to_owned()));
         map_file_picker_result(dialog.pick_files())
     }
     #[cfg(not(windows))]
@@ -300,7 +306,10 @@ fn is_reparse_point(path: &Path, metadata: &std::fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_uri_scheme, inspect_path, PickerResult};
+    use super::{
+        has_uri_scheme, inspect_path, PickerResult, MEDIA_FILE_EXTENSIONS, STILL_IMAGE_EXTENSIONS,
+        VIDEO_FILE_EXTENSIONS,
+    };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -388,6 +397,18 @@ mod tests {
         assert_eq!(json["status"], "selected");
         assert_eq!(json["paths"][0], r"C:\media\clip.mkv");
         assert!(json["message"].is_null());
+    }
+
+    #[test]
+    fn media_picker_filters_cover_video_and_still_image_formats() {
+        for extension in ["mp4", "mkv", "mov", "wmv"] {
+            assert!(VIDEO_FILE_EXTENSIONS.contains(&extension));
+            assert!(MEDIA_FILE_EXTENSIONS.contains(&extension));
+        }
+        for extension in ["png", "jpg", "jpeg", "webp", "bmp", "tiff"] {
+            assert!(STILL_IMAGE_EXTENSIONS.contains(&extension));
+            assert!(MEDIA_FILE_EXTENSIONS.contains(&extension));
+        }
     }
 
     #[cfg(windows)]

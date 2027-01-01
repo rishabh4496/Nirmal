@@ -1,3 +1,4 @@
+use crate::job_object::JobObject;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -89,6 +90,30 @@ pub struct CoreLogTailResponse {
     pub dropped_count: u64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupMilestone {
+    pub phase: String,
+    pub message: String,
+    pub service_ready: bool,
+    pub processing_workers_ready: Option<bool>,
+    pub active_gpu_rung: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+impl StartupMilestone {
+    fn initial() -> Self {
+        Self {
+            phase: "checking_rtx_driver".to_owned(),
+            message: "Checking the local NVIDIA driver and CUDA runtime.".to_owned(),
+            service_ready: false,
+            processing_workers_ready: None,
+            active_gpu_rung: None,
+            updated_at_ms: now_ts_ms(),
+        }
+    }
+}
+
 struct CoreLogBuffer {
     entries: VecDeque<CoreLogEntry>,
     capacity: usize,
@@ -106,7 +131,13 @@ impl CoreLogBuffer {
         }
     }
 
-    fn push(&mut self, stream: &str, level: &str, line: String, is_syntax_error: bool) -> CoreLogEntry {
+    fn push(
+        &mut self,
+        stream: &str,
+        level: &str,
+        line: String,
+        is_syntax_error: bool,
+    ) -> CoreLogEntry {
         let entry = CoreLogEntry {
             seq: self.next_seq,
             ts_ms: now_ts_ms(),
@@ -158,7 +189,12 @@ impl CoreLogBuffer {
         self.next_seq
     }
 
-    fn recent_stderr_summary(&self, since_seq: u64, max_lines: usize, max_chars: usize) -> Option<String> {
+    fn recent_stderr_summary(
+        &self,
+        since_seq: u64,
+        max_lines: usize,
+        max_chars: usize,
+    ) -> Option<String> {
         let stderr_entries: Vec<&CoreLogEntry> = self
             .entries
             .iter()
@@ -211,6 +247,7 @@ impl CoreLogBuffer {
 struct CoreLogSink {
     buffer: Arc<Mutex<CoreLogBuffer>>,
     app_handle: Option<tauri::AppHandle>,
+    startup_milestone: Arc<Mutex<StartupMilestone>>,
 }
 
 impl CoreLogSink {
@@ -218,10 +255,49 @@ impl CoreLogSink {
         Self {
             buffer: Arc::new(Mutex::new(CoreLogBuffer::new(CORE_LOG_CAPACITY))),
             app_handle,
+            startup_milestone: Arc::new(Mutex::new(StartupMilestone::initial())),
         }
     }
 
-    fn push_raw(&self, stream: &str, level: &str, line: &str, session_token: &str, is_syntax_error: bool) {
+    fn set_startup_milestone(
+        &self,
+        phase: &str,
+        message: &str,
+        service_ready: bool,
+        processing_workers_ready: Option<bool>,
+        active_gpu_rung: Option<String>,
+    ) {
+        let milestone = StartupMilestone {
+            phase: phase.to_owned(),
+            message: redact_log_text(message),
+            service_ready,
+            processing_workers_ready,
+            active_gpu_rung,
+            updated_at_ms: now_ts_ms(),
+        };
+        if let Ok(mut current) = self.startup_milestone.lock() {
+            *current = milestone.clone();
+        }
+        if let Some(app) = &self.app_handle {
+            let _ = app.emit("core-startup-milestone", &milestone);
+        }
+    }
+
+    fn startup_milestone(&self) -> StartupMilestone {
+        self.startup_milestone
+            .lock()
+            .map(|milestone| milestone.clone())
+            .unwrap_or_else(|_| StartupMilestone::initial())
+    }
+
+    fn push_raw(
+        &self,
+        stream: &str,
+        level: &str,
+        line: &str,
+        session_token: &str,
+        is_syntax_error: bool,
+    ) {
         let redacted = redact_secrets(line, session_token);
         let entry = {
             let Ok(mut buffer) = self.buffer.lock() else {
@@ -247,7 +323,11 @@ impl CoreLogSink {
 
     fn recent_stderr_summary(&self, since_seq: u64) -> Option<String> {
         let buffer = self.buffer.lock().ok()?;
-        buffer.recent_stderr_summary(since_seq, STARTUP_STDERR_TAIL_LINES, STARTUP_STDERR_TAIL_CHARS)
+        buffer.recent_stderr_summary(
+            since_seq,
+            STARTUP_STDERR_TAIL_LINES,
+            STARTUP_STDERR_TAIL_CHARS,
+        )
     }
 
     fn tail(&self, after_seq: Option<u64>, limit: Option<usize>) -> CoreLogTailResponse {
@@ -300,7 +380,8 @@ fn classify_log_line(stream: &str, line: &str, in_traceback: &mut bool) -> (&'st
         *in_traceback = true;
     } else if *in_traceback {
         let trimmed = line.trim_start();
-        if !trimmed.is_empty() && !line.starts_with([' ', '\t']) && !trimmed.starts_with("File \"") {
+        if !trimmed.is_empty() && !line.starts_with([' ', '\t']) && !trimmed.starts_with("File \"")
+        {
             *in_traceback = false;
         }
     }
@@ -479,7 +560,7 @@ struct CoreSession {
     port: u16,
     token: String,
     #[cfg(windows)]
-    job: WindowsJob,
+    job: Option<WindowsJob>,
 }
 
 impl Drop for CoreSession {
@@ -487,7 +568,7 @@ impl Drop for CoreSession {
         #[cfg(windows)]
         {
             // Closing the kill-on-close job first also terminates any descendants.
-            drop(std::mem::replace(&mut self.job, WindowsJob::invalid()));
+            drop(self.job.take());
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -588,11 +669,20 @@ impl CoreRuntime {
             if let Ok(mut inner) = self.inner.lock() {
                 inner.status_message = message.clone();
             }
+            self.logs
+                .set_startup_milestone("degraded_ready", &message, false, None, None);
             self.logs.push_system("error", &message, "");
         }
     }
 
     fn run_startup(&self) {
+        self.logs.set_startup_milestone(
+            "checking_rtx_driver",
+            "Checking the local NVIDIA driver and CUDA runtime.",
+            false,
+            None,
+            None,
+        );
         let (generation, config, warning) = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
@@ -728,6 +818,13 @@ impl CoreRuntime {
                         inner.active_weights_roots.clear();
                         inner.status_message = warning
                             .map_or(message.clone(), |warning| format!("{warning} {message}"));
+                        self.logs.set_startup_milestone(
+                            "degraded_ready",
+                            &inner.status_message,
+                            false,
+                            None,
+                            None,
+                        );
                     }
                 }
             }
@@ -736,7 +833,11 @@ impl CoreRuntime {
         drop(replaced);
     }
 
-    pub fn get_log_tail(&self, after_seq: Option<u64>, limit: Option<usize>) -> CoreLogTailResponse {
+    pub fn get_log_tail(
+        &self,
+        after_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> CoreLogTailResponse {
         self.logs.tail(after_seq, limit)
     }
 
@@ -748,7 +849,8 @@ impl CoreRuntime {
         let line = line.into();
         let mut in_traceback = false;
         let (level, is_syntax_error) = classify_log_line(stream, &line, &mut in_traceback);
-        self.logs.push_raw(stream, level, &line, "", is_syntax_error);
+        self.logs
+            .push_raw(stream, level, &line, "", is_syntax_error);
     }
 
     pub fn runtime_config_snapshot(&self) -> RuntimeConfigSnapshot {
@@ -878,6 +980,11 @@ impl CoreRuntime {
     pub fn runtime_present(&self) -> bool {
         self.runtime_present
     }
+
+    /// Returns the latest startup event for splash pages that subscribe after launch.
+    pub fn startup_milestone(&self) -> StartupMilestone {
+        self.logs.startup_milestone()
+    }
 }
 
 fn disconnected(message: &str) -> CoreConnection {
@@ -898,11 +1005,21 @@ fn start_session(
 ) -> Result<(CoreSession, RuntimeLocation), String> {
     validate_user_runtime_config(config)?;
     let runtime = runtime_location(resource_dir, app_data_dir, config, control)?;
+    log_sink.set_startup_milestone(
+        "loading_trt_cache",
+        "Loading the local core and checking its TensorRT cache path.",
+        false,
+        None,
+        None,
+    );
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let log_start_seq = log_sink.next_seq();
     log_sink.push_system(
         "info",
-        &format!("Starting Nirmal core runtime ({}).", runtime.python.display()),
+        &format!(
+            "Starting Nirmal core runtime ({}).",
+            runtime.python.display()
+        ),
         &token,
     );
 
@@ -914,6 +1031,10 @@ fn start_session(
     if managed_ffmpeg_bin_dir.join("ffmpeg.exe").is_file() {
         inject_managed_ffmpeg_env(&mut command, &managed_ffmpeg_bin_dir);
     }
+    prepend_runtime_dll_paths(
+        &mut command,
+        runtime_dll_path_candidates(&runtime, &managed_ffmpeg_bin_dir),
+    );
     if let Some(python_path) = &runtime.python_path {
         command.env("PYTHONPATH", python_path);
     }
@@ -1048,6 +1169,13 @@ fn start_session(
             ));
         }
     };
+    log_sink.set_startup_milestone(
+        "starting_instant_frame_worker",
+        "Core service is online; checking local processing worker readiness.",
+        false,
+        None,
+        None,
+    );
     if !health_check(ready.port, &token) {
         #[cfg(windows)]
         drop(job);
@@ -1063,6 +1191,26 @@ fn start_session(
             log_start_seq,
         ));
     }
+    let (processing_workers_ready, active_gpu_rung) = startup_health_details(ready.port, &token);
+    let phase = if processing_workers_ready == Some(false) {
+        "degraded_ready"
+    } else {
+        "ready"
+    };
+    let message = if processing_workers_ready == Some(false) {
+        "Core service is ready; processing workers still need setup or verified models."
+    } else if processing_workers_ready == Some(true) {
+        "Core service and processing workers are ready."
+    } else {
+        "Core service is ready; processing readiness is reported separately."
+    };
+    log_sink.set_startup_milestone(
+        phase,
+        message,
+        true,
+        processing_workers_ready,
+        active_gpu_rung,
+    );
 
     Ok((
         CoreSession {
@@ -1070,7 +1218,7 @@ fn start_session(
             port: ready.port,
             token,
             #[cfg(windows)]
-            job,
+            job: Some(job),
         },
         runtime,
     ))
@@ -1512,7 +1660,9 @@ fn remove_interpreter_caches(directory: &Path) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
-    let is_cache = directory.file_name().is_some_and(|name| name == "__pycache__");
+    let is_cache = directory
+        .file_name()
+        .is_some_and(|name| name == "__pycache__");
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(metadata) = fs::symlink_metadata(&path) else {
@@ -1716,7 +1866,10 @@ fn bootstrap_packaged_core(
     uv_command.arg("--version");
     configure_packaged_environment(&mut uv_command);
     let uv = run_command_with_timeout(&mut uv_command, SUBPROCESS_TIMEOUT).map_err(|error| {
-        format!("Nirmal Studio could not start {}: {error}", uv_path.display())
+        format!(
+            "Nirmal Studio could not start {}: {error}",
+            uv_path.display()
+        )
     })?;
     if uv.timed_out {
         return Err(
@@ -1997,6 +2150,42 @@ fn health_request(port: u16, token: &str) -> bool {
         return false;
     }
     response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200")
+}
+
+fn startup_health_details(port: u16, token: &str) -> (Option<bool>, Option<String>) {
+    let Some(value) = authenticated_json_get(
+        port,
+        token,
+        "/api/v2/health?allow_diagnostic_cpu_fallback=false",
+    ) else {
+        return (None, None);
+    };
+    let processing_workers_ready = value
+        .get("processing_workers_ready")
+        .and_then(Value::as_bool);
+    let active_gpu_rung = value
+        .get("gpu_preflight")
+        .and_then(|status| status.get("active_rung"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    (processing_workers_ready, active_gpu_rung)
+}
+
+fn authenticated_json_get(port: u16, token: &str, path: &str) -> Option<Value> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(HEALTH_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(HEALTH_TIMEOUT)).ok()?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    let (headers, body) = response.split_once("\r\n\r\n")?;
+    if !headers.starts_with("HTTP/1.1 200") && !headers.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+    serde_json::from_str(body).ok()
 }
 
 fn project_root() -> Result<PathBuf, String> {
@@ -2285,6 +2474,91 @@ fn standalone_ffmpeg_bin_dir() -> PathBuf {
         .join("bin")
 }
 
+fn runtime_dll_path_candidates(runtime: &RuntimeLocation, ffmpeg_bin_dir: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![ffmpeg_bin_dir.to_path_buf()];
+    if let Some(scripts_dir) = runtime.python.parent() {
+        candidates.push(scripts_dir.to_path_buf());
+        if let Some(venv_dir) = scripts_dir.parent() {
+            candidates.push(venv_dir.join("Library").join("bin"));
+            let site_packages = venv_dir.join("Lib").join("site-packages");
+            for relative in [
+                "torch/lib",
+                "nvidia/cuda_runtime/bin",
+                "nvidia/cublas/bin",
+                "nvidia/cudnn/bin",
+                "nvidia/cufft/bin",
+                "nvidia/curand/bin",
+                "nvidia/cusolver/bin",
+                "nvidia/cusparse/bin",
+                "nvidia/nvjitlink/bin",
+                "nvidia/nvtx/bin",
+                "tensorrt_libs",
+                "tensorrt",
+                "onnxruntime/capi",
+            ] {
+                candidates.push(site_packages.join(relative));
+            }
+            let nvidia_packages = site_packages.join("nvidia");
+            if let Ok(packages) = fs::read_dir(nvidia_packages) {
+                for package in packages.flatten() {
+                    candidates.push(package.path().join("bin"));
+                }
+            }
+        }
+    }
+
+    // Packaged runtime bins can live above the core working directory. Search a
+    // small, fixed number of ancestors without recursively scanning user files.
+    for root in runtime.working_dir.ancestors().take(4) {
+        candidates.push(root.join("runtime").join("bin"));
+        candidates.push(root.join("bin"));
+    }
+
+    for (name, value) in env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if key == "CUDA_PATH"
+            || key.starts_with("CUDA_PATH_V")
+            || key == "CUDNN_PATH"
+            || key == "TENSORRT_ROOT"
+            || key == "TENSORRT_PATH"
+        {
+            let root = PathBuf::from(value);
+            candidates.push(root.join("bin"));
+            candidates.push(root);
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .filter(|path| seen.insert(path.to_string_lossy().to_ascii_lowercase()))
+        .collect()
+}
+
+fn prepend_runtime_dll_paths(command: &mut Command, candidates: Vec<PathBuf>) {
+    let explicit_path = command
+        .get_envs()
+        .find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .and_then(|(_, value)| value.map(OsStr::to_os_string));
+    let inherited_path = explicit_path.or_else(|| env::var_os("PATH"));
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in candidates.into_iter().filter(|path| path.is_dir()).chain(
+        inherited_path
+            .iter()
+            .flat_map(|path| env::split_paths(path)),
+    ) {
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            entries.push(path);
+        }
+    }
+    if let Ok(path) = env::join_paths(entries) {
+        command.env("PATH", path);
+    }
+}
+
 pub fn inject_managed_ffmpeg_env(command: &mut Command, ffmpeg_bin_dir: &Path) {
     let ffmpeg = ffmpeg_bin_dir.join("ffmpeg.exe");
     let ffprobe = ffmpeg_bin_dir.join("ffprobe.exe");
@@ -2295,7 +2569,9 @@ pub fn inject_managed_ffmpeg_env(command: &mut Command, ffmpeg_bin_dir: &Path) {
     if let Ok(path) = env::join_paths(path_entries) {
         command.env("PATH", path);
     }
-    command.env("NIRMAL_FFMPEG", ffmpeg).env("NIRMAL_FFPROBE", ffprobe);
+    command
+        .env("NIRMAL_FFMPEG", ffmpeg)
+        .env("NIRMAL_FFPROBE", ffprobe);
 }
 
 fn sanitized_packaged_environment(
@@ -2321,93 +2597,14 @@ fn configure_hidden_process(command: &mut Command) {
 }
 
 #[cfg(windows)]
+pub(crate) type WindowsJob = JobObject;
+
+#[cfg(windows)]
 pub(crate) fn spawn_in_windows_job(
     command: &mut Command,
     creation_flags: u32,
 ) -> io::Result<(Child, WindowsJob)> {
-    use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
-
-    // Spawn suspended so no user-mode code (such as a venv python.exe launcher shim
-    // or script) can execute or spawn descendants before AssignProcessToJobObject runs.
-    command.creation_flags(creation_flags | CREATE_SUSPENDED);
-    let mut child = command.spawn()?;
-    let job = match WindowsJob::assign(&child) {
-        Ok(job) => job,
-        Err(()) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::other(
-                "could not attach subprocess to cleanup job",
-            ));
-        }
-    };
-    if let Err(error) = resume_suspended_process(child.id()) {
-        drop(job);
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
-    Ok((child, job))
-}
-
-#[cfg(windows)]
-fn resume_suspended_process(pid: u32) -> io::Result<()> {
-    use std::mem::{size_of, zeroed};
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-    };
-    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
-
-    // SAFETY: TH32CS_SNAPTHREAD ignores the process id and snapshots system threads.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-
-    // SAFETY: structure is zeroed and dwSize is set before Windows reads it.
-    let mut entry: THREADENTRY32 = unsafe { zeroed() };
-    entry.dwSize = size_of::<THREADENTRY32>() as u32;
-    let mut resumed = 0usize;
-    let mut first_error = None;
-
-    // SAFETY: snapshot is valid and entry.dwSize is initialized.
-    let mut ok = unsafe { Thread32First(snapshot, &mut entry) };
-    while ok != 0 {
-        if entry.th32OwnerProcessID == pid {
-            // SAFETY: opening the thread belonging to the suspended child we just spawned.
-            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-            if thread.is_null() {
-                first_error.get_or_insert_with(io::Error::last_os_error);
-            } else {
-                // SAFETY: thread is a valid handle opened with THREAD_SUSPEND_RESUME.
-                let prev_suspend_count = unsafe { ResumeThread(thread) };
-                // SAFETY: thread handle is owned by this scope and closed once.
-                unsafe { CloseHandle(thread) };
-                if prev_suspend_count == u32::MAX {
-                    first_error.get_or_insert_with(io::Error::last_os_error);
-                } else {
-                    resumed += 1;
-                }
-            }
-        }
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
-        // SAFETY: snapshot is valid and entry.dwSize is reset before each call.
-        ok = unsafe { Thread32Next(snapshot, &mut entry) };
-    }
-    // SAFETY: snapshot handle is owned by this scope and closed once.
-    unsafe { CloseHandle(snapshot) };
-
-    if resumed == 0 {
-        return Err(first_error.unwrap_or_else(|| {
-            io::Error::other("could not find primary thread of suspended subprocess")
-        }));
-    }
-    if let Some(error) = first_error {
-        return Err(error);
-    }
-    Ok(())
+    JobObject::spawn(command, creation_flags)
 }
 
 fn parse_python_version(output: &str) -> Option<(u32, u32, u32)> {
@@ -2431,87 +2628,18 @@ fn allowed_origins() -> &'static str {
     }
 }
 
-#[cfg(windows)]
-pub(crate) struct WindowsJob(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-unsafe impl Send for WindowsJob {}
-
-#[cfg(windows)]
-impl WindowsJob {
-    fn invalid() -> Self {
-        Self(std::ptr::null_mut())
-    }
-
-    fn assign(child: &Child) -> Result<Self, ()> {
-        use std::mem::{size_of, zeroed};
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, JobObjectExtendedLimitInformation, SetInformationJobObject,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-
-        // SAFETY: null security/name create a private unnamed job owned by this process.
-        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if handle.is_null() {
-            return Err(());
-        }
-        // SAFETY: the structure is initialized before the Windows API reads it.
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: a valid structure pointer and its exact byte size are supplied.
-        let configured = unsafe {
-            SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if configured == 0 {
-            // SAFETY: handle was created above and is not used after this close.
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-            return Err(());
-        }
-        let process = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
-        // SAFETY: Child owns a valid process handle while it remains alive.
-        let assigned = unsafe { AssignProcessToJobObject(handle, process) };
-        if assigned == 0 {
-            // SAFETY: handle was created above and is not used after this close.
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
-            return Err(());
-        }
-        Ok(Self(handle))
-    }
-}
-
-#[cfg(windows)]
-impl Drop for WindowsJob {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: this instance owns the job handle; explicitly terminate all
-            // assigned processes before closing the kill-on-close handle once.
-            unsafe {
-                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-            }
-            self.0 = std::ptr::null_mut();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         classify_log_line, configure_packaged_environment, health_request,
         is_packaged_environment_denied, is_supported_python_version, load_runtime_config_file,
-        packaged_core_payload_hash, packaged_core_payload_hash_for, parse_ready, project_root,
-        read_lossy_line, redact_log_text, redact_secrets, remove_runtime_config_file, resolve_core_directory,
-        run_command_with_timeout, sanitized_packaged_environment, sha256_file,
-        validate_user_runtime_config, verify_packaged_payload, write_runtime_config_file,
-        CoreLogBuffer, CoreRuntime, UserRuntimeConfig, PACKAGED_ENV_DENYLIST,
-        PACKAGED_ENV_PREFIX_DENYLIST, WINDOWS_CREATE_NO_WINDOW,
+        packaged_core_payload_hash, packaged_core_payload_hash_for, parse_ready,
+        prepend_runtime_dll_paths, project_root, read_lossy_line, redact_log_text, redact_secrets,
+        remove_runtime_config_file, resolve_core_directory, run_command_with_timeout,
+        sanitized_packaged_environment, sha256_file, validate_user_runtime_config,
+        verify_packaged_payload, write_runtime_config_file, CoreLogBuffer, CoreLogSink,
+        CoreRuntime, UserRuntimeConfig, PACKAGED_ENV_DENYLIST, PACKAGED_ENV_PREFIX_DENYLIST,
+        WINDOWS_CREATE_NO_WINDOW,
     };
     #[cfg(windows)]
     use super::{copy_staged_core_to_build, packaged_uv_command, remove_interpreter_caches};
@@ -2636,7 +2764,10 @@ mod tests {
 
         verify_packaged_payload(&stage.0, &lock_hash, &payload_hash)
             .expect("interpreter caches must not block startup");
-        assert!(!cache.exists(), "unverified bytecode must never be left to load");
+        assert!(
+            !cache.exists(),
+            "unverified bytecode must never be left to load"
+        );
     }
 
     #[cfg(windows)]
@@ -2667,7 +2798,10 @@ mod tests {
         fs::write(cache.join("notes.txt"), b"keep").expect("write user file");
         remove_interpreter_caches(&stage.0.join("plain"));
         assert!(!cache.join("a.cpython-312.pyc").exists());
-        assert!(cache.join("notes.txt").exists(), "only bytecode may be deleted");
+        assert!(
+            cache.join("notes.txt").exists(),
+            "only bytecode may be deleted"
+        );
         let _ = fs::remove_dir(&junction);
     }
 
@@ -3005,11 +3139,60 @@ mod tests {
     #[test]
     fn packaged_uv_bootstrap_uses_job_managed_timeout_cleanup() {
         let source = include_str!("core_runtime.rs");
+        let job_source = include_str!("job_object.rs");
         assert!(source.contains(
             "run_command_with_timeout_cancellable(command, BOOTSTRAP_TIMEOUT, Some(cancel))"
         ));
         assert!(source.contains("spawn_in_windows_job(command, WINDOWS_CREATE_NO_WINDOW)"));
-        assert!(source.contains("TerminateJobObject(self.0, 1)"));
+        assert!(job_source.contains("CREATE_SUSPENDED"));
+        assert!(job_source.contains("AssignProcessToJobObject"));
+        assert!(job_source.contains("TerminateJobObject(self.0, 1)"));
+    }
+
+    #[test]
+    fn startup_milestone_keeps_service_and_worker_readiness_separate() {
+        let logs = CoreLogSink::new(None);
+        logs.set_startup_milestone(
+            "degraded_ready",
+            "Core service is ready; processing workers need setup.",
+            true,
+            Some(false),
+            Some("RUNG_3_PYTORCH_CUDA_FP16".to_owned()),
+        );
+        let milestone = logs.startup_milestone();
+        assert_eq!(milestone.phase, "degraded_ready");
+        assert!(milestone.service_ready);
+        assert_eq!(milestone.processing_workers_ready, Some(false));
+        assert_eq!(
+            milestone.active_gpu_rung.as_deref(),
+            Some("RUNG_3_PYTORCH_CUDA_FP16")
+        );
+    }
+
+    #[test]
+    fn runtime_dll_paths_are_prepended_and_existing_path_is_preserved() {
+        let stage = TestStage::new();
+        let ffmpeg = stage.0.join("ffmpeg-bin");
+        let cuda = stage.0.join("cuda-bin");
+        let existing = stage.0.join("existing-bin");
+        for directory in [&ffmpeg, &cuda, &existing] {
+            fs::create_dir_all(directory).expect("create PATH fixture directory");
+        }
+        let mut command = Command::new("python.exe");
+        command.env("PATH", &existing);
+
+        prepend_runtime_dll_paths(
+            &mut command,
+            vec![ffmpeg.clone(), cuda.clone(), ffmpeg.clone()],
+        );
+
+        let path = command
+            .get_envs()
+            .find(|(name, _)| name.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, value)| value)
+            .expect("PATH should be set");
+        let entries: Vec<_> = std::env::split_paths(path).collect();
+        assert_eq!(entries, vec![ffmpeg, cuda, existing]);
     }
 
     #[test]
@@ -3063,8 +3246,13 @@ mod tests {
         use crate::bootstrap::{BootstrapManager, BootstrapPaths};
         let root = PathBuf::from(std::env::var_os("NIRMAL_TEST_ROOT").expect("test root"));
         assert!(root.is_absolute());
-        assert!(root.join("nirmal-core-runtime/stage-manifest.json").is_file());
-        assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), root.join("local"));
+        assert!(root
+            .join("nirmal-core-runtime/stage-manifest.json")
+            .is_file());
+        assert_eq!(
+            std::env::var_os("LOCALAPPDATA").unwrap(),
+            root.join("local")
+        );
         let paths = BootstrapPaths::default();
         assert!(!paths.tools_dir.exists());
         for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap()) {
@@ -3077,10 +3265,17 @@ mod tests {
         let connection = runtime.connection();
         assert!(connection.connected, "{}", connection.status_message);
         assert!(paths.uv_executable.is_file());
-        let python = runtime.runtime_config_snapshot().active_python_executable.unwrap();
+        let python = runtime
+            .runtime_config_snapshot()
+            .active_python_executable
+            .unwrap();
         let venv = PathBuf::from(python);
-        let config = fs::read_to_string(venv.ancestors().nth(2).unwrap().join("pyvenv.cfg")).unwrap();
-        assert!(config.contains("uv-python"), "unexpected interpreter: {config}");
+        let config =
+            fs::read_to_string(venv.ancestors().nth(2).unwrap().join("pyvenv.cfg")).unwrap();
+        assert!(
+            config.contains("uv-python"),
+            "unexpected interpreter: {config}"
+        );
         let installer = BootstrapManager::with_paths(
             paths.with_runtime_config_file(app_data.join("runtime_config.json")),
         );
@@ -3097,7 +3292,11 @@ mod tests {
             assert!(runtime.connection().connected);
             eprintln!("{component}: {:?}", runtime.runtime_config_snapshot());
         }
-        assert!(installer.status().components.iter().all(|item| item.installed));
+        assert!(installer
+            .status()
+            .components
+            .iter()
+            .all(|item| item.installed));
     }
 
     #[test]
@@ -3332,7 +3531,10 @@ mod tests {
 
         // Bearer token (case-insensitive)
         assert_eq!(
-            redact_secrets("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc-123_def", session_token),
+            redact_secrets(
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc-123_def",
+                session_token
+            ),
             "Authorization: Bearer [REDACTED]"
         );
         assert_eq!(
@@ -3367,7 +3569,10 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(redacted_ready.strip_prefix("NIRMAL_READY ").unwrap())
                 .expect("redacted NIRMAL_READY remains valid JSON");
-        assert_eq!(parsed.get("token").and_then(|v| v.as_str()), Some("[REDACTED]"));
+        assert_eq!(
+            parsed.get("token").and_then(|v| v.as_str()),
+            Some("[REDACTED]")
+        );
         assert_eq!(parsed.get("port").and_then(|v| v.as_u64()), Some(1234));
 
         // Malformed NIRMAL_READY still redacts "token": "..."
@@ -3381,7 +3586,10 @@ mod tests {
     fn redacts_bootstrap_progress_lines_before_ui_emission() {
         let line = "Downloading with Bearer eyJhbGciOiJIUzI1NiJ9 and token hf_AbCdEf1234567890";
         let redacted = redact_log_text(line);
-        assert_eq!(redacted, "Downloading with Bearer [REDACTED] and token [REDACTED]");
+        assert_eq!(
+            redacted,
+            "Downloading with Bearer [REDACTED] and token [REDACTED]"
+        );
         assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
         assert!(!redacted.contains("hf_AbCdEf1234567890"));
     }
@@ -3391,13 +3599,21 @@ mod tests {
         let mut in_traceback = false;
 
         assert_eq!(
-            classify_log_line("stderr", "Traceback (most recent call last):", &mut in_traceback),
+            classify_log_line(
+                "stderr",
+                "Traceback (most recent call last):",
+                &mut in_traceback
+            ),
             ("error", false)
         );
         assert!(in_traceback);
 
         assert_eq!(
-            classify_log_line("stderr", "  File \"server.py\", line 42, in <module>", &mut in_traceback),
+            classify_log_line(
+                "stderr",
+                "  File \"server.py\", line 42, in <module>",
+                &mut in_traceback
+            ),
             ("error", false)
         );
         assert!(in_traceback);
@@ -3421,19 +3637,35 @@ mod tests {
         );
 
         assert_eq!(
-            classify_log_line("stderr", "IndentationError: unexpected indent", &mut in_traceback),
+            classify_log_line(
+                "stderr",
+                "IndentationError: unexpected indent",
+                &mut in_traceback
+            ),
             ("error", true)
         );
         assert_eq!(
-            classify_log_line("stderr", "TabError: inconsistent use of tabs and spaces", &mut in_traceback),
+            classify_log_line(
+                "stderr",
+                "TabError: inconsistent use of tabs and spaces",
+                &mut in_traceback
+            ),
             ("error", true)
         );
         assert_eq!(
-            classify_log_line("stderr", "ModuleNotFoundError: No module named 'foo'", &mut in_traceback),
+            classify_log_line(
+                "stderr",
+                "ModuleNotFoundError: No module named 'foo'",
+                &mut in_traceback
+            ),
             ("error", false)
         );
         assert_eq!(
-            classify_log_line("stderr", "ImportError: cannot import name 'bar'", &mut in_traceback),
+            classify_log_line(
+                "stderr",
+                "ImportError: cannot import name 'bar'",
+                &mut in_traceback
+            ),
             ("error", false)
         );
         assert_eq!(
