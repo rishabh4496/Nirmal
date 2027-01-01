@@ -3,8 +3,9 @@
   "spec_path": "docs/MASTER_REVAMP_SPEC.md",
   "gate_thresholds_path": "docs/GATE_THRESHOLDS.json",
   "started_at": "2027-01-02T02:06:36+05:30",
-  "updated_at": "2027-01-02T02:13:00+05:30",
+  "updated_at": "2027-01-02T02:31:00+05:30",
   "base_commit": "893735f",
+  "stage0_lock_commit": "0dc1aef",
   "current_stage": "STAGE_1",
   "host_environment": {
     "os": "Windows",
@@ -12,7 +13,9 @@
     "vram_mib": 12282,
     "driver_version": "621.47",
     "python_launcher_versions": ["3.15", "3.14", "3.12", "3.10"],
-    "python_312_path": "C:\\Users\\rishr\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+    "venv_python_path": "F:\\Nirmal\\.venv\\Scripts\\python.exe",
+    "venv_cuda_verified": "torch 2.14.0+cu130 (cuda=True, RTX 4070), PyNvVideoCodec 3.0.0, av 19.1.0, spandrel 0.4.2, scipy 1.18.1, pytest 9.2.0",
+    "studio_node_modules_ready": true,
     "uv_version": "0.14.0",
     "node_version": "v26.15.1",
     "npm_version": "11.21.3",
@@ -55,14 +58,14 @@
       "driverKind": "codex",
       "displayName": "crishabh491",
       "assigned_model": { "model": "gpt-6-luna", "options": { "reasoningEffort": "xhigh" } },
-      "status": "active_stage1"
+      "status": "verified_live_active_stage1"
     },
     "codex_acct_2": {
       "providerInstanceId": "codex",
       "driverKind": "codex",
       "displayName": "rish.royal",
       "assigned_model": { "model": "gpt-6-luna", "options": { "reasoningEffort": "xhigh" } },
-      "status": "active_stage1"
+      "status": "verified_live_active_stage1"
     },
     "ag_acct_1": {
       "providerInstanceId": "antigravity_crishabh",
@@ -83,7 +86,7 @@
         { "model": "gemini-helium", "options": { "thought_level": "high" } },
         { "model": "gemini-4-hydrogen", "options": { "thought_level": "high" } }
       ],
-      "status": "active_stage1"
+      "status": "verified_live"
     }
   },
   "hard_exclusions": {
@@ -109,6 +112,7 @@
   "stages": {
     "STAGE_0": {
       "status": "completed",
+      "commit": "0dc1aef",
       "tasks": {
         "S0-SYNC-CONTRACTS": { "agent": "ORCHESTRATOR", "status": "completed", "audit_fixes": ["D1", "D2", "D3", "D4", "D6"] },
         "S0-PROBE": { "agent": "SA-00-PROBE", "status": "completed" }
@@ -117,10 +121,40 @@
     "STAGE_1": {
       "status": "in_progress",
       "tasks": {
-        "s1-gpu-ladder": { "agent": "SA-05-CODEX1A", "branch": "revamp/s1-gpu-ladder", "status": "in_progress" },
-        "s1-media-splice": { "agent": "SA-06-CODEX1B", "branch": "revamp/s1-media-splice", "status": "in_progress" },
-        "s1-pipeline-truth": { "agent": "SA-07-CODEX2A", "branch": "revamp/s1-pipeline-truth", "status": "in_progress" },
-        "s1-scanner-roi": { "agent": "SA-11-AG2A", "branch": "revamp/s1-scanner-roi", "status": "in_progress" }
+        "s1-gpu-ladder": {
+          "agent": "SA-05-CODEX1A",
+          "providerInstanceId": "codex_2",
+          "model": "gpt-6-luna (xhigh)",
+          "branch": "t3/sa-05-codex1a-stage-1-gpu-ladder-and-trt",
+          "worktree": "F:/T3-worktrees/Nirmal/t3-2294f467-a365bd5bf0f9ac6a",
+          "status": "in_progress"
+        },
+        "s1-media-splice": {
+          "agent": "SA-06-CODEX1B",
+          "providerInstanceId": "codex_2",
+          "model": "gpt-6-luna (xhigh)",
+          "branch": "t3/sa-06-codex1b-stage-1-gpu-video-shm-ipc",
+          "worktree": "F:/T3-worktrees/Nirmal/t3-733f1e39-0b8ba7ff4e48abf1",
+          "status": "in_progress"
+        },
+        "s1-pipeline-truth": {
+          "agent": "SA-07-CODEX2A",
+          "providerInstanceId": "codex",
+          "model": "gpt-6-luna (xhigh)",
+          "branch": "t3/sa-07-codex2a-stage-1-restoration",
+          "worktree": "F:/T3-worktrees/Nirmal/t3-b00559ae-52bc7c5a664e833f",
+          "status": "in_progress"
+        },
+        "s1-scanner-roi": {
+          "agent": "SA-11-AG2A",
+          "providerInstanceId": "antigravity_antigravity_premlata",
+          "model": "gemini-helium (high)",
+          "branch": "t3/sa-11-ag2a-stage-1-scanner-calibration",
+          "worktree": "F:/T3-worktrees/Nirmal/t3-20d66121-cfb85b6d178d4d04",
+          "merged_commit": "bcdd22c",
+          "verification": "29/29 scanner+coverage+ROI CUDA tests passed; 14/14 CUDA gpu_kernels parity tests passed",
+          "status": "completed"
+        }
       }
     },
     "STAGE_2": {
