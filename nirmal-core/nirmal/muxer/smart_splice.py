@@ -95,6 +95,8 @@ class _Inspection:
     metadata: dict[str, str]
     stream_metadata: dict[str, str]
     color: tuple[int | None, int | None, int | None, int | None, tuple[int, int] | None]
+    profile: str | None = None
+    level: int | None = None
 
 
 _H264_STRIPPED = {6, 7, 8, 9, 12}
@@ -505,11 +507,18 @@ def _scan_video_gops(
         rate = Fraction(rate_obj) if rate_obj is not None else None
         metadata = {str(k): str(v) for k, v in dict(container.metadata or {}).items()}
         stream_metadata = {str(k): str(v) for k, v in dict(stream.metadata or {}).items()}
+        profile_value = getattr(ctx, "profile", None)
+        profile = str(profile_value) if profile_value else None
+        level_value = getattr(ctx, "level", None)
+        try:
+            level = int(level_value) if level_value is not None and int(level_value) > 0 else None
+        except (TypeError, ValueError, OverflowError):
+            level = None
         return _Inspection(
             str(path), tuple(spans), tuple(reasons), tuple(packets), pts_to_display, display_pts, stream_tb,
             codec_name, container_name, stream.index, extradata, nal_length_size,
             bool(packet_annexb), int(ctx.width or 0), int(ctx.height or 0),
-            getattr(ctx.format, "name", None), rate, metadata, stream_metadata, color,
+            getattr(ctx.format, "name", None), rate, metadata, stream_metadata, color, profile, level,
         )
 
 
@@ -766,6 +775,11 @@ def _encode_dirty_gop(
             encoder.profile = profile
     except (AttributeError, TypeError, ValueError):
         pass
+    if inspection.level is not None:
+        try:
+            encoder.level = inspection.level
+        except (AttributeError, TypeError, ValueError):
+            encoder.options["level"] = f"{inspection.level / 10:g}"
     for attr, value in zip(("color_primaries", "color_trc", "colorspace", "color_range"), inspection.color[:4]):
         if value is not None:
             try:
@@ -857,6 +871,17 @@ def _stream_color_signature(stream: Any) -> tuple[int | None, int | None, int | 
     )
 
 
+def _packet_time_signature(packet: Any) -> tuple[Fraction | None, Fraction | None, Fraction | None]:
+    raw_time_base = packet.time_base or packet.stream.time_base
+    time_base = Fraction(raw_time_base) if raw_time_base is not None else None
+    if time_base is None:
+        return None, None, None
+    pts = int(packet.pts) * time_base if packet.pts is not None else None
+    dts = int(packet.dts) * time_base if packet.dts is not None else None
+    duration = int(packet.duration) * time_base if packet.duration is not None else None
+    return pts, dts, duration
+
+
 def _verify_spliced_output(
     source_path: Path,
     output_path: Path,
@@ -892,11 +917,16 @@ def _verify_spliced_output(
     output_packet_by_time: dict[Fraction, bytes] = {}
     output_audio: list[list[bytes]] = []
     output_subtitle: list[list[bytes]] = []
+    output_audio_timing: list[list[tuple[Fraction | None, Fraction | None, Fraction | None]]] = []
+    output_subtitle_timing: list[list[tuple[Fraction | None, Fraction | None, Fraction | None]]] = []
     out_metadata: dict[str, str] = {}
     out_stream_metadata: dict[str, str] = {}
     out_color: tuple[int | None, int | None, int | None, int | None, tuple[int, int] | None] | None = None
     out_time_base: Fraction | None = None
     out_dimensions: tuple[int, int] | None = None
+    out_pix_fmt: str | None = None
+    out_profile: str | None = None
+    out_level: int | None = None
     out_nal_length_size = inspection.nal_length_size
     with av.open(str(output_path), mode="r") as container:
         out_metadata = {str(k): str(v) for k, v in dict(container.metadata or {}).items()}
@@ -907,6 +937,14 @@ def _verify_spliced_output(
         out_color = _stream_color_signature(out_video)
         out_time_base = Fraction(out_video.time_base) if out_video.time_base is not None else None
         out_dimensions = (int(out_video.codec_context.width or 0), int(out_video.codec_context.height or 0))
+        out_pix_fmt = getattr(out_video.codec_context.format, "name", None)
+        out_profile_value = getattr(out_video.codec_context, "profile", None)
+        out_profile = str(out_profile_value) if out_profile_value else None
+        out_level_value = getattr(out_video.codec_context, "level", None)
+        try:
+            out_level = int(out_level_value) if out_level_value is not None and int(out_level_value) > 0 else None
+        except (TypeError, ValueError, OverflowError):
+            out_level = None
         out_stream_metadata = {str(k): str(v) for k, v in dict(out_video.metadata or {}).items()}
         output_family = _codec_family(str(out_video.codec_context.name or inspection.codec_name)) or "h264"
         out_nal_length_size = _nal_config(bytes(out_video.codec_context.extradata or b""), output_family)[0]
@@ -914,6 +952,8 @@ def _verify_spliced_output(
         subtitle_streams = list(container.streams.subtitles) if preserve_subtitles else []
         output_audio = [[] for _ in audio_streams]
         output_subtitle = [[] for _ in subtitle_streams]
+        output_audio_timing = [[] for _ in audio_streams]
+        output_subtitle_timing = [[] for _ in subtitle_streams]
         audio_ord = {stream.index: index for index, stream in enumerate(audio_streams)}
         subtitle_ord = {stream.index: index for index, stream in enumerate(subtitle_streams)}
         for packet in container.demux():
@@ -923,12 +963,18 @@ def _verify_spliced_output(
                 packet_tb = Fraction(packet.time_base or out_video.time_base)
                 output_packet_by_time[int(packet.pts) * packet_tb] = bytes(packet)
             elif packet.stream.index in audio_ord:
-                output_audio[audio_ord[packet.stream.index]].append(bytes(packet))
+                ordinal = audio_ord[packet.stream.index]
+                output_audio[ordinal].append(bytes(packet))
+                output_audio_timing[ordinal].append(_packet_time_signature(packet))
             elif packet.stream.index in subtitle_ord:
-                output_subtitle[subtitle_ord[packet.stream.index]].append(bytes(packet))
+                ordinal = subtitle_ord[packet.stream.index]
+                output_subtitle[ordinal].append(bytes(packet))
+                output_subtitle_timing[ordinal].append(_packet_time_signature(packet))
 
     source_audio: list[list[bytes]] = []
     source_subtitle: list[list[bytes]] = []
+    source_audio_timing: list[list[tuple[Fraction | None, Fraction | None, Fraction | None]]] = []
+    source_subtitle_timing: list[list[tuple[Fraction | None, Fraction | None, Fraction | None]]] = []
     source_color: tuple[int | None, int | None, int | None, int | None, tuple[int, int] | None] | None = None
     with av.open(str(source_path), mode="r") as container:
         source_video = next(stream for stream in container.streams.video if stream.index == inspection.video_stream_index)
@@ -937,6 +983,8 @@ def _verify_spliced_output(
         source_sub_streams = list(container.streams.subtitles) if preserve_subtitles else []
         source_audio = [[] for _ in source_audio_streams]
         source_subtitle = [[] for _ in source_sub_streams]
+        source_audio_timing = [[] for _ in source_audio_streams]
+        source_subtitle_timing = [[] for _ in source_sub_streams]
         audio_ord = {stream.index: index for index, stream in enumerate(source_audio_streams)}
         subtitle_ord = {stream.index: index for index, stream in enumerate(source_sub_streams)}
         for packet in container.demux():
@@ -945,9 +993,13 @@ def _verify_spliced_output(
             if packet.stream.index == source_video.index and packet.pts is not None:
                 continue
             elif packet.stream.index in audio_ord:
-                source_audio[audio_ord[packet.stream.index]].append(bytes(packet))
+                ordinal = audio_ord[packet.stream.index]
+                source_audio[ordinal].append(bytes(packet))
+                source_audio_timing[ordinal].append(_packet_time_signature(packet))
             elif packet.stream.index in subtitle_ord:
-                source_subtitle[subtitle_ord[packet.stream.index]].append(bytes(packet))
+                ordinal = subtitle_ord[packet.stream.index]
+                source_subtitle[ordinal].append(bytes(packet))
+                source_subtitle_timing[ordinal].append(_packet_time_signature(packet))
 
     raw_matches = 0
     normalized_matches = 0
@@ -980,8 +1032,12 @@ def _verify_spliced_output(
         problems.append("clean_packet_normalized_hash_mismatch")
     if preserve_audio and source_audio != output_audio:
         problems.append("audio_packet_hash_mismatch")
+    if preserve_audio and source_audio_timing != output_audio_timing:
+        problems.append("audio_timeline_mismatch")
     if preserve_subtitles and source_subtitle != output_subtitle:
         problems.append("subtitle_packet_hash_mismatch")
+    if preserve_subtitles and source_subtitle_timing != output_subtitle_timing:
+        problems.append("subtitle_timeline_mismatch")
     if preserve_metadata:
         expected_meta = {k.casefold(): v for k, v in inspection.metadata.items() if k.casefold() != "encoder"}
         actual_meta = {k.casefold(): v for k, v in out_metadata.items() if k.casefold() != "encoder"}
@@ -993,6 +1049,14 @@ def _verify_spliced_output(
         problems.append("time_base_mismatch")
     if out_dimensions != (inspection.width, inspection.height):
         problems.append("video_dimensions_mismatch")
+    if inspection.pix_fmt is not None and out_pix_fmt != inspection.pix_fmt:
+        problems.append("pix_fmt_mismatch")
+    if inspection.profile is not None and (out_profile or "").casefold() != inspection.profile.casefold():
+        problems.append("profile_mismatch")
+    if inspection.level is not None and out_level != inspection.level:
+        problems.append("level_mismatch")
+    if out_color is not None and out_color[4] != inspection.color[4]:
+        problems.append("sample_aspect_ratio_mismatch")
     if preserve_metadata:
         expected_stream_meta = {k.casefold(): v for k, v in inspection.stream_metadata.items() if k.casefold() != "encoder"}
         actual_stream_meta = {k.casefold(): v for k, v in out_stream_metadata.items() if k.casefold() != "encoder"}

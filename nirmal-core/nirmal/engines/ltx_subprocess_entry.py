@@ -12,10 +12,12 @@ import gc
 import hashlib
 import json
 import multiprocessing
+import multiprocessing.shared_memory
 import os
 import platform
 import sys
 import time
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -176,6 +178,67 @@ def _read_tensor_bytes(work_dir: Path, desc: dict[str, Any], max_tensor_bytes: i
     if hashlib.sha256(raw).hexdigest() != desc["sha256"]:
         raise _WorkerFailure("invalid_request", f"Tensor file {desc['file']} sha256 mismatch")
     return raw
+
+
+def _read_shared_tensor_bytes(shared_desc: Any, tensor_desc: dict[str, Any], max_tensor_bytes: int) -> bytes:
+    """Copy one validated host frame slot and close this worker's SHM handle."""
+    if not isinstance(shared_desc, dict):
+        raise _WorkerFailure("invalid_request", "shared frame descriptor must be an object")
+    name = shared_desc.get("name")
+    slot_index = shared_desc.get("slot_index")
+    shape = shared_desc.get("shape")
+    dtype = shared_desc.get("dtype")
+    generation = shared_desc.get("generation")
+    byte_length = shared_desc.get("byte_length")
+    slot_count = shared_desc.get("slot_count")
+    slot_capacity = shared_desc.get("slot_capacity")
+    if (
+        not _is_safe_filename(name)
+        or not isinstance(shape, list)
+        or tuple(shape) != tuple(tensor_desc["shape"])
+        or dtype != tensor_desc["dtype"]
+        or isinstance(slot_index, bool)
+        or not isinstance(slot_index, int)
+        or isinstance(generation, bool)
+        or not isinstance(generation, int)
+        or generation <= 0
+        or generation % 2
+        or isinstance(slot_count, bool)
+        or not isinstance(slot_count, int)
+        or slot_count < 2
+        or not 0 <= slot_index < slot_count
+        or isinstance(slot_capacity, bool)
+        or not isinstance(slot_capacity, int)
+        or slot_capacity <= 0
+        or isinstance(byte_length, bool)
+        or not isinstance(byte_length, int)
+        or byte_length != tensor_desc["byte_length"]
+        or byte_length > slot_capacity
+        or byte_length > max_tensor_bytes
+    ):
+        raise _WorkerFailure("invalid_request", "shared frame descriptor fields are invalid or mismatched")
+    stride = 8 + slot_capacity
+    try:
+        memory = multiprocessing.shared_memory.SharedMemory(name=name, create=False)
+    except (FileNotFoundError, OSError) as exc:
+        raise _WorkerFailure("invalid_request", f"shared frame ring is unavailable: {exc}") from exc
+    try:
+        if memory.size < stride * slot_count:
+            raise _WorkerFailure("invalid_request", "shared frame ring is smaller than its descriptor")
+        offset = slot_index * stride
+        before = struct.unpack_from("<Q", memory.buf, offset)[0]
+        if before != generation or before % 2:
+            raise _WorkerFailure("invalid_request", "shared frame slot generation is stale or being written")
+        start = offset + 8
+        raw = bytes(memory.buf[start:start + byte_length])
+        after = struct.unpack_from("<Q", memory.buf, offset)[0]
+        if before != after:
+            raise _WorkerFailure("invalid_request", "shared frame slot changed during read")
+        if hashlib.sha256(raw).hexdigest() != tensor_desc["sha256"]:
+            raise _WorkerFailure("invalid_request", "shared frame slot sha256 mismatch")
+        return raw
+    finally:
+        memory.close()
 
 
 def _resolve_weights_dir(weights_root: Path, version: str) -> Path:
@@ -625,10 +688,20 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
         )
 
         # Read input tensors and verify hashes before loading heavyweight runtime.
-        crops_bytes = _read_tensor_bytes(work_dir, crops_desc, max_tensor_bytes)
-        lead_bytes = (
-            _read_tensor_bytes(work_dir, lead_desc, max_tensor_bytes) if lead_desc is not None else None
+        crops_shared = req.get("crops_shared")
+        crops_bytes = (
+            _read_shared_tensor_bytes(crops_shared, crops_desc, max_tensor_bytes)
+            if crops_shared is not None
+            else _read_tensor_bytes(work_dir, crops_desc, max_tensor_bytes)
         )
+        lead_shared = req.get("lead_shared")
+        lead_bytes = None
+        if lead_desc is not None:
+            lead_bytes = (
+                _read_shared_tensor_bytes(lead_shared, lead_desc, max_tensor_bytes)
+                if lead_shared is not None
+                else _read_tensor_bytes(work_dir, lead_desc, max_tensor_bytes)
+            )
 
         # Resolve the worker runtime before checking its weight layout.
         np, LtxRestorer, kukkiri_weights, kukkiri_version = _import_runtime()
