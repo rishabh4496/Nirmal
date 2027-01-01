@@ -42,6 +42,15 @@ export function useMediaSource(connection: CoreConnection, media: MediaBinItem |
     }
     setLoading(true)
 
+    if (path.startsWith('data:') || path.startsWith('blob:')) {
+      done(path)
+      return () => controller.abort()
+    }
+    if (media?.thumbnailUrl && (media.thumbnailUrl.startsWith('data:') || media.thumbnailUrl.startsWith('blob:'))) {
+      done(media.thumbnailUrl)
+      return () => controller.abort()
+    }
+
     const loadImage = async () => {
       if (attempt === 0 && isTauri()) return done(convertFileSrc(path))
       // Browser preview or an undecodable format (for example TIFF): ask the core to decode it.

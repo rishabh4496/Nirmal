@@ -166,10 +166,16 @@ export function createViewport(): ViewportController {
     const onBlur = () => { spaceHeld = false }
 
     const observer = new ResizeObserver(() => {
-      view.viewW = element.clientWidth
-      view.viewH = element.clientHeight
-      if (view.preset === 'fit') applyPreset('fit')
-      else invalidate(false)
+      const nextW = element.clientWidth
+      const nextH = element.clientHeight
+      if (nextW === view.viewW && nextH === view.viewH) return
+      view.viewW = nextW
+      view.viewH = nextH
+      if (view.preset === 'fit') {
+        view.zoom = fitZoom()
+        center()
+      }
+      apply()
     })
     observer.observe(element)
     const unsubscribeStore = stageStore.subscribe((state, prev) => {

@@ -1,4 +1,4 @@
-import { useId, type ReactNode } from 'react'
+import { useId, type CSSProperties, type ReactNode } from 'react'
 
 export function Section({ id, title, summary, defaultOpen = true, children }: {
   id: string
@@ -59,13 +59,14 @@ export function Toggle({ label, checked, onChange, disabled }: {
 }) {
   return (
     <label className="op-toggle">
+      <span>{label}</span>
       <input
         type="checkbox"
+        className="op-switch"
         checked={checked}
         disabled={disabled}
         onChange={(event) => onChange(event.currentTarget.checked)}
       />
-      <span>{label}</span>
     </label>
   )
 }
@@ -80,9 +81,14 @@ export function SliderField({ label, value, min, max, step, onChange, format }: 
   format?: (value: number) => string
 }) {
   const id = useId()
+  const span = Math.max(1e-6, max - min)
+  const fillPct = Math.min(100, Math.max(0, ((value - min) / span) * 100))
   return (
     <div className="op-slider-field">
-      <label htmlFor={id}>{label}</label>
+      <div className="op-slider-head">
+        <label htmlFor={id}>{label}</label>
+        <output htmlFor={id} className="op-tabular">{format ? format(value) : value.toFixed(2)}</output>
+      </div>
       <input
         id={id}
         type="range"
@@ -90,9 +96,9 @@ export function SliderField({ label, value, min, max, step, onChange, format }: 
         max={max}
         step={step}
         value={value}
+        style={{ '--fill': `${fillPct}%` } as CSSProperties}
         onChange={(event) => onChange(Number(event.currentTarget.value))}
       />
-      <output htmlFor={id} className="op-tabular">{format ? format(value) : value.toFixed(2)}</output>
     </div>
   )
 }

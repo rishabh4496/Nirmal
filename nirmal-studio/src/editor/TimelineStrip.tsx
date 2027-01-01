@@ -115,10 +115,20 @@ export function TimelineStrip({ connection, isStillImage, activeDrawer, onSelect
       {!isStillImage && (
         <>
           <div className="op-row">
-            <button type="button" className="op-btn" aria-label="Previous frame" disabled={!media} onClick={() => stepFrame(-1)}>⏮</button>
-            <button type="button" className="op-btn" disabled={!media} onClick={togglePlay}>{playing ? 'Pause' : 'Play'}</button>
-            <button type="button" className="op-btn" aria-label="Next frame" disabled={!media} onClick={() => stepFrame(1)}>⏭</button>
-            <span ref={readout} style={{ minWidth: '24ch' }} />
+            <button type="button" className="op-btn op-transport-icon" aria-label="Previous frame" disabled={!media} onClick={() => stepFrame(-1)}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <line x1="3.5" y1="3" x2="3.5" y2="13" />
+                <polygon points="12.5,3.5 6,8 12.5,12.5" fill="currentColor" />
+              </svg>
+            </button>
+            <button type="button" className="op-btn op-transport-play" disabled={!media} onClick={togglePlay}>{playing ? 'Pause' : 'Play'}</button>
+            <button type="button" className="op-btn op-transport-icon" aria-label="Next frame" disabled={!media} onClick={() => stepFrame(1)}>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <line x1="12.5" y1="3" x2="12.5" y2="13" />
+                <polygon points="3.5,3.5 10,8 3.5,12.5" fill="currentColor" />
+              </svg>
+            </button>
+            <span ref={readout} className="op-timecode-pill" style={{ minWidth: '24ch' }} />
             <button type="button" className="op-btn" disabled={!media} onClick={() => setTrim('in')}>Set In</button>
             <button type="button" className="op-btn" disabled={!media} onClick={() => setTrim('out')}>Set Out</button>
             <span className="op-grow" />
@@ -127,7 +137,7 @@ export function TimelineStrip({ connection, isStillImage, activeDrawer, onSelect
                 {selected.included ? 'Exclude span' : 'Include span'}
               </button>
             )}
-            {selected?.reviewBadge && <span className="op-warn">⚑ {selected.reviewBadge}</span>}
+            {selected?.reviewBadge && <span className="op-warn">{selected.reviewBadge}</span>}
             {notice && <span className="op-warn" role="status">{notice}</span>}
           </div>
           <div className="op-row">

@@ -2,24 +2,56 @@
  * Central viewer for video and still images. Source, Instant Frame layers, brush mask and crop
  * box share one source-pixel "world" that is panned and zoomed purely on the compositor.
  */
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
-import type { OpticalStageProps } from '../contracts/opticalStudioContract'
-import { getWorkflowModeAccent } from '../scene/themes'
-import { stageStore, timelineStore, useStageStore } from '../stores'
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ChangeEvent,
+  type DragEvent,
+} from 'react'
+import { isTauri } from '@tauri-apps/api/core'
+import type { MediaBinItem, OpticalStageProps, WorkflowMode } from '../contracts/opticalStudioContract'
 import { CompareOverlay } from '../compare/CompareOverlay'
+import { activateMedia, isSupportedImagePath } from '../layout/MediaBinSidebar'
+import { pickUpscaleFiles } from '../lib/upscalePicker'
 import { CropFrame } from '../paint/CropFrame'
 import { PaintBar } from '../paint/PaintBar'
 import { PaintSurface } from '../paint/PaintSurface'
+import { getWorkflowModeAccent } from '../scene/themes'
+import { stageStore, timelineStore, useStageStore } from '../stores'
 import { ensureStageStyles } from './baseStyles'
+import { loadInteractiveStageDemo } from './demoShowcase'
 import { stageNoticeStore } from './diagnostics'
-import { InstantFrameHud, StageToolbar } from './StageChrome'
 import { clearStrokes } from './paintStrokes'
+import { InstantFrameHud, StageToolbar } from './StageChrome'
 import { initializeMediaState } from './transport'
 import { useCompareRuns } from './useCompareRuns'
 import { previewMetaStore, useInstantFrameBridge } from './useInstantFrameBridge'
 import { useMediaSource } from './useMediaSource'
 import { useVideoSync } from './useVideoSync'
 import { createViewport } from './viewport'
+
+const INVITE_HEADINGS: Readonly<Record<WorkflowMode, { title: string; lead: string }>> = {
+  demosaic: {
+    title: 'Drop footage to reconstruct mosaic regions',
+    lead: '1:1 native-pixel ROI extraction with 2D raised-cosine feather blending and zero non-ROI recompression.',
+  },
+  deblur: {
+    title: 'Drop footage to rescue motion & defocus blur',
+    lead: 'Directional blur classification with spatio-temporal frame synthesis on local RTX hardware.',
+  },
+  upscale: {
+    title: 'Drop media for temporal super-resolution',
+    lead: 'Clean detail recovery up to 4× scale with Smart GOP splicing and frame-accurate A/B inspection.',
+  },
+  convert_subtitles: {
+    title: 'Drop media to transcribe & translate subtitles',
+    lead: 'Offline speech transcription, timing alignment, and container remuxing without cloud uploads.',
+  },
+}
 
 /** True while the latest preview belongs on screen. Re-renders only when the answer flips. */
 function usePreviewVisible(mediaId: string | null): boolean {
@@ -39,11 +71,39 @@ function usePreviewVisible(mediaId: string | null): boolean {
   })
 }
 
+function addBrowserFilesToStage(fileList: FileList | null): void {
+  if (!fileList || fileList.length === 0) return
+  const added: MediaBinItem[] = []
+  for (const file of Array.from(fileList)) {
+    const isImg = file.type.startsWith('image/') || isSupportedImagePath(file.name)
+    const isVid = file.type.startsWith('video/')
+    if (!isImg && !isVid) continue
+    const blobUrl = URL.createObjectURL(file)
+    added.push({
+      id: crypto.randomUUID(),
+      path: blobUrl,
+      name: file.name,
+      mediaKind: isImg ? 'image' : 'video',
+      width: 0,
+      height: 0,
+      fps: isImg ? null : 24,
+      frameCount: isImg ? 1 : 120,
+      durationSeconds: isImg ? null : 5,
+      codec: file.type.split('/')[1]?.toUpperCase() ?? null,
+      thumbnailUrl: isImg ? blobUrl : null,
+      sizeBytes: file.size,
+    })
+  }
+  if (added.length === 0) return
+  const current = stageStore.getState().mediaBin
+  stageStore.setState({ mediaBin: [...added, ...current] })
+  activateMedia(added[0]!)
+}
+
 export function OpticalStage({ connection, workflowMode, className }: OpticalStageProps) {
   ensureStageStyles()
   const media = useStageStore((s) => s.activeMedia)
   const split = useStageStore((s) => s.compareEnabled)
-  // Selected so the compare pair is recomputed whenever the pinned runs change.
   useStageStore((s) => s.compareMode)
   useStageStore((s) => s.pinnedSnapshotA)
   useStageStore((s) => s.pinnedSnapshotB)
@@ -51,7 +111,9 @@ export function OpticalStage({ connection, workflowMode, className }: OpticalSta
   const [viewport] = useState(createViewport)
   const [video, setVideo] = useState<HTMLVideoElement | null>(null)
   const [natural, setNatural] = useState<{ id: string; w: number; h: number } | null>(null)
+  const [dragOver, setDragOver] = useState(false)
   const viewportRef = useRef<HTMLDivElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const sourceRef = useRef<HTMLVideoElement | HTMLImageElement | null>(null)
   const mediaId = media?.id ?? null
   const isImage = media?.mediaKind === 'image'
@@ -60,7 +122,6 @@ export function OpticalStage({ connection, workflowMode, className }: OpticalSta
   const height = media?.height || fallback?.h || 0
 
   useEffect(() => {
-    // Clearing through the stroke helper also undoes a brush-driven coverage switch.
     if (initializeMediaState(stageStore.getState().activeMedia)) clearStrokes()
   }, [mediaId])
   const { url, loading, onElementError } = useMediaSource(connection, media)
@@ -95,13 +156,67 @@ export function OpticalStage({ connection, workflowMode, className }: OpticalSta
     if (mediaId) setNatural({ id: mediaId, w, h })
   }
 
+  const openPicker = () => {
+    if (typeof window !== 'undefined' && isTauri()) {
+      void pickUpscaleFiles('Choose video or photo').then((res) => {
+        if (res.status !== 'selected' || res.paths.length === 0) return
+        const current = stageStore.getState().mediaBin
+        const items: MediaBinItem[] = res.paths.map((p) => ({
+          id: crypto.randomUUID(),
+          path: p,
+          name: p.split(/[\\/]/).pop() ?? p,
+          mediaKind: isSupportedImagePath(p) ? 'image' : 'video',
+          width: 0,
+          height: 0,
+          fps: null,
+          frameCount: 0,
+          durationSeconds: null,
+          codec: null,
+          thumbnailUrl: null,
+          sizeBytes: null,
+        }))
+        stageStore.setState({ mediaBin: [...current, ...items] })
+        activateMedia(items[0]!)
+      })
+      return
+    }
+    fileInputRef.current?.click()
+  }
+
+  const onBrowserFilePick = (event: ChangeEvent<HTMLInputElement>) => {
+    addBrowserFilesToStage(event.target.files)
+    event.target.value = ''
+  }
+
+  const onDrop = (event: DragEvent<HTMLElement>) => {
+    event.preventDefault()
+    setDragOver(false)
+    addBrowserFilesToStage(event.dataTransfer?.files ?? null)
+  }
+
+  const copy = INVITE_HEADINGS[workflowMode]
+
   return (
     <main
       className={`op-optical-stage${className ? ` ${className}` : ''}`}
       data-testid="optical-stage"
       data-mode={workflowMode}
+      data-has-media={Boolean(media && url) || undefined}
+      data-drop={dragOver || undefined}
       style={{ '--op-mode-accent': getWorkflowModeAccent(workflowMode).hex } as CSSProperties}
+      onDragOver={(event) => { event.preventDefault(); if (!dragOver) setDragOver(true) }}
+      onDragLeave={(event) => { if (event.currentTarget === event.target) setDragOver(false) }}
+      onDrop={onDrop}
     >
+      <input
+        ref={fileInputRef}
+        type="file"
+        className="visually-hidden"
+        accept="video/*,image/*,.mkv,.mov,.avi,.webm,.bmp,.tif,.tiff"
+        multiple
+        tabIndex={-1}
+        onChange={onBrowserFilePick}
+      />
       <div ref={viewportRef} className="op-viewport">
         {media && (
           <div className="op-world" style={{ width, height }}>
@@ -137,7 +252,6 @@ export function OpticalStage({ connection, workflowMode, className }: OpticalSta
           </div>
         )}
         <CompareOverlay viewport={viewport} pair={pair} mediaWidth={width} mediaHeight={height} getSource={getSource} />
-        {/* A second world above the comparison keeps the mask and region box visible. */}
         {media && (
           <div className="op-world" style={{ width, height, pointerEvents: 'none' }}>
             <PaintSurface mediaWidth={width} mediaHeight={height} />
@@ -148,13 +262,53 @@ export function OpticalStage({ connection, workflowMode, className }: OpticalSta
 
       {(!media || !url) && (
         <div className="op-stage-empty">
-          <p className="op-muted">
-            {!media
-              ? 'Select or drop a video or image to begin.'
-              : loading ? 'Preparing the source…' : mediaError ?? connection.statusMessage}
-          </p>
+          {!media ? (
+            <div className="op-stage-invite">
+              <svg className="op-stage-prism-mark" width="44" height="44" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+                <polygon points="24,6 42,38 6,38" stroke="currentColor" strokeWidth="2.2" strokeLinejoin="round" />
+                <line x1="3" y1="24" x2="16" y2="22" stroke="currentColor" strokeWidth="2" strokeLinecap="round" opacity="0.7" />
+                <line x1="31" y1="20" x2="45" y2="15" stroke="#22d3ee" strokeWidth="2.2" strokeLinecap="round" />
+                <line x1="33" y1="25" x2="45" y2="24" stroke="#a78bfa" strokeWidth="2.2" strokeLinecap="round" />
+                <line x1="35" y1="30" x2="45" y2="33" stroke="#f59e0b" strokeWidth="2.2" strokeLinecap="round" />
+              </svg>
+              <h2 className="op-stage-invite-title">{copy.title}</h2>
+              <p className="op-stage-invite-lead">{copy.lead}</p>
+              <div className="op-stage-invite-actions">
+                <button type="button" className="op-stage-cta-primary" onClick={openPicker}>
+                  Choose video or photo
+                </button>
+                <button type="button" className="op-stage-cta-demo" onClick={loadInteractiveStageDemo}>
+                  Load interactive A/B demo
+                </button>
+              </div>
+              <p className="op-stage-formats">MP4 · MKV · MOV · WebM · PNG · JPEG · WebP · TIFF</p>
+            </div>
+          ) : (
+            <div className="op-stage-invite op-stage-status-card">
+              {loading && <span className="op-stage-spinner" aria-hidden="true" />}
+              <strong className="op-stage-invite-title">{loading ? 'Preparing native media stream…' : media.name}</strong>
+              <p className="op-stage-invite-lead">{loading ? 'Probing frame geometry and colour metadata.' : mediaError ?? connection.statusMessage}</p>
+              {!loading && (
+                <div className="op-stage-invite-actions">
+                  <button type="button" className="op-stage-cta-demo" onClick={loadInteractiveStageDemo}>
+                    Load interactive A/B demo
+                  </button>
+                  <button type="button" className="op-stage-cta-secondary" onClick={openPicker}>
+                    Choose another file
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
+
+      <div className="op-stage-drop-portal" aria-hidden="true">
+        <div className="op-stage-drop-ring">
+          <strong>Release to load onto Optical Stage</strong>
+        </div>
+      </div>
+
       {media && (
         <>
           <InstantFrameHud onPin={pin} />

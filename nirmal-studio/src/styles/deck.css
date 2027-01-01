@@ -1,56 +1,222 @@
-/* Optical Prism Darkroom — right SpecialistDeck inspector. */
+/* Optical Prism Darkroom — ReCast-inspired 3D Turning SpecialistDeck & Tactile Launch CTA. */
 
 @layer components {
   .op-specialist-deck {
     display: flex;
     flex-direction: column;
-    grid-area: deck;
-    gap: 10px;
     min-width: 0;
     min-height: 0;
-    padding: 12px 12px 0;
-    overflow: hidden auto;
-    overscroll-behavior: contain;
-    background-color: var(--op-glass-1);
-    background-image: var(--op-grain-tile);
-    box-shadow: inset 0 1px 0 var(--op-rim-specular);
+    height: 100%;
+    overflow: hidden;
     container-type: inline-size;
   }
 
+  /* ---- ReCast Inspector Header + Quick Presets + Sliding-Indicator Tab Bar ------------- */
+  .op-deck-header {
+    display: grid;
+    flex: none;
+    gap: 8px;
+    padding: 12px 12px 10px;
+    border-bottom: 1px solid var(--op-border-subtle);
+    background: linear-gradient(180deg, var(--op-hover), transparent);
+  }
+
+  .op-deck-header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .op-deck-title {
+    margin: 0;
+    color: var(--op-ink);
+    font-size: 0.92rem;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+  }
+
+  .op-deck-reset {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 27px;
+    padding: 0 10px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: 999px;
+    background: var(--op-well);
+    color: var(--op-ink-muted);
+    font-size: 0.72rem;
+    font-weight: 600;
+    transition: transform var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .op-deck-reset:hover {
+    color: var(--op-ink);
+    transform: translate3d(0, -1px, 0);
+  }
+
+  .op-preset-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .op-preset {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    flex: 1 1 92px;
+    padding: 6px 9px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: 11px;
+    background: var(--op-well);
+    color: var(--op-ink);
+    text-align: left;
+    transition: transform var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .op-preset strong {
+    font-size: 0.74rem;
+    font-weight: 650;
+    line-height: 1.15;
+  }
+
+  .op-preset small {
+    color: var(--op-ink-muted);
+    font-size: 0.65rem;
+    line-height: 1.2;
+  }
+
+  .op-preset:hover {
+    transform: translate3d(0, -1px, 0);
+  }
+
+  .op-preset[aria-pressed='true'] {
+    border-color: var(--op-accent);
+    background: var(--op-accent-soft);
+    box-shadow: 0 6px 16px var(--op-accent-soft);
+  }
+
+  /* Sliding active-pill tab bar (ReCast .ctl-tabs DNA) */
+  .op-deck-tabs {
+    position: relative;
+    display: grid;
+    grid-template-columns: repeat(var(--op-tab-count, 4), minmax(0, 1fr));
+    padding: 3px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: 12px;
+    background: var(--op-well);
+  }
+
+  .op-deck-tab-ind {
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    left: 3px;
+    width: calc((100% - 6px) / var(--op-tab-count, 4));
+    border-radius: 9px;
+    background: var(--op-accent);
+    box-shadow: 0 4px 14px var(--op-accent-glow);
+    transform: translate3d(calc(var(--op-tab-idx, 0) * 100%), 0, 0);
+    transition: transform 0.34s var(--op-ease-spring);
+    pointer-events: none;
+  }
+
+  .op-deck-tab {
+    position: relative;
+    z-index: 1;
+    min-height: 31px;
+    padding: 4px 4px;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--op-ink-muted);
+    font-size: 0.72rem;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .op-deck-tab:hover {
+    color: var(--op-ink);
+  }
+
+  .op-deck-tab[aria-selected='true'] {
+    color: var(--op-on-accent);
+  }
+
+  /* ---- 3D Turning Inspector Body ------------------------------------------------------- */
+  .op-deck-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 10px 12px 14px;
+    perspective: 1000px;
+  }
+
+  .op-deck-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    transform-style: preserve-3d;
+  }
+
+  .op-deck-pane[data-pane-active='false'] {
+    display: none;
+  }
+
+  .op-deck-pane[data-pane-active='true'] {
+    animation: op-deck-turn 0.24s var(--op-ease-spring) both;
+  }
+
+  /* ---- Sections & Controls ------------------------------------------------------------- */
   .op-deck-section {
     display: flex;
     flex: none;
     flex-direction: column;
     gap: 8px;
-    padding: 10px;
+    padding: 11px;
     border: 1px solid var(--op-border-subtle);
-    border-radius: var(--op-radius-lg);
-    background: var(--op-glass-2);
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--op-glass-2) 76%, transparent);
     box-shadow: inset 0 1px 0 var(--op-rim-specular);
   }
 
-  .op-deck-section__title,
   .op-deck-section > summary {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     margin: 0;
-    color: var(--op-ink-muted);
-    font-size: 0.6875rem;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-  }
-
-  .op-deck-section > summary {
+    color: var(--op-ink);
+    font-size: 0.78rem;
+    font-weight: 650;
     cursor: pointer;
     list-style: none;
+  }
+
+  .op-deck-section > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .op-deck-section-note {
+    margin-left: auto;
+    color: var(--op-ink-muted);
+    font-family: var(--op-font-mono);
+    font-size: 0.7rem;
+    font-weight: 500;
   }
 
   .op-deck-section > summary::after {
     content: '\203A';
     font-size: 1rem;
+    color: var(--op-ink-muted);
     transition: transform var(--op-dur-med) var(--op-ease-spring);
   }
 
@@ -61,126 +227,127 @@
   .op-deck-section-body {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
   }
 
-  /* ---- Presets + coverage -------------------------------------------------------------- */
-  .op-preset-bar {
-    display: flex;
-    flex: none;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .op-preset-bar > button {
-    min-height: 28px;
-    padding: 2px 12px;
-    border: 1px solid var(--op-border-subtle);
-    border-radius: var(--op-radius-pill);
-    background: var(--op-well);
-    color: var(--op-ink-muted);
-    font-size: 0.75rem;
-  }
-
-  .op-preset-bar > button:hover {
-    color: var(--op-ink);
-  }
-
-  .op-preset-bar > button:is([aria-pressed='true'], [data-active='true']) {
-    border-color: var(--op-accent-glow);
-    background: var(--op-accent-soft);
-    color: var(--op-accent-ink);
-  }
-
-  .op-coverage-segmented {
+  .op-segmented {
     display: grid;
     grid-auto-columns: minmax(0, 1fr);
     grid-auto-flow: column;
-    gap: 2px;
-    padding: 2px;
+    gap: 3px;
+    padding: 3px;
     border: 1px solid var(--op-border-subtle);
-    border-radius: var(--op-radius-md);
+    border-radius: 11px;
     background: var(--op-well);
   }
 
-  .op-coverage-segmented > button {
-    position: relative;
-    isolation: isolate;
+  .op-segment {
     min-height: 30px;
-    padding: 2px 6px;
+    padding: 2px 8px;
     border: 0;
-    border-radius: 6px;
+    border-radius: 8px;
     background: transparent;
     color: var(--op-ink-muted);
     font-size: 0.75rem;
-  }
-
-  .op-coverage-segmented > button::before {
-    position: absolute;
-    z-index: -1;
-    inset: 0;
-    border-radius: inherit;
-    background: var(--op-accent-soft);
-    box-shadow: inset 0 0 0 1px var(--op-accent-glow);
-    content: '';
-    opacity: 0;
-    transform: scale(0.94);
-    transition:
-      opacity var(--op-dur-med) var(--op-ease-spring),
-      transform var(--op-dur-med) var(--op-ease-spring);
-  }
-
-  .op-coverage-segmented > button:is([aria-pressed='true'], [aria-checked='true'], [data-active='true']) {
-    color: var(--op-accent-ink);
     font-weight: 600;
+    transition: transform var(--op-dur-fast) var(--op-ease-spring);
   }
 
-  .op-coverage-segmented > button:is([aria-pressed='true'], [aria-checked='true'], [data-active='true'])::before {
-    opacity: 1;
-    transform: scale(1);
+  .op-segment:hover:not(:disabled) {
+    color: var(--op-ink);
   }
 
-  /* ---- Model cards + rung tags --------------------------------------------------------- */
+  .op-segment:active:not(:disabled) {
+    transform: scale(0.96);
+  }
+
+  .op-segment:is([aria-pressed='true'], [aria-checked='true'], [data-active='true']) {
+    background: var(--op-accent);
+    color: var(--op-on-accent);
+    box-shadow: 0 4px 12px var(--op-accent-glow);
+  }
+
+  /* ---- 3D Perspective Model Cards (ReCast .ctl-card + pointer light tilt) ------------- */
+  .op-model-cards,
+  .op-lora-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    perspective: 900px;
+  }
+
   .op-model-card {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: stretch;
     gap: 8px;
     width: 100%;
-    padding: 10px;
+    padding: 11px 12px;
     border: 1px solid var(--op-border-subtle);
-    border-radius: var(--op-radius-md);
-    background: var(--op-well);
+    border-radius: 13px;
+    background:
+      radial-gradient(circle at var(--gx, 50%) var(--gy, 30%), rgba(255, 255, 255, 0.07), transparent 62%),
+      var(--op-well);
     text-align: left;
-    transition: transform var(--op-dur-fast) var(--op-ease-spring);
+    transform: rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) translate3d(0, 0, 0);
+    transition: transform 0.28s var(--op-ease-spring);
   }
 
   .op-model-card:hover {
-    transform: translate3d(0, -1px, 0);
+    border-color: var(--op-border-strong);
+    transform: rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) translate3d(0, -2px, 10px);
   }
 
   .op-model-card:is([aria-pressed='true'], [aria-checked='true'], [data-active='true'], [data-selected='true']) {
     border-color: var(--op-accent);
-    background: var(--op-accent-soft);
+    background:
+      linear-gradient(150deg, var(--op-accent-soft), transparent 62%),
+      var(--op-glass-2);
+    box-shadow:
+      0 12px 26px var(--op-accent-soft),
+      inset 0 0 0 1px var(--op-accent);
+    transform: rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) translate3d(0, -2px, 16px);
   }
 
   .op-model-select {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 2px;
+    gap: 3px;
     width: 100%;
     padding: 0;
     border: 0;
     background: transparent;
     color: var(--op-ink);
     text-align: left;
-    cursor: pointer;
+  }
+
+  .op-model-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    gap: 8px;
+  }
+
+  .op-model-head strong {
+    font-size: 0.84rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+
+  .op-model-active-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--op-accent);
+    box-shadow: 0 0 10px var(--op-accent);
   }
 
   .op-model-select > small {
     color: var(--op-ink-muted);
-    font-size: 0.75rem;
+    font-size: 0.74rem;
     line-height: 1.35;
   }
 
@@ -188,154 +355,89 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
   }
 
-  .op-model-card[data-installed='false'] {
-    border-style: dashed;
-  }
-
-  .op-rung-tag {
+  .op-badge {
     display: inline-flex;
     align-items: center;
-    justify-self: end;
-    padding: 1px 6px;
-    border: 1px solid var(--op-success);
-    border-radius: var(--op-radius-sm);
-    color: var(--op-success);
+    gap: 4px;
+    padding: 2px 7px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: 7px;
+    background: var(--op-well);
+    color: var(--op-ink-muted);
     font-family: var(--op-font-mono);
-    font-size: 0.625rem;
+    font-size: 0.675rem;
     font-variant-numeric: var(--op-numeric);
-    letter-spacing: 0.04em;
-    white-space: nowrap;
   }
 
-  .op-rung-tag--cpu,
-  .op-rung-tag[data-rung='RUNG_4_DIAGNOSTIC_CPU'] {
+  .op-badge[data-status='ready'] {
+    border-color: color-mix(in srgb, var(--op-success) 45%, transparent);
+    background: color-mix(in srgb, var(--op-success) 14%, transparent);
+    color: var(--op-success);
+  }
+
+  .op-badge-rung[data-rung='RUNG_4_DIAGNOSTIC_CPU'] {
     border-color: #b45309;
     background: #fbbf24;
     color: #1c1200;
     font-weight: 700;
   }
 
-  /* ---- Fields -------------------------------------------------------------------------- */
-  .op-slider-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 2px 8px;
-    align-items: center;
-    font-size: 0.8125rem;
-  }
-
-  .op-slider-row > input[type='range'] {
-    grid-column: 1 / -1;
-    width: 100%;
-    margin: 0;
-  }
-
-  .op-slider-row output {
-    min-width: 5ch;
-    color: var(--op-accent-ink);
-    text-align: right;
-  }
-
-  .op-field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
-    font-size: 0.8125rem;
-  }
-
-  .op-toggle-row {
+  /* ---- Switches, Sliders & Quick Output Card ------------------------------------------- */
+  .op-toggle {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    font-size: 0.8125rem;
+    min-height: 30px;
+    color: var(--op-ink);
+    font-size: 0.79rem;
+    line-height: 1.35;
+    cursor: pointer;
   }
 
-  .op-plan-summary {
-    padding: 8px;
-    border-radius: var(--op-radius-md);
-    background: var(--op-well);
+  .op-slider-field {
+    display: grid;
+    gap: 5px;
+    font-size: 0.79rem;
+  }
+
+  .op-slider-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--op-ink-muted);
+  }
+
+  .op-slider-head output {
+    color: var(--op-ink);
+    font-size: 0.75rem;
+  }
+
+  .op-quick-output-card {
+    display: grid;
+    gap: 8px;
+    padding: 11px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--op-glass-2) 76%, transparent);
+  }
+
+  .op-quick-output-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 0.79rem;
+  }
+
+  .op-quick-output-input {
+    width: 100%;
     font-family: var(--op-font-mono);
     font-size: 0.75rem;
-    font-variant-numeric: var(--op-numeric);
-    overflow-wrap: anywhere;
-  }
-
-  /* ---- Sticky call to action ----------------------------------------------------------- */
-  .op-cta-bar,
-  .op-deck-cta {
-    position: sticky;
-    bottom: 0;
-    z-index: 2;
-    display: flex;
-    flex: none;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin: auto -12px 0;
-    padding: 10px 12px;
-    border-top: 1px solid var(--op-border-subtle);
-    background: var(--op-glass-3);
-    box-shadow: inset 0 1px 0 var(--op-rim-specular);
-  }
-
-  .op-cta-bar > .op-note,
-  .op-deck-cta > .op-note {
-    flex: 1 1 100%;
-    margin: 0;
-  }
-
-  .op-cta-bar > button,
-  .op-deck-cta > button {
-    flex: 1 1 120px;
-  }
-
-  .op-deck-scroll {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    gap: 10px;
-    min-height: 0;
-  }
-
-  .op-segmented {
-    display: grid;
-    grid-auto-columns: minmax(0, 1fr);
-    grid-auto-flow: column;
-    gap: 2px;
-    padding: 2px;
-    border: 1px solid var(--op-border-subtle);
-    border-radius: var(--op-radius-md);
-    background: var(--op-well);
-  }
-
-  .op-segment {
-    min-height: 28px;
-    padding: 2px 8px;
-    border: 0;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--op-ink-muted);
-    font-size: 0.75rem;
-    cursor: pointer;
-    transition: opacity var(--op-dur-fast) var(--op-ease-spring);
-  }
-
-  .op-segment:is([aria-pressed='true'], [aria-checked='true'], [data-active='true']) {
-    background: var(--op-accent-soft);
-    box-shadow: inset 0 0 0 1px var(--op-accent-glow);
-    color: var(--op-accent-ink);
-    font-weight: 600;
-  }
-
-  .op-model-cards,
-  .op-lora-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
   }
 
   .op-lora-item,
@@ -344,69 +446,40 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size: 0.8125rem;
+    font-size: 0.8rem;
   }
 
-  .op-toggle {
-    display: flex;
-    flex-direction: row;
-    align-items: flex-start;
-    gap: 8px;
-    font-size: 0.8125rem;
-    line-height: 1.35;
-    cursor: pointer;
-  }
-
-  .op-toggle > input[type='checkbox'] {
-    margin-top: 2px;
-    flex: none;
-  }
-
-  .op-slider-field {
+  .op-field {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    font-size: 0.8125rem;
+    min-width: 0;
+    font-size: 0.79rem;
   }
 
-  .op-button,
-  .op-preset {
+  .op-button {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 6px;
-    min-height: 30px;
+    min-height: 32px;
     padding: 4px 12px;
     border: 1px solid var(--op-border-subtle);
-    border-radius: var(--op-radius-md);
+    border-radius: 10px;
     background: var(--op-well);
     color: var(--op-ink);
-    font-size: 0.75rem;
-    cursor: pointer;
-    transition: transform var(--op-dur-fast) var(--op-ease-spring), opacity var(--op-dur-fast) var(--op-ease-spring);
-  }
-
-  .op-cta-primary {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    min-height: 34px;
-    padding: 6px 14px;
-    border: 1px solid var(--op-accent);
-    border-radius: var(--op-radius-md);
-    background: var(--op-accent);
-    color: var(--op-on-accent);
-    font-size: 0.8125rem;
+    font-size: 0.76rem;
     font-weight: 600;
-    cursor: pointer;
     transition: transform var(--op-dur-fast) var(--op-ease-spring), opacity var(--op-dur-fast) var(--op-ease-spring);
   }
 
-  .op-cta-primary:disabled,
-  .op-button:disabled {
-    opacity: 0.48;
-    cursor: not-allowed;
+  .op-button:hover:not(:disabled) {
+    background: var(--op-glass-2);
+    transform: translate3d(0, -1px, 0);
+  }
+
+  .op-button:active:not(:disabled) {
+    transform: scale(0.96);
   }
 
   .op-link-button {
@@ -414,63 +487,146 @@
     padding: 0;
     background: transparent;
     color: var(--op-accent-ink);
-    font-size: 0.75rem;
+    font-size: 0.74rem;
+    font-weight: 600;
     text-decoration: underline;
-    cursor: pointer;
-  }
-
-  .op-badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 1px 6px;
-    border: 1px solid var(--op-border-subtle);
-    border-radius: var(--op-radius-sm);
-    background: var(--op-well);
-    color: var(--op-ink-muted);
-    font-family: var(--op-font-mono);
-    font-size: 0.6875rem;
-    font-variant-numeric: var(--op-numeric);
+    text-underline-offset: 2px;
   }
 
   .op-note {
+    margin: 0;
     padding: 8px 10px;
     border: 1px solid var(--op-border-subtle);
-    border-radius: var(--op-radius-md);
+    border-radius: 10px;
     background: var(--op-well);
     color: var(--op-ink-muted);
-    font-size: 0.75rem;
+    font-size: 0.74rem;
+    line-height: 1.38;
   }
 
   .op-note[data-tone='warning'] {
-    border-color: var(--op-warning);
+    border-color: color-mix(in srgb, var(--op-warning) 55%, transparent);
+    background: color-mix(in srgb, var(--op-warning) 10%, var(--op-well));
     color: var(--op-warning);
   }
 
   .op-note[data-tone='error'] {
     border-color: var(--op-danger);
+    background: color-mix(in srgb, var(--op-danger) 10%, var(--op-well));
     color: var(--op-danger);
   }
 
-  .op-tabular {
-    font-variant-numeric: var(--op-numeric);
+  /* ---- ReCast Physical 3D Tactile Launch Island (jobs.css .job-launch DNA) ------------- */
+  .op-deck-cta {
+    flex: none;
+    display: grid;
+    gap: 8px;
+    padding: 12px;
+    border-top: 1px solid var(--op-border-subtle);
+    background: color-mix(in srgb, var(--op-glass-2) 86%, transparent);
+    box-shadow: inset 0 1px 0 var(--op-rim-specular);
+    perspective: 650px;
   }
 
-  @container (max-width: 300px) {
-    .op-cta-bar,
-    .op-deck-cta {
-      flex-direction: column;
-    }
+  .op-cta-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    perspective: 650px;
+  }
+
+  .op-cta-primary {
+    position: relative;
+    overflow: hidden;
+    flex: 1.35 1 136px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 46px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 12px;
+    background: linear-gradient(180deg, color-mix(in srgb, var(--op-accent) 82%, #ffffff), var(--op-accent));
+    color: var(--op-on-accent);
+    font-size: 0.88rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    box-shadow:
+      0 5px 0 color-mix(in srgb, var(--op-accent) 48%, #000000),
+      0 14px 26px -6px var(--op-accent-glow);
+    transition:
+      transform 0.34s var(--op-ease-spring),
+      opacity var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .op-cta-primary::after {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(105deg, transparent 28%, rgba(255, 255, 255, 0.42) 50%, transparent 72%);
+    content: '';
+    pointer-events: none;
+    transform: translate3d(-110%, 0, 0);
+  }
+
+  .op-cta-primary:not(:disabled):hover {
+    transform: translate3d(0, -2px, 0) rotateX(8deg);
+  }
+
+  .op-cta-primary:not(:disabled):hover::after {
+    animation: op-cta-sheen 0.85s var(--op-ease-spring);
+  }
+
+  .op-cta-primary:not(:disabled):active {
+    transform: translate3d(0, 4px, 0) scale(0.97);
+  }
+
+  .op-cta-secondary {
+    flex: 1 1 112px;
+    min-height: 46px;
+    border-radius: 12px;
+  }
+
+  .op-cta-primary:disabled,
+  .op-button:disabled {
+    opacity: 0.46;
+    cursor: not-allowed;
+  }
+}
+
+@keyframes op-deck-turn {
+  from {
+    opacity: 0;
+    transform: perspective(1000px) rotateY(calc(var(--op-turn-dir, 1) * 28deg)) translate3d(calc(var(--op-turn-dir, 1) * 14px), 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: perspective(1000px) rotateY(0deg) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes op-cta-sheen {
+  to {
+    transform: translate3d(110%, 0, 0);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .op-deck-section > summary::after,
-  .op-coverage-segmented > button::before,
-  .op-model-card {
+  .op-deck-tab-ind,
+  .op-model-card,
+  .op-cta-primary {
     transition: none;
   }
 
-  .op-model-card:hover {
+  .op-deck-pane[data-pane-active='true'],
+  .op-cta-primary:not(:disabled):hover::after {
+    animation: none;
+  }
+
+  .op-model-card:hover,
+  .op-model-card:is([data-selected='true']),
+  .op-cta-primary:not(:disabled):hover,
+  .op-cta-primary:not(:disabled):active {
     transform: none;
   }
 }

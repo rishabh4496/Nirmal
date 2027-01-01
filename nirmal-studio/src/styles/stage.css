@@ -1,6 +1,4 @@
-/* Optical Prism Darkroom — central OpticalStage viewport and its HUDs.
- * Pan/zoom is applied with --op-pan-x / --op-pan-y (px) and --op-zoom (unitless) and is never
- * transitioned unless the wrapper opts in with data-animate="true" (preset jumps only). */
+/* Optical Prism Darkroom — central OpticalStage viewport, ReCast 3D floating invite card, and glass HUDs. */
 
 @layer components {
   .op-optical-stage {
@@ -9,11 +7,20 @@
     min-width: 0;
     min-height: 0;
     overflow: hidden;
-    background: var(--op-bg-matte);
+    background: transparent;
+    perspective: 1100px;
     contain: layout paint;
     isolation: isolate;
     touch-action: none;
     user-select: none;
+  }
+
+  .op-optical-stage[data-has-media='true'] {
+    background: rgba(5, 7, 11, 0.54);
+  }
+
+  [data-optical-theme='frosted-silica'] .op-optical-stage[data-has-media='true'] {
+    background: rgba(226, 232, 240, 0.58);
   }
 
   .op-stage-canvas-wrap {
@@ -42,12 +49,10 @@
     object-fit: contain;
   }
 
-  /* Show true source pixels when inspecting mosaic grids. */
   .op-stage-canvas-wrap:is([data-zoom='2'], [data-zoom='4']) :is(canvas, video, img) {
     image-rendering: pixelated;
   }
 
-  /* Instant Frame result cross-fades over the source. */
   .op-stage-layer--preview {
     opacity: 0;
     pointer-events: none;
@@ -58,133 +63,230 @@
     opacity: 1;
   }
 
-  /* ---- HUDs ---------------------------------------------------------------------------- */
-  .op-zoom-hud,
-  .op-instant-hud {
-    position: absolute;
-    z-index: var(--op-z-hud);
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px;
+  /* ---- Floating Frosted-Glass Stage Bars (ReCast .stage-bar architecture) -------------- */
+  .op-hud.op-float,
+  .op-toolbar.op-float,
+  .op-paint-bar.op-float {
+    gap: 5px;
+    padding: 6px 8px;
     border: 1px solid var(--op-border-subtle);
-    border-radius: var(--op-radius-pill);
-    background: var(--op-hud-bg);
+    border-radius: 15px;
+    background: var(--op-glass-2);
+    -webkit-backdrop-filter: blur(22px) saturate(1.35);
+    backdrop-filter: blur(22px) saturate(1.35);
     box-shadow:
-      inset 0 1px 0 var(--op-rim-specular),
-      var(--op-shadow-pop);
-    color: var(--op-ink);
-    font-family: var(--op-font-mono);
-    font-size: 0.75rem;
-    font-variant-numeric: var(--op-numeric);
+      0 14px 36px rgba(0, 0, 0, 0.42),
+      inset 0 1px 0 var(--op-rim-specular);
   }
 
-  .op-zoom-hud {
+  .op-hud.op-float {
+    top: 12px;
     right: 12px;
+  }
+
+  .op-toolbar.op-float {
+    left: 12px;
     bottom: 12px;
   }
 
-  .op-instant-hud {
-    top: 12px;
-    left: 50%;
-    transform: translate3d(-50%, 0, 0);
-    white-space: nowrap;
+  .op-optical-stage .op-btn {
+    min-height: 28px;
+    padding: 0 11px;
+    border-radius: 10px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    transition:
+      transform var(--op-dur-fast) var(--op-ease-spring),
+      background-color var(--op-dur-fast) var(--op-ease-spring);
   }
 
-  .op-zoom-btn,
-  .op-instant-step {
-    min-height: 24px;
-    padding: 2px 10px;
-    border: 0;
-    border-radius: var(--op-radius-pill);
-    background: transparent;
-    color: var(--op-ink-muted);
+  .op-optical-stage .op-btn[aria-pressed='true'] {
+    border-color: transparent;
+    background: var(--op-accent);
+    color: var(--op-on-accent);
+    box-shadow: 0 4px 14px var(--op-accent-glow);
   }
 
-  .op-zoom-btn:hover {
-    background: var(--op-hover);
-    color: var(--op-ink);
+  .op-optical-stage .op-step {
+    padding: 3px 10px;
+    border-radius: 9px;
+    font-size: 0.72rem;
+    font-weight: 600;
   }
 
-  .op-zoom-btn:is([aria-pressed='true'], [data-active='true']),
-  .op-instant-step[data-active='true'] {
+  .op-optical-stage .op-step[data-status='active'] {
+    border-color: var(--op-accent);
     background: var(--op-accent-soft);
     color: var(--op-accent-ink);
   }
 
-  .op-instant-hud__elapsed {
-    min-width: 7ch;
-    padding-right: 8px;
-    color: var(--op-ink-muted);
-    text-align: right;
-  }
-
-  .op-tier-badge {
-    position: absolute;
-    top: 12px;
-    right: 12px;
-    z-index: var(--op-z-hud);
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 3px 10px;
-    border: 1px solid var(--op-border-strong);
-    border-radius: var(--op-radius-pill);
-    background: var(--op-hud-bg);
-    color: var(--op-ink-muted);
-    font-family: var(--op-font-mono);
-    font-size: 0.6875rem;
-    font-variant-numeric: var(--op-numeric);
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    pointer-events: none;
-  }
-
-  .op-tier-badge--fast {
-    border-color: var(--op-accent-glow);
-    color: var(--op-accent-ink);
-  }
-
-  .op-tier-badge--temporal {
-    border-color: var(--op-success);
-    color: var(--op-success);
-  }
-
-  .op-tier-badge--error {
-    border-color: var(--op-danger);
-    color: var(--op-danger);
-  }
-
   .op-stage-spinner {
-    width: 12px;
-    height: 12px;
-    border: 2px solid var(--op-accent-soft);
+    width: 18px;
+    height: 18px;
+    border: 2.5px solid var(--op-accent-soft);
     border-top-color: var(--op-accent);
     border-radius: 50%;
     animation: op-spin 0.8s linear infinite;
   }
 
-  /* ---- Empty state --------------------------------------------------------------------- */
+  /* ---- ReCast 3D Floating Glass Stage Invitation Card ---------------------------------- */
   .op-stage-empty {
     position: absolute;
     inset: 0;
+    z-index: 4;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    pointer-events: none;
+    perspective: 1200px;
+  }
+
+  .op-stage-invite {
+    pointer-events: auto;
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: center;
     gap: 12px;
-    padding: 32px;
-    color: var(--op-ink-muted);
+    width: min(460px, 100%);
+    padding: 28px 28px 22px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: 24px;
+    background: color-mix(in srgb, var(--op-glass-2) 84%, transparent);
+    -webkit-backdrop-filter: blur(26px) saturate(1.4);
+    backdrop-filter: blur(26px) saturate(1.4);
+    box-shadow:
+      0 28px 68px rgba(0, 0, 0, 0.46),
+      inset 0 1px 0 var(--op-rim-specular);
     text-align: center;
+    animation: op-invite-enter 0.48s var(--op-ease-spring) both;
+    transition: transform var(--op-dur-med) var(--op-ease-spring);
   }
 
-  .op-stage-empty::before {
+  .op-stage-invite:hover {
+    transform: translate3d(0, -3px, 12px) rotateX(2deg);
+  }
+
+  .op-stage-prism-mark {
+    color: var(--op-ink);
+    filter: drop-shadow(0 6px 18px var(--op-accent-glow));
+  }
+
+  .op-stage-invite-title {
+    margin: 0;
+    max-width: 24ch;
+    color: var(--op-ink);
+    font-size: clamp(1.08rem, 1.55vw, 1.32rem);
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.22;
+    text-wrap: balance;
+  }
+
+  .op-stage-invite-lead {
+    margin: 0;
+    max-width: 44ch;
+    color: var(--op-ink-muted);
+    font-size: 0.8125rem;
+    line-height: 1.48;
+  }
+
+  .op-stage-invite-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    margin-top: 4px;
+  }
+
+  /* 3D tactile primary stage button */
+  .op-stage-cta-primary {
+    min-height: 40px;
+    padding: 0 18px;
+    border: 0;
+    border-radius: 13px;
+    background: linear-gradient(180deg, color-mix(in srgb, var(--op-accent) 88%, #ffffff) 0%, var(--op-accent) 100%);
+    color: var(--op-on-accent);
+    font-size: 0.82rem;
+    font-weight: 700;
+    box-shadow:
+      0 4px 0 color-mix(in srgb, var(--op-accent) 52%, #000000),
+      0 12px 28px var(--op-accent-glow);
+    transition: transform var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .op-stage-cta-primary:hover {
+    transform: translate3d(0, -2px, 0);
+  }
+
+  .op-stage-cta-primary:active {
+    transform: translate3d(0, 3px, 0) scale(0.98);
+  }
+
+  .op-stage-cta-demo,
+  .op-stage-cta-secondary {
+    min-height: 40px;
+    padding: 0 16px;
+    border: 1px solid var(--op-border-strong);
+    border-radius: 13px;
+    background: var(--op-well);
+    color: var(--op-ink);
+    font-size: 0.81rem;
+    font-weight: 600;
+    transition:
+      transform var(--op-dur-fast) var(--op-ease-spring),
+      border-color var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .op-stage-cta-demo:hover,
+  .op-stage-cta-secondary:hover {
+    border-color: var(--op-accent);
+    transform: translate3d(0, -1.5px, 0);
+  }
+
+  .op-stage-formats {
+    margin: 2px 0 0;
+    color: var(--op-ink-faint);
+    font-family: var(--op-font-mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.02em;
+  }
+
+  /* ---- ReCast 3D Drag-and-Drop Portal -------------------------------------------------- */
+  .op-stage-drop-portal {
     position: absolute;
-    inset: 24px;
-    border: 1px dashed var(--op-border-subtle);
-    border-radius: var(--op-radius-lg);
-    content: '';
+    inset: 0;
+    z-index: 18;
+    display: grid;
+    place-items: center;
+    background: color-mix(in srgb, var(--op-bg-void) 64%, transparent);
+    opacity: 0;
     pointer-events: none;
+    perspective: 900px;
+    transition: opacity var(--op-dur-med) var(--op-ease-spring);
+  }
+
+  .op-optical-stage[data-drop] .op-stage-drop-portal {
+    opacity: 1;
+  }
+
+  .op-stage-drop-ring {
+    display: grid;
+    place-items: center;
+    width: min(380px, 78%);
+    height: min(210px, 58%);
+    padding: 20px;
+    border: 2px dashed var(--op-accent);
+    border-radius: 24px;
+    background: var(--op-glass-2);
+    color: var(--op-ink);
+    box-shadow: 0 0 60px var(--op-accent-glow);
+    transform: translate3d(0, 0, -220px) rotateX(14deg);
+    transition: transform 0.36s var(--op-ease-spring);
+  }
+
+  .op-optical-stage[data-drop] .op-stage-drop-ring {
+    transform: translate3d(0, 0, 0) rotateX(0deg);
   }
 }
 
@@ -194,9 +296,24 @@
   }
 }
 
+@keyframes op-invite-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 18px, -40px) rotateX(8deg);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .op-stage-spinner {
+  .op-stage-spinner,
+  .op-stage-invite {
     animation: none;
+  }
+
+  .op-stage-invite:hover,
+  .op-stage-cta-primary:hover,
+  .op-stage-cta-primary:active,
+  .op-stage-cta-demo:hover {
+    transform: none;
   }
 
   .op-stage-canvas-wrap[data-animate='true'],

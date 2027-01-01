@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { PERFORMANCE_MODES, type PerformanceMode } from '../components/upscale/types'
 import { validateManifestUrl } from '../lib/updaterClient'
+import { SCENE_EFFECTS, scenePrefsActions, useScenePrefs, type SceneEffectId } from '../scene/scenePrefsStore'
 import { OPTICAL_THEMES, isOpticalThemeId } from '../scene/themes'
 import { queueStore, useQueueStore } from '../stores/queueStore'
 import { themeStore, useThemeStore } from '../stores/themeStore'
@@ -26,14 +27,17 @@ const PERFORMANCE_LABELS: Record<PerformanceMode, string> = {
 }
 
 const PREFS_STYLES = `
-.op-prefs-backdrop { position: fixed; z-index: 950; inset: 0; display: grid; place-items: center; padding: 16px; background: rgba(0, 0, 0, .5); }
-.op-prefs { display: grid; gap: 12px; width: min(480px, 100%); max-height: 90vh; overflow: auto; padding: 16px; border: 1px solid var(--nrm-border-strong, #515b64); border-radius: 10px; color: var(--nrm-text-primary, #f2f4f6); background: var(--nrm-bg-panel, #202428); font-size: 12px; }
-.op-prefs h2 { margin: 0; font-size: 15px; }
-.op-prefs label.op-prefs-field { display: grid; gap: 4px; }
-.op-prefs button, .op-prefs select, .op-prefs input[type="text"] { min-height: 30px; padding: 0 9px; border: 1px solid var(--nrm-border, #3b4249); border-radius: 5px; color: inherit; background: var(--nrm-bg-raised, #292e33); font: inherit; }
+.op-prefs-backdrop { position: fixed; z-index: 950; inset: 0; display: grid; place-items: center; padding: 16px; background: var(--op-scrim); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); animation: op-fade-in var(--op-dur-med) var(--op-ease-spring); }
+.op-prefs { display: grid; gap: 14px; width: min(520px, 100%); max-height: 90vh; overflow: auto; padding: 20px; border: 1px solid var(--op-border-strong); border-radius: 22px; color: var(--op-ink); background: var(--op-glass-3); -webkit-backdrop-filter: blur(28px) saturate(1.4); backdrop-filter: blur(28px) saturate(1.4); box-shadow: var(--op-shadow-pop), inset 0 1px 0 var(--op-rim-specular); font-size: 0.8125rem; animation: op-prefs-pop 0.3s var(--op-ease-spring) both; }
+.op-prefs h2 { margin: 0; font-size: 1.02rem; font-weight: 700; letter-spacing: -0.015em; }
+.op-prefs label.op-prefs-field { display: grid; gap: 5px; font-weight: 600; }
+.op-prefs button, .op-prefs select, .op-prefs input[type="text"] { min-height: 34px; padding: 0 12px; border: 1px solid var(--op-border-subtle); border-radius: 10px; color: inherit; background: var(--op-well); font: inherit; font-weight: 600; transition: transform var(--op-dur-fast) var(--op-ease-spring), border-color var(--op-dur-fast) var(--op-ease-spring); }
+.op-prefs button:hover { border-color: var(--op-border-strong); transform: translate3d(0, -1px, 0); }
 .op-prefs-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.op-prefs-warning { margin: 0; padding: 8px 10px; border: 1px solid #f59e0b; border-radius: 6px; color: var(--nrm-warning, #e6b45e); }
-.op-prefs-note { margin: 0; color: var(--nrm-text-muted, #a8b0b8); }
+.op-prefs-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.op-prefs-warning { margin: 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--op-warning) 55%, var(--op-border-subtle)); border-radius: 12px; background: color-mix(in srgb, var(--op-warning) 10%, var(--op-well)); color: var(--op-warning); font-size: 0.76rem; line-height: 1.45; }
+.op-prefs-note { margin: 0; color: var(--op-ink-muted); font-size: 0.75rem; font-weight: 400; line-height: 1.4; }
+@keyframes op-prefs-pop { from { opacity: 0; transform: translate3d(0, 14px, 0) scale(0.97); } }
 `
 
 export function PreferencesModal({
@@ -42,6 +46,8 @@ export function PreferencesModal({
 }: PreferencesModalProps) {
   const theme = useThemeStore((state) => state.theme)
   const performanceMode = useQueueStore((state) => state.performanceMode)
+  const sceneEffect = useScenePrefs((state) => state.effect)
+  const liteMode = useScenePrefs((state) => state.liteMode)
   const [draft, setDraft] = useState(manifestUrl)
   const [urlError, setUrlError] = useState<string | null>(null)
 
@@ -75,12 +81,37 @@ export function PreferencesModal({
           <button type="button" autoFocus onClick={onClose}>Close</button>
         </div>
 
-        <label className="op-prefs-field">
-          <span>Optical Prism theme</span>
-          <select value={theme} onChange={(event) => { if (isOpticalThemeId(event.target.value)) themeStore.setState({ theme: event.target.value }) }}>
-            {OPTICAL_THEMES.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
-          </select>
-          <span className="op-prefs-note">{OPTICAL_THEMES.find((item) => item.id === theme)?.description}</span>
+        <div className="op-prefs-grid-2">
+          <label className="op-prefs-field">
+            <span>Optical Prism theme</span>
+            <select value={theme} onChange={(event) => { if (isOpticalThemeId(event.target.value)) themeStore.setState({ theme: event.target.value }) }}>
+              {OPTICAL_THEMES.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+            </select>
+          </label>
+
+          <label className="op-prefs-field">
+            <span>3D WebGL backdrop</span>
+            <select
+              value={sceneEffect}
+              onChange={(event) => {
+                scenePrefsActions.setEffect(event.target.value as SceneEffectId)
+                if (theme === 'reference-obsidian') themeStore.setState({ theme: 'prism-caustics' })
+              }}
+            >
+              {SCENE_EFFECTS.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </label>
+        </div>
+        <p className="op-prefs-note">{OPTICAL_THEMES.find((item) => item.id === theme)?.description}</p>
+
+        <label className="op-switch-row">
+          <span>Lite mode (turn 3D scene motion &amp; glass blur off)</span>
+          <input
+            type="checkbox"
+            className="op-switch"
+            checked={liteMode}
+            onChange={(event) => scenePrefsActions.setLiteMode(event.target.checked)}
+          />
         </label>
 
         <label className="op-prefs-field">
@@ -90,9 +121,14 @@ export function PreferencesModal({
           </select>
         </label>
 
-        <label className="op-prefs-row">
-          <input type="checkbox" checked={allowCpuFallback} onChange={(event) => onAllowCpuFallbackChange(event.target.checked)} />
+        <label className="op-switch-row">
           <span>Allow Diagnostic CPU Fallback (Rung 4)</span>
+          <input
+            type="checkbox"
+            className="op-switch"
+            checked={allowCpuFallback}
+            onChange={(event) => onAllowCpuFallbackChange(event.target.checked)}
+          />
         </label>
         <p className="op-prefs-warning">
           Diagnostic only. Without a usable NVIDIA GPU, processing on the CPU can be many times slower than on CUDA and is
@@ -111,9 +147,14 @@ export function PreferencesModal({
           </div>
         </form>
 
-        <label className="op-prefs-row">
-          <input type="checkbox" checked={autoCheckEnabled} onChange={(event) => onAutoCheckChange(event.target.checked)} />
+        <label className="op-switch-row">
           <span>Check for updates automatically</span>
+          <input
+            type="checkbox"
+            className="op-switch"
+            checked={autoCheckEnabled}
+            onChange={(event) => onAutoCheckChange(event.target.checked)}
+          />
         </label>
         {updateMessage ? <p className="op-prefs-note" role="status">{updateMessage}</p> : null}
       </section>

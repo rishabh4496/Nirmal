@@ -11,6 +11,47 @@
     pointer-events: none;
   }
 
+  /* Active CompareOverlay divider knob & floating side labels */
+  .op-divider::before {
+    position: absolute;
+    top: 50%;
+    left: 14px;
+    z-index: 2;
+    width: 30px;
+    height: 30px;
+    border: 2px solid #f8fafc;
+    border-radius: 50%;
+    background: var(--op-glass-3);
+    box-shadow:
+      0 0 0 1px rgba(0, 0, 0, 0.45),
+      0 0 18px var(--op-accent-glow),
+      var(--op-shadow-pop);
+    content: '↔';
+    display: grid;
+    place-items: center;
+    color: #f8fafc;
+    font-size: 12px;
+    font-weight: 700;
+    transform: translate3d(-50%, -50%, 0);
+    transition: transform var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .op-divider:hover::before {
+    transform: translate3d(-50%, -50%, 0) scale(1.12);
+  }
+
+  .op-side-label.op-glass {
+    bottom: 62px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: var(--op-glass-2);
+    -webkit-backdrop-filter: blur(18px);
+    backdrop-filter: blur(18px);
+    font-family: var(--op-font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+  }
+
   .op-compare-layer {
     position: absolute;
     inset: 0;

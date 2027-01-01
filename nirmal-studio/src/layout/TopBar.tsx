@@ -1,15 +1,38 @@
-import { lazy, Suspense } from 'react'
-import { IconFilm, IconSettings, IconDownload } from '../components/StudioIcons'
-import { TopBarGpuPill, type TopBarGpuPillProps } from '../components/TopBarGpuPill'
-import { UpdateNotificationBanner, type UpdateNotificationBannerProps } from '../components/UpdateNotificationBanner'
-import { OPTICAL_THEMES, WORKFLOW_MODE_ACCENTS, isOpticalThemeId, shouldPauseOpticalScene, type WorkflowMode } from '../scene/themes'
-import { queueStore, useQueueStore } from '../stores/queueStore'
-import { themeStore, useThemeStore } from '../stores/themeStore'
+import { lazy, Suspense, type ReactNode } from 'react'
+import {
+  IconBolt,
+  IconDownload,
+  IconFilm,
+  IconScan,
+  IconSettings,
+  IconSpark,
+  IconSubtitles,
+  IconWand,
+} from '../components/StudioIcons.tsx'
+import { TopBarGpuPill, type TopBarGpuPillProps } from '../components/TopBarGpuPill.tsx'
+import { UpdateNotificationBanner, type UpdateNotificationBannerProps } from '../components/UpdateNotificationBanner.tsx'
+import { scenePrefsActions, useScenePrefs } from '../scene/scenePrefsStore.ts'
+import {
+  OPTICAL_THEMES,
+  WORKFLOW_MODE_ACCENTS,
+  isOpticalThemeId,
+  shouldPauseOpticalScene,
+  type WorkflowMode,
+} from '../scene/themes.ts'
+import { countQueueWork, queueStore, useQueueStore } from '../stores/queueStore.ts'
+import { themeStore, useThemeStore } from '../stores/themeStore.ts'
+import { LayoutPopoverMenu, SceneEffectsPopoverMenu, ThemeCardsPopoverMenu } from './TopBarMenus.tsx'
 
-// The emblem is the only startup consumer of three.js; load it after the shell paints.
 const StudioEmblem = lazy(() => import('../components/StudioEmblem'))
 
 export const WORKFLOW_MODES: readonly WorkflowMode[] = ['demosaic', 'deblur', 'upscale', 'convert_subtitles']
+
+const MODE_ICONS: Readonly<Record<WorkflowMode, ReactNode>> = {
+  demosaic: <IconScan size={15} />,
+  deblur: <IconWand size={15} />,
+  upscale: <IconSpark size={15} />,
+  convert_subtitles: <IconSubtitles size={15} />,
+}
 
 export interface TopBarProps {
   gpu: Omit<TopBarGpuPillProps, 'selfPoll' | 'onOpenSystem'>
@@ -21,58 +44,75 @@ export function TopBar({ gpu, update }: TopBarProps) {
   const leftBinOpen = useThemeStore((state) => state.leftBinOpen)
   const modelHubOpen = useThemeStore((state) => state.modelHubOpen)
   const workflowMode = useQueueStore((state) => state.workflowMode)
+  const pendingJobs = useQueueStore((state) => countQueueWork(state.batches).pending)
+  const liteMode = useScenePrefs((state) => state.liteMode)
   const isProcessing = gpu.isProcessing === true
-  const emblemPaused = shouldPauseOpticalScene({ isInferring: isProcessing, theme })
+  const emblemPaused = shouldPauseOpticalScene({ isInferring: isProcessing, paused: liteMode, theme })
 
   return (
     <header className="op-topbar">
       <div className="op-topbar-group op-topbar-brand">
-        <Suspense fallback={null}>
-          <StudioEmblem paused={emblemPaused} suspendWebgl={isProcessing} />
+        <Suspense fallback={<span className="emblem-fallback" aria-hidden="true" />}>
+          <StudioEmblem paused={emblemPaused} suspendWebgl={isProcessing || liteMode} />
         </Suspense>
-        <strong className="op-topbar-title">Nirmal Studio</strong>
+        <div className="op-brand-lockup">
+          <strong className="op-topbar-title">Nirmal Studio</strong>
+          <small className="op-brand-tag">Optical Prism v2</small>
+        </div>
         <button
           type="button"
           className="op-topbar-button"
           aria-pressed={leftBinOpen}
+          title={leftBinOpen ? 'Hide Media Bin shelf' : 'Show Media Bin shelf'}
           onClick={() => themeStore.setState({ leftBinOpen: !leftBinOpen })}
         >
-          <IconFilm size={14} />
+          <IconFilm size={15} />
           <span>Media Bin</span>
         </button>
       </div>
 
       <nav className="op-topbar-group op-mode-pills" aria-label="Workflow mode">
-        {WORKFLOW_MODES.map((mode) => (
-          <button
-            key={mode}
-            type="button"
-            className="op-mode-pill"
-            data-mode={mode}
-            aria-pressed={workflowMode === mode}
-            style={workflowMode === mode ? { borderColor: WORKFLOW_MODE_ACCENTS[mode].hex, background: WORKFLOW_MODE_ACCENTS[mode].softRgba } : undefined}
-            onClick={() => queueStore.setState({ workflowMode: mode })}
-          >
-            {WORKFLOW_MODE_ACCENTS[mode].label}
-          </button>
-        ))}
+        {WORKFLOW_MODES.map((mode) => {
+          const active = workflowMode === mode
+          return (
+            <button
+              key={mode}
+              type="button"
+              className="op-mode-pill"
+              data-mode={mode}
+              aria-pressed={active}
+              onClick={() => queueStore.setState({ workflowMode: mode })}
+            >
+              {MODE_ICONS[mode]}
+              <span>{WORKFLOW_MODE_ACCENTS[mode].label}</span>
+              {active && pendingJobs > 0 && (
+                <b className="op-mode-count" aria-label={`${pendingJobs} active in queue`}>{pendingJobs}</b>
+              )}
+            </button>
+          )
+        })}
       </nav>
 
       <div className="op-topbar-group op-topbar-actions">
         <TopBarGpuPill {...gpu} selfPoll={false} onOpenSystem={() => themeStore.setState({ preferencesOpen: true })} />
+        <LayoutPopoverMenu />
         <button
           type="button"
-          className="op-topbar-button"
-          aria-expanded={modelHubOpen}
-          aria-haspopup="dialog"
-          onClick={() => themeStore.setState({ modelHubOpen: !modelHubOpen })}
+          className="op-topbar-button op-lite-toggle"
+          aria-pressed={liteMode}
+          title={liteMode ? 'Lite mode is on (3D scene & blur paused). Click to restore 3D glass.' : 'Lite mode: turn 3D background and glass blur off'}
+          onClick={() => scenePrefsActions.setLiteMode(!liteMode)}
         >
-          <IconDownload size={14} />
-          <span>Model Hub</span>
+          <IconBolt size={14} />
+          <span className="op-menu-label">Lite</span>
         </button>
+        <SceneEffectsPopoverMenu />
+        <ThemeCardsPopoverMenu />
+        {/* Accessible & Visual-QA synchronized native select mirror */}
         <select
-          className="op-topbar-select"
+          className="visually-hidden op-topbar-select"
           aria-label="Optical Prism theme"
+          tabIndex={-1}
           value={theme}
           onChange={(event) => {
             if (isOpticalThemeId(event.target.value)) themeStore.setState({ theme: event.target.value })
@@ -85,7 +125,18 @@ export function TopBar({ gpu, update }: TopBarProps) {
         <button
           type="button"
           className="op-topbar-button"
+          aria-expanded={modelHubOpen}
+          aria-haspopup="dialog"
+          onClick={() => themeStore.setState({ modelHubOpen: !modelHubOpen })}
+        >
+          <IconDownload size={15} />
+          <span>Model Hub</span>
+        </button>
+        <button
+          type="button"
+          className="op-topbar-button op-icon-only"
           aria-label="Preferences"
+          title="Preferences"
           onClick={() => themeStore.setState({ preferencesOpen: true })}
         >
           <IconSettings size={15} />

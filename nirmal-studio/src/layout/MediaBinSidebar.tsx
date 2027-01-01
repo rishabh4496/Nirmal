@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
 import { MediaDropzone, extractBaseName, isLikelyImagePath, isLikelyMediaPath } from '../components/MediaDropzone.tsx'
 import type { DraftSourceItem } from '../components/upscale/types.ts'
@@ -13,6 +13,7 @@ import {
   type PickerResult,
   type SourcePathInspection,
 } from '../lib/upscalePicker.ts'
+import { loadInteractiveStageDemo } from '../stage/demoShowcase.ts'
 import { stageStore, useStageStore } from '../stores/stageStore.ts'
 import { timelineStore } from '../stores/timelineStore.ts'
 
@@ -150,21 +151,46 @@ function applyProbe(id: string, patch: Partial<MediaBinItem>) {
 }
 
 const BIN_STYLES = `
-.op-media-bin { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow: auto; padding: 10px; color: var(--nrm-text-primary, #f2f4f6); font-size: 12px; }
-.op-media-bin .m3-dropzone-shell { padding: 10px; }
+.op-media-bin { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow: auto; padding: 12px; color: var(--op-ink); font-size: 0.78rem; perspective: 800px; }
+.op-media-bin-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.op-media-bin-head strong { font-size: 0.84rem; font-weight: 700; letter-spacing: -0.01em; }
+.op-media-bin-count { padding: 2px 8px; border-radius: 999px; background: var(--op-well); border: 1px solid var(--op-border-subtle); color: var(--op-ink-muted); font-family: var(--op-font-mono); font-size: 0.68rem; }
+.op-media-bin .m3-dropzone-shell { padding: 12px; border: 1.5px dashed var(--op-border-strong); border-radius: 14px; background: var(--op-well); transition: border-color var(--op-dur-fast) var(--op-ease-spring), transform var(--op-dur-fast) var(--op-ease-spring); }
+.op-media-bin .m3-dropzone-shell:hover { border-color: var(--op-accent); }
 .op-media-bin .m3-dropzone-main { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.op-media-bin .m3-dropzone-copy h3, .op-media-bin .m3-dropzone-copy strong { font-size: 0.78rem; font-weight: 600; color: var(--op-ink); margin: 0; }
 .op-media-bin .m3-dropzone-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.op-media-bin .m3-dropzone-actions button { flex: 1 1 auto; min-height: 30px; padding: 0 10px; border: 1px solid var(--op-border-subtle); border-radius: 9px; background: var(--op-glass-2); color: var(--op-ink); font-size: 0.74rem; font-weight: 600; transition: transform var(--op-dur-fast) var(--op-ease-spring); }
+.op-media-bin .m3-dropzone-actions button:hover { border-color: var(--op-accent); transform: translate3d(0, -1px, 0); }
 .op-media-bin .m3-dropzone-chips-area, .op-media-bin .m3-dropzone-copy p, .op-media-bin .m3-dropzone-icon-wrap { display: none; }
-.op-media-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.op-media-item { display: flex; align-items: stretch; border: 1px solid var(--nrm-border, #3b4249); border-radius: 6px; background: var(--nrm-bg-panel, #202428); }
-.op-media-item[data-active="true"] { border-color: var(--nrm-accent, #79bfff); }
-.op-media-select { display: grid; flex: 1; min-width: 0; gap: 4px; padding: 7px 8px; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
-.op-media-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.op-media-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.op-media-item { display: flex; align-items: stretch; border: 1.5px solid var(--op-border-subtle); border-radius: 13px; background: var(--op-well); transform: perspective(700px) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)); transition: transform var(--op-dur-fast) var(--op-ease-spring), border-color var(--op-dur-fast) var(--op-ease-spring); }
+.op-media-item:hover { border-color: var(--op-border-strong); }
+.op-media-item[data-active="true"] { border-color: var(--op-accent); background: color-mix(in srgb, var(--op-accent) 10%, var(--op-well)); box-shadow: 0 8px 22px var(--op-accent-soft); }
+.op-media-select { display: grid; flex: 1; min-width: 0; gap: 5px; padding: 9px 10px; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.op-media-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
 .op-media-badges { display: flex; flex-wrap: wrap; gap: 4px; }
-.op-media-badges span { padding: 1px 5px; border: 1px solid var(--nrm-border, #3b4249); border-radius: 4px; color: var(--nrm-text-muted, #a8b0b8); font-size: 10px; }
-.op-media-remove { width: 28px; border: 0; color: var(--nrm-text-muted, #a8b0b8); background: transparent; cursor: pointer; }
-.op-media-note { margin: 0; color: var(--nrm-text-muted, #a8b0b8); }
+.op-media-badges span { padding: 2px 6px; border: 1px solid var(--op-border-subtle); border-radius: 6px; background: rgba(255, 255, 255, 0.03); color: var(--op-ink-muted); font-family: var(--op-font-mono); font-size: 0.65rem; }
+.op-media-remove { width: 30px; border: 0; border-radius: 0 12px 12px 0; color: var(--op-ink-muted); background: transparent; font-size: 15px; cursor: pointer; }
+.op-media-remove:hover { color: var(--op-danger); background: rgba(248, 113, 113, 0.1); }
+.op-media-note { margin: 0; color: var(--op-ink-muted); font-size: 0.74rem; line-height: 1.4; }
+.op-media-empty-demo { min-height: 32px; padding: 0 12px; border: 1px solid var(--op-border-strong); border-radius: 10px; background: var(--op-well); color: var(--op-ink-muted); font-size: 0.74rem; font-weight: 600; transition: border-color var(--op-dur-fast) var(--op-ease-spring), color var(--op-dur-fast) var(--op-ease-spring); }
+.op-media-empty-demo:hover { border-color: var(--op-accent); color: var(--op-ink); }
 `
+
+function tiltClipCard(event: PointerEvent<HTMLLIElement>): void {
+  const rect = event.currentTarget.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  const nx = (event.clientX - rect.left) / rect.width - 0.5
+  const ny = (event.clientY - rect.top) / rect.height - 0.5
+  event.currentTarget.style.setProperty('--rx', `${(-ny * 7).toFixed(2)}deg`)
+  event.currentTarget.style.setProperty('--ry', `${(nx * 8).toFixed(2)}deg`)
+}
+
+function resetClipCard(event: PointerEvent<HTMLLIElement>): void {
+  event.currentTarget.style.setProperty('--rx', '0deg')
+  event.currentTarget.style.setProperty('--ry', '0deg')
+}
 
 export function mediaBadges(item: MediaBinItem): string[] {
   const badges = [item.mediaKind === 'image' ? 'Image' : 'Video']
@@ -256,6 +282,10 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
   return (
     <aside className="op-media-bin" aria-label="Media Bin">
       <style>{BIN_STYLES}</style>
+      <div className="op-media-bin-head">
+        <strong>Media Bin</strong>
+        <span className="op-media-bin-count">{mediaBin.length} {mediaBin.length === 1 ? 'clip' : 'clips'}</span>
+      </div>
       <MediaDropzone
         variant="overview"
         sources={sources}
@@ -263,10 +293,22 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
         onBrowseFolder={() => { void pickUpscaleFolder('Add a batch folder').then((result) => handlePicked(result, 'directory')) }}
         onAddPaths={addPaths}
       />
+      {mediaBin.length === 0 ? (
+        <button type="button" className="op-media-empty-demo" onClick={loadInteractiveStageDemo}>
+          Load interactive calibration clip
+        </button>
+      ) : null}
       {notice ? <p className="op-media-note" role="status">{notice}</p> : null}
       <ul className="op-media-list">
         {mediaBin.map((item) => (
-          <li key={item.id} className="op-media-item" data-active={item.id === activeId} title={item.path}>
+          <li
+            key={item.id}
+            className="op-media-item"
+            data-active={item.id === activeId}
+            title={item.path.startsWith('data:') ? item.name : item.path}
+            onPointerMove={tiltClipCard}
+            onPointerLeave={resetClipCard}
+          >
             <button type="button" className="op-media-select" aria-pressed={item.id === activeId} onClick={() => { if (item.id !== activeId) activateMedia(item) }}>
               <span className="op-media-name">{item.name}</span>
               <span className="op-media-badges">{mediaBadges(item).map((badge) => <span key={badge}>{badge}</span>)}</span>

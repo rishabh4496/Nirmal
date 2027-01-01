@@ -1,3 +1,4 @@
+import type { PointerEvent } from 'react'
 import { queueActions, useQueueStore } from '../stores/queueStore.ts'
 import { useTelemetryStore } from '../stores/telemetryStore.ts'
 import type { GpuAccelerationRung } from '../lib/telemetry_types.ts'
@@ -15,7 +16,7 @@ const INSTALL_LABELS: Record<InstallState, string> = {
   ready: 'Ready',
   installed: 'Installed, not ready',
   missing: 'Not installed',
-  unknown: 'Status unknown',
+  unknown: 'Standby',
 }
 
 const SLOT_TITLES: Record<SpecialistSlot, string> = {
@@ -27,8 +28,24 @@ const SLOT_TITLES: Record<SpecialistSlot, string> = {
 function select(card: SpecialistCard, selected: boolean): void {
   if (card.slot === 'restoration') queueActions.updateRestoration({ model_id: card.id })
   else if (card.slot === 'upscale') queueActions.updateUpscale({ model_id: card.id, family: 'fast' })
-  // Clicking the active deblur card again hands the choice back to automatic routing.
   else queueActions.updateRestoration({ blur_backend: selected ? 'auto' : card.id as 'restormer_defocus' | 'restormer_motion' })
+}
+
+function tiltCard(event: PointerEvent<HTMLElement>): void {
+  if (typeof document !== 'undefined' && document.documentElement.hasAttribute('data-calm')) return
+  const box = event.currentTarget.getBoundingClientRect()
+  if (box.width <= 0 || box.height <= 0) return
+  const x = (event.clientX - box.left) / box.width
+  const y = (event.clientY - box.top) / box.height
+  event.currentTarget.style.setProperty('--rx', `${((0.5 - y) * 10).toFixed(2)}deg`)
+  event.currentTarget.style.setProperty('--ry', `${((x - 0.5) * 12).toFixed(2)}deg`)
+  event.currentTarget.style.setProperty('--gx', `${(x * 100).toFixed(1)}%`)
+  event.currentTarget.style.setProperty('--gy', `${(y * 100).toFixed(1)}%`)
+}
+
+function resetTilt(event: PointerEvent<HTMLElement>): void {
+  event.currentTarget.style.setProperty('--rx', '0deg')
+  event.currentTarget.style.setProperty('--ry', '0deg')
 }
 
 export function ModelCards({ slot, statuses, licenseOk, onOpenModelHub }: {
@@ -60,17 +77,29 @@ export function ModelCards({ slot, statuses, licenseOk, onOpenModelHub }: {
           const status = statuses[card.hubId] ?? 'unknown'
           const blocked = card.licensed === true && !licenseOk
           return (
-            <article key={card.id} className="op-model-card" data-model={card.id} data-selected={selected}>
+            <article
+              key={card.id}
+              className="op-model-card"
+              data-model={card.id}
+              data-selected={selected}
+              onPointerMove={tiltCard}
+              onPointerLeave={resetTilt}
+            >
               <button type="button" className="op-model-select" aria-pressed={selected} onClick={() => select(card, selected)}>
-                <strong>{card.label}</strong>
+                <span className="op-model-head">
+                  <strong>{card.label}</strong>
+                  {selected && <span className="op-model-active-dot" aria-hidden="true" />}
+                </span>
                 <small>{card.detail}</small>
               </button>
               <div className="op-model-meta">
-                <span className="op-badge" data-rung={rung ?? 'unknown'}>{rung ? RUNG_LABELS[rung] : 'GPU rung pending'}</span>
+                <span className="op-badge op-badge-rung" data-rung={rung ?? 'unknown'}>
+                  {rung ? RUNG_LABELS[rung] : 'CUDA Rung Auto'}
+                </span>
                 <span className="op-badge" data-status={status}>{INSTALL_LABELS[status]}</span>
                 {card.licensed && (
                   <span className="op-badge" data-license={licenseOk ? 'accepted' : 'declined'}>
-                    {licenseOk ? 'License accepted' : 'License declined'}
+                    {licenseOk ? 'License accepted' : 'License required'}
                   </span>
                 )}
                 {onOpenModelHub && (blocked || status === 'missing' || status === 'installed') && (

@@ -11,7 +11,11 @@ import { queueStore, stageStore, telemetryStore, timelineStore } from '../stores
 import { createTransientStore } from '../stores/stageStore'
 import type { WorkflowMode } from '../contracts/opticalStudioContract'
 import { stageNoticeStore } from './diagnostics'
+import { getSyntheticPinnable } from './demoShowcase'
 import { onInstantFrameRequest, spanAt } from './transport'
+
+const isSyntheticMediaPath = (path: string | null | undefined): boolean =>
+  Boolean(path && (path.startsWith('data:') || path.startsWith('blob:')))
 
 const SETTLE_MS = 90
 const SCRUB_INTERVAL_MS = 80
@@ -181,7 +185,15 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
       timer = 0
       const media = stageStore.getState().activeMedia
       const { isPlaying, currentFrame, spans } = timelineStore.getState()
-      if (!media || !client || isPlaying) return
+      if (!media || isPlaying) return
+      if (isSyntheticMediaPath(media.path)) {
+        latest.current = getSyntheticPinnable(media.id, currentFrame)
+        if (previewMetaStore.getState().mediaId === media.id) {
+          previewMetaStore.setState({ frameIndex: currentFrame })
+        }
+        return
+      }
+      if (!client) return
       const frame = media.mediaKind === 'image' ? 0 : currentFrame
       const excluded = queueStore.getState().coverageMode === 'auto_spans'
         && spanAt(spans, frame)?.included === false
@@ -218,6 +230,7 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
     scheduleRef.current = schedule
 
     const markStale = () => {
+      if (isSyntheticMediaPath(stageStore.getState().activeMedia?.path)) return
       if (stageStore.getState().instantPhase !== 'source') stageStore.setState({ instantPhase: 'source' })
     }
     const unsubscribers = [
@@ -246,10 +259,15 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
       }),
       stageStore.subscribe((state, prev) => {
         if (state.activeMedia?.id !== prev.activeMedia?.id) {
+          if (isSyntheticMediaPath(state.activeMedia?.path)) {
+            latest.current = getSyntheticPinnable(state.activeMedia?.id ?? null, timelineStore.getState().currentFrame)
+            stageNoticeStore.setState({ previewError: null })
+            return
+          }
           abandon()
           stageNoticeStore.setState({ previewError: null })
           schedule()
-        } else if (state.manualStrokes !== prev.manualStrokes || state.cropBox !== prev.cropBox) {
+        } else if (!isSyntheticMediaPath(state.activeMedia?.path) && (state.manualStrokes !== prev.manualStrokes || state.cropBox !== prev.cropBox)) {
           schedule()
         }
       }),
