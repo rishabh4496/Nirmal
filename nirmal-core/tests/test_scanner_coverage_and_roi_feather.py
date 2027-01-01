@@ -664,7 +664,7 @@ def test_torch_zero_copy_tensor_feather_compositing() -> None:
         composite_crop_into_frame_torch,
     )
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     crop_rect = CropRect(16, 16, 112, 112)
     roi = CropRect(36, 36, 92, 92)
 
