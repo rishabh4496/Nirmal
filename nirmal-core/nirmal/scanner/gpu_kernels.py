@@ -80,7 +80,16 @@ def _gray(torch, image):
     return image[..., 0] * 0.299 + image[..., 1] * 0.587 + image[..., 2] * 0.114
 
 
-def _batch_period_support(torch, gradient, prefix, periods: Sequence[int], axis: int):
+def _batch_period_support(
+    torch,
+    gradient,
+    prefix,
+    periods: Sequence[int],
+    axis: int,
+    *,
+    ratio_threshold: float = 3.2,
+    edge_threshold: float = 8.0,
+):
     if axis == 1:
         sampled_gradient = gradient[::2, :]
         sampled_prefix = prefix[::2, :]
@@ -122,14 +131,25 @@ def _batch_period_support(torch, gradient, prefix, periods: Sequence[int], axis:
 
     edge = torch.minimum(left_edge, right_edge)
     ratio = (edge.to(torch.float64) / (interior + 2.0)).to(torch.float32)
-    supported = (ratio >= 3.2) & (edge >= 8.0) & valid
+    supported = (ratio >= ratio_threshold) & (edge >= edge_threshold) & valid
     counts = supported.sum(dim=(1, 2))
     ratio_sums = (torch.clamp_max(ratio, 12.0) * supported).sum(dim=(1, 2))
     scores = torch.sqrt(counts.to(torch.float32)) * ratio_sums / counts.clamp_min(1).to(torch.float32)
     return scores
 
 
-def _period_map(torch, gradient, prefix, period: int, axis: int, height: int, width: int):
+def _period_map(
+    torch,
+    gradient,
+    prefix,
+    period: int,
+    axis: int,
+    height: int,
+    width: int,
+    *,
+    ratio_threshold: float = 3.2,
+    edge_threshold: float = 8.0,
+):
     if axis == 1:
         starts = torch.arange(gradient.shape[1] - period, device=gradient.device, dtype=torch.long)
         end = starts + period - 1
@@ -137,7 +157,7 @@ def _period_map(torch, gradient, prefix, period: int, axis: int, height: int, wi
         interior = (prefix[:, end] - prefix[:, starts]) / float(period - 1)
         edge = torch.minimum(gradient[:, starts], gradient[:, edge_end])
         ratio = (edge.to(torch.float64) / (interior + 2.0)).to(torch.float32)
-        supported = (ratio >= 3.2) & (edge >= 8.0)
+        supported = (ratio >= ratio_threshold) & (edge >= edge_threshold)
         values = torch.where(supported, torch.clamp_max(ratio / 5.0, 2.2), 0.0)
         values = torch.nn.functional.pad(values, (0, period + 1))[:, :width]
         left, right = period // 2, (period - 1) // 2
@@ -153,7 +173,7 @@ def _period_map(torch, gradient, prefix, period: int, axis: int, height: int, wi
     interior = (prefix[end, :] - prefix[starts, :]) / float(period - 1)
     edge = torch.minimum(gradient[starts, :], gradient[edge_end, :])
     ratio = (edge.to(torch.float64) / (interior + 2.0)).to(torch.float32)
-    supported = (ratio >= 3.2) & (edge >= 8.0)
+    supported = (ratio >= ratio_threshold) & (edge >= edge_threshold)
     values = torch.where(supported, torch.clamp_max(ratio / 5.0, 2.2), 0.0)
     values = torch.nn.functional.pad(values, (0, 0, 0, period + 1))[:height, :]
     top, bottom = period // 2, (period - 1) // 2
@@ -169,22 +189,32 @@ def detect_mosaic_blocks_gpu(
     *,
     min_block: int = 4,
     max_block: int = 64,
-    min_area_percent: float = 0.25,
+    min_area_percent: float | None = None,
+    sensitivity: Any = "balanced",
 ):
     """Find repeated pixelation grids on CUDA with the CPU detector's scoring."""
 
     if type(min_block) is not int or type(max_block) is not int or min_block < 2 or max_block < min_block:
         raise ValueError("block range must contain positive integer periods")
-    if not math.isfinite(min_area_percent) or not 0.0 <= min_area_percent <= 100.0:
-        raise ValueError("min_area_percent must be in [0, 100]")
-    torch = _torch_cuda()
-    from .multi_pattern import MosaicCandidate, _component_boxes, _dedupe_mosaics
+    from .frequency import get_sensitivity_calibration
+    from .multi_pattern import MosaicCandidate, _component_boxes, _dedupe_mosaics, _fundamental_pitch
     from .types import Box
+
+    cal = get_sensitivity_calibration(sensitivity)
+    resolved_min_area = cal.mosaic_min_area_percent if min_area_percent is None else min_area_percent
+    if not math.isfinite(resolved_min_area) or not 0.0 <= resolved_min_area <= 100.0:
+        raise ValueError("min_area_percent must be in [0, 100]")
+    ratio_thresh = cal.mosaic_ratio_threshold
+    edge_thresh = cal.mosaic_edge_threshold
+    grid_score_min = cal.mosaic_grid_score_min
+    conf_min = cal.mosaic_confidence_min
+    torch = _torch_cuda()
 
     with torch.inference_mode():
         image = _input_tensor(torch, frame_rgb)
         height, width = image.shape[:2]
         gray = _gray(torch, image)
+        gray_cpu = gray.cpu().numpy()
         gx = torch.abs(torch.diff(gray, dim=1))
         gy = torch.abs(torch.diff(gray, dim=0))
         # One prefix sum per full gradient axis serves period ranking and final maps.
@@ -205,7 +235,17 @@ def detect_mosaic_blocks_gpu(
             score_chunks = []
             for offset in range(0, len(period_values), chunk_size):
                 chunk = period_values[offset:offset + chunk_size]
-                score_chunks.append(_batch_period_support(torch, gradient, prefix, chunk, axis))
+                score_chunks.append(
+                    _batch_period_support(
+                        torch,
+                        gradient,
+                        prefix,
+                        chunk,
+                        axis,
+                        ratio_threshold=ratio_thresh,
+                        edge_threshold=edge_thresh,
+                    )
+                )
             if score_chunks:
                 supports = torch.cat(score_chunks).cpu().tolist()
                 output.extend((float(score), period) for score, period in zip(supports, period_values) if score > 0.0)
@@ -227,10 +267,21 @@ def detect_mosaic_blocks_gpu(
             if len(y_selected) >= 9:
                 break
 
-        x_maps = {period: _period_map(torch, gx, prefix_x, period, 1, height, width) for period in x_selected}
-        y_maps = {period: _period_map(torch, gy, prefix_y, period, 0, height, width) for period in y_selected}
-        minimum_area = width * height * min_area_percent / 100.0
-        minimum_overlap_pixels = max(1, int(minimum_area * 0.05))
+        x_maps = {
+            period: _period_map(
+                torch, gx, prefix_x, period, 1, height, width,
+                ratio_threshold=ratio_thresh, edge_threshold=edge_thresh,
+            )
+            for period in x_selected
+        }
+        y_maps = {
+            period: _period_map(
+                torch, gy, prefix_y, period, 0, height, width,
+                ratio_threshold=ratio_thresh, edge_threshold=edge_thresh,
+            )
+            for period in y_selected
+        }
+        minimum_area = width * height * resolved_min_area / 100.0
         candidates = []
         pair_values = [(bw, bh) for bw in x_selected for bh in y_selected]
         pair_chunk = 4
@@ -240,9 +291,9 @@ def detect_mosaic_blocks_gpu(
                 torch.maximum(x_maps[bw], y_maps[bh])
                 for bw, bh in current_pairs
             ])
-            masks = grids >= 0.78
+            masks = grids >= grid_score_min
             overlaps = torch.stack([
-                (x_maps[bw] >= 0.78) & (y_maps[bh] >= 0.78)
+                (x_maps[bw] >= grid_score_min) & (y_maps[bh] >= grid_score_min)
                 for bw, bh in current_pairs
             ])
             counts = overlaps.sum(dim=(1, 2)).cpu().tolist()
@@ -251,16 +302,17 @@ def detect_mosaic_blocks_gpu(
             for pair_index, ((block_w, block_h), count) in enumerate(
                 zip(current_pairs, counts)
             ):
-                # Reject pairs with negligible two-axis evidence before CPU labeling,
-                # without penalizing small localized mosaics against global frame union.
-                if count < minimum_overlap_pixels:
+                is_fine_pair = max(block_w, block_h) <= 8
+                if is_fine_pair:
+                    two_axis_ratio = 0.01 if cal.preset == "aggressive" else 0.02
+                else:
+                    two_axis_ratio = 0.015 if cal.preset == "aggressive" else 0.025
+                if count < max(1, int(minimum_area * two_axis_ratio)):
                     continue
                 active_rows = np.flatnonzero(row_presence[pair_index])
                 active_columns = np.flatnonzero(column_presence[pair_index])
                 if active_rows.size == 0 or active_columns.size == 0:
                     continue
-                # Both axes must overlap for a meaningful lattice; retain a block
-                # of surrounding union evidence so component edges and scores stay exact.
                 y0 = max(0, int(active_rows[0]) - block_h)
                 y1 = min(height, int(active_rows[-1]) + block_h + 1)
                 x0 = max(0, int(active_columns[0]) - block_w)
@@ -271,24 +323,40 @@ def detect_mosaic_blocks_gpu(
                     continue
                 compact = compact_mask.to(device="cpu", dtype=torch.uint8).numpy().astype(bool, copy=False)
                 grid_score = grids[pair_index]
+                overlap_map = overlaps[pair_index]
                 for cx0, cy0, cx1, cy1, fill in _component_boxes(compact):
                     box_x0, box_y0 = x0 + cx0, y0 + cy0
                     box_x1, box_y1 = x0 + cx1, y0 + cy1
                     area = (box_x1 - box_x0) * (box_y1 - box_y0)
                     if area < minimum_area or fill < 0.22:
                         continue
+                    both_count = int(overlap_map[box_y0:box_y1, box_x0:box_x1].sum().item())
+                    if float(both_count) < max(1.0, area * two_axis_ratio):
+                        continue
                     region_score = float(grid_score[box_y0:box_y1, box_x0:box_x1].mean().item())
-                    confidence = float(np.clip((region_score - 0.52) / 1.35, 0.0, 1.0))
-                    if confidence < 0.12:
+                    confidence = float(np.clip((region_score - (grid_score_min - 0.26)) / 1.35, 0.0, 1.0))
+                    if confidence < conf_min:
                         continue
                     pad_x, pad_y = block_w // 2, block_h // 2
+                    core = gray_cpu[box_y0:box_y1, box_x0:box_x1]
+                    eff_w = (
+                        _fundamental_pitch(np.median(np.abs(np.diff(core, axis=1)), axis=0), block_w, min_block=min_block)
+                        if core.shape[1] >= 8
+                        else block_w
+                    )
+                    eff_h = (
+                        _fundamental_pitch(np.median(np.abs(np.diff(core, axis=0)), axis=1), block_h, min_block=min_block)
+                        if core.shape[0] >= 8
+                        else block_h
+                    )
                     box = Box(
                         float(max(0, box_x0 - pad_x)),
                         float(max(0, box_y0 - pad_y)),
                         float(min(width, box_x1 + pad_x)),
                         float(min(height, box_y1 + pad_y)),
                     )
-                    candidates.append(MosaicCandidate(box, block_w, block_h, confidence))
+                    artifact_type = "mosaic_fine" if max(eff_w, eff_h) <= 8 else "mosaic_coarse"
+                    candidates.append(MosaicCandidate(box, eff_w, eff_h, confidence, artifact_type))
         return _dedupe_mosaics(candidates)[:32]
 
 
