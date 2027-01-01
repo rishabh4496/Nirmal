@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#090A0D" />
+    <title>Nirmal Studio</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: "Segoe UI Variable", "Segoe UI", sans-serif;
+        background: #090a0d;
+        color: #f3f0f5;
+      }
+      * { box-sizing: border-box; }
+      html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+      body {
+        display: grid;
+        place-items: center;
+        background:
+          radial-gradient(ellipse at 50% 9%, rgba(97, 77, 134, .19), transparent 50%),
+          radial-gradient(ellipse at 4% 100%, rgba(39, 107, 119, .10), transparent 46%),
+          #090a0d;
+      }
+      main {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        padding: 31px 38px 25px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: space-between;
+        border: 1px solid rgba(255, 255, 255, .075);
+        background: linear-gradient(152deg, rgba(255,255,255,.035), transparent 38%, rgba(255,255,255,.012));
+      }
+      .emblem {
+        width: 84px;
+        height: 84px;
+        filter: drop-shadow(0 0 18px rgba(121, 156, 228, .16));
+      }
+      .brand { display: grid; justify-items: center; gap: 7px; margin-top: -5px; }
+      .name { font-size: 14px; letter-spacing: .24em; font-weight: 600; text-transform: uppercase; }
+      .version { color: #777780; font-size: 10px; letter-spacing: .12em; }
+      .status {
+        width: 100%;
+        display: grid;
+        gap: 12px;
+        color: #aaa9b2;
+        font-size: 11px;
+        letter-spacing: .035em;
+      }
+      .status-line { display: flex; justify-content: space-between; gap: 18px; align-items: center; }
+      .status-label { color: #e7e3ed; }
+      .status-meta { color: #777780; font-variant-numeric: tabular-nums; }
+      .track {
+        position: relative;
+        height: 2px;
+        width: 100%;
+        overflow: hidden;
+        border-radius: 2px;
+        background: rgba(218, 218, 232, .11);
+      }
+      .beam {
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 32%;
+        border-radius: inherit;
+        opacity: .9;
+        background: linear-gradient(90deg, rgba(113, 170, 208, .15), #9bbce9 45%, #ddc3fa);
+        box-shadow: 0 0 10px rgba(151, 180, 234, .38);
+        animation: prism-pass 1.65s cubic-bezier(.45,0,.55,1) infinite;
+      }
+      @keyframes prism-pass {
+        0% { transform: translateX(-110%); opacity: .18; }
+        20% { opacity: .88; }
+        80% { opacity: .88; }
+        100% { transform: translateX(325%); opacity: .18; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .beam { animation-duration: 3s; }
+      }
+    </style>
+  </head>
+  <body>
+    <main aria-label="Nirmal Studio startup">
+      <svg class="emblem" viewBox="0 0 96 96" role="img" aria-label="Optical Prism emblem" fill="none">
+        <path d="M48 8 87 77H9L48 8Z" stroke="#C6C9DD" stroke-opacity=".84" stroke-width="1.2" />
+        <path d="M48 21 74 68H22L48 21Z" stroke="#8FB5D5" stroke-opacity=".79" stroke-width="1.2" />
+        <path d="m48 31 19 34H29l19-34Z" stroke="#D7BCEF" stroke-opacity=".84" stroke-width="1.2" />
+        <path d="M48 8v23M9 77l20-12m58 12L67 65" stroke="#A8BDD8" stroke-opacity=".48" stroke-width=".8" />
+        <circle cx="48" cy="48" r="2.2" fill="#E4D5F5" />
+        <path d="m51 48 22-8m-22 8 23 2m-23-2 20 11" stroke="#AABED9" stroke-opacity=".7" stroke-width=".8" />
+      </svg>
+      <section class="brand">
+        <div class="name">Nirmal Studio</div>
+        <div class="version">OPTICAL PRISM · 1.7.1</div>
+      </section>
+      <section class="status" aria-live="polite" aria-atomic="true">
+        <div class="status-line">
+          <span class="status-label" id="milestone">Checking local GPU runtime</span>
+          <span class="status-meta" id="status-meta">LOCAL · OFFLINE</span>
+        </div>
+        <div class="track" aria-hidden="true"><span class="beam"></span></div>
+      </section>
+    </main>
+    <script type="module" src="./splash.ts"></script>
+  </body>
+</html>

@@ -15,6 +15,12 @@ export default defineConfig({
   build: {
     // The pinned, lazily loaded Three.js renderer is about 537 kB minified.
     chunkSizeWarningLimit: 550,
+    rollupOptions: {
+      input: {
+        main: 'index.html',
+        splash: 'splash/index.html',
+      },
+    },
   },
   envPrefix: ['VITE_', 'TAURI_ENV_'],
 })

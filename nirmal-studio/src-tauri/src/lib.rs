@@ -2,8 +2,10 @@ use serde::Serialize;
 use tauri::{Manager, State};
 
 mod core_runtime;
+mod job_object;
 use core_runtime::{
-    CoreConnection, CoreLogTailResponse, CoreRuntime, RuntimeConfigSnapshot, UserRuntimeConfig,
+    CoreConnection, CoreLogTailResponse, CoreRuntime, RuntimeConfigSnapshot, StartupMilestone,
+    UserRuntimeConfig,
 };
 pub mod bootstrap;
 pub use core_runtime::inject_managed_ffmpeg_env;
@@ -52,6 +54,26 @@ fn get_shell_status(runtime: State<'_, std::sync::Arc<CoreRuntime>>) -> ShellSta
 #[tauri::command]
 fn get_core_connection(runtime: State<'_, std::sync::Arc<CoreRuntime>>) -> CoreConnection {
     runtime.connection()
+}
+
+#[tauri::command]
+fn get_startup_milestone(runtime: State<'_, std::sync::Arc<CoreRuntime>>) -> StartupMilestone {
+    runtime.startup_milestone()
+}
+
+#[tauri::command]
+fn complete_splash_transition(app: tauri::AppHandle) -> Result<(), String> {
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| "The Studio window is unavailable.".to_owned())?;
+    main.show()
+        .map_err(|error| format!("Could not show the Studio window: {error}"))?;
+    main.set_focus()
+        .map_err(|error| format!("Could not focus the Studio window: {error}"))?;
+    if let Some(splash) = app.get_webview_window("splash") {
+        let _ = splash.close();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -384,6 +406,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_shell_status,
             get_core_connection,
+            get_startup_milestone,
+            complete_splash_transition,
             get_runtime_config,
             save_runtime_config,
             reset_runtime_config,

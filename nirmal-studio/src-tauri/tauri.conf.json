@@ -17,7 +17,19 @@
         "width": 1400,
         "height": 880,
         "minWidth": 960,
-        "minHeight": 640
+        "minHeight": 640,
+        "visible": false
+      },
+      {
+        "label": "splash",
+        "title": "Nirmal Studio",
+        "url": "splash/index.html",
+        "width": 520,
+        "height": 320,
+        "decorations": false,
+        "resizable": false,
+        "center": true,
+        "visible": true
       }
     ],
     "security": {
