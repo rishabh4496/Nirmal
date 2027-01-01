@@ -20,10 +20,21 @@ export type PreviewRenderMode =
   | 'subtitle'
   | 'multi'
 
+export type PreviewMediaStreamMode =
+  | 'direct'
+  | 'remux'
+  | 'live_transcode'
+  | 'cached_proxy'
+  | 'preparing'
+
 export interface PreviewMediaStream {
   streamUrl: string
   mediaType: string
   transcoded: boolean
+  mode?: PreviewMediaStreamMode
+  status?: 'ready' | 'preparing' | 'error'
+  jobId?: string | null
+  message?: string | null
 }
 
 export interface PreviewConvertEstimate {
@@ -41,8 +52,9 @@ export const PREVIEW_PROBE_PATH = '/api/v1/preview/probe'
 export const PREVIEW_FRAME_PATH = '/api/v1/preview/frame'
 export const PREVIEW_UNLOAD_PATH = '/api/v1/preview/unload'
 export const PREVIEW_MEDIA_TICKET_PATH = '/api/v1/preview/media-ticket'
+export const PREVIEW_CANCEL_PATH = '/api/v1/preview/cancel'
 
-const TIMEOUT_MS = { probe: 20_000, frame: 90_000, unload: 10_000, mediaTicket: 120_000 } as const
+const TIMEOUT_MS = { probe: 15_000, frame: 90_000, unload: 10_000, mediaTicket: 30_000, cancel: 5_000 } as const
 const MAX_MESSAGE_LENGTH = 300
 const DATA_URL_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/
 const NOT_READY_CODES = new Set(['model_not_ready', 'gpu_not_ready', 'not_ready'])
@@ -68,6 +80,12 @@ export interface PreviewVideoInfo {
   durationSeconds: number
   codec: string
   sizeBytes?: number | null
+  frameCountEstimated?: boolean
+  isVfr?: boolean
+  canDirectPlay?: boolean
+  needsTranscode?: boolean
+  audioCodec?: string | null
+  container?: string | null
 }
 
 export interface PreviewDemosaicParams {
@@ -105,6 +123,10 @@ export interface PreviewSubtitleParams {
 export interface PreviewFrameRequest {
   path: string
   frameIndex: number
+  /** Optional presentation timestamp in seconds for O(1) keyframe seeking on the backend. */
+  timestampSeconds?: number
+  /** Optional client-generated request ID for cooperative backend cancellation. */
+  requestId?: string
   /** false decodes and returns only the original frame; true also runs the enabled GPU stages. */
   render: boolean
   demosaic: PreviewDemosaicParams
@@ -129,6 +151,8 @@ export interface PreviewFrameResult {
   sharpnessDeltaPct?: number | null
   subtitleText?: string | null
   subtitleLanguage?: string | null
+  cacheHit?: boolean
+  decodeMs?: number | null
   convert_estimate?: PreviewConvertEstimate | null
 }
 
@@ -203,6 +227,22 @@ export async function requestPlayableMediaStream(
   const streamPath = response.value.stream_path
   const mediaType = response.value.media_type
   const transcoded = response.value.transcoded === true
+  const rawMode = response.value.mode
+  const mode: PreviewMediaStreamMode | undefined =
+    rawMode === 'direct'
+    || rawMode === 'remux'
+    || rawMode === 'live_transcode'
+    || rawMode === 'cached_proxy'
+    || rawMode === 'preparing'
+      ? rawMode
+      : undefined
+  const rawStatus = response.value.status
+  const status: 'ready' | 'preparing' | 'error' | undefined =
+    rawStatus === 'ready' || rawStatus === 'preparing' || rawStatus === 'error'
+      ? rawStatus
+      : undefined
+  const jobId = typeof response.value.job_id === 'string' ? response.value.job_id : null
+  const message = typeof response.value.message === 'string' ? response.value.message : null
   if (typeof streamPath !== 'string' || !streamPath.startsWith('/api/v1/preview/stream/')) {
     return invalidResponse()
   }
@@ -212,8 +252,32 @@ export async function requestPlayableMediaStream(
       streamUrl: `${target.baseUrl}${streamPath}`,
       mediaType: typeof mediaType === 'string' && mediaType ? mediaType : 'video/mp4',
       transcoded,
+      ...(mode !== undefined ? { mode } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(jobId !== null ? { jobId } : {}),
+      ...(message !== null ? { message } : {}),
     },
   }
+}
+
+export async function cancelPreviewRequest(
+  connection: CoreConnection,
+  requestId: string,
+  options: PreviewRequestOptions = {},
+): Promise<PreviewResult<{ cancelled: boolean }>> {
+  if (!requestId.trim()) {
+    return { ok: true, value: { cancelled: false } }
+  }
+  const response = await postPreviewRoute(
+    connection,
+    PREVIEW_CANCEL_PATH,
+    { request_id: requestId },
+    options.timeoutMs ?? TIMEOUT_MS.cancel,
+    options,
+  )
+  if (!response.ok) return response
+  const cancelled = isRecord(response.value) && response.value.cancelled === true
+  return { ok: true, value: { cancelled } }
 }
 
 export async function unloadPreviewModels(
@@ -271,6 +335,12 @@ export function buildPreviewFrameBody(request: PreviewFrameRequest): Record<stri
   return {
     path: request.path,
     frame_index: request.frameIndex,
+    ...(typeof request.timestampSeconds === 'number' && Number.isFinite(request.timestampSeconds) && request.timestampSeconds >= 0
+      ? { timestamp_seconds: request.timestampSeconds }
+      : {}),
+    ...(typeof request.requestId === 'string' && request.requestId.trim().length > 0
+      ? { request_id: request.requestId.trim() }
+      : {}),
     render_mode: renderMode,
     restoration_model_id: restorationModelId,
     upscale_model_id: upscaleModelId,
@@ -312,6 +382,12 @@ export function parseProbeResponse(payload: unknown): PreviewResult<PreviewVideo
       durationSeconds: duration,
       codec,
       ...(typeof sizeBytes === 'number' ? { sizeBytes } : {}),
+      ...(typeof payload.frame_count_estimated === 'boolean' ? { frameCountEstimated: payload.frame_count_estimated } : {}),
+      ...(typeof payload.is_vfr === 'boolean' ? { isVfr: payload.is_vfr } : {}),
+      ...(typeof payload.can_direct_play === 'boolean' ? { canDirectPlay: payload.can_direct_play } : {}),
+      ...(typeof payload.needs_transcode === 'boolean' ? { needsTranscode: payload.needs_transcode } : {}),
+      ...(typeof payload.audio_codec === 'string' || payload.audio_codec === null ? { audioCodec: payload.audio_codec } : {}),
+      ...(typeof payload.container === 'string' || payload.container === null ? { container: payload.container } : {}),
     },
   }
 }
@@ -383,6 +459,10 @@ export function parseFrameResponse(payload: unknown): PreviewResult<PreviewFrame
     : null
   const subtitleText = typeof payload.subtitle_text === 'string' ? payload.subtitle_text : null
   const subtitleLanguage = typeof payload.subtitle_language === 'string' ? payload.subtitle_language : null
+  const cacheHit = typeof payload.cache_hit === 'boolean' ? payload.cache_hit : undefined
+  const decodeMs = typeof payload.decode_ms === 'number' && Number.isFinite(payload.decode_ms) && payload.decode_ms >= 0
+    ? payload.decode_ms
+    : undefined
 
   return {
     ok: true,
@@ -397,6 +477,8 @@ export function parseFrameResponse(payload: unknown): PreviewResult<PreviewFrame
       ...(sharpnessDeltaPct !== null ? { sharpnessDeltaPct } : {}),
       ...(subtitleText !== null ? { subtitleText } : {}),
       ...(subtitleLanguage !== null ? { subtitleLanguage } : {}),
+      ...(cacheHit !== undefined ? { cacheHit } : {}),
+      ...(decodeMs !== undefined ? { decodeMs } : {}),
       ...(convertEstimate === undefined ? {} : { convert_estimate: convertEstimate }),
     },
   }
@@ -470,7 +552,14 @@ async function postPreviewRoute(
       return failure('cancelled', 'Preview request was cancelled.', true)
     }
     if (timedOut) {
-      return failure('unreachable', 'The core preview request timed out.', true)
+      const routeTimeoutMessage = route === PREVIEW_PROBE_PATH
+        ? 'Video probe timed out while reading container metadata.'
+        : route === PREVIEW_MEDIA_TICKET_PATH
+          ? 'Preparing the playable video stream timed out.'
+          : route === PREVIEW_FRAME_PATH
+            ? 'Rendering the preview frame timed out.'
+            : 'The core preview request timed out.'
+      return failure('unreachable', routeTimeoutMessage, true)
     }
     return failure('unreachable', 'Could not reach the Nirmal core preview service.', true)
   } finally {
