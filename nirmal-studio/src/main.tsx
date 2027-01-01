@@ -1,10 +1,13 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import App from './App'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import {
   StudioPreferencesPanel,
   bootstrapStudioPreferences,
 } from './components/StudioPreferencesPanel'
+import { openValidatedOutputInExplorer } from './lib/desktopFileOpener'
+import { installGlobalErrorHandlers } from './lib/globalErrorHandlers'
 import './index.css'
 
 const rootElement = document.getElementById('root')
@@ -14,10 +17,13 @@ if (!rootElement) {
 }
 
 bootstrapStudioPreferences()
+installGlobalErrorHandlers()
 
 createRoot(rootElement).render(
   <StrictMode>
-    <StudioPreferencesPanel />
-    <App />
+    <ErrorBoundary scope="Nirmal Studio">
+      <StudioPreferencesPanel />
+      <App onOpenOutputFile={openValidatedOutputInExplorer} />
+    </ErrorBoundary>
   </StrictMode>,
 )

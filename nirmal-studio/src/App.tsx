@@ -24,6 +24,7 @@ import {
 import {
   buildApiV2Readiness,
   buildModeRequestDraft,
+  evaluateDraftSourcesGate,
   isSubtitleMode,
   type CapabilitiesProbe,
   type HealthProbe,
@@ -68,6 +69,7 @@ import {
   pickUpscaleFolder,
   type PickerResult,
 } from './lib/upscalePicker'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import { FxSurface3D, StudioVisualFxContext, type StudioVisualFxState } from './components/FxSurface3D'
 import { MaterialRippleButton } from './components/MaterialRippleButton'
 import { ModelHubPanel, withLicenseAcceptance } from './components/ModelHubPanel'
@@ -90,7 +92,13 @@ import { IconTerminal, LiveTerminalLog } from './components/LiveTerminalLog'
 import { useLiveTerminalLogs, type LogStreamConnection } from './lib/logClient'
 import { TopBarGpuPill } from './components/TopBarGpuPill'
 import { TopBarModelPopover } from './components/TopBarModelPopover'
-import { applyProfileToDraft, type StudioProfile } from './lib/studioProfiles'
+import {
+  applyProfileToDraft,
+  extractReadyModelIds,
+  resolveReadyRestorationModel,
+  resolveReadyUpscaleModel,
+  type StudioProfile,
+} from './lib/studioProfiles'
 import { unloadPreviewModels } from './lib/previewClient'
 import {
   MediaDropzone,
@@ -289,7 +297,9 @@ export interface AppProps {
   /** Optional API v2 live events client matching the NIR-003/NIR-004 subscription contract. */
   apiV2EventsSubscriber?: ApiV2EventsSubscriber | null
   /** Optional validated desktop file opener invoked only after pre-open path verification. */
-  onOpenOutputFile?: (validatedPath: string) => void | Promise<void>
+  onOpenOutputFile?: (
+    validatedPath: string,
+  ) => void | { ok: boolean; message: string } | Promise<void | { ok: boolean; message: string }>
   /** Optional initial active workspace tab. */
   initialTab?: StudioTabId
 }
@@ -1015,7 +1025,12 @@ export default function App({
     [],
   )
 
+  const userSelectedRestorationModelRef = useRef(false)
+  const userSelectedUpscaleModelRef = useRef(false)
+
   const handleApplyStudioProfile = useCallback((profile: StudioProfile) => {
+    userSelectedRestorationModelRef.current = true
+    userSelectedUpscaleModelRef.current = true
     const next = applyProfileToDraft(profile, {
       mode: upscaleMode,
       upscaleSettings,
@@ -1418,15 +1433,69 @@ export default function App({
       }
     })
   }, [apiV2Client])
+  const readyModels = useMemo(() => {
+    if (capabilitiesProbe.state !== 'loaded') {
+      return { restoration: [] as string[], upscale: [] as string[] }
+    }
+    return extractReadyModelIds({
+      ...capabilitiesProbe.value,
+      models: modelsProbe.kind === 'loaded' ? modelsProbe.models : undefined,
+    })
+  }, [capabilitiesProbe, modelsProbe])
+
+  useEffect(() => {
+    if (readyModels.restoration.length > 0) {
+      setRestorationSettings((current) => {
+        const resolved = resolveReadyRestorationModel(
+          current.model_id,
+          readyModels.restoration,
+          userSelectedRestorationModelRef.current,
+        )
+        return resolved === current.model_id
+          ? current
+          : { ...current, model_id: resolved }
+      })
+    }
+    if (readyModels.upscale.length > 0) {
+      setUpscaleSettings((current) => {
+        const resolved = resolveReadyUpscaleModel(
+          current.model_id,
+          readyModels.upscale,
+          userSelectedUpscaleModelRef.current,
+        )
+        return resolved === current.model_id
+          ? current
+          : { ...current, model_id: resolved }
+      })
+    }
+  }, [readyModels])
+
+  const handleProRestorationSettingsChange = useCallback((next: RestorationSettingsSubset) => {
+    if (next.model_id !== restorationSettings.model_id) {
+      userSelectedRestorationModelRef.current = true
+    }
+    setRestorationSettings(next)
+  }, [restorationSettings.model_id])
+
+  const handleProUpscaleSettingsChange = useCallback((next: UpscaleSettings) => {
+    if (next.model_id !== upscaleSettings.model_id) {
+      userSelectedUpscaleModelRef.current = true
+    }
+    setUpscaleSettings(next)
+  }, [upscaleSettings.model_id])
+
+  const draftSourcesGate = useMemo(() => evaluateDraftSourcesGate(draftSources), [draftSources])
   const workflowSubmitBlocker = useMemo(() => {
     if (!apiV2Readiness.ready) return apiV2Readiness.summary
     if (draftSources.length === 0) return 'Upload or drop at least one video file to start.'
+    if (!draftSourcesGate.allowed) return draftSourcesGate.message
     const blocked = upscalePreflightChecks.find((check) => check.status === 'blocked')
     if (blocked) return `${blocked.label}: ${blocked.detail}`
     return restorationBlocker
-  }, [apiV2Readiness.ready, apiV2Readiness.summary, draftSources.length, restorationBlocker, upscalePreflightChecks])
+  }, [apiV2Readiness.ready, apiV2Readiness.summary, draftSources.length, draftSourcesGate, restorationBlocker, upscalePreflightChecks])
   const canSubmitFromWorkflow = apiV2Readiness.ready
     && draftSources.length > 0
+    && draftSourcesGate.allowed
     && !upscalePreflightChecks.some((check) => check.status === 'blocked')
     && restorationBlocker === null
 
@@ -1746,64 +1815,70 @@ export default function App({
                       exit={animateTabs ? { opacity: 0, y: -10, rotateX: -2, scale: 0.988 } : { opacity: 1 }}
                       transition={tabSpring}
                     >
-                      <ProStudioWorkspace
-                        sources={draftSources}
-                        mode={upscaleMode}
-                        upscaleSettings={upscaleSettings}
-                        restorationSettings={restorationSettings}
-                        subtitleWorkflow={subtitleWorkflow}
-                        outputSettings={outputSettings}
-                        performanceMode={performanceMode}
-                        onPerformanceModeChange={setPerformanceMode}
-                        onIdentityAnchorModeChange={setIdentityAnchorMode}
-                        restorationGpuReadiness={restorationGpuReadiness}
-                        convertEnabled={convertEnabled || upscaleMode === 'convert_only' || upscaleMode === 'convert_and_subtitle'}
-                        convertSettings={convertSettings}
-                        availableVideoEncoders={capabilitiesProbe.state === 'loaded'
-                          ? capabilitiesProbe.value.media_tools.ffmpeg_features.video_encoders
-                          : null}
-                        connection={connection}
-                        canSubmit={canSubmitFromWorkflow}
-                        submitBlocker={workflowSubmitBlocker}
-                        onBrowseFiles={() => void addUpscaleFiles(false)}
-                        onBrowseFolder={() => void addUpscaleFolder()}
-                        onAddPaths={(paths, kind) => ingestSelectedPaths(paths, kind, false)}
-                        onRemoveSource={(id) => setDraftSources((current) => current.filter((s) => s.id !== id))}
-                        onClearSources={() => setDraftSources([])}
-                        onApplyProfile={handleApplyStudioProfile}
-                        onModeChange={setUpscaleMode}
-                        onUpscaleSettingsChange={setUpscaleSettings}
-                        onRestorationSettingsChange={setRestorationSettings}
-                        onSubtitleWorkflowChange={setSubtitleWorkflow}
-                        onOutputSettingsChange={setOutputSettings}
-                        onConvertToggle={setConvertEnabled}
-                        onConvertSettingsChange={setConvertSettings}
-                        onBrowseOutputRoot={() => void browseOutputDirectory('output_root')}
-                        onStartSingle={() => void submitUpscale('single')}
-                        onSubmitBatch={() => void submitUpscale('batch')}
-                        onOpenQueue={() => setActiveTab('queue')}
-                        onOpenScan={() => setActiveTab('scan')}
-                        onOpenModels={() => setActiveTab('adapters')}
-                        activeScanJobId={activeJobId}
-                      />
+                      <ErrorBoundary scope="Preview Monitor" compact resetKey={draftSources[0]?.path ?? 'empty'}>
+                        <ProStudioWorkspace
+                          sources={draftSources}
+                          mode={upscaleMode}
+                          upscaleSettings={upscaleSettings}
+                          restorationSettings={restorationSettings}
+                          subtitleWorkflow={subtitleWorkflow}
+                          outputSettings={outputSettings}
+                          performanceMode={performanceMode}
+                          onPerformanceModeChange={setPerformanceMode}
+                          onIdentityAnchorModeChange={setIdentityAnchorMode}
+                          restorationGpuReadiness={restorationGpuReadiness}
+                          readyRestorationModels={readyModels.restoration}
+                          readyUpscaleModels={readyModels.upscale}
+                          convertEnabled={convertEnabled || upscaleMode === 'convert_only' || upscaleMode === 'convert_and_subtitle'}
+                          convertSettings={convertSettings}
+                          availableVideoEncoders={capabilitiesProbe.state === 'loaded'
+                            ? capabilitiesProbe.value.media_tools.ffmpeg_features.video_encoders
+                            : null}
+                          connection={connection}
+                          canSubmit={canSubmitFromWorkflow}
+                          submitBlocker={workflowSubmitBlocker}
+                          onBrowseFiles={() => void addUpscaleFiles(false)}
+                          onBrowseFolder={() => void addUpscaleFolder()}
+                          onAddPaths={(paths, kind) => ingestSelectedPaths(paths, kind, false)}
+                          onRemoveSource={(id) => setDraftSources((current) => current.filter((s) => s.id !== id))}
+                          onClearSources={() => setDraftSources([])}
+                          onApplyProfile={handleApplyStudioProfile}
+                          onModeChange={setUpscaleMode}
+                          onUpscaleSettingsChange={handleProUpscaleSettingsChange}
+                          onRestorationSettingsChange={handleProRestorationSettingsChange}
+                          onSubtitleWorkflowChange={setSubtitleWorkflow}
+                          onOutputSettingsChange={setOutputSettings}
+                          onConvertToggle={setConvertEnabled}
+                          onConvertSettingsChange={setConvertSettings}
+                          onBrowseOutputRoot={() => void browseOutputDirectory('output_root')}
+                          onStartSingle={() => void submitUpscale('single')}
+                          onSubmitBatch={() => void submitUpscale('batch')}
+                          onOpenQueue={() => setActiveTab('queue')}
+                          onOpenScan={() => setActiveTab('scan')}
+                          onOpenModels={() => setActiveTab('adapters')}
+                          activeScanJobId={activeJobId}
+                        />
+                      </ErrorBoundary>
 
                       <details className="pro-advanced-disclosure">
                         <summary>Live telemetry, 3D pipeline visualizer &amp; workspace shortcuts</summary>
                         <div className="pro-advanced-body">
                           <ProcessingTelemetryPanel telemetry={telemetry} />
 
-                          <Suspense fallback={<section className="pipeline-viz-panel panel-loading" role="status">Loading 3D pipeline visualizer…</section>}>
-                            <PipelineVisualizer3D
-                              mode={upscaleMode}
-                              telemetry={telemetry}
-                              jobStatus={jobStatus}
-                              batches={batches}
-                              coreConnected={connection.connected}
-                              processingWorkersReady={liveProcessingWorkersReady}
-                              capabilities={capabilitiesProbe}
-                              suspendWebgl={suspendWebgl}
-                            />
-                          </Suspense>
+                          <ErrorBoundary scope="3D Pipeline Visualizer" compact resetKey={activeTab}>
+                            <Suspense fallback={<section className="pipeline-viz-panel panel-loading" role="status">Loading 3D pipeline visualizer…</section>}>
+                              <PipelineVisualizer3D
+                                mode={upscaleMode}
+                                telemetry={telemetry}
+                                jobStatus={jobStatus}
+                                batches={batches}
+                                coreConnected={connection.connected}
+                                processingWorkersReady={liveProcessingWorkersReady}
+                                capabilities={capabilitiesProbe}
+                                suspendWebgl={suspendWebgl}
+                              />
+                            </Suspense>
+                          </ErrorBoundary>
 
                           <div className="studio-quick-actions" aria-label="Quick workspace jumps">
                             <FxSurface3D
@@ -2236,21 +2311,24 @@ export default function App({
                       exit={animateTabs ? { opacity: 0, y: -10, rotateX: -2, scale: 0.988 } : { opacity: 1 }}
                       transition={tabSpring}
                     >
-                      <ModelHubPanel
-                        coreBaseUrl={coreBaseUrl}
-                        sessionToken={connection.sessionToken}
-                        coreConnected={connection.connected}
-                        activeLoraPath={restorationSettings.lora_paths[0] ?? null}
-                        onLicenseAcceptedChange={(accepted) => {
-                          setRestorationSettings((current) => withLicenseAcceptance(current, accepted))
-                        }}
-                        onActiveLoraChange={(path) => {
-                          setRestorationSettings((current) => ({
-                            ...current,
-                            lora_paths: path ? [path] : [],
-                          }))
-                        }}
-                      />
+                      <ErrorBoundary scope="Model Hub" compact resetKey={activeTab}>
+                        <ModelHubPanel
+                          coreBaseUrl={coreBaseUrl}
+                          sessionToken={connection.sessionToken}
+                          coreConnected={connection.connected}
+                          activeLoraPath={restorationSettings.lora_paths[0] ?? null}
+                          onModelsChanged={refreshApiV2Now}
+                          onLicenseAcceptedChange={(accepted) => {
+                            setRestorationSettings((current) => withLicenseAcceptance(current, accepted))
+                          }}
+                          onActiveLoraChange={(path) => {
+                            setRestorationSettings((current) => ({
+                              ...current,
+                              lora_paths: path ? [path] : [],
+                            }))
+                          }}
+                        />
+                      </ErrorBoundary>
                       <Suspense fallback={<section className="lora-panel panel-loading" role="status">Loading adapter workspace…</section>}>
                         <LoraModulesPanel connection={connection} />
                       </Suspense>
