@@ -137,7 +137,9 @@
           "model": "gpt-6-luna (xhigh)",
           "branch": "t3/sa-06-codex1b-stage-1-gpu-video-shm-ipc",
           "worktree": "F:/T3-worktrees/Nirmal/t3-733f1e39-0b8ba7ff4e48abf1",
-          "status": "in_progress"
+          "merged_commit": "7671721",
+          "verification": "109 passed in worktree; 45 passed, 1 skipped on main across GPU video I/O, Windows shared-memory IPC, and Smart GOP Splice",
+          "status": "completed"
         },
         "s1-pipeline-truth": {
           "agent": "SA-07-CODEX2A",
