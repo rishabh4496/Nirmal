@@ -24,7 +24,7 @@ powershell -ExecutionPolicy Bypass -File packaging\validate_windows_assets.ps1 -
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('release', 'core-stage')]
+    [ValidateSet('release', 'core-stage', 'offline-bundle')]
     [string]$Mode = 'release',
 
     [Parameter(Mandatory = $true)]
@@ -33,11 +33,191 @@ param(
 
     [string]$ManifestPath = '',
 
-    [string[]]$ExpectedExtensions = @('.exe', '.msi', '.zip')
+    [string[]]$ExpectedExtensions = @('.exe', '.msi', '.zip'),
+
+    [string]$SourceRoot = '',
+
+    [switch]$SkipSourcePackagingChecks
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+
+function Read-OfflineAssetManifest {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Kind)
+    try { $manifest = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
+    catch { throw "Offline asset manifest is invalid JSON: $Path" }
+    $topKeys = @($manifest.PSObject.Properties.Name | Sort-Object -CaseSensitive)
+    if (($topKeys -join ',') -cne 'assets,minimum_free_bytes,platform,schema_version') {
+        throw "Offline asset manifest has unknown or missing fields: $Path"
+    }
+    if ($manifest.schema_version -ne 1 -or $manifest.platform -cne 'windows-x64' -or [int64]$manifest.minimum_free_bytes -le 0) {
+        throw "Offline asset manifest header is invalid: $Path"
+    }
+    if ($null -eq $manifest.assets -or @($manifest.assets).Count -eq 0) { throw "Offline asset manifest has no assets: $Path" }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($asset in $manifest.assets) {
+        $requiredKeys = @('archive_format', 'file_name', 'id', 'kind', 'required', 'requires_acceptance', 'sha256', 'size_bytes', 'target_path', 'url', 'version')
+        $optionalKeys = @('license_name', 'license_url', 'model_id')
+        $keys = @($asset.PSObject.Properties.Name)
+        foreach ($key in $requiredKeys) { if ($keys -cnotcontains $key) { throw "Offline asset in $Path is missing '$key'." } }
+        foreach ($key in $keys) { if (($requiredKeys + $optionalKeys) -cnotcontains $key) { throw "Offline asset in $Path has unknown field '$key'." } }
+        if ($asset.kind -cne $Kind -or [string]::IsNullOrWhiteSpace([string]$asset.id) -or -not $seen.Add([string]$asset.id)) {
+            throw "Offline asset ID or kind is invalid in $Path."
+        }
+        if ([string]$asset.sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or [int64]$asset.size_bytes -le 0) { throw "Offline asset $($asset.id) has an invalid pin." }
+        if ([string]$asset.file_name -ne [System.IO.Path]::GetFileName([string]$asset.file_name)) { throw "Offline asset $($asset.id) has an unsafe file name." }
+        if ([string]$asset.target_path -match '(^[\\/]|^[A-Za-z]:|(^|[\\/])\.\.([\\/]|$))') { throw "Offline asset $($asset.id) has an unsafe target path." }
+        $uri = $null
+        if (-not [Uri]::TryCreate([string]$asset.url, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -cne 'https' -or -not [string]::IsNullOrEmpty($uri.UserInfo)) {
+            throw "Offline asset $($asset.id) must use credential-free HTTPS."
+        }
+        if ([string]$asset.archive_format -cnotin @('zip', 'wheel', 'file')) { throw "Offline asset $($asset.id) has an unsupported format." }
+        if ($asset.requires_acceptance -and ([string]::IsNullOrWhiteSpace([string]$asset.license_name) -or [string]$asset.license_url -notmatch '\Ahttps://')) {
+            throw "Offline asset $($asset.id) is missing license metadata."
+        }
+    }
+    return $manifest
+}
+
+function Invoke-OfflineBundleValidation {
+    param([Parameter(Mandatory = $true)][string]$Directory)
+    $root = [System.IO.Path]::GetFullPath($Directory)
+    $item = Get-Item -LiteralPath $root -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Offline bundle root must be a regular directory: $root"
+    }
+    $runtimePath = Join-Path $root 'runtime-assets.json'
+    $modelsPath = Join-Path $root 'model-assets.json'
+    $payloadRoot = Join-Path $root 'payloads'
+    $sumsPath = Join-Path $root 'SHA256SUMS'
+    foreach ($path in @($runtimePath, $modelsPath, $sumsPath)) { if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Offline bundle file is missing: $path" } }
+    if (-not (Test-Path -LiteralPath $payloadRoot -PathType Container)) { throw "Offline bundle payloads directory is missing: $payloadRoot" }
+    foreach ($path in @($runtimePath, $modelsPath, $sumsPath, $payloadRoot)) {
+        $pathItem = Get-Item -LiteralPath $path -Force
+        if (($pathItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Offline bundle contains a reparse point: $path" }
+    }
+
+    $runtime = Read-OfflineAssetManifest -Path $runtimePath -Kind 'runtime'
+    $models = Read-OfflineAssetManifest -Path $modelsPath -Kind 'model'
+    $expectedAssets = @($runtime.assets) + @($models.assets)
+    $names = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($asset in $expectedAssets) {
+        if ($names.ContainsKey([string]$asset.file_name) -and $names[[string]$asset.file_name].sha256 -cne [string]$asset.sha256) {
+            throw "Two offline asset records disagree about payload $($asset.file_name)."
+        }
+        $names[[string]$asset.file_name] = $asset
+    }
+    foreach ($name in $names.Keys) {
+        $payload = Join-Path $payloadRoot $name
+        if (-not (Test-Path -LiteralPath $payload -PathType Leaf)) { throw "Pinned offline payload is missing: payloads/$name" }
+        $payloadItem = Get-Item -LiteralPath $payload -Force
+        if (($payloadItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Offline payload is a reparse point: $name" }
+        if ([int64]$payloadItem.Length -ne [int64]$names[$name].size_bytes) { throw "Offline payload size mismatch: $name" }
+        $actual = (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (-not [string]::Equals($actual, [string]$names[$name].sha256, [System.StringComparison]::Ordinal)) { throw "Offline payload SHA-256 mismatch: $name" }
+    }
+    $actualPayloadNames = @(Get-ChildItem -LiteralPath $payloadRoot -File -Force | ForEach-Object { $_.Name })
+    if ($actualPayloadNames.Count -ne $names.Count -or @($actualPayloadNames | Where-Object { -not $names.ContainsKey($_) }).Count -gt 0) {
+        throw 'Offline payloads directory has missing or unexpected files.'
+    }
+    if (@(Get-ChildItem -LiteralPath $root -File -Force | ForEach-Object { $_.Name } | Where-Object { @('runtime-assets.json', 'model-assets.json', 'SHA256SUMS') -notcontains $_ }).Count -gt 0) {
+        throw 'Offline bundle root has an unexpected file.'
+    }
+    if (@(Get-ChildItem -LiteralPath $root -Directory -Force | Where-Object { $_.Name -cne 'payloads' }).Count -gt 0) { throw 'Offline bundle root has an unexpected directory.' }
+
+    $sumInputs = @(Get-ChildItem -LiteralPath $root -File -Force | Where-Object { $_.Name -cne 'SHA256SUMS' }) + @(Get-ChildItem -LiteralPath $payloadRoot -File -Force)
+    $expectedLines = foreach ($file in ($sumInputs | ForEach-Object {
+        $relative = if ($_.DirectoryName -ieq $root) { $_.Name } else { 'payloads/' + $_.Name }
+        [pscustomobject]@{ Name = $relative; Path = $_.FullName }
+    } | Sort-Object -Property Name -CaseSensitive)) {
+        "{0}  {1}" -f (Get-FileHash -LiteralPath $file.Path -Algorithm SHA256).Hash.ToLowerInvariant(), $file.Name
+    }
+    $actualLines = @(Get-Content -LiteralPath $sumsPath)
+    if (($actualLines -join "`n") -cne (@($expectedLines) -join "`n")) { throw 'SHA256SUMS does not match the offline bundle files.' }
+    Write-Output ("Validated offline bundle: {0} payload file(s), 2 pinned manifests, SHA256SUMS verified" -f $names.Count)
+}
+
+function Get-BigEndianUInt32 {
+    param([byte[]]$Bytes, [int]$Offset)
+    return [uint32](([uint64]$Bytes[$Offset] -shl 24) -bor ([uint64]$Bytes[$Offset + 1] -shl 16) -bor ([uint64]$Bytes[$Offset + 2] -shl 8) -bor [uint64]$Bytes[$Offset + 3])
+}
+
+function Invoke-SourcePackagingValidation {
+    param([Parameter(Mandatory = $true)][string]$Root)
+    $iss = Join-Path $Root 'packaging\windows\nirmal.iss'
+    $runtimeManifest = Join-Path $Root 'packaging\bootstrapper\runtime-assets.json'
+    $modelManifest = Join-Path $Root 'packaging\bootstrapper\model-assets.json'
+    $project = Join-Path $Root 'packaging\bootstrapper\NirmalBootstrapper.csproj'
+    $bootstrapperDir = Join-Path $Root 'packaging\bootstrapper'
+    foreach ($path in @($iss, $runtimeManifest, $modelManifest, $project)) { if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required source packaging file is missing: $path" } }
+    $issText = Get-Content -LiteralPath $iss -Raw
+    foreach ($section in @('Setup', 'Files', 'Icons', 'Run', 'Code', 'UninstallDelete')) {
+        if ($issText -notmatch ("(?m)^\[" + [regex]::Escape($section) + "\]")) { throw "Inno Setup script is missing [$section]." }
+    }
+    foreach ($token in @('Compression=lzma2/ultra64', 'SolidCompression=yes', 'x64compatible', '#090A0D', '--mode=auto', '--mode=offline', '--mode=patch', 'CurUninstallStepChanged')) {
+        if ($issText.IndexOf($token, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { throw "Inno Setup script is missing required setting '$token'." }
+    }
+    $runtime = Read-OfflineAssetManifest -Path $runtimeManifest -Kind 'runtime'
+    $models = Read-OfflineAssetManifest -Path $modelManifest -Kind 'model'
+    [xml]$projectXml = Get-Content -LiteralPath $project -Raw
+    if ($projectXml.Project.PropertyGroup.TargetFramework -notcontains 'net8.0-windows' -or $projectXml.Project.PropertyGroup.UseWindowsForms -notcontains 'true') {
+        throw 'Bootstrapper project must target .NET 8 Windows Forms.'
+    }
+    foreach ($name in @('Program.cs', 'PreflightChecker.cs', 'AssetManifest.cs', 'BootstrapInstaller.cs', 'OpticalPrismForm.cs')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $bootstrapperDir $name) -PathType Leaf)) { throw "Bootstrapper source file is missing: $name" }
+    }
+
+    $icons = Join-Path $Root 'nirmal-studio\src-tauri\icons'
+    foreach ($name in @('32x32.png', '64x64.png', '128x128.png', '128x128@2x.png', '256x256.png', '512x512.png', 'icon.ico')) {
+        $path = Join-Path $icons $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Multi-DPI app icon is missing: $name" }
+        $bytes = [System.IO.File]::ReadAllBytes($path)
+        if ($name -eq 'icon.ico') {
+            if ($bytes.Length -lt 22 -or $bytes[0] -ne 0 -or $bytes[1] -ne 0 -or $bytes[2] -ne 1 -or $bytes[3] -ne 0) { throw 'icon.ico has an invalid header.' }
+            $count = [BitConverter]::ToUInt16($bytes, 4)
+            if ($count -lt 7) { throw 'icon.ico must contain at least 7 DPI layers.' }
+            $sizes = @()
+            for ($index = 0; $index -lt $count; $index++) {
+                $width = [int]$bytes[6 + ($index * 16)]
+                if ($width -eq 0) { $width = 256 }
+                $sizes += $width
+            }
+            foreach ($size in @(16, 24, 32, 48, 64, 128, 256)) { if ($sizes -notcontains $size) { throw "icon.ico is missing a ${size}px layer." } }
+        } else {
+            if ($bytes.Length -lt 24 -or $bytes[0] -ne 137 -or $bytes[1] -ne 80 -or $bytes[2] -ne 78 -or $bytes[3] -ne 71) { throw "Invalid PNG icon: $name" }
+            $width = Get-BigEndianUInt32 -Bytes $bytes -Offset 16
+            $height = Get-BigEndianUInt32 -Bytes $bytes -Offset 20
+            $expectedSize = switch ($name) {
+                '128x128@2x.png' { 256 }
+                default { [int]([regex]::Match($name, '^(?<size>[0-9]+)x').Groups['size'].Value) }
+            }
+            if ($width -ne $expectedSize -or $height -ne $expectedSize) { throw "PNG icon dimensions do not match $name ($width x $height)." }
+        }
+    }
+    $splash = Join-Path $Root 'nirmal-studio\splash\index.html'
+    if (-not (Test-Path -LiteralPath $splash -PathType Leaf)) { throw 'First-boot splash HTML is missing.' }
+    $splashText = Get-Content -LiteralPath $splash -Raw
+    if ($splashText -notmatch '(?i)#090a0d') { throw 'First-boot splash does not use the Optical Prism obsidian background.' }
+
+    $artDir = Join-Path $Root 'packaging\windows\art'
+    foreach ($name in @('wizard-banner.bmp', 'wizard-small.bmp')) {
+        $path = Join-Path $artDir $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $bytes = [System.IO.File]::ReadAllBytes($path)
+            if ($bytes.Length -lt 54 -or $bytes[0] -ne 66 -or $bytes[1] -ne 77) { throw "Installer bitmap is invalid: $name" }
+        } else {
+            Write-Warning "Installer artwork pending from the Stage 4 asset worktree: $name"
+        }
+    }
+    $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
+    $sdkList = @()
+    if ($dotnet) { $sdkList = @(& $dotnet.Source --list-sdks 2>$null) }
+    $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($sdkList.Count -eq 0) { Write-Warning 'Bootstrapper compile pending: no .NET SDK is installed (manifest/source validation passed).' }
+    if ($null -eq $iscc) { Write-Warning 'Inno compile pending: ISCC.exe is not installed (manifest/source validation passed).' }
+    Write-Output ("Validated Stage 4 source packaging: {0} runtime assets, {1} model assets, 6 PNG/ICO icon checks" -f $runtime.assets.Count, $models.assets.Count)
+}
 
 function Get-AssetIssue {
     param(
@@ -216,6 +396,17 @@ try {
         throw "Staging directory must not be a symbolic link or reparse point: $StagingDirectory"
     }
     $stageRoot = [System.IO.Path]::GetFullPath($stageItem.FullName).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+
+    $sourceRootFull = if ([string]::IsNullOrWhiteSpace($SourceRoot)) { [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')) } else { [System.IO.Path]::GetFullPath($SourceRoot) }
+    if (-not $SkipSourcePackagingChecks) {
+        if (-not (Test-Path -LiteralPath $sourceRootFull -PathType Container)) { throw "Source root does not exist: $sourceRootFull" }
+        Invoke-SourcePackagingValidation -Root $sourceRootFull
+    }
+    if ($Mode -eq 'offline-bundle') {
+        Invoke-OfflineBundleValidation -Directory $stageRoot
+        exit 0
+    }
+
     $stagePrefix = $stageRoot + [System.IO.Path]::DirectorySeparatorChar
 
     $manifestFullPath = $null
@@ -309,10 +500,12 @@ try {
                     throw "${relDisplay}: $zipIssue"
                 }
             }
-        } else {
+        } elseif ($Mode -eq 'core-stage') {
             if ($allowedCoreStageExts -notcontains $ext -and $allowedCoreStageNames -notcontains $entry.Name) {
                 throw "Unexpected file '$relDisplay' in core-stage mode."
             }
+        } else {
+            throw "Unsupported validation mode '$Mode'."
         }
 
         $validatedFiles += [pscustomobject]@{
@@ -328,7 +521,7 @@ try {
                 throw "Expected release artifact missing: no $extension file found under '$stageRoot'."
             }
         }
-    } else {
+    } elseif ($Mode -eq 'core-stage') {
         # The nirmal/models Python package is required: the runtime imports nirmal.models.
         foreach ($required in @('LICENSE', 'NOTICE.md', 'stage-manifest.json', 'nirmal-core/pyproject.toml', 'nirmal-core/nirmal/api/server.py', 'nirmal-core/nirmal/models/__init__.py', 'nirmal-core/nirmal/models/downloader.py', 'nirmal-core/nirmal/models/kukkiri_weights.py', 'scripts/setup_core.ps1', 'scripts/smoke_core_bootstrap.py')) {
             if (-not ($validatedFiles | Where-Object { $_.RelativePath -eq $required })) {

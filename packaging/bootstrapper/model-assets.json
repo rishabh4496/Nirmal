@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "platform": "windows-x64",
+  "minimum_free_bytes": 536870912,
+  "assets": [
+    {
+      "id": "model-yunet-face-router",
+      "model_id": "yunet-face-router",
+      "kind": "model",
+      "version": "2023mar",
+      "file_name": "face_detection_yunet_2023mar.onnx",
+      "url": "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+      "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+      "size_bytes": 232589,
+      "target_path": "models/restoration/specialists/face_detection_yunet_2023mar.onnx",
+      "archive_format": "file",
+      "required": true,
+      "requires_acceptance": false,
+      "license_name": "MIT",
+      "license_url": "https://opensource.org/license/mit"
+    },
+    {
+      "id": "model-restormer-motion",
+      "model_id": "restormer-motion",
+      "kind": "model",
+      "version": "v1.0",
+      "file_name": "motion_deblurring.pth",
+      "url": "https://github.com/swz30/Restormer/releases/download/v1.0/motion_deblurring.pth",
+      "sha256": "194e38fb5b607c9dc5a5b3e08e65b2e79ee2bf0ef5048e0612f6b2ff2f79da31",
+      "size_bytes": 104700429,
+      "target_path": "models/restoration/specialists/motion_deblurring.pth",
+      "archive_format": "file",
+      "required": true,
+      "requires_acceptance": false,
+      "license_name": "MIT",
+      "license_url": "https://opensource.org/license/mit"
+    }
+  ]
+}

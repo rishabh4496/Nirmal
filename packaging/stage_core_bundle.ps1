@@ -240,6 +240,13 @@ $manifestObj = [ordered]@{
     pyinstaller_used = $false
     python_runtime_bundled = $false
     installer_produced = $false
+    update_reuse = [ordered]@{
+        strategy = 'reuse-only-after-payload-sha256-verification'
+        payload_sha256 = Get-CorePayloadHash -StageDirectory $stageDir
+        weights_location = '%LOCALAPPDATA%\Nirmal\models'
+        preserve_existing_weights = $true
+        redownload_unchanged_payloads = $false
+    }
     note = 'Clean Python core source payload only. Requires an isolated Python 3.12 environment via scripts/setup_core.ps1; does not contain model weights, CUDA runtimes, or secrets.'
 }
 $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) -replace "`r`n", "`n"

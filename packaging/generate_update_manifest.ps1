@@ -32,7 +32,10 @@ param(
     [string]$PortableZipUrl = '',
     [string]$ReleaseNotes = '',
     [string]$MinSupportedVersion = '1.0.0',
-    [string]$PublishedAt = ''
+    [string]$PublishedAt = '',
+    [string]$BootstrapperMetadataPath = '',
+    [string]$RuntimeAssetsManifestPath = '',
+    [string]$ModelAssetsManifestPath = ''
 )
 
 Set-StrictMode -Version 2.0
@@ -125,6 +128,49 @@ function New-AssetRecord {
     }
 }
 
+function Read-BootstrapperAssets {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Kind)
+    $full = Resolve-InputPath -Path $Path
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "Bootstrapper asset manifest not found: $full" }
+    Assert-NotReparsePoint -Path $full -Label 'bootstrapper asset manifest'
+    try { $manifest = Get-Content -LiteralPath $full -Raw | ConvertFrom-Json }
+    catch { throw "Bootstrapper asset manifest is invalid JSON: $full" }
+    $topKeys = @($manifest.PSObject.Properties.Name | Sort-Object -CaseSensitive)
+    if (($topKeys -join ',') -cne 'assets,minimum_free_bytes,platform,schema_version') {
+        throw "Bootstrapper asset manifest has unknown or missing fields: $full"
+    }
+    if ($manifest.schema_version -ne 1 -or $manifest.platform -cne 'windows-x64' -or [int64]$manifest.minimum_free_bytes -le 0) {
+        throw "Bootstrapper asset manifest header is invalid: $full"
+    }
+    if ($null -eq $manifest.assets -or @($manifest.assets).Count -eq 0) { throw "Bootstrapper asset manifest has no assets: $full" }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($asset in $manifest.assets) {
+        $keys = @($asset.PSObject.Properties.Name)
+        $requiredKeys = @('archive_format', 'file_name', 'id', 'kind', 'required', 'requires_acceptance', 'sha256', 'size_bytes', 'target_path', 'url', 'version')
+        $optionalKeys = @('license_name', 'license_url', 'model_id')
+        foreach ($key in $requiredKeys) { if ($keys -cnotcontains $key) { throw "Bootstrapper asset in $full is missing '$key'." } }
+        foreach ($key in $keys) { if (($requiredKeys + $optionalKeys) -cnotcontains $key) { throw "Bootstrapper asset in $full has unknown field '$key'." } }
+        if ($asset.kind -cne $Kind -or [string]::IsNullOrWhiteSpace([string]$asset.id) -or -not $seen.Add([string]$asset.id)) {
+            throw "Bootstrapper asset ID or kind is invalid in $full."
+        }
+        if ([string]$asset.sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or [int64]$asset.size_bytes -le 0) {
+            throw "Bootstrapper asset $($asset.id) has no pinned SHA-256 and size."
+        }
+        $assetUri = $null
+        if (-not [Uri]::TryCreate([string]$asset.url, [UriKind]::Absolute, [ref]$assetUri) -or $assetUri.Scheme -cne 'https' -or -not [string]::IsNullOrEmpty($assetUri.UserInfo)) {
+            throw "Bootstrapper asset $($asset.id) must use credential-free HTTPS."
+        }
+        if ([string]$asset.file_name -ne [System.IO.Path]::GetFileName([string]$asset.file_name) -or [string]$asset.target_path -match '(^[\\/]|^[A-Za-z]:|(^|[\\/])\.\.([\\/]|$))') {
+            throw "Bootstrapper asset $($asset.id) has an unsafe path."
+        }
+        if ([string]$asset.archive_format -cnotin @('zip', 'wheel', 'file')) { throw "Bootstrapper asset $($asset.id) has an unsupported format." }
+        if ($asset.requires_acceptance -and ([string]::IsNullOrWhiteSpace([string]$asset.license_name) -or [string]$asset.license_url -notmatch '\Ahttps://')) {
+            throw "Bootstrapper asset $($asset.id) is missing license metadata."
+        }
+    }
+    return @($manifest.assets)
+}
+
 try {
     $nsisPair = (-not [string]::IsNullOrWhiteSpace($NsisPath)) -and (-not [string]::IsNullOrWhiteSpace($NsisUrl))
     $nsisAny = (-not [string]::IsNullOrWhiteSpace($NsisPath)) -or (-not [string]::IsNullOrWhiteSpace($NsisUrl))
@@ -138,6 +184,18 @@ try {
     }
     if (-not ($nsisPair -or $zipPair)) {
         throw 'At least one asset is required: -NsisPath with -NsisUrl, and/or -PortableZipPath with -PortableZipUrl.'
+    }
+    $bootstrapperAssets = @()
+    if (-not [string]::IsNullOrWhiteSpace($BootstrapperMetadataPath)) {
+        if ([string]::IsNullOrWhiteSpace($RuntimeAssetsManifestPath) -or [string]::IsNullOrWhiteSpace($ModelAssetsManifestPath)) {
+            throw '-RuntimeAssetsManifestPath and -ModelAssetsManifestPath are required with -BootstrapperMetadataPath.'
+        }
+        $bootstrapperAssets += Read-BootstrapperAssets -Path $RuntimeAssetsManifestPath -Kind 'runtime'
+        $bootstrapperAssets += Read-BootstrapperAssets -Path $ModelAssetsManifestPath -Kind 'model'
+        $bootstrapperIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($asset in $bootstrapperAssets) {
+            if (-not $bootstrapperIds.Add([string]$asset.id)) { throw "Duplicate bootstrapper asset ID: $($asset.id)" }
+        }
     }
 
     if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -182,6 +240,10 @@ try {
     }
 
     $outFull = Resolve-InputPath -Path $OutputPath
+    $bootstrapperOutFull = if ([string]::IsNullOrWhiteSpace($BootstrapperMetadataPath)) { $null } else { Resolve-InputPath -Path $BootstrapperMetadataPath }
+    if ($null -ne $bootstrapperOutFull -and [string]::Equals($bootstrapperOutFull, $outFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw 'BootstrapperMetadataPath must be different from OutputPath.'
+    }
     if ([System.IO.Path]::GetExtension($outFull).ToLowerInvariant() -ne '.json') {
         throw "OutputPath must end in .json: $outFull"
     }
@@ -194,6 +256,20 @@ try {
         $assetDir = [System.IO.Path]::GetDirectoryName($assetPath).TrimEnd('\')
         if (($outDir -ieq $assetDir) -or $outDir.StartsWith($assetDir + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "OutputPath must be outside the validated release asset folder: $assetDir"
+        }
+    }
+    if ($null -ne $bootstrapperOutFull) {
+        if ([System.IO.Path]::GetExtension($bootstrapperOutFull).ToLowerInvariant() -ne '.json') {
+            throw 'BootstrapperMetadataPath must end in .json.'
+        }
+        if (Test-Path -LiteralPath $bootstrapperOutFull -PathType Container) { throw 'BootstrapperMetadataPath is a directory.' }
+        Assert-NotReparsePoint -Path $bootstrapperOutFull -Label 'bootstrapper metadata output'
+        $metadataDir = [System.IO.Path]::GetDirectoryName($bootstrapperOutFull).TrimEnd('\')
+        foreach ($assetPath in $assetFullPaths) {
+            $assetDir = [System.IO.Path]::GetDirectoryName($assetPath).TrimEnd('\')
+            if (($metadataDir -ieq $assetDir) -or $metadataDir.StartsWith($assetDir + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "BootstrapperMetadataPath must be outside the validated release asset folder: $assetDir"
+            }
         }
     }
     if (-not (Test-Path -LiteralPath $outDir -PathType Container)) {
@@ -212,6 +288,35 @@ try {
     $json = ($manifest | ConvertTo-Json -Depth 6) -replace "`r`n", "`n"
     [System.IO.File]::WriteAllText($outFull, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
+    if ($null -ne $bootstrapperOutFull) {
+        $bootstrapperOutDir = [System.IO.Path]::GetDirectoryName($bootstrapperOutFull)
+        if (-not (Test-Path -LiteralPath $bootstrapperOutDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $bootstrapperOutDir -Force | Out-Null
+        }
+        Assert-NotReparsePoint -Path $bootstrapperOutDir -Label 'bootstrapper metadata output directory'
+        $reusableAssets = foreach ($asset in ($bootstrapperAssets | Sort-Object -Property id -CaseSensitive)) {
+            [ordered]@{
+                id = [string]$asset.id
+                kind = [string]$asset.kind
+                version = [string]$asset.version
+                sha256 = [string]$asset.sha256
+                size_bytes = [int64]$asset.size_bytes
+                target_path = [string]$asset.target_path
+                archive_format = [string]$asset.archive_format
+            }
+        }
+        $bootstrapperManifest = [ordered]@{
+            schema_version = 1
+            version = $Version
+            mode = 'patch'
+            reuse_if_verified = $true
+            reuse_existing_core_runtime = $true
+            assets = @($reusableAssets)
+        }
+        $bootstrapperJson = ($bootstrapperManifest | ConvertTo-Json -Depth 6) -replace "`r`n", "`n"
+        [System.IO.File]::WriteAllText($bootstrapperOutFull, $bootstrapperJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    }
+
     # Read the written file back and confirm it has exactly the keys the updater accepts.
     $written = [System.IO.File]::ReadAllText($outFull, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     $expectedTop = 'schema_version,version,published_at,release_notes,min_supported_version,assets'
@@ -228,6 +333,7 @@ try {
     }
 
     Write-Output ("Update manifest written: {0} (version {1}; assets: {2})" -f $outFull, $Version, (@($assets.Keys) -join ', '))
+    if ($null -ne $bootstrapperOutFull) { Write-Output ("Bootstrapper reuse metadata written: {0} ({1} pinned runtime/model assets)" -f $bootstrapperOutFull, $bootstrapperAssets.Count) }
     exit 0
 }
 catch {
