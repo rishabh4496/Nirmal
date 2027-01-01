@@ -2,7 +2,7 @@ import { lazy, Suspense } from 'react'
 import { IconFilm, IconSettings, IconDownload } from '../components/StudioIcons'
 import { TopBarGpuPill, type TopBarGpuPillProps } from '../components/TopBarGpuPill'
 import { UpdateNotificationBanner, type UpdateNotificationBannerProps } from '../components/UpdateNotificationBanner'
-import { OPTICAL_THEMES, WORKFLOW_MODE_ACCENTS, isOpticalThemeId, type WorkflowMode } from '../scene/themes'
+import { OPTICAL_THEMES, WORKFLOW_MODE_ACCENTS, isOpticalThemeId, shouldPauseOpticalScene, type WorkflowMode } from '../scene/themes'
 import { queueStore, useQueueStore } from '../stores/queueStore'
 import { themeStore, useThemeStore } from '../stores/themeStore'
 
@@ -22,12 +22,13 @@ export function TopBar({ gpu, update }: TopBarProps) {
   const modelHubOpen = useThemeStore((state) => state.modelHubOpen)
   const workflowMode = useQueueStore((state) => state.workflowMode)
   const isProcessing = gpu.isProcessing === true
+  const emblemPaused = shouldPauseOpticalScene({ isInferring: isProcessing, theme })
 
   return (
     <header className="op-topbar">
       <div className="op-topbar-group op-topbar-brand">
         <Suspense fallback={null}>
-          <StudioEmblem paused={isProcessing} suspendWebgl={isProcessing} />
+          <StudioEmblem paused={emblemPaused} suspendWebgl={isProcessing} />
         </Suspense>
         <strong className="op-topbar-title">Nirmal Studio</strong>
         <button

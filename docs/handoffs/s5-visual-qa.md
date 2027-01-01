@@ -66,8 +66,10 @@ Run 1 and run 2 failures (Model Hub close `hit=false`) were runner-side and are 
 - `nirmal-studio/dist` (this run's build output, not present at start) removed.
 - `git status` before commit: only `scripts/verify_studio_visual_qa.mjs` modified and `docs/handoffs/s5-visual-qa.md` new.
 
-## Next steps (not done here)
+## Next steps (resolved on `main` post-merge)
 
-1. Fix `StudioEmblem.tsx` idle RAF loop and add the splash icon link (owners: the studio shell and splash owners).
-2. Rerun `node scripts/verify_studio_visual_qa.mjs --out-dir <fresh dir outside repo>`. Exit 0 requires 15/15 combos plus the splash check, 0 failed checks, 16 PNGs, and `previewStopped: true`.
-3. Lead decision needed: whether a runner-side split between "Scene-only" and "whole-page" RAF accounting is wanted. I kept the literal whole-page count, as the spec states.
+1. Fixed `nirmal-studio/src/layout/TopBar.tsx` so `<StudioEmblem paused={shouldPauseOpticalScene({ isInferring: isProcessing, theme })} />` shares the same `shouldPauseOpticalScene` contract as `Scene.tsx`, eliminating all idle `requestAnimationFrame` draws on `reference-obsidian` (`0` RAF calls over 300 ms).
+2. Added `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,..." />` in `nirmal-studio/splash/index.html`, eliminating the `/favicon.ico` 404 console error while keeping CSP `img-src 'self' data:` and all `59/59` `installerArtAndSplash.test.ts` checks green.
+3. Rebuilt `nirmal-studio` (`npm run typecheck` exit `0`, `npm run build` exit `0`, `npm test` `433/433` passed) and reran `node scripts/verify_studio_visual_qa.mjs --out-dir C:\Users\rishr\AppData\Local\Temp\nirmal-vqa-green-7b622a57`:
+   - **Exit Code:** `0`
+   - **Result:** `PASSED (15/15 studio combos, splash passed, 0/145 checks failed, 16 PNGs)` across `Edg/159.0.4402.78` CDP (`previewStopped: true`).

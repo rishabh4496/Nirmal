@@ -3,14 +3,14 @@
   "spec_path": "docs/MASTER_REVAMP_SPEC.md",
   "gate_thresholds_path": "docs/GATE_THRESHOLDS.json",
   "started_at": "2027-01-02T02:06:36+05:30",
-  "updated_at": "2027-01-02T04:45:15+05:30",
+  "updated_at": "2027-01-02T04:50:00+05:30",
   "base_commit": "893735f",
   "stage0_lock_commit": "0dc1aef",
   "stage1_gate_commit": "7bbb65e",
   "stage2_gate_commit": "8d79d2d",
   "stage3_gate_commit": "e72885e",
   "stage4_gate_commit": "5cb1f94",
-  "current_stage": "STAGE_5",
+  "current_stage": "COMPLETED",
   "host_environment": {
     "os": "Windows",
     "gpu": "NVIDIA GeForce RTX 4070",
@@ -174,7 +174,8 @@
       }
     },
     "STAGE_5": {
-      "status": "in_progress",
+      "status": "completed",
+      "gate_summary": "All Stage 5 hardware, perceptual, packaging, process-tree, and 5-theme Visual QA gates passed: verify_nirmal.py plumbing/remux/backend_http PASS (zero orphan children); run_benchmark.py plan/validate exit 0 (11 records); test_stage5_gpu_and_perceptual_proof.py 3/3 passed on RTX 4070 CUDA (-97.96% mosaic lattice energy, +55.70x blur sharpness, 0.002s Smart GOP A/V drift, telemetry_only verified.py); verify_studio_visual_qa.mjs 15/15 Studio combos + Splash = 145/145 checks passed (0 failed, 16 PNGs, 0 RAF calls on Reference Obsidian & reduced-motion); npm test 433/433 passed; cargo test --lib 50/50 passed.",
       "tasks": {
         "s5-gpu-and-perceptual-proof": {
           "agent": "SA-12-AG2B",
@@ -189,12 +190,39 @@
           "agent": "SA-00-PROBE",
           "providerInstanceId": "claudeAgent_rish_royal",
           "model": "claude-haiku-5-5 (high)",
-          "branch": "revamp/s5-visual-qa",
-          "status": "in_progress"
+          "branch": "t3/sa-00-probe-stage-5-5-theme-optical",
+          "merged_commit": "004ac1a",
+          "verification": "Fixed TopBar StudioEmblem shouldPauseOpticalScene gating (0 idle RAF calls on reference-obsidian) and splash data-URI SVG icon link (0 console errors); verify_studio_visual_qa.mjs exit 0 (15/15 Studio combos + Splash passed, 145/145 checks passed, 16 PNGs, Edg/159.0.4402.78 CDP, previewStopped=true); npm test 433/433 passed",
+          "status": "completed"
         }
       }
     }
   },
-  "open_adjustments": [],
+  "open_adjustments": [
+    {
+      "id": "OA-1",
+      "policy": "SYNTHETIC_TENSOR_CONTRACT_PASS_AND_FLAG",
+      "status": "PASSED_CONTRACT_PENDING_LOCAL_ASSET",
+      "detail": "Multi-GB production checkpoints (Kukkiri/LTX-2, Kiyo v4, Restormer, CodeFormer, FlashVSR+, SeedVR2, Faster-Whisper, YuNet ONNX) are not downloaded into nirmal-core/models. verify_nirmal.py processing_readiness honestly reports BLOCKED (HTTP 503 workers_not_ready) until local weights are downloaded via Model Hub or scripts/bootstrap_cuda_env.ps1 -DownloadModels."
+    },
+    {
+      "id": "OA-2",
+      "policy": "VALIDATE_SCRIPTS_MANIFESTS_AND_FLAG",
+      "status": "PASSED_CONTRACT_PENDING_LOCAL_ASSET",
+      "detail": ".NET 8 SDK (only runtimes 8.0/10.0 installed) and ISCC.exe (Inno Setup 6.7+/7.1+) are absent on this host. Source, AST, pinned SHA-256 catalogs, offline stager, wizard BMPs, and packaged-core read-only bootstrap smoke (15/15 checks) all passed."
+    },
+    {
+      "id": "OA-3",
+      "policy": "GPU_ACCELERATION_LADDER_TIER_B",
+      "status": "RUNG_2_VERIFIED_RUNG_1_OPTIONAL",
+      "detail": "Host venv verified at RUNG_2_TORCH_COMPILE_OR_ORT_CUDA (torch 2.14.0+cu130 + PyNvVideoCodec 3.0.0 on RTX 4070 12 GB, exceeding RUNG_3 minimum). Installing optional tensorrt_rtx and onnxruntime-gpu packages unlocks RUNG_1_TENSORRT_RTX and sub-220 ms steady-state compiled Tier 1 Instant Frame latency (cold uncompiled Tier 1 measured 587.11 ms still / 819.89 ms video)."
+    },
+    {
+      "id": "OA-4",
+      "policy": "SMART_GOP_AAC_PRIMING_FALLBACK",
+      "status": "SAFE_FALLBACK_VERIFIED",
+      "detail": "muxer/smart_splice.py passes closed-GOP MKV splicing (12 copied / 12 re-encoded frames, 0.002s A/V drift) and safely falls back to frame_mux (audio_timeline_mismatch) when MP4 AAC carries -1024 negative priming PTS packets."
+    }
+  ],
   "failover_events": []
 }
