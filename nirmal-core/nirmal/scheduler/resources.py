@@ -21,6 +21,43 @@ DEFAULT_MIN_FREE_RAM_BYTES = 2 * GiB
 DEFAULT_MAX_RAM_LOAD_PERCENT = 92.0
 DEFAULT_MIN_FREE_VRAM_BYTES = 256 * 1024 * 1024
 
+VramTier = str
+VRAM_TIER_MODEL_LIMITS: dict[str, int] = {
+    "TIER_6GB_RTX3060": 1,
+    "TIER_8GB": 1,
+    "TIER_12GB_RTX4070": 2,
+    "TIER_12GB": 2,
+    "TIER_16GB": 3,
+    "TIER_24GB_PLUS": 4,
+}
+
+
+def classify_vram_tier(total_bytes: int, device_name: str | None = None) -> VramTier:
+    """Map physical VRAM capacity to canonical and legacy Nirmal tiers."""
+    total = _validate_non_negative_int(total_bytes, "total_bytes")
+    name = (device_name or "").casefold()
+    if total <= 6 * GiB and "rtx 3060" in name:
+        return "TIER_6GB_RTX3060"
+    if 10 * GiB <= total <= 13 * GiB and "rtx 4070" in name:
+        return "TIER_12GB_RTX4070"
+    if total < 8 * GiB:
+        return "TIER_8GB"
+    if total < 12 * GiB:
+        return "TIER_8GB"
+    if total < 16 * GiB:
+        return "TIER_12GB"
+    if total < 24 * GiB:
+        return "TIER_16GB"
+    return "TIER_24GB_PLUS"
+
+
+def resident_model_limit(vram_tier: VramTier) -> int:
+    """Return the resident model count budget assigned to a VRAM tier."""
+    try:
+        return VRAM_TIER_MODEL_LIMITS[vram_tier]
+    except KeyError as exc:
+        raise ValueError(f"unsupported VRAM tier: {vram_tier!r}") from exc
+
 
 def _validate_non_negative_int(value: int, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -83,6 +120,8 @@ class VramBudget:
     usable_bytes: int
     low_vram: bool
     free_exceeded_total: bool = False
+    vram_tier: VramTier = "TIER_8GB"
+    resident_model_limit: int = 1
 
 
 @dataclass(frozen=True)
@@ -188,6 +227,7 @@ def compute_vram_budget(
     *,
     cap_ratio: float = DEFAULT_VRAM_CAP_RATIO,
     reserve_bytes: int = 0,
+    device_name: str | None = None,
 ) -> VramBudget:
     """Compute a driver-safe VRAM budget respecting both total cap and live free VRAM.
 
@@ -210,6 +250,7 @@ def compute_vram_budget(
     cap_bytes = int(math.floor(total * ratio))
     safety_headroom = total - cap_bytes
     usable = max(0, min(cap_bytes, effective_free - safety_headroom) - reserve)
+    tier = classify_vram_tier(total, device_name)
 
     return VramBudget(
         total_bytes=total,
@@ -222,6 +263,8 @@ def compute_vram_budget(
         usable_bytes=usable,
         low_vram=(total <= LOW_VRAM_THRESHOLD_BYTES),
         free_exceeded_total=free_exceeded_total,
+        vram_tier=tier,
+        resident_model_limit=resident_model_limit(tier),
     )
 
 
@@ -261,6 +304,7 @@ def evaluate_streaming_guard(
             gpu.vram_free_bytes,
             cap_ratio=ratio,
             reserve_bytes=reserve_bytes,
+            device_name=getattr(gpu, "name", None),
         )
         if vram_budget.low_vram:
             low_vram = True

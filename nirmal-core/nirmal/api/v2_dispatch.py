@@ -1,11 +1,9 @@
 """Durable API v2 dispatch and lifecycle coordination.
 
-The v2 store supports durable job state, checkpoints, and user controls. This
-build does not yet have one executor that can consume a v2 job end to end: the
-available scan dispatcher consumes the separate v1 job schema, while the v2
-restore and upscale selections do not have a verified, selectable model bound
-to a usable v2 worker. Keep that gap explicit here so a protocol or status
-probe cannot make processing look ready.
+The dispatcher hands frozen v2 job snapshots to the production executor and
+keeps v1 scan dispatch on its separate versioned API surface. Processing stays
+fail-closed until the executor, model selection, and mode-specific runtimes are
+ready together.
 """
 
 from __future__ import annotations

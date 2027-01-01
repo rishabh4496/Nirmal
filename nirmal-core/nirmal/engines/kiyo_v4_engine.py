@@ -577,36 +577,20 @@ def _resize_nchw(torch: Any, tensor: Any, size: tuple[int, int]) -> Any:
 
 
 def _fit_to_canvas(np: Any, torch: Any, frames: Any) -> tuple[Any, tuple[int, int, int, int, int, int]]:
-    """Resize NHWC frames into a centered 256px canvas using edge replication."""
+    """Pad NHWC frames for BasicVSR++ without resampling native source pixels."""
     _, src_h, src_w, _ = frames.shape
-    scale = min(256.0 / src_h, 256.0 / src_w)
-    fit_h = max(1, min(256, int(round(src_h * scale))))
-    fit_w = max(1, min(256, int(round(src_w * scale))))
-    top = (256 - fit_h) // 2
-    left = (256 - fit_w) // 2
-
-    if (fit_h, fit_w) == (src_h, src_w):
-        resized = frames
-    else:
-        tensor = torch.from_numpy(np.ascontiguousarray(frames)).permute(0, 3, 1, 2).float()
-        resized = (
-            _resize_nchw(torch, tensor, (fit_h, fit_w))
-            .clamp(0, 255)
-            .round()
-            .byte()
-            .permute(0, 2, 3, 1)
-            .cpu()
-            .numpy()
-        )
-
-    bottom = 256 - fit_h - top
-    right = 256 - fit_w - left
+    canvas_h = max(256, ((src_h + 3) // 4) * 4)
+    canvas_w = max(256, ((src_w + 3) // 4) * 4)
+    top = (canvas_h - src_h) // 2
+    left = (canvas_w - src_w) // 2
+    bottom = canvas_h - src_h - top
+    right = canvas_w - src_w - left
     canvas = np.pad(
-        resized,
+        np.ascontiguousarray(frames),
         ((0, 0), (top, bottom), (left, right), (0, 0)),
         mode="edge",
     )
-    return np.ascontiguousarray(canvas), (fit_h, fit_w, top, left, src_h, src_w)
+    return np.ascontiguousarray(canvas), (src_h, src_w, top, left, src_h, src_w)
 
 
 def _unfit_from_canvas(torch: Any, frames: Any, geometry: tuple[int, int, int, int, int, int]) -> Any:
@@ -715,6 +699,7 @@ class KiyoV4WorkerClient:
         request_id: str | None = None,
         gpu_memory_cap_percent: int | None = None,
         vram_cap_bytes: int | None = None,
+        roi_masks: Any = None,
         **_: Any,
     ) -> Any:
         del resident_blocks, map_blocks, lead, lead_shape, lead_dtype, lead_color_order
@@ -789,6 +774,19 @@ class KiyoV4WorkerClient:
                 dtype=np.uint8,
             )
             _, src_h, src_w, _ = original.shape
+            normalized_masks = None
+            if roi_masks is not None:
+                normalized_masks = np.asarray(roi_masks, dtype=np.float32)
+                if normalized_masks.ndim == 4 and normalized_masks.shape[-1] == 1:
+                    normalized_masks = normalized_masks[..., 0]
+                if normalized_masks.shape != (len(original), src_h, src_w):
+                    raise ValueError(
+                        "roi_masks must match the input temporal crop shape "
+                        f"({len(original)}, {src_h}, {src_w})"
+                    )
+                if not bool(np.isfinite(normalized_masks).all()):
+                    raise ValueError("roi_masks must contain finite confidence values")
+                normalized_masks = np.clip(normalized_masks, 0.0, 1.0)[..., None]
             model_rgb, canvas_geometry = _fit_to_canvas(np, torch, original)
 
             total_vram_bytes = None
@@ -826,7 +824,8 @@ class KiyoV4WorkerClient:
                 tensor = tensor.permute(0, 3, 1, 2).unsqueeze(0).div_(255.0).contiguous()
                 with torch.inference_mode():
                     restored_tensor = model(tensor)
-                if tuple(restored_tensor.shape) != (1, 3, 3, 256, 256):
+                expected_canvas = (int(model_rgb.shape[1]), int(model_rgb.shape[2]))
+                if tuple(restored_tensor.shape) != (1, 3, 3, *expected_canvas):
                     raise KiyoV4Error(f"BasicVSR++ returned unexpected shape {tuple(restored_tensor.shape)}")
                 center_frame = (
                     _unfit_from_canvas(torch, restored_tensor[0, 1:2].float().clamp(0.0, 1.0), canvas_geometry)
@@ -858,7 +857,8 @@ class KiyoV4WorkerClient:
                     tensor = tensor.permute(0, 3, 1, 2).unsqueeze(0).div_(255.0).contiguous()
                     with torch.inference_mode():
                         restored_tensor = model(tensor)
-                    if tuple(restored_tensor.shape) != (1, end - start, 3, 256, 256):
+                    expected_canvas = (int(model_rgb.shape[1]), int(model_rgb.shape[2]))
+                    if tuple(restored_tensor.shape) != (1, end - start, 3, *expected_canvas):
                         raise KiyoV4Error(f"BasicVSR++ returned unexpected shape {tuple(restored_tensor.shape)}")
                     restored_chunk = (
                         _unfit_from_canvas(torch, restored_tensor[0].float().clamp(0.0, 1.0), canvas_geometry)
@@ -881,6 +881,13 @@ class KiyoV4WorkerClient:
                     del tensor, restored_tensor, restored_chunk, source_chunk, chunk
 
                 restored_rgb = np.clip(accumulated / np.maximum(weights, 1e-6), 0.0, 255.0).round().astype(np.uint8)
+            if normalized_masks is not None:
+                restored_rgb = np.clip(
+                    original.astype(np.float32) * (1.0 - normalized_masks)
+                    + restored_rgb.astype(np.float32) * normalized_masks,
+                    0.0,
+                    255.0,
+                ).round().astype(np.uint8)
             if output_color_order == "BGR":
                 restored_rgb = np.ascontiguousarray(restored_rgb[..., ::-1])
             output_bytes = restored_rgb.tobytes()

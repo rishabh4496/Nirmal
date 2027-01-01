@@ -201,6 +201,11 @@ class MultiSpecialistConfig:
     performance_mode: Literal["turbo_trt", "balanced", "cinema"] = "cinema"
     restore_general_enabled: bool = True
     reference_face_path: str | Path | None = None
+    reference_frame_index: int | None = None
+    face_fidelity: float = 0.7
+    adapter_path: str | Path | None = None
+    vram_tier: str | None = None
+    resident_model_limit: int | None = None
     use_ltx_daemon: bool = True
 
     def __post_init__(self) -> None:
@@ -212,6 +217,23 @@ class MultiSpecialistConfig:
             raise TypeError("use_ltx_daemon must be bool")
         if self.reference_face_path is not None and not isinstance(self.reference_face_path, (str, Path)):
             raise TypeError("reference_face_path must be a string, Path, or None")
+        if self.adapter_path is not None and not isinstance(self.adapter_path, (str, Path)):
+            raise TypeError("adapter_path must be a string, Path, or None")
+        if self.reference_frame_index is not None and (
+            type(self.reference_frame_index) is not int or self.reference_frame_index < 0
+        ):
+            raise ValueError("reference_frame_index must be a non-negative integer or None")
+        if isinstance(self.face_fidelity, bool) or not isinstance(self.face_fidelity, (int, float)) or not math.isfinite(float(self.face_fidelity)) or not 0.0 <= float(self.face_fidelity) <= 1.0:
+            raise ValueError("face_fidelity must be finite and in [0, 1]")
+        if self.vram_tier is not None and self.vram_tier not in {
+            "TIER_6GB_RTX3060", "TIER_8GB", "TIER_12GB_RTX4070",
+            "TIER_12GB", "TIER_16GB", "TIER_24GB_PLUS",
+        }:
+            raise ValueError("unsupported vram_tier")
+        if self.resident_model_limit is not None and (
+            type(self.resident_model_limit) is not int or self.resident_model_limit < 1
+        ):
+            raise ValueError("resident_model_limit must be a positive integer or None")
         if self.body_mosaic_model not in {"kiyo-v4", "kiyo-ltx-v1.2"}:
             raise ValueError("unsupported body_mosaic_model")
         if self.face_backend not in {"auto", "codeformer", "gfpgan", "off"}:
@@ -297,6 +319,8 @@ class MultiSpecialistReport:
     audio_packet_digest_equal: bool
     outside_mask_max_abs_diff: int | None
     stage_counts: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    vram_tier: str | None = None
+    resident_model_limit: int = 1
 
     @property
     def stage_elapsed_seconds(self) -> Mapping[str, float]:
@@ -358,6 +382,30 @@ class MultiSpecialistOrchestrator:
         self.face_identity_refiner = face_identity_refiner
         self.ltx_restorer = ltx_restorer
         self._memory_cleanup_hook = memory_cleanup_hook or _release_gpu_memory
+        self.vram_tier, detected_limit = self._detect_vram_budget()
+        if config.resident_model_limit is not None:
+            if config.resident_model_limit > detected_limit:
+                raise ValueError("resident_model_limit cannot exceed the detected VRAM tier budget")
+            self.resident_model_limit = config.resident_model_limit
+        else:
+            self.resident_model_limit = detected_limit
+
+    def _detect_vram_budget(self) -> tuple[str | None, int]:
+        from nirmal.scheduler.resources import classify_vram_tier, resident_model_limit
+
+        if self.config.vram_tier is not None:
+            tier = self.config.vram_tier
+            return tier, resident_model_limit(tier)
+        try:
+            torch = importlib.import_module("torch")
+            device = torch.device(self.config.device)
+            if device.type != "cuda" or not torch.cuda.is_available():
+                return None, 1
+            properties = torch.cuda.get_device_properties(device)
+            tier = classify_vram_tier(int(properties.total_memory), str(properties.name))
+            return tier, resident_model_limit(tier)
+        except (ImportError, RuntimeError, TypeError, ValueError, AttributeError):
+            return None, 1
 
     def run(
         self,
@@ -661,6 +709,7 @@ class MultiSpecialistOrchestrator:
                         refiner=refiner,
                         cancel_check=cancel_check,
                         reference_face_path=self.config.reference_face_path,
+                        reference_frame_index=self.config.reference_frame_index,
                     )
                 finally:
                     try:
@@ -785,6 +834,8 @@ class MultiSpecialistOrchestrator:
             audio_packet_digest_equal=mux_proof["audio_packet_digest_equal"],
             outside_mask_max_abs_diff=mux_proof["outside_mask_max_abs_diff"],
             stage_counts=_stage_counts(normalized_regions, restored_stage_frame_indices),
+            vram_tier=self.vram_tier,
+            resident_model_limit=self.resident_model_limit,
         )
         _close_memmap(final_map)
         _close_memmap(original)
@@ -805,6 +856,8 @@ class MultiSpecialistOrchestrator:
                 ltx_frame_indices=ltx_frame_indices,
                 performance_mode=self.config.performance_mode,
                 stage_counts=report.stage_counts,
+                vram_tier=self.vram_tier,
+                resident_model_limit=self.resident_model_limit,
             )
             sidecar.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             sidecar_path = str(sidecar)
@@ -1057,6 +1110,7 @@ class MultiSpecialistOrchestrator:
                         "hard_cut_frames": cuts,
                         "cancel_check": cancel_check,
                         "reference_face_path": self.config.reference_face_path,
+                        "reference_frame_index": self.config.reference_frame_index,
                     },
                 )
                 if refined is None or len(refined) != len(restored_frames):
@@ -1317,7 +1371,6 @@ class MultiSpecialistOrchestrator:
             step = max(1, win_len - overlap)
             feather_px = self.config.ltx_feather_px
             margin_px = self.config.ltx_crop_margin_px
-            max_dim = self.config.ltx_max_crop_dim
             total_active = sum(len(seg) for seg in segments)
             processed_frames: set[int] = set()
             ltx_windows: list[dict[str, Any]] = []
@@ -1344,85 +1397,54 @@ class MultiSpecialistOrchestrator:
                     )
                     cx0, cy0, cx1, cy1 = crop_box
                     crop_w, crop_h = cx1 - cx0, cy1 - cy0
-                    scale_h, scale_w = _clamped_aligned_dims(crop_h, crop_w, max_dim=max_dim, align=32)
+                    # Deep temporal restorers receive native 1:1 mosaic samples. The
+                    # ROI is bounded by its context crop; it is never pre-smoothed or
+                    # downscaled before Kiyo/LTX sees the block grid.
+                    scale_h, scale_w = crop_h, crop_w
 
                     overlap_indices = [fi for fi in win_indices if fi in prev_restored_full]
                     src_crops = [
-                        _resize_lanczos(np.asarray(input_frames[fi][cy0:cy1, cx0:cx1]), scale_h, scale_w)
+                        np.ascontiguousarray(input_frames[fi][cy0:cy1, cx0:cx1])
                         for fi in win_indices
                     ]
                     crop_stack = np.ascontiguousarray(np.stack(src_crops))
-                    call_strength = self.config.ltx_strength
-
-                    # Re-anchor strictly inside prior_demosaic_rescue ROIs so LTX
-                    # synthesizes fresh detail instead of repeating prior BasicVSR smudges.
-                    has_prior_rescue = any(
-                        region.kind == "prior_demosaic_rescue"
+                    roi_masks = np.ascontiguousarray(np.stack([
+                        _soft_union_mask_for_frame(
+                            np=np,
+                            width=width,
+                            height=height,
+                            frame_regions=regions[fi],
+                            feather_px=feather_px,
+                            expand_px=12,
+                        )[cy0:cy1, cx0:cx1]
                         for fi in win_indices
-                        for region in regions[fi].regions
-                    )
-                    if has_prior_rescue:
-                        from nirmal.engines.prior_demosaic_rescue import (
-                            DEFAULT_GUIDED_REANCHOR_STRENGTH,
-                            apply_guided_reanchor_grid,
-                        )
-
-                        rescue_masks = np.zeros((len(win_indices), scale_h, scale_w), dtype=np.float32)
-                        sx = float(scale_w) / float(max(1, crop_w))
-                        sy = float(scale_h) / float(max(1, crop_h))
-                        for local_i, fi in enumerate(win_indices):
-                            for region in regions[fi].regions:
-                                if region.kind != "prior_demosaic_rescue":
-                                    continue
-                                rx0 = max(0, min(scale_w, int(math.floor((region.box[0] - cx0) * sx))))
-                                ry0 = max(0, min(scale_h, int(math.floor((region.box[1] - cy0) * sy))))
-                                rx1 = max(0, min(scale_w, int(math.ceil((region.box[2] - cx0) * sx))))
-                                ry1 = max(0, min(scale_h, int(math.ceil((region.box[3] - cy0) * sy))))
-                                if rx1 > rx0 and ry1 > ry0:
-                                    rescue_masks[local_i, ry0:ry1, rx0:rx1] = 1.0
-                        if bool(np.any(rescue_masks > 0.5)):
-                            elevated_strength = min(
-                                1.40,
-                                max(float(self.config.ltx_strength), float(DEFAULT_GUIDED_REANCHOR_STRENGTH)),
-                            )
-                            reanchor = apply_guided_reanchor_grid(
-                                crop_stack,
-                                rescue_masks,
-                                strength=elevated_strength,
-                            )
-                            crop_stack = reanchor.anchored_crops
-                            call_strength = reanchor.effective_strength
+                    ]), dtype=np.float32)
+                    call_strength = self.config.ltx_strength
 
                     lead_stack = None
                     if win_idx > 0 and overlap_indices:
                         lead_crops = [
-                            _resize_lanczos(
-                                np.asarray(prev_restored_full[fi][cy0:cy1, cx0:cx1]),
-                                scale_h,
-                                scale_w,
-                            )
+                            np.ascontiguousarray(prev_restored_full[fi][cy0:cy1, cx0:cx1])
                             for fi in overlap_indices
                         ]
                         lead_stack = np.ascontiguousarray(np.stack(lead_crops))
 
-                    result = restorer.restore(
+                    restored_list, runtime_report = _restore_ltx_window_with_oom_tiles(
+                        restorer,
                         crop_stack,
-                        crops_shape=tuple(int(d) for d in crop_stack.shape),
-                        crops_dtype="uint8",
-                        input_color_order="RGB",
-                        lead=lead_stack,
-                        lead_shape=tuple(int(d) for d in lead_stack.shape) if lead_stack is not None else None,
-                        lead_dtype="uint8" if lead_stack is not None else None,
-                        lead_color_order="RGB" if lead_stack is not None else None,
-                        output_color_order="RGB",
+                        lead_stack=lead_stack,
+                        roi_masks=roi_masks,
                         strength=call_strength,
+                        adapter_path=self.config.adapter_path,
                     )
-                    runtime_report = getattr(result, "runtime", {})
-                    restored_list = _as_frame_list(result, len(win_indices))
 
                     raw_restored_full: dict[int, Any] = {}
                     for local_i, fi in enumerate(win_indices):
-                        patch = _resize_lanczos(restored_list[local_i], crop_h, crop_w)
+                        patch = np.asarray(restored_list[local_i])
+                        if patch.shape != (crop_h, crop_w, 3) or patch.dtype != np.uint8:
+                            raise ValueError(
+                                "deep temporal restorer must preserve native RGB crop geometry"
+                            )
                         full_restored = np.asarray(input_frames[fi]).copy()
                         full_restored[cy0:cy1, cx0:cx1] = patch
                         raw_restored_full[fi] = full_restored
@@ -1443,8 +1465,8 @@ class MultiSpecialistOrchestrator:
                         "frame_indices": list(win_indices),
                         "crop_box": list(crop_box),
                         "scale_hw": [scale_h, scale_w],
-                        "scale_x": float(scale_w) / float(crop_w),
-                        "scale_y": float(scale_h) / float(crop_h),
+                        "scale_x": 1.0,
+                        "scale_y": 1.0,
                         "cutover_frame": cutover_frame,
                         "seam_mode": self.config.ltx_seam_mode,
                         "runtime": dict(runtime_report) if isinstance(runtime_report, Mapping) else {},
@@ -1528,6 +1550,7 @@ class MultiSpecialistOrchestrator:
         refiner: Any,
         cancel_check: Callable[[], bool] | None,
         reference_face_path: str | Path | None = None,
+        reference_frame_index: int | None = None,
     ) -> int:
         """Run the optional identity refiner in its own sequential frame stage."""
         input_frames = np.memmap(
@@ -1555,6 +1578,7 @@ class MultiSpecialistOrchestrator:
                     "hard_cut_frames": tuple(hard_cut_frames),
                     "cancel_check": cancel_check,
                     "reference_face_path": reference_face_path,
+                    "reference_frame_index": reference_frame_index,
                 },
             )
             if refined is None or len(refined) != frame_count:
@@ -1580,7 +1604,10 @@ class MultiSpecialistOrchestrator:
             _close_memmap(input_frames)
 
     def _cleanup_between_stages(self) -> None:
-        self._memory_cleanup_hook()
+        if self.resident_model_limit <= 1:
+            self._memory_cleanup_hook()
+        else:
+            gc.collect()
 
     def _stage_metrics(self, name: str, elapsed: float, frames: int) -> StageMetrics:
         vram: int | None = None
@@ -2454,6 +2481,136 @@ def _as_frame_list(value: Any, expected_count: int) -> list[Any]:
     return [np.ascontiguousarray(item) for item in values]
 
 
+def _is_cuda_oom(error: BaseException) -> bool:
+    return type(error).__name__ == "OutOfMemoryError" or "cuda out of memory" in str(error).casefold()
+
+
+def _restore_ltx_window_with_oom_tiles(
+    restorer: Any,
+    crop_stack: Any,
+    *,
+    lead_stack: Any,
+    roi_masks: Any,
+    strength: float,
+    adapter_path: str | Path | None,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Retry CUDA OOM windows as native-resolution overlapping spatial tiles."""
+    np = _require_numpy()
+
+    def invoke(crops: Any, masks: Any, lead: Any) -> tuple[list[Any], dict[str, Any]]:
+        result = _invoke_supported(
+            restorer.restore,
+            (crops,),
+            {
+                "crops_shape": tuple(int(d) for d in crops.shape),
+                "crops_dtype": "uint8",
+                "input_color_order": "RGB",
+                "lead": lead,
+                "lead_shape": tuple(int(d) for d in lead.shape) if lead is not None else None,
+                "lead_dtype": "uint8" if lead is not None else None,
+                "lead_color_order": "RGB" if lead is not None else None,
+                "output_color_order": "RGB",
+                "strength": strength,
+                "roi_masks": masks,
+                "adapter_path": adapter_path,
+            },
+        )
+        frames = _as_frame_list(result, int(crops.shape[0]))
+        runtime = getattr(result, "runtime", {})
+        return frames, dict(runtime) if isinstance(runtime, Mapping) else {}
+
+    initial_oom: BaseException | None = None
+    try:
+        return invoke(crop_stack, roi_masks, lead_stack)
+    except Exception as exc:
+        if not _is_cuda_oom(exc):
+            raise
+        initial_oom = exc
+    try:
+        torch = importlib.import_module("torch")
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except (ImportError, RuntimeError, AttributeError):
+        pass
+
+    frame_count, height, width = (int(crop_stack.shape[0]), int(crop_stack.shape[1]), int(crop_stack.shape[2]))
+    assert initial_oom is not None
+    last_oom: BaseException = initial_oom
+    for tile_size in (1024, 768, 512, 256):
+        if tile_size >= max(height, width):
+            continue
+        overlap = min(64, max(16, tile_size // 8))
+        stride = max(1, tile_size - 2 * overlap)
+
+        def starts(length: int) -> list[int]:
+            if length <= tile_size:
+                return [0]
+            points = list(range(0, max(1, length - tile_size + 1), stride))
+            final = length - tile_size
+            if points[-1] != final:
+                points.append(final)
+            return points
+
+        y_starts, x_starts = starts(height), starts(width)
+        accumulated = np.zeros((frame_count, height, width, 3), dtype=np.float32)
+        weight_sum = np.zeros((height, width), dtype=np.float32)
+        try:
+            for top in y_starts:
+                bottom = min(height, top + tile_size)
+                for left in x_starts:
+                    right = min(width, left + tile_size)
+                    tile_crops = np.ascontiguousarray(crop_stack[:, top:bottom, left:right])
+                    tile_masks = np.ascontiguousarray(roi_masks[:, top:bottom, left:right])
+                    tile_lead = (
+                        np.ascontiguousarray(lead_stack[:, top:bottom, left:right])
+                        if lead_stack is not None
+                        else None
+                    )
+                    restored, _ = invoke(tile_crops, tile_masks, tile_lead)
+                    expected_shape = (bottom - top, right - left, 3)
+                    if any(np.asarray(frame).shape != expected_shape for frame in restored):
+                        raise ValueError("deep restorer tile output must preserve native RGB tile geometry")
+
+                    wy = np.ones((bottom - top,), dtype=np.float32)
+                    wx = np.ones((right - left,), dtype=np.float32)
+                    if top > 0:
+                        count = min(overlap, len(wy))
+                        wy[:count] = np.linspace(1.0 / count, 1.0, count, dtype=np.float32)
+                    if bottom < height:
+                        count = min(overlap, len(wy))
+                        wy[-count:] = np.linspace(1.0, 1.0 / count, count, dtype=np.float32)
+                    if left > 0:
+                        count = min(overlap, len(wx))
+                        wx[:count] = np.linspace(1.0 / count, 1.0, count, dtype=np.float32)
+                    if right < width:
+                        count = min(overlap, len(wx))
+                        wx[-count:] = np.linspace(1.0, 1.0 / count, count, dtype=np.float32)
+                    weights = wy[:, None] * wx[None, :]
+                    for frame_index, frame in enumerate(restored):
+                        accumulated[frame_index, top:bottom, left:right] += (
+                            np.asarray(frame, dtype=np.float32) * weights[..., None]
+                        )
+                    weight_sum[top:bottom, left:right] += weights
+            combined = np.clip(
+                accumulated / np.maximum(weight_sum[None, ..., None], 1e-6), 0.0, 255.0
+            ).round().astype(np.uint8)
+            return [combined[index] for index in range(frame_count)], {
+                "oom_tile_size": tile_size,
+                "oom_tile_count": len(y_starts) * len(x_starts),
+            }
+        except Exception as exc:
+            if not _is_cuda_oom(exc):
+                raise
+            last_oom = exc
+            try:
+                torch = importlib.import_module("torch")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except (ImportError, RuntimeError, AttributeError):
+                pass
+    raise last_oom
+
+
 def _load_default_scanner(device: str, *, require_gpu: bool = False) -> Any:
     module = importlib.import_module("nirmal.scanner.multi_pattern")
     for name in ("MultiPatternScanner", "MultiPatternDetector", "Scanner"):
@@ -2755,7 +2912,11 @@ def _load_default_face_restorer(config: MultiSpecialistConfig) -> Any:
         )
         return client
     module = importlib.import_module("nirmal.engines.face_restorer")
-    cfg = module.FaceRestoreConfig(backend=config.face_backend, device=config.device)
+    cfg = module.FaceRestoreConfig(
+        backend=config.face_backend,
+        device=config.device,
+        fidelity_weight=float(config.face_fidelity),
+    )
     return module.FaceRestorerClient(cfg)
 
 
@@ -3363,6 +3524,8 @@ def _sidecar_payload(
     ltx_frame_indices: set[int] | frozenset[int] = frozenset(),
     performance_mode: str = "cinema",
     stage_counts: Mapping[str, Mapping[str, int]] | None = None,
+    vram_tier: str | None = None,
+    resident_model_limit: int = 1,
 ) -> dict[str, Any]:
     frames = []
     proof_regions: dict[str, dict[str, Any]] = {}
@@ -3436,6 +3599,8 @@ def _sidecar_payload(
         "frames_total": report.frame_count,
         "expected_color": expected_color,
         "performance_mode": performance_mode,
+        "vram_tier": vram_tier,
+        "resident_model_limit": resident_model_limit,
         "ltx_daemon_reused": any(bool(runtime.get("daemon_reused")) for runtime in ltx_runtime),
         "ltx_model_load_seconds": sum(
             float(runtime.get("model_load_seconds", 0.0)) for runtime in ltx_runtime
