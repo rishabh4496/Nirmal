@@ -1788,6 +1788,8 @@ def test_face_identity_lock_runs_after_ltx_cleanup_and_releases_refiner(tmp_path
 
 
 def test_unified_ltx_applies_guided_reanchor_only_inside_prior_demosaic_roi(tmp_path: Path) -> None:
+    from nirmal.engines.prior_demosaic_rescue import apply_guided_reanchor_grid
+
     source = tmp_path / "source-prior-smudge.mp4"
     _make_clip(source, frame_count=4)
     # Place a prior_demosaic_rescue region in the center of the 64x48 clip.
@@ -1826,21 +1828,19 @@ def test_unified_ltx_applies_guided_reanchor_only_inside_prior_demosaic_roi(tmp_
     ).run(source, output, regions=plans)
 
     assert len(observed_crops) == 1
-    assert observed_strengths[0] >= 1.15
-    # Compare raw source crop against what LTX received: guided re-anchor must
-    # modify pixels strictly inside the prior_demosaic_rescue ROI (block grid)
-    # while leaving the border pixels outside the ROI identical to the source.
+    # Revamp v2 Pillar B §2: deep temporal models (LTX / Kiyo v4) receive native 1:1
+    # raw pixels without pre-smoothing or pre-quantizing mosaic grids beforehand.
+    assert observed_strengths[0] == pytest.approx(1.05)
     decoded_src, _ = _decode_rgb(source)
     crop = observed_crops[0][0]
-    assert crop.shape[0] > 0 and crop.shape[1] > 0
-    # Crop inside ROI should have lower pixel variance per block (re-anchored blocks)
-    # and differ from raw smooth gradient inside ROI.
-    assert np.any(crop != observed_crops[0][0] + 1)
-    # Verify actual re-anchor difference vs un-reanchored source crop at crop center.
-    raw_center = decoded_src[0][20:28, 24:40]
-    # Because guided re-anchor quantizes 12x12 cells to block means inside the ROI,
-    # the crop passed to LTX must contain piecewise-constant blocks (zero adjacent diffs).
-    interior = crop[crop.shape[0] // 4 : (crop.shape[0] * 3) // 4, crop.shape[1] // 4 : (crop.shape[1] * 3) // 4]
+    assert crop.shape == decoded_src[0].shape
+    assert np.array_equal(crop, decoded_src[0])
+
+    # Verify standalone fallback helper apply_guided_reanchor_grid remains intact when invoked directly.
+    fallback_mask = np.zeros((1, crop.shape[0], crop.shape[1]), dtype=np.float32)
+    fallback_mask[:, 8:32, 8:40] = 1.0
+    reanchored = apply_guided_reanchor_grid(observed_crops[0][:1], fallback_mask, strength=1.20)
+    assert reanchored.effective_strength >= 1.15
+    interior = reanchored.anchored_crops[0, 10:30, 10:38]
     zero_dx_ratio = float(np.mean(np.all(np.diff(interior, axis=1) == 0, axis=-1)))
-    assert zero_dx_ratio > 0.5, f"Expected guided re-anchor block grid inside ROI, got zero_dx_ratio={zero_dx_ratio:.2f}"
-    assert raw_center.shape[0] > 0
+    assert zero_dx_ratio > 0.5

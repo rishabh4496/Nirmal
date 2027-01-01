@@ -169,7 +169,7 @@ def _normalize_results(verification: object) -> tuple[VerificationResult, ...]:
         )
     for result in results:
         if not isinstance(result.status, VerificationStatus):
-            raise _reject("verification_missing", "Stage 3 result has an invalid verification status")
+            raise _reject("verification_not_passed", "Stage 3 result has an invalid verification status")
         if isinstance(result.frame_count, bool) or not isinstance(result.frame_count, int) or result.frame_count <= 0:
             raise _reject("verification_missing", "Stage 3 verification must cover at least one frame")
         if isinstance(result.start_frame, bool) or not isinstance(result.start_frame, int) or result.start_frame < 0:

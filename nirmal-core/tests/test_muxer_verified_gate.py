@@ -216,8 +216,15 @@ def test_only_pass_authorizes_assembly(
 ) -> None:
     result = _verify(0, 2, fraction=fraction)
     assert result.status is expected_status  # real verifier output, not a hand-built stub
+    # Default revamp v2 policy is telemetry_only (non-destructive: preserves restored spans).
+    telemetry = require_verified_assembly(_IndexedStore([0, 1]), result, source_sha256=TEST_SOURCE_SHA)
+    assert telemetry["verification_policy"] == "telemetry_only"
+    assert telemetry["strict_auto_revert"] is False
+    # Explicit strict_auto_revert=True enforces the strict PASS-only gate.
     with pytest.raises(VerifiedAssemblyRejectedError) as exc:
-        require_verified_assembly(_IndexedStore([0, 1]), result, source_sha256=TEST_SOURCE_SHA)
+        require_verified_assembly(
+            _IndexedStore([0, 1]), result, source_sha256=TEST_SOURCE_SHA, strict_auto_revert=True
+        )
     assert exc.value.code == expected_code
 
 
@@ -226,8 +233,12 @@ def test_pass_status_with_a_non_pass_metric_is_rejected() -> None:
     metrics = dict(base.metrics)
     metrics["seam_edge_excess"] = MetricCheck(CheckStatus.BORDERLINE, 0.06, 0.05, "forced")
     forged = dataclasses.replace(base, metrics=metrics)
+    telemetry = require_verified_assembly(_IndexedStore([0, 1]), forged, source_sha256=TEST_SOURCE_SHA)
+    assert telemetry["verification_policy"] == "telemetry_only"
     with pytest.raises(VerifiedAssemblyRejectedError) as exc:
-        require_verified_assembly(_IndexedStore([0, 1]), forged, source_sha256=TEST_SOURCE_SHA)
+        require_verified_assembly(
+            _IndexedStore([0, 1]), forged, source_sha256=TEST_SOURCE_SHA, strict_auto_revert=True
+        )
     assert exc.value.code == "verification_not_passed"
 
 
@@ -235,8 +246,12 @@ def test_pass_status_without_every_required_metric_is_rejected() -> None:
     base = _passing()
     metrics = {k: v for k, v in base.metrics.items() if k != "sharpness_gain"}
     forged = dataclasses.replace(base, metrics=metrics)
+    telemetry = require_verified_assembly(_IndexedStore([0, 1]), forged, source_sha256=TEST_SOURCE_SHA)
+    assert telemetry["verification_policy"] == "telemetry_only"
     with pytest.raises(VerifiedAssemblyRejectedError) as exc:
-        require_verified_assembly(_IndexedStore([0, 1]), forged, source_sha256=TEST_SOURCE_SHA)
+        require_verified_assembly(
+            _IndexedStore([0, 1]), forged, source_sha256=TEST_SOURCE_SHA, strict_auto_revert=True
+        )
     assert exc.value.code == "verification_not_passed"
 
 
@@ -272,7 +287,7 @@ def test_empty_replacement_store_is_rejected_as_coverage_mismatch() -> None:
 
 def test_gate_refuses_before_any_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def _must_not_run(**_: Any) -> None:
-        raise AssertionError("mux_video_with_replacements must not run without PASS")
+        raise AssertionError("mux_video_with_replacements must not run without PASS in strict mode")
 
     monkeypatch.setattr(gate, "mux_video_with_replacements", _must_not_run)
     output = tmp_path / "nested" / "out.mkv"
@@ -284,6 +299,7 @@ def test_gate_refuses_before_any_io(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             _verify(0, 2, fraction=0.9),
             source_sha256=TEST_SOURCE_SHA,
             config=FrameMuxConfig(),
+            strict_auto_revert=True,
         )
     assert not output.exists()
     assert not (tmp_path / "nested").exists()
@@ -404,7 +420,12 @@ def test_rejected_verification_writes_nothing(tmp_path: Path, verification_kwarg
     _av()
     _write_source(tmp_path / "source.mkv")
     with pytest.raises(VerifiedAssemblyRejectedError):
-        _gate_run(tmp_path, indices=[2, 3], verification=_verify(2, 2, **verification_kwargs))
+        _gate_run(
+            tmp_path,
+            indices=[2, 3],
+            verification=_verify(2, 2, **verification_kwargs),
+            strict_auto_revert=True,
+        )
     assert sorted(p.name for p in tmp_path.iterdir()) == ["source.mkv"]
 
 

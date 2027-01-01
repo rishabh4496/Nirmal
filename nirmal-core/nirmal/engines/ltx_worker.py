@@ -46,6 +46,7 @@ from .ltx_protocol import (
     LtxWorkerRequest,
     LtxWorkerResult,
     LtxWorkerUnavailableError,
+    SharedFrameRing,
     extract_buffer_info,
     read_and_validate_tensor_file,
     validate_frame_buffer,
@@ -739,6 +740,7 @@ class LtxWorkerClient:
         )
         temp_root.mkdir(parents=True, exist_ok=True)
         work_dir = Path(tempfile.mkdtemp(prefix=f"ltx_{req_id[:8]}_", dir=str(temp_root)))
+        shared_ring: SharedFrameRing | None = None
 
         try:
             env = build_worker_env(
@@ -770,6 +772,34 @@ class LtxWorkerClient:
                     bounds=cfg.bounds,
                 )
 
+            crops_shared_dict: dict[str, object] | None = None
+            lead_shared_dict: dict[str, object] | None = None
+            try:
+                slot_capacity = max(len(crops_bytes), len(lead_bytes) if lead_bytes is not None else 1)
+                shared_ring = SharedFrameRing(slot_count=2, slot_capacity=slot_capacity)
+                crops_shared_dict = shared_ring.publish(
+                    0,
+                    crops_bytes,
+                    shape=resolved_crops_shape,
+                    dtype="uint8",
+                ).to_dict()
+                if lead_bytes is not None and resolved_lead_shape is not None:
+                    lead_shared_dict = shared_ring.publish(
+                        1,
+                        lead_bytes,
+                        shape=resolved_lead_shape,
+                        dtype="uint8",
+                    ).to_dict()
+            except Exception:
+                if shared_ring is not None:
+                    try:
+                        shared_ring.cleanup()
+                    except Exception:
+                        pass
+                    shared_ring = None
+                crops_shared_dict = None
+                lead_shared_dict = None
+
             try:
                 request = LtxWorkerRequest(
                     request_id=req_id,
@@ -784,6 +814,8 @@ class LtxWorkerClient:
                     low_memory=low_memory,
                     crops=crops_desc,
                     lead=lead_desc,
+                    crops_shared=crops_shared_dict,
+                    lead_shared=lead_shared_dict,
                     output_color_order=output_color_order,
                     expected_output_shape=resolved_crops_shape,
                     expected_output_dtype="uint8",
@@ -978,6 +1010,11 @@ class LtxWorkerClient:
                 runtime=parsed_result.runtime,
             )
         finally:
+            if shared_ring is not None:
+                try:
+                    shared_ring.cleanup()
+                except Exception:
+                    pass
             cleanup_error = _cleanup_work_dir(work_dir)
             if cleanup_error is not None:
                 raise LtxWorkerError(

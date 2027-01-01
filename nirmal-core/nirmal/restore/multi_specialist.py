@@ -1604,10 +1604,7 @@ class MultiSpecialistOrchestrator:
             _close_memmap(input_frames)
 
     def _cleanup_between_stages(self) -> None:
-        if self.resident_model_limit <= 1:
-            self._memory_cleanup_hook()
-        else:
-            gc.collect()
+        self._memory_cleanup_hook()
 
     def _stage_metrics(self, name: str, elapsed: float, frames: int) -> StageMetrics:
         vram: int | None = None

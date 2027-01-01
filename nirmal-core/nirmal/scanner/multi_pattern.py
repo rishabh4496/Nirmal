@@ -238,12 +238,20 @@ def _fundamental_pitch(gradient_1d: np.ndarray, period: int, *, min_block: int =
         best = (0.0, 0.0, 999.0)
         for phase in range(p):
             peaks = gradient_1d[phase::p]
-            if peaks.size < 2:
+            if peaks.size == 0 or (peaks.size < 2 and gradient_1d.size >= p * 2):
                 continue
             mask = np.ones(gradient_1d.size, dtype=bool)
             mask[phase::p] = False
             interior = gradient_1d[mask]
             if interior.size == 0:
+                continue
+            if peaks.size == 1:
+                int_med = float(np.median(interior))
+                peak_val = float(peaks[0])
+                if int_med <= 0.5 and peak_val >= 4.0:
+                    contrast = peak_val / (int_med + 1.0)
+                    if contrast > best[0]:
+                        best = (contrast, peak_val, int_med)
                 continue
             # Lower quartile rejects half-period false divisors where every other
             # boundary line is flat (0.0) even when peaks.size is even.
@@ -393,16 +401,20 @@ def detect_mosaic_blocks(
                 bx0, by0 = max(0, x0 - pad_x), max(0, y0 - pad_y)
                 bx1, by1 = min(width, x1 + pad_x), min(height, y1 + pad_y)
                 # Estimate the true fundamental pitch strictly inside the unpadded
-                # component core so surrounding natural texture cannot hide fine divisors.
+                # component core (trimming up to one half-period of dilated border halo)
+                # so surrounding natural texture cannot hide fine divisors.
                 core = gray[y0:y1, x0:x1]
+                ty = min(block_h // 2, core.shape[0] // 5) if core.shape[0] >= 20 else 0
+                tx = min(block_w // 2, core.shape[1] // 5) if core.shape[1] >= 20 else 0
+                core_inner = core[ty : core.shape[0] - ty, tx : core.shape[1] - tx]
                 eff_w = (
-                    _fundamental_pitch(np.median(np.abs(np.diff(core, axis=1)), axis=0), block_w, min_block=min_block)
-                    if core.shape[1] >= 8
+                    _fundamental_pitch(np.median(np.abs(np.diff(core_inner, axis=1)), axis=0), block_w, min_block=min_block)
+                    if core_inner.shape[1] >= 8
                     else block_w
                 )
                 eff_h = (
-                    _fundamental_pitch(np.median(np.abs(np.diff(core, axis=0)), axis=1), block_h, min_block=min_block)
-                    if core.shape[0] >= 8
+                    _fundamental_pitch(np.median(np.abs(np.diff(core_inner, axis=0)), axis=1), block_h, min_block=min_block)
+                    if core_inner.shape[0] >= 8
                     else block_h
                 )
                 box = Box(float(bx0), float(by0), float(bx1), float(by1))

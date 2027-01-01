@@ -339,14 +339,17 @@ def detect_mosaic_blocks_gpu(
                         continue
                     pad_x, pad_y = block_w // 2, block_h // 2
                     core = gray_cpu[box_y0:box_y1, box_x0:box_x1]
+                    ty = min(block_h // 2, core.shape[0] // 5) if core.shape[0] >= 20 else 0
+                    tx = min(block_w // 2, core.shape[1] // 5) if core.shape[1] >= 20 else 0
+                    core_inner = core[ty : core.shape[0] - ty, tx : core.shape[1] - tx]
                     eff_w = (
-                        _fundamental_pitch(np.median(np.abs(np.diff(core, axis=1)), axis=0), block_w, min_block=min_block)
-                        if core.shape[1] >= 8
+                        _fundamental_pitch(np.median(np.abs(np.diff(core_inner, axis=1)), axis=0), block_w, min_block=min_block)
+                        if core_inner.shape[1] >= 8
                         else block_w
                     )
                     eff_h = (
-                        _fundamental_pitch(np.median(np.abs(np.diff(core, axis=0)), axis=1), block_h, min_block=min_block)
-                        if core.shape[0] >= 8
+                        _fundamental_pitch(np.median(np.abs(np.diff(core_inner, axis=0)), axis=1), block_h, min_block=min_block)
+                        if core_inner.shape[0] >= 8
                         else block_h
                     )
                     box = Box(
