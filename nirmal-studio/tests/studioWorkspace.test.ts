@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, it } from 'node:test'
@@ -24,6 +25,14 @@ async function withStudioServer<T>(fn: (server: Awaited<ReturnType<typeof create
 }
 
 describe('Studio workspace tabs and preserved controls', () => {
+  it('maps the explicit first-launch completion action to the Models tab', async () => {
+    const appSource = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
+    const runtimeSource = readFileSync(new URL('../src/components/RuntimeSetupCard.tsx', import.meta.url), 'utf8')
+
+    assert.match(appSource, /onChooseModels=\{\(\) => setActiveTab\('adapters'\)\}/)
+    assert.match(runtimeSource, /phase === 'complete'[\s\S]*?Choose Models &amp; Downloads/)
+  })
+
   it('defines accessible workspace tabs with keyboard navigation wrap-around', async () => {
     await withStudioServer(async (server) => {
       const appMod = await server.ssrLoadModule('/src/App.tsx')

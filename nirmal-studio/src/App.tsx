@@ -1649,6 +1649,7 @@ export default function App({
                 onRetry={() => void firstLaunchBootstrap.retry()}
                 onStart={() => void firstLaunchBootstrap.startPlan()}
                 onOpenSystem={() => setActiveTab('system')}
+                onChooseModels={() => setActiveTab('adapters')}
                 onDismiss={firstLaunchBootstrap.dismiss}
               />
 

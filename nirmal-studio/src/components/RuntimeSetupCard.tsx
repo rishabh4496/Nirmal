@@ -1560,6 +1560,7 @@ export interface FirstLaunchSetupBannerProps {
   onRetry: () => void
   onStart: () => void
   onOpenSystem: () => void
+  onChooseModels: () => void
   onDismiss: () => void
 }
 
@@ -1598,6 +1599,7 @@ export function FirstLaunchSetupBanner({
   onRetry,
   onStart,
   onOpenSystem,
+  onChooseModels,
   onDismiss,
 }: FirstLaunchSetupBannerProps) {
   if (!shouldShowFirstLaunchBanner({ desktopApp, supported, phase, missingRequiredCount, dismissed })) {
@@ -1682,6 +1684,15 @@ export function FirstLaunchSetupBanner({
               onClick={onStart}
             >
               Install Missing
+            </button>
+          )}
+          {phase === 'complete' && (
+            <button
+              type="button"
+              className="nrm-bootstrap-banner__primary"
+              onClick={onChooseModels}
+            >
+              Choose Models &amp; Downloads
             </button>
           )}
           <button type="button" onClick={onOpenSystem}>

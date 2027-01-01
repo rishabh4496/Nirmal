@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createElement } from 'react'
+import { createElement, isValidElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, it } from 'node:test'
 import { createServer } from 'vite'
@@ -18,6 +18,21 @@ async function withStudioServer<T>(fn: (server: Awaited<ReturnType<typeof create
   } finally {
     await server.close()
   }
+}
+
+function findButton(node: ReactNode, label: string): { onClick?: () => void } | null {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const match = findButton(child, label)
+      if (match) return match
+    }
+    return null
+  }
+  if (!isValidElement(node)) return null
+
+  const props = node.props as { children?: ReactNode; onClick?: () => void }
+  if (node.type === 'button' && props.children === label) return props
+  return findButton(props.children, label)
 }
 
 function makeCapabilities(ready = true): CapabilitiesProbe {
@@ -555,6 +570,7 @@ describe('First-launch standalone bootstrap decision helpers', () => {
         onRetry: () => {},
         onStart: () => {},
         onOpenSystem: () => {},
+        onChooseModels: () => {},
         onDismiss: () => {},
       }))
       assert.equal(hiddenHtml, '')
@@ -579,6 +595,7 @@ describe('First-launch standalone bootstrap decision helpers', () => {
         onRetry: () => {},
         onStart: () => {},
         onOpenSystem: () => {},
+        onChooseModels: () => {},
         onDismiss: () => {},
       }))
       assert.match(installingHtml, /Setting up Nirmal Studio/i)
@@ -588,6 +605,36 @@ describe('First-launch standalone bootstrap decision helpers', () => {
       assert.match(installingHtml, /Cancel/)
       assert.match(installingHtml, /metered/i)
       assert.match(installingHtml, /torch==2\.14\.0\+cu130/)
+      assert.doesNotMatch(installingHtml, /Choose Models &amp; Downloads/)
+
+      let chooseModelsClicks = 0
+      const completeBanner = FirstLaunchSetupBanner({
+        desktopApp: true,
+        supported: true,
+        phase: 'complete',
+        components: [],
+        missingRequiredCount: 0,
+        profile: 'cuda',
+        hasNvidiaCudaGpu: false,
+        gpuName: null,
+        error: null,
+        recoveryMessage: 'All required components are installed and the core runtime is connected.',
+        recoveryDetail: null,
+        onCancel: () => {},
+        onRetry: () => {},
+        onStart: () => {},
+        onOpenSystem: () => {},
+        onChooseModels: () => { chooseModelsClicks += 1 },
+        onDismiss: () => {},
+      })
+      const completeHtml = renderToStaticMarkup(completeBanner)
+      assert.match(completeHtml, /Nirmal Studio is ready/)
+      assert.match(completeHtml, /Choose Models &amp; Downloads/)
+      assert.equal(chooseModelsClicks, 0, 'rendering completion must not navigate automatically')
+      const chooseModelsButton = findButton(completeBanner, 'Choose Models & Downloads')
+      assert.ok(chooseModelsButton)
+      chooseModelsButton.onClick?.()
+      assert.equal(chooseModelsClicks, 1, 'only the explicit completion action should invoke navigation')
 
       // Visible on failure with the real error and Retry + Cancel buttons
       const failedHtml = renderToStaticMarkup(createElement(FirstLaunchSetupBanner, {
@@ -608,6 +655,7 @@ describe('First-launch standalone bootstrap decision helpers', () => {
         onRetry: () => {},
         onStart: () => {},
         onOpenSystem: () => {},
+        onChooseModels: () => {},
         onDismiss: () => {},
       }))
       assert.match(failedHtml, /Archive server returned HTTP 503\./)
@@ -630,6 +678,7 @@ describe('First-launch standalone bootstrap decision helpers', () => {
         onRetry: () => {},
         onStart: () => {},
         onOpenSystem: () => {},
+        onChooseModels: () => {},
         onDismiss: () => {},
       }))
       assert.match(restartHtml, /Restart Nirmal Studio/i)
