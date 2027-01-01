@@ -1,1 +1,206 @@
-/* Stage 3 base stub — owned exclusively by SA-02-CLAUDE1B */
+/* Optical Prism Darkroom — central OpticalStage viewport and its HUDs.
+ * Pan/zoom is applied with --op-pan-x / --op-pan-y (px) and --op-zoom (unitless) and is never
+ * transitioned unless the wrapper opts in with data-animate="true" (preset jumps only). */
+
+@layer components {
+  .op-optical-stage {
+    position: relative;
+    grid-area: stage;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--op-bg-matte);
+    contain: layout paint;
+    isolation: isolate;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .op-stage-canvas-wrap {
+    position: absolute;
+    inset: 0;
+    transform: translate3d(var(--op-pan-x, 0px), var(--op-pan-y, 0px), 0) scale(var(--op-zoom, 1));
+    transform-origin: 0 0;
+    cursor: grab;
+  }
+
+  .op-stage-canvas-wrap[data-panning='true'] {
+    cursor: grabbing;
+  }
+
+  .op-stage-canvas-wrap[data-animate='true'] {
+    transition: transform var(--op-dur-med) var(--op-ease-spring);
+  }
+
+  .op-stage-canvas-wrap > :is(canvas, video, img),
+  .op-stage-canvas,
+  .op-stage-layer {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  /* Show true source pixels when inspecting mosaic grids. */
+  .op-stage-canvas-wrap:is([data-zoom='2'], [data-zoom='4']) :is(canvas, video, img) {
+    image-rendering: pixelated;
+  }
+
+  /* Instant Frame result cross-fades over the source. */
+  .op-stage-layer--preview {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--op-dur-med) var(--op-ease-spring);
+  }
+
+  .op-stage-layer--preview[data-visible='true'] {
+    opacity: 1;
+  }
+
+  /* ---- HUDs ---------------------------------------------------------------------------- */
+  .op-zoom-hud,
+  .op-instant-hud {
+    position: absolute;
+    z-index: var(--op-z-hud);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-pill);
+    background: var(--op-hud-bg);
+    box-shadow:
+      inset 0 1px 0 var(--op-rim-specular),
+      var(--op-shadow-pop);
+    color: var(--op-ink);
+    font-family: var(--op-font-mono);
+    font-size: 0.75rem;
+    font-variant-numeric: var(--op-numeric);
+  }
+
+  .op-zoom-hud {
+    right: 12px;
+    bottom: 12px;
+  }
+
+  .op-instant-hud {
+    top: 12px;
+    left: 50%;
+    transform: translate3d(-50%, 0, 0);
+    white-space: nowrap;
+  }
+
+  .op-zoom-btn,
+  .op-instant-step {
+    min-height: 24px;
+    padding: 2px 10px;
+    border: 0;
+    border-radius: var(--op-radius-pill);
+    background: transparent;
+    color: var(--op-ink-muted);
+  }
+
+  .op-zoom-btn:hover {
+    background: var(--op-hover);
+    color: var(--op-ink);
+  }
+
+  .op-zoom-btn:is([aria-pressed='true'], [data-active='true']),
+  .op-instant-step[data-active='true'] {
+    background: var(--op-accent-soft);
+    color: var(--op-accent-ink);
+  }
+
+  .op-instant-hud__elapsed {
+    min-width: 7ch;
+    padding-right: 8px;
+    color: var(--op-ink-muted);
+    text-align: right;
+  }
+
+  .op-tier-badge {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    z-index: var(--op-z-hud);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border: 1px solid var(--op-border-strong);
+    border-radius: var(--op-radius-pill);
+    background: var(--op-hud-bg);
+    color: var(--op-ink-muted);
+    font-family: var(--op-font-mono);
+    font-size: 0.6875rem;
+    font-variant-numeric: var(--op-numeric);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    pointer-events: none;
+  }
+
+  .op-tier-badge--fast {
+    border-color: var(--op-accent-glow);
+    color: var(--op-accent-ink);
+  }
+
+  .op-tier-badge--temporal {
+    border-color: var(--op-success);
+    color: var(--op-success);
+  }
+
+  .op-tier-badge--error {
+    border-color: var(--op-danger);
+    color: var(--op-danger);
+  }
+
+  .op-stage-spinner {
+    width: 12px;
+    height: 12px;
+    border: 2px solid var(--op-accent-soft);
+    border-top-color: var(--op-accent);
+    border-radius: 50%;
+    animation: op-spin 0.8s linear infinite;
+  }
+
+  /* ---- Empty state --------------------------------------------------------------------- */
+  .op-stage-empty {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 32px;
+    color: var(--op-ink-muted);
+    text-align: center;
+  }
+
+  .op-stage-empty::before {
+    position: absolute;
+    inset: 24px;
+    border: 1px dashed var(--op-border-subtle);
+    border-radius: var(--op-radius-lg);
+    content: '';
+    pointer-events: none;
+  }
+}
+
+@keyframes op-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .op-stage-spinner {
+    animation: none;
+  }
+
+  .op-stage-canvas-wrap[data-animate='true'],
+  .op-stage-layer--preview {
+    transition: none;
+  }
+}

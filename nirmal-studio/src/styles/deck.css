@@ -1,1 +1,271 @@
-/* Stage 3 base stub — owned exclusively by SA-02-CLAUDE1B */
+/* Optical Prism Darkroom — right SpecialistDeck inspector. */
+
+@layer components {
+  .op-specialist-deck {
+    display: flex;
+    flex-direction: column;
+    grid-area: deck;
+    gap: 10px;
+    min-width: 0;
+    min-height: 0;
+    padding: 12px 12px 0;
+    overflow: hidden auto;
+    overscroll-behavior: contain;
+    background-color: var(--op-glass-1);
+    background-image: var(--op-grain-tile);
+    box-shadow: inset 0 1px 0 var(--op-rim-specular);
+    container-type: inline-size;
+  }
+
+  .op-deck-section {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-lg);
+    background: var(--op-glass-2);
+    box-shadow: inset 0 1px 0 var(--op-rim-specular);
+  }
+
+  .op-deck-section__title,
+  .op-deck-section > summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0;
+    color: var(--op-ink-muted);
+    font-size: 0.6875rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .op-deck-section > summary {
+    cursor: pointer;
+    list-style: none;
+  }
+
+  .op-deck-section > summary::after {
+    content: '\203A';
+    font-size: 1rem;
+    transition: transform var(--op-dur-med) var(--op-ease-spring);
+  }
+
+  .op-deck-section[open] > summary::after {
+    transform: rotate(90deg);
+  }
+
+  /* ---- Presets + coverage -------------------------------------------------------------- */
+  .op-preset-bar {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .op-preset-bar > button {
+    min-height: 28px;
+    padding: 2px 12px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-pill);
+    background: var(--op-well);
+    color: var(--op-ink-muted);
+    font-size: 0.75rem;
+  }
+
+  .op-preset-bar > button:hover {
+    color: var(--op-ink);
+  }
+
+  .op-preset-bar > button:is([aria-pressed='true'], [data-active='true']) {
+    border-color: var(--op-accent-glow);
+    background: var(--op-accent-soft);
+    color: var(--op-accent-ink);
+  }
+
+  .op-coverage-segmented {
+    display: grid;
+    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: column;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-md);
+    background: var(--op-well);
+  }
+
+  .op-coverage-segmented > button {
+    position: relative;
+    isolation: isolate;
+    min-height: 30px;
+    padding: 2px 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--op-ink-muted);
+    font-size: 0.75rem;
+  }
+
+  .op-coverage-segmented > button::before {
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--op-accent-soft);
+    box-shadow: inset 0 0 0 1px var(--op-accent-glow);
+    content: '';
+    opacity: 0;
+    transform: scale(0.94);
+    transition:
+      opacity var(--op-dur-med) var(--op-ease-spring),
+      transform var(--op-dur-med) var(--op-ease-spring);
+  }
+
+  .op-coverage-segmented > button:is([aria-pressed='true'], [aria-checked='true'], [data-active='true']) {
+    color: var(--op-accent-ink);
+    font-weight: 600;
+  }
+
+  .op-coverage-segmented > button:is([aria-pressed='true'], [aria-checked='true'], [data-active='true'])::before {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  /* ---- Model cards + rung tags --------------------------------------------------------- */
+  .op-model-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 8px;
+    align-items: center;
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-md);
+    background: var(--op-well);
+    text-align: left;
+    transition: transform var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .op-model-card:hover {
+    transform: translate3d(0, -1px, 0);
+  }
+
+  .op-model-card:is([aria-pressed='true'], [aria-checked='true'], [data-active='true']) {
+    border-color: var(--op-accent);
+    background: var(--op-accent-soft);
+  }
+
+  .op-model-card[data-installed='false'] {
+    border-style: dashed;
+  }
+
+  .op-rung-tag {
+    display: inline-flex;
+    align-items: center;
+    justify-self: end;
+    padding: 1px 6px;
+    border: 1px solid var(--op-success);
+    border-radius: var(--op-radius-sm);
+    color: var(--op-success);
+    font-family: var(--op-font-mono);
+    font-size: 0.625rem;
+    font-variant-numeric: var(--op-numeric);
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+
+  .op-rung-tag--cpu,
+  .op-rung-tag[data-rung='RUNG_4_DIAGNOSTIC_CPU'] {
+    border-color: #b45309;
+    background: #fbbf24;
+    color: #1c1200;
+    font-weight: 700;
+  }
+
+  /* ---- Fields -------------------------------------------------------------------------- */
+  .op-slider-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 8px;
+    align-items: center;
+    font-size: 0.8125rem;
+  }
+
+  .op-slider-row > input[type='range'] {
+    grid-column: 1 / -1;
+    width: 100%;
+    margin: 0;
+  }
+
+  .op-slider-row output {
+    min-width: 5ch;
+    color: var(--op-accent-ink);
+    text-align: right;
+  }
+
+  .op-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    font-size: 0.8125rem;
+  }
+
+  .op-toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 0.8125rem;
+  }
+
+  .op-plan-summary {
+    padding: 8px;
+    border-radius: var(--op-radius-md);
+    background: var(--op-well);
+    font-family: var(--op-font-mono);
+    font-size: 0.75rem;
+    font-variant-numeric: var(--op-numeric);
+    overflow-wrap: anywhere;
+  }
+
+  /* ---- Sticky call to action ----------------------------------------------------------- */
+  .op-cta-bar {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    display: flex;
+    flex: none;
+    gap: 8px;
+    margin: auto -12px 0;
+    padding: 10px 12px;
+    border-top: 1px solid var(--op-border-subtle);
+    background: var(--op-glass-3);
+    box-shadow: inset 0 1px 0 var(--op-rim-specular);
+  }
+
+  .op-cta-bar > * {
+    flex: 1;
+  }
+
+  @container (max-width: 300px) {
+    .op-cta-bar {
+      flex-direction: column;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .op-deck-section > summary::after,
+  .op-coverage-segmented > button::before,
+  .op-model-card {
+    transition: none;
+  }
+
+  .op-model-card:hover {
+    transform: none;
+  }
+}

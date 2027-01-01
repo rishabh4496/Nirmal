@@ -1,1 +1,504 @@
-/* Stage 3 base stub — owned exclusively by SA-02-CLAUDE1B */
+/* Optical Prism Darkroom — application shell, top bar, media bin, shared primitives. */
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html {
+    min-width: 320px;
+    min-height: 100%;
+    background: var(--op-bg-void);
+    color: var(--op-ink);
+    font-family: var(--op-font-sans);
+    font-size: var(--nirmal-base-font-size, 16px);
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    min-width: 320px;
+    min-height: 100vh;
+    margin: 0;
+    font-size: 0.875rem;
+    line-height: 1.5;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--op-border-strong) transparent;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    color: inherit;
+    font: inherit;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :disabled {
+    cursor: not-allowed;
+  }
+
+  :where(input:not([type='checkbox'], [type='radio'], [type='range']), select, textarea) {
+    min-width: 0;
+    min-height: var(--op-control-h);
+    padding: 4px 8px;
+    border: 1px solid var(--op-border-strong);
+    border-radius: var(--op-radius-sm);
+    background: var(--op-well);
+  }
+
+  select option {
+    background: var(--op-glass-3);
+    color: var(--op-ink);
+  }
+
+  :where(input[type='checkbox'], input[type='radio'], input[type='range']) {
+    accent-color: var(--op-accent);
+  }
+
+  code,
+  pre,
+  time,
+  output {
+    font-family: var(--op-font-mono);
+    font-variant-numeric: var(--op-numeric);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--op-accent-ink);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: var(--op-accent);
+    color: var(--op-on-accent);
+  }
+}
+
+@layer components {
+  /* ---- Shell --------------------------------------------------------------------------- */
+  .op-studio-root {
+    position: relative;
+    z-index: 1; /* above the fixed <Scene/> backdrop (z-index 0) */
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+    color: var(--op-ink);
+  }
+
+  .op-studio-grid {
+    display: grid;
+    flex: 1;
+    grid-template-areas:
+      'bin lsplit stage rsplit deck'
+      'bin lsplit dock  rsplit deck'
+      'bin lsplit drawer rsplit deck';
+    grid-template-columns: var(--op-left-bin-w) auto minmax(0, 1fr) auto var(--op-right-deck-w);
+    grid-template-rows: minmax(0, 1fr) auto auto;
+    min-height: 0;
+  }
+
+  /* Collapsing is an instant reflow on purpose: widths are never animated. */
+  .op-studio-grid[data-left-bin='closed'] {
+    grid-template-columns: 0 0 minmax(0, 1fr) auto var(--op-right-deck-w);
+  }
+
+  .op-studio-grid[data-left-bin='closed'] > :is(.op-media-bin, .op-splitter--left) {
+    display: none;
+  }
+
+  /* Optional wrapper when the shell nests stage + timeline + drawer in one column. */
+  .op-studio-center {
+    display: flex;
+    flex-direction: column;
+    grid-column: stage;
+    grid-row: 1 / -1;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .op-studio-center > .op-optical-stage {
+    flex: 1;
+  }
+
+  /* ---- Glass --------------------------------------------------------------------------- */
+  .op-glass-panel {
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-lg);
+    background-color: var(--op-glass-1);
+    background-image: var(--op-grain-tile);
+    box-shadow: inset 0 1px 0 var(--op-rim-specular);
+  }
+
+  .op-tabular {
+    font-family: var(--op-font-mono);
+    font-variant-numeric: var(--op-numeric);
+  }
+
+  /* ---- Top bar ------------------------------------------------------------------------- */
+  .op-topbar {
+    position: relative;
+    z-index: var(--op-z-hud);
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 12px;
+    height: var(--op-topbar-h);
+    padding: 0 12px;
+    border-bottom: 1px solid var(--op-border-subtle);
+    background-color: var(--op-glass-2);
+    background-image: var(--op-grain-tile);
+    box-shadow: inset 0 1px 0 var(--op-rim-specular);
+  }
+
+  .op-topbar__group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .op-topbar__spacer {
+    flex: 1;
+  }
+
+  .op-emblem {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+
+  .op-mode-pills {
+    display: flex;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-pill);
+    background: var(--op-well);
+  }
+
+  .op-mode-pill {
+    position: relative;
+    isolation: isolate;
+    min-height: 28px;
+    padding: 2px 14px;
+    border: 0;
+    border-radius: var(--op-radius-pill);
+    background: transparent;
+    color: var(--op-ink-muted);
+    white-space: nowrap;
+  }
+
+  .op-mode-pill::before {
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--op-accent-soft);
+    box-shadow:
+      inset 0 0 0 1px var(--op-accent-glow),
+      0 0 14px var(--op-accent-soft);
+    content: '';
+    opacity: 0;
+    transform: scale(0.94);
+    transition:
+      opacity var(--op-dur-med) var(--op-ease-spring),
+      transform var(--op-dur-med) var(--op-ease-spring);
+  }
+
+  .op-mode-pill:hover {
+    color: var(--op-ink);
+  }
+
+  .op-mode-pill:is([aria-pressed='true'], [aria-selected='true'], [aria-checked='true'], [data-active='true']) {
+    color: var(--op-accent-ink);
+    font-weight: 600;
+  }
+
+  .op-mode-pill:is([aria-pressed='true'], [aria-selected='true'], [aria-checked='true'], [data-active='true'])::before {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  .op-gpu-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 28px;
+    padding: 2px 12px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-pill);
+    background: var(--op-well);
+    font-family: var(--op-font-mono);
+    font-size: 0.75rem;
+    font-variant-numeric: var(--op-numeric);
+    white-space: nowrap;
+  }
+
+  .op-gpu-pill::before {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--op-success);
+    content: '';
+  }
+
+  /* Rung 4 (diagnostic CPU): deliberately loud in every theme. */
+  .op-gpu-pill--cpu-warn {
+    border-color: #b45309;
+    background: #fbbf24;
+    color: #1c1200;
+    font-weight: 700;
+    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.35);
+  }
+
+  .op-gpu-pill--cpu-warn::before {
+    width: auto;
+    height: auto;
+    border-radius: 0;
+    background: none;
+    content: '\26A0';
+  }
+
+  .op-update-banner {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--op-accent-glow);
+    background: var(--op-accent-soft);
+    animation: op-banner-in var(--op-dur-panel) var(--op-ease-spring);
+  }
+
+  /* ---- Buttons ------------------------------------------------------------------------- */
+  .op-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: var(--op-control-h);
+    padding: 4px 12px;
+    border: 1px solid var(--op-border-strong);
+    border-radius: var(--op-radius-md);
+    background: var(--op-glass-2);
+    box-shadow: inset 0 1px 0 var(--op-rim-specular);
+    color: var(--op-ink);
+    transition: transform var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .op-btn::after {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--op-hover);
+    content: '';
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .op-btn:not(:disabled):hover::after {
+    opacity: 1;
+  }
+
+  .op-btn:not(:disabled):active {
+    transform: scale(0.975);
+  }
+
+  .op-btn:disabled {
+    opacity: 0.45;
+  }
+
+  .op-btn-primary {
+    border-color: transparent;
+    background: var(--op-accent);
+    color: var(--op-on-accent);
+    font-weight: 600;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.35),
+      0 4px 18px var(--op-accent-glow);
+  }
+
+  .op-btn-primary::after {
+    background: rgba(255, 255, 255, 0.18);
+  }
+
+  .op-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-sm);
+    background: var(--op-well);
+    color: var(--op-ink-muted);
+    font-family: var(--op-font-mono);
+    font-size: 0.6875rem;
+    font-variant-numeric: var(--op-numeric);
+    white-space: nowrap;
+  }
+
+  /* ---- Splitters ----------------------------------------------------------------------- */
+  .op-splitter {
+    position: relative;
+    z-index: 5;
+    width: 5px;
+    background: var(--op-border-subtle);
+    cursor: col-resize;
+    touch-action: none;
+  }
+
+  .op-splitter--left {
+    grid-area: lsplit;
+  }
+
+  .op-splitter--right {
+    grid-area: rsplit;
+  }
+
+  .op-splitter--horizontal {
+    width: auto;
+    height: 5px;
+    cursor: row-resize;
+  }
+
+  .op-splitter::after {
+    position: absolute;
+    inset: 0;
+    background: var(--op-accent);
+    content: '';
+    opacity: 0;
+    transition: opacity var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .op-splitter:is(:hover, :focus-visible, [data-dragging='true'])::after {
+    opacity: 0.85;
+  }
+
+  /* ---- Media bin ----------------------------------------------------------------------- */
+  .op-media-bin {
+    display: flex;
+    flex-direction: column;
+    grid-area: bin;
+    gap: 8px;
+    min-width: 0;
+    min-height: 0;
+    padding: 10px;
+    overflow: hidden auto;
+    background-color: var(--op-glass-1);
+    background-image: var(--op-grain-tile);
+    box-shadow: inset 0 1px 0 var(--op-rim-specular);
+  }
+
+  .op-dropzone {
+    display: grid;
+    flex: none;
+    place-items: center;
+    gap: 4px;
+    min-height: 96px;
+    padding: 12px;
+    border: 1px dashed var(--op-border-strong);
+    border-radius: var(--op-radius-lg);
+    color: var(--op-ink-muted);
+    text-align: center;
+  }
+
+  .op-dropzone[data-drag-over='true'] {
+    border-color: var(--op-accent);
+    background: var(--op-accent-soft);
+    color: var(--op-ink);
+  }
+
+  .op-media-card {
+    position: relative;
+    display: grid;
+    flex: none;
+    grid-template-columns: 72px minmax(0, 1fr);
+    gap: 8px;
+    width: 100%;
+    padding: 6px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-md);
+    background: var(--op-well);
+    text-align: left;
+    transition: transform var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .op-media-card:hover {
+    transform: translate3d(0, -1px, 0);
+  }
+
+  .op-media-card:is([aria-selected='true'], [aria-current='true'], [data-active='true']) {
+    border-color: var(--op-accent);
+    background: var(--op-accent-soft);
+  }
+
+  .op-media-card__thumb {
+    width: 72px;
+    aspect-ratio: 16 / 9;
+    border-radius: var(--op-radius-sm);
+    background: var(--op-bg-matte);
+    object-fit: cover;
+  }
+
+  .op-media-card__name {
+    overflow: hidden;
+    font-size: 0.8125rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .op-media-card__meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  /* Narrow windows: hide the bin, keep stage + deck. */
+  @media (max-width: 960px) {
+    .op-studio-grid,
+    .op-studio-grid[data-left-bin='closed'] {
+      grid-template-columns: 0 0 minmax(0, 1fr) auto min(var(--op-right-deck-w), 44vw);
+    }
+
+    .op-studio-grid > :is(.op-media-bin, .op-splitter--left) {
+      display: none;
+    }
+  }
+}
+
+@keyframes op-banner-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -100%, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .op-update-banner {
+    animation: none;
+  }
+
+  .op-btn:not(:disabled):active,
+  .op-media-card:hover {
+    transform: none;
+  }
+}
