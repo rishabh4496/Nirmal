@@ -18,11 +18,18 @@ import {
 } from '../src/components/upscale/types.ts'
 import {
   buildApiV2Readiness,
+  evaluateDraftSourcesGate,
   isValidSubtitleCheckpoint,
   toSubtitleWireSettings,
   type CapabilitiesProbe,
 } from '../src/components/upscale/subtitleWorkflow.ts'
 import { buildPreviewFrameBody } from '../src/lib/previewClient.ts'
+import {
+  extractReadyModelIds,
+  resolveReadyRestorationModel,
+  resolveReadyUpscaleModel,
+} from '../src/lib/studioProfiles.ts'
+import { openValidatedOutputInExplorer } from '../src/lib/desktopFileOpener.ts'
 
 async function withStudioServer<T>(
   fn: (server: Awaited<ReturnType<typeof createServer>>) => Promise<T>,
@@ -237,5 +244,162 @@ describe('M2 Studio API and model wiring fixes', () => {
       assert.match(fresh, /Built in to Kiyo LTX/)
       assert.doesNotMatch(fresh, /kukkiri\\models\\ltx/)
     })
+  })
+})
+
+describe('ready installed model selection', () => {
+  it('switches unavailable defaults to the preferred ready restoration and upscale models', () => {
+    assert.equal(resolveReadyRestorationModel('kiyo-v4', ['kiyo-ltx-v1.2'], false), 'kiyo-ltx-v1.2')
+    assert.equal(resolveReadyUpscaleModel('fast.span', ['fast.realplksr', 'fast.span'], false), 'fast.span')
+  })
+
+  it('preserves explicit user choices and saved profile model IDs that remain ready', () => {
+    assert.equal(resolveReadyRestorationModel('kiyo-ltx-v1.2', ['kiyo-v4'], true), 'kiyo-ltx-v1.2')
+    assert.equal(resolveReadyUpscaleModel('fast.detail-custom', ['fast.span'], true), 'fast.detail-custom')
+    assert.equal(resolveReadyRestorationModel('kiyo-ltx-v1.2', ['kiyo-v4', 'kiyo-ltx-v1.2'], false), 'kiyo-ltx-v1.2')
+    assert.equal(resolveReadyUpscaleModel('fast.realplksr', ['fast.span', 'fast.realplksr'], false), 'fast.realplksr')
+  })
+
+  it('keeps current IDs when capability lists are empty and extracts ready IDs from the snapshot', () => {
+    assert.equal(resolveReadyRestorationModel('kiyo-v4', [], false), 'kiyo-v4')
+    assert.equal(resolveReadyUpscaleModel('fast.span', undefined, false), 'fast.span')
+
+    const capabilities = parseCapabilitiesV2Response({
+      protocol_version: 2,
+      host: { platform: 'Windows', python: '3.12' },
+      gpu_probe: { available: false, reason: null },
+      gpus: [],
+      media_tools: {
+        ffmpeg: { available: true, path: null, version: null, reason: null },
+        ffprobe: { available: true, path: null, version: null, reason: null },
+        ffmpeg_features: { hwaccels: [], video_encoders: [], nvenc_encoders: [], verified: true },
+      },
+      pipeline: {
+        available: true,
+        reason_code: null,
+        reason: null,
+        components: {},
+        blocking_components: [],
+        modes: {
+          restore_only: {
+            available: true,
+            blocking_components: [],
+            restoration_models_ready: ['kiyo-ltx-v1.2', 'kiyo-v4'],
+          },
+          restore_then_upscale: {
+            available: true,
+            blocking_components: [],
+            restoration_models_ready: ['kiyo-v4'],
+          },
+        },
+      },
+    })
+    const ready = extractReadyModelIds({
+      ...capabilities,
+      models: [
+        { model_id: 'fast.span', family: 'fast', selectable: true },
+        { model_id: 'fast.unverified', family: 'fast', selectable: false },
+      ],
+    })
+    assert.deepEqual(ready, {
+      restoration: ['kiyo-ltx-v1.2', 'kiyo-v4'],
+      upscale: ['fast.span'],
+    })
+    assert.deepEqual(extractReadyModelIds(null), { restoration: [], upscale: [] })
+  })
+})
+
+describe('draft source submission gate', () => {
+  it('blocks empty drafts and paths that are still being checked', () => {
+    assert.deepEqual(evaluateDraftSourcesGate([]), {
+      allowed: false,
+      message: 'Add at least one file or folder before submitting.',
+    })
+    const checking = evaluateDraftSourcesGate([{
+      id: 'checking',
+      kind: 'file',
+      path: 'C:\\media\\clip.mkv',
+      localCheck: { status: 'unchecked', message: 'Checking this path in the desktop shell.' },
+    }])
+    assert.deepEqual(checking, { allowed: false, message: 'Validating source file paths…' })
+  })
+
+  it('blocks failed, missing, unreadable, unchecked, and browser-only sources with file-specific guidance', () => {
+    const failed = evaluateDraftSourcesGate([{
+      id: 'missing',
+      kind: 'file',
+      path: 'C:\\media\\gone.mkv',
+      localCheck: { status: 'missing', ok: false, message: 'File was not found.' },
+    }])
+    assert.equal(failed.allowed, false)
+    assert.match(failed.message ?? '', /gone\.mkv/)
+    assert.match(failed.message ?? '', /File was not found/)
+
+    const unreadable = evaluateDraftSourcesGate([{
+      id: 'unreadable',
+      kind: 'file',
+      path: '/media/locked.mkv',
+      localCheck: { status: 'unreadable', message: 'Access was denied.' },
+    }])
+    assert.equal(unreadable.allowed, false)
+    assert.match(unreadable.message ?? '', /locked\.mkv/)
+
+    const unchecked = evaluateDraftSourcesGate([{
+      id: 'unchecked',
+      kind: 'directory',
+      path: 'D:\\media',
+      localCheck: { status: 'unchecked', message: 'Local path checks require the desktop shell.' },
+    }])
+    assert.equal(unchecked.allowed, false)
+    assert.match(unchecked.message ?? '', /desktop app/)
+
+    const browserOnly = evaluateDraftSourcesGate([{
+      id: 'browser',
+      kind: 'file',
+      path: 'clip.mkv',
+      localCheck: { status: 'unchecked', message: 'Local path checks require the desktop shell.' },
+    }])
+    assert.equal(browserOnly.allowed, false)
+    assert.match(browserOnly.message ?? '', /absolute local disk path/)
+  })
+
+  it('allows successfully inspected absolute Windows and POSIX paths', () => {
+    assert.deepEqual(evaluateDraftSourcesGate([
+      { id: 'windows', kind: 'file', path: 'C:\\media\\clip.mkv', localCheck: { status: 'exists', ok: true } },
+      { id: 'posix', kind: 'directory', path: '/mnt/media', localCheck: { status: 'exists' } },
+    ]), { allowed: true, message: null })
+  })
+})
+
+describe('desktop output opener', () => {
+  it('rejects empty, UNC, and traversal paths without invoking Tauri', async () => {
+    let calls = 0
+    const invokeImpl = async () => { calls += 1 }
+    for (const path of ['', '   ', '\\\\server\\share\\out.mp4', 'C:\\out\\..\\secret.mp4', '/out/../secret.mp4']) {
+      const result = await openValidatedOutputInExplorer(path, invokeImpl)
+      assert.equal(result.ok, false)
+      assert.ok(result.message)
+    }
+    assert.equal(calls, 0)
+  })
+
+  it('invokes the Tauri output command with a valid path and reports invoke failures cleanly', async () => {
+    let invoked: { command: string; path: string } | null = null
+    const result = await openValidatedOutputInExplorer('C:\\out\\result.mp4', async (command, args) => {
+      invoked = { command, path: args.path }
+    })
+    assert.deepEqual(invoked, { command: 'open_output_in_explorer', path: 'C:\\out\\result.mp4' })
+    assert.deepEqual(result, { ok: true, message: 'Opened in Explorer.' })
+
+    const failure = await openValidatedOutputInExplorer('C:\\out\\result.mp4', async () => {
+      throw new Error('Explorer launch failed.')
+    })
+    assert.deepEqual(failure, { ok: false, message: 'Explorer launch failed.' })
+  })
+
+  it('returns a desktop-shell message in browser preview when no invoke is injected', async () => {
+    const result = await openValidatedOutputInExplorer('C:\\out\\result.mp4')
+    assert.equal(result.ok, false)
+    assert.match(result.message, /desktop app/)
   })
 })

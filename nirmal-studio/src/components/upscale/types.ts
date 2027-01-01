@@ -488,7 +488,9 @@ export type DraftSourceItem = {
   kind: 'file' | 'directory';
   path: string;
   localCheck?: {
-    status: 'unchecked' | 'exists' | 'missing' | 'reparse_blocked' | 'invalid';
+    status: 'unchecked' | 'checking' | 'exists' | 'missing' | 'unreadable' | 'reparse_blocked' | 'invalid';
+    /** Compatibility with local inspectors that expose a direct success flag. */
+    ok?: boolean;
     message?: string;
   };
 };
