@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Visual QA runner for nirmal-studio. Windows-first, zero npm dependencies.
+ * Visual QA runner for nirmal-studio's "Optical Prism Darkroom" UI. Windows-first, zero npm dependencies.
  *
  * Browser drivers (selected with --driver auto|playwright|cdp, default auto):
  *   - playwright: used only when the `playwright` or `playwright-core` package is resolvable
@@ -18,8 +18,12 @@
  * Without --url, `vite preview` is started on a free 127.0.0.1 port serving nirmal-studio/dist
  * and its whole process tree is killed in `finally`.
  *
- * Matrix: 3 viewports x 5 modes (mineral, paper, high-contrast, lite, gpu-saver), each with
- * DOM checks, one PNG screenshot of the overview, and a tab sweep over all six tabs.
+ * Matrix:
+ *   - 3 viewports x 5 Optical Prism themes = 15 Studio combos. Each combo runs DOM checks,
+ *     a workflow-mode sweep, Model Hub / bottom-dock drawer toggles, a Scene RAF check and one
+ *     PNG screenshot named <viewport>-<themeId>.png.
+ *   - 1 first-boot splash continuity check at 640x400 (<url>/splash/index.html), one PNG
+ *     named splash-optical-prism.png.
  *
  * Exit codes: 0 = every check passed; 1 = any check failed or the run could not complete.
  */
@@ -36,23 +40,28 @@ import { fileURLToPath } from 'node:url'
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
 const STUDIO_DIR = path.resolve(SCRIPT_DIR, '..', 'nirmal-studio')
 const DEFAULT_OUT_DIR = 'F:\\Nirmal\\temp\\visual-qa'
-const PREFERENCES_KEY = 'nirmal.studio-preferences.v1'
+const THEME_STORAGE_KEY = 'nirmal.theme-workspace.v1'
 const VIEWPORTS = [
   { width: 1480, height: 940 },
   { width: 1280, height: 760 },
   { width: 960, height: 640 },
 ].map((vp) => ({ ...vp, label: `${vp.width}x${vp.height}` }))
-const MODES = [
-  { id: 'mineral', theme: 'mineral', lite: false, gpuSaver: false },
-  { id: 'paper', theme: 'paper', lite: false, gpuSaver: false },
-  { id: 'high-contrast', theme: 'high-contrast', lite: false, gpuSaver: false },
-  { id: 'lite', theme: 'mineral', lite: true, gpuSaver: false },
-  { id: 'gpu-saver', theme: 'mineral', lite: false, gpuSaver: true },
+// `animated` mirrors nirmal-studio/src/scene/themes.ts; `expectedDocTheme` mirrors layout/Studio.tsx.
+const THEMES = [
+  { id: 'reference-obsidian', expectedDocTheme: 'mineral', animated: false },
+  { id: 'prism-caustics', expectedDocTheme: 'mineral', animated: true },
+  { id: 'anamorphic-bokeh', expectedDocTheme: 'mineral', animated: true },
+  { id: 'pixel-dissolve-lattice', expectedDocTheme: 'mineral', animated: true },
+  { id: 'frosted-silica', expectedDocTheme: 'paper', animated: true },
 ]
-const TAB_IDS = ['overview', 'scan', 'workflow', 'queue', 'adapters', 'system']
+const WORKFLOW_MODES = ['demosaic', 'deblur', 'upscale', 'convert_subtitles']
+const BOTTOM_DRAWERS = ['Queue', 'Problems', 'Terminal']
+const SPLASH_VIEWPORT = { width: 640, height: 400, label: '640x400' }
+const SPLASH_THEME_COLOR = '#090A0D'
 const READY_TIMEOUT_MS = 20000
 const SETTLE_MS = 400
-const TAB_TIMEOUT_MS = 4000
+const ACTION_TIMEOUT_MS = 4000
+const RAF_WINDOW_MS = 300
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -281,6 +290,7 @@ async function createPlaywrightDriver(pw, browserPath) {
         goto: (url) => page.goto(url, { waitUntil: 'load', timeout: 30000 }),
         evaluate: (expression) => page.evaluate(expression),
         screenshot: (file) => page.screenshot({ path: file, type: 'png' }),
+        setReducedMotion: (value) => page.emulateMedia({ reducedMotion: value }),
         close: () => context.close(),
       }
     },
@@ -488,6 +498,9 @@ async function createCdpDriver(browserPath) {
           const { data } = await conn.send('Page.captureScreenshot', { format: 'png' }, sessionId)
           await writeFile(file, Buffer.from(data, 'base64'))
         },
+        setReducedMotion: (value) => conn.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-reduced-motion', value }],
+        }, sessionId),
         async close() {
           off()
           await conn.send('Target.closeTarget', { targetId }).catch(() => {})
@@ -526,31 +539,60 @@ async function createDriver(opts) {
   return createCdpDriver(browserPath)
 }
 
+// ---------------------------------------------------------------- Node-side colour helpers
+
+/** Parses the rgb()/rgba() string returned by getComputedStyle. */
+function parseCssRgb(css) {
+  const match = /rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/.exec(String(css))
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null
+}
+
+/** WCAG relative luminance of an [r, g, b] triple in 0..255. */
+function relativeLuminance([r, g, b]) {
+  const linear = (channel) => {
+    const s = channel / 255
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  }
+  return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
 // ---------------------------------------------------------------- in-page helpers
 // Every function below is serialized with toString() and evaluated inside the page, so it
-// must be self-contained (no references to Node-side variables).
+// must be self-contained (no references to Node-side variables or to sibling helpers).
 
 function inPage(fn, ...args) {
   return `(${fn.toString()})(${args.map((arg) => JSON.stringify(arg)).join(', ')})`
 }
 
 function pageReady() {
-  return Boolean(document.querySelector('[role="tablist"]'))
+  return Boolean(
+    document.querySelector('.op-studio-root') &&
+    document.querySelector('.op-topbar') &&
+    document.querySelector('nav[aria-label="Workflow mode"]'),
+  )
 }
 
-function applyModeAttributes(mode) {
-  const root = document.documentElement
-  if (mode.lite) root.setAttribute('data-nirmal-lite', 'on')
-  if (mode.gpuSaver) root.setAttribute('data-nirmal-gpu-saver', 'active')
-  return true
+function themeSettled(themeId, docTheme) {
+  const root = document.querySelector('.op-studio-root')
+  const select = document.querySelector('select[aria-label="Optical Prism theme"]')
+  return Boolean(
+    root && root.getAttribute('data-optical-theme') === themeId &&
+    select && select.value === themeId &&
+    document.documentElement.getAttribute('data-nirmal-theme') === docTheme,
+  )
 }
 
-function readModeState() {
-  const root = document.documentElement
+function readStudioState() {
+  const root = document.querySelector('.op-studio-root')
+  const select = document.querySelector('select[aria-label="Optical Prism theme"]')
   return {
-    theme: root.getAttribute('data-nirmal-theme'),
-    lite: root.getAttribute('data-nirmal-lite'),
-    gpuSaver: root.getAttribute('data-nirmal-gpu-saver'),
+    root: Boolean(root),
+    topbar: Boolean(document.querySelector('.op-topbar')),
+    modeNav: Boolean(document.querySelector('nav[aria-label="Workflow mode"]')),
+    opticalTheme: root ? root.getAttribute('data-optical-theme') : null,
+    select: select ? select.value : null,
+    docTheme: document.documentElement.getAttribute('data-nirmal-theme'),
+    workflowMode: root ? root.getAttribute('data-workflow-mode') : null,
   }
 }
 
@@ -559,107 +601,137 @@ function readOverflow() {
   return { scrollWidth: root.scrollWidth, innerWidth: window.innerWidth }
 }
 
-function readH1() {
-  const headings = document.querySelectorAll('h1')
-  const h1 = headings[0]
-  if (!h1) return { present: false, visible: false, count: 0, text: '' }
-  const rect = h1.getBoundingClientRect()
-  const style = getComputedStyle(h1)
-  const visible = rect.width > 0 && rect.height > 0 && style.display !== 'none' &&
-    style.visibility !== 'hidden' && Number(style.opacity) > 0
-  return { present: true, visible, count: headings.length, text: (h1.textContent || '').trim().slice(0, 120) }
-}
-
-function readMotion() {
-  const isVisible = (el) => {
+function readRegions() {
+  const box = (selector) => {
+    const el = document.querySelector(selector)
+    if (!el) return { mounted: false, visible: false, width: 0, height: 0 }
     const rect = el.getBoundingClientRect()
     const style = getComputedStyle(el)
-    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden'
+    const visible = rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden'
+    return { mounted: true, visible, width: Math.round(rect.width), height: Math.round(rect.height) }
   }
-  const describe = (el) => {
-    const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/).slice(0, 2).join('.') : ''
-    return el.tagName.toLowerCase() + (el.id ? `#${el.id}` : '') + (cls ? `.${cls}` : '')
-  }
-  const blurred = []
-  for (const el of document.querySelectorAll('body *')) {
-    const filter = getComputedStyle(el).backdropFilter
-    if (filter && filter !== 'none' && isVisible(el)) blurred.push(describe(el))
-  }
-  const animations = document.getAnimations()
-    .filter((anim) => typeof CSSAnimation !== 'undefined' && anim instanceof CSSAnimation && anim.playState === 'running')
-    .map((anim) => anim.animationName)
+  const title = document.querySelector('.op-topbar-title')
   return {
-    blurred: blurred.slice(0, 10),
-    blurredCount: blurred.length,
-    animations: animations.slice(0, 10),
-    animationCount: animations.length,
+    titleText: title ? (title.textContent || '').trim() : null,
+    title: box('.op-topbar-title'),
+    left: box('.op-studio-left'),
+    center: box('.op-studio-center'),
+    right: box('.op-studio-right'),
+    timeline: box('.op-studio-timeline'),
+    backdrop: box('.op-studio-root > [data-optical-mode] > canvas'),
   }
 }
 
-function readBackgrounds() {
-  const toRgba = (css) => {
-    const canvas = document.createElement('canvas')
-    canvas.width = 1
-    canvas.height = 1
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })
-    ctx.clearRect(0, 0, 1, 1)
-    ctx.fillStyle = css
-    ctx.fillRect(0, 0, 1, 1)
-    const d = ctx.getImageData(0, 0, 1, 1).data
-    return [d[0], d[1], d[2], d[3]]
+function readBackdrop() {
+  const el = document.querySelector('.op-studio-root > [data-optical-mode]')
+  if (!el) return null
+  return {
+    css: getComputedStyle(el).backgroundColor,
+    paused: el.getAttribute('data-optical-paused'),
+    mode: el.getAttribute('data-optical-mode'),
   }
-  const linear = (channel) => {
-    const s = channel / 255
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
-  }
-  const describe = (el) => {
-    const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/).slice(0, 2).join('.') : ''
-    return el.tagName.toLowerCase() + (el.id ? `#${el.id}` : '') + (cls ? `.${cls}` : '')
-  }
-  // Nearest ancestor (or self) with an opaque background; returns its WCAG relative luminance.
-  const effective = (start) => {
-    let el = start
-    while (el) {
-      const css = getComputedStyle(el).backgroundColor
-      const [r, g, b, a] = toRgba(css)
-      if (a >= 250) {
-        return {
-          css,
-          from: describe(el),
-          luminance: 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b),
-        }
-      }
-      el = el.parentElement
+}
+
+/**
+ * Installs a one-time wrapper around window.requestAnimationFrame that counts calls and
+ * attributes each call to the bundle file that made it. Returns the running totals.
+ */
+function rafCallCount() {
+  if (!window.__nirmalRafWrapped) {
+    const original = window.requestAnimationFrame.bind(window)
+    window.__nirmalRafCalls = 0
+    window.__nirmalRafSources = {}
+    window.requestAnimationFrame = function countedRequestAnimationFrame(callback) {
+      window.__nirmalRafCalls += 1
+      const caller = String(new Error().stack || '').split('\n')[2] || ''
+      const match = /([A-Za-z0-9_.-]+\.js)/.exec(caller)
+      const key = match ? match[1] : 'unknown'
+      window.__nirmalRafSources[key] = (window.__nirmalRafSources[key] || 0) + 1
+      return original(callback)
     }
-    return { css: 'transparent', from: 'none', luminance: 0 }
+    window.__nirmalRafWrapped = true
   }
-  const stage = document.querySelector('.pro-monitor-stage')
-  return {
-    stageMounted: Boolean(stage),
-    stage: stage ? effective(stage) : null,
-    app: effective(document.body),
-  }
+  return { count: window.__nirmalRafCalls, sources: { ...window.__nirmalRafSources } }
 }
 
-function clickTab(id) {
-  const el = document.getElementById(`studio-tab-${id}`)
-  if (!el) return false
+
+function modeSettled(mode) {
+  const pill = document.querySelector(`.op-mode-pill[data-mode="${mode}"]`)
+  const root = document.querySelector('.op-studio-root')
+  return Boolean(
+    pill && pill.getAttribute('aria-pressed') === 'true' &&
+    root && root.getAttribute('data-workflow-mode') === mode &&
+    document.querySelectorAll('.op-mode-pill[aria-pressed="true"]').length === 1,
+  )
+}
+
+/** Clicks the first element matching `selector` whose label is `text` (exact or prefix; null = any). */
+function clickControl(selector, text) {
+  const el = Array.from(document.querySelectorAll(selector)).find((node) => {
+    const label = (node.textContent || '').trim()
+    return text === null || label === text || label.startsWith(text)
+  })
+  if (!el) return { found: false, hit: false }
+  const rect = el.getBoundingClientRect()
+  const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+  const hit = Boolean(top && (top === el || el.contains(top)))
   el.click()
-  return true
+  return { found: true, hit }
 }
 
-function readTab(id) {
-  const el = document.getElementById(`studio-tab-${id}`)
+/** True when the Model Hub trigger reports the expected state and the dialog is mounted iff open. */
+function modelHubIs(open) {
+  const trigger = Array.from(document.querySelectorAll('button[aria-haspopup="dialog"]'))
+    .find((node) => (node.textContent || '').trim().startsWith('Model Hub'))
+  const dialog = document.querySelector('section[role="dialog"][aria-label="Model Hub"]')
+  return Boolean(
+    trigger && trigger.getAttribute('aria-expanded') === (open ? 'true' : 'false') &&
+    Boolean(dialog) === open,
+  )
+}
+
+function drawerSettled(selector, text, open) {
+  const el = Array.from(document.querySelectorAll(selector)).find((node) => {
+    const label = (node.textContent || '').trim()
+    return label === text || label.startsWith(text)
+  })
+  const dock = document.querySelector('.op-bottom-dock')
+  if (!el || !dock) return false
+  const pressed = el.getAttribute('aria-pressed') === 'true'
+  return pressed === open && dock.hasAttribute('hidden') === !open
+}
+
+function readDock() {
+  const dock = document.querySelector('.op-bottom-dock')
+  if (!dock) return { mounted: false, hidden: null, visible: false }
+  const rect = dock.getBoundingClientRect()
   return {
-    found: Boolean(el),
-    selected: el ? el.getAttribute('aria-selected') === 'true' : false,
-    panel: Boolean(document.getElementById(`studio-panel-${id}`)),
+    mounted: true,
+    hidden: dock.hasAttribute('hidden'),
+    visible: rect.width > 0 && rect.height > 0 && getComputedStyle(dock).display !== 'none',
   }
 }
 
-function isTabSelected(id) {
-  const el = document.getElementById(`studio-tab-${id}`)
-  return Boolean(el && el.getAttribute('aria-selected') === 'true')
+function splashMounted() {
+  return Boolean(
+    document.querySelector('.emblem') &&
+    document.querySelector('#milestone') &&
+    document.querySelector('#status-meta'),
+  )
+}
+
+function readSplash() {
+  const text = (selector) => {
+    const el = document.querySelector(selector)
+    return el ? (el.textContent || '').trim() : null
+  }
+  const meta = document.querySelector('meta[name="theme-color"]')
+  return {
+    emblem: Boolean(document.querySelector('.emblem')),
+    milestone: text('#milestone'),
+    statusMeta: text('#status-meta'),
+    themeColor: meta ? meta.getAttribute('content') : null,
+  }
 }
 
 // ---------------------------------------------------------------- matrix runner
@@ -677,26 +749,185 @@ async function waitUntil(page, expression, timeoutMs) {
   return false
 }
 
-function seedPreferencesScript(mode) {
-  const prefs = {
-    theme: mode.theme,
-    fontScale: 1,
-    density: 'comfortable',
-    liteMode: mode.lite,
-    animation: 'system',
-  }
-  return `(function(){try{localStorage.setItem(${JSON.stringify(PREFERENCES_KEY)},${JSON.stringify(JSON.stringify(prefs))});}catch(e){}})();`
+function seedWorkspaceScript(themeId) {
+  const state = { theme: themeId, leftBinOpen: true }
+  return `(function(){try{localStorage.setItem(${JSON.stringify(THEME_STORAGE_KEY)},${JSON.stringify(JSON.stringify(state))});}catch(e){}})();`
 }
 
-async function runCombo(driver, viewport, mode, url, outDir) {
-  const screenshot = `${viewport.label}-${mode.id}.png`
+/**
+ * Counts requestAnimationFrame calls made during a RAF_WINDOW_MS idle window.
+ * Returns { count, sources } where sources maps the calling bundle file to its call count.
+ */
+async function measureRafCalls(page) {
+  const start = await page.evaluate(inPage(rafCallCount))
+  await sleep(RAF_WINDOW_MS)
+  const end = await page.evaluate(inPage(rafCallCount))
+  const sources = {}
+  for (const [key, total] of Object.entries(end.sources)) {
+    const delta = total - (start.sources[key] ?? 0)
+    if (delta > 0) sources[key] = delta
+  }
+  return { count: end.count - start.count, sources }
+}
+
+async function runCombo(driver, viewport, theme, url, outDir) {
+  const screenshot = `${viewport.label}-${theme.id}.png`
   const result = {
     viewport: viewport.label,
-    mode: mode.id,
+    theme: theme.id,
+    expectedDocTheme: theme.expectedDocTheme,
     screenshot,
     passed: false,
     checks: [],
-    tabs: [],
+    pageErrors: [],
+    consoleErrors: [],
+  }
+  const check = (id, pass, detail) => {
+    result.checks.push({ id, pass: Boolean(pass), detail: String(detail) })
+  }
+
+  let page = null
+  let motionOverridden = false
+  try {
+    page = await driver.newPage(viewport)
+    await page.addInitScript(seedWorkspaceScript(theme.id))
+    await page.goto(url)
+    const ready = await waitUntil(page, inPage(pageReady), READY_TIMEOUT_MS)
+    check('app-ready', ready, ready
+      ? '.op-studio-root, .op-topbar and nav[aria-label="Workflow mode"] mounted'
+      : `Studio shell not rendered within ${READY_TIMEOUT_MS} ms`)
+
+    if (ready) {
+      await waitUntil(page, inPage(themeSettled, theme.id, theme.expectedDocTheme), ACTION_TIMEOUT_MS)
+      await sleep(SETTLE_MS)
+
+      const state = await page.evaluate(inPage(readStudioState))
+      const themeOk = state.opticalTheme === theme.id &&
+        state.select === theme.id &&
+        state.docTheme === theme.expectedDocTheme
+      check('theme-applied', themeOk,
+        `data-optical-theme=${state.opticalTheme} select=${state.select} data-nirmal-theme=${state.docTheme} expected=${theme.expectedDocTheme}`)
+
+      const overflow = await page.evaluate(inPage(readOverflow))
+      const overflowOk = overflow.scrollWidth <= overflow.innerWidth + 1
+      check('no-horizontal-overflow', overflowOk,
+        `scrollWidth=${overflow.scrollWidth} innerWidth=${overflow.innerWidth}`)
+
+      const regions = await page.evaluate(inPage(readRegions))
+      const regionNames = ['title', 'left', 'center', 'right', 'timeline', 'backdrop']
+      const regionsOk = regions.titleText === 'Nirmal Studio' &&
+        regionNames.every((name) => regions[name].mounted && regions[name].visible)
+      check('brand-and-core-regions', regionsOk,
+        `title="${regions.titleText}" ${regionNames.map((name) => `${name}=${regions[name].width}x${regions[name].height}${regions[name].visible ? '' : '(hidden)'}`).join(' ')}`)
+
+      if (theme.id === 'frosted-silica') {
+        const backdrop = await page.evaluate(inPage(readBackdrop))
+        const rgb = backdrop ? parseCssRgb(backdrop.css) : null
+        const luminance = rgb ? relativeLuminance(rgb) : 0
+        check('frosted-silica-daylight-check',
+          state.docTheme === 'paper' && luminance > 0.75 && overflowOk,
+          `data-nirmal-theme=${state.docTheme} backdrop=${backdrop ? backdrop.css : 'missing'} luminance=${luminance.toFixed(3)} overflowOk=${overflowOk}`)
+      }
+
+      await page.screenshot(path.join(outDir, screenshot))
+
+      const sweep = []
+      let sweepOk = true
+      for (const mode of WORKFLOW_MODES) {
+        const click = await page.evaluate(inPage(clickControl, `.op-mode-pill[data-mode="${mode}"]`, null))
+        const settled = click.found && click.hit &&
+          await waitUntil(page, inPage(modeSettled, mode), ACTION_TIMEOUT_MS)
+        sweepOk = sweepOk && settled
+        sweep.push(`${mode}:${settled ? 'ok' : 'FAIL'}${click.hit ? '' : '(blocked)'}`)
+      }
+      const back = await page.evaluate(inPage(clickControl, '.op-mode-pill[data-mode="demosaic"]', null))
+      const returned = back.found && back.hit && await waitUntil(page, inPage(modeSettled, 'demosaic'), ACTION_TIMEOUT_MS)
+      check('workflow-mode-sweep', sweepOk && returned, `${sweep.join(' ')} return:${returned ? 'demosaic' : 'FAIL'}`)
+
+      const drawerLog = []
+      let drawersOk = true
+      // Model Hub is a modal dialog: open it from the top-bar trigger, close it from the dialog's own
+      // Close button (the backdrop covers the trigger while open, so the trigger is not a close path).
+      const hubTrigger = 'button[aria-haspopup="dialog"]'
+      const hubDialogClose = 'section[role="dialog"][aria-label="Model Hub"] button'
+      const hubOpen = await page.evaluate(inPage(clickControl, hubTrigger, 'Model Hub'))
+      const hubOpened = hubOpen.found && hubOpen.hit &&
+        await waitUntil(page, inPage(modelHubIs, true), ACTION_TIMEOUT_MS)
+      const hubClose = await page.evaluate(inPage(clickControl, hubDialogClose, 'Close'))
+      const hubClosed = hubClose.found && hubClose.hit &&
+        await waitUntil(page, inPage(modelHubIs, false), ACTION_TIMEOUT_MS)
+      drawersOk = drawersOk && hubOpened && hubClosed
+      drawerLog.push(`modelHub[open:found=${hubOpen.found},hit=${hubOpen.hit};close:found=${hubClose.found},hit=${hubClose.hit}]:${hubOpened && hubClosed ? 'ok' : 'FAIL'}`)
+
+      const drawerSelector = '.op-studio-timeline nav[aria-label="Bottom drawers"] button'
+      for (const label of BOTTOM_DRAWERS) {
+        const open = await page.evaluate(inPage(clickControl, drawerSelector, label))
+        const opened = open.found && open.hit &&
+          await waitUntil(page, inPage(drawerSettled, drawerSelector, label, true), ACTION_TIMEOUT_MS)
+        const dockVisible = opened && (await page.evaluate(inPage(readDock))).visible
+        const close = await page.evaluate(inPage(clickControl, drawerSelector, label))
+        const closed = close.found && close.hit &&
+          await waitUntil(page, inPage(drawerSettled, drawerSelector, label, false), ACTION_TIMEOUT_MS)
+        const ok = opened && dockVisible && closed
+        drawersOk = drawersOk && ok
+        drawerLog.push(`${label.toLowerCase()}:${ok ? 'ok' : 'FAIL'}`)
+      }
+      const dockAfter = await page.evaluate(inPage(readDock))
+      const drawerOverflow = await page.evaluate(inPage(readOverflow))
+      const drawerOverflowOk = drawerOverflow.scrollWidth <= drawerOverflow.innerWidth + 1
+      const dockOk = dockAfter.mounted && dockAfter.hidden === true
+      check('drawers-and-modals', drawersOk && dockOk && drawerOverflowOk,
+        `${drawerLog.join(' ')} dockHiddenAfterClose=${dockOk} scrollWidth=${drawerOverflow.scrollWidth} innerWidth=${drawerOverflow.innerWidth}`)
+
+      if (theme.id === 'reference-obsidian') {
+        const backdropIdle = await page.evaluate(inPage(readBackdrop))
+        const idle = await measureRafCalls(page)
+        check('scene-zero-gpu-autopause', idle.count === 0,
+          `rafCalls=${idle.count} over ${RAF_WINDOW_MS} ms idle (default motion) scene-paused=${backdropIdle ? backdropIdle.paused : 'missing'} callers=${JSON.stringify(idle.sources)}`)
+
+        await page.setReducedMotion('reduce')
+        motionOverridden = true
+        await sleep(SETTLE_MS)
+        const backdropReduced = await page.evaluate(inPage(readBackdrop))
+        const reduced = await measureRafCalls(page)
+        check('scene-zero-gpu-autopause-reduced-motion', reduced.count === 0,
+          `rafCalls=${reduced.count} over ${RAF_WINDOW_MS} ms idle (prefers-reduced-motion: reduce) scene-paused=${backdropReduced ? backdropReduced.paused : 'missing'} callers=${JSON.stringify(reduced.sources)}`)
+        await page.setReducedMotion('no-preference')
+        motionOverridden = false
+      } else if (theme.animated) {
+        // Control: an animated backdrop must keep requesting frames, proving the counter is live.
+        const live = await measureRafCalls(page)
+        check('scene-raf-live', live.count > 0,
+          `rafCalls=${live.count} over ${RAF_WINDOW_MS} ms idle (animated backdrop) callers=${JSON.stringify(live.sources)}`)
+      }
+    }
+  } catch (err) {
+    check('combo-execution', false, err instanceof Error ? err.message : String(err))
+  } finally {
+    if (page) {
+      if (motionOverridden) await page.setReducedMotion('no-preference').catch(() => {})
+      result.pageErrors = page.log.pageErrors.slice()
+      result.consoleErrors = page.log.consoleErrors.slice()
+      await page.close().catch(() => {})
+    }
+    check('zero-uncaught-page-errors', result.pageErrors.length === 0,
+      result.pageErrors.length === 0 ? 'none' : result.pageErrors.slice(0, 5).join(' | '))
+    check('zero-console-errors', result.consoleErrors.length === 0,
+      result.consoleErrors.length === 0 ? 'none' : result.consoleErrors.slice(0, 5).join(' | '))
+    result.passed = result.checks.every((entry) => entry.pass)
+  }
+  return result
+}
+
+async function runSplash(driver, url, outDir) {
+  const splashUrl = `${url}/splash/index.html`
+  const screenshot = 'splash-optical-prism.png'
+  const result = {
+    url: splashUrl,
+    viewport: SPLASH_VIEWPORT.label,
+    screenshot,
+    passed: false,
+    checks: [],
     pageErrors: [],
     consoleErrors: [],
   }
@@ -706,82 +937,28 @@ async function runCombo(driver, viewport, mode, url, outDir) {
 
   let page = null
   try {
-    page = await driver.newPage(viewport)
-    await page.addInitScript(seedPreferencesScript(mode))
-    await page.goto(url)
-    const ready = await waitUntil(page, inPage(pageReady), READY_TIMEOUT_MS)
-    check('app-ready', ready, ready ? 'role=tablist rendered' : `role=tablist not rendered within ${READY_TIMEOUT_MS} ms`)
-
-    if (ready) {
-      await page.evaluate(inPage(applyModeAttributes, { lite: mode.lite, gpuSaver: mode.gpuSaver }))
-      await sleep(SETTLE_MS)
-
-      const modeState = await page.evaluate(inPage(readModeState))
-      const modeOk = modeState.theme === mode.theme &&
-        (!mode.lite || modeState.lite === 'on') &&
-        (!mode.gpuSaver || modeState.gpuSaver === 'active')
-      check('mode-applied', modeOk, JSON.stringify(modeState))
-
-      const overflow = await page.evaluate(inPage(readOverflow))
-      check('no-horizontal-overflow', overflow.scrollWidth <= overflow.innerWidth + 1,
-        `scrollWidth=${overflow.scrollWidth} innerWidth=${overflow.innerWidth}`)
-
-      const h1 = await page.evaluate(inPage(readH1))
-      check('h1-present-visible', h1.present && h1.visible,
-        h1.present ? `visible=${h1.visible} count=${h1.count} text="${h1.text}"` : 'no <h1> element in the document')
-
-      if (mode.lite || mode.gpuSaver) {
-        const motion = await page.evaluate(inPage(readMotion))
-        check('no-backdrop-blur-on-visible', motion.blurredCount === 0,
-          motion.blurredCount === 0 ? 'none' : `${motion.blurredCount} visible: ${motion.blurred.join(', ')}`)
-        check('no-css-animations-running', motion.animationCount === 0,
-          motion.animationCount === 0 ? 'none' : `${motion.animationCount} running: ${motion.animations.join(', ')}`)
-      }
-
-      if (mode.id === 'paper') {
-        const bg = await page.evaluate(inPage(readBackgrounds))
-        if (bg.stageMounted) {
-          check('paper-monitor-matte-dark', bg.stage.luminance < 0.15,
-            `luminance=${bg.stage.luminance.toFixed(3)} from=${bg.stage.from} css=${bg.stage.css}`)
-        } else {
-          check('paper-monitor-matte-dark', true, 'monitor not mounted on this view (skipped)')
-        }
-        check('paper-app-background-light', bg.app.luminance > 0.75,
-          `luminance=${bg.app.luminance.toFixed(3)} from=${bg.app.from} css=${bg.app.css}`)
-      }
-
-      await page.screenshot(path.join(outDir, screenshot))
-
-      let allTabsOk = true
-      const tabDetails = []
-      for (const id of TAB_IDS) {
-        const clicked = await page.evaluate(inPage(clickTab, id))
-        const selected = clicked && await waitUntil(page, inPage(isTabSelected, id), TAB_TIMEOUT_MS)
-        const state = await page.evaluate(inPage(readTab, id))
-        const ok = clicked && selected && state.panel
-        allTabsOk = allTabsOk && ok
-        result.tabs.push({ id, clicked, selected: state.selected, panel: state.panel, ok })
-        tabDetails.push(`${id}:${ok ? 'ok' : 'FAIL'}`)
-      }
-      check('tab-switching', allTabsOk, tabDetails.join(' '))
-
-      await page.evaluate(inPage(clickTab, 'overview'))
-      await sleep(SETTLE_MS)
-      const overflowAfter = await page.evaluate(inPage(readOverflow))
-      check('no-horizontal-overflow-after-tabs', overflowAfter.scrollWidth <= overflowAfter.innerWidth + 1,
-        `scrollWidth=${overflowAfter.scrollWidth} innerWidth=${overflowAfter.innerWidth}`)
-    }
+    page = await driver.newPage(SPLASH_VIEWPORT)
+    await page.goto(splashUrl)
+    const splashReady = await waitUntil(page, inPage(splashMounted), READY_TIMEOUT_MS)
+    const info = await page.evaluate(inPage(readSplash))
+    const domOk = splashReady && info.emblem && info.milestone !== null && info.statusMeta !== null
+    check('splash-dom', domOk,
+      `emblem=${info.emblem} milestone="${info.milestone}" status-meta="${info.statusMeta}"`)
+    check('splash-theme-color', info.themeColor !== null && info.themeColor.toUpperCase() === SPLASH_THEME_COLOR,
+      `meta[name=theme-color]=${info.themeColor} expected=${SPLASH_THEME_COLOR}`)
+    await sleep(SETTLE_MS)
+    await page.screenshot(path.join(outDir, screenshot))
   } catch (err) {
-    check('combo-execution', false, err instanceof Error ? err.message : String(err))
+    check('splash-execution', false, err instanceof Error ? err.message : String(err))
   } finally {
     if (page) {
       result.pageErrors = page.log.pageErrors.slice()
       result.consoleErrors = page.log.consoleErrors.slice()
       await page.close().catch(() => {})
     }
-    check('zero-uncaught-page-errors', result.pageErrors.length === 0,
+    check('splash-zero-uncaught-page-errors', result.pageErrors.length === 0,
       result.pageErrors.length === 0 ? 'none' : result.pageErrors.slice(0, 5).join(' | '))
-    check('zero-console-errors', result.consoleErrors.length === 0,
+    check('splash-zero-console-errors', result.consoleErrors.length === 0,
       result.consoleErrors.length === 0 ? 'none' : result.consoleErrors.slice(0, 5).join(' | '))
     result.passed = result.checks.every((entry) => entry.pass)
   }
@@ -810,7 +987,7 @@ async function main() {
 
   const startedAt = new Date()
   const report = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     tool: 'verify_studio_visual_qa',
     startedAt: startedAt.toISOString(),
     finishedAt: null,
@@ -821,13 +998,17 @@ async function main() {
     driver: null,
     matrix: {
       viewports: VIEWPORTS.map((vp) => vp.label),
-      modes: MODES.map((mode) => mode.id),
-      tabs: TAB_IDS,
+      themes: THEMES.map(({ id, expectedDocTheme }) => ({ id, expectedDocTheme })),
+      workflowModes: WORKFLOW_MODES,
+      bottomDrawers: BOTTOM_DRAWERS,
+      splash: SPLASH_VIEWPORT.label,
     },
     outDir,
     passed: false,
-    summary: { combos: 0, combosPassed: 0, checks: 0, checksFailed: 0 },
+    summary: { combos: 0, combosPassed: 0, splashPassed: false, checks: 0, checksFailed: 0, screenshots: 0 },
     results: [],
+    splash: null,
+    screenshots: [],
     fatal: null,
   }
 
@@ -845,13 +1026,17 @@ async function main() {
     console.log(`Driver: ${driver.name} (${driver.browserVersion}) at ${report.target.url}`)
 
     for (const viewport of VIEWPORTS) {
-      for (const mode of MODES) {
-        const result = await runCombo(driver, viewport, mode, report.target.url, outDir)
+      for (const theme of THEMES) {
+        const result = await runCombo(driver, viewport, theme, report.target.url, outDir)
         report.results.push(result)
         const failed = result.checks.filter((entry) => !entry.pass).map((entry) => entry.id)
-        console.log(`${result.passed ? 'PASS' : 'FAIL'} ${viewport.label} ${mode.id}${failed.length ? ` -> ${failed.join(', ')}` : ''}`)
+        console.log(`${result.passed ? 'PASS' : 'FAIL'} ${viewport.label} ${theme.id}${failed.length ? ` -> ${failed.join(', ')}` : ''}`)
       }
     }
+
+    report.splash = await runSplash(driver, report.target.url, outDir)
+    const splashFailed = report.splash.checks.filter((entry) => !entry.pass).map((entry) => entry.id)
+    console.log(`${report.splash.passed ? 'PASS' : 'FAIL'} splash ${SPLASH_VIEWPORT.label}${splashFailed.length ? ` -> ${splashFailed.join(', ')}` : ''}`)
   } catch (err) {
     report.fatal = { message: err instanceof Error ? err.message : String(err) }
     console.error(`Fatal: ${report.fatal.message}`)
@@ -863,23 +1048,32 @@ async function main() {
       killProcessTree(preview.pid)
       report.target.previewStopped = await waitForPortClosed(preview.url, 5000)
     }
-    const checks = report.results.flatMap((entry) => entry.checks)
+    const checks = [...report.results.flatMap((entry) => entry.checks), ...(report.splash?.checks ?? [])]
+    const written = [...report.results, ...(report.splash ? [report.splash] : [])].map((entry) => ({
+      file: entry.screenshot,
+      exists: existsSync(path.join(outDir, entry.screenshot)),
+    }))
+    report.screenshots = written
     report.summary = {
       combos: report.results.length,
       combosPassed: report.results.filter((entry) => entry.passed).length,
+      splashPassed: report.splash?.passed === true,
       checks: checks.length,
       checksFailed: checks.filter((entry) => !entry.pass).length,
+      screenshots: written.filter((entry) => entry.exists).length,
     }
     report.passed = report.fatal === null &&
-      report.results.length === VIEWPORTS.length * MODES.length &&
-      report.summary.checksFailed === 0
+      report.results.length === VIEWPORTS.length * THEMES.length &&
+      report.summary.splashPassed &&
+      report.summary.checksFailed === 0 &&
+      report.summary.screenshots === VIEWPORTS.length * THEMES.length + 1
     report.finishedAt = new Date().toISOString()
     report.durationMs = Date.now() - startedAt.getTime()
     writeReportAtomic(reportPath, report)
     console.log(`Report: ${reportPath}`)
   }
 
-  console.log(`Result: ${report.passed ? 'PASSED' : 'FAILED'} (${report.summary.combosPassed}/${report.summary.combos} combos, ${report.summary.checksFailed}/${report.summary.checks} checks failed)`)
+  console.log(`Result: ${report.passed ? 'PASSED' : 'FAILED'} (${report.summary.combosPassed}/${report.summary.combos} studio combos, splash ${report.summary.splashPassed ? 'passed' : 'failed'}, ${report.summary.checksFailed}/${report.summary.checks} checks failed, ${report.summary.screenshots} PNGs)`)
   return report.passed ? 0 : 1
 }
 
