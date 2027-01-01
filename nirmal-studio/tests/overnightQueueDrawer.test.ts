@@ -221,8 +221,8 @@ describe('Batch actions', () => {
 
   it('reports a sleep request honestly', async () => {
     const commands: string[] = []
-    assert.equal(await drawer.requestSystemSleep(async (command) => { commands.push(command) }), null)
-    assert.deepEqual(commands, ['sleep_system'])
+    assert.equal(await drawer.requestSystemSleep(async (command) => { commands.push(command); return true }), null)
+    assert.deepEqual(commands, ['request_system_sleep'])
     assert.match((await drawer.requestSystemSleep(async () => { throw new Error('unknown command') }))!, /left awake/)
     assert.match((await drawer.requestSystemSleep())!, /desktop app/)
   })

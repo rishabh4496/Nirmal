@@ -155,7 +155,10 @@
           "agent": "SA-11-AG2B",
           "providerInstanceId": "antigravity_antigravity_premlata",
           "model": "gemini-helium (high)",
-          "status": "in_progress"
+          "branch": "t3/sa-11-ag2b-stage-4-overnight-sleep-and",
+          "merged_commit": "a5c6a2d",
+          "verification": "cargo test --lib 50/50 passed; 29/29 overnightAndFolderPicker + overnightQueueDrawer tests passed; tsc --noEmit passed",
+          "status": "completed"
         }
       }
     },
