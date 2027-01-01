@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import json
 import os
 import sys
 import tomllib
@@ -387,6 +388,25 @@ class _FakeDistribution:
             engine.FASTER_WHISPER_SOURCE_REVISION,
         ),
         (None, None),
+        (
+            json.dumps({"url": engine._FASTER_WHISPER_ARCHIVE, "archive_info": {}}),
+            engine.FASTER_WHISPER_SOURCE_REVISION,
+        ),
+        (json.dumps({"url": engine._FASTER_WHISPER_ARCHIVE}), None),
+        (
+            json.dumps({
+                "url": engine._FASTER_WHISPER_ARCHIVE.replace(engine.FASTER_WHISPER_SOURCE_REVISION, "0" * 40),
+                "archive_info": {},
+            }),
+            None,
+        ),
+        (
+            json.dumps({
+                "url": engine._FASTER_WHISPER_ARCHIVE.replace("SYSTRAN", "another-repo"),
+                "archive_info": {},
+            }),
+            None,
+        ),
         ('{"url": "https://files.pythonhosted.org/x.whl"}', None),
         ("not json", None),
     ],

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from nirmal.models import downloader as model_downloader
 from nirmal.upscale import download, registry
 from nirmal.upscale.download import (
     UpscaleDownloadProgress,
@@ -304,3 +305,115 @@ def test_upscale_redirect_handler_closes_fp_on_rejected_redirect() -> None:
         handler.redirect_request(None, fp, 302, "Found", {}, "http://bad.invalid/file?sig=hidden")
     assert fp.closed is True
     assert "hidden" not in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# Resumable upscaler downloads
+# ---------------------------------------------------------------------------
+
+_RESUME_PAYLOAD = bytes(range(64))
+
+
+class _RangeResponse(_FakeResponse):
+    def __init__(self, url: str, requested: str | None, *, drop_after: int | None = None) -> None:
+        start = int(requested[len("bytes=") : -1]) if requested else 0
+        super().__init__(_RESUME_PAYLOAD[start:], url=url, declared_length=len(_RESUME_PAYLOAD) - start)
+        self.status = 206 if start else 200
+        if start:
+            self.headers["Content-Range"] = f"bytes {start}-63/64"
+        self._drop_after = drop_after
+
+    def read(self, size: int = -1) -> bytes:
+        if self._drop_after is not None:
+            if self._offset >= self._drop_after:
+                raise ConnectionResetError("connection dropped")
+            size = min(size, self._drop_after - self._offset)
+        return super().read(size)
+
+
+@pytest.fixture
+def resume_spec(monkeypatch: pytest.MonkeyPatch) -> registry.ModelSpec:
+    base = registry.get_model("fast.span")
+    assert base is not None
+    spec = replace(base, expected_bytes=64, sha256=hashlib.sha256(_RESUME_PAYLOAD).hexdigest())
+    monkeypatch.setitem(registry._MODEL_BY_ID, spec.model_id, spec)
+    monkeypatch.setattr(download, "_TRANSFER_CHUNK_BYTES", 8)
+    monkeypatch.setattr(model_downloader, "_RETRY_DELAYS_SECONDS", (0.0, 0.0, 0.0), raising=False)
+    return spec
+
+
+def _interrupt_upscale(model_id: str, root: Path) -> Path:
+    drops = iter((24, 0, 0, 0))
+    result = download_upscale_model(
+        model_id,
+        root,
+        opener=lambda url, _t, headers=None: _RangeResponse(url, (headers or {}).get("Range"), drop_after=next(drops)),
+    )
+    assert (result.status, result.reason_code) == ("failed", "download_failed")
+    (partial,) = (root / ".nirmal-partial").glob("*.part")
+    assert partial.stat().st_size == 24
+    return partial
+
+
+def test_upscale_download_resumes_a_kept_partial(tmp_path: Path, resume_spec: registry.ModelSpec) -> None:
+    _interrupt_upscale(resume_spec.model_id, tmp_path)
+    requested: list[str | None] = []
+    events: list[UpscaleDownloadProgress] = []
+
+    def opener(url: str, _timeout: float, headers: dict[str, str] | None = None) -> _RangeResponse:
+        requested.append((headers or {}).get("Range"))
+        return _RangeResponse(url, requested[-1])
+
+    result = download_upscale_model(resume_spec.model_id, tmp_path, opener=opener, progress=events.append)
+
+    assert result.status == "installed", result.reason
+    assert requested == ["bytes=24-"]
+    assert events[0].bytes_done == 24
+    assert result.bytes_written == 64
+    assert result.artifact_path is not None and result.artifact_path.read_bytes() == _RESUME_PAYLOAD
+    assert sorted(p.name for p in tmp_path.iterdir()) == [resume_spec.artifact_filename]
+
+
+def test_upscale_two_argument_opener_restarts_from_zero(tmp_path: Path, resume_spec: registry.ModelSpec) -> None:
+    _interrupt_upscale(resume_spec.model_id, tmp_path)
+
+    result = download_upscale_model(resume_spec.model_id, tmp_path, opener=lambda url, _t: _RangeResponse(url, None))
+
+    assert result.status == "installed", result.reason
+    assert result.artifact_path is not None and result.artifact_path.read_bytes() == _RESUME_PAYLOAD
+
+
+def test_upscale_default_opener_sends_the_range_header(
+    tmp_path: Path,
+    resume_spec: registry.ModelSpec,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _interrupt_upscale(resume_spec.model_id, tmp_path)
+    requested: list[str | None] = []
+
+    class _Director:
+        def open(self, request, timeout):  # type: ignore[no-untyped-def]
+            requested.append(request.get_header("Range"))
+            return _RangeResponse(request.full_url, requested[-1])
+
+    monkeypatch.setattr(download, "_https_only_opener", _Director)
+
+    result = download_upscale_model(resume_spec.model_id, tmp_path)
+
+    assert result.status == "installed", result.reason
+    assert requested == ["bytes=24-"]
+
+
+def test_upscale_cancel_removes_a_kept_partial(tmp_path: Path, resume_spec: registry.ModelSpec) -> None:
+    _interrupt_upscale(resume_spec.model_id, tmp_path)
+    cancel = threading.Event()
+
+    result = download_upscale_model(
+        resume_spec.model_id,
+        tmp_path,
+        cancel_event=cancel,
+        opener=lambda url, _t: _FakeResponse(_RESUME_PAYLOAD, url=url, declared_length=64, on_read=cancel.set),
+    )
+
+    assert result.status == "cancelled"
+    assert list(tmp_path.iterdir()) == []

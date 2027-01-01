@@ -15,6 +15,8 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 
+from nirmal.model_paths import default_models_root
+
 from .types import Box, Detection
 
 try:  # pragma: no cover - availability is environment-specific
@@ -691,7 +693,7 @@ class YuNetFaceRouter:
         configured = os.environ.get("NIRMAL_YUNET_MODEL")
         if configured:
             return Path(configured)
-        models_root = Path(__file__).resolve().parents[2] / "models" / "restoration"
+        models_root = default_models_root() / "restoration"
         for candidate in (
             models_root / "specialists" / filename,
             models_root / filename,

@@ -1,8 +1,7 @@
 """Pinned, HTTPS-only downloader for the subtitle checkpoint.
 
-The source is the checkpoint pinned in :mod:`nirmal.subtitles.engine`: the
-``Systran/faster-whisper-small`` repository at ``UPSTREAM_REVISION``, with the
-allowlisted file names and SHA-256 values in ``_PINNED_FILE_SHA256``.
+The source, revision, file names, sizes and SHA-256 values are pinned in
+:mod:`nirmal.subtitles.engine` for each supported checkpoint.
 
 Guarantees:
 
@@ -10,15 +9,13 @@ Guarantees:
 * File names come only from the pinned table and must be plain file names, so a
   name cannot escape the checkpoint directory. Invalid pins fail before any
   request is sent.
-* Bytes stream into a private staging directory under the model root. Each file
-  is hashed as it arrives and must match its pin before it takes its final name.
+* Files stay in the model root's ``.nirmal-partial`` directory across transport
+  failures and shutdown. Only after every size and SHA-256 matches do we stage
+  them in a private directory, retaining the partials until installation.
 * The complete staged checkpoint must pass the same readiness validator that
   ``engine_status`` uses. Only then is the staging directory renamed to the
   checkpoint path in one step. An existing destination is never overwritten: a
   ready checkpoint is reported as installed, and anything else is left untouched.
-* No byte sizes are pinned in ``engine.py``, so size checking is limited to
-  matching the server's ``Content-Length`` when one is sent without content
-  encoding.
 
 Import-time behavior: only the standard library is imported, and the HTTP
 transport is created lazily when a download starts. Importing this module
@@ -31,19 +28,21 @@ set, read, or change any license status.
 
 from __future__ import annotations
 
-import hashlib
-import hmac
+import inspect
 import os
 import re
 import secrets
 import shutil
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
+
+from nirmal.models.downloader import PartialDownload, _Cancelled, _content_length, _Failure
 
 from . import engine
 
@@ -71,7 +70,7 @@ _URL_QUERY_RE = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>)]*")
 
 Stage = Literal["downloading", "verifying", "installing"]
 Status = Literal["installed", "already_installed", "cancelled", "failed"]
-Opener = Callable[[str, float], Any]
+Opener = Callable[..., Any]  # (url, timeout), optionally with headers
 
 
 class DownloadTransportError(OSError):
@@ -110,17 +109,6 @@ class CheckpointDownloadResult:
         return self.status in ("installed", "already_installed")
 
 
-class _Failure(Exception):
-    def __init__(self, reason_code: str, reason: str) -> None:
-        super().__init__(reason)
-        self.reason_code = reason_code
-        self.reason = reason
-
-
-class _Cancelled(Exception):
-    pass
-
-
 def download_checkpoint(
     model_root: str | os.PathLike[str] = engine.local_model_root,
     *,
@@ -134,15 +122,15 @@ def download_checkpoint(
 
     Returns ``already_installed`` without any request when the destination is a
     ready checkpoint. Returns ``failed`` without touching an existing destination
-    when it is not ready. ``cancelled`` removes all partial files. A callback
-    exception from ``progress`` propagates after staged files are removed.
+    when it is not ready. User cancellation removes partial files. Shutdown
+    sets ``cancel_event.keep_partial`` to retain them for the next launch.
+    Exceptions from ``progress`` propagate after staged files are removed.
 
     ``opener(url, timeout_seconds)`` returns a response with ``headers``,
-    ``read(size)``, ``geturl()``, and ``close()``. Production code omits it; tests
-    inject one so they never touch the network.
+    ``read(size)``, ``geturl()``, and ``close()``. Openers accepting ``headers``
+    can resume with Range. Legacy two-argument openers restart the file.
     """
     model_path: Path | None = None
-    staging: Path | None = None
     try:
         if checkpoint_id is not None and checkpoint != engine.CHECKPOINT and checkpoint != checkpoint_id:
             raise _Failure(
@@ -161,9 +149,8 @@ def download_checkpoint(
         pins = _validated_pins(selected_checkpoint)
         root = _resolve_model_root(model_root)
         model_path = root / selected_checkpoint
-        _raise_if_cancelled(cancel_event)
-
         if os.path.lexists(model_path):
+            _raise_if_cancelled(cancel_event)
             error = engine._validate_local_checkpoint(model_path, checkpoint_spec)
             if error is None:
                 return CheckpointDownloadResult(
@@ -185,33 +172,29 @@ def download_checkpoint(
             if selected_checkpoint == engine.CHECKPOINT
             else f".{selected_checkpoint}.download-"
         )
-        candidate_staging = root / f"{staging_prefix}{secrets.token_hex(8)}"
-        candidate_staging.mkdir()
-        staging = candidate_staging
-        written = _stage_pinned_files(
+        staging = root / f"{staging_prefix}{secrets.token_hex(8)}"
+        with _stage_pinned_files(
             staging,
             pins,
             progress=progress,
             cancel_event=cancel_event,
             opener=opener or _open_https,
             checkpoint_id=selected_checkpoint,
-        )
-        _raise_if_cancelled(cancel_event)
-        _write_revision_marker(staging, selected_checkpoint)
-        _emit(progress, "installing", REVISION_MARKER, len(pins), len(pins), 0, None)
-        error = engine._validate_local_checkpoint(staging, checkpoint_spec)
-        if error is not None:
-            code, message = error
-            raise _Failure(code, f"Staged checkpoint failed readiness validation: {message}")
+        ) as written:
+            _write_revision_marker(staging, selected_checkpoint)
+            error = engine._validate_local_checkpoint(staging, checkpoint_spec)
+            if error is not None:
+                code, message = error
+                raise _Failure(code, f"Staged checkpoint failed readiness validation: {message}")
 
-        if os.path.lexists(model_path):
-            raise _Failure(
-                "destination_appeared",
-                f"{model_path} appeared during the download; the new contents were left unchanged "
-                "and the staged copy was discarded.",
-            )
-        _rename_staging_into_place(staging, model_path)
-        staging = None
+            _raise_if_cancelled(cancel_event)
+            if os.path.lexists(model_path):
+                raise _Failure(
+                    "destination_appeared",
+                    f"{model_path} appeared during the download; the new contents were left unchanged "
+                    "and the staged copy was discarded.",
+                )
+            _rename_staging_into_place(staging, model_path)
         return CheckpointDownloadResult(
             status="installed",
             reason_code="installed",
@@ -224,7 +207,7 @@ def download_checkpoint(
         return CheckpointDownloadResult(
             status="cancelled",
             reason_code="cancelled",
-            reason="Checkpoint download was cancelled; partial files were removed.",
+            reason="Checkpoint download was cancelled.",
             model_path=model_path,
         )
     except _Failure as failure:
@@ -241,9 +224,6 @@ def download_checkpoint(
             reason=f"Checkpoint download failed: {exc}",
             model_path=model_path,
         )
-    finally:
-        if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
 
 
 def _validated_pins(checkpoint_id: str = engine.CHECKPOINT) -> tuple[tuple[str, str], ...]:
@@ -261,6 +241,9 @@ def _validated_pins(checkpoint_id: str = engine.CHECKPOINT) -> tuple[tuple[str, 
     )
     if not pins:
         raise _Failure("invalid_pin", "No pinned checkpoint files are declared.")
+    sizes = dict(checkpoint_spec.file_sizes)
+    if len(sizes) != len(checkpoint_spec.file_sizes):
+        raise _Failure("invalid_pin", "Duplicate file size pin.")
     seen: set[str] = set()
     for filename, digest in pins:
         if (
@@ -272,6 +255,9 @@ def _validated_pins(checkpoint_id: str = engine.CHECKPOINT) -> tuple[tuple[str, 
             raise _Failure("invalid_pin", f"Pinned file name is not an allowed plain file name: {filename!r}")
         if not _SHA256_RE.fullmatch(digest):
             raise _Failure("invalid_pin", f"Pinned SHA-256 for {filename} is malformed.")
+        size = sizes.get(filename)
+        if type(size) is not int or size <= 0:
+            raise _Failure("invalid_pin", f"Missing or invalid pinned size for {filename}.")
         seen.add(filename)
     return pins
 
@@ -390,6 +376,10 @@ def _https_only_opener() -> Any:
                 raise
             except urllib.error.HTTPError as exc:
                 _close_quietly(fp)
+                # The CDN can reject Range or be temporarily unavailable. Preserve
+                # its status for PartialDownload, including across redirect chains.
+                if exc.code >= 400:
+                    raise
                 location = headers.get("location") or headers.get("uri") if headers else None
                 target = _describe(str(location)) if location else _describe(getattr(req, "full_url", ""))
                 raise DownloadTransportError(
@@ -404,45 +394,71 @@ def _https_only_opener() -> Any:
     return urllib.request.build_opener(_HttpsOnlyRedirects)
 
 
-def _open_https(url: str, timeout: float) -> Any:
+def _open_https(url: str, timeout: float, headers: dict[str, str] | None = None) -> Any:
     import urllib.request
 
     _require_https(url)
-    request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT}, method="GET")
+    request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT, **(headers or {})}, method="GET")
     return _https_only_opener().open(request, timeout=timeout)
 
 
-def _open_response(opener: Opener, url: str) -> Any:
+def _open_response(opener: Opener, url: str, headers: dict[str, str] | None = None) -> Any:
     try:
         _require_https(url)
-        response = opener(url, _TIMEOUT_SECONDS)
-    except (OSError, ValueError) as exc:
-        raise _Failure(
-            "download_failed",
-            f"Could not open pinned checkpoint URL: {_redact_query_strings(str(exc))}",
-        ) from exc
+    except DownloadTransportError as exc:
+        raise _Failure("download_failed", str(exc)) from exc
+    try:
+        accepts_headers = "headers" in inspect.signature(opener).parameters
+    except (TypeError, ValueError):
+        accepts_headers = False
+    response = opener(url, _TIMEOUT_SECONDS, **({"headers": headers or {}} if accepts_headers else {}))
     try:
         _require_https(response.geturl())
+        # Some injected openers return error responses instead of raising like urllib.
+        status = getattr(response, "status", None)
+        if isinstance(status, int) and status >= 400:
+            from urllib.error import HTTPError
+
+            raise HTTPError(url, status, "Checkpoint request failed", response.headers, None)
+        return _CheckpointResponse(response)
     except DownloadTransportError as exc:
-        response.close()
+        _close_quietly(response)
         raise _Failure("download_failed", str(exc)) from exc
-    return response
+    except BaseException:
+        _close_quietly(response)
+        raise
 
 
-def _content_length(response: Any) -> int | None:
-    headers = getattr(response, "headers", None)
-    if headers is None:
-        return None
-    encoding = str(headers.get("Content-Encoding") or "identity").strip().lower()
-    if encoding not in ("", "identity"):
-        return None
-    raw = headers.get("Content-Length")
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    return int(text) if text.isascii() and text.isdigit() else None
+class _CheckpointResponse:
+    """Keep the checkpoint transport's size ceiling and clean-EOF requirement."""
+
+    def __init__(self, response: Any) -> None:
+        self._response = response
+        self.status = getattr(response, "status", None)
+        self.headers = getattr(response, "headers", None)
+        self._length = _content_length(response)
+        if self._length is not None and self._length > _MAX_FILE_BYTES:
+            raise _Failure("size_mismatch", "Checkpoint response exceeds the download safety limit.")
+        self._received = 0
+
+    def read(self, size: int) -> bytes:
+        if self._received == self._length:
+            return b""
+        chunk = self._response.read(size)
+        self._received += len(chunk)
+        if self._received > _MAX_FILE_BYTES:
+            raise _Failure("size_mismatch", "Checkpoint response exceeds the download safety limit.")
+        # Withhold the last chunk until EOF. Otherwise a reset on the final read
+        # leaves a full-length partial that the next retry treats as complete.
+        if self._received == self._length and self._response.read(1):
+            raise _Failure("size_mismatch", "Checkpoint response exceeded its declared length.")
+        return chunk
+
+    def close(self) -> None:
+        _close_quietly(self._response)
 
 
+@contextmanager
 def _stage_pinned_files(
     staging: Path,
     pins: Sequence[tuple[str, str]],
@@ -451,68 +467,63 @@ def _stage_pinned_files(
     cancel_event: threading.Event | None,
     opener: Opener,
     checkpoint_id: str = engine.CHECKPOINT,
-) -> int:
-    file_count = len(pins)
-    written = 0
-    for index, (filename, expected_sha256) in enumerate(pins, start=1):
+) -> Iterator[int]:
+    sizes = dict(engine._CHECKPOINT_BY_ID[checkpoint_id].file_sizes)
+    partials: list[PartialDownload] = []
+    keep = False
+    try:
+        # Own all files until the checkpoint is complete. A user cancel also
+        # clears partials for files we haven't reached on this attempt.
+        for filename, sha256 in pins:
+            partial = PartialDownload(staging.parent, f"{checkpoint_id}/{filename}", sizes[filename], sha256)
+            partial.lock()
+            partials.append(partial)
+
+        for index, ((filename, _), partial) in enumerate(zip(pins, partials), start=1):
+            url = _pinned_url(filename, checkpoint_id)
+            partial.fetch(
+                lambda headers, url=url: _open_response(opener, url, headers),
+                name=filename,
+                label="checkpoint",
+                chunk_bytes=_TRANSFER_CHUNK_BYTES,
+                cancel_event=cancel_event,
+                emit=lambda stage, done, name=filename, index=index: _emit(
+                    progress, stage, name, index, len(pins), done, sizes[name]
+                ),
+            )
+
         _raise_if_cancelled(cancel_event)
-        response = _open_response(opener, _pinned_url(filename, checkpoint_id))
+        _emit(progress, "installing", REVISION_MARKER, len(pins), len(pins), 0, None)
+        _raise_if_cancelled(cancel_event)
+        # Keep the verified files and their locks through validation and the
+        # directory rename. A killed process can resume even during validation.
+        staging.mkdir()
         try:
-            total = _content_length(response)
-            if total is not None and total > _MAX_FILE_BYTES:
-                raise _Failure(
-                    "size_mismatch",
-                    f"{filename} declared Content-Length {total} exceeds safety cap {_MAX_FILE_BYTES}.",
-                )
-            digest = hashlib.sha256()
-            received = 0
-            part = staging / f"{filename}.part"
-            try:
-                with open(part, "xb") as output:
-                    while True:
-                        _raise_if_cancelled(cancel_event)
-                        try:
-                            chunk = response.read(_TRANSFER_CHUNK_BYTES)
-                        except OSError as exc:
-                            raise _Failure(
-                                "download_failed",
-                                f"Transfer of {filename} failed: {exc}",
-                            ) from exc
-                        if not chunk:
-                            break
-                        next_received = received + len(chunk)
-                        if total is not None and next_received > total:
-                            raise _Failure(
-                                "size_mismatch",
-                                f"{filename} exceeded declared Content-Length of {total} bytes.",
-                            )
-                        if total is None and next_received > _MAX_FILE_BYTES:
-                            raise _Failure(
-                                "size_mismatch",
-                                f"{filename} exceeded maximum allowed download size of {_MAX_FILE_BYTES} bytes.",
-                            )
-                        output.write(chunk)
-                        digest.update(chunk)
-                        received = next_received
-                        _emit(progress, "downloading", filename, index, file_count, received, total)
-            except OSError as exc:
-                raise _Failure("io_error", f"Could not write staged {filename}: {exc}") from exc
-            if total is not None and received != total:
-                raise _Failure(
-                    "size_mismatch",
-                    f"{filename} ended after {received} bytes; the server declared {total}.",
-                )
-            _emit(progress, "verifying", filename, index, file_count, received, total)
-            if not hmac.compare_digest(digest.hexdigest(), expected_sha256):
-                raise _Failure(
-                    "artifact_hash_mismatch",
-                    f"SHA-256 mismatch for downloaded {filename}; nothing was installed.",
-                )
-            os.replace(part, staging / filename)
-            written += received
-        finally:
-            response.close()
-    return written
+            for (filename, _), partial in zip(pins, partials):
+                _raise_if_cancelled(cancel_event)
+                try:
+                    os.link(partial.path, staging / filename)
+                except OSError:
+                    # Removable drives (e.g. exFAT) may not support hard links.
+                    with partial.path.open("rb") as source, (staging / filename).open("xb") as target:
+                        shutil.copyfileobj(source, target, _TRANSFER_CHUNK_BYTES)
+            yield sum(sizes[name] for name, _ in pins)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+    except _Failure as failure:
+        keep = failure.reason_code in ("download_failed", "download_in_progress")
+        raise
+    except BaseException:
+        # The hub can raise from progress on shutdown rather than returning
+        # control to fetch. Let close() distinguish shutdown from user cancel.
+        keep = cancel_event is not None and cancel_event.is_set()
+        raise
+    finally:
+        for partial in partials:
+            if not keep:
+                partial.discard()
+            partial.close(cancel_event)
 
 
 def _write_revision_marker(staging: Path, checkpoint_id: str = engine.CHECKPOINT) -> None:

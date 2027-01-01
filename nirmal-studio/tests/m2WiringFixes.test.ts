@@ -229,6 +229,13 @@ describe('M2 Studio API and model wiring fixes', () => {
       assert.match(markup, /Non-Commercial §2\.2/)
       assert.match(markup, /Multi-LoRA stacking is not supported/)
       assert.match(markup, /I accept the Non-Commercial §2\.2 terms/)
+
+      // A new PC has no developer folders, so nothing is preloaded that points at one.
+      const fresh = renderToStaticMarkup(createElement(mod.ModelHubPanel, {
+        coreBaseUrl: null, sessionToken: null, coreConnected: false, activeLoraPath: null, onActiveLoraChange,
+      }))
+      assert.match(fresh, /Built in to Kiyo LTX/)
+      assert.doesNotMatch(fresh, /kukkiri\\models\\ltx/)
     })
   })
 })

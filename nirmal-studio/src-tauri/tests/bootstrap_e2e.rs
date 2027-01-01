@@ -186,6 +186,48 @@ fn archive_rejects_tampered_hash_zip_slip_symlinks_and_remote_http() {
 }
 
 #[test]
+fn archive_download_follows_redirect_before_hashing_the_body() {
+    let temp = TestDirectory::new();
+    let bytes = archive(&[("uv.exe", b"redirected uv")]);
+    let (location, server) = serve_zip(bytes.clone());
+    let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/release", redirect.local_addr().unwrap());
+    let redirect_server = thread::spawn(move || {
+        let (mut stream, _) = redirect.accept().unwrap();
+        let mut request = [0; 4096];
+        let _ = stream.read(&mut request).unwrap();
+        write!(stream, "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let destination = temp.0.join("uv");
+    download_and_extract_archive(
+        &url,
+        Some(&sha256(&bytes)),
+        &destination,
+        ArchiveSelection::Uv,
+        |_| {},
+    )
+    .unwrap();
+    redirect_server.join().unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        fs::read(destination.join("uv.exe")).unwrap(),
+        b"redirected uv"
+    );
+}
+
+#[test]
+fn interrupted_venv_creation_does_not_mark_ai_packages_installed() {
+    let temp = TestDirectory::new();
+    let paths = BootstrapPaths::under(temp.0.join("tools")).with_search_path_dirs(Vec::new());
+    for venv in [&paths.runtime_venv_dir, &paths.ltx_worker_venv_dir] {
+        fs::create_dir_all(venv.join("Scripts")).unwrap();
+        fs::write(venv.join("Scripts/python.exe"), b"partial venv").unwrap();
+    }
+    assert!(!component_installed(&paths, "ai_stack"));
+    assert!(!component_installed(&paths, "ltx_worker"));
+}
+
+#[test]
 fn uv_archive_download_extracts_uv_exe_into_the_managed_tools_directory() {
     let temp = TestDirectory::new();
     let paths = BootstrapPaths::under(temp.0.join("tools")).with_search_path_dirs(Vec::new());

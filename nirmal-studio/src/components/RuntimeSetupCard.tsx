@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import {
   cancelStandaloneInstall,
@@ -14,6 +14,8 @@ import {
   type StandaloneBootstrapStatus,
   type StandaloneComponentId,
 } from '../lib/bootstrapClient'
+import { loadCoreConnection, type CoreConnection } from '../lib/coreClient'
+import { loadShellStatus, type ShellStatus } from '../lib/shell'
 import { pickOutputDirectory } from '../lib/upscalePicker'
 import type { CapabilitiesProbe } from './upscale/subtitleWorkflow'
 
@@ -846,12 +848,1317 @@ html[data-nirmal-gpu-saver="active"] .runtime-setup-card * {
 }
 `
 
+export const REQUIRED_BOOTSTRAP_COMPONENTS: readonly ManagedComponentId[] = [
+  'uv_python',
+  'ffmpeg',
+  'ai_stack',
+] as const
+
+export const BOOTSTRAP_CANCELLED_STORAGE_KEY = 'nirmal:bootstrap-cancelled'
+
+export interface ComponentDownloadEstimate {
+  summary: string
+  estimatedBytes: number
+}
+
+export const COMPONENT_DOWNLOAD_ESTIMATES: Record<ManagedComponentId, {
+  cuda: ComponentDownloadEstimate
+  cpu: ComponentDownloadEstimate
+}> = {
+  uv_python: {
+    cuda: { summary: 'uv archive & Python 3.12 runtime', estimatedBytes: 50 * 1024 * 1024 },
+    cpu: { summary: 'uv archive & Python 3.12 runtime', estimatedBytes: 50 * 1024 * 1024 },
+  },
+  ffmpeg: {
+    cuda: { summary: 'FFmpeg & ffprobe static essentials archive', estimatedBytes: 100 * 1024 * 1024 },
+    cpu: { summary: 'FFmpeg & ffprobe static essentials archive', estimatedBytes: 100 * 1024 * 1024 },
+  },
+  ai_stack: {
+    cuda: {
+      summary: 'PyTorch CUDA, TorchVision, RF-DETR, Spandrel, Faster-Whisper, ONNX Runtime GPU',
+      estimatedBytes: 3800 * 1024 * 1024,
+    },
+    cpu: {
+      summary: 'PyTorch CPU, TorchVision, RF-DETR, Spandrel, Faster-Whisper, ONNX Runtime',
+      estimatedBytes: 650 * 1024 * 1024,
+    },
+  },
+  ltx_worker: {
+    cuda: {
+      summary: 'Pinned PyTorch CUDA, torchaudio, transformers, and LTX-2 packages',
+      estimatedBytes: 3500 * 1024 * 1024,
+    },
+    cpu: {
+      summary: 'CUDA-only optional worker for kiyo-ltx-v1.2',
+      estimatedBytes: 3500 * 1024 * 1024,
+    },
+  },
+}
+
+const MB = 1024 * 1024
+const GB = 1024 * 1024 * 1024
+
+export function formatApproxSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '~0 MB'
+  if (bytes >= GB) return `~${(bytes / GB).toFixed(1)} GB`
+  return `~${Math.max(1, Math.round(bytes / MB))} MB`
+}
+
+export function estimateComponentDownload(
+  id: ManagedComponentId,
+  profile: ComputeProfile,
+): ComponentDownloadEstimate & { approxLabel: string } {
+  const entry = COMPONENT_DOWNLOAD_ESTIMATES[id][profile]
+  return {
+    ...entry,
+    approxLabel: formatApproxSize(entry.estimatedBytes),
+  }
+}
+
+export function estimatePlanDownload(
+  components: readonly ManagedComponentId[],
+  profile: ComputeProfile,
+): { totalBytes: number; approxLabel: string } {
+  const totalBytes = components.reduce(
+    (sum, id) => sum + COMPONENT_DOWNLOAD_ESTIMATES[id][profile].estimatedBytes,
+    0,
+  )
+  return {
+    totalBytes,
+    approxLabel: formatApproxSize(totalBytes),
+  }
+}
+
+const NVIDIA_GPU_PATTERN = /\b(nvidia|geforce|quadro|rtx|gtx|tesla|titan)\b/i
+
+export interface NvidiaGpuDetection {
+  detected: boolean
+  source: 'capabilities' | 'webgl' | 'unknown'
+  gpuName: string | null
+}
+
+export function detectNvidiaCudaGpu(
+  capabilities?: CapabilitiesProbe,
+  webglRenderer?: string | null,
+): NvidiaGpuDetection {
+  if (capabilities?.state === 'loaded') {
+    const gpus = Array.isArray(capabilities.value.gpus) ? capabilities.value.gpus : []
+    const nvidiaGpu = gpus.find((gpu) => typeof gpu.name === 'string' && NVIDIA_GPU_PATTERN.test(gpu.name))
+    if (nvidiaGpu) {
+      return { detected: true, source: 'capabilities', gpuName: nvidiaGpu.name.trim() }
+    }
+    const ffmpegFeatures = capabilities.value.media_tools?.ffmpeg_features
+    const hasNvenc = Boolean(ffmpegFeatures?.nvenc_encoders?.length)
+    const hasCudaHwaccel = Boolean(ffmpegFeatures?.hwaccels?.some((item) => item.toLowerCase() === 'cuda'))
+    if (hasNvenc || hasCudaHwaccel) {
+      return { detected: true, source: 'capabilities', gpuName: null }
+    }
+    if (gpus.length > 0 || capabilities.value.gpu_probe?.available === false) {
+      return {
+        detected: false,
+        source: 'capabilities',
+        gpuName: gpus[0]?.name?.trim() || null,
+      }
+    }
+  }
+
+  if (typeof webglRenderer === 'string' && webglRenderer.trim().length > 0) {
+    const trimmed = webglRenderer.trim()
+    return {
+      detected: NVIDIA_GPU_PATTERN.test(trimmed),
+      source: 'webgl',
+      gpuName: trimmed,
+    }
+  }
+
+  return { detected: false, source: 'unknown', gpuName: null }
+}
+
+export function probeWebglRenderer(): string | null {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null
+  try {
+    const canvas = document.createElement('canvas')
+    const gl = (
+      canvas.getContext('webgl2')
+      ?? canvas.getContext('webgl')
+      ?? canvas.getContext('experimental-webgl')
+    ) as WebGLRenderingContext | null
+    if (!gl) return null
+    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info')
+    if (debugInfo) {
+      const renderer = gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL)
+      if (typeof renderer === 'string' && renderer.trim().length > 0) return renderer.trim()
+    }
+    const fallback = gl.getParameter(gl.RENDERER)
+    return typeof fallback === 'string' && fallback.trim().length > 0 ? fallback.trim() : null
+  } catch {
+    return null
+  }
+}
+
+export function resolveAutoComputeProfile(detection: NvidiaGpuDetection): ComputeProfile {
+  if (detection.source === 'capabilities' && !detection.detected) return 'cpu'
+  return 'cuda'
+}
+
+export function buildBootstrapInstallPlan(
+  status: StandaloneBootstrapStatus,
+  options: { hasNvidiaCudaGpu: boolean; profile: ComputeProfile; includeOptionalLtx?: boolean },
+): ManagedComponentId[] {
+  const installedIds = new Set(
+    status.components.filter((component) => component.installed).map((component) => component.id),
+  )
+  const desired: ManagedComponentId[] = [...REQUIRED_BOOTSTRAP_COMPONENTS]
+  const wantLtx = options.includeOptionalLtx ?? (options.hasNvidiaCudaGpu && options.profile === 'cuda')
+  if (wantLtx) {
+    desired.push('ltx_worker')
+  }
+  return desired.filter((id) => !installedIds.has(id))
+}
+
+export type AutoStartDecisionReason =
+  | 'not-desktop'
+  | 'status-unavailable'
+  | 'unsupported'
+  | 'already-attempted'
+  | 'user-cancelled'
+  | 'already-installing'
+  | 'all-installed'
+  | 'missing-required'
+
+export interface AutoStartDecisionInput {
+  desktopApp: boolean
+  status: StandaloneBootstrapStatus | null
+  attemptedThisLaunch: boolean
+  userCancelled: boolean
+  activeInstall: boolean
+  hasNvidiaCudaGpu: boolean
+  profile?: ComputeProfile
+}
+
+export interface AutoStartDecision {
+  shouldStart: boolean
+  componentsToInstall: ManagedComponentId[]
+  reason: AutoStartDecisionReason
+}
+
+export function shouldAutoStartBootstrap(input: AutoStartDecisionInput): AutoStartDecision {
+  if (!input.desktopApp) {
+    return { shouldStart: false, componentsToInstall: [], reason: 'not-desktop' }
+  }
+  if (!input.status) {
+    return { shouldStart: false, componentsToInstall: [], reason: 'status-unavailable' }
+  }
+  if (!input.status.supported) {
+    return { shouldStart: false, componentsToInstall: [], reason: 'unsupported' }
+  }
+  if (input.attemptedThisLaunch) {
+    return { shouldStart: false, componentsToInstall: [], reason: 'already-attempted' }
+  }
+  if (input.userCancelled) {
+    return { shouldStart: false, componentsToInstall: [], reason: 'user-cancelled' }
+  }
+  if (input.activeInstall || input.status.installing) {
+    return { shouldStart: false, componentsToInstall: [], reason: 'already-installing' }
+  }
+  const installedIds = new Set(
+    input.status.components.filter((component) => component.installed).map((component) => component.id),
+  )
+  const missingRequired = REQUIRED_BOOTSTRAP_COMPONENTS.filter((id) => !installedIds.has(id))
+  if (missingRequired.length === 0) {
+    return { shouldStart: false, componentsToInstall: [], reason: 'all-installed' }
+  }
+  const profile = input.profile ?? 'cuda'
+  return {
+    shouldStart: true,
+    componentsToInstall: buildBootstrapInstallPlan(input.status, {
+      hasNvidiaCudaGpu: input.hasNvidiaCudaGpu,
+      profile,
+    }),
+    reason: 'missing-required',
+  }
+}
+
+export type ComponentInstallState =
+  | 'waiting'
+  | 'installing'
+  | 'done'
+  | 'skipped'
+  | 'failed'
+  | 'cancelled'
+
+export interface ComponentProgressEntry {
+  id: ManagedComponentId
+  label: string
+  state: ComponentInstallState
+  percent: number | null
+  stage: string | null
+  message: string | null
+  error: string | null
+  downloadSummary: string
+  approxSize: string
+  estimatedBytes: number
+}
+
+export function createInitialComponentProgress(
+  components: readonly ManagedComponentId[],
+  status: StandaloneBootstrapStatus,
+  profile: ComputeProfile,
+): ComponentProgressEntry[] {
+  const statusById = new Map(status.components.map((item) => [item.id, item]))
+  const metaById = new Map(MANAGED_COMPONENTS_META.map((item) => [item.id, item]))
+  return components.map((id) => {
+    const installed = Boolean(statusById.get(id)?.installed)
+    const estimate = estimateComponentDownload(id, profile)
+    return {
+      id,
+      label: metaById.get(id)?.label ?? statusById.get(id)?.label ?? id,
+      state: installed ? 'skipped' : 'waiting',
+      percent: installed ? 100 : null,
+      stage: installed ? 'installed' : null,
+      message: installed ? 'Already installed.' : 'Waiting to start.',
+      error: null,
+      downloadSummary: estimate.summary,
+      approxSize: estimate.approxLabel,
+      estimatedBytes: estimate.estimatedBytes,
+    }
+  })
+}
+
+export function isCancellationError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : typeof error === 'string' ? error : String(error ?? '')
+  return /cancelled by user|installation cancelled|aborted by user/i.test(text)
+}
+
+export function applyBootstrapProgressEvent(
+  entries: readonly ComponentProgressEntry[],
+  event: BootstrapProgressEvent,
+): ComponentProgressEntry[] {
+  const index = entries.findIndex((entry) => entry.id === event.component)
+  if (index < 0) return [...entries]
+  const next = [...entries]
+  const current = next[index]!
+  const clampedPercent = event.percent !== null && Number.isFinite(event.percent)
+    ? Math.min(100, Math.max(0, Math.round(event.percent)))
+    : current.percent
+
+  let nextState: ComponentInstallState = current.state
+  let nextError = current.error
+  if (event.done) {
+    if (event.error) {
+      nextState = isCancellationError(event.error) ? 'cancelled' : 'failed'
+      nextError = event.error
+    } else {
+      nextState = 'done'
+      nextError = null
+    }
+  } else {
+    nextState = 'installing'
+    nextError = null
+  }
+
+  next[index] = {
+    ...current,
+    state: nextState,
+    percent: nextState === 'done' ? 100 : clampedPercent,
+    stage: event.stage || current.stage,
+    message: event.message || current.message,
+    error: nextError,
+  }
+  return next
+}
+
+export function markComponentPlanOutcome(
+  entries: readonly ComponentProgressEntry[],
+  component: ManagedComponentId,
+  outcome: Exclude<ComponentInstallState, 'waiting'>,
+  error?: string | null,
+): ComponentProgressEntry[] {
+  return entries.map((entry) => {
+    if (entry.id !== component) return entry
+    return {
+      ...entry,
+      state: outcome,
+      percent: outcome === 'done' || outcome === 'skipped' ? 100 : entry.percent,
+      stage: outcome === 'done' ? 'complete' : outcome === 'cancelled' ? 'cancelled' : outcome === 'failed' ? 'failed' : entry.stage,
+      message: error ?? (outcome === 'done' ? 'Installed.' : outcome === 'cancelled' ? 'Cancelled by user.' : outcome === 'skipped' ? 'Already installed.' : entry.message),
+      error: outcome === 'failed' ? (error ?? entry.error ?? 'Installation failed.') : outcome === 'cancelled' ? null : entry.error,
+    }
+  })
+}
+
+export interface StorageLike {
+  getItem: (key: string) => string | null
+  setItem: (key: string, value: string) => void
+  removeItem: (key: string) => void
+}
+
+function defaultStorage(): StorageLike | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null
+    return window.localStorage
+  } catch {
+    return null
+  }
+}
+
+export function readBootstrapCancelledPreference(storage: StorageLike | null = defaultStorage()): boolean {
+  if (!storage) return false
+  try {
+    return storage.getItem(BOOTSTRAP_CANCELLED_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function writeBootstrapCancelledPreference(
+  cancelled: boolean,
+  storage: StorageLike | null = defaultStorage(),
+): void {
+  if (!storage) return
+  try {
+    if (cancelled) storage.setItem(BOOTSTRAP_CANCELLED_STORAGE_KEY, '1')
+    else storage.removeItem(BOOTSTRAP_CANCELLED_STORAGE_KEY)
+  } catch {
+    // Ignore storage failures (e.g. restricted webview storage)
+  }
+}
+
+export interface CoreRecoveryDeps {
+  loadShellStatus: () => Promise<ShellStatus>
+  loadCoreConnection: () => Promise<CoreConnection>
+  getRuntimeConfig: () => Promise<RuntimeConfigSnapshot>
+  saveRuntimeConfig: (config: RuntimeConfig) => Promise<SaveRuntimeConfigResponse>
+}
+
+export interface CoreRecoveryResult {
+  outcome: 'connected' | 'restart-required'
+  status: ShellStatus
+  connection: CoreConnection
+  message: string
+  detail: string | null
+}
+
+export async function recoverCoreConnectionAfterSetup(deps: CoreRecoveryDeps): Promise<CoreRecoveryResult> {
+  let [status, connection] = await Promise.all([
+    deps.loadShellStatus(),
+    deps.loadCoreConnection(),
+  ])
+  if (connection.connected) {
+    return {
+      outcome: 'connected',
+      status,
+      connection,
+      message: 'Setup complete. Core runtime is connected and ready.',
+      detail: null,
+    }
+  }
+
+  let saveError: string | null = null
+  try {
+    const snapshot = await deps.getRuntimeConfig()
+    await deps.saveRuntimeConfig({
+      python_executable: snapshot.python_executable?.trim() || null,
+      weights_roots: snapshot.weights_roots.map((root) => root.trim()).filter(Boolean),
+      ltx_worker_python: snapshot.ltx_worker_python?.trim() || null,
+    })
+  } catch (error) {
+    saveError = error instanceof Error ? error.message : String(error)
+  }
+
+  ;[status, connection] = await Promise.all([
+    deps.loadShellStatus(),
+    deps.loadCoreConnection(),
+  ])
+  if (connection.connected) {
+    return {
+      outcome: 'connected',
+      status,
+      connection,
+      message: 'Setup complete. Core runtime restarted and connected without restarting the app.',
+      detail: null,
+    }
+  }
+
+  return {
+    outcome: 'restart-required',
+    status,
+    connection,
+    message: 'Setup finished, but the core runtime did not reconnect automatically. Please restart Nirmal Studio to connect to the installed runtime.',
+    detail: saveError ?? connection.statusMessage ?? null,
+  }
+}
+
+export type FirstLaunchBannerPhase =
+  | 'idle'
+  | 'installing'
+  | 'reconnecting'
+  | 'complete'
+  | 'restart-required'
+  | 'cancelled'
+  | 'failed'
+
+export function shouldShowFirstLaunchBanner(state: {
+  desktopApp: boolean
+  supported: boolean
+  phase: FirstLaunchBannerPhase
+  missingRequiredCount: number
+  dismissed?: boolean
+}): boolean {
+  if (!state.desktopApp || !state.supported) return false
+  if (state.phase === 'installing' || state.phase === 'reconnecting' || state.phase === 'failed' || state.phase === 'restart-required') {
+    return true
+  }
+  if (state.dismissed) return false
+  if (state.phase === 'cancelled' || state.phase === 'complete') return true
+  return state.missingRequiredCount > 0
+}
+
+const firstLaunchBannerStyles = `
+.nrm-bootstrap-banner {
+  --bs-bg: var(--nrm-bg-panel, #202428);
+  --bs-raised: var(--nrm-bg-raised, #292E33);
+  --bs-text: var(--nrm-text-primary, #F2F4F6);
+  --bs-muted: var(--nrm-text-muted, #A8B0B8);
+  --bs-line: var(--nrm-border, #3B4249);
+  --bs-accent: var(--nrm-accent, #79BFFF);
+  --bs-on-accent: var(--nrm-on-accent, #101214);
+  --bs-success: var(--nrm-success, #56C596);
+  --bs-warning: var(--nrm-warning, #E6B45E);
+  --bs-danger: var(--nrm-danger, #F47D7D);
+  --bs-mono: var(--nrm-font-mono, 'Cascadia Code', ui-monospace, Consolas, monospace);
+  display: grid;
+  gap: 12px;
+  margin: 0 0 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--bs-accent);
+  border-radius: var(--nrm-radius-lg, 8px);
+  background: color-mix(in srgb, var(--bs-accent) 8%, var(--bs-bg));
+  color: var(--bs-text);
+}
+.nrm-bootstrap-banner[data-phase="failed"],
+.nrm-bootstrap-banner[data-phase="restart-required"] {
+  border-color: var(--bs-danger);
+  background: color-mix(in srgb, var(--bs-danger) 10%, var(--bs-bg));
+}
+.nrm-bootstrap-banner[data-phase="cancelled"] {
+  border-color: var(--bs-warning);
+  background: color-mix(in srgb, var(--bs-warning) 10%, var(--bs-bg));
+}
+.nrm-bootstrap-banner[data-phase="complete"] {
+  border-color: var(--bs-success);
+  background: color-mix(in srgb, var(--bs-success) 10%, var(--bs-bg));
+}
+.nrm-bootstrap-banner__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.nrm-bootstrap-banner__title-group {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+.nrm-bootstrap-banner__title-group strong {
+  font-size: 0.95rem;
+  font-weight: 650;
+}
+.nrm-bootstrap-banner__subtitle {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--bs-muted);
+  line-height: 1.4;
+}
+.nrm-bootstrap-banner__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.nrm-bootstrap-banner__actions button {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--bs-line);
+  border-radius: var(--nrm-radius-sm, 4px);
+  background: var(--bs-raised);
+  color: var(--bs-text);
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.nrm-bootstrap-banner__actions button:hover:not(:disabled) {
+  border-color: var(--bs-accent);
+}
+.nrm-bootstrap-banner__actions button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.nrm-bootstrap-banner__actions .nrm-bootstrap-banner__primary {
+  border-color: var(--bs-accent);
+  background: var(--bs-accent);
+  color: var(--bs-on-accent);
+}
+.nrm-bootstrap-banner__actions .nrm-bootstrap-banner__cancel {
+  border-color: var(--bs-danger);
+  background: color-mix(in srgb, var(--bs-danger) 14%, var(--bs-bg));
+  color: var(--bs-danger);
+}
+.nrm-bootstrap-banner__error {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--bs-danger) 55%, transparent);
+  border-radius: var(--nrm-radius-sm, 4px);
+  background: color-mix(in srgb, var(--bs-danger) 12%, var(--bs-bg));
+  color: var(--bs-danger);
+  font-family: var(--bs-mono);
+  font-size: 0.75rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.nrm-bootstrap-banner__list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.nrm-bootstrap-banner__item {
+  display: grid;
+  gap: 5px;
+  padding: 8px 10px;
+  border: 1px solid var(--bs-line);
+  border-radius: var(--nrm-radius-md, 6px);
+  background: var(--bs-bg);
+}
+.nrm-bootstrap-banner__item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+.nrm-bootstrap-banner__item-head strong {
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.nrm-bootstrap-banner__pill {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--bs-line);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--bs-muted);
+  white-space: nowrap;
+}
+.nrm-bootstrap-banner__pill[data-state="done"],
+.nrm-bootstrap-banner__pill[data-state="skipped"] {
+  border-color: color-mix(in srgb, var(--bs-success) 45%, transparent);
+  color: var(--bs-success);
+}
+.nrm-bootstrap-banner__pill[data-state="installing"] {
+  border-color: color-mix(in srgb, var(--bs-accent) 50%, transparent);
+  color: var(--bs-accent);
+}
+.nrm-bootstrap-banner__pill[data-state="failed"] {
+  border-color: color-mix(in srgb, var(--bs-danger) 50%, transparent);
+  color: var(--bs-danger);
+}
+.nrm-bootstrap-banner__pill[data-state="cancelled"] {
+  border-color: color-mix(in srgb, var(--bs-warning) 50%, transparent);
+  color: var(--bs-warning);
+}
+.nrm-bootstrap-banner__item-meta {
+  font-size: 0.72rem;
+  color: var(--bs-muted);
+  line-height: 1.35;
+}
+.nrm-bootstrap-banner__item-msg {
+  margin: 0;
+  font-size: 0.72rem;
+  color: var(--bs-text);
+  overflow-wrap: anywhere;
+}
+.nrm-bootstrap-banner__item-err {
+  margin: 0;
+  font-size: 0.72rem;
+  color: var(--bs-danger);
+  font-family: var(--bs-mono);
+  overflow-wrap: anywhere;
+}
+.nrm-bootstrap-banner__track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bs-raised);
+  overflow: hidden;
+}
+.nrm-bootstrap-banner__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--bs-accent);
+  transition: width 160ms ease-out;
+}
+.nrm-bootstrap-banner__fill[data-state="done"],
+.nrm-bootstrap-banner__fill[data-state="skipped"] {
+  background: var(--bs-success);
+}
+.nrm-bootstrap-banner__fill[data-state="failed"] {
+  background: var(--bs-danger);
+}
+.nrm-bootstrap-banner__fill[data-state="cancelled"] {
+  background: var(--bs-warning);
+}
+.nrm-bootstrap-banner__fill[data-indeterminate="true"] {
+  width: 38%;
+  animation: nrm-bs-slide 1.2s ease-in-out infinite;
+}
+.nrm-bootstrap-banner__foot {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--bs-muted);
+  line-height: 1.4;
+}
+@keyframes nrm-bs-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .nrm-bootstrap-banner *, .nrm-bootstrap-banner *::before, .nrm-bootstrap-banner *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+html[data-nirmal-motion="off"] .nrm-bootstrap-banner *,
+html[data-nirmal-lite="on"] .nrm-bootstrap-banner *,
+html[data-nirmal-gpu-saver="active"] .nrm-bootstrap-banner * {
+  animation: none !important;
+  transition: none !important;
+}
+`
+
+export interface FirstLaunchSetupBannerProps {
+  desktopApp: boolean
+  supported: boolean
+  phase: FirstLaunchBannerPhase
+  components: readonly ComponentProgressEntry[]
+  missingRequiredCount: number
+  profile: ComputeProfile
+  hasNvidiaCudaGpu: boolean
+  gpuName: string | null
+  error: string | null
+  recoveryMessage: string | null
+  recoveryDetail: string | null
+  dismissed?: boolean
+  cancelling?: boolean
+  onCancel: () => void
+  onRetry: () => void
+  onStart: () => void
+  onOpenSystem: () => void
+  onDismiss: () => void
+}
+
+function componentStateLabel(entry: ComponentProgressEntry): string {
+  switch (entry.state) {
+    case 'waiting':
+      return 'Waiting'
+    case 'installing':
+      return entry.percent !== null ? `${Math.round(entry.percent)}%` : (entry.stage ? entry.stage : 'Installing…')
+    case 'done':
+      return 'Done'
+    case 'skipped':
+      return 'Installed'
+    case 'failed':
+      return 'Failed'
+    case 'cancelled':
+      return 'Cancelled'
+  }
+}
+
+export function FirstLaunchSetupBanner({
+  desktopApp,
+  supported,
+  phase,
+  components,
+  missingRequiredCount,
+  profile,
+  hasNvidiaCudaGpu,
+  gpuName,
+  error,
+  recoveryMessage,
+  recoveryDetail,
+  dismissed = false,
+  cancelling = false,
+  onCancel,
+  onRetry,
+  onStart,
+  onOpenSystem,
+  onDismiss,
+}: FirstLaunchSetupBannerProps) {
+  if (!shouldShowFirstLaunchBanner({ desktopApp, supported, phase, missingRequiredCount, dismissed })) {
+    return null
+  }
+
+  const pendingIds = components
+    .filter((entry) => entry.state !== 'done' && entry.state !== 'skipped')
+    .map((entry) => entry.id)
+  const totalEstimate = estimatePlanDownload(
+    pendingIds.length > 0 ? pendingIds : components.map((entry) => entry.id),
+    profile,
+  )
+
+  const heading = phase === 'installing'
+    ? 'Setting up Nirmal Studio'
+    : phase === 'reconnecting'
+      ? 'Connecting local core runtime…'
+      : phase === 'complete'
+        ? 'Nirmal Studio is ready'
+        : phase === 'restart-required'
+          ? 'Restart Nirmal Studio to finish setup'
+          : phase === 'cancelled'
+            ? 'First-launch setup cancelled'
+            : phase === 'failed'
+              ? 'First-launch setup failed'
+              : 'Required runtime components are missing'
+
+  const subtitle = phase === 'installing'
+    ? `Downloading and installing required components automatically (${totalEstimate.approxLabel} approximate${hasNvidiaCudaGpu ? `, includes LTX worker for ${gpuName ?? 'NVIDIA CUDA GPU'}` : ''}). Large download — you can cancel at any time on a metered connection.`
+    : phase === 'reconnecting'
+      ? 'All components finished installing. Starting and connecting to the local core runtime…'
+      : phase === 'complete'
+        ? (recoveryMessage ?? 'All required components are installed and the core runtime is connected.')
+        : phase === 'restart-required'
+          ? (recoveryMessage ?? 'Setup finished, but the core runtime did not reconnect automatically. Please restart Nirmal Studio.')
+          : phase === 'cancelled'
+            ? 'Automatic setup will not restart on its own. Click Install Missing whenever you are on a suitable connection.'
+            : phase === 'failed'
+              ? 'One or more required components could not be installed. Review the error below and retry when ready.'
+              : `${missingRequiredCount} required component(s) are missing (${totalEstimate.approxLabel} approximate download).`
+
+  return (
+    <section
+      className="nrm-bootstrap-banner"
+      data-phase={phase}
+      role={phase === 'failed' || phase === 'restart-required' ? 'alert' : 'status'}
+      aria-live="polite"
+      aria-label="First-launch runtime setup"
+    >
+      <style>{firstLaunchBannerStyles}</style>
+      <div className="nrm-bootstrap-banner__head">
+        <div className="nrm-bootstrap-banner__title-group">
+          <strong>{heading}</strong>
+          <p className="nrm-bootstrap-banner__subtitle">{subtitle}</p>
+        </div>
+
+        <div className="nrm-bootstrap-banner__actions">
+          {(phase === 'installing' || phase === 'reconnecting') && (
+            <button
+              type="button"
+              className="nrm-bootstrap-banner__cancel"
+              onClick={onCancel}
+              disabled={cancelling || phase === 'reconnecting'}
+            >
+              {cancelling ? 'Cancelling…' : 'Cancel'}
+            </button>
+          )}
+          {phase === 'failed' && (
+            <button
+              type="button"
+              className="nrm-bootstrap-banner__primary"
+              onClick={onRetry}
+            >
+              Retry
+            </button>
+          )}
+          {(phase === 'cancelled' || phase === 'idle') && (
+            <button
+              type="button"
+              className="nrm-bootstrap-banner__primary"
+              onClick={onStart}
+            >
+              Install Missing
+            </button>
+          )}
+          <button type="button" onClick={onOpenSystem}>
+            Open System
+          </button>
+          {(phase === 'complete' || phase === 'cancelled' || phase === 'failed') && (
+            <button type="button" onClick={onDismiss}>
+              Dismiss
+            </button>
+          )}
+        </div>
+      </div>
+
+      {error && (
+        <p className="nrm-bootstrap-banner__error" role="alert">
+          {error}
+        </p>
+      )}
+      {phase === 'restart-required' && recoveryDetail && (
+        <p className="nrm-bootstrap-banner__error" role="alert">
+          {recoveryDetail}
+        </p>
+      )}
+
+      {components.length > 0 && (
+        <ul className="nrm-bootstrap-banner__list" aria-label="Setup component progress">
+          {components.map((entry) => {
+            const indeterminate = entry.state === 'installing' && entry.percent === null
+            const fillWidth = entry.state === 'done' || entry.state === 'skipped'
+              ? 100
+              : entry.percent !== null
+                ? Math.min(100, Math.max(0, entry.percent))
+                : 0
+            return (
+              <li className="nrm-bootstrap-banner__item" key={entry.id} data-component-id={entry.id}>
+                <div className="nrm-bootstrap-banner__item-head">
+                  <strong>{entry.label}</strong>
+                  <span className="nrm-bootstrap-banner__pill" data-state={entry.state}>
+                    {componentStateLabel(entry)}
+                  </span>
+                </div>
+                <span className="nrm-bootstrap-banner__item-meta">
+                  {entry.approxSize} · {entry.downloadSummary}
+                </span>
+                <div
+                  className="nrm-bootstrap-banner__track"
+                  role="progressbar"
+                  aria-label={`${entry.label} progress`}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={indeterminate ? undefined : Math.round(fillWidth)}
+                >
+                  <div
+                    className="nrm-bootstrap-banner__fill"
+                    data-state={entry.state}
+                    data-indeterminate={indeterminate ? 'true' : 'false'}
+                    style={indeterminate ? undefined : { width: `${fillWidth}%` }}
+                  />
+                </div>
+                {entry.error ? (
+                  <p className="nrm-bootstrap-banner__item-err">{entry.error}</p>
+                ) : entry.message ? (
+                  <p className="nrm-bootstrap-banner__item-msg">{entry.message}</p>
+                ) : null}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+
+      <p className="nrm-bootstrap-banner__foot">
+        {phase === 'installing'
+          ? 'Detailed installer output streams live in the Terminal dock. Downloads are multi-GB; Cancel stops the active download cleanly.'
+          : hasNvidiaCudaGpu
+            ? `NVIDIA CUDA GPU detected${gpuName ? ` (${gpuName})` : ''} — LTX worker is included automatically with first-launch setup.`
+            : 'No NVIDIA CUDA GPU detected before core startup — optional LTX worker can be installed later in System → Runtime & Models.'}
+      </p>
+    </section>
+  )
+}
+
+let autoStartAttemptedThisLaunch = false
+
+export interface FirstLaunchBootstrapController {
+  desktopApp: boolean
+  status: StandaloneBootstrapStatus
+  loading: boolean
+  installing: boolean
+  phase: FirstLaunchBannerPhase
+  components: ComponentProgressEntry[]
+  computeProfile: ComputeProfile
+  setComputeProfile: (profile: ComputeProfile) => void
+  gpuDetection: NvidiaGpuDetection
+  progressEvent: BootstrapProgressEvent | null
+  error: string | null
+  recoveryMessage: string | null
+  recoveryDetail: string | null
+  cancelling: boolean
+  dismissed: boolean
+  dismiss: () => void
+  refreshStatus: () => Promise<void>
+  startPlan: (components?: readonly ManagedComponentId[], profileOverride?: ComputeProfile) => Promise<void>
+  startSingle: (component: StandaloneComponentId, profileOverride?: ComputeProfile) => Promise<void>
+  cancel: () => Promise<void>
+  retry: () => Promise<void>
+}
+
+export interface UseFirstLaunchBootstrapOptions {
+  capabilities?: CapabilitiesProbe
+  onConnectionRecovered?: (status: ShellStatus, connection: CoreConnection) => void
+}
+
+export function useFirstLaunchBootstrap({
+  capabilities,
+  onConnectionRecovered,
+}: UseFirstLaunchBootstrapOptions = {}): FirstLaunchBootstrapController {
+  const desktopApp = isTauri()
+  const [status, setStatus] = useState<StandaloneBootstrapStatus>(() => createBrowserPreviewBootstrapStatus())
+  const [loading, setLoading] = useState(desktopApp)
+  const [installing, setInstalling] = useState(false)
+  const [phase, setPhase] = useState<FirstLaunchBannerPhase>('idle')
+  const [components, setComponents] = useState<ComponentProgressEntry[]>([])
+  const [computeProfile, setComputeProfile] = useState<ComputeProfile>('cuda')
+  const [progressEvent, setProgressEvent] = useState<BootstrapProgressEvent | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null)
+  const [recoveryDetail, setRecoveryDetail] = useState<string | null>(null)
+  const [cancelling, setCancelling] = useState(false)
+  const [dismissed, setDismissed] = useState(false)
+  const [webglRenderer, setWebglRenderer] = useState<string | null>(null)
+
+  const mountedRef = useRef(true)
+  const cancelRequestedRef = useRef(false)
+  const installingRef = useRef(false)
+  const onConnectionRecoveredRef = useRef(onConnectionRecovered)
+  onConnectionRecoveredRef.current = onConnectionRecovered
+  const statusRef = useRef(status)
+  statusRef.current = status
+  const capabilitiesRef = useRef(capabilities)
+  capabilitiesRef.current = capabilities
+  const webglRendererRef = useRef<string | null>(null)
+  webglRendererRef.current = webglRenderer
+
+  useEffect(() => {
+    mountedRef.current = true
+    if (desktopApp) {
+      const detectedRenderer = probeWebglRenderer()
+      webglRendererRef.current = detectedRenderer
+      setWebglRenderer(detectedRenderer)
+    }
+    return () => {
+      mountedRef.current = false
+    }
+  }, [desktopApp])
+
+  const gpuDetection = useMemo(
+    () => detectNvidiaCudaGpu(capabilities, webglRenderer),
+    [capabilities, webglRenderer],
+  )
+
+  const refreshStatus = useCallback(async () => {
+    if (!desktopApp) return
+    setLoading(true)
+    try {
+      const nextStatus = await getStandaloneBootstrapStatus()
+      if (!mountedRef.current) return
+      setStatus(nextStatus)
+      statusRef.current = nextStatus
+      if (nextStatus.installing && !installingRef.current) {
+        setPhase('installing')
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      setError(errorDetail(err))
+    } finally {
+      if (mountedRef.current) setLoading(false)
+    }
+  }, [desktopApp])
+
+  const runRecovery = useCallback(async () => {
+    if (mountedRef.current) setPhase('reconnecting')
+    const recovery = await recoverCoreConnectionAfterSetup({
+      loadShellStatus,
+      loadCoreConnection,
+      getRuntimeConfig,
+      saveRuntimeConfig,
+    })
+    if (!mountedRef.current) return
+    setRecoveryMessage(recovery.message)
+    setRecoveryDetail(recovery.detail)
+    setPhase(recovery.outcome === 'connected' ? 'complete' : 'restart-required')
+    onConnectionRecoveredRef.current?.(recovery.status, recovery.connection)
+  }, [])
+
+  const startPlan = useCallback(async (
+    requestedComponents?: readonly ManagedComponentId[],
+    profileOverride?: ComputeProfile,
+  ) => {
+    if (!desktopApp || installingRef.current) return
+    const currentStatus = statusRef.current
+    const detection = detectNvidiaCudaGpu(capabilitiesRef.current, webglRendererRef.current)
+    const profile = profileOverride ?? resolveAutoComputeProfile(detection)
+    const plan = requestedComponents && requestedComponents.length > 0
+      ? [...requestedComponents]
+      : buildBootstrapInstallPlan(currentStatus, {
+        hasNvidiaCudaGpu: detection.detected,
+        profile,
+      })
+    if (plan.length === 0) return
+
+    writeBootstrapCancelledPreference(false)
+    cancelRequestedRef.current = false
+    installingRef.current = true
+    setInstalling(true)
+    setCancelling(false)
+    setDismissed(false)
+    setError(null)
+    setRecoveryMessage(null)
+    setRecoveryDetail(null)
+    setComputeProfile(profile)
+    setPhase('installing')
+    setComponents(createInitialComponentProgress(plan, currentStatus, profile))
+
+    let failed = false
+    let cancelled = false
+
+    for (const componentId of plan) {
+      if (cancelRequestedRef.current) {
+        cancelled = true
+        setComponents((prev) => markComponentPlanOutcome(prev, componentId, 'cancelled'))
+        continue
+      }
+
+      setProgressEvent({
+        component: componentId,
+        stage: 'starting',
+        percent: null,
+        message: `Starting ${componentId} (${profile.toUpperCase()})…`,
+        done: false,
+        error: null,
+      })
+      setComponents((prev) =>
+        prev.map((entry) =>
+          entry.id === componentId
+            ? { ...entry, state: 'installing', stage: 'starting', message: `Starting ${entry.label} (${profile.toUpperCase()})…`, error: null }
+            : entry,
+        ),
+      )
+
+      try {
+        const nextStatus = await installStandaloneComponent(componentId, profile)
+        statusRef.current = nextStatus
+        if (mountedRef.current) setStatus(nextStatus)
+        if (cancelRequestedRef.current) {
+          cancelled = true
+          if (mountedRef.current) {
+            setComponents((prev) => markComponentPlanOutcome(prev, componentId, 'cancelled'))
+          }
+          continue
+        }
+        if (mountedRef.current) {
+          setComponents((prev) => markComponentPlanOutcome(prev, componentId, 'done'))
+        }
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err)
+        if (cancelRequestedRef.current || isCancellationError(err)) {
+          cancelled = true
+          writeBootstrapCancelledPreference(true)
+          if (mountedRef.current) {
+            setComponents((prev) => markComponentPlanOutcome(prev, componentId, 'cancelled'))
+          }
+        } else {
+          failed = true
+          if (mountedRef.current) {
+            setError(detail)
+            setComponents((prev) => markComponentPlanOutcome(prev, componentId, 'failed', detail))
+          }
+        }
+        // Refresh status and stop remaining components
+        const remaining = plan.slice(plan.indexOf(componentId) + 1)
+        if (cancelled && mountedRef.current) {
+          setComponents((prev) => {
+            let next = prev
+            for (const remId of remaining) {
+              next = markComponentPlanOutcome(next, remId, 'cancelled')
+            }
+            return next
+          })
+        }
+        break
+      }
+    }
+
+    installingRef.current = false
+    if (mountedRef.current) {
+      setInstalling(false)
+      setCancelling(false)
+    }
+
+    try {
+      const latestStatus = await getStandaloneBootstrapStatus()
+      statusRef.current = latestStatus
+      if (mountedRef.current) setStatus(latestStatus)
+    } catch {
+      // keep last known status
+    }
+
+    if (cancelled) {
+      if (mountedRef.current) setPhase('cancelled')
+      return
+    }
+    if (failed) {
+      if (mountedRef.current) setPhase('failed')
+      return
+    }
+
+    await runRecovery()
+  }, [desktopApp, runRecovery])
+
+  const startSingle = useCallback(async (
+    component: StandaloneComponentId,
+    profileOverride?: ComputeProfile,
+  ) => {
+    const profile = profileOverride ?? computeProfile
+    if (component === 'all') {
+      await startPlan(undefined, profile)
+      return
+    }
+    await startPlan([component], profile)
+  }, [computeProfile, startPlan])
+
+  const cancel = useCallback(async () => {
+    if (!desktopApp) return
+    cancelRequestedRef.current = true
+    writeBootstrapCancelledPreference(true)
+    setCancelling(true)
+    try {
+      await cancelStandaloneInstall()
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(errorDetail(err))
+        setCancelling(false)
+      }
+    }
+  }, [desktopApp])
+
+  const retry = useCallback(async () => {
+    const detection = detectNvidiaCudaGpu(capabilitiesRef.current, webglRendererRef.current)
+    const profile = resolveAutoComputeProfile(detection)
+    const remaining = buildBootstrapInstallPlan(statusRef.current, {
+      hasNvidiaCudaGpu: detection.detected,
+      profile,
+    })
+    await startPlan(remaining.length > 0 ? remaining : undefined, profile)
+  }, [startPlan])
+
+  useEffect(() => {
+    if (!desktopApp) return
+    let active = true
+    let unlisten: (() => void) | null = null
+
+    void listenBootstrapProgress((event) => {
+      if (!active) return
+      setProgressEvent(event)
+      setComponents((prev) => applyBootstrapProgressEvent(prev, event))
+      if (event.done && !installingRef.current) {
+        void getStandaloneBootstrapStatus()
+          .then((nextStatus) => {
+            if (!active) return
+            statusRef.current = nextStatus
+            setStatus(nextStatus)
+            if (!nextStatus.installing) {
+              setPhase(event.error ? (isCancellationError(event.error) ? 'cancelled' : 'failed') : 'complete')
+              if (event.error && !isCancellationError(event.error)) setError(event.error)
+            }
+          })
+          .catch(() => undefined)
+      }
+    }).then((fn) => {
+      if (!active) fn()
+      else unlisten = fn
+    })
+
+    void getStandaloneBootstrapStatus()
+      .then((initialStatus) => {
+        if (!active) return
+        statusRef.current = initialStatus
+        setStatus(initialStatus)
+        setLoading(false)
+
+        if (initialStatus.installing) {
+          const detection = detectNvidiaCudaGpu(
+            capabilitiesRef.current,
+            webglRendererRef.current ?? probeWebglRenderer(),
+          )
+          const profile = resolveAutoComputeProfile(detection)
+          const activePlan = buildBootstrapInstallPlan(initialStatus, {
+            hasNvidiaCudaGpu: detection.detected,
+            profile,
+          })
+          if (activePlan.length > 0) {
+            setComponents(createInitialComponentProgress(activePlan, initialStatus, profile))
+          }
+          setPhase('installing')
+          return
+        }
+
+        const detection = detectNvidiaCudaGpu(
+          capabilitiesRef.current,
+          webglRendererRef.current ?? probeWebglRenderer(),
+        )
+        const profile = resolveAutoComputeProfile(detection)
+        const decision = shouldAutoStartBootstrap({
+          desktopApp: true,
+          status: initialStatus,
+          attemptedThisLaunch: autoStartAttemptedThisLaunch,
+          userCancelled: readBootstrapCancelledPreference(),
+          activeInstall: installingRef.current,
+          hasNvidiaCudaGpu: detection.detected,
+          profile,
+        })
+        if (decision.shouldStart) {
+          autoStartAttemptedThisLaunch = true
+          void startPlan(decision.componentsToInstall, profile)
+        } else if (decision.reason === 'user-cancelled') {
+          setComponents(createInitialComponentProgress(
+            buildBootstrapInstallPlan(initialStatus, { hasNvidiaCudaGpu: detection.detected, profile }),
+            initialStatus,
+            profile,
+          ))
+          setPhase('cancelled')
+        }
+      })
+      .catch((err) => {
+        if (!active) return
+        setLoading(false)
+        setError(errorDetail(err))
+      })
+
+    return () => {
+      active = false
+      unlisten?.()
+    }
+  }, [desktopApp, startPlan])
+
+  return {
+    desktopApp,
+    status,
+    loading,
+    installing,
+    phase,
+    components,
+    computeProfile,
+    setComputeProfile,
+    gpuDetection,
+    progressEvent,
+    error,
+    recoveryMessage,
+    recoveryDetail,
+    cancelling,
+    dismissed,
+    dismiss: () => setDismissed(true),
+    refreshStatus,
+    startPlan,
+    startSingle,
+    cancel,
+    retry,
+  }
+}
+
 export interface RuntimeSetupCardProps {
   capabilities?: CapabilitiesProbe
   onRuntimeChanged?: () => void
+  bootstrap?: FirstLaunchBootstrapController
 }
 
-export function RuntimeSetupCard({ capabilities, onRuntimeChanged }: RuntimeSetupCardProps) {
+export function RuntimeSetupCard({ capabilities, onRuntimeChanged, bootstrap }: RuntimeSetupCardProps) {
   const desktopApp = isTauri()
   const [config, setConfig] = useState<RuntimeConfigSnapshot | null>(null)
   const [loading, setLoading] = useState(desktopApp)
@@ -859,29 +2166,40 @@ export function RuntimeSetupCard({ capabilities, onRuntimeChanged }: RuntimeSetu
   const [message, setMessage] = useState<string | null>(null)
   const [messageKind, setMessageKind] = useState<'info' | 'error'>('info')
   const [technicalError, setTechnicalError] = useState<string | null>(null)
-  const [bootstrapStatus, setBootstrapStatus] = useState<StandaloneBootstrapStatus>(() =>
+  const [localBootstrapStatus, setLocalBootstrapStatus] = useState<StandaloneBootstrapStatus>(() =>
     createBrowserPreviewBootstrapStatus(),
   )
-  const [bootstrapLoading, setBootstrapLoading] = useState(desktopApp)
-  const [bootstrapBusy, setBootstrapBusy] = useState(false)
-  const [computeProfile, setComputeProfile] = useState<ComputeProfile>('cuda')
-  const [progressEvent, setProgressEvent] = useState<BootstrapProgressEvent | null>(null)
+  const [localBootstrapLoading, setLocalBootstrapLoading] = useState(desktopApp && !bootstrap)
+  const [localBootstrapBusy, setLocalBootstrapBusy] = useState(false)
+  const [localComputeProfile, setLocalComputeProfile] = useState<ComputeProfile>('cuda')
+  const [localProgressEvent, setLocalProgressEvent] = useState<BootstrapProgressEvent | null>(null)
   const readiness = getRuntimeReadiness(desktopApp, config, capabilities)
+
+  const bootstrapStatus = bootstrap?.status ?? localBootstrapStatus
+  const bootstrapLoading = bootstrap?.loading ?? localBootstrapLoading
+  const bootstrapBusy = bootstrap?.installing ?? localBootstrapBusy
+  const computeProfile = bootstrap?.computeProfile ?? localComputeProfile
+  const setComputeProfile = bootstrap?.setComputeProfile ?? setLocalComputeProfile
+  const progressEvent = bootstrap?.progressEvent ?? localProgressEvent
 
   const refreshBootstrapStatus = useCallback(async () => {
     if (!desktopApp) return
-    setBootstrapLoading(true)
+    if (bootstrap) {
+      await bootstrap.refreshStatus()
+      return
+    }
+    setLocalBootstrapLoading(true)
     try {
       const status = await getStandaloneBootstrapStatus()
-      setBootstrapStatus(status)
+      setLocalBootstrapStatus(status)
     } catch (error) {
       setMessage('Could not check standalone environment status.')
       setMessageKind('error')
       setTechnicalError(errorDetail(error))
     } finally {
-      setBootstrapLoading(false)
+      setLocalBootstrapLoading(false)
     }
-  }, [desktopApp])
+  }, [bootstrap, desktopApp])
 
   useEffect(() => {
     if (!desktopApp) return
@@ -899,27 +2217,34 @@ export function RuntimeSetupCard({ capabilities, onRuntimeChanged }: RuntimeSetu
       .finally(() => {
         if (current) setLoading(false)
       })
+
+    if (bootstrap) {
+      return () => {
+        current = false
+      }
+    }
+
     void getStandaloneBootstrapStatus()
       .then((status) => {
-        if (current) setBootstrapStatus(status)
+        if (current) setLocalBootstrapStatus(status)
       })
       .catch((error: unknown) => {
         if (!current) return
         setTechnicalError(errorDetail(error))
       })
       .finally(() => {
-        if (current) setBootstrapLoading(false)
+        if (current) setLocalBootstrapLoading(false)
       })
 
     let unlisten: (() => void) | null = null
     void listenBootstrapProgress((event) => {
       if (!current) return
-      setProgressEvent(event)
+      setLocalProgressEvent(event)
       if (event.done) {
-        setBootstrapBusy(false)
+        setLocalBootstrapBusy(false)
         void getStandaloneBootstrapStatus()
           .then((status) => {
-            if (current) setBootstrapStatus(status)
+            if (current) setLocalBootstrapStatus(status)
           })
           .catch(() => undefined)
         if (!event.error) {
@@ -944,14 +2269,20 @@ export function RuntimeSetupCard({ capabilities, onRuntimeChanged }: RuntimeSetu
       current = false
       unlisten?.()
     }
-  }, [desktopApp, onRuntimeChanged])
+  }, [bootstrap, desktopApp, onRuntimeChanged])
 
   const startInstall = async (component: StandaloneComponentId) => {
     if (!desktopApp) return
-    setBootstrapBusy(true)
+    if (bootstrap) {
+      setMessage(null)
+      setTechnicalError(null)
+      await bootstrap.startSingle(component, computeProfile)
+      return
+    }
+    setLocalBootstrapBusy(true)
     setMessage(null)
     setTechnicalError(null)
-    setProgressEvent({
+    setLocalProgressEvent({
       component,
       stage: 'starting',
       percent: null,
@@ -961,14 +2292,14 @@ export function RuntimeSetupCard({ capabilities, onRuntimeChanged }: RuntimeSetu
     })
     try {
       const nextStatus = await installStandaloneComponent(component, computeProfile)
-      setBootstrapStatus(nextStatus)
+      setLocalBootstrapStatus(nextStatus)
       if (!nextStatus.installing) {
-        setBootstrapBusy(false)
+        setLocalBootstrapBusy(false)
         onRuntimeChanged?.()
       }
     } catch (error) {
-      setBootstrapBusy(false)
-      setProgressEvent((current) =>
+      setLocalBootstrapBusy(false)
+      setLocalProgressEvent((current) =>
         current
           ? { ...current, done: true, error: errorDetail(error) }
           : null,
@@ -981,6 +2312,12 @@ export function RuntimeSetupCard({ capabilities, onRuntimeChanged }: RuntimeSetu
 
   const cancelInstall = async () => {
     if (!desktopApp) return
+    if (bootstrap) {
+      await bootstrap.cancel()
+      setMessage('Cancelling active standalone installation…')
+      setMessageKind('info')
+      return
+    }
     try {
       await cancelStandaloneInstall()
       setMessage('Cancelling active standalone installation…')

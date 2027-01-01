@@ -1,3 +1,4 @@
+import { licenseAccepted } from '../lib/licenseAcceptance'
 import {
   useCallback,
   useEffect,
@@ -359,7 +360,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const [saveOpen, setSaveOpen] = useState(false)
   const [saveName, setSaveName] = useState('')
   const [saveError, setSaveError] = useState<string | null>(null)
-  const [ltxAckLocal, setLtxAckLocal] = useState(false)
+  const [ltxAckLocal, setLtxAckLocal] = useState(() => licenseAccepted())
   const [localPerformanceMode, setLocalPerformanceMode] = useState<PerformanceMode>('balanced')
   const [identityAnchorMode, setIdentityAnchorMode] = useState<IdentityAnchorMode>(() =>
     restorationSettings.reference_face_path ? 'custom_reference' : 'auto_closeups',

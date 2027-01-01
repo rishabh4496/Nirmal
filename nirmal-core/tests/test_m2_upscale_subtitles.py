@@ -312,6 +312,7 @@ def test_checkpoint_downloader_dispatches_all_catalog_entries(
 ) -> None:
     dispatched: list[tuple[str, tuple[str, ...]]] = []
 
+    @contextmanager
     def fake_stage(
         staging: Path,
         pins: tuple[tuple[str, str], ...],
@@ -320,11 +321,12 @@ def test_checkpoint_downloader_dispatches_all_catalog_entries(
         cancel_event: object,
         opener: object,
         checkpoint_id: str,
-    ) -> int:
+    ):
         dispatched.append((checkpoint_id, tuple(name for name, _digest in pins)))
+        staging.mkdir()
         for filename, _digest in pins:
             (staging / filename).write_bytes(b"test checkpoint")
-        return sum(len(b"test checkpoint") for _ in pins)
+        yield sum(len(b"test checkpoint") for _ in pins)
 
     monkeypatch.setattr(subtitle_download, "_stage_pinned_files", fake_stage)
     monkeypatch.setattr(subtitle_engine, "_validate_local_checkpoint", lambda *_args: None)

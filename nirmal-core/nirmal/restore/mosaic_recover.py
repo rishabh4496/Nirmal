@@ -21,6 +21,8 @@ from typing import Any
 
 import numpy as np
 
+from nirmal.model_paths import default_models_root
+
 logger = logging.getLogger(__name__)
 
 PixelBox = tuple[int, int, int, int]
@@ -837,7 +839,7 @@ class CensorInpainter:
         configured = os.environ.get("NIRMAL_LAMA_MODEL")
         if configured:
             return Path(configured)
-        return Path(__file__).resolve().parents[2] / "models" / "restoration" / "inpaint-lama" / "big-lama.pt"
+        return default_models_root() / "restoration" / "inpaint-lama" / "big-lama.pt"
 
     @property
     def available(self) -> bool:

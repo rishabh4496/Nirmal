@@ -17,8 +17,11 @@ import stat
 import threading
 import tempfile
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Iterable, Literal
+
+from nirmal.model_paths import default_models_root
 
 CHECKPOINT = "faster-whisper-small"
 FASTER_WHISPER_VERSION = "1.2.1"
@@ -26,6 +29,9 @@ FASTER_WHISPER_VERSION = "1.2.1"
 # metadata_errors to av.open(), which PyAV 19 rejects. This git commit is the
 # same 1.2.1 package with the PyAV 19 gate, so readiness requires it.
 FASTER_WHISPER_SOURCE_REVISION = "2ce7f9d7a9fbe315a5804a33bf7224d42e101174"
+_FASTER_WHISPER_ARCHIVE = (
+    f"https://github.com/SYSTRAN/faster-whisper/archive/{FASTER_WHISPER_SOURCE_REVISION}.zip"
+)
 UPSTREAM_REPOSITORY = "Systran/faster-whisper-small"
 UPSTREAM_REVISION = "536b0662742c02347bc0e980a01041f333bce120"
 MODEL_LICENSE = "MIT"
@@ -181,7 +187,7 @@ _ALLOWED_CHECKPOINT_ENTRIES = _PINNED_CHECKPOINT_FILES | frozenset(
     {"nirmal-revision.txt", ".gitattributes"}
 )
 
-local_model_root = Path(__file__).resolve().parents[2] / "models" / "subtitles"
+local_model_root = default_models_root() / "subtitles"
 checkpoint = CHECKPOINT
 device = "auto"
 
@@ -417,7 +423,7 @@ def _validate_local_checkpoint(
 
 
 def _faster_whisper_source_revision() -> str | None:
-    """Return the installed faster-whisper git commit, or None when it is not a git install."""
+    """Read PEP 610 provenance for the Git checkout or the exact release archive."""
     try:
         raw = importlib.metadata.distribution("faster-whisper").read_text("direct_url.json")
     except importlib.metadata.PackageNotFoundError:
@@ -425,9 +431,17 @@ def _faster_whisper_source_revision() -> str | None:
     if raw is None:
         return None
     try:
-        vcs_info = json.loads(raw).get("vcs_info")
+        source = json.loads(raw)
+        vcs_info = source.get("vcs_info")
     except (ValueError, AttributeError):
         return None
+    if (
+        vcs_info is None
+        and source.get("url") == _FASTER_WHISPER_ARCHIVE
+        and isinstance(source.get("archive_info"), dict)
+        and "subdirectory" not in source
+    ):
+        return FASTER_WHISPER_SOURCE_REVISION
     commit = vcs_info.get("commit_id") if isinstance(vcs_info, dict) else None
     return commit if isinstance(commit, str) else None
 
@@ -507,7 +521,7 @@ def engine_status(
         return _unavailable(
             "runtime_source_mismatch",
             "faster-whisper must come from the pinned source revision "
-            f"{FASTER_WHISPER_SOURCE_REVISION}; found {source_revision or 'a non-git install'}. "
+            f"{FASTER_WHISPER_SOURCE_REVISION}; found {source_revision or 'an unverified source'}. "
             "The PyPI 1.2.1 release is incompatible with PyAV 19.",
             checkpoint_name=checkpoint,
             requested_device=requested_device,
@@ -685,6 +699,21 @@ def _write_srt_sidecar(path: Path, content: str) -> None:
                 pass
 
 
+@cache
+def _load_windows_cublas() -> object | None:
+    """Keep CTranslate2's CUDA 12 DLL loaded alongside PyTorch's CUDA 13 DLLs."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    try:
+        package = importlib.metadata.distribution("nvidia-cublas-cu12")
+    except importlib.metadata.PackageNotFoundError:
+        # Custom runtimes can provide cuBLAS through the system CUDA toolkit.
+        return None
+    return ctypes.WinDLL(str(package.locate_file("nvidia/cublas/bin/cublas64_12.dll")))
+
+
 def generate_subtitles(
     source: str | os.PathLike[str],
     model_root: str | os.PathLike[str] = local_model_root,
@@ -733,6 +762,8 @@ def generate_subtitles(
 
     model = None
     try:
+        if status.device in {"cuda", "auto"}:
+            _load_windows_cublas()
         model = WhisperModel(
             str(status.model_path),
             device=status.device,

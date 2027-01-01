@@ -91,7 +91,7 @@ export function UpdateNotificationBanner({
   const [hiddenVersion, setHiddenVersion] = useState<string | null>(null)
 
   const targetVersion = checkResult?.target_version ?? null
-  const currentVersion = checkResult?.current_version ?? '1.3.1'
+  const currentVersion = checkResult?.current_version ?? '1.4.0'
 
   useEffect(() => {
     if (targetVersion && hiddenVersion && hiddenVersion !== targetVersion) {

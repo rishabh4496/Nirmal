@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
 import urllib.request
 import uuid
 from dataclasses import replace
@@ -699,3 +702,396 @@ def test_calibrated_verifier_anti_repeat_sharpness_and_escalation_retry_loop() -
     plan = plan_verification_escalation(unavail, current_strength=1.05)
     assert plan.action is EscalationAction.FLAG_FOR_REVIEW
     assert plan.flagged is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Resumable model downloads
+# ---------------------------------------------------------------------------
+
+_RESUME_PAYLOAD = bytes(range(64))
+_RESUME_PARTIAL_DIR = ".nirmal-partial"
+
+
+class _DroppingResponse:
+    """HTTP response fake with a status line that can reset the connection mid-body."""
+
+    def __init__(self, body: bytes, url: str, *, status: int, headers: dict[str, str], drop_after: int | None) -> None:
+        self._body = body
+        self._offset = 0
+        self._url = url
+        self._drop_after = drop_after
+        self.status = status
+        self.headers = headers
+
+    def read(self, size: int = -1) -> bytes:
+        if self._drop_after is not None:
+            if self._offset >= self._drop_after:
+                raise ConnectionResetError("connection dropped")
+            size = min(size, self._drop_after - self._offset)
+        chunk = self._body[self._offset : self._offset + size]
+        self._offset += len(chunk)
+        return chunk
+
+    def geturl(self) -> str:
+        return self._url
+
+    def close(self) -> None:
+        pass
+
+
+class _RangeServer:
+    """Opener fake that honours ``Range`` unless told to misbehave."""
+
+    def __init__(
+        self,
+        payload: bytes = _RESUME_PAYLOAD,
+        *,
+        drops: tuple[int, ...] = (),
+        ignore_range: bool = False,
+        content_range: str | None = None,
+        open_errors: tuple[BaseException, ...] = (),
+        on_range_error: BaseException | None = None,
+    ) -> None:
+        self.payload = payload
+        self.drops = list(drops)
+        self.ignore_range = ignore_range
+        self.content_range = content_range
+        self.open_errors = list(open_errors)
+        self.on_range_error = on_range_error
+        self.requests: list[str | None] = []
+
+    def __call__(self, url: str, timeout: float, headers: dict[str, str]) -> _DroppingResponse:
+        requested = headers.get("Range")
+        self.requests.append(requested)
+        if self.open_errors:
+            raise self.open_errors.pop(0)
+        if requested and self.on_range_error is not None:
+            raise self.on_range_error
+        start = int(requested[len("bytes=") : -1]) if requested and not self.ignore_range else 0
+        body = self.payload[start:]
+        response_headers = {"Content-Length": str(len(body))}
+        if start:
+            response_headers["Content-Range"] = self.content_range or (
+                f"bytes {start}-{len(self.payload) - 1}/{len(self.payload)}"
+            )
+        drop = self.drops.pop(0) if self.drops else None
+        return _DroppingResponse(body, url, status=206 if start else 200, headers=response_headers, drop_after=drop)
+
+
+@pytest.fixture
+def resume_model(monkeypatch: pytest.MonkeyPatch) -> str:
+    base = api_registry.BY_ID["seedvr2-3b"]
+    artifact = replace(
+        base.artifacts[0],
+        expected_bytes=len(_RESUME_PAYLOAD),
+        sha256=hashlib.sha256(_RESUME_PAYLOAD).hexdigest(),
+    )
+    monkeypatch.setitem(model_downloader.BY_ID, "seedvr2-3b", replace(base, artifacts=(artifact,)))
+    monkeypatch.setattr(model_downloader, "_TRANSFER_CHUNK_BYTES", 8)
+    monkeypatch.setattr(model_downloader, "_RETRY_DELAYS_SECONDS", (0.0, 0.0, 0.0), raising=False)
+    return "seedvr2-3b"
+
+
+def _installed(root: Path) -> Path:
+    return root / "seedvr2-3b" / "seedvr2_ema_3b.pth"
+
+
+def _partials(root: Path) -> list[Path]:
+    return sorted((root / _RESUME_PARTIAL_DIR).glob("*.part"))
+
+
+def _interrupt(model_id: str, root: Path, *, after: int = 24) -> Path:
+    """Leave ``after`` bytes behind by dropping the connection until retries run out."""
+    result = download_model(model_id, root, opener=_RangeServer(drops=(after, 0, 0, 0)))
+    assert (result.status, result.reason_code) == ("failed", "download_failed")
+    (partial,) = _partials(root)
+    assert partial.stat().st_size == after
+    return partial
+
+
+def test_dropped_connection_resumes_with_range_inside_the_same_call(tmp_path: Path, resume_model: str) -> None:
+    server = _RangeServer(drops=(24,))
+    events: list[ModelDownloadProgress] = []
+
+    result = download_model(resume_model, tmp_path, opener=server, progress=events.append)
+
+    assert result.status == "installed", result.reason
+    assert server.requests == [None, "bytes=24-"]
+    assert _installed(tmp_path).read_bytes() == _RESUME_PAYLOAD
+    done = [e.bytes_done for e in events if e.stage == "downloading"]
+    assert done == sorted(done) and done[-1] == len(_RESUME_PAYLOAD)
+    assert not (tmp_path / _RESUME_PARTIAL_DIR).exists()
+
+
+def test_partial_survives_a_failed_call_outside_staging_and_resumes(tmp_path: Path, resume_model: str) -> None:
+    partial = _interrupt(resume_model, tmp_path)
+    assert not any(p.name.startswith(model_downloader.STAGING_PREFIX) for p in partial.relative_to(tmp_path).parents)
+    assert not _installed(tmp_path).exists()
+    server = _RangeServer()
+    events: list[ModelDownloadProgress] = []
+
+    result = download_model(resume_model, tmp_path, opener=server, progress=events.append)
+
+    assert result.status == "installed", result.reason
+    assert server.requests == ["bytes=24-"]
+    assert events[0].bytes_done == 24
+    assert _installed(tmp_path).read_bytes() == _RESUME_PAYLOAD
+    assert not (tmp_path / _RESUME_PARTIAL_DIR).exists()
+
+
+def test_partial_survives_a_killed_process(tmp_path: Path, resume_model: str) -> None:
+    code = f"""
+import hashlib, os, sys
+from dataclasses import replace
+sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
+from nirmal.models import downloader as d
+
+payload = bytes(range(64))
+base = d.BY_ID["seedvr2-3b"]
+artifact = replace(base.artifacts[0], expected_bytes=64, sha256=hashlib.sha256(payload).hexdigest())
+d.BY_ID["seedvr2-3b"] = replace(base, artifacts=(artifact,))
+d._TRANSFER_CHUNK_BYTES = 8
+
+class Response:
+    status, headers, sent = 200, {{}}, 0
+    def read(self, size):
+        if self.sent == 24:
+            os._exit(7)
+        chunk = payload[self.sent : self.sent + size]
+        self.sent += len(chunk)
+        return chunk
+    def geturl(self):
+        return "https://huggingface.co/x"
+    def close(self):
+        pass
+
+d.download_model("seedvr2-3b", {str(tmp_path)!r}, opener=lambda *a: Response())
+"""
+    completed = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
+    assert completed.returncode == 7, completed.stderr
+    (partial,) = _partials(tmp_path)
+    assert partial.stat().st_size == 24
+    server = _RangeServer()
+
+    result = download_model(resume_model, tmp_path, opener=server)
+
+    assert result.status == "installed", result.reason
+    assert server.requests == ["bytes=24-"]
+    assert _installed(tmp_path).read_bytes() == _RESUME_PAYLOAD
+
+
+def test_server_ignoring_range_starts_over(tmp_path: Path, resume_model: str) -> None:
+    _interrupt(resume_model, tmp_path)
+    server = _RangeServer(ignore_range=True)
+
+    result = download_model(resume_model, tmp_path, opener=server)
+
+    assert result.status == "installed", result.reason
+    assert server.requests == ["bytes=24-"]
+    assert _installed(tmp_path).read_bytes() == _RESUME_PAYLOAD
+
+
+@pytest.mark.parametrize("fault", ["content_range", "http_416", "corrupt", "oversized"])
+def test_unusable_partial_is_discarded_and_fetched_from_zero(tmp_path: Path, resume_model: str, fault: str) -> None:
+    partial = _interrupt(resume_model, tmp_path)
+    server = _RangeServer()
+    expected_requests: list[str | None] = ["bytes=24-", None]
+    if fault == "content_range":
+        server.content_range = "bytes 0-63/64"
+    elif fault == "http_416":
+        server.on_range_error = urllib.error.HTTPError("https://huggingface.co/x", 416, "range", {}, None)
+    elif fault == "corrupt":
+        partial.write_bytes(b"\xff" * 24)
+    else:
+        partial.write_bytes(b"\xff" * 99)
+        expected_requests = [None]
+
+    result = download_model(resume_model, tmp_path, opener=server)
+
+    assert result.status == "installed", result.reason
+    assert server.requests == expected_requests
+    assert _installed(tmp_path).read_bytes() == _RESUME_PAYLOAD
+
+
+def test_complete_verified_partial_installs_without_a_request(tmp_path: Path, resume_model: str) -> None:
+    _interrupt(resume_model, tmp_path).write_bytes(_RESUME_PAYLOAD)
+    server = _RangeServer()
+
+    result = download_model(resume_model, tmp_path, opener=server)
+
+    assert result.status == "installed", result.reason
+    assert server.requests == []
+
+
+def test_hash_mismatch_after_resume_retries_once_then_leaves_nothing(tmp_path: Path, resume_model: str) -> None:
+    _interrupt(resume_model, tmp_path)
+    server = _RangeServer(b"\xff" * len(_RESUME_PAYLOAD))
+
+    result = download_model(resume_model, tmp_path, opener=server)
+
+    assert (result.status, result.reason_code) == ("failed", "artifact_hash_mismatch")
+    assert server.requests == ["bytes=24-", None]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_transient_open_errors_retry_and_permanent_ones_keep_the_partial(tmp_path: Path, resume_model: str) -> None:
+    def http_error(code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError("https://huggingface.co/x", code, "error", {}, None)
+
+    flaky = _RangeServer(open_errors=(http_error(503), urllib.error.URLError(TimeoutError("slow"))))
+    assert download_model(resume_model, tmp_path / "flaky", opener=flaky).status == "installed"
+    assert flaky.requests == [None, None, None]
+
+    root = tmp_path / "gone"
+    partial = _interrupt(resume_model, root)
+    gone = _RangeServer(open_errors=(http_error(404),))
+    result = download_model(resume_model, root, opener=gone)
+    assert (result.status, result.reason_code) == ("failed", "download_failed")
+    assert gone.requests == ["bytes=24-"]
+    assert partial.stat().st_size == 24
+
+
+def test_cancel_interrupts_backoff_and_removes_the_partial(
+    tmp_path: Path,
+    resume_model: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(model_downloader, "_RETRY_DELAYS_SECONDS", (30.0,), raising=False)
+    cancel = threading.Event()
+    timer = threading.Timer(0.2, cancel.set)
+    timer.start()
+    started = time.monotonic()
+
+    result = download_model(resume_model, tmp_path, opener=_RangeServer(drops=(24,)), cancel_event=cancel)
+
+    timer.cancel()
+    assert result.status == "cancelled"
+    assert time.monotonic() - started < 10
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cancel_raised_by_the_progress_callback_removes_the_partial(tmp_path: Path, resume_model: str) -> None:
+    """The Model Hub cancels by raising from its progress callback."""
+
+    class _HubCancel(Exception):
+        pass
+
+    cancel = threading.Event()
+
+    def progress(_sample: ModelDownloadProgress) -> None:
+        cancel.set()
+        raise _HubCancel()
+
+    with pytest.raises(_HubCancel):
+        download_model(resume_model, tmp_path, opener=_RangeServer(), cancel_event=cancel, progress=progress)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_concurrent_download_does_not_share_the_partial(tmp_path: Path, resume_model: str) -> None:
+    second: list[Any] = []
+    server = _RangeServer()
+
+    def progress(_sample: ModelDownloadProgress) -> None:
+        if not second:
+            other = _RangeServer()
+            thread = threading.Thread(target=lambda: second.append(download_model(resume_model, tmp_path, opener=other)))
+            thread.start()
+            thread.join(timeout=30)
+            second.append(other.requests)
+
+    first = download_model(resume_model, tmp_path, opener=server, progress=progress)
+
+    assert first.status == "installed", first.reason
+    assert (second[0].status, second[0].reason_code) == ("failed", "download_in_progress")
+    assert second[1] == []
+    assert _installed(tmp_path).read_bytes() == _RESUME_PAYLOAD
+
+
+def test_redirect_keeps_range_and_drops_token_across_hosts() -> None:
+    handler = next(
+        h for h in model_downloader._https_only_opener().handlers if type(h).__name__ == "_HttpsOnlyRedirects"
+    )
+    request = urllib.request.Request(
+        "https://huggingface.co/a/b/resolve/c/d",
+        headers={"Authorization": "Bearer secret", "Range": "bytes=24-"},
+    )
+
+    redirected = handler.redirect_request(request, None, 302, "Found", {}, "https://cdn.hf.co/blob")
+
+    assert redirected.headers == {"Range": "bytes=24-"}
+
+
+def test_overflow_after_bytes_were_written_leaves_nothing(tmp_path: Path, resume_model: str) -> None:
+    class _Endless(_RangeServer):
+        def __call__(self, url: str, timeout: float, headers: dict[str, str]) -> _DroppingResponse:
+            response = super().__call__(url, timeout, headers)
+            response.headers = {}
+            return response
+
+    server = _Endless(_RESUME_PAYLOAD + b"extra")
+
+    result = download_model(resume_model, tmp_path, opener=server)
+
+    assert (result.status, result.reason_code) == ("failed", "size_mismatch")
+    assert server.requests == [None]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_shutdown_can_cancel_without_losing_the_partial(tmp_path: Path, resume_model: str) -> None:
+    """A core shutting down marks the event so the next launch resumes."""
+    cancel = threading.Event()
+
+    def progress(sample: ModelDownloadProgress) -> None:
+        if sample.bytes_done >= 24:
+            cancel.keep_partial = True  # type: ignore[attr-defined]
+            cancel.set()
+
+    result = download_model(resume_model, tmp_path, opener=_RangeServer(), cancel_event=cancel, progress=progress)
+
+    assert result.status == "cancelled"
+    (partial,) = _partials(tmp_path)
+    assert partial.stat().st_size == 24
+    server = _RangeServer()
+    assert download_model(resume_model, tmp_path, opener=server).status == "installed"
+    assert server.requests == ["bytes=24-"]
+
+
+@pytest.mark.parametrize("status", [416, 503])
+def test_redirect_handler_keeps_the_status_of_the_redirect_target(status: int) -> None:
+    import urllib.error
+
+    handler = next(
+        h for h in model_downloader._https_only_opener().handlers if type(h).__name__ == "_HttpsOnlyRedirects"
+    )
+    target = "https://us.aws.cdn.hf.co/blob"
+
+    class Parent:
+        def open(self, request, timeout=None):  # type: ignore[no-untyped-def]
+            raise urllib.error.HTTPError(request.full_url, status, "from the CDN", {}, None)
+
+    handler.parent = Parent()
+    request = urllib.request.Request("https://huggingface.co/a/b/resolve/c/d")
+    request.timeout = 1
+
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        handler.http_error_302(request, io.BytesIO(), 302, "Found", {"location": target})
+
+    assert caught.value.code == status
+
+
+def test_full_response_of_the_wrong_length_discards_the_stale_partial(tmp_path: Path, resume_model: str) -> None:
+    _interrupt(resume_model, tmp_path)
+    requests: list[str | None] = []
+
+    def opener(url: str, timeout: float, headers: dict[str, str]) -> _DroppingResponse:
+        requests.append(headers.get("Range"))
+        if len(requests) == 1:  # ignores Range and declares the wrong size
+            return _DroppingResponse(b"x", url, status=200, headers={"Content-Length": "3"}, drop_after=None)
+        return _RangeServer()(url, timeout, headers)
+
+    result = download_model(resume_model, tmp_path, opener=opener)
+
+    assert result.status == "installed", result.reason
+    assert requests == ["bytes=24-", None]
+    assert _installed(tmp_path).read_bytes() == _RESUME_PAYLOAD

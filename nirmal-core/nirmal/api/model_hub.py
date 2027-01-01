@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import stat
 import struct
 import threading
@@ -41,27 +42,14 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from nirmal.model_paths import default_models_root
+
 logger = logging.getLogger(__name__)
 
 CORE_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _resolve_default_models_root() -> Path:
-    configured = os.environ.get("NIRMAL_MODELS_ROOT", "").strip()
-    if configured:
-        return Path(configured)
-    # Dev source checkouts use <repo>/nirmal-core/models; installed wheels under
-    # site-packages or Program Files use persistent %LOCALAPPDATA%\Nirmal\models
-    # so downloaded weights stay writable and survive in-app updates.
-    if (CORE_ROOT / "pyproject.toml").is_file() and "site-packages" not in CORE_ROOT.parts:
-        return CORE_ROOT / "models"
-    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app_data:
-        return Path(local_app_data) / "Nirmal" / "models"
-    return Path.home() / ".nirmal" / "models"
-
-
-DEFAULT_MODELS_ROOT = _resolve_default_models_root()
+DEFAULT_MODELS_ROOT = default_models_root()
 MANIFEST_NAME = "model-hub.json"
 DOCUMENTED_KUKKIRI_MODELS_ROOT = Path("F:/kukkiri/models")
 RESTORATION_MODEL_ID = "kiyo-ltx-v1.2"
@@ -84,6 +72,7 @@ _SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 _TRANSFER_CHUNK = 1024 * 1024
 _MAX_LORA_BYTES = 32 * 1024**3
 _MAX_SAFETENSORS_HEADER = 100 * 1024 * 1024
+_ABANDONED_STAGING_SECONDS = 15 * 60
 _REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _PINNED_CATALOG_IDS = frozenset({"rfdetr-seg-medium", KIYO_V4_MODEL_ID, "flashvsr-plus", "seedvr2-3b"})
 _CATALOG_PIN_CACHE: dict[tuple[Any, ...], bool] = {}
@@ -253,6 +242,46 @@ def _cached_registry_pin_matches(path: Path, artifact: Any) -> bool:
     return matched
 
 
+def _remove_abandoned_staging(root: Path) -> None:
+    """Delete staging folders left by a core that was killed mid-download."""
+    from nirmal.models.downloader import STAGING_PREFIX
+
+    # Exactly the names the downloader creates; ".remove" is an interrupted cleanup.
+    ours = re.compile(re.escape(STAGING_PREFIX) + r"[0-9a-f]{16}(\.remove)?")
+    cutoff = time.time() - _ABANDONED_STAGING_SECONDS
+    with contextlib.suppress(OSError):
+        for folder in root.glob(f"{STAGING_PREFIX}*"):
+            with contextlib.suppress(OSError):
+                if not ours.fullmatch(folder.name) or not folder.is_dir() or _has_reparse_component(folder):
+                    continue
+                entries = list(folder.iterdir())
+                if not all(
+                    re.fullmatch(r"\d{3}-.+\.part", entry.name) and entry.is_file() and not _has_reparse_component(entry)
+                    for entry in entries
+                ):
+                    continue
+                if max(entry.stat().st_mtime for entry in (folder, *entries)) >= cutoff:
+                    continue
+                # Windows refuses to rename a folder while a writer holds a file in it.
+                doomed = folder if folder.name.endswith(".remove") else folder.with_name(f"{folder.name}.remove")
+                if doomed != folder:
+                    os.rename(folder, doomed)
+                shutil.rmtree(doomed, ignore_errors=True)
+
+
+def _file_key(path: Path) -> str:
+    return os.path.normcase(str(path.resolve(strict=False)))
+
+
+def _file_stamp(path: Path) -> list[int] | None:
+    """What must stay unchanged for an earlier hash to still describe ``path``."""
+    try:
+        metadata = path.stat()
+    except OSError:
+        return None
+    return [metadata.st_size, metadata.st_mtime_ns, metadata.st_ino]
+
+
 # ---------------------------------------------------------------------------
 # Durable local manifest (adopted roots, interpreter, registered LoRAs)
 # ---------------------------------------------------------------------------
@@ -274,6 +303,8 @@ class LocalModelManifest:
             "ltx_worker_python": None,
             "loras": [],
             "non_commercial_accepted": False,
+            "verified_files": {},
+            "pending_downloads": [],
         }
         self._load()
 
@@ -296,13 +327,29 @@ class LocalModelManifest:
         raw_loras = raw.get("loras")
         loras = [item for item in raw_loras if isinstance(item, dict)] if isinstance(raw_loras, list) else []
         python = raw.get("ltx_worker_python")
+        verified_files = raw.get("verified_files")
+        pending = raw.get("pending_downloads")
         self._data = {
             "version": 1,
             "adopted_roots": roots,
             "ltx_worker_python": python if isinstance(python, str) else None,
             "loras": loras,
             "non_commercial_accepted": raw.get("non_commercial_accepted") is True,
+            "verified_files": dict(verified_files) if isinstance(verified_files, dict) else {},
+            "pending_downloads": [item for item in pending if isinstance(item, str)] if isinstance(pending, list) else [],
         }
+
+    def pending_downloads(self) -> list[str]:
+        with self._lock:
+            return list(self._data["pending_downloads"])
+
+    def set_pending_download(self, model_id: str, pending: bool) -> None:
+        with self._lock:
+            others = [item for item in self._data["pending_downloads"] if item != model_id]
+            updated = [*others, model_id] if pending else others
+            if updated != self._data["pending_downloads"]:
+                self._data["pending_downloads"] = updated
+                self._save()
 
     def _save(self) -> None:
         if self._path is None:
@@ -338,6 +385,31 @@ class LocalModelManifest:
             self._data["non_commercial_accepted"] = accepted
             self._save()
             return accepted
+
+    def record_verified(self, files: Sequence[tuple[Path, str, list[int] | None]]) -> None:
+        """Remember SHA-256 results so multi-GB files are not rehashed per catalog read.
+
+        Each stamp is taken before the file was hashed, so a file swapped meanwhile is not recorded.
+        """
+        with self._lock:
+            for path, sha256, stamp in files:
+                if stamp is not None and stamp == _file_stamp(path):
+                    self._data["verified_files"][_file_key(path)] = [*stamp, sha256.lower()]
+            self._save()
+
+    def forget_verified(self, path: Path) -> None:
+        with self._lock:
+            if self._data["verified_files"].pop(_file_key(path), None) is not None:
+                self._save()
+
+    def is_verified(self, path: Path, sha256: str | None) -> bool:
+        """True while ``path`` is unchanged since its bytes matched ``sha256``."""
+        stamp = _file_stamp(path)
+        if stamp is None or not sha256:
+            return False
+        with self._lock:
+            entry = self._data["verified_files"].get(_file_key(path))
+        return entry == [*stamp, str(sha256).lower()]
 
     def adopt(self, root: Path, interpreter: Path | None) -> None:
         with self._lock:
@@ -785,6 +857,7 @@ class _DownloadRecord:
     finished_at: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
+    cancelled_by_user: bool = False
 
     def snapshot(self) -> dict[str, Any]:
         percent = None
@@ -1009,8 +1082,24 @@ class ModelDownloadManager:
             self._records[model_id] = record
             thread = threading.Thread(target=self._execute, args=(record, target), name=f"nirmal-model-download-{model_id}", daemon=True)
             record.thread = thread
-        thread.start()
+            # Under the lock so cancel/close never see an unstarted thread.
+            self._remember(model_id, True)
+            thread.start()
         return {"model_id": model_id, "download_state": record.snapshot()}
+
+    def resume_pending(self) -> None:
+        """Restart downloads the user began that the last app shutdown interrupted."""
+        for model_id in self._runtime.manifest.pending_downloads():
+            try:
+                self.start(model_id)
+            except ModelHubError:
+                self._remember(model_id, False)
+
+    def _remember(self, model_id: str, pending: bool) -> None:
+        try:
+            self._runtime.manifest.set_pending_download(model_id, pending)
+        except OSError:
+            logger.warning("Could not save the pending state of download %s.", model_id)
 
     def cancel(self, model_id: str) -> dict[str, Any]:
         with self._lock:
@@ -1018,6 +1107,8 @@ class ModelDownloadManager:
             if record is None:
                 raise ModelHubError(404, "not_found", "No download exists for this model.", details={"model_id": model_id})
             record.cancel_event.set()
+            record.cancelled_by_user = True
+            self._remember(model_id, False)
             thread = record.thread
         if thread is not None:
             thread.join(timeout=5.0)
@@ -1028,6 +1119,7 @@ class ModelDownloadManager:
             self._closed = True
             records = list(self._records.values())
         for record in records:
+            record.cancel_event.keep_partial = True  # shutdown, not a user cancel: resume later
             record.cancel_event.set()
         for record in records:
             if record.thread is not None:
@@ -1087,6 +1179,10 @@ class ModelDownloadManager:
         finally:
             with self._lock:
                 record.finished_at = _now()
+                interrupted = self._closed and record.state != "completed" and not record.cancelled_by_user
+                # A retry may already own the marker; leave it alone then.
+                if not interrupted and self._records.get(record.model_id) is record:
+                    self._remember(record.model_id, False)
             self._runtime.invalidate()
 
     def _progress(self, record: _DownloadRecord, done: int, total: int | None, *, verifying: bool = False) -> None:
@@ -1095,21 +1191,38 @@ class ModelDownloadManager:
         with self._lock:
             record.bytes_done = int(done)
             record.bytes_total = int(total) if total else record.bytes_total
-            if verifying:
-                record.state = "verifying"
+            record.state = "verifying" if verifying else "downloading"
+
+    def _whole_model_progress(self, model: Any, root: Path, record: _DownloadRecord) -> Callable[[Any], None]:
+        """Turn the downloader's per-file samples into one bar for the whole model."""
+        sizes = {artifact.name: artifact.expected_bytes for artifact in model.artifacts}
+        # Files already in place are skipped by the downloader and never reported.
+        done = {a.name: a.expected_bytes for a in model.artifacts if (root / a.relative_path).is_file()}
+
+        def progress(sample: Any) -> None:
+            name = getattr(sample, "artifact_name", None)
+            current, total = sample.bytes_done, sample.bytes_total
+            if name in sizes and all(sizes.values()):
+                done[name] = int(current)
+                current, total = sum(done.values()), sum(sizes.values())
+            self._progress(record, current, total, verifying=sample.stage != "downloading")
+
+        return progress
 
     def _run_subtitle(self, record: _DownloadRecord) -> tuple[str, str]:
         from nirmal.subtitles import engine
         from nirmal.subtitles.download import download_checkpoint
 
         root = self._runtime.subtitle_model_root() or engine.local_model_root
-        totals: dict[str, int] = {}
+        # Seed from the pins so the bar covers the whole checkpoint from the first file.
+        totals: dict[str, int] = dict(engine._CHECKPOINT_BY_ID[record.model_id].file_sizes)
+        finished: dict[str, int] = {}
 
         def progress(sample: Any) -> None:
             if sample.bytes_total:
                 totals[sample.filename] = int(sample.bytes_total)
-            done_files = sum(size for name, size in totals.items() if name != sample.filename)
-            self._progress(record, done_files + int(sample.bytes_done), sum(totals.values()) or None, verifying=sample.stage != "downloading")
+            finished[sample.filename] = int(sample.bytes_done)
+            self._progress(record, sum(finished.values()), sum(totals.values()) or None, verifying=sample.stage != "downloading")
 
         kwargs: dict[str, Any] = {"checkpoint": record.model_id, "progress": progress, "cancel_event": record.cancel_event}
         if self._opener is not None:
@@ -1204,18 +1317,15 @@ class ModelDownloadManager:
     def _run_registry(self, model: Any, record: _DownloadRecord) -> tuple[str, str]:
         from nirmal.models.downloader import download_model
 
-        def progress(sample: Any) -> None:
-            self._progress(
-                record,
-                sample.bytes_done,
-                sample.bytes_total,
-                verifying=sample.stage != "downloading",
-            )
-
+        if self._verify_existing_copy(model, record):
+            return "completed", "already_installed"
+        root = self._runtime.restoration_download_root()
+        _remove_abandoned_staging(root)
+        progress = self._whole_model_progress(model, root, record)
         token = self._hf_token_provider() if self._hf_token_provider is not None else None
         result = download_model(
             model.model_id,
-            self._runtime.restoration_download_root(),
+            root,
             hf_token=token,
             progress=progress,
             cancel_event=record.cancel_event,
@@ -1226,22 +1336,52 @@ class ModelDownloadManager:
             raise _DownloadCancelled()
         if status_text not in {"installed", "already_installed"}:
             raise _DownloadFailed(_safe_code(result.reason_code, "download_failed"), result.reason)
+        self._runtime.manifest.record_verified(
+            [
+                (root / artifact.relative_path, artifact.sha256, _file_stamp(root / artifact.relative_path))
+                for artifact in model.artifacts
+                if artifact.sha256
+            ]
+        )
         self._runtime.invalidate()
         return "completed", status_text
+
+    def _verify_existing_copy(self, model: Any, record: _DownloadRecord) -> bool:
+        """Hash a complete copy already on disk (e.g. an adopted tree) instead of downloading it."""
+        for root in self._runtime.restoration_roots():
+            paths = [(root / artifact.relative_path, artifact) for artifact in model.artifacts]
+            if not paths or not all(
+                path.is_file() and path.stat().st_size == artifact.expected_bytes for path, artifact in paths
+            ):
+                continue
+            total = sum(artifact.expected_bytes for _, artifact in paths)
+            done = 0
+            stamps = [_file_stamp(path) for path, _ in paths]
+            for path, artifact in paths:
+                digest = hashlib.sha256()
+                with path.open("rb") as stream:
+                    for block in iter(lambda: stream.read(_TRANSFER_CHUNK), b""):
+                        digest.update(block)
+                        done += len(block)
+                        self._progress(record, done, total, verifying=True)
+                if digest.hexdigest() != str(artifact.sha256).lower():
+                    self._runtime.manifest.forget_verified(path)
+                    break
+            else:
+                self._runtime.manifest.record_verified(
+                    [(path, artifact.sha256, stamp) for (path, artifact), stamp in zip(paths, stamps, strict=True)]
+                )
+                self._runtime.invalidate()
+                return True
+        return False
 
     def _run_specialist(self, specialist: Any, record: _DownloadRecord) -> tuple[str, str]:
         from nirmal.models.downloader import download_model
 
-        def progress(sample: Any) -> None:
-            self._progress(
-                record,
-                sample.bytes_done,
-                sample.bytes_total,
-                verifying=sample.stage != "downloading",
-            )
-
         download_root = self._runtime.restoration_download_root()
         target_root = download_root.parent if download_root.name.casefold() == "restoration" else download_root
+        _remove_abandoned_staging(target_root)
+        progress = self._whole_model_progress(specialist, target_root, record)
         token = self._hf_token_provider() if self._hf_token_provider is not None else None
         result = download_model(
             specialist.model_id,
@@ -1327,7 +1467,11 @@ class ModelHub:
     ) -> ModelHub:
         manifest = LocalModelManifest(directory / MANIFEST_NAME if directory is not None else None)
         runtime = LocalRuntime(manifest, environ=environ, models_root=models_root)
-        return cls(runtime, ModelDownloadManager(runtime, opener=opener, hf_token_provider=hf_token_provider))
+        for root in (runtime.models_root, runtime.restoration_download_root()):
+            _remove_abandoned_staging(root)
+        downloads = ModelDownloadManager(runtime, opener=opener, hf_token_provider=hf_token_provider)
+        downloads.resume_pending()
+        return cls(runtime, downloads)
 
     @property
     def manifest(self) -> LocalModelManifest:
@@ -1462,6 +1606,7 @@ class ModelHub:
                     continue
                 item: dict[str, Any] = {"relative_path": relative, "size_bytes": metadata.st_size, "sha256": None, "verification_state": "unpinned_size", "reasons": ["no_pinned_size"], "pinned": []}
                 if metadata.st_size in pinned_sizes:
+                    stamps[relative] = _file_stamp(path)
                     try:
                         digest = _sha256_file(path, cancel_event)
                     except (OSError, InterruptedError):
@@ -1478,8 +1623,12 @@ class ModelHub:
                     })
                 inventory.append(item)
 
+        stamps: dict[str, list[int] | None] = {}
         visit(root, 1)
         matched = [item for item in inventory if item["verification_state"] == "hash_matched_registry_pin"]
+        self.manifest.record_verified(
+            [(root / item["relative_path"], item["sha256"], stamps.get(item["relative_path"])) for item in matched]
+        )
         interpreter = None
         for candidate in (root.parent / "python.exe", root.parent / "python", root.parent / ".venv" / "Scripts" / "python.exe"):
             if candidate.is_file():
@@ -1610,7 +1759,8 @@ class ModelHub:
         from .registry import DETECTOR_IDS, REGISTRY
 
         roots = self.runtime.display_roots()
-        restoration = self.runtime.restoration_status()
+        # Ask about LTX itself: the no-argument status is true when any restorer can run.
+        restoration = self.runtime.restoration_status({"model_id": RESTORATION_MODEL_ID})
         restoration_roots = self.runtime.restoration_roots()
         executable_roots = {os.path.normcase(str(root)) for root in restoration_roots}
         result: list[dict[str, Any]] = []
@@ -1618,19 +1768,24 @@ class ModelHub:
             category = "detector" if model.model_id in DETECTOR_IDS else "restoration"
             artifacts = _catalog_artifacts(model)
             model_roots = restoration_roots if model.model_id in _PINNED_CATALOG_IDS else roots
-            found_root: Path | None = None
-            size = 0
-            if artifacts:
-                for root in model_roots:
-                    paths = [root / artifact.relative_path for artifact in artifacts]
-                    if all(path.is_file() for path in paths):
-                        found_root = root
-                        size = sum(path.stat().st_size for path in paths)
-                        break
-            sizes_match = found_root is not None and all(
-                artifact.expected_bytes is None or (found_root / artifact.relative_path).stat().st_size == artifact.expected_bytes
-                for artifact in artifacts
+            complete = [
+                root for root in model_roots
+                if artifacts and all((root / artifact.relative_path).is_file() for artifact in artifacts)
+            ]
+            full_size = [
+                root for root in complete
+                if all(
+                    artifact.expected_bytes is None or (root / artifact.relative_path).stat().st_size == artifact.expected_bytes
+                    for artifact in artifacts
+                )
+            ]
+            # A verified copy beats a damaged one that merely comes first.
+            found_root: Path | None = next(
+                (r for r in full_size if all(self.manifest.is_verified(r / a.relative_path, a.sha256) for a in artifacts)),
+                next(iter(full_size or complete), None),
             )
+            sizes_match = found_root in full_size
+            size = 0 if found_root is None else sum((found_root / a.relative_path).stat().st_size for a in artifacts)
             verified_paths = {
                 str(record.get("artifact_path", "")).replace("\\", "/").casefold()
                 for record in stored_artifacts
@@ -1641,15 +1796,24 @@ class ModelHub:
                     _cached_registry_pin_matches(found_root / artifact.relative_path, artifact) for artifact in artifacts
                 )
             else:
-                verified = bool(model.artifacts) and model.license_status == "verified" and all(
-                    any(path.endswith("/" + artifact.relative_path.casefold()) for path in verified_paths) for artifact in model.artifacts
+                verified = bool(model.artifacts) and model.license_status == "verified" and (
+                    all(
+                        any(path.endswith("/" + artifact.relative_path.casefold()) for path in verified_paths) for artifact in model.artifacts
+                    )
+                    or (found_root is not None and all(
+                        self.manifest.is_verified(found_root / artifact.relative_path, artifact.sha256)
+                        # Adoption inventories weight files only; small sidecars are cheap to hash here.
+                        or ((artifact.expected_bytes or 0) < _TRANSFER_CHUNK
+                            and _cached_registry_pin_matches(found_root / artifact.relative_path, artifact))
+                        for artifact in artifacts
+                    ))
                 )
             if category == "detector":
                 detector_reason = None if verified else ("detector_missing" if found_root is None else "detector_unverified")
                 ready = verified and detector_reason is None and found_root is not None and os.path.normcase(str(found_root)) in executable_roots
                 reason = detector_reason or (None if ready else "root_not_adopted")
             elif model.model_id == RESTORATION_MODEL_ID:
-                ready = restoration.ready
+                ready = restoration.ready and sizes_match
                 reason = restoration.reason_code
             elif model.model_id == KIYO_V4_MODEL_ID:
                 v4_status = self.runtime.restoration_status({"model_id": KIYO_V4_MODEL_ID})
@@ -1666,14 +1830,19 @@ class ModelHub:
                 reason = "diffusion_runtime_not_installed"
             else:
                 ready = False
-                reason = "no_pinned_artifacts" if not model.artifacts else "no_v2_runtime_binding"
+                reason = "no_v2_runtime_binding" if any(a.sha256 for a in model.artifacts) else "no_pinned_artifacts"
             if found_root is None and reason is None:
                 reason = "not_installed"
             if found_root is not None and not sizes_match:
                 reason = "size_mismatch"
             if found_root is not None and sizes_match and model.model_id in _PINNED_CATALOG_IDS and not verified:
                 reason = "artifact_hash_mismatch"
-            if found_root is not None and os.path.normcase(str(found_root)) not in executable_roots and reason in {None, "worker_disabled", "weights_root_unconfigured"}:
+            # A complete LTX tree outside the executable roots needs adopting, whatever
+            # the roots that are searched had to say.
+            adoptable = reason in {None, "worker_disabled", "weights_root_unconfigured"} or (
+                model.model_id == RESTORATION_MODEL_ID and sizes_match and not ready
+            )
+            if found_root is not None and os.path.normcase(str(found_root)) not in executable_roots and adoptable:
                 reason = "discovered_in_unadopted_root"
             target = self.downloads.target(model.model_id)
             result.append({
@@ -1741,7 +1910,12 @@ class ModelHub:
                 "size_bytes": local.stat().st_size if local is not None else None,
                 "download_supported": bool(target and target.supported),
                 "download_state": self.downloads.state(spec.model_id),
-                "reason": None if status.available else status.reason_code,
+                "reason": None if status.available else (
+                    # The pinned diffusion weights are fine; this build has nothing to run them with.
+                    "diffusion_runtime_not_installed"
+                    if family == "generative" and verified and status.reason_code in {"format_failed", "invalid_weights"}
+                    else status.reason_code
+                ),
                 "status_label": "Verified (Runtime Needed)" if (verified and not status.available) else None,
             })
         return result

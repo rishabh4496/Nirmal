@@ -10,7 +10,7 @@ use uuid::Uuid;
 use zip::ZipArchive;
 
 const DEFAULT_MANIFEST_URL: &str =
-    "https://github.com/rishabh4496/Nirmal/releases/latest/download/update-manifest.json";
+    "https://github.com/rishabh4496/Nirmal-releases/releases/latest/download/update-manifest.json";
 const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -682,7 +682,11 @@ fn apply_portable(
             &backed_up,
             &created_dirs,
         );
-        let _ = fs::remove_dir(&backup_dir);
+        // After a clean rollback every original is back, so nothing of value is left here.
+        // After a failed one the backup holds the originals and must stay.
+        if rollback_error.is_none() {
+            remove_backup_dir(&backup_dir);
+        }
         return match rollback_error {
             Some(rollback) => Err(UpdateError::new(
                 "apply_and_rollback_failed",
@@ -691,7 +695,7 @@ fn apply_portable(
             None => Err(UpdateError::new("apply_failed_rolled_back", error.message)),
         };
     }
-    let _ = fs::remove_dir_all(&backup_dir);
+    remove_backup_dir(&backup_dir);
     Ok(ApplyUpdateResult {
         applied: true,
         previous_version: ctx.current_version.clone(),
@@ -699,6 +703,16 @@ fn apply_portable(
         requires_restart: true,
         launched_installer: false,
     })
+}
+
+/// Windows scanners can briefly keep a temporary file next to a just-moved executable.
+fn remove_backup_dir(backup_dir: &Path) {
+    for _ in 0..20 {
+        if fs::remove_dir_all(backup_dir).is_ok() || !backup_dir.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 fn rollback_install(

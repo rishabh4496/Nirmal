@@ -4,7 +4,12 @@ Downloads artifacts pinned in :mod:`nirmal.api.registry` into a local Nirmal
 model root with full SHA-256 verification, optional ``HF_TOKEN`` bearer
 authentication (sent strictly to gated Hugging Face repositories on the origin
 host and stripped on cross-host redirects), progress callbacks, cancellation,
-and atomic staging.
+and all-or-nothing installation.
+
+Bytes stream into ``<model_root>/.nirmal-partial/``. A partial survives a killed
+process or a dropped connection and the next attempt resumes it with an HTTP
+Range request; cancellation and integrity failures remove it (see
+``PartialDownload.close`` for the shutdown exception).
 
 Import-time behavior: imports only the Python standard library and registry
 metadata; ``urllib`` is imported lazily when a download opens a connection.
@@ -12,12 +17,11 @@ metadata; ``urllib`` is imported lazily when a download opens a connection.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import os
 import re
-import secrets
-import shutil
 import stat
 import threading
 import time
@@ -50,7 +54,10 @@ __all__ = [
     "resolve_artifact_url",
 ]
 
+# No longer created; the Model Hub still removes folders left by older versions.
 STAGING_PREFIX = ".nirmal-model-download-"
+PARTIAL_DIRNAME = ".nirmal-partial"
+_RETRY_DELAYS_SECONDS = (1.0, 2.0, 4.0)
 _TRANSFER_CHUNK_BYTES = 1024 * 1024
 _TIMEOUT_SECONDS = 60.0
 _RENAME_MAX_ATTEMPTS = 5
@@ -60,6 +67,7 @@ _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9.
 _REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CONTENT_RANGE_RE = re.compile(r"bytes (\d+)-(\d+)/(\d+|\*)")
 _URL_QUERY_RE = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>)]*")
 
 Stage = Literal["downloading", "verifying", "installing"]
@@ -244,6 +252,8 @@ def _https_only_opener() -> Any:
                 raise
             except urllib.error.HTTPError as exc:
                 _close_quietly(fp)
+                if exc.code not in {301, 302, 303, 307, 308}:
+                    raise  # the redirect target's own answer (416, 503, ...) drives resume and retry
                 location = headers.get("location") or headers.get("uri") if headers else None
                 target = _describe(str(location)) if location else _describe(getattr(req, "full_url", ""))
                 raise ModelDownloadTransportError(
@@ -268,14 +278,8 @@ def _open_https(url: str, timeout: float, headers: dict[str, str]) -> Any:
 
 
 def _open_response(opener: Opener, url: str, headers: dict[str, str]) -> Any:
-    try:
-        _require_https(url, allow_redirects=False)
-        response = opener(url, _TIMEOUT_SECONDS, headers)
-    except (OSError, ValueError) as exc:
-        raise _Failure(
-            "download_failed",
-            f"Could not open pinned model URL: {_redact_query_strings(str(exc))}",
-        ) from exc
+    _require_https(url, allow_redirects=False)
+    response = opener(url, _TIMEOUT_SECONDS, headers)
     try:
         _require_https(response.geturl(), allow_redirects=True)
     except ModelDownloadTransportError as exc:
@@ -375,6 +379,256 @@ def _rename_into_place(src: Path, dst: Path) -> None:
             ) from exc
 
 
+class _Retry(Exception):
+    """A transient transport error; resume from the bytes already on disk."""
+
+
+class _Unusable(Exception):
+    """The partial's bytes are wrong. Discard them; ``retry`` fetches from zero, once."""
+
+    def __init__(self, failure: _Failure, *, retry: bool) -> None:
+        super().__init__(failure.reason)
+        self.failure = failure
+        self.retry = retry
+
+
+def _is_transient(exc: BaseException) -> bool:
+    import http.client
+    import ssl
+    import urllib.error
+
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 429) or exc.code >= 500
+    if isinstance(exc, urllib.error.URLError):
+        return not isinstance(exc.reason, ssl.SSLCertVerificationError)
+    return isinstance(exc, (ConnectionError, TimeoutError, http.client.HTTPException))
+
+
+def _try_lock(descriptor: int) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+class PartialDownload:
+    """One artifact's resumable ``.part`` file, owned by a single download at a time.
+
+    The name is derived from the pinned SHA-256 and destination, so a later
+    process finds it and a changed pin never resumes stale bytes. The OS lock is
+    released when its holder exits, however it exits.
+    """
+
+    def __init__(self, root: Path, relative_path: str, expected_bytes: int, expected_sha: str) -> None:
+        key = f"{expected_sha[:24]}-{hashlib.sha256(relative_path.encode()).hexdigest()[:8]}"
+        self.path = root / PARTIAL_DIRNAME / f"{key}.part"
+        self._lock_path = self.path.with_suffix(".lock")
+        self._expected_bytes = expected_bytes
+        self._expected_sha = expected_sha
+        self._descriptor: int | None = None
+
+    def lock(self) -> None:
+        # Retried because a finishing download may be removing the folder or lock file.
+        for _ in range(20):
+            try:
+                self.path.parent.mkdir(exist_ok=True)
+                descriptor = os.open(self._lock_path, os.O_RDWR | os.O_CREAT)
+            except (FileNotFoundError, PermissionError):
+                time.sleep(0.01)
+                continue
+            if not _try_lock(descriptor):
+                os.close(descriptor)
+                raise _Failure("download_in_progress", "Another download of this artifact is already running.")
+            self._descriptor = descriptor
+            return
+        raise _Failure("io_error", f"Could not create the partial-download lock in {self.path.parent}.")
+
+    def close(self, cancel_event: threading.Event | None = None) -> None:
+        """Release the lock, dropping empty leftovers and anything the caller cancelled.
+
+        A shutdown that wants to resume next launch sets ``cancel_event.keep_partial``.
+        """
+        if self._descriptor is None:
+            return
+        if cancel_event is not None and cancel_event.is_set() and not getattr(cancel_event, "keep_partial", False):
+            self.discard()
+        with contextlib.suppress(OSError):
+            if self.path.lstat().st_size == 0:
+                self.path.unlink()
+        os.close(self._descriptor)  # releases the lock
+        self._descriptor = None
+        # Windows refuses this unlink while another download holds the file; POSIX would not.
+        if os.name == "nt":
+            with contextlib.suppress(OSError):
+                self._lock_path.unlink()
+        with contextlib.suppress(OSError):
+            self.path.parent.rmdir()
+
+    def discard(self) -> None:
+        with contextlib.suppress(OSError):
+            self.path.unlink()
+
+    def _read_existing(self, chunk_bytes: int, cancel_event: threading.Event | None) -> tuple[int, Any]:
+        digest = hashlib.sha256()
+        try:
+            metadata = self.path.lstat()
+        except FileNotFoundError:
+            return 0, digest
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > self._expected_bytes:
+            self.discard()
+            return 0, digest
+        size = 0
+        with self.path.open("rb") as stream:
+            while chunk := stream.read(chunk_bytes):
+                _raise_if_cancelled(cancel_event)
+                digest.update(chunk)
+                size += len(chunk)
+        return size, digest
+
+    def fetch(
+        self,
+        open_response: Callable[[dict[str, str]], Any],
+        *,
+        name: str,
+        label: str,
+        chunk_bytes: int,
+        cancel_event: threading.Event | None,
+        emit: Callable[[Stage, int], None],
+    ) -> None:
+        """Leave a size- and SHA-256-verified file at ``self.path``, resuming what is there."""
+        retries = 0
+        restarted = False
+        while True:
+            _raise_if_cancelled(cancel_event)
+            offset, digest = self._read_existing(chunk_bytes, cancel_event)
+            if offset == self._expected_bytes:
+                if hmac.compare_digest(digest.hexdigest(), self._expected_sha):
+                    emit("verifying", offset)
+                    return
+                self.discard()
+                offset, digest = 0, hashlib.sha256()
+            try:
+                self._transfer(open_response, offset, digest, name, label, chunk_bytes, cancel_event, emit)
+                return
+            except _Unusable as unusable:
+                self.discard()  # the file is closed by now; Windows cannot delete an open one
+                if restarted or not unusable.retry:
+                    raise unusable.failure from unusable
+                restarted = True
+            except _Retry as exc:
+                if retries >= len(_RETRY_DELAYS_SECONDS):
+                    raise _Failure(
+                        "download_failed",
+                        f"{exc} The partial download was kept and the next attempt resumes it.",
+                    ) from exc
+                delay = _RETRY_DELAYS_SECONDS[retries]
+                retries += 1
+                if cancel_event is None:
+                    time.sleep(delay)
+                elif cancel_event.wait(delay):
+                    raise _Cancelled() from exc
+
+    def _transfer(
+        self,
+        open_response: Callable[[dict[str, str]], Any],
+        offset: int,
+        digest: Any,
+        name: str,
+        label: str,
+        chunk_bytes: int,
+        cancel_event: threading.Event | None,
+        emit: Callable[[Stage, int], None],
+    ) -> None:
+        """One HTTP request, appended to the partial."""
+        import http.client
+
+        expected = self._expected_bytes
+        try:
+            response = open_response({"Range": f"bytes={offset}-"} if offset else {})
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            _close_quietly(exc)
+            failure = _Failure(
+                "download_failed",
+                f"Could not open pinned {label} URL: {_redact_query_strings(str(exc))}",
+            )
+            if offset and getattr(exc, "code", None) == 416:
+                raise _Unusable(failure, retry=True) from exc
+            if _is_transient(exc):
+                raise _Retry(failure.reason) from exc
+            raise failure from exc
+        try:
+            had_partial = offset > 0
+            resumed = getattr(response, "status", None) == 206
+            if resumed:
+                content_range = str((getattr(response, "headers", None) or {}).get("Content-Range") or "")
+                match = _CONTENT_RANGE_RE.fullmatch(content_range.strip())
+                if (
+                    not offset
+                    or match is None
+                    or int(match[1]) != offset
+                    or int(match[2]) != expected - 1
+                    or match[3] not in (str(expected), "*")
+                ):
+                    failure = _Failure("download_failed", f"{name} returned an unexpected Content-Range.")
+                    if offset:
+                        raise _Unusable(failure, retry=True)
+                    raise failure
+            else:
+                # A full response, including from a server that ignored Range.
+                offset, digest = 0, hashlib.sha256()
+            declared = _content_length(response)
+            if declared is not None and declared != expected - offset:
+                failure = _Failure(
+                    "size_mismatch",
+                    f"{name} declared Content-Length {declared} != pinned {expected - offset}.",
+                )
+                if had_partial:
+                    raise _Unusable(failure, retry=True)
+                raise failure
+
+            received = offset
+            if offset:
+                emit("downloading", offset)
+            try:
+                with open(self.path, "ab" if offset else "wb") as output:
+                    while True:
+                        _raise_if_cancelled(cancel_event)
+                        try:
+                            chunk = response.read(chunk_bytes)
+                        except (OSError, http.client.HTTPException) as exc:
+                            raise _Retry(f"Transfer of {name} failed: {exc}.") from exc
+                        if not chunk:
+                            break
+                        if received + len(chunk) > expected:
+                            failure = _Failure("size_mismatch", f"{name} exceeded pinned byte count ({expected}).")
+                            raise _Unusable(failure, retry=offset > 0)
+                        output.write(chunk)
+                        output.flush()  # a killed process must not lose buffered bytes
+                        digest.update(chunk)
+                        received += len(chunk)
+                        emit("downloading", received)
+            except OSError as exc:
+                raise _Failure("io_error", f"Could not write partial {name}: {exc}") from exc
+
+            if received != expected:
+                # urllib reports a dropped connection as a short body, not an error.
+                raise _Retry(f"{name} ended after {received} bytes; expected {expected}.")
+            emit("verifying", received)
+            if not hmac.compare_digest(digest.hexdigest(), self._expected_sha):
+                failure = _Failure("artifact_hash_mismatch", f"SHA-256 mismatch for downloaded {name}; nothing was installed.")
+                raise _Unusable(failure, retry=offset > 0)
+        finally:
+            response.close()
+
+
 def _select_and_validate_artifacts(
     model: ModelSpec,
     artifact_names: Iterable[str] | None,
@@ -445,7 +699,7 @@ def download_model(
 ) -> ModelDownloadResult:
     """Download and verify pinned artifacts for ``model_id`` into ``model_root``."""
     resolved_root: Path | None = None
-    staging: Path | None = None
+    partials: list[PartialDownload] = []
     try:
         model = BY_ID.get(model_id) or SPECIALIST_BY_ID.get(model_id)
         if model is None:
@@ -491,77 +745,39 @@ def download_model(
                 bytes_written=0,
             )
 
-        candidate_staging = resolved_root / f"{STAGING_PREFIX}{secrets.token_hex(8)}"
-        candidate_staging.mkdir()
-        staging = candidate_staging
+        # Lock everything up front so a cancel also removes partials kept by earlier attempts.
+        for artifact, _url, expected_bytes, expected_sha, _dest in pending:
+            partial = PartialDownload(resolved_root, artifact.relative_path, expected_bytes, expected_sha)
+            partial.lock()
+            partials.append(partial)
 
         active_opener = opener or _open_https
         staged_pairs: list[tuple[Path, Path, str, int]] = []
         total_written = 0
         file_count = len(pending)
 
-        for idx, (artifact, url, expected_bytes, expected_sha, dest) in enumerate(pending, start=1):
-            _raise_if_cancelled(cancel_event)
-            headers: dict[str, str] = {}
+        for idx, ((artifact, url, expected_bytes, _sha, dest), partial) in enumerate(zip(pending, partials), start=1):
+            auth: dict[str, str] = {}
             if artifact.gated and effective_token:
-                headers["Authorization"] = f"Bearer {effective_token.strip()}"
-            response = _open_response(active_opener, url, headers)
-            try:
-                declared_total = _content_length(response)
-                if declared_total is not None and declared_total != expected_bytes:
-                    raise _Failure(
-                        "size_mismatch",
-                        f"{artifact.name} declared Content-Length {declared_total} != pinned {expected_bytes}.",
-                    )
-                staged_file = staging / f"{idx:03d}-{Path(artifact.relative_path).name}.part"
-                digest = hashlib.sha256()
-                received = 0
-                try:
-                    with open(staged_file, "xb") as output:
-                        while True:
-                            _raise_if_cancelled(cancel_event)
-                            try:
-                                chunk = response.read(_TRANSFER_CHUNK_BYTES)
-                            except OSError as exc:
-                                raise _Failure(
-                                    "download_failed",
-                                    f"Transfer of {artifact.name} failed: {exc}",
-                                ) from exc
-                            if not chunk:
-                                break
-                            next_received = received + len(chunk)
-                            if next_received > expected_bytes:
-                                raise _Failure(
-                                    "size_mismatch",
-                                    f"{artifact.name} exceeded pinned byte count ({expected_bytes}).",
-                                )
-                            output.write(chunk)
-                            digest.update(chunk)
-                            received = next_received
-                            _emit(progress, "downloading", model_id, artifact.name, idx, file_count, received, expected_bytes)
-                except OSError as exc:
-                    raise _Failure("io_error", f"Could not write staged {artifact.name}: {exc}") from exc
-
-                if received != expected_bytes:
-                    raise _Failure(
-                        "size_mismatch",
-                        f"{artifact.name} ended after {received} bytes; expected {expected_bytes}.",
-                    )
-                _emit(progress, "verifying", model_id, artifact.name, idx, file_count, received, expected_bytes)
-                if not hmac.compare_digest(digest.hexdigest(), expected_sha):
-                    raise _Failure(
-                        "artifact_hash_mismatch",
-                        f"SHA-256 mismatch for downloaded {artifact.name}; nothing was installed.",
-                    )
-                staged_pairs.append((staged_file, dest, artifact.name, received))
-                total_written += received
-            finally:
-                response.close()
+                auth["Authorization"] = f"Bearer {effective_token.strip()}"
+            partial.fetch(
+                lambda extra, url=url, auth=auth: _open_response(active_opener, url, {**auth, **extra}),
+                name=artifact.name,
+                label="model",
+                chunk_bytes=_TRANSFER_CHUNK_BYTES,
+                cancel_event=cancel_event,
+                emit=lambda stage, done, name=artifact.name, idx=idx, total=expected_bytes: _emit(
+                    progress, stage, model_id, name, idx, file_count, done, total
+                ),
+            )
+            staged_pairs.append((partial.path, dest, artifact.name, expected_bytes))
+            total_written += expected_bytes
 
         _raise_if_cancelled(cancel_event)
         for idx, (staged_file, dest, artifact_name, size_bytes) in enumerate(staged_pairs, start=1):
             _emit(progress, "installing", model_id, artifact_name, idx, file_count, size_bytes, size_bytes)
             if os.path.lexists(dest):
+                partials[idx - 1].discard()
                 raise _Failure(
                     "destination_appeared",
                     f"{dest} appeared during the download; existing contents were left unchanged.",
@@ -569,8 +785,6 @@ def download_model(
             dest.parent.mkdir(parents=True, exist_ok=True)
             _rename_into_place(staged_file, dest)
 
-        shutil.rmtree(staging, ignore_errors=True)
-        staging = None
         return ModelDownloadResult(
             status="installed",
             reason_code="installed",
@@ -584,7 +798,7 @@ def download_model(
         return ModelDownloadResult(
             status="cancelled",
             reason_code="cancelled",
-            reason="Model download was cancelled; partial files were removed.",
+            reason="Model download was cancelled.",
             model_id=model_id,
             model_root=resolved_root,
         )
@@ -605,5 +819,6 @@ def download_model(
             model_root=resolved_root,
         )
     finally:
-        if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
+        # The event is also how a progress callback that cancels by raising is recognised.
+        for partial in partials:
+            partial.close(cancel_event)

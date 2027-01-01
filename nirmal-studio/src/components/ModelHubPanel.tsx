@@ -1,3 +1,4 @@
+import { licenseAccepted, pushLicenseChoice, storeLicenseChoice } from '../lib/licenseAcceptance'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FxSurface3D } from './FxSurface3D'
 
@@ -64,6 +65,8 @@ export interface HubModelEntry {
   download_percent: number
   download_bytes_done?: number | null
   download_bytes_total?: number | null
+  download_reason_code?: string | null
+  download_reason?: string | null
   download_id?: string | null
   description: string
   reason_code?: string | null
@@ -196,8 +199,8 @@ function extractDownloadSnapshot(
     percent,
     bytesDone: existing?.download_bytes_done ?? null,
     bytesTotal: existing?.download_bytes_total ?? null,
-    reasonCode: null,
-    reason: null,
+    reasonCode: state === 'failed' || state === 'cancelled' ? (existing?.download_reason_code ?? null) : null,
+    reason: state === 'failed' || state === 'cancelled' ? (existing?.download_reason ?? null) : null,
   }
 }
 
@@ -303,6 +306,8 @@ export function normalizeHubItem(
     download_percent: download.percent,
     download_bytes_done: download.bytesDone,
     download_bytes_total: download.bytesTotal,
+    download_reason_code: download.reasonCode,
+    download_reason: download.reason,
     download_id:
       incoming.download_id !== undefined ? incoming.download_id : (existing?.download_id ?? null),
     description:
@@ -312,11 +317,11 @@ export function normalizeHubItem(
     reason_code:
       incoming.reason_code !== undefined
         ? incoming.reason_code
-        : (download.reasonCode ?? existing?.reason_code ?? null),
+        : (existing?.reason_code ?? null),
     reason:
       incoming.reason !== undefined
         ? incoming.reason
-        : (download.reason ?? existing?.reason ?? null),
+        : (existing?.reason ?? null),
     experimental_badge: existing?.experimental_badge ?? null,
     ...(specialist ? { specialist: true } : {}),
   }
@@ -356,8 +361,162 @@ export function getModelStatusBadge(
   return { label: '○ Not Installed', tone: 'neutral' }
 }
 
+export function ltxLicenseAcceptanceBody(accepted: boolean): { non_commercial_accepted: boolean } {
+  return { non_commercial_accepted: accepted }
+}
+
+export function resolveServerLicenseAcceptance(
+  payload: { non_commercial_accepted?: unknown },
+  fallback: boolean,
+): boolean {
+  return typeof payload.non_commercial_accepted === 'boolean'
+    ? payload.non_commercial_accepted
+    : fallback
+}
+
+const ADOPT_NOTE = 'Weights found on this PC. Click Adopt Local Weights to use them without downloading again.'
+const FOLDER_CLEANUP_SUFFIX = "Move or remove that model's folder and download again."
+
+// Notes that matter even before a model is on disk.
+const ALWAYS_SHOWN_NOTES: Record<string, string> = {
+  diffusion_runtime_not_installed: 'This version of Nirmal cannot run this model yet, so downloading it will not enable it.',
+  no_v2_runtime_binding: 'This version of Nirmal cannot run this model yet.',
+  no_pinned_artifacts: 'No verified download source is published for this model yet.',
+}
+
+const REASON_CODE_NOTES: Record<string, string> = {
+  ...ALWAYS_SHOWN_NOTES,
+  // Model Hub / runtime / registry codes
+  root_not_adopted: 'Model weights were found in an external folder that has not been adopted yet. Click Import from Kukkiri to adopt them read-only.',
+  worker_disabled: 'Downloaded, but the LTX worker is not set up. Install it in Runtime Setup, or adopt a Kukkiri folder that includes python.exe.',
+  interpreter_unavailable: 'The LTX worker Python interpreter is unavailable. Check Runtime Setup or adopt a Kukkiri folder that includes python.exe.',
+  runtime_unavailable: 'The restoration worker runtime is unavailable. Check Runtime Setup.',
+  weights_root_unconfigured: 'No weights folder is configured yet. Download the model or import an existing weights folder.',
+  weights_unavailable: 'The required model weights are not available in the configured weights folder.',
+  detector_missing: 'The RF-DETR detector is missing. Download RF-DETR Seg Medium first.',
+  detector_runtime_missing: 'The RF-DETR detector runtime is not installed in this environment.',
+  detector_license_unverified: 'The RF-DETR detector license metadata could not be verified.',
+  detector_unverified: `The RF-DETR detector files failed verification. ${FOLDER_CLEANUP_SUFFIX}`,
+  model_unsupported: 'This model is not supported by the current restoration runtime.',
+  lora_stacking_unsupported: 'Only one LoRA adapter can be active at a time.',
+  lora_unsupported: 'This restoration model does not support LoRA adapters.',
+  restoration_engine_not_installed: 'The restoration engine package is not installed in this environment.',
+  restoration_engine_unavailable: 'The restoration engine could not be initialized. Check Runtime Setup or the Live Terminal.',
+  engine_not_installed: 'The required engine package is not installed in this environment.',
+  engine_status_failed: 'Could not check the engine status. Try refreshing the Model Hub.',
+  subtitle_engine_unavailable: 'The subtitle engine could not be initialized. Check Runtime Setup or the Live Terminal.',
+  specialist_weights_unverified: 'Specialist weights are missing or failed verification. Download or verify the files.',
+  specialist_adapter_unavailable: 'Weights are verified, but the multi-specialist restoration runtime is not available.',
+  registered_lora: 'Registered local LoRA adapter.',
+  discovered_not_registered: 'Local LoRA file found on disk, but it has not been registered with SHA-256 verification yet.',
+  file_missing_or_changed: 'The registered LoRA file is missing or its size changed.',
+  file_hash_mismatch: 'The registered LoRA file failed its SHA-256 check.',
+  not_installed: 'Not installed yet.',
+  // Download & verification codes
+  size_mismatch: `A file in the weights folder has the wrong size. ${FOLDER_CLEANUP_SUFFIX}`,
+  artifact_hash_mismatch: `A file in the weights folder failed its SHA-256 check. ${FOLDER_CLEANUP_SUFFIX}`,
+  hash_mismatch: `The downloaded file did not match the pinned SHA-256. ${FOLDER_CLEANUP_SUFFIX}`,
+  verification_failed: `The downloaded files did not pass verification. ${FOLDER_CLEANUP_SUFFIX}`,
+  existing_artifact_mismatch: `Existing files do not match the expected size or SHA-256. ${FOLDER_CLEANUP_SUFFIX}`,
+  destination_exists: `A different file already exists at the destination. ${FOLDER_CLEANUP_SUFFIX}`,
+  destination_appeared: `A file appeared at the destination during download and was left untouched. ${FOLDER_CLEANUP_SUFFIX}`,
+  download_failed: 'The download failed. Check your network connection and retry.',
+  download_in_progress: 'A download for this model is already running.',
+  download_unsupported: 'This model has no pinned HTTPS download source with a verified SHA-256.',
+  pin_incomplete: 'This model has an incomplete size or SHA-256 pin, so in-app download is disabled.',
+  insecure_url: 'Only HTTPS model download URLs are allowed.',
+  insecure_redirect: 'The download server redirected away from HTTPS, so the download was stopped.',
+  placement_failed: 'Could not move the verified files into place. Check folder permissions or file locks, then retry.',
+  io_error: 'A disk read or write error occurred. Check free disk space and folder permissions, then retry.',
+  cancelled: 'The download was cancelled.',
+  hf_token_required: 'This gated model requires a Hugging Face token (HF_TOKEN). Save a token above and retry.',
+  unverified_license: 'This model does not have verified license metadata, so in-app download is blocked.',
+  unverified_pin: 'This model is missing a verified download pin (repository, revision, size, or SHA-256).',
+  invalid_pin: 'This model has malformed pinned download metadata.',
+  unknown_artifact: 'One or more requested model artifacts are not in the registry.',
+  unknown_model: 'This model is not registered in Nirmal Core.',
+  model_root_unavailable: 'The local model folder could not be created or accessed. Check disk path and permissions.',
+  weights_root_unavailable: 'The configured weights folder could not be created or accessed. Check disk path and permissions.',
+  unsafe_format: 'Fast upscalers must use verified .safetensors files.',
+  // Upscale registry codes
+  missing: 'The model file is not present in the configured weights folder.',
+  unverified: 'Verified artifact metadata is incomplete for this model.',
+  format_failed: 'Only .safetensors artifacts are accepted by this upscaler loader.',
+  size_failed: `The model file size does not match the registry pin. ${FOLDER_CLEANUP_SUFFIX}`,
+  hash_failed: `The model file SHA-256 does not match the registry pin. ${FOLDER_CLEANUP_SUFFIX}`,
+  dependency_missing: 'Verified on disk, but the Spandrel/PyTorch runtime dependencies are not installed.',
+  invalid_weights: `The model file could not be loaded by Spandrel. ${FOLDER_CLEANUP_SUFFIX}`,
+  unknown: 'The engine status could not be determined.',
+  // Subtitle engine & download codes
+  model_missing: 'The subtitle checkpoint folder is missing.',
+  artifact_directory_unreadable: `Could not read this model's folder. Check permissions, or ${FOLDER_CLEANUP_SUFFIX.toLowerCase()}`,
+  unmanifested_artifact: `Unexpected extra files were found in this model's folder. ${FOLDER_CLEANUP_SUFFIX}`,
+  revision_marker_missing: `The revision marker (nirmal-revision.txt) is missing from this model's folder. ${FOLDER_CLEANUP_SUFFIX}`,
+  revision_marker_unreadable: `Could not read the revision marker in this model's folder. ${FOLDER_CLEANUP_SUFFIX}`,
+  revision_mismatch: `This model's folder contains a different checkpoint revision. ${FOLDER_CLEANUP_SUFFIX}`,
+  artifact_missing: `One or more required files are missing from this model's folder. ${FOLDER_CLEANUP_SUFFIX}`,
+  artifact_changed: `A file in this model's folder changed during verification. ${FOLDER_CLEANUP_SUFFIX}`,
+  artifact_unreadable: `Could not read a file in this model's folder. ${FOLDER_CLEANUP_SUFFIX}`,
+  unknown_checkpoint: 'This subtitle checkpoint is not in the supported catalog.',
+  unsupported_device: 'The selected subtitle inference device is not supported (use auto, cpu, or cuda).',
+  invalid_model_root: 'The configured subtitle model folder path is invalid.',
+  runtime_missing: 'faster-whisper is not installed. Install the subtitle runtime in Runtime Setup.',
+  runtime_version_mismatch: 'The installed faster-whisper version does not match the pinned version. Update via Runtime Setup.',
+  runtime_source_mismatch: 'faster-whisper must come from the pinned PyAV 19-compatible source revision. Reinstall via Runtime Setup.',
+  runtime_dependency_missing: 'A required subtitle runtime dependency (ctranslate2 or av) is missing.',
+  cuda_runtime_unavailable: 'CTranslate2 could not inspect CUDA devices for subtitle inference.',
+  cuda_unavailable: 'No CUDA device is visible to CTranslate2. Use CPU or Auto device, or check your CUDA runtime.',
+}
+
+export function formatReasonCodeNote(
+  code: string | null | undefined,
+  detail?: string | null,
+): string | null {
+  const normalizedCode = typeof code === 'string' && code.trim() ? code.trim() : null
+  const normalizedDetail = typeof detail === 'string' && detail.trim() ? detail.trim() : null
+  if (!normalizedCode) return normalizedDetail
+  const known = REASON_CODE_NOTES[normalizedCode]
+  if (known) {
+    if (normalizedDetail && normalizedDetail !== normalizedCode && !known.includes(normalizedDetail)) {
+      return `${known} (${normalizedDetail})`
+    }
+    return known
+  }
+  if (normalizedDetail && normalizedDetail !== normalizedCode) {
+    return `Status note (${normalizedCode}): ${normalizedDetail}`
+  }
+  return `Status note: ${normalizedCode}`
+}
+
+export function getDownloadFailureMessage(
+  model: Pick<HubModelEntry, 'download_reason_code' | 'download_reason'>,
+): string {
+  return (
+    formatReasonCodeNote(model.download_reason_code, model.download_reason)
+    ?? 'Check the Live Terminal for details and retry.'
+  )
+}
+
+function needsAdoption(model: Pick<HubModelEntry, 'reason' | 'reason_code'>): boolean {
+  return (model.reason ?? model.reason_code) === 'discovered_in_unadopted_root'
+}
+
+export function modelStatusNote(
+  model: Pick<HubModelEntry, 'installed' | 'ready' | 'reason' | 'reason_code'>,
+): string | null {
+  const code = model.reason ?? model.reason_code
+  if (model.ready || !code) return null
+  if (needsAdoption(model)) return ADOPT_NOTE
+  if (code in ALWAYS_SHOWN_NOTES) return ALWAYS_SHOWN_NOTES[code]!
+  // "Not Installed" and the download button already say everything else.
+  if (!model.installed) return null
+  return formatReasonCodeNote(code)
+}
+
 export function getModelDownloadButtonPresentation(
-  model: Pick<HubModelEntry, 'ready' | 'verified' | 'download_supported' | 'requires_hf_token' | 'download_state'>,
+  model: Pick<HubModelEntry, 'ready' | 'verified' | 'download_supported' | 'requires_hf_token' | 'download_state'> & {
+    installed?: boolean
+  },
   hfTokenSaved: boolean,
   isDownloading = false,
 ): { label: string; primary: boolean } {
@@ -367,16 +526,258 @@ export function getModelDownloadButtonPresentation(
       primary: !model.ready && !model.verified,
     }
   }
+  if (!model.download_supported) {
+    return {
+      label: model.ready || model.verified ? 'Re-Verify Unavailable' : 'Download Unavailable',
+      primary: false,
+    }
+  }
   if (model.ready || model.verified) {
     return { label: 'Re-Verify SHA-256', primary: false }
   }
-  if (!model.download_supported) {
-    return { label: 'Download Unavailable', primary: true }
+  if (model.installed) {
+    return { label: 'Verify Files', primary: true }
   }
   if (model.requires_hf_token && !hfTokenSaved) {
     return { label: 'Download & Verify (HF_TOKEN)', primary: true }
   }
   return { label: 'Download & Verify (SHA-256)', primary: true }
+}
+
+export function isModelDownloadButtonDisabled(
+  model: Pick<HubModelEntry, 'download_supported'>,
+  isDownloading = false,
+): boolean {
+  return isDownloading || !model.download_supported
+}
+
+export function getStartingDownloadPatch(
+  model: Pick<HubModelEntry, 'download_state'>,
+): Pick<
+  HubModelEntry,
+  | 'download_state'
+  | 'download_percent'
+  | 'download_bytes_done'
+  | 'download_bytes_total'
+  | 'download_reason_code'
+  | 'download_reason'
+> {
+  void model
+  return {
+    download_state: 'downloading',
+    download_percent: 0,
+    download_bytes_done: 0,
+    download_bytes_total: null,
+    download_reason_code: null,
+    download_reason: null,
+  }
+}
+
+export function isDownloadProgressIndeterminate(
+  model: Pick<HubModelEntry, 'download_bytes_total'>,
+): boolean {
+  return (
+    model.download_bytes_total === null
+    || model.download_bytes_total === undefined
+    || model.download_bytes_total <= 0
+  )
+}
+
+export function getAdoptButtonPresentation(
+  modelId: string,
+  adoptingTarget: string | null,
+): { label: string; disabled: boolean } {
+  return {
+    label: adoptingTarget === modelId ? 'Verifying…' : 'Adopt Local Weights',
+    disabled: adoptingTarget !== null,
+  }
+}
+
+export function getImportButtonPresentation(
+  adoptingTarget: string | null,
+): { label: string; disabled: boolean } {
+  return {
+    label: adoptingTarget === '__top__' ? 'Verifying…' : 'Import from Kukkiri',
+    disabled: adoptingTarget !== null,
+  }
+}
+
+export interface SimpleHttpResponse {
+  ok: boolean
+  status: number
+  json: () => Promise<unknown>
+}
+
+export type SimpleFetch = (
+  input: string,
+  init?: RequestInit,
+) => Promise<SimpleHttpResponse>
+
+function extractApiError(data: unknown, fallbackStatus?: number): { code: string | null; message: string } {
+  const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : null
+  const errObj = obj?.error && typeof obj.error === 'object' ? (obj.error as Record<string, unknown>) : null
+  const code =
+    typeof errObj?.code === 'string'
+      ? errObj.code
+      : typeof obj?.code === 'string'
+        ? obj.code
+        : null
+  const message =
+    typeof errObj?.message === 'string' && errObj.message.trim()
+      ? errObj.message
+      : typeof obj?.message === 'string' && obj.message.trim()
+        ? obj.message
+        : fallbackStatus !== undefined
+          ? `Request failed (HTTP ${fallbackStatus}).`
+          : 'Request failed.'
+  return { code, message }
+}
+
+export function shouldReconcileDownloadError(
+  status: number | null,
+  errorCode?: string | null,
+): boolean {
+  if (status === null) return true
+  if (status === 409 && (errorCode === 'download_in_progress' || !errorCode)) return true
+  return false
+}
+
+export async function reconcileDownloadState(
+  fetchFn: SimpleFetch,
+  baseUrl: string,
+  modelId: string,
+  headers: Record<string, string>,
+  existing?: HubModelEntry,
+): Promise<HubModelEntry | null> {
+  try {
+    const res = await fetchFn(
+      `${baseUrl}/api/v1/models/${encodeURIComponent(modelId)}/download`,
+      { headers },
+    )
+    if (!res.ok) return null
+    const data = (await res.json().catch(() => ({}))) as {
+      download?: BackendDownloadState
+      download_state?: string | BackendDownloadState
+    }
+    const incomingState = data.download ?? data.download_state
+    if (!incomingState) return null
+    return normalizeHubItem(
+      {
+        model_id: modelId,
+        download: typeof incomingState === 'object' ? incomingState : undefined,
+        download_state: incomingState,
+      },
+      existing,
+    )
+  } catch {
+    return null
+  }
+}
+
+export async function saveHfTokenRequest(
+  fetchFn: SimpleFetch,
+  baseUrl: string,
+  headers: Record<string, string>,
+  token: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const res = await fetchFn(`${baseUrl}/api/v1/credentials/huggingface`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ token }),
+    })
+    if (res.ok) return { ok: true }
+    const data = await res.json().catch(() => ({}))
+    return { ok: false, error: extractApiError(data, res.status).message }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+export async function registerCustomLoraRequest(
+  fetchFn: SimpleFetch,
+  baseUrl: string,
+  headers: Record<string, string>,
+  path: string,
+): Promise<{ ok: true; sha256: string | null } | { ok: false; error: string }> {
+  try {
+    const res = await fetchFn(`${baseUrl}/api/v1/models/lora/register`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ path }),
+    })
+    const data = (await res.json().catch(() => ({}))) as {
+      sha256?: string
+      lora?: { sha256?: string }
+    }
+    if (res.ok) {
+      return { ok: true, sha256: data.lora?.sha256 ?? data.sha256 ?? null }
+    }
+    return { ok: false, error: extractApiError(data, res.status).message }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+export async function cancelDownloadRequest(
+  fetchFn: SimpleFetch,
+  baseUrl: string,
+  modelId: string,
+  headers: Record<string, string>,
+): Promise<
+  | { ok: true; downloadState: BackendDownloadState | null }
+  | { ok: false; error: string }
+> {
+  try {
+    const res = await fetchFn(
+      `${baseUrl}/api/v1/models/${encodeURIComponent(modelId)}/download/cancel`,
+      {
+        method: 'POST',
+        headers,
+      },
+    )
+    const data = (await res.json().catch(() => ({}))) as {
+      download?: BackendDownloadState
+      download_state?: BackendDownloadState
+    }
+    if (res.ok) {
+      const snap = data.download ?? data.download_state ?? null
+      return { ok: true, downloadState: snap && typeof snap === 'object' ? snap : null }
+    }
+    return { ok: false, error: extractApiError(data, res.status).message }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+export function shouldApplyPollResult(currentSeq: number, capturedSeq: number): boolean {
+  return currentSeq === capturedSeq
+}
+
+export const MAX_POLL_ERRORS = 3
+
+export function evaluatePollFailure(
+  status: number | null,
+  consecutiveErrors: number,
+  maxErrors = MAX_POLL_ERRORS,
+): { stop: boolean; nextErrors: number; reason: string } {
+  if (status === 404) {
+    return {
+      stop: true,
+      nextErrors: consecutiveErrors + 1,
+      reason: 'Download status endpoint returned 404 (not found). Refreshed the Model Hub.',
+    }
+  }
+  const nextErrors = consecutiveErrors + 1
+  const stop = nextErrors >= maxErrors
+  const detail = status !== null ? `HTTP ${status}` : 'network error'
+  return {
+    stop,
+    nextErrors,
+    reason: stop
+      ? `Stopped polling download status after ${nextErrors} consecutive errors (${detail}). Refreshed the Model Hub.`
+      : `Temporary error polling download status (${detail}).`,
+  }
 }
 
 export function SpecialistReadinessBadges({ model }: { model: HubModelEntry }) {
@@ -834,7 +1235,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     verified: false,
     ready: false,
     requires_hf_token: false,
-    size_label: '~17.0 GB (1-Click or Optional Import)',
+    size_label: '15.4 GB (1-Click or Optional Import)',
     vram_badge: '12 GB FP8',
     sha256_badge: 'SHA-256 43e7d04b…bfb09',
     local_path: null,
@@ -854,7 +1255,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     verified: false,
     ready: false,
     requires_hf_token: false,
-    size_label: '141 MB + FP16 ONNX/TRT',
+    size_label: '197 MB (weights + FP16 ONNX)',
     vram_badge: '6 GB Safe',
     sha256_badge: 'SHA-256 43a37ca6…1327',
     local_path: null,
@@ -877,7 +1278,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     size_label: '63.8 MB',
     vram_badge: '6 GB Safe',
     sha256_badge: 'SHA-256 Pinned (Comfy-Org)',
-    local_path: 'nirmal-core/models/upscale/RealESRGAN_x4plus.safetensors',
+    local_path: null,
     download_supported: true,
     download_state: 'idle',
     download_percent: 0,
@@ -897,7 +1298,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     size_label: '4.3 MB',
     vram_badge: '6 GB Safe',
     sha256_badge: 'SHA-256 Pinned',
-    local_path: 'nirmal-core/models/upscale/4xNomosUni_span_multijpg.safetensors',
+    local_path: null,
     download_supported: true,
     download_state: 'idle',
     download_percent: 0,
@@ -917,7 +1318,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     size_label: '28.2 MB',
     vram_badge: '6 GB Safe',
     sha256_badge: 'SHA-256 Pinned',
-    local_path: 'nirmal-core/models/upscale/4x_webphoto_realplksr.safetensors',
+    local_path: null,
     download_supported: true,
     download_state: 'idle',
     download_percent: 0,
@@ -934,10 +1335,10 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     verified: false,
     ready: false,
     requires_hf_token: false,
-    size_label: '461 MB',
+    size_label: '464 MB',
     vram_badge: '6 GB Safe',
     sha256_badge: 'SHA-256 Pinned (Systran)',
-    local_path: 'nirmal-core/models/subtitles/faster-whisper-small',
+    local_path: null,
     download_supported: true,
     download_state: 'idle',
     download_percent: 0,
@@ -954,7 +1355,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     verified: false,
     ready: false,
     requires_hf_token: false,
-    size_label: '~15.7 GB',
+    size_label: 'Size not pinned',
     vram_badge: '12 GB FP8',
     sha256_badge: 'Unpinned (Download unavailable)',
     local_path: null,
@@ -974,7 +1375,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     verified: false,
     ready: false,
     requires_hf_token: false,
-    size_label: '~14.5 GB',
+    size_label: '12.6 GB',
     vram_badge: '12 GB FP8',
     sha256_badge: 'SHA-256 6bcc5ac5…604b',
     local_path: null,
@@ -995,7 +1396,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     verified: false,
     ready: false,
     requires_hf_token: false,
-    size_label: '~7.3 GB',
+    size_label: '5.3 GB',
     vram_badge: '12 GB+ · Experimental',
     sha256_badge: 'SHA-256 7862b921…ec8b',
     local_path: null,
@@ -1016,7 +1417,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     verified: false,
     ready: false,
     requires_hf_token: true,
-    size_label: 'Quantized FP8/INT8 IC-LoRAs',
+    size_label: 'Size not pinned (Gated IC-LoRAs)',
     vram_badge: '12 GB FP8',
     sha256_badge: 'Unpinned (Auth pin pending)',
     local_path: null,
@@ -1036,7 +1437,7 @@ export const BUILTIN_MODEL_CATALOG: HubModelEntry[] = [
     verified: false,
     ready: false,
     requires_hf_token: false,
-    size_label: '39 MB',
+    size_label: '431 MB',
     vram_badge: '6 GB Safe',
     sha256_badge: 'SHA-256 c7480977…f766',
     local_path: null,
@@ -1216,6 +1617,43 @@ html[data-nirmal-theme="high-contrast"] .m3-hub-scope {
 
 .m3-hub-scope .nle-progress-fill {
   background: var(--m3-primary);
+}
+
+@keyframes nle-indeterminate-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+.m3-hub-scope .nle-progress-fill-indeterminate {
+  width: 35%;
+  animation: nle-indeterminate-slide 1.2s ease-in-out infinite;
+}
+
+.m3-hub-scope .m3-model-card-error {
+  margin: 0 0 8px;
+  font-size: 0.75rem;
+  color: var(--m3-on-error-container);
+  background: var(--m3-error-container);
+  border: 1px solid var(--m3-danger);
+  padding: 4px 10px;
+  border-radius: var(--m3-radius-sm);
+}
+
+.m3-hub-scope .m3-model-card-info {
+  margin: 0 0 8px;
+  font-size: 0.75rem;
+  color: var(--m3-on-surface);
+  background: var(--m3-primary-container);
+  border: 1px solid var(--m3-primary);
+  padding: 4px 10px;
+  border-radius: var(--m3-radius-sm);
+}
+
+.m3-hub-scope .m3-inline-field-error {
+  margin: 6px 0 0;
+  font-size: 0.75rem;
+  color: var(--m3-on-error-container);
+  font-weight: 600;
 }
 
 .m3-hub-scope code {
@@ -1886,16 +2324,12 @@ export interface ModelHubPanelProps {
   initialModels?: HubModelEntry[]
   activeLoraPath?: string | null
   onActiveLoraChange?: (loraPath: string | null) => void
+  onLicenseAcceptedChange?: (accepted: boolean) => void
 }
 
-const LTX_LICENSE_ACCEPTANCE_STORAGE_KEY = 'nirmal.modelHub.licenseAcceptance.kiyo-ltx-v1.2'
-
-function readLocalLtxLicenseAcceptance(): boolean {
-  try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(LTX_LICENSE_ACCEPTANCE_STORAGE_KEY) === 'accepted'
-  } catch {
-    return false
-  }
+/** The job settings carry their own acceptance flag; keep it in step with the Model Hub. */
+export function withLicenseAcceptance<T extends { non_commercial_accepted?: boolean }>(settings: T, accepted: boolean): T {
+  return settings.non_commercial_accepted === accepted ? settings : { ...settings, non_commercial_accepted: accepted }
 }
 
 export function ModelHubPanel({
@@ -1907,7 +2341,11 @@ export function ModelHubPanel({
   initialModels,
   activeLoraPath,
   onActiveLoraChange,
+  onLicenseAcceptedChange,
 }: ModelHubPanelProps) {
+  // A ref keeps refreshHub stable even when the parent passes a new function each render.
+  const licenseAcceptedRef = useRef(onLicenseAcceptedChange)
+  licenseAcceptedRef.current = onLicenseAcceptedChange
   const [category, setCategory] = useState<ModelCategory>(initialCategory)
   const [searchQuery, setSearchQuery] = useState(initialSearch)
   const [models, setModels] = useState<HubModelEntry[]>(initialModels ?? BUILTIN_MODEL_CATALOG)
@@ -1919,24 +2357,51 @@ export function ModelHubPanel({
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [busyModelId, setBusyModelId] = useState<string | null>(null)
-  const [ltxNonCommercialAccepted, setLtxNonCommercialAccepted] = useState(readLocalLtxLicenseAcceptance)
+  const [ltxNonCommercialAccepted, setLtxNonCommercialAccepted] = useState(() => licenseAccepted())
   const [licenseAcceptanceBusy, setLicenseAcceptanceBusy] = useState(false)
+  const [licenseAcceptanceError, setLicenseAcceptanceError] = useState<string | null>(null)
+  const [adoptingTarget, setAdoptingTarget] = useState<string | null>(null)
+  const [cardMessages, setCardMessages] = useState<Record<string, { text: string; tone: 'error' | 'warning' | 'info' }>>({})
   const modelsRef = useRef<HubModelEntry[]>(models)
   modelsRef.current = models
   const abortControllersRef = useRef<Record<string, AbortController>>({})
+  const modelActionSeqRef = useRef<Record<string, number>>({})
+  const pollErrorCountsRef = useRef<Record<string, number>>({})
+  const pollStoppedRef = useRef<Set<string>>(new Set())
+  const setCardMessage = useCallback((modelId: string, text: string, tone: 'error' | 'warning' | 'info' = 'info') => {
+    setCardMessages((prev) => ({ ...prev, [modelId]: { text, tone } }))
+  }, [])
+  const clearCardMessage = useCallback((modelId: string) => {
+    setCardMessages((prev) => {
+      if (!(modelId in prev)) return prev
+      const next = { ...prev }
+      delete next[modelId]
+      return next
+    })
+  }, [])
+  const bumpActionSeq = useCallback((modelId: string): number => {
+    const next = (modelActionSeqRef.current[modelId] ?? 0) + 1
+    modelActionSeqRef.current[modelId] = next
+    return next
+  }, [])
   const [loraPathInput, setLoraPathInput] = useState('')
   const [selectedLoraPath, setSelectedLoraPath] = useState<string | null>(activeLoraPath ?? null)
   const selectedLoraPathRef = useRef<string | null>(selectedLoraPath)
   selectedLoraPathRef.current = selectedLoraPath
-  const [customLoras, setCustomLoras] = useState<CustomLoraItem[]>([
-    {
+  // The default row stands for the LoRA built into Kiyo LTX (empty path = send no override),
+  // so it works on any PC.
+  const [customLoras, setCustomLoras] = useState<CustomLoraItem[]>(() => {
+    const builtIn = {
       name: 'ltx-v1.2-lora.safetensors (Default 128-Rank)',
-      path: 'F:\\kukkiri\\models\\ltx-v1.2\\ltx-v1.2-lora.safetensors',
+      path: '',
       weight: 1.05,
-      enabled: activeLoraPath === 'F:\\kukkiri\\models\\ltx-v1.2\\ltx-v1.2-lora.safetensors',
-      sha256: '78a98c2f09f7069ada663d5105ec0a8a6b6896d002cf65026b3e723efa3c23b4',
-    },
-  ])
+      enabled: !activeLoraPath,
+      sha256: null,
+    }
+    return activeLoraPath
+      ? [builtIn, { name: activeLoraPath.split(/[\\/]/).pop() || activeLoraPath, path: activeLoraPath, weight: 1, enabled: true, sha256: null }]
+      : [builtIn]
+  })
 
   useEffect(() => {
     const controllers = abortControllersRef.current
@@ -1961,7 +2426,7 @@ export function ModelHubPanel({
   const selectActiveLora = useCallback((path: string | null) => {
     selectedLoraPathRef.current = path
     setSelectedLoraPath(path)
-    setCustomLoras((prev) => prev.map((item) => ({ ...item, enabled: path !== null && item.path === path })))
+    setCustomLoras((prev) => prev.map((item) => ({ ...item, enabled: item.path === (path ?? '') })))
     notifyActiveLoraChange(path, onActiveLoraChange)
   }, [onActiveLoraChange])
 
@@ -1970,7 +2435,7 @@ export function ModelHubPanel({
     selectedLoraPathRef.current = activeLoraPath
     setSelectedLoraPath(activeLoraPath)
     setCustomLoras((prev) => {
-      if (activeLoraPath === null) return prev.map((item) => ({ ...item, enabled: false }))
+      if (activeLoraPath === null) return prev.map((item) => ({ ...item, enabled: item.path === '' }))
       const existing = prev.some((item) => item.path === activeLoraPath)
       const synchronized = prev.map((item) => ({ ...item, enabled: item.path === activeLoraPath }))
       if (existing) return synchronized
@@ -1980,38 +2445,37 @@ export function ModelHubPanel({
   }, [activeLoraPath])
 
   const handleLtxLicenseAcceptanceChange = useCallback(async (accepted: boolean) => {
+    setLicenseAcceptanceError(null)
+    let confirmed = accepted
     if (coreConnected && coreBaseUrl && authHeaders) {
       setLicenseAcceptanceBusy(true)
       try {
         const response = await fetch(`${coreBaseUrl}/api/v1/models/license-acceptance`, {
           method: 'PUT',
           headers: authHeaders,
-          body: JSON.stringify({
-            model_id: 'kiyo-ltx-v1.2',
-            license_id: 'LTX-2.x-Community',
-            accepted,
-          }),
+          body: JSON.stringify(ltxLicenseAcceptanceBody(accepted)),
         })
+        const data = await response.json().catch(() => ({}))
         if (!response.ok) {
-          setStatusMessage(`Core did not record the Non-Commercial §2.2 acknowledgement (HTTP ${response.status}).`)
+          const msg = `Could not record Non-Commercial §2.2 acknowledgement: ${extractApiError(data, response.status).message}`
+          setLicenseAcceptanceError(msg)
+          setStatusMessage(msg)
           return
         }
-      } catch {
-        setStatusMessage('Core could not record the Non-Commercial §2.2 acknowledgement.')
+        confirmed = resolveServerLicenseAcceptance(data as { non_commercial_accepted?: unknown }, accepted)
+      } catch (err) {
+        const msg = `Could not record Non-Commercial §2.2 acknowledgement: ${err instanceof Error ? err.message : String(err)}`
+        setLicenseAcceptanceError(msg)
+        setStatusMessage(msg)
         return
       } finally {
         setLicenseAcceptanceBusy(false)
       }
     }
-    setLtxNonCommercialAccepted(accepted)
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(LTX_LICENSE_ACCEPTANCE_STORAGE_KEY, accepted ? 'accepted' : 'declined')
-      }
-    } catch {
-      // The checkbox remains useful for this session when local storage is unavailable.
-    }
-    setStatusMessage(accepted
+    setLtxNonCommercialAccepted(confirmed)
+    licenseAcceptedRef.current?.(confirmed)
+    storeLicenseChoice(confirmed)
+    setStatusMessage(confirmed
       ? (coreConnected && coreBaseUrl && authHeaders
           ? 'Non-Commercial §2.2 acknowledgement recorded with Nirmal Core and saved on this device.'
           : 'Non-Commercial §2.2 acknowledgement saved on this device; core synchronization is pending.')
@@ -2035,7 +2499,15 @@ export function ModelHubPanel({
           items?: RawHubModelItem[]
           models?: RawHubModelItem[]
           specialists?: RawHubModelItem[]
+          non_commercial_accepted?: boolean
         }
+        // Installation accepted the licenses; bring Core in line with this device's choice.
+        const accepted = licenseAccepted()
+        if (payload.non_commercial_accepted !== accepted) {
+          await pushLicenseChoice(coreBaseUrl, authHeaders)
+        }
+        setLtxNonCommercialAccepted(accepted)
+        if (accepted) licenseAcceptedRef.current?.(true)
         const incomingModels = [
           ...(Array.isArray(payload.items) ? payload.items : Array.isArray(payload.models) ? payload.models : []),
           ...(Array.isArray(payload.specialists)
@@ -2126,7 +2598,11 @@ export function ModelHubPanel({
   const activePollingIds = useMemo(
     () =>
       models
-        .filter((m) => m.download_state === 'downloading' || m.download_state === 'verifying')
+        .filter(
+          (m) =>
+            (m.download_state === 'downloading' || m.download_state === 'verifying')
+            && !pollStoppedRef.current.has(m.model_id),
+        )
         .map((m) => m.model_id),
     [models],
   )
@@ -2139,16 +2615,35 @@ export function ModelHubPanel({
     const pollOnce = async () => {
       let needsHubRefresh = false
       for (const modelId of activePollingIds) {
+        if (pollStoppedRef.current.has(modelId)) continue
+        const capturedSeq = modelActionSeqRef.current[modelId] ?? 0
         try {
           const res = await fetch(
             `${coreBaseUrl}/api/v1/models/${encodeURIComponent(modelId)}/download`,
             { headers: authHeaders },
           )
-          if (!res.ok || cancelled) continue
+          if (cancelled || !shouldApplyPollResult(modelActionSeqRef.current[modelId] ?? 0, capturedSeq)) {
+            continue
+          }
+          if (!res.ok) {
+            const evaluation = evaluatePollFailure(res.status, pollErrorCountsRef.current[modelId] ?? 0)
+            pollErrorCountsRef.current[modelId] = evaluation.nextErrors
+            if (evaluation.stop) {
+              pollStoppedRef.current.add(modelId)
+              needsHubRefresh = true
+              setCardMessage(modelId, evaluation.reason, 'error')
+              setStatusMessage(`${modelId}: ${evaluation.reason}`)
+            }
+            continue
+          }
+          pollErrorCountsRef.current[modelId] = 0
           const data = (await res.json().catch(() => ({}))) as {
             model_id?: string
             download?: BackendDownloadState
             download_state?: string | BackendDownloadState
+          }
+          if (cancelled || !shouldApplyPollResult(modelActionSeqRef.current[modelId] ?? 0, capturedSeq)) {
+            continue
           }
           const incomingState = data.download ?? data.download_state
           if (!incomingState) continue
@@ -2166,15 +2661,33 @@ export function ModelHubPanel({
           )
           if (updated.download_state !== 'downloading' && updated.download_state !== 'verifying') {
             needsHubRefresh = true
-            const terminalReason = updated.reason ?? updated.reason_code ?? null
-            setStatusMessage(
-              updated.download_state === 'completed'
-                ? `Completed download & SHA-256 verification for ${modelId}.`
-                : `Download for ${modelId} ended with status: ${updated.download_state}${terminalReason ? ` (${terminalReason})` : ''}.`,
-            )
+            pollStoppedRef.current.delete(modelId)
+            if (updated.download_state === 'completed') {
+              const msg = `Completed download & SHA-256 verification for ${modelId}.`
+              setCardMessage(modelId, msg, 'info')
+              setStatusMessage(msg)
+            } else if (updated.download_state === 'failed') {
+              const detail = getDownloadFailureMessage(updated)
+              setCardMessage(modelId, `Download failed: ${detail}`, 'error')
+              setStatusMessage(`Download for ${modelId} failed: ${detail}`)
+            } else {
+              const msg = `Download for ${modelId} ended with status: ${updated.download_state}.`
+              setCardMessage(modelId, msg, 'warning')
+              setStatusMessage(msg)
+            }
           }
         } catch {
-          // Retry on next poll interval
+          if (cancelled || !shouldApplyPollResult(modelActionSeqRef.current[modelId] ?? 0, capturedSeq)) {
+            continue
+          }
+          const evaluation = evaluatePollFailure(null, pollErrorCountsRef.current[modelId] ?? 0)
+          pollErrorCountsRef.current[modelId] = evaluation.nextErrors
+          if (evaluation.stop) {
+            pollStoppedRef.current.add(modelId)
+            needsHubRefresh = true
+            setCardMessage(modelId, evaluation.reason, 'error')
+            setStatusMessage(`${modelId}: ${evaluation.reason}`)
+          }
         }
       }
       if (needsHubRefresh && !cancelled) {
@@ -2190,25 +2703,25 @@ export function ModelHubPanel({
       cancelled = true
       clearInterval(timer)
     }
-  }, [activePollingIds, activePollingKey, authHeaders, coreBaseUrl, coreConnected, refreshHub])
+  }, [activePollingIds, activePollingKey, authHeaders, coreBaseUrl, coreConnected, refreshHub, setCardMessage])
 
   const handleDownloadModel = useCallback(
     async (modelId: string) => {
       if (!coreConnected || !coreBaseUrl || !authHeaders) {
-        setStatusMessage(
-          `Core runtime is not connected. Open Standalone Runtime Setup inside Nirmal Studio desktop to 1-click install the managed runtime and download ${modelId} directly in-app (no external scripts required).`,
-        )
+        const msg = `Core runtime is not connected. Open Standalone Runtime Setup inside Nirmal Studio desktop to 1-click install the managed runtime and download ${modelId} directly in-app (no external scripts required).`
+        setCardMessage(modelId, msg, 'warning')
+        setStatusMessage(msg)
         return
       }
+      const seq = bumpActionSeq(modelId)
+      pollStoppedRef.current.delete(modelId)
+      pollErrorCountsRef.current[modelId] = 0
+      clearCardMessage(modelId)
       const controller = new AbortController()
       abortControllersRef.current[modelId] = controller
       setBusyModelId(modelId)
       setModels((prev) =>
-        prev.map((m) =>
-          m.model_id === modelId
-            ? { ...m, download_state: 'downloading', download_percent: Math.max(m.download_percent, 0) }
-            : m,
-        ),
+        prev.map((m) => (m.model_id === modelId ? { ...m, ...getStartingDownloadPatch(m) } : m)),
       )
       setStatusMessage(`Starting pinned SHA-256 download for ${modelId}…`)
       try {
@@ -2223,15 +2736,61 @@ export function ModelHubPanel({
           status?: string
           download?: BackendDownloadState
           download_state?: string | BackendDownloadState
-          error?: { message?: string }
+          error?: { code?: string; message?: string }
+        }
+        if (!shouldApplyPollResult(modelActionSeqRef.current[modelId] ?? 0, seq)) {
+          return
         }
         if (!res.ok) {
+          const parsedErr = extractApiError(data, res.status)
+          if (shouldReconcileDownloadError(res.status, parsedErr.code)) {
+            const existing = modelsRef.current.find((m) => m.model_id === modelId)
+            const reconciled = await reconcileDownloadState(
+              fetch,
+              coreBaseUrl,
+              modelId,
+              authHeaders,
+              existing,
+            )
+            if (!shouldApplyPollResult(modelActionSeqRef.current[modelId] ?? 0, seq)) {
+              return
+            }
+            if (reconciled) {
+              setModels((prev) => prev.map((m) => (m.model_id === modelId ? reconciled : m)))
+              if (reconciled.download_state === 'downloading' || reconciled.download_state === 'verifying') {
+                const msg = `Download for ${modelId} is already in progress; attached to live progress.`
+                setCardMessage(modelId, msg, 'info')
+                setStatusMessage(msg)
+                return
+              }
+              if (reconciled.download_state === 'failed') {
+                const detail = getDownloadFailureMessage(reconciled)
+                setCardMessage(modelId, `Download failed: ${detail}`, 'error')
+                setStatusMessage(`Download for ${modelId} failed: ${detail}`)
+                await refreshHub()
+                return
+              }
+              await refreshHub()
+              setStatusMessage(parsedErr.message)
+              return
+            }
+          }
           setModels((prev) =>
             prev.map((m) =>
-              m.model_id === modelId ? { ...m, download_state: 'idle', download_percent: 0 } : m,
+              m.model_id === modelId
+                ? {
+                    ...m,
+                    download_state: 'idle',
+                    download_percent: 0,
+                    download_bytes_done: 0,
+                    download_bytes_total: null,
+                  }
+                : m,
             ),
           )
-          setStatusMessage(data.error?.message ?? `Download request failed (${res.status}) for ${modelId}.`)
+          const note = formatReasonCodeNote(parsedErr.code, parsedErr.message) ?? parsedErr.message
+          setCardMessage(modelId, note, 'error')
+          setStatusMessage(note)
         } else {
           const snapshot = data.download ?? data.download_state
           if (snapshot) {
@@ -2254,69 +2813,161 @@ export function ModelHubPanel({
           await refreshHub()
         }
       } catch (err) {
+        if (!shouldApplyPollResult(modelActionSeqRef.current[modelId] ?? 0, seq)) {
+          return
+        }
         if ((err as Error)?.name === 'AbortError') {
           setStatusMessage(`Cancelled download request for ${modelId}.`)
-        } else {
-          setStatusMessage(`Network error starting download for ${modelId}: ${String(err)}`)
+          setModels((prev) =>
+            prev.map((m) =>
+              m.model_id === modelId
+                ? {
+                    ...m,
+                    download_state: 'cancelled',
+                    download_percent: 0,
+                    download_bytes_done: 0,
+                    download_bytes_total: null,
+                  }
+                : m,
+            ),
+          )
+          return
         }
+        const existing = modelsRef.current.find((m) => m.model_id === modelId)
+        const reconciled = await reconcileDownloadState(
+          fetch,
+          coreBaseUrl,
+          modelId,
+          authHeaders,
+          existing,
+        )
+        if (!shouldApplyPollResult(modelActionSeqRef.current[modelId] ?? 0, seq)) {
+          return
+        }
+        if (reconciled) {
+          setModels((prev) => prev.map((m) => (m.model_id === modelId ? reconciled : m)))
+          if (reconciled.download_state === 'downloading' || reconciled.download_state === 'verifying') {
+            const msg = `Reconnected to active download for ${modelId}.`
+            setCardMessage(modelId, msg, 'info')
+            setStatusMessage(msg)
+            return
+          }
+          if (reconciled.download_state === 'failed') {
+            const detail = getDownloadFailureMessage(reconciled)
+            setCardMessage(modelId, `Download failed: ${detail}`, 'error')
+            setStatusMessage(`Download for ${modelId} failed: ${detail}`)
+            await refreshHub()
+            return
+          }
+          await refreshHub()
+          return
+        }
+        const msg = `Network error starting download for ${modelId}: ${String(err)}`
+        setCardMessage(modelId, msg, 'error')
+        setStatusMessage(msg)
         setModels((prev) =>
           prev.map((m) =>
-            m.model_id === modelId ? { ...m, download_state: 'idle', download_percent: 0 } : m,
+            m.model_id === modelId
+              ? {
+                  ...m,
+                  download_state: 'idle',
+                  download_percent: 0,
+                  download_bytes_done: 0,
+                  download_bytes_total: null,
+                }
+              : m,
           ),
         )
       } finally {
-        delete abortControllersRef.current[modelId]
+        if (abortControllersRef.current[modelId] === controller) {
+          delete abortControllersRef.current[modelId]
+        }
         setBusyModelId((cur) => (cur === modelId ? null : cur))
       }
     },
-    [authHeaders, coreBaseUrl, coreConnected, refreshHub],
+    [authHeaders, bumpActionSeq, clearCardMessage, coreBaseUrl, coreConnected, refreshHub, setCardMessage],
   )
 
   const handleCancelDownload = useCallback(
     async (modelId: string) => {
+      bumpActionSeq(modelId)
       const controller = abortControllersRef.current[modelId]
       if (controller) {
         controller.abort()
         delete abortControllersRef.current[modelId]
       }
       if (coreConnected && coreBaseUrl && authHeaders) {
-        try {
-          await fetch(
-            `${coreBaseUrl}/api/v1/models/${encodeURIComponent(modelId)}/download/cancel`,
-            {
-              method: 'POST',
-              headers: authHeaders,
-            },
-          )
-        } catch {
-          // Best-effort cancellation
+        const result = await cancelDownloadRequest(fetch, coreBaseUrl, modelId, authHeaders)
+        if (!result.ok) {
+          const msg = `Failed to cancel download for ${modelId}: ${result.error}`
+          setCardMessage(modelId, msg, 'error')
+          setStatusMessage(msg)
+          await refreshHub()
+          return
         }
+        pollStoppedRef.current.delete(modelId)
+        pollErrorCountsRef.current[modelId] = 0
+        setBusyModelId((cur) => (cur === modelId ? null : cur))
+        setModels((prev) =>
+          prev.map((m) => {
+            if (m.model_id !== modelId) return m
+            if (result.downloadState) {
+              return normalizeHubItem(
+                { model_id: modelId, download: result.downloadState },
+                m,
+              )
+            }
+            return {
+              ...m,
+              download_state: 'cancelled',
+              download_percent: 0,
+              download_bytes_done: 0,
+              download_bytes_total: null,
+            }
+          }),
+        )
+        const msg = `Cancelled active download for ${modelId}.`
+        setCardMessage(modelId, msg, 'warning')
+        setStatusMessage(msg)
+        await refreshHub()
+        return
       }
       setBusyModelId((cur) => (cur === modelId ? null : cur))
       setModels((prev) =>
         prev.map((m) =>
-          m.model_id === modelId ? { ...m, download_state: 'cancelled', download_percent: 0 } : m,
+          m.model_id === modelId
+            ? {
+                ...m,
+                download_state: 'cancelled',
+                download_percent: 0,
+                download_bytes_done: 0,
+                download_bytes_total: null,
+              }
+            : m,
         ),
       )
-      setStatusMessage(`Cancelled active download for ${modelId}.`)
-      if (coreConnected && coreBaseUrl && authHeaders) {
-        await refreshHub()
-      }
+      const msg = `Cancelled active download for ${modelId}.`
+      setCardMessage(modelId, msg, 'warning')
+      setStatusMessage(msg)
     },
-    [authHeaders, coreBaseUrl, coreConnected, refreshHub],
+    [authHeaders, bumpActionSeq, coreBaseUrl, coreConnected, refreshHub, setCardMessage],
   )
 
-  const handleImportKukkiri = useCallback(async (overrideRoot?: string) => {
+  const handleImportKukkiri = useCallback(async (overrideRoot?: string, sourceModelId?: string) => {
     const trimmedRoot = (typeof overrideRoot === 'string' ? overrideRoot : kukkiriRoot).trim()
     if (!trimmedRoot) {
       setStatusMessage('Enter the path to an existing weights folder to import it read-only.')
       return
     }
     if (!coreConnected || !coreBaseUrl || !authHeaders) {
-      setStatusMessage(`Optional weights folder staged: ${trimmedRoot}. Connect to Nirmal Core to run live SHA-256 adoption.`)
+      const msg = `Optional weights folder staged: ${trimmedRoot}. Connect to Nirmal Core to run live SHA-256 adoption.`
+      if (sourceModelId) setCardMessage(sourceModelId, msg, 'warning')
+      setStatusMessage(msg)
       return
     }
-    setStatusMessage(`Scanning ${trimmedRoot} read-only and verifying SHA-256 pins…`)
+    if (sourceModelId) clearCardMessage(sourceModelId)
+    setStatusMessage(`Scanning ${trimmedRoot} read-only and verifying SHA-256 pins. Large weights take a few minutes…`)
+    setAdoptingTarget(sourceModelId ?? '__top__')
     try {
       const res = await fetch(`${coreBaseUrl}/api/v1/models/import-kukkiri`, {
         method: 'POST',
@@ -2334,45 +2985,45 @@ export function ModelHubPanel({
         error?: { message?: string }
       }
       if (!res.ok) {
-        setStatusMessage(data.error?.message ?? `Kukkiri import failed (${res.status}).`)
+        const msg = data.error?.message ?? `Kukkiri import failed (${res.status}).`
+        if (sourceModelId) setCardMessage(sourceModelId, msg, 'error')
+        setStatusMessage(msg)
       } else {
         const matchedPins = data.summary?.sha256_matched_registry_pins ?? data.matched_count ?? 0
         const readyNote = data.summary
           ? data.summary.restoration_ready
             ? ' Restoration runtime ready.'
             : data.summary.restoration_reason_code
-              ? ` Runtime needed: ${data.summary.restoration_reason_code}.`
+              ? ` ${formatReasonCodeNote(data.summary.restoration_reason_code) ?? `Runtime needed: ${data.summary.restoration_reason_code}.`}`
               : ''
           : ''
-        setStatusMessage(
-          `Adopted weights read-only from ${trimmedRoot} (${matchedPins} SHA-256 pin(s) verified).${readyNote}`,
-        )
+        const msg = `Adopted weights read-only from ${trimmedRoot} (${matchedPins} SHA-256 pin(s) verified).${readyNote}`
+        if (sourceModelId) setCardMessage(sourceModelId, msg, 'info')
+        setStatusMessage(msg)
         await refreshHub()
       }
     } catch (err) {
-      setStatusMessage(`Kukkiri import error: ${String(err)}`)
+      const msg = `Kukkiri import error: ${String(err)}`
+      if (sourceModelId) setCardMessage(sourceModelId, msg, 'error')
+      setStatusMessage(msg)
+    } finally {
+      setAdoptingTarget(null)
     }
-  }, [authHeaders, coreBaseUrl, coreConnected, kukkiriRoot, refreshHub])
+  }, [authHeaders, clearCardMessage, coreBaseUrl, coreConnected, kukkiriRoot, refreshHub, setCardMessage])
 
   const handleSaveHfToken = useCallback(async () => {
     const trimmed = hfTokenInput.trim()
     if (!trimmed) return
     if (coreConnected && coreBaseUrl && authHeaders) {
-      try {
-        const res = await fetch(`${coreBaseUrl}/api/v1/credentials/huggingface`, {
-          method: 'PUT',
-          headers: authHeaders,
-          body: JSON.stringify({ token: trimmed }),
-        })
-        if (res.ok) {
-          setHfTokenSaved(true)
-          setHfTokenInput('')
-          setStatusMessage('Hugging Face token stored securely in session for gated LTX-2.5 IC-LoRAs.')
-          return
-        }
-      } catch {
-        // fall through
+      const result = await saveHfTokenRequest(fetch, coreBaseUrl, authHeaders, trimmed)
+      if (!result.ok) {
+        setStatusMessage(`Failed to save Hugging Face token: ${result.error}`)
+        return
       }
+      setHfTokenSaved(true)
+      setHfTokenInput('')
+      setStatusMessage('Hugging Face token stored securely in session for gated LTX-2.5 IC-LoRAs.')
+      return
     }
     setHfTokenSaved(true)
     setHfTokenInput('')
@@ -2388,32 +3039,25 @@ export function ModelHubPanel({
     }
     const name = trimmed.split(/[\\/]/).pop() || trimmed
     if (coreConnected && coreBaseUrl && authHeaders) {
-      try {
-        const res = await fetch(`${coreBaseUrl}/api/v1/models/lora/register`, {
-          method: 'POST',
-          headers: authHeaders,
-          body: JSON.stringify({ path: trimmed }),
-        })
-        if (res.ok) {
-          const data = (await res.json()) as { sha256?: string; lora?: { sha256?: string } }
-          setCustomLoras((prev) => [
-            ...prev,
-            {
-              name,
-              path: trimmed,
-              weight: 1.0,
-              enabled: true,
-              sha256: data.lora?.sha256 ?? data.sha256 ?? null,
-            },
-          ])
-          selectActiveLora(trimmed)
-          setLoraPathInput('')
-          setStatusMessage(`Registered custom LoRA ${name} with SHA-256 verification.`)
-          return
-        }
-      } catch {
-        // fall back to draft registration
+      const result = await registerCustomLoraRequest(fetch, coreBaseUrl, authHeaders, trimmed)
+      if (!result.ok) {
+        setStatusMessage(`Failed to register custom LoRA ${name}: ${result.error}`)
+        return
       }
+      setCustomLoras((prev) => [
+        ...prev,
+        {
+          name,
+          path: trimmed,
+          weight: 1.0,
+          enabled: true,
+          sha256: result.sha256,
+        },
+      ])
+      selectActiveLora(trimmed)
+      setLoraPathInput('')
+      setStatusMessage(`Registered custom LoRA ${name} with SHA-256 verification.`)
+      return
     }
     setCustomLoras((prev) => [
       ...prev,
@@ -2519,6 +3163,9 @@ export function ModelHubPanel({
       model.download_state === 'verifying' ||
       busyModelId === model.model_id
     const downloadButton = getModelDownloadButtonPresentation(model, hfTokenSaved, isDownloading)
+    const adoptButton = getAdoptButtonPresentation(model.model_id, adoptingTarget)
+    const cardMessage = cardMessages[model.model_id]
+    const progressIndeterminate = isDownloadProgressIndeterminate(model)
     const statusBadge = getModelStatusBadge(model)
     const statusToneClass =
       statusBadge.tone === 'ready'
@@ -2578,26 +3225,26 @@ export function ModelHubPanel({
             </div>
 
             <div className="m3-hub-actions">
-              <button
-                type="button"
-                className={`m3-hub-btn${downloadButton.primary ? ' m3-hub-btn-primary' : ''}`}
-                disabled={isDownloading || (!model.download_supported && !model.ready)}
-                onClick={() => handleDownloadModel(model.model_id)}
-              >
-                {downloadButton.label}
-              </button>
-              {!isDownloading &&
-              model.local_path &&
-              (model.reason === 'discovered_in_unadopted_root' ||
-                model.reason_code === 'discovered_in_unadopted_root') ? (
+              {!isDownloading && model.local_path && needsAdoption(model) ? (
+                // Downloading would fetch a second copy of weights already on this PC.
                 <button
                   type="button"
-                  className="m3-hub-btn"
-                  onClick={() => void handleImportKukkiri(model.local_path ?? undefined)}
+                  className="m3-hub-btn m3-hub-btn-primary"
+                  disabled={adoptButton.disabled}
+                  onClick={() => void handleImportKukkiri(model.local_path ?? undefined, model.model_id)}
                 >
-                  Adopt Local Weights
+                  {adoptButton.label}
                 </button>
-              ) : null}
+              ) : (
+                <button
+                  type="button"
+                  className={`m3-hub-btn${downloadButton.primary ? ' m3-hub-btn-primary' : ''}`}
+                  disabled={isModelDownloadButtonDisabled(model, isDownloading)}
+                  onClick={() => handleDownloadModel(model.model_id)}
+                >
+                  {downloadButton.label}
+                </button>
+              )}
               {isDownloading ? (
                 <button
                   type="button"
@@ -2617,7 +3264,7 @@ export function ModelHubPanel({
 
         {model.model_id === 'kiyo-ltx-v1.2' ? (
           <div className="m3-model-reason" aria-label="Kiyo LTX Non-Commercial license">
-            <p>This model is restricted to non-commercial use under §2.2.</p>
+            <p>Non-commercial use only (§2.2). You accepted this when installing Nirmal Studio; untick to opt out.</p>
             <label className="nle-check-inline">
               <input
                 type="checkbox"
@@ -2627,17 +3274,33 @@ export function ModelHubPanel({
               />
               <span>I accept the Non-Commercial §2.2 terms for this model.</span>
             </label>
+            {licenseAcceptanceError ? (
+              <p className="m3-inline-field-error" role="alert">{licenseAcceptanceError}</p>
+            ) : null}
           </div>
+        ) : null}
+
+        {cardMessage ? (
+          <p
+            className={
+              cardMessage.tone === 'error'
+                ? 'm3-model-card-error'
+                : cardMessage.tone === 'warning'
+                  ? 'm3-model-reason'
+                  : 'm3-model-card-info'
+            }
+            role={cardMessage.tone === 'error' ? 'alert' : 'status'}
+          >
+            {cardMessage.text}
+          </p>
         ) : null}
 
         {model.download_state === 'failed' ? (
           <p className="m3-model-reason" role="alert">
-            Download failed: {model.reason ?? model.reason_code ?? 'Check the Live Terminal for details and retry.'}
+            Download failed: {getDownloadFailureMessage(model)}
           </p>
-        ) : !model.ready && (model.reason || model.reason_code) ? (
-          <p className="m3-model-reason">
-            Status note: {model.reason ?? model.reason_code}
-          </p>
+        ) : modelStatusNote(model) ? (
+          <p className="m3-model-reason">{modelStatusNote(model)}</p>
         ) : null}
 
         {model.download_state === 'downloading' || model.download_state === 'verifying' ? (
@@ -2645,20 +3308,29 @@ export function ModelHubPanel({
             <div className="m3-progress-meta">
               <span>{model.download_state === 'verifying' ? 'Verifying SHA-256…' : 'Downloading…'}</span>
               <span>
-                {model.download_percent.toFixed(0)}%
-                {model.download_bytes_total
-                  ? ` (${formatByteSize(model.download_bytes_done ?? 0)} / ${formatByteSize(model.download_bytes_total)})`
-                  : ''}
+                {progressIndeterminate
+                  ? (model.download_bytes_done ? formatByteSize(model.download_bytes_done) : 'Preparing…')
+                  : (
+                      <>
+                        {model.download_percent.toFixed(0)}%
+                        {model.download_bytes_total
+                          ? ` (${formatByteSize(model.download_bytes_done ?? 0)} / ${formatByteSize(model.download_bytes_total)})`
+                          : ''}
+                      </>
+                    )}
               </span>
             </div>
             <div
               className="nle-progress-track"
               role="progressbar"
-              aria-valuenow={model.download_percent}
+              {...(progressIndeterminate ? {} : { 'aria-valuenow': model.download_percent })}
               aria-valuemin={0}
               aria-valuemax={100}
             >
-              <div className="nle-progress-fill" style={{ width: `${model.download_percent}%` }} />
+              <div
+                className={`nle-progress-fill${progressIndeterminate ? ' nle-progress-fill-indeterminate' : ''}`}
+                style={progressIndeterminate ? undefined : { width: `${model.download_percent}%` }}
+              />
             </div>
           </div>
         ) : null}
@@ -2687,8 +3359,13 @@ export function ModelHubPanel({
               placeholder={String.raw`Optional path (e.g. F:\kukkiri\models)`}
               aria-label="Kukkiri weights folder"
             />
-            <button type="button" className="m3-hub-btn m3-hub-btn-primary" onClick={() => void handleImportKukkiri()}>
-              Import from Kukkiri
+            <button
+              type="button"
+              className="m3-hub-btn m3-hub-btn-primary"
+              disabled={getImportButtonPresentation(adoptingTarget).disabled}
+              onClick={() => void handleImportKukkiri()}
+            >
+              {getImportButtonPresentation(adoptingTarget).label}
             </button>
           </div>
         </FxSurface3D>
@@ -2950,12 +3627,12 @@ export function ModelHubPanel({
                 <input
                   type="checkbox"
                   checked={lora.enabled}
-                  onChange={() => selectActiveLora(lora.enabled ? null : lora.path)}
+                  onChange={() => selectActiveLora(lora.enabled ? null : lora.path || null)}
                 />
                 <span>
                   <strong>{lora.name}</strong>
                   <small>
-                    {lora.path}
+                    {lora.path || 'Built in to Kiyo LTX'}
                     {lora.sha256 ? ` · sha256:${lora.sha256.slice(0, 10)}…` : ''}
                   </small>
                 </span>

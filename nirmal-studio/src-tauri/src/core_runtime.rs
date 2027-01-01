@@ -1275,10 +1275,10 @@ fn packaged_runtime_location(
         )?;
     }
     if !python.is_file() {
-        return Err("The isolated Python 3.12 environment was not created. Install 64-bit Python 3.12 and uv, then restart Nirmal Studio.".to_owned());
+        return Err("The isolated Python 3.12 environment was not created. Check network access and restart Nirmal Studio to retry.".to_owned());
     }
     probe_python_isolated(&python, &runtime_root, true).map_err(|_| {
-        "The isolated Nirmal Core runtime is incomplete or incompatible. Repair the runtime by removing Nirmal Studio's core-runtime app-data folder and restarting with uv available.".to_owned()
+        "The isolated Nirmal Core runtime is incomplete or incompatible. Restart Nirmal Studio to retry setup.".to_owned()
     })?;
 
     Ok(RuntimeLocation {
@@ -1308,6 +1308,7 @@ fn verify_packaged_payload(
         );
     }
 
+    remove_interpreter_caches(&payload_dir.join("nirmal-core"));
     let actual_payload_hash = packaged_core_payload_hash(payload_dir)?;
     if !actual_payload_hash.eq_ignore_ascii_case(expected_payload_hash) {
         return Err(
@@ -1316,6 +1317,40 @@ fn verify_packaged_payload(
         );
     }
     Ok(())
+}
+
+/// Deletes bytecode an interpreter left in the installed source tree. It is not part
+/// of the signed payload, and unverified bytecode must not load. Only `.pyc` files are
+/// removed; anything else stays and fails the integrity check that follows.
+fn remove_interpreter_caches(directory: &Path) {
+    // Never walk a link or junction: that would delete files outside the payload.
+    if !fs::symlink_metadata(directory)
+        .is_ok_and(|metadata| metadata.is_dir() && !is_reparse_point(&metadata))
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let is_cache = directory.file_name().is_some_and(|name| name == "__pycache__");
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_point(&metadata) {
+            continue;
+        }
+        if metadata.is_dir() {
+            remove_interpreter_caches(&path);
+        } else if is_cache && path.extension().is_some_and(|extension| extension == "pyc") {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    if is_cache {
+        // Succeeds only once nothing but bytecode was in it.
+        let _ = fs::remove_dir(directory);
+    }
 }
 
 fn packaged_core_payload_hash(payload_dir: &Path) -> Result<String, String> {
@@ -1489,13 +1524,16 @@ fn bootstrap_packaged_core(
         );
     }
 
-    let mut uv_command = Command::new(resolve_uv_executable_with(
-        crate::bootstrap::managed_uv_executable(),
-    ));
+    let uv_path = crate::bootstrap::ensure_uv(
+        &crate::bootstrap::BootstrapPaths::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+        |_, _| {},
+    )?;
+    let mut uv_command = Command::new(&uv_path);
     uv_command.arg("--version");
     configure_packaged_environment(&mut uv_command);
-    let uv = run_command_with_timeout(&mut uv_command, SUBPROCESS_TIMEOUT).map_err(|_| {
-        "Nirmal Studio needs uv on PATH to install the Python core's locked dependencies. Install uv and restart Nirmal Studio.".to_owned()
+    let uv = run_command_with_timeout(&mut uv_command, SUBPROCESS_TIMEOUT).map_err(|error| {
+        format!("Nirmal Studio could not start {}: {error}", uv_path.display())
     })?;
     if uv.timed_out {
         return Err(
@@ -1510,16 +1548,16 @@ fn bootstrap_packaged_core(
         );
     }
 
-    let mut venv_command = packaged_uv_command(runtime_root, venv, &build_core);
+    let mut venv_command = packaged_uv_command(&uv_path, runtime_root, venv, &build_core);
     venv_command
-        .args(["venv", "--python", "3.12", "--clear"])
+        .args(["venv", "--managed-python", "--python", "3.12", "--clear"])
         .arg(venv);
     run_packaged_uv_step(
         &mut venv_command,
-        "Nirmal Studio could not create its isolated Python 3.12 environment with uv. Install Python 3.12 x64 or allow uv to obtain it, then restart the app.",
+        "Nirmal Studio could not create its isolated Python 3.12 environment with uv. Check network access and restart the app.",
     )?;
 
-    let mut sync_command = packaged_uv_command(runtime_root, venv, &build_core);
+    let mut sync_command = packaged_uv_command(&uv_path, runtime_root, venv, &build_core);
     sync_command.args(["sync", "--locked", "--no-editable", "--no-dev"]);
     run_packaged_uv_step(
         &mut sync_command,
@@ -1547,10 +1585,8 @@ fn bootstrap_packaged_core(
 }
 
 #[cfg(windows)]
-fn packaged_uv_command(runtime_root: &Path, venv: &Path, build_core: &Path) -> Command {
-    let mut command = Command::new(resolve_uv_executable_with(
-        crate::bootstrap::managed_uv_executable(),
-    ));
+fn packaged_uv_command(uv: &Path, runtime_root: &Path, venv: &Path, build_core: &Path) -> Command {
+    let mut command = Command::new(uv);
     configure_packaged_environment(&mut command);
     command
         .current_dir(build_core)
@@ -1558,12 +1594,6 @@ fn packaged_uv_command(runtime_root: &Path, venv: &Path, build_core: &Path) -> C
         .env("UV_CACHE_DIR", runtime_root.join("uv-cache"))
         .env("UV_PYTHON_INSTALL_DIR", runtime_root.join("uv-python"));
     command
-}
-
-fn resolve_uv_executable_with(managed_uv: Option<PathBuf>) -> PathBuf {
-    managed_uv
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("uv"))
 }
 
 #[cfg(windows)]
@@ -2008,7 +2038,9 @@ fn configure_packaged_environment(command: &mut Command) {
         .env_clear()
         .envs(sanitized_packaged_environment(env::vars_os()))
         .env("UV_NO_CONFIG", "1")
-        .env("PYTHONNOUSERSITE", "1");
+        .env("PYTHONNOUSERSITE", "1")
+        // Bytecode written beside the installed source fails its integrity check.
+        .env("PYTHONDONTWRITEBYTECODE", "1");
 }
 
 fn standalone_ffmpeg_bin_dir() -> PathBuf {
@@ -2250,7 +2282,7 @@ mod tests {
         PACKAGED_ENV_PREFIX_DENYLIST, WINDOWS_CREATE_NO_WINDOW,
     };
     #[cfg(windows)]
-    use super::{copy_staged_core_to_build, packaged_uv_command};
+    use super::{copy_staged_core_to_build, packaged_uv_command, remove_interpreter_caches};
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::net::TcpStream;
@@ -2350,6 +2382,70 @@ mod tests {
             load_runtime_config_file(Some(&app_data)).expect("load reset configuration"),
             None
         );
+    }
+
+    #[test]
+    fn packaged_payload_check_discards_interpreter_caches_instead_of_failing() {
+        let stage = TestStage::new();
+        fs::create_dir_all(stage.0.join("nirmal-core/nirmal/api")).expect("create core tree");
+        fs::create_dir_all(stage.0.join("scripts")).expect("create scripts tree");
+        fs::write(stage.0.join("nirmal-core/uv.lock"), b"lock fixture\n").expect("write lock file");
+        fs::write(stage.0.join("nirmal-core/nirmal/api/server.py"), b"pass\n")
+            .expect("write server source");
+        fs::write(stage.0.join("scripts/setup_core.ps1"), b"# fixture\n")
+            .expect("write setup script");
+        let payload_hash = packaged_core_payload_hash(&stage.0).expect("hash staged payload");
+        let lock_hash =
+            sha256_file(&stage.0.join("nirmal-core/uv.lock")).expect("hash staged lock file");
+
+        let cache = stage.0.join("nirmal-core/nirmal/api/__pycache__");
+        fs::create_dir_all(&cache).expect("create cache");
+        fs::write(cache.join("server.cpython-312.pyc"), b"bytecode").expect("write cache");
+
+        verify_packaged_payload(&stage.0, &lock_hash, &payload_hash)
+            .expect("interpreter caches must not block startup");
+        assert!(!cache.exists(), "unverified bytecode must never be left to load");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interpreter_cache_cleanup_deletes_only_bytecode_and_never_follows_a_junction() {
+        let stage = TestStage::new();
+        let outside = stage.0.join("outside").join("pkg").join("__pycache__");
+        fs::create_dir_all(&outside).expect("create outside cache");
+        fs::write(outside.join("x.cpython-312.pyc"), b"not ours").expect("write outside file");
+        let junction = stage.0.join("junction");
+        let linked = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(stage.0.join("outside"))
+            .status()
+            .expect("run mklink");
+        assert!(linked.success(), "junction fixture");
+
+        remove_interpreter_caches(&junction);
+        assert!(
+            outside.join("x.cpython-312.pyc").exists(),
+            "cleanup must not walk through a junction"
+        );
+
+        let cache = stage.0.join("plain").join("__pycache__");
+        fs::create_dir_all(&cache).expect("create cache");
+        fs::write(cache.join("a.cpython-312.pyc"), b"bytecode").expect("write bytecode");
+        fs::write(cache.join("notes.txt"), b"keep").expect("write user file");
+        remove_interpreter_caches(&stage.0.join("plain"));
+        assert!(!cache.join("a.cpython-312.pyc").exists());
+        assert!(cache.join("notes.txt").exists(), "only bytecode may be deleted");
+        let _ = fs::remove_dir(&junction);
+    }
+
+    #[test]
+    fn packaged_children_never_write_bytecode_into_the_payload() {
+        let mut command = std::process::Command::new("python");
+        configure_packaged_environment(&mut command);
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "PYTHONDONTWRITEBYTECODE" && value == Some(std::ffi::OsStr::new("1"))
+        }));
     }
 
     #[test]
@@ -2628,7 +2724,9 @@ mod tests {
         let runtime_root = stage.0.join("runtime");
         let venv = runtime_root.join(".venv");
         let build_core = runtime_root.join("build/nirmal-core");
-        let command = packaged_uv_command(&runtime_root, &venv, &build_core);
+        let uv = stage.0.join("tools/uv/uv.exe");
+        let command = packaged_uv_command(&uv, &runtime_root, &venv, &build_core);
+        assert_eq!(command.get_program(), uv.as_os_str());
         let args: Vec<_> = command.get_args().collect();
         let variables: Vec<_> = command
             .get_envs()
@@ -2663,10 +2761,13 @@ mod tests {
             .expect("create managed uv directory");
         fs::write(&managed_uv, b"uv fixture").expect("write managed uv fixture");
 
-        assert_eq!(
-            super::resolve_uv_executable_with(Some(managed_uv.clone())),
-            managed_uv
-        );
+        let paths = crate::bootstrap::BootstrapPaths::under(stage.0.join("tools"))
+            .with_search_path_dirs(Vec::new());
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let resolved = crate::bootstrap::ensure_uv(&paths, &cancelled, |_, _| {
+            panic!("existing uv should not be downloaded")
+        });
+        assert_eq!(resolved.unwrap(), managed_uv);
     }
 
     #[test]
@@ -2675,6 +2776,52 @@ mod tests {
         assert!(source.contains("run_command_with_timeout(command, BOOTSTRAP_TIMEOUT)"));
         assert!(source.contains("spawn_in_windows_job(command, WINDOWS_CREATE_NO_WINDOW)"));
         assert!(source.contains("TerminateJobObject(self.0, 1)"));
+    }
+
+    // Run the compiled test executable with a system-only PATH, redirected
+    // LOCALAPPDATA and the staged nirmal-core-runtime under NIRMAL_TEST_ROOT.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "downloads the Windows Python, FFmpeg, CUDA and LTX runtimes"]
+    fn packaged_first_launch_without_developer_tools() {
+        use crate::bootstrap::{BootstrapManager, BootstrapPaths};
+        let root = PathBuf::from(std::env::var_os("NIRMAL_TEST_ROOT").expect("test root"));
+        assert!(root.is_absolute());
+        assert!(root.join("nirmal-core-runtime/stage-manifest.json").is_file());
+        assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), root.join("local"));
+        let paths = BootstrapPaths::default();
+        assert!(!paths.tools_dir.exists());
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap()) {
+            for tool in ["uv.exe", "git.exe", "python.exe"] {
+                assert!(!dir.join(tool).exists(), "unexpected {tool} in PATH");
+            }
+        }
+        let app_data = root.join("studio");
+        let runtime = CoreRuntime::start(Some(root), Some(app_data.clone()));
+        let connection = runtime.connection();
+        assert!(connection.connected, "{}", connection.status_message);
+        assert!(paths.uv_executable.is_file());
+        let python = runtime.runtime_config_snapshot().active_python_executable.unwrap();
+        let venv = PathBuf::from(python);
+        let config = fs::read_to_string(venv.ancestors().nth(2).unwrap().join("pyvenv.cfg")).unwrap();
+        assert!(config.contains("uv-python"), "unexpected interpreter: {config}");
+        let installer = BootstrapManager::with_paths(
+            paths.with_runtime_config_file(app_data.join("runtime_config.json")),
+        );
+        for component in ["all", "ltx_worker"] {
+            let status = installer
+                .install(&runtime, component, Some("cuda"))
+                .unwrap_or_else(|error| {
+                    for entry in runtime.get_log_tail(None, Some(12)).entries {
+                        eprintln!("{}", entry.line);
+                    }
+                    panic!("{component}: {error}");
+                });
+            assert!(status.ready_for_processing);
+            assert!(runtime.connection().connected);
+            eprintln!("{component}: {:?}", runtime.runtime_config_snapshot());
+        }
+        assert!(installer.status().components.iter().all(|item| item.installed));
     }
 
     #[test]

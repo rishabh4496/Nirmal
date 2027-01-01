@@ -271,6 +271,58 @@ describe('ModelHubPanel (11 AI models, search, badges & LoRA stacker)', () => {
     })
   })
 
+  it('carries a Model Hub license acceptance into the Cinema job settings', async () => {
+    await withStudioServer(async (server) => {
+      const { withLicenseAcceptance } = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const settings = { model_id: 'kiyo-ltx-v1.2', non_commercial_accepted: undefined }
+
+      const accepted = withLicenseAcceptance(settings, true)
+
+      assert.equal(accepted.non_commercial_accepted, true)
+      assert.equal(accepted.model_id, 'kiyo-ltx-v1.2')
+      assert.equal(withLicenseAcceptance(accepted, true), accepted)
+      assert.equal(withLicenseAcceptance(accepted, false).non_commercial_accepted, false)
+    })
+  })
+
+  it('sends the license body Nirmal Core accepts and offers adoption instead of a re-download', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const { ModelHubPanel, ltxLicenseAcceptanceBody, modelStatusNote, normalizeHubItem } = mod
+
+      assert.deepEqual(ltxLicenseAcceptanceBody(true), { non_commercial_accepted: true })
+
+      const unadopted = normalizeHubItem({
+        model_id: 'kiyo-ltx-v1.2',
+        installed: true,
+        verified: false,
+        ready: false,
+        download_supported: true,
+        local_path: 'F:\\kukkiri\\models',
+        reason: 'discovered_in_unadopted_root',
+      })
+      const html = renderToStaticMarkup(
+        createElement(ModelHubPanel, {
+          coreBaseUrl: null,
+          sessionToken: null,
+          coreConnected: false,
+          initialModels: [unadopted],
+        }),
+      )
+      assert.match(html, /Adopt Local Weights/)
+      assert.doesNotMatch(html, /Download &amp; Verify/)
+      assert.doesNotMatch(html, /discovered_in_unadopted_root/)
+
+      assert.equal(modelStatusNote({ installed: false, ready: false, reason: 'detector_missing' }), null)
+      assert.equal(modelStatusNote({ installed: true, ready: true, reason: 'worker_disabled' }), null)
+      assert.match(modelStatusNote({ installed: true, ready: false, reason: 'worker_disabled' }), /LTX worker/)
+      assert.match(
+        modelStatusNote({ installed: false, ready: false, reason: 'diffusion_runtime_not_installed' }),
+        /cannot run this model/,
+      )
+    })
+  })
+
   it('filters models by category and search query', async () => {
     await withStudioServer(async (server) => {
       const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
@@ -674,6 +726,435 @@ describe('ModelHubPanel (11 AI models, search, badges & LoRA stacker)', () => {
       assert.ok(detectorHtml.includes('data-model-id="rfdetr-seg-medium"'))
       assert.ok(detectorHtml.includes('data-model-id="yunet-face-router"'))
       assert.ok(!detectorHtml.includes('data-model-id="kiyo-ltx-v1.2"'))
+    })
+  })
+
+  it('keeps download failure reason separate from catalog reason (item 1)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const { ModelHubPanel, normalizeHubItem, getDownloadFailureMessage } = mod
+
+      const failed = normalizeHubItem({
+        model_id: 'faster-whisper-small',
+        category: 'subtitle',
+        installed: false,
+        verified: false,
+        ready: false,
+        download_supported: true,
+        reason_code: 'model_missing',
+        reason: 'model_missing',
+        download_state: {
+          state: 'failed',
+          bytes_done: 0,
+          bytes_total: null,
+          percent: null,
+          reason_code: 'io_error',
+          reason: 'Disk full while writing checkpoint.',
+        },
+      })
+
+      assert.equal(failed.reason, 'model_missing')
+      assert.equal(failed.reason_code, 'model_missing')
+      assert.equal(failed.download_reason_code, 'io_error')
+      assert.equal(failed.download_reason, 'Disk full while writing checkpoint.')
+
+      const message = getDownloadFailureMessage(failed)
+      assert.ok(message.includes('Disk full while writing checkpoint.'))
+      assert.ok(!message.includes('model_missing'))
+
+      const html = renderToStaticMarkup(
+        createElement(ModelHubPanel, {
+          coreBaseUrl: null,
+          sessionToken: null,
+          coreConnected: false,
+          initialModels: [failed],
+        }),
+      )
+      assert.match(html, /role="alert"/)
+      assert.ok(html.includes('Disk full while writing checkpoint.'))
+      assert.ok(!html.includes('Download failed: model_missing'))
+    })
+  })
+
+  it('reconciles POST 409 download_in_progress and network errors via GET (item 2)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const {
+        shouldReconcileDownloadError,
+        reconcileDownloadState,
+        normalizeHubItem,
+      } = mod
+
+      assert.equal(shouldReconcileDownloadError(409, 'download_in_progress'), true)
+      assert.equal(shouldReconcileDownloadError(409, 'download_unsupported'), false)
+      assert.equal(shouldReconcileDownloadError(null, null), true)
+      assert.equal(shouldReconcileDownloadError(500, 'internal_error'), false)
+
+      const existing = normalizeHubItem({
+        model_id: 'kiyo-v4',
+        category: 'restoration',
+        download_state: 'idle',
+        download_percent: 0,
+      })
+
+      const activeSnapshot = {
+        model_id: 'kiyo-v4',
+        download_state: {
+          state: 'downloading',
+          bytes_done: 100,
+          bytes_total: 400,
+          percent: 25,
+          reason_code: null,
+          reason: null,
+        },
+      }
+      const reconciledActive = await reconcileDownloadState(
+        async () => ({ ok: true, status: 200, json: async () => activeSnapshot }),
+        'http://127.0.0.1:43127',
+        'kiyo-v4',
+        { Authorization: 'Bearer t' },
+        existing,
+      )
+      assert.equal(reconciledActive?.download_state, 'downloading')
+      assert.equal(reconciledActive?.download_percent, 25)
+      assert.equal(reconciledActive?.download_bytes_total, 400)
+
+      const reconciledMissing = await reconcileDownloadState(
+        async () => ({ ok: false, status: 404, json: async () => ({}) }),
+        'http://127.0.0.1:43127',
+        'kiyo-v4',
+        { Authorization: 'Bearer t' },
+        existing,
+      )
+      assert.equal(reconciledMissing, null)
+    })
+  })
+
+  it('disables download button with truthful label when download_supported is false (item 3)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const {
+        ModelHubPanel,
+        getModelDownloadButtonPresentation,
+        isModelDownloadButtonDisabled,
+        normalizeHubItem,
+      } = mod
+
+      const lora = normalizeHubItem({
+        model_id: 'lora-abc123',
+        display_name: 'My Registered LoRA',
+        category: 'lora',
+        installed: true,
+        verified: true,
+        ready: true,
+        download_supported: false,
+      })
+
+      assert.deepEqual(getModelDownloadButtonPresentation(lora, false), {
+        label: 'Re-Verify Unavailable',
+        primary: false,
+      })
+      assert.equal(isModelDownloadButtonDisabled(lora, false), true)
+
+      const unpinned = normalizeHubItem({
+        model_id: 'open-jasna-ltx',
+        category: 'restoration',
+        installed: false,
+        verified: false,
+        ready: false,
+        download_supported: false,
+      })
+      assert.deepEqual(getModelDownloadButtonPresentation(unpinned, false), {
+        label: 'Download Unavailable',
+        primary: false,
+      })
+      assert.equal(isModelDownloadButtonDisabled(unpinned, false), true)
+
+      const html = renderToStaticMarkup(
+        createElement(ModelHubPanel, {
+          coreBaseUrl: null,
+          sessionToken: null,
+          coreConnected: false,
+          initialModels: [lora],
+        }),
+      )
+      assert.match(html, /<button[^>]*disabled=""[^>]*>Re-Verify Unavailable<\/button>/)
+      assert.doesNotMatch(html, /Re-Verify SHA-256/)
+    })
+  })
+
+  it('labels installed unverified models as Verify Files and explains folder cleanup codes (item 4)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const {
+        getModelDownloadButtonPresentation,
+        getDownloadFailureMessage,
+        normalizeHubItem,
+      } = mod
+
+      assert.deepEqual(
+        getModelDownloadButtonPresentation(
+          {
+            installed: true,
+            verified: false,
+            ready: false,
+            download_supported: true,
+            requires_hf_token: false,
+            download_state: 'idle',
+          },
+          false,
+        ),
+        { label: 'Verify Files', primary: true },
+      )
+
+      const mismatchCodes = [
+        'existing_artifact_mismatch',
+        'unmanifested_artifact',
+        'revision_marker_missing',
+        'revision_marker_unreadable',
+        'revision_mismatch',
+        'artifact_hash_mismatch',
+      ]
+      for (const code of mismatchCodes) {
+        const failed = normalizeHubItem({
+          model_id: 'faster-whisper-small',
+          installed: true,
+          verified: false,
+          ready: false,
+          download_state: { state: 'failed', reason_code: code, reason: code },
+        })
+        const msg = getDownloadFailureMessage(failed)
+        assert.match(msg, /move or remove that model's folder and download again/i, `expected folder cleanup advice for ${code}, got: ${msg}`)
+      }
+    })
+  })
+
+  it('resets percent to 0 on download start and renders indeterminate bar when bytes_total is null (item 5)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const {
+        ModelHubPanel,
+        getStartingDownloadPatch,
+        isDownloadProgressIndeterminate,
+        normalizeHubItem,
+      } = mod
+
+      const prev = normalizeHubItem({
+        model_id: 'kiyo-v4',
+        installed: true,
+        verified: true,
+        ready: true,
+        download_state: { state: 'completed', bytes_done: 1000, bytes_total: 1000, percent: 100 },
+      })
+      const patch = getStartingDownloadPatch(prev)
+      assert.equal(patch.download_state, 'downloading')
+      assert.equal(patch.download_percent, 0)
+      assert.equal(patch.download_bytes_done, 0)
+      assert.equal(patch.download_bytes_total, null)
+      assert.equal(patch.download_reason_code, null)
+      assert.equal(patch.download_reason, null)
+
+      const unknownSize = normalizeHubItem({
+        model_id: 'faster-whisper-small',
+        category: 'subtitle',
+        download_state: { state: 'downloading', bytes_done: 1024, bytes_total: null, percent: null },
+      })
+      assert.equal(isDownloadProgressIndeterminate(unknownSize), true)
+
+      const html = renderToStaticMarkup(
+        createElement(ModelHubPanel, {
+          coreBaseUrl: null,
+          sessionToken: null,
+          coreConnected: false,
+          initialModels: [unknownSize],
+        }),
+      )
+      assert.match(html, /nle-progress-fill-indeterminate/)
+      assert.doesNotMatch(html, /<span>0%<\/span>/)
+      assert.doesNotMatch(html, /aria-valuenow="0"/)
+    })
+  })
+
+  it('follows server non_commercial_accepted boolean both ways (item 6)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const { resolveServerLicenseAcceptance } = mod
+
+      assert.equal(resolveServerLicenseAcceptance({ non_commercial_accepted: true }, false), true)
+      assert.equal(resolveServerLicenseAcceptance({ non_commercial_accepted: false }, true), false)
+      assert.equal(resolveServerLicenseAcceptance({}, true), true)
+      assert.equal(resolveServerLicenseAcceptance({ non_commercial_accepted: 'yes' }, false), false)
+    })
+  })
+
+  it('reports real errors for HF token and custom LoRA when core fails (item 7)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const { saveHfTokenRequest, registerCustomLoraRequest } = mod
+
+      const hfFail = await saveHfTokenRequest(
+        async () => ({
+          ok: false,
+          status: 401,
+          json: async () => ({ error: { message: 'Invalid session token.' } }),
+        }),
+        'http://127.0.0.1:43127',
+        { Authorization: 'Bearer bad' },
+        'hf_test',
+      )
+      assert.equal(hfFail.ok, false)
+      assert.match(hfFail.error, /Invalid session token/)
+
+      const hfNetFail = await saveHfTokenRequest(
+        async () => { throw new Error('ECONNREFUSED') },
+        'http://127.0.0.1:43127',
+        { Authorization: 'Bearer t' },
+        'hf_test',
+      )
+      assert.equal(hfNetFail.ok, false)
+      assert.match(hfNetFail.error, /ECONNREFUSED/)
+
+      const loraFail = await registerCustomLoraRequest(
+        async () => ({
+          ok: false,
+          status: 400,
+          json: async () => ({ error: { message: 'The LoRA file does not exist.' } }),
+        }),
+        'http://127.0.0.1:43127',
+        { Authorization: 'Bearer t' },
+        'F:\\missing.safetensors',
+      )
+      assert.equal(loraFail.ok, false)
+      assert.match(loraFail.error, /does not exist/)
+    })
+  })
+
+  it('checks cancel response and guards against late poll responses (item 8)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const { cancelDownloadRequest, shouldApplyPollResult } = mod
+
+      const failCancel = await cancelDownloadRequest(
+        async () => ({
+          ok: false,
+          status: 500,
+          json: async () => ({ error: { message: 'Worker busy.' } }),
+        }),
+        'http://127.0.0.1:43127',
+        'kiyo-v4',
+        { Authorization: 'Bearer t' },
+      )
+      assert.equal(failCancel.ok, false)
+      assert.match(failCancel.error, /Worker busy/)
+
+      const okCancel = await cancelDownloadRequest(
+        async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ model_id: 'kiyo-v4', download_state: { state: 'cancelled' } }),
+        }),
+        'http://127.0.0.1:43127',
+        'kiyo-v4',
+        { Authorization: 'Bearer t' },
+      )
+      assert.equal(okCancel.ok, true)
+      assert.equal(okCancel.downloadState?.state, 'cancelled')
+
+      assert.equal(shouldApplyPollResult(2, 1), false)
+      assert.equal(shouldApplyPollResult(2, 2), true)
+    })
+  })
+
+  it('stops polling on 404 or repeated errors (item 9)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const { evaluatePollFailure } = mod
+
+      assert.equal(evaluatePollFailure(404, 0).stop, true)
+      assert.equal(evaluatePollFailure(500, 0).stop, false)
+      assert.equal(evaluatePollFailure(500, 0).nextErrors, 1)
+      assert.equal(evaluatePollFailure(500, 1).stop, false)
+      assert.equal(evaluatePollFailure(500, 2).stop, true)
+      assert.equal(evaluatePollFailure(null, 2).stop, true)
+    })
+  })
+
+  it('shows Verifying only on clicked adopt button and disables all adopt/import buttons (item 10)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const { getAdoptButtonPresentation, getImportButtonPresentation } = mod
+
+      assert.deepEqual(getAdoptButtonPresentation('kiyo-ltx-v1.2', null), {
+        label: 'Adopt Local Weights',
+        disabled: false,
+      })
+      assert.deepEqual(getAdoptButtonPresentation('kiyo-ltx-v1.2', 'kiyo-ltx-v1.2'), {
+        label: 'Verifying…',
+        disabled: true,
+      })
+      assert.deepEqual(getAdoptButtonPresentation('kiyo-v4', 'kiyo-ltx-v1.2'), {
+        label: 'Adopt Local Weights',
+        disabled: true,
+      })
+      assert.deepEqual(getImportButtonPresentation('kiyo-ltx-v1.2'), {
+        label: 'Import from Kukkiri',
+        disabled: true,
+      })
+      assert.deepEqual(getImportButtonPresentation('__top__'), {
+        label: 'Verifying…',
+        disabled: true,
+      })
+      assert.deepEqual(getImportButtonPresentation(null), {
+        label: 'Import from Kukkiri',
+        disabled: false,
+      })
+    })
+  })
+
+  it('maps server reason codes to readable notes and handles unknown codes generically (item 11)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const { formatReasonCodeNote, modelStatusNote } = mod
+
+      assert.match(formatReasonCodeNote('hf_token_required'), /HF_TOKEN/i)
+      assert.match(formatReasonCodeNote('dependency_missing'), /Spandrel/i)
+      assert.match(formatReasonCodeNote('runtime_source_mismatch'), /PyAV/i)
+      assert.match(formatReasonCodeNote('cuda_unavailable'), /CUDA/i)
+      assert.match(formatReasonCodeNote('specialist_adapter_unavailable'), /specialist/i)
+      assert.match(formatReasonCodeNote('weights_root_unconfigured'), /weights folder/i)
+      assert.match(formatReasonCodeNote('brand_new_code_xyz'), /brand_new_code_xyz/)
+
+      assert.match(
+        modelStatusNote({ installed: true, ready: false, reason: 'dependency_missing' }),
+        /Spandrel/i,
+      )
+      assert.match(
+        modelStatusNote({ installed: true, ready: false, reason: 'some_unknown_reason' }),
+        /some_unknown_reason/,
+      )
+    })
+  })
+
+  it('has no fake local_path on uninstalled fallback entries and matches pinned byte counts (item 12)', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const { BUILTIN_MODEL_CATALOG } = mod
+
+      for (const entry of BUILTIN_MODEL_CATALOG) {
+        if (!entry.installed) {
+          assert.equal(entry.local_path, null, `${entry.model_id} must not set local_path when not installed`)
+        }
+      }
+
+      const sizeOf = (id: string) =>
+        BUILTIN_MODEL_CATALOG.find((m: { model_id: string }) => m.model_id === id)?.size_label
+      assert.match(sizeOf('kiyo-ltx-v1.2'), /15\.4 GB/)
+      assert.match(sizeOf('rfdetr-seg-medium'), /197 MB/)
+      assert.match(sizeOf('faster-whisper-small'), /464 MB/)
+      assert.match(sizeOf('seedvr2-3b'), /12\.6 GB/)
+      assert.match(sizeOf('flashvsr-plus'), /5\.3 GB/)
+      assert.match(sizeOf('kiyo-v4'), /431 MB/)
+      assert.match(sizeOf('open-jasna-ltx'), /not pinned/i)
     })
   })
 })

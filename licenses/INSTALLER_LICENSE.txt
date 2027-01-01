@@ -1,0 +1,128 @@
+==============================================================================
+NIRMAL STUDIO - SOFTWARE & THIRD-PARTY MODEL LICENSE AGREEMENT
+==============================================================================
+
+By clicking "I Agree" and installing Nirmal Studio, you acknowledge and accept
+the GNU General Public License v3.0 (GPL-3.0-only) terms governing Nirmal
+Studio, and you acknowledge and accept that downloading or using any optional
+AI model or runtime component through Nirmal Studio binds you to that
+component's upstream license summarized below and included in full in the
+installed "licenses\" folder.
+
+------------------------------------------------------------------------------
+1. NIRMAL STUDIO APPLICATION LICENSE (GNU GPL-3.0-ONLY)
+------------------------------------------------------------------------------
+Nirmal Studio
+Copyright (C) 2026 Nirmal Contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, version 3 of the License only (GPL-3.0-only).
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+The complete GPL-3.0 license text is installed at:
+  licenses\GPL-3.0.txt
+and at <https://www.gnu.org/licenses/gpl-3.0.html>.
+
+------------------------------------------------------------------------------
+2. IMPORTANT: MODELS THAT FORBID OR RESTRICT COMMERCIAL USE
+------------------------------------------------------------------------------
+Model weights are NOT bundled in this installer; Nirmal Studio downloads them
+on demand from upstream sources. Several optional models prohibit or restrict
+commercial use. Do NOT use these models commercially unless you have separate
+written permission or a commercial license from the upstream rights holder:
+
+[STRICTLY NON-COMMERCIAL / RESEARCH-ONLY - COMMERCIAL USE FORBIDDEN]
+  * CodeFormer Face (codeformer-face)
+    License: NTU S-Lab License 1.0 - strictly non-commercial use only.
+  * ArcFace W600K R50 (arcface-w600k-r50)
+    License: InsightFace Non-Commercial Research License - non-commercial
+    research purposes only.
+  * HyperSwap 1A 256 (hyperswap-1a-256)
+    License: ResearchRAIL-MS - academic/non-commercial research only
+    (upstream ships a short license notice only; see
+    licenses\third-party\hyperswap-ResearchRAIL-MS-NOTICE.md).
+  * GFPGAN v1.4 (gfpgan-v1.4)
+    License: Apache-2.0 WITH NON-COMMERCIAL THIRD-PARTY EXCEPTIONS
+    (incorporates StyleGAN2 under NVIDIA Source Code License - research or
+    evaluation non-commercial use only - and DFDNet under CC-BY-NC-SA 4.0).
+
+[REVENUE-CAPPED & USE-RESTRICTED - LTX-2.x COMMUNITY LICENSE AGREEMENT]
+  * Kiyo LTX v1.2 (kiyo-ltx-v1.2 - LTX-2.5 transformer, VAE, prompt, LoRA)
+  * Open Jasna LTX (open-jasna-ltx)
+  * LTX 2.5 IC LoRAs (ltx-2.5-ic-loras - gated Hugging Face repository)
+    License: Lightricks LTX-2.x Community License Agreement.
+    - Entities with annual revenue >= USD $10,000,000 are FORBIDDEN from
+      commercial use without a paid Commercial Use Agreement from Lightricks
+      (non-commercial use only under Section 2.2).
+    - All users (including entities under $10M revenue) must comply with
+      Section 4 and Attachment A use restrictions, include the full license on
+      redistribution, and disclose machine-generated outputs when publishing
+      (Attachment A, item 5).
+    - Kiyo LTX v1.2 also includes detector and BasicVSR++ weights under
+      GPL-3.0-only with Kukkiri's NVIDIA Library Exception.
+
+------------------------------------------------------------------------------
+3. OTHER DOWNLOADABLE MODELS (PERMISSIVE OR COPYLEFT)
+------------------------------------------------------------------------------
+Commercial use is permitted under the terms of each upstream license (including
+attribution, notice preservation, or GPL copyleft obligations):
+
+  * Kiyo v4 (kiyo-v4) & RF-DETR Seg Medium (rfdetr-seg-medium)
+    GPL-3.0-only with Kukkiri NVIDIA Library Exception (copyleft).
+  * XSeg 3 (xseg-3)
+    GPL-3.0 (DeepFaceLab / FaceFusion; copyleft).
+  * SeedVR2 3B (seedvr2-3b / generative.seedvr2-3b)
+    Apache-2.0.
+  * FlashVSR Plus (flashvsr-plus / generative.flashvsr-plus)
+    Apache-2.0.
+  * 4x WebPhoto RealPLKSR (fast.realplksr)
+    Apache-2.0.
+  * 4xNomosUni SPAN (fast.span)
+    CC-BY-4.0 (checkpoint - attribution to Philip Hofmann required) /
+    Apache-2.0 (SPAN code).
+  * Real-ESRGAN x4plus (fast.realesrgan-x4plus)
+    BSD-3-Clause.
+  * YuNet Face Router (yunet-face-router)
+    MIT.
+  * Restormer Defocus & Motion Deblurring (restormer-defocus, restormer-motion)
+    MIT.
+  * EdgeFace Base Scorer (edgeface-base)
+    MIT (ONNX export) / BSD-3-Clause (Idiap Research Institute).
+  * Faster-Whisper Subtitle Checkpoints (faster-whisper-tiny, -base, -small,
+    -medium, -large-v3-turbo)
+    MIT (per pinned Hugging Face model cards; OpenAI Whisper origin MIT /
+    Apache-2.0 noted on openai/whisper-small).
+
+------------------------------------------------------------------------------
+4. RUNTIME COMPONENTS INSTALLED BY NIRMAL SETUP
+------------------------------------------------------------------------------
+Nirmal Studio's optional runtime setup downloads these tools on your machine:
+
+  * LTX-2 Code (ltx-core, ltx-pipelines) - Apache-2.0 (code only; does NOT
+    grant rights in LTX-2.x model weights).
+  * uv (Astral Python package manager) - Apache-2.0 OR MIT.
+  * FFmpeg (Gyan.dev release-essentials Windows build) - GPL-3.0 (static
+    GPLv3 build of FFmpeg, invoked as an external subprocess).
+  * PyTorch (torch, torchvision, torchaudio) - BSD-3-Clause / BSD-2-Clause
+    (CUDA 13.0 wheels also include NVIDIA CUDA runtime libraries governed by
+    the NVIDIA CUDA Toolkit EULA).
+  * faster-whisper (Python runtime) - MIT.
+
+------------------------------------------------------------------------------
+5. FULL VERBATIM LICENSE TEXTS
+------------------------------------------------------------------------------
+After installation, every full upstream license text, notice file, and pinned
+source URL is available in your Nirmal Studio installation folder under:
+
+  licenses\GPL-3.0.txt
+  licenses\third-party\INDEX.md
+  licenses\third-party\<component-license-files>
+
+By proceeding with installation, you accept these terms for Nirmal Studio and
+for any optional third-party models or runtime components you choose to
+download and use.
+==============================================================================

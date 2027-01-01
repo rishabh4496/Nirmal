@@ -108,6 +108,8 @@ fn serve_one(
     routes: &Arc<Mutex<HashMap<String, Vec<u8>>>>,
     redirects: &Arc<Mutex<HashMap<String, String>>>,
 ) {
+    // Windows hands accepted sockets the listener's non-blocking mode; block until the request arrives.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut request = Vec::new();
     let mut byte = [0u8; 1];

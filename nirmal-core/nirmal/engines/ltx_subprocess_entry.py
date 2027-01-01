@@ -1,10 +1,7 @@
-"""Standalone subprocess entrypoint for isolated Kukkiri LTX restoration.
+"""Isolated LTX restoration entrypoint for Nirmal's worker interpreter.
 
-Executed by a separately configured worker Python interpreter (for example,
-``F:\\kukkiri\\python.exe``). Uses only the Python standard library at import
-time and imports ``numpy`` and ``kukkiri.ltx.LtxRestorer`` inside ``main`` only
-when executing a real request. Never fabricates model inference and never
-writes inside the weights root or Kukkiri installation directory.
+Only the standard library is needed at import time. Load the ML runtime
+on demand and treat the configured weights directory as read-only.
 """
 
 from __future__ import annotations
@@ -224,6 +221,7 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
         from ltx_core.conditioning.types.reference_video_cond import VideoConditionByReferenceLatent
         from ltx_core.model.transformer import LTXVideoOnlyModelConfigurator
         from ltx_core.model.transformer.model import X0Model
+        from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
         from ltx_core.tools import VideoLatentTools
         from ltx_core.types import SpatioTemporalScaleFactors, VideoLatentShape, VideoPixelShape
         from ltx_pipelines.utils.blocks import ImageConditioner, VideoDecoder
@@ -232,6 +230,7 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
         from ltx_pipelines.utils.helpers import create_initial_video_latent
         from ltx_pipelines.utils.samplers import _step_state
         from ltx_pipelines.utils.types import ModalitySpec
+        from safetensors.torch import load_file
     except ImportError as exc:
         raise _WorkerFailure(
             "runtime_unavailable",
@@ -270,7 +269,6 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
 
     def load_transformer(path: Path, device: Any, resident_blocks: int | None, adapter: Path | None, strength: float) -> Any:
         from safetensors import safe_open
-        from safetensors.torch import load_file
 
         with safe_open(str(path), framework="pt", device="cpu") as handle:
             metadata = handle.metadata() or {}
@@ -283,7 +281,13 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
             raise _WorkerFailure("weights_unavailable", "The standalone LTX transformer config metadata is invalid", 4) from exc
         with torch.device("meta"):
             model = LTXVideoOnlyModelConfigurator.from_metadata({"config": config})
-        state = {key.removeprefix("model.diffusion_model."): value for key, value in load_file(str(path), device="cpu").items()}
+        # On Windows, even a small unmodified tensor can keep the entire
+        # copy-on-write file mapping committed alongside the merged LoRA weights.
+        backend = "pread" if os.name == "nt" and adapter is not None else "mmap"
+        state = {
+            key.removeprefix("model.diffusion_model."): value
+            for key, value in load_file(str(path), device="cpu", backend=backend).items()
+        }
         for name, module in list(model.named_modules()):
             if not isinstance(module, torch.nn.Linear) or f"{name}.weight_scale" not in state:
                 continue
@@ -404,21 +408,8 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
             )
             self.decoder = disable_memory_efficient_decode(decoder.eval())
 
+        @torch.inference_mode()
         def restore_canvas(self, crops: Any, lead: Any = None) -> Any:
-            from ltx_core.components.diffusion_steps import EulerDiffusionStep
-            from ltx_core.components.noisers import GaussianNoiser
-            from ltx_core.components.patchifiers import VideoLatentPatchifier
-            from ltx_core.conditioning.types.latent_cond import VideoConditionByLatentIndex
-            from ltx_core.conditioning.types.reference_video_cond import VideoConditionByReferenceLatent
-            from ltx_core.tools import VideoLatentTools
-            from ltx_core.types import SpatioTemporalScaleFactors, VideoLatentShape, VideoPixelShape
-            from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
-            from ltx_pipelines.utils.blocks.diffusion_stage import _build_state
-            from ltx_pipelines.utils.denoisers import SimpleDenoiser
-            from ltx_pipelines.utils.helpers import create_initial_video_latent
-            from ltx_pipelines.utils.samplers import _step_state
-            from ltx_pipelines.utils.types import ModalitySpec
-
             x = torch.from_numpy(np.ascontiguousarray(crops)).to(self.device).flip(-1)
             n, height, width = x.shape[:3]
             padded_frames = 8 * -(-(n - 1) // 8) + 1
@@ -455,17 +446,16 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
             generator = torch.Generator(device=self.device).manual_seed(42)
             state = _build_state(spec, tools, GaussianNoiser(generator=generator), self.dtype, self.device)
             sigmas = torch.tensor((1.0, 0.725, 0.0), device=self.device)
-            with torch.inference_mode():
-                for step in range(len(sigmas) - 1):
-                    result, _ = SimpleDenoiser()(self.model, state, None, sigmas, step, self.context, None)
-                    state = _step_state(state, result.denoised, EulerDiffusionStep(), sigmas, step)
-                latent_out = tools.unpatchify(tools.clear_conditioning(state)).latent
-                decoded = []
-                for frame_batch in self.decoder.decode_video(latent_out.to(self.vae_dtype), tiles, generator):
-                    remaining = n - sum(len(part) for part in decoded)
-                    decoded.append(frame_batch[:remaining].float().clamp(0, 1))
-                    if sum(len(part) for part in decoded) >= n:
-                        break
+            for step in range(len(sigmas) - 1):
+                result, _ = SimpleDenoiser()(self.model, state, None, sigmas, step, self.context, None)
+                state = _step_state(state, result.denoised, EulerDiffusionStep(), sigmas, step)
+            latent_out = tools.unpatchify(tools.clear_conditioning(state)).latent
+            decoded = []
+            for frame_batch in self.decoder.decode_video(latent_out.to(self.vae_dtype), tiles, generator):
+                remaining = n - sum(len(part) for part in decoded)
+                decoded.append(frame_batch[:remaining].float().clamp(0, 1))
+                if sum(len(part) for part in decoded) >= n:
+                    break
             out = torch.cat(decoded, dim=0)
             out = (out * 255.0 + 0.5).to(torch.uint8).flip(-1).cpu().numpy()
             if self.device.type == "cuda":
@@ -640,7 +630,7 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
             _read_tensor_bytes(work_dir, lead_desc, max_tensor_bytes) if lead_desc is not None else None
         )
 
-        # Import actual Kukkiri LTX runtime; fail as unavailable if absent.
+        # Resolve the worker runtime before checking its weight layout.
         np, LtxRestorer, kukkiri_weights, kukkiri_version = _import_runtime()
         runtime["kukkiri_version"] = kukkiri_version
         if LtxRestorer.__name__ == "StandaloneLtxRestorer":

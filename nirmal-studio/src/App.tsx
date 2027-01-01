@@ -70,7 +70,8 @@ import {
 } from './lib/upscalePicker'
 import { FxSurface3D, StudioVisualFxContext, type StudioVisualFxState } from './components/FxSurface3D'
 import { MaterialRippleButton } from './components/MaterialRippleButton'
-import { ModelHubPanel } from './components/ModelHubPanel'
+import { ModelHubPanel, withLicenseAcceptance } from './components/ModelHubPanel'
+import { licenseAccepted, pushLicenseChoice } from './lib/licenseAcceptance'
 import { MosaicSpanTrack } from './components/MosaicSpanTrack'
 import { ProStudioWorkspace } from './components/ProStudioWorkspace'
 import {
@@ -78,7 +79,12 @@ import {
   type IdentityAnchorMode,
   type RestorationSpecialistsValue,
 } from './components/RestorationSpecialistsPanel'
-import { RuntimeSetupCard } from './components/RuntimeSetupCard'
+import {
+  FirstLaunchSetupBanner,
+  REQUIRED_BOOTSTRAP_COMPONENTS,
+  RuntimeSetupCard,
+  useFirstLaunchBootstrap,
+} from './components/RuntimeSetupCard'
 import { IconBolt, IconMoon, IconSun, IconUpload } from './components/StudioIcons'
 import { IconTerminal, LiveTerminalLog } from './components/LiveTerminalLog'
 import { useLiveTerminalLogs, type LogStreamConnection } from './lib/logClient'
@@ -230,7 +236,7 @@ function StudioTabIcon({ id }: { id: StudioTabId }) {
 
 const initialStatus: ShellStatus = {
   appName: 'Nirmal Studio',
-  appVersion: '1.3.1',
+  appVersion: '1.4.0',
   stage: 'Stage 1',
   protocolVersion: 1,
   coreRuntimePresent: true,
@@ -306,6 +312,7 @@ export default function App({
   const [restorationSettings, setRestorationSettings] = useState<RestorationSettingsSubset>(() => ({
     ...DEFAULT_RESTORATION_SETTINGS_V2,
     model_id: 'kiyo-v4',
+    non_commercial_accepted: licenseAccepted(),
   }))
   const [performanceMode, setPerformanceMode] = useState<PerformanceMode>('balanced')
   const [identityAnchorMode, setIdentityAnchorMode] = useState<IdentityAnchorMode>('auto_closeups')
@@ -558,6 +565,25 @@ export default function App({
   const capabilitiesProbe: CapabilitiesProbe = apiV2Client === null
     ? { state: 'failed', message: 'API v2 is not connected, so host media capabilities were not requested.' }
     : currentProbe?.capabilities ?? { state: 'pending' }
+  const handleBootstrapConnectionRecovered = useCallback((nextStatus: ShellStatus, nextConnection: CoreConnection) => {
+    setStatus(nextStatus)
+    setConnection(nextConnection)
+    setMessage(
+      nextConnection.connected
+        ? 'Core connected after first-launch setup. Ready to start.'
+        : nextConnection.statusMessage,
+    )
+  }, [])
+  const firstLaunchBootstrap = useFirstLaunchBootstrap({
+    capabilities: capabilitiesProbe,
+    onConnectionRecovered: handleBootstrapConnectionRecovered,
+  })
+  const bootstrapMissingRequiredCount = useMemo(
+    () => firstLaunchBootstrap.status.components.filter(
+      (component) => REQUIRED_BOOTSTRAP_COMPONENTS.includes(component.id) && !component.installed,
+    ).length,
+    [firstLaunchBootstrap.status.components],
+  )
   const apiV2Readiness = buildApiV2Readiness(
     healthProbe,
     modelsProbe,
@@ -1089,7 +1115,7 @@ export default function App({
   const restorationBlocker = getRestorationBlockerForMode(
     upscaleMode,
     restorationSpecialistsValue,
-    restorationSettings.non_commercial_accepted ?? false,
+    restorationSettings.non_commercial_accepted ?? licenseAccepted(),
   )
 
   async function submitUpscale(kind: 'batch' | 'single') {
@@ -1323,6 +1349,11 @@ export default function App({
   const animateTabs = !liteMode && !gpuSaverActive && effectiveMotion === 'full'
   const isLightTheme = theme === 'paper'
   const coreBaseUrl = connection.connected && connection.port !== null ? `http://127.0.0.1:${connection.port}` : null
+  // Installing Nirmal Studio accepted the model licenses; record that with Core on every connect.
+  useEffect(() => {
+    if (!coreBaseUrl || !connection.sessionToken) return
+    void pushLicenseChoice(coreBaseUrl, { Authorization: `Bearer ${connection.sessionToken}` })
+  }, [coreBaseUrl, connection.sessionToken])
   const topBarHealth = useMemo<Record<string, unknown> | null>(() => (
     healthProbe.kind === 'valid'
       ? {
@@ -1504,6 +1535,27 @@ export default function App({
                 manifestUrl={customManifestUrl || undefined}
                 progress={updateProgress}
                 onSnoozed={handleUpdateSnoozed}
+              />
+
+              <FirstLaunchSetupBanner
+                desktopApp={firstLaunchBootstrap.desktopApp}
+                supported={firstLaunchBootstrap.status.supported}
+                phase={firstLaunchBootstrap.phase}
+                components={firstLaunchBootstrap.components}
+                missingRequiredCount={bootstrapMissingRequiredCount}
+                profile={firstLaunchBootstrap.computeProfile}
+                hasNvidiaCudaGpu={firstLaunchBootstrap.gpuDetection.detected}
+                gpuName={firstLaunchBootstrap.gpuDetection.gpuName}
+                error={firstLaunchBootstrap.error}
+                recoveryMessage={firstLaunchBootstrap.recoveryMessage}
+                recoveryDetail={firstLaunchBootstrap.recoveryDetail}
+                dismissed={firstLaunchBootstrap.dismissed}
+                cancelling={firstLaunchBootstrap.cancelling}
+                onCancel={() => void firstLaunchBootstrap.cancel()}
+                onRetry={() => void firstLaunchBootstrap.retry()}
+                onStart={() => void firstLaunchBootstrap.startPlan()}
+                onOpenSystem={() => setActiveTab('system')}
+                onDismiss={firstLaunchBootstrap.dismiss}
               />
 
               <header className="topbar nle-command-bar m3-top-app-bar">
@@ -2150,6 +2202,9 @@ export default function App({
                         sessionToken={connection.sessionToken}
                         coreConnected={connection.connected}
                         activeLoraPath={restorationSettings.lora_paths[0] ?? null}
+                        onLicenseAcceptedChange={(accepted) => {
+                          setRestorationSettings((current) => withLicenseAcceptance(current, accepted))
+                        }}
                         onActiveLoraChange={(path) => {
                           setRestorationSettings((current) => ({
                             ...current,
@@ -2185,6 +2240,7 @@ export default function App({
                     >
                       <RuntimeSetupCard
                         capabilities={capabilitiesProbe}
+                        bootstrap={firstLaunchBootstrap}
                         onRuntimeChanged={() => {
                           void Promise.all([loadShellStatus(), loadCoreConnection()]).then(([nextStatus, nextConnection]) => {
                             setStatus(nextStatus)

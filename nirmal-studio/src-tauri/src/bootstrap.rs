@@ -16,11 +16,15 @@ use uuid::Uuid;
 use zip::ZipArchive;
 
 const UV_ARCHIVE_URL: &str =
-    "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip";
+    "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip";
+const UV_ARCHIVE_SHA256: &str = "4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f";
 const FFMPEG_ARCHIVE_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 const LTX_REVISION: &str = "f0f2f8607189c78a72420b2b63cb1975b5eca179";
 const FASTER_WHISPER_REVISION: &str = "2ce7f9d7a9fbe315a5804a33bf7224d42e101174";
-const CUDA_INDEX: &str = "https://download.pytorch.org/whl/cu130";
+// Use the locked x64 Python 3.12 wheels directly. With uv's first-index
+// resolution, a global CUDA extra index can also shadow unrelated PyPI pins.
+const CUDA_TORCH: &str = "torch @ https://download-r2.pytorch.org/whl/cu130/torch-2.14.0%2Bcu130-cp312-cp312-win_amd64.whl#sha256=6a20371bf5af2af933a6149e5ec13f7ea7ad506276137dae9386f98d236c02ff";
+const CUDA_TORCHVISION: &str = "torchvision @ https://download-r2.pytorch.org/whl/cu130/torchvision-0.29.0%2Bcu130-cp312-cp312-win_amd64.whl#sha256=b33bbcaef5227b66de396163b7a8fb4d444072ffcc4d672774c7368db8f3a52a";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ComponentCheckStatus {
@@ -105,14 +109,43 @@ impl Default for BootstrapPaths {
     }
 }
 
-pub(crate) fn managed_uv_executable() -> Option<PathBuf> {
-    let path = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)?
-        .join("Nirmal Studio")
-        .join("tools")
-        .join("uv")
-        .join("uv.exe");
-    path.is_file().then_some(path)
+// First launch and the setup panel can request uv at the same time. Publish
+// one verified executable, then reuse it for every step of the installation.
+static UV_INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn ensure_uv(
+    paths: &BootstrapPaths,
+    cancel: &AtomicBool,
+    progress: impl FnMut(ArchiveProgress, &str),
+) -> Result<PathBuf, String> {
+    let _lock = UV_INSTALL_LOCK
+        .lock()
+        .map_err(|_| "uv installation lock failed.")?;
+    if paths.uv_executable.is_file() {
+        return Ok(paths.uv_executable.clone());
+    }
+    if let Some(path) = find_on_path_from(paths.search_path_dirs.as_deref(), "uv.exe") {
+        return Ok(path);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err("Installation cancelled by user.".into());
+    }
+    let url = env::var("NIRMAL_UV_ARCHIVE_URL").unwrap_or_else(|_| UV_ARCHIVE_URL.into());
+    let hash = env::var("NIRMAL_UV_ARCHIVE_SHA256").ok();
+    download_and_extract_archive_with_cancel(
+        &url,
+        hash.as_deref()
+            .or_else(|| (url == UV_ARCHIVE_URL).then_some(UV_ARCHIVE_SHA256)),
+        paths
+            .uv_executable
+            .parent()
+            .ok_or("Missing managed uv directory.")?,
+        ArchiveSelection::Uv,
+        cancel,
+        progress,
+    )
+    .map_err(|error| format!("Could not install uv for Windows x64: {error}"))?;
+    Ok(paths.uv_executable.clone())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -326,41 +359,9 @@ impl BootstrapManager {
         runtime: &CoreRuntime,
         paths: &BootstrapPaths,
     ) -> Result<PathBuf, String> {
-        let uv = if paths.uv_executable.is_file() {
-            paths.uv_executable.clone()
-        } else if let Some(path) = find_on_path("uv.exe").or_else(|| find_on_path("uv")) {
-            path
-        } else {
-            self.status_line(
-                runtime,
-                "uv_python",
-                "download",
-                "Downloading uv for Windows x64.",
-            );
-            let url = env::var("NIRMAL_UV_ARCHIVE_URL").unwrap_or_else(|_| UV_ARCHIVE_URL.into());
-            let hash = env::var("NIRMAL_UV_ARCHIVE_SHA256").ok();
-            download_and_extract_archive_with_cancel(
-                &url,
-                hash.as_deref(),
-                &paths
-                    .uv_executable
-                    .parent()
-                    .unwrap_or(&paths.tools_dir)
-                    .to_path_buf(),
-                ArchiveSelection::Uv,
-                &self.cancel,
-                |progress, message| {
-                    self.download_progress(
-                        runtime,
-                        "uv_python",
-                        "download",
-                        progress.percent,
-                        message,
-                    )
-                },
-            )?;
-            paths.uv_executable.clone()
-        };
+        let uv = ensure_uv(paths, &self.cancel, |progress, message| {
+            self.download_progress(runtime, "uv_python", "download", progress.percent, message)
+        })?;
 
         let managed_python_exists = find_python_under(&paths.python_install_dir).is_some();
         if !managed_python_exists {
@@ -372,7 +373,7 @@ impl BootstrapManager {
             );
             let mut command = Command::new(&uv);
             command
-                .args(["python", "install", "3.12"])
+                .args(["python", "install", "3.12", "--no-bin", "--no-registry"])
                 .env("UV_PYTHON_INSTALL_DIR", &paths.python_install_dir)
                 .env("UV_NO_CONFIG", "1");
             self.run_logged_command(runtime, "uv_python", "python", &mut command)?;
@@ -444,37 +445,48 @@ impl BootstrapManager {
             format!("Installing the {profile} Core AI Python stack."),
         );
 
+        // faster-whisper requires the onnxruntime namespace. The CPU and CUDA
+        // distributions install overlapping DLLs, so install its dependencies
+        // explicitly and keep exactly one provider distribution in each venv.
         let mut packages = vec![
-            "fastapi".to_owned(), "uvicorn".to_owned(), "websockets".to_owned(), "pydantic".to_owned(),
-            "numpy".to_owned(), "pillow".to_owned(), "scipy".to_owned(), "av".to_owned(),
-            "safetensors".to_owned(), "spandrel".to_owned(), "spandrel-extra-arches".to_owned(),
-            format!("faster-whisper @ git+https://github.com/SYSTRAN/faster-whisper.git@{FASTER_WHISPER_REVISION}"),
+            "fastapi==0.170.0",
+            "uvicorn==0.58.0",
+            "websockets==17.4",
+            "pydantic==2.14.4",
+            "numpy==2.5.5",
+            "pillow==13.0.0",
+            "scipy==1.18.1",
+            "av==19.1.0",
+            "safetensors==0.8.0",
+            "spandrel==0.4.2",
+            "spandrel-extra-arches==0.2.0",
+            "rfdetr==1.14.1",
+            "ctranslate2==4.9.5",
+            "huggingface-hub==2.8.0",
+            "tokenizers==0.23.3",
+            "tqdm==4.70.2",
         ];
         if profile == "cuda" {
             packages.extend([
-                "torch==2.14.0+cu130".into(),
-                "torchvision==0.29.0+cu130".into(),
-                "onnxruntime-gpu".into(),
-                "rfdetr".into(),
+                CUDA_TORCH,
+                CUDA_TORCHVISION,
+                "onnxruntime-gpu==1.32.0",
+                // CTranslate2 still loads cublas64_12.dll at inference time.
+                "nvidia-cublas-cu12==12.9.2.10",
+                "PyNvVideoCodec @ https://pypi.nvidia.com/pynvvideocodec/pynvvideocodec-3.0.0-cp312-cp312-win_amd64.whl#sha256=b0f68bd598b9f2db46e8e23abbf562d6c8c59c545135469859762fa909c168a7",
             ]);
         } else {
             packages.extend([
-                "torch".into(),
-                "torchvision".into(),
-                "onnxruntime".into(),
-                "rfdetr".into(),
+                "torch==2.14.0",
+                "torchvision==0.29.0",
+                "onnxruntime==1.32.0",
             ]);
         }
-        let mut command = Command::new(&uv);
-        command.args(["pip", "install", "--python"]).arg(&python);
-        if profile == "cuda" {
-            command.args(["--extra-index-url", CUDA_INDEX]);
-        }
-        command
-            .args(packages)
-            .env("UV_PYTHON_INSTALL_DIR", &paths.python_install_dir)
-            .env("UV_NO_CONFIG", "1");
-        self.run_logged_command(runtime, "ai_stack", "packages", &mut command)?;
+        self.install_packages(runtime, "ai_stack", &uv, &python, &packages)?;
+        let whisper = format!(
+            "faster-whisper @ https://github.com/SYSTRAN/faster-whisper/archive/{FASTER_WHISPER_REVISION}.zip"
+        );
+        self.install_packages(runtime, "ai_stack", &uv, &python, &["--no-deps", &whisper])?;
 
         let mut config = runtime.runtime_config_snapshot().config;
         config.python_executable = Some(python.to_string_lossy().into_owned());
@@ -486,6 +498,24 @@ impl BootstrapManager {
             "Saved the managed runtime Python in runtime_config.json.",
         );
         Ok(())
+    }
+
+    fn install_packages(
+        &self,
+        runtime: &CoreRuntime,
+        component: &str,
+        uv: &Path,
+        python: &Path,
+        packages: &[&str],
+    ) -> Result<(), String> {
+        let mut command = Command::new(uv);
+        command
+            .args(["pip", "install", "--python"])
+            .arg(python)
+            .args(packages)
+            .env("UV_PYTHON_INSTALL_DIR", self.paths().python_install_dir)
+            .env("UV_NO_CONFIG", "1");
+        self.run_logged_command(runtime, component, "packages", &mut command)
     }
 
     fn install_ltx_worker(
@@ -502,44 +532,34 @@ impl BootstrapManager {
             "packages",
             "Installing the pinned CUDA LTX worker dependencies.",
         );
-        let mut command = Command::new(&uv);
-        command
-            .args(["pip", "install", "--python"])
-            .arg(&python)
-            .args(["--extra-index-url", CUDA_INDEX])
-            .args([
-                "torch==2.14.0+cu130",
-                "torchvision==0.29.0+cu130",
-                "torchaudio==2.11.0+cu130",
-                "safetensors==0.8.0",
-                "numpy==2.5.5",
-                "einops",
-                "scipy",
-                "accelerate",
-                "colour-science",
-                "transformers>=5.8.0,<5.15",
-                "av",
-                "tqdm",
-                "pillow",
-                "openimageio",
-                "cloudpickle>=3.1",
-            ])
-            .env("UV_PYTHON_INSTALL_DIR", &paths.python_install_dir)
-            .env("UV_NO_CONFIG", "1");
-        self.run_logged_command(runtime, "ltx_worker", "packages", &mut command)?;
-
-        let core = format!("ltx-core @ git+https://github.com/Lightricks/LTX-2.git@{LTX_REVISION}#subdirectory=packages/ltx-core");
-        let pipelines = format!("ltx-pipelines @ git+https://github.com/Lightricks/LTX-2.git@{LTX_REVISION}#subdirectory=packages/ltx-pipelines");
-        let mut command = Command::new(&uv);
-        command
-            .args(["pip", "install", "--python"])
-            .arg(&python)
-            .arg("--no-deps")
-            .arg(core)
-            .arg(pipelines)
-            .env("UV_PYTHON_INSTALL_DIR", &paths.python_install_dir)
-            .env("UV_NO_CONFIG", "1");
-        self.run_logged_command(runtime, "ltx_worker", "packages", &mut command)?;
+        let packages = [
+            CUDA_TORCH,
+            CUDA_TORCHVISION,
+            "torchaudio @ https://download-r2.pytorch.org/whl/cu130/torchaudio-2.11.0%2Bcu130-cp312-cp312-win_amd64.whl#sha256=f74949f9ace1e4a6cf9468bdb3211b9cfa0af6ea348125471ac71c8621d6c77d",
+            "safetensors==0.8.0",
+            "numpy==2.5.5",
+            "einops==0.8.2",
+            "scipy==1.18.1",
+            "accelerate==1.16.0",
+            "colour-science==0.4.7",
+            "transformers==5.14.1",
+            "av==19.1.0",
+            "tqdm==4.70.2",
+            "pillow==13.0.0",
+            "openimageio==3.2.4.0",
+            "cloudpickle==3.1.3",
+        ];
+        self.install_packages(runtime, "ltx_worker", &uv, &python, &packages)?;
+        let archive = format!("https://github.com/Lightricks/LTX-2/archive/{LTX_REVISION}.zip");
+        let core = format!("ltx-core @ {archive}#subdirectory=packages/ltx-core");
+        let pipelines = format!("ltx-pipelines @ {archive}#subdirectory=packages/ltx-pipelines");
+        self.install_packages(
+            runtime,
+            "ltx_worker",
+            &uv,
+            &python,
+            &["--no-deps", &core, &pipelines],
+        )?;
 
         let mut config = runtime.runtime_config_snapshot().config;
         config.ltx_worker_python = Some(python.to_string_lossy().into_owned());
@@ -569,7 +589,13 @@ impl BootstrapManager {
         );
         let mut command = Command::new(uv);
         command
-            .args(["venv", "--python", "3.12"])
+            .args([
+                "venv",
+                "--managed-python",
+                "--python",
+                "3.12",
+                "--allow-existing",
+            ])
             .arg(venv_dir)
             .env("UV_PYTHON_INSTALL_DIR", self.paths().python_install_dir)
             .env("UV_NO_CONFIG", "1");
@@ -874,21 +900,29 @@ fn open_allowed_url(initial_url: &str) -> Result<ureq::Response, String> {
         .build();
     for _ in 0..9 {
         validate_download_url(&url)?;
-        match agent.get(&url).call() {
-            Ok(response) => return Ok(response),
-            Err(ureq::Error::Status(code, response))
-                if matches!(code, 301 | 302 | 303 | 307 | 308) =>
-            {
-                let location = response.header("location").ok_or_else(|| {
-                    "Archive redirect did not include a Location header.".to_owned()
-                })?;
-                url = resolve_redirect(&url, location)?;
-            }
-            Err(ureq::Error::Status(code, _)) => {
-                return Err(format!("Archive server returned HTTP {code}."))
+        // With redirects disabled ureq returns 3xx responses as Ok, often
+        // with an empty body. Only pass the final archive body to the hasher.
+        let response = match agent.get(&url).call() {
+            Ok(response) if matches!(response.status(), 301 | 302 | 303 | 307 | 308) => response,
+            Ok(response) if response.status() == 200 => return Ok(response),
+            Ok(response) | Err(ureq::Error::Status(_, response)) => {
+                return Err(format!(
+                    "Archive server returned HTTP {}.",
+                    response.status()
+                ))
             }
             Err(error) => return Err(format!("Archive download request failed: {error}")),
+        };
+        let location = response
+            .header("location")
+            .ok_or("Archive redirect omitted Location.")?;
+        let next = tauri::Url::parse(&url)
+            .and_then(|current| current.join(location))
+            .map_err(|_| "Archive redirect URL is malformed.")?;
+        if url.starts_with("https://") && next.scheme() != "https" {
+            return Err("Archive redirects must not downgrade HTTPS.".into());
         }
+        url = next.to_string();
     }
     Err("Archive download exceeded the redirect limit.".into())
 }
@@ -926,30 +960,6 @@ pub fn validate_download_url(url: &str) -> Result<(), String> {
                 .into(),
         )
     }
-}
-
-fn resolve_redirect(current: &str, location: &str) -> Result<String, String> {
-    if location.starts_with("https://") || location.starts_with("http://") {
-        return Ok(location.to_owned());
-    }
-    let scheme_end = current
-        .find("://")
-        .ok_or_else(|| "Current archive URL is malformed.".to_owned())?
-        + 3;
-    let authority_end = current[scheme_end..]
-        .find('/')
-        .map(|index| scheme_end + index)
-        .unwrap_or(current.len());
-    let base = &current[..authority_end];
-    if location.starts_with('/') {
-        return Ok(format!("{base}{location}"));
-    }
-    let directory = current
-        .rfind('/')
-        .filter(|index| *index >= authority_end)
-        .map(|index| &current[..=index])
-        .unwrap_or_else(|| current);
-    Ok(format!("{directory}{location}"))
 }
 
 fn extract_archive_atomically(
@@ -1126,7 +1136,7 @@ pub fn check_bootstrap_status(
         .filter(|path| path.is_file());
     let python_312 = find_python_under(&paths.python_install_dir)
         .into_iter()
-        .chain(configured_python)
+        .chain(configured_python.iter().cloned())
         .chain(find_on_path_from(
             paths.search_path_dirs.as_deref(),
             "python.exe",
@@ -1150,26 +1160,14 @@ pub fn check_bootstrap_status(
         find_on_path_from(paths.search_path_dirs.as_deref(), "ffprobe.exe")
     };
     let ffmpeg_installed = ffmpeg.is_some() && ffprobe.is_some();
-    let runtime_managed = paths.runtime_venv_dir.join("Scripts").join("python.exe");
-    let runtime_python = if runtime_managed.is_file() {
-        Some(runtime_managed)
-    } else {
-        config
-            .python_executable
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|path| path.is_file())
-    };
-    let ltx_managed = paths.ltx_worker_venv_dir.join("Scripts").join("python.exe");
-    let ltx_python = if ltx_managed.is_file() {
-        Some(ltx_managed)
-    } else {
-        config
-            .ltx_worker_python
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|path| path.is_file())
-    };
+    // uv creates python.exe before it installs any packages. Only a successful
+    // install saves the interpreter in Studio's runtime configuration.
+    let runtime_python = configured_python;
+    let ltx_python = config
+        .ltx_worker_python
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|path| path.is_file());
     let components = vec![
         component_status(
             "uv_python",
@@ -1314,10 +1312,6 @@ fn is_python_312(path: &Path) -> bool {
         return false;
     };
     output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "3.12"
-}
-
-fn find_on_path(executable: &str) -> Option<PathBuf> {
-    find_on_path_from(None, executable)
 }
 
 fn find_on_path_from(directories: Option<&[PathBuf]>, executable: &str) -> Option<PathBuf> {

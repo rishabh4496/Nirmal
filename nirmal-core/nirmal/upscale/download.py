@@ -9,9 +9,13 @@ Guarantees:
 
 * Only HTTPS URLs are requested, including every redirect target. Rejected
   redirects close their underlying response stream and redact query strings.
-* Bytes stream into a private staging directory under ``weights_root`` and are
-  hashed as they arrive. Transfers abort immediately if streamed bytes exceed
-  the pinned ``expected_bytes`` or declared ``Content-Length``.
+* Bytes stream into ``<weights_root>/.nirmal-partial/`` and are hashed as they
+  arrive. Transfers abort immediately if streamed bytes exceed the pinned
+  ``expected_bytes``.
+* A partial survives a killed process or a dropped connection and is resumed
+  with an HTTP Range request; cancellation and integrity failures remove it. An
+  injected ``opener`` receives that request only if it has a ``headers``
+  parameter, otherwise the transfer restarts from zero.
 * Existing valid files matching exact size and SHA-256 return
   ``already_installed`` without any network request. Existing mismatched files
   are never overwritten.
@@ -27,10 +31,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import os
 import re
-import secrets
-import shutil
 import stat
 import threading
 import time
@@ -39,6 +42,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
+
+from nirmal.models.downloader import PartialDownload, _Cancelled, _content_length, _Failure
 
 from . import registry
 
@@ -50,7 +55,6 @@ __all__ = [
 ]
 
 HF_ORIGIN = "https://huggingface.co"
-STAGING_PREFIX = ".nirmal-upscale-download-"
 _TRANSFER_CHUNK_BYTES = 1024 * 1024
 _TIMEOUT_SECONDS = 60.0
 _RENAME_MAX_ATTEMPTS = 5
@@ -63,7 +67,7 @@ _URL_QUERY_RE = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>)]*")
 
 Stage = Literal["downloading", "verifying", "installing"]
 Status = Literal["installed", "already_installed", "cancelled", "failed"]
-Opener = Callable[[str, float], Any]
+Opener = Callable[..., Any]  # (url, timeout), optionally with ``headers``
 
 
 class UpscaleDownloadTransportError(OSError):
@@ -100,17 +104,6 @@ class UpscaleDownloadResult:
     def ready(self) -> bool:
         """True when the verified artifact is present at ``artifact_path``."""
         return self.status in ("installed", "already_installed")
-
-
-class _Failure(Exception):
-    def __init__(self, reason_code: str, reason: str) -> None:
-        super().__init__(reason)
-        self.reason_code = reason_code
-        self.reason = reason
-
-
-class _Cancelled(Exception):
-    pass
 
 
 def _describe(url: str) -> str:
@@ -178,43 +171,31 @@ def _https_only_opener() -> Any:
     return urllib.request.build_opener(_HttpsOnlyRedirects)
 
 
-def _open_https(url: str, timeout: float) -> Any:
+def _open_https(url: str, timeout: float, headers: dict[str, str] | None = None) -> Any:
     import urllib.request
 
     _require_https(url)
-    request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT}, method="GET")
+    request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT, **(headers or {})}, method="GET")
     return _https_only_opener().open(request, timeout=timeout)
 
 
-def _open_response(opener: Opener, url: str) -> Any:
+def _accepts_headers(opener: Opener) -> bool:
     try:
-        _require_https(url)
-        response = opener(url, _TIMEOUT_SECONDS)
-    except (OSError, ValueError) as exc:
-        raise _Failure(
-            "download_failed",
-            f"Could not open pinned upscaler URL: {_redact_query_strings(str(exc))}",
-        ) from exc
+        return "headers" in inspect.signature(opener).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _open_response(opener: Opener, url: str, headers: dict[str, str]) -> Any:
+    _require_https(url)
+    extra = {"headers": headers} if headers and _accepts_headers(opener) else {}
+    response = opener(url, _TIMEOUT_SECONDS, **extra)
     try:
         _require_https(response.geturl())
     except UpscaleDownloadTransportError as exc:
         response.close()
         raise _Failure("download_failed", str(exc)) from exc
     return response
-
-
-def _content_length(response: Any) -> int | None:
-    headers = getattr(response, "headers", None)
-    if headers is None:
-        return None
-    encoding = str(headers.get("Content-Encoding") or "identity").strip().lower()
-    if encoding not in ("", "identity"):
-        return None
-    raw = headers.get("Content-Length")
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    return int(text) if text.isascii() and text.isdigit() else None
 
 
 def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
@@ -371,7 +352,7 @@ def download_upscale_model(
 ) -> UpscaleDownloadResult:
     """Download, verify, and atomically place a pinned upscaler artifact under ``weights_root``."""
     artifact_path: Path | None = None
-    staging: Path | None = None
+    partial: PartialDownload | None = None
     try:
         spec, url, rel_filename, expected_bytes, expected_sha = _validate_spec(
             model_id,
@@ -401,73 +382,28 @@ def download_upscale_model(
                 "The existing file was left unchanged.",
             )
 
-        candidate_staging = root / f"{STAGING_PREFIX}{secrets.token_hex(8)}"
-        candidate_staging.mkdir()
-        staging = candidate_staging
-
-        staged_file = staging / Path(rel_filename).name
-        response = _open_response(opener or _open_https, url)
-        try:
-            declared_total = _content_length(response)
-            if declared_total is not None and declared_total != expected_bytes:
-                raise _Failure(
-                    "size_mismatch",
-                    f"{rel_filename} declared Content-Length {declared_total} != pinned expected_bytes {expected_bytes}.",
-                )
-            digest = hashlib.sha256()
-            received = 0
-            try:
-                with open(staged_file, "xb") as output:
-                    while True:
-                        _raise_if_cancelled(cancel_event)
-                        try:
-                            chunk = response.read(_TRANSFER_CHUNK_BYTES)
-                        except OSError as exc:
-                            raise _Failure(
-                                "download_failed",
-                                f"Transfer of {rel_filename} failed: {exc}",
-                            ) from exc
-                        if not chunk:
-                            break
-                        next_received = received + len(chunk)
-                        if next_received > expected_bytes:
-                            raise _Failure(
-                                "size_mismatch",
-                                f"{rel_filename} exceeded pinned expected_bytes ({expected_bytes}).",
-                            )
-                        output.write(chunk)
-                        digest.update(chunk)
-                        received = next_received
-                        _emit(progress, "downloading", model_id, rel_filename, received, expected_bytes)
-            except OSError as exc:
-                raise _Failure("io_error", f"Could not write staged {rel_filename}: {exc}") from exc
-
-            if received != expected_bytes:
-                raise _Failure(
-                    "size_mismatch",
-                    f"{rel_filename} ended after {received} bytes; expected {expected_bytes}.",
-                )
-            _emit(progress, "verifying", model_id, rel_filename, received, expected_bytes)
-            observed_sha = digest.hexdigest()
-            if not hmac.compare_digest(observed_sha, expected_sha):
-                raise _Failure(
-                    "artifact_hash_mismatch",
-                    f"SHA-256 mismatch for downloaded {rel_filename}; nothing was installed.",
-                )
-        finally:
-            response.close()
+        partial = PartialDownload(root, rel_filename, expected_bytes, expected_sha)
+        partial.lock()
+        active_opener = opener or _open_https
+        partial.fetch(
+            lambda headers: _open_response(active_opener, url, headers),
+            name=rel_filename,
+            label="upscaler",
+            chunk_bytes=_TRANSFER_CHUNK_BYTES,
+            cancel_event=cancel_event,
+            emit=lambda stage, done: _emit(progress, stage, model_id, rel_filename, done, expected_bytes),
+        )
 
         _raise_if_cancelled(cancel_event)
-        _emit(progress, "installing", model_id, rel_filename, received, expected_bytes)
+        _emit(progress, "installing", model_id, rel_filename, expected_bytes, expected_bytes)
         if os.path.lexists(artifact_path):
+            partial.discard()
             raise _Failure(
                 "destination_appeared",
                 f"{artifact_path} appeared during the download; existing contents were left unchanged.",
             )
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        _rename_into_place(staged_file, artifact_path)
-        shutil.rmtree(staging, ignore_errors=True)
-        staging = None
+        _rename_into_place(partial.path, artifact_path)
 
         return UpscaleDownloadResult(
             status="installed",
@@ -476,13 +412,13 @@ def download_upscale_model(
             model_id=model_id,
             artifact_path=artifact_path,
             sha256=expected_sha,
-            bytes_written=received,
+            bytes_written=expected_bytes,
         )
     except _Cancelled:
         return UpscaleDownloadResult(
             status="cancelled",
             reason_code="cancelled",
-            reason="Upscaler download was cancelled; partial files were removed.",
+            reason="Upscaler download was cancelled.",
             model_id=model_id,
             artifact_path=artifact_path,
         )
@@ -503,5 +439,5 @@ def download_upscale_model(
             artifact_path=artifact_path,
         )
     finally:
-        if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
+        if partial is not None:
+            partial.close(cancel_event)

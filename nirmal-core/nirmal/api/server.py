@@ -102,6 +102,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     from nirmal.core import JobStore
+    from nirmal.model_paths import default_models_root
+
+    # Engines and worker processes read this to find what the Model Hub downloaded.
+    os.environ.setdefault("NIRMAL_MODELS_ROOT", str(default_models_root()))
 
     from .app import create_app
 
