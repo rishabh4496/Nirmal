@@ -241,6 +241,7 @@ impl BootstrapManager {
 
         let paths = self.paths();
         let result = self.install_requested(runtime, &paths, &component, &profile);
+        clear_python_probe_cache();
         if let Ok(mut state) = self.state.lock() {
             state.installing = false;
             state.active_component = None;
@@ -1297,21 +1298,48 @@ fn find_python_under(root: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|path| is_python_312(path))
 }
 
+/// Upper bound for one interpreter probe. A hung Windows Store App Execution Alias
+/// `python.exe` must never freeze a status poll, so the probe job is killed on expiry.
+const PYTHON_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a probe result is reused. Status polling runs every few seconds, so this
+/// keeps it from re-spawning every candidate interpreter on each poll.
+const PYTHON_PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+const PYTHON_PROBE_CACHE_CAPACITY: usize = 32;
+
+/// Recent probe results keyed by interpreter path: (path, checked at, is 3.12).
+static PYTHON_PROBE_CACHE: Mutex<Vec<(PathBuf, std::time::Instant, bool)>> = Mutex::new(Vec::new());
+
 fn is_python_312(path: &Path) -> bool {
+    let now = std::time::Instant::now();
+    if let Ok(cache) = PYTHON_PROBE_CACHE.lock() {
+        if let Some((_, checked_at, is_312)) = cache.iter().find(|(cached, _, _)| cached == path) {
+            if now.duration_since(*checked_at) < PYTHON_PROBE_CACHE_TTL {
+                return *is_312;
+            }
+        }
+    }
     let mut command = Command::new(path);
     command.args([
         "-c",
         "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')",
     ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::core_runtime::WINDOWS_CREATE_NO_WINDOW);
+    let is_312 = crate::core_runtime::run_bounded_probe(&mut command, PYTHON_PROBE_TIMEOUT)
+        .is_some_and(|version| version == "3.12");
+    if let Ok(mut cache) = PYTHON_PROBE_CACHE.lock() {
+        cache.retain(|(cached, _, _)| cached != path);
+        cache.push((path.to_path_buf(), now, is_312));
+        if cache.len() > PYTHON_PROBE_CACHE_CAPACITY {
+            cache.remove(0);
+        }
     }
-    let Ok(output) = command.output() else {
-        return false;
-    };
-    output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "3.12"
+    is_312
+}
+
+/// Drops cached probes so an installation that just finished is seen immediately.
+fn clear_python_probe_cache() {
+    if let Ok(mut cache) = PYTHON_PROBE_CACHE.lock() {
+        cache.clear();
+    }
 }
 
 fn find_on_path_from(directories: Option<&[PathBuf]>, executable: &str) -> Option<PathBuf> {

@@ -889,6 +889,11 @@ where
     validate_url(&asset.url)?;
     let response = get_following_redirects(&asset.url)?;
     let mut reader = response.into_reader();
+    // A crash mid-download leaves this staging-owned partial behind. Remove it so the
+    // first retry starts cleanly instead of failing create_new on the first attempt.
+    if fs::symlink_metadata(path).is_ok() {
+        fs::remove_file(path)?;
+    }
     let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut hasher = Sha256::new();
     let mut downloaded = 0u64;
@@ -1449,7 +1454,8 @@ fn validate_url(url: &str) -> Result<(), UpdateError> {
     let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
         UpdateError::new("insecure_url", "Loopback HTTP URLs must specify a port.")
     })?;
-    let loopback_host = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
+    let loopback_host =
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
     let valid_port = port.parse::<u16>().map(|value| value > 0).unwrap_or(false);
     if loopback_host && valid_port {
         Ok(())
@@ -1613,6 +1619,9 @@ mod tests {
         assert!(validate_url("https://example.com/update.json").is_ok());
         assert!(validate_url("http://127.0.0.1:3100/update.json").is_ok());
         assert!(validate_url("http://localhost:3100/update.json").is_ok());
+        assert!(validate_url("http://[::1]:3100/update.json").is_ok());
+        assert!(validate_url("http://[::1]/update.json").is_err());
+        assert!(validate_url("http://127.0.0.2:3100/update.json").is_err());
         assert!(validate_url("http://example.com/update.json").is_err());
         assert!(validate_url("http://localhost/update.json").is_err());
         assert!(validate_url("https://user:pass@example.com/update.json").is_err());

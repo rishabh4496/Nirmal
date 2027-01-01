@@ -237,6 +237,19 @@ export function createUnsupportedUpdateState(
   }
 }
 
+const LOOPBACK_HTTP_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+function isLoopbackHttpAuthority(raw: string, hostname: string): boolean {
+  if (!LOOPBACK_HTTP_HOSTS.has(hostname.toLowerCase())) return false
+  const schemeEnd = raw.indexOf('://')
+  if (schemeEnd < 0) return false
+  const authority = raw.slice(schemeEnd + 3).split(/[/?#]/, 1)[0] ?? ''
+  const match = /^(.*):([0-9]+)$/.exec(authority)
+  if (!match) return false
+  const port = Number(match[2])
+  return port > 0 && port <= 65535
+}
+
 export function validateManifestUrl(raw: string): {
   valid: boolean
   normalized: string
@@ -260,6 +273,15 @@ export function validateManifestUrl(raw: string): {
         valid: false,
         normalized: trimmed,
         error: 'Update feed URL must not include embedded credentials.',
+      }
+    }
+    // Mirrors updater.rs validate_url: plain HTTP is allowed only for loopback hosts
+    // with an explicit, non-zero port. Every other host must use HTTPS.
+    if (parsed.protocol === 'http:' && !isLoopbackHttpAuthority(trimmed, parsed.hostname)) {
+      return {
+        valid: false,
+        normalized: trimmed,
+        error: 'Plain HTTP is allowed only for localhost, 127.0.0.1, or [::1] with an explicit port.',
       }
     }
     return { valid: true, normalized: parsed.toString(), error: null }

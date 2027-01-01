@@ -615,6 +615,9 @@ class PartialDownload:
                         digest.update(chunk)
                         received += len(chunk)
                         emit("downloading", received)
+                    # Make the partial durable before it is hashed or renamed into place.
+                    output.flush()
+                    os.fsync(output.fileno())
             except OSError as exc:
                 raise _Failure("io_error", f"Could not write partial {name}: {exc}") from exc
 

@@ -60,26 +60,36 @@ fn get_runtime_config(runtime: State<'_, std::sync::Arc<CoreRuntime>>) -> Runtim
 }
 
 #[tauri::command]
-fn save_runtime_config(
+async fn save_runtime_config(
     config: UserRuntimeConfig,
     runtime: State<'_, std::sync::Arc<CoreRuntime>>,
 ) -> Result<RuntimeRestartStatus, String> {
-    let core_connection = runtime.save_runtime_config(config)?;
-    Ok(RuntimeRestartStatus {
-        shell_status: shell_status(&runtime, &core_connection),
-        core_connection,
+    let runtime = std::sync::Arc::clone(&runtime);
+    tauri::async_runtime::spawn_blocking(move || -> Result<RuntimeRestartStatus, String> {
+        let core_connection = runtime.save_runtime_config(config)?;
+        Ok(RuntimeRestartStatus {
+            shell_status: shell_status(&runtime, &core_connection),
+            core_connection,
+        })
     })
+    .await
+    .map_err(|error| format!("Saving the runtime configuration failed: {error}"))?
 }
 
 #[tauri::command]
-fn reset_runtime_config(
+async fn reset_runtime_config(
     runtime: State<'_, std::sync::Arc<CoreRuntime>>,
 ) -> Result<RuntimeRestartStatus, String> {
-    let core_connection = runtime.reset_runtime_config()?;
-    Ok(RuntimeRestartStatus {
-        shell_status: shell_status(&runtime, &core_connection),
-        core_connection,
+    let runtime = std::sync::Arc::clone(&runtime);
+    tauri::async_runtime::spawn_blocking(move || -> Result<RuntimeRestartStatus, String> {
+        let core_connection = runtime.reset_runtime_config()?;
+        Ok(RuntimeRestartStatus {
+            shell_status: shell_status(&runtime, &core_connection),
+            core_connection,
+        })
     })
+    .await
+    .map_err(|error| format!("Resetting the runtime configuration failed: {error}"))?
 }
 
 #[tauri::command]
@@ -97,10 +107,25 @@ fn clear_core_logs(runtime: State<'_, std::sync::Arc<CoreRuntime>>) -> u64 {
 }
 
 #[tauri::command]
-fn get_standalone_bootstrap_status(
+async fn get_standalone_bootstrap_status(
     manager: State<'_, bootstrap::BootstrapManager>,
-) -> bootstrap::StandaloneBootstrapStatus {
-    manager.status()
+    runtime: State<'_, std::sync::Arc<CoreRuntime>>,
+) -> Result<bootstrap::StandaloneBootstrapStatus, String> {
+    // Status probes spawn interpreters; keep them off the UI thread.
+    let manager = manager.inner().clone();
+    let runtime = std::sync::Arc::clone(&runtime);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut status = manager.status();
+        // A packaged first-run bootstrap is an install too: report it so the setup card
+        // offers Cancel and does not start a competing install.
+        if runtime.is_session_building() && !status.installing {
+            status.installing = true;
+            status.active_component = Some("uv_python".to_owned());
+        }
+        status
+    })
+    .await
+    .map_err(|error| format!("Standalone status check failed: {error}"))
 }
 
 #[tauri::command]
@@ -122,8 +147,67 @@ async fn install_standalone_component(
 }
 
 #[tauri::command]
-fn cancel_standalone_install(manager: State<'_, bootstrap::BootstrapManager>) -> bool {
-    manager.cancel()
+fn cancel_standalone_install(
+    manager: State<'_, bootstrap::BootstrapManager>,
+    runtime: State<'_, std::sync::Arc<CoreRuntime>>,
+) -> bool {
+    // Cancels a component install and/or the packaged first-run bootstrap. Both share
+    // the job-tree kill path, so the uv process tree is terminated either way.
+    let install_cancelled = manager.cancel();
+    let startup_cancelled = runtime.cancel_session_build();
+    install_cancelled || startup_cancelled
+}
+
+/// Reveals a local output file in Windows Explorer with it selected.
+#[tauri::command]
+async fn open_output_in_explorer(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || reveal_output_in_explorer(&path))
+        .await
+        .map_err(|error| format!("Opening the output location failed: {error}"))?
+}
+
+fn reveal_output_in_explorer(raw: &str) -> Result<String, String> {
+    use std::path::{Component, Path};
+
+    let requested = raw.trim();
+    if requested.is_empty() {
+        return Err("No output path was provided.".to_owned());
+    }
+    if requested.starts_with("\\\\") || requested.starts_with("//") {
+        return Err("Network (UNC) paths cannot be opened from Nirmal Studio.".to_owned());
+    }
+    if Path::new(requested)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("Output paths must not contain '..' segments.".to_owned());
+    }
+    let canonical = std::fs::canonicalize(requested)
+        .map_err(|_| "The output path does not exist on disk.".to_owned())?;
+    let display = canonical.to_string_lossy().into_owned();
+    if display.starts_with(r"\\?\UNC\") {
+        return Err("Network (UNC) paths cannot be opened from Nirmal Studio.".to_owned());
+    }
+    let display = display.strip_prefix(r"\\?\").unwrap_or(&display).to_owned();
+    launch_explorer_select(&display)?;
+    Ok(display)
+}
+
+#[cfg(windows)]
+fn launch_explorer_select(path: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // Detached: Explorer is a GUI process and is never waited on. The path is quoted
+    // with raw_arg so Rust does not re-escape the /select, argument.
+    std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{path}\""))
+        .spawn()
+        .map(|_child| ())
+        .map_err(|error| format!("Could not open Windows Explorer: {error}"))
+}
+
+#[cfg(not(windows))]
+fn launch_explorer_select(_path: &str) -> Result<(), String> {
+    Err("Opening the output location is supported on Windows only.".to_owned())
 }
 
 #[tauri::command]
@@ -280,11 +364,15 @@ pub fn run() {
             let resource_dir = app.path().resource_dir().ok();
             let app_data_dir = app.path().app_data_dir().ok();
             let app_handle = app.handle().clone();
-            app.manage(std::sync::Arc::new(CoreRuntime::start_with_app_handle(
+            let runtime = std::sync::Arc::new(CoreRuntime::new_pending(
                 resource_dir,
                 app_data_dir,
                 Some(app_handle),
-            )));
+            ));
+            app.manage(std::sync::Arc::clone(&runtime));
+            // A first-run packaged bootstrap can take minutes. Start it on a background
+            // thread so the native window paints now; status reports "starting" until then.
+            runtime.spawn_startup();
             let bootstrap_manager = bootstrap::BootstrapManager::default();
             bootstrap_manager.set_app_handle(app.handle().clone());
             if let Some(app_data_dir) = app.path().app_data_dir().ok() {
@@ -313,7 +401,8 @@ pub fn run() {
             upscale_picker::pick_upscale_files,
             upscale_picker::pick_upscale_folder,
             upscale_picker::pick_output_directory,
-            upscale_picker::inspect_upscale_source_path
+            upscale_picker::inspect_upscale_source_path,
+            open_output_in_explorer
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nirmal Studio");

@@ -507,6 +507,8 @@ def _stage_pinned_files(
                     # Removable drives (e.g. exFAT) may not support hard links.
                     with partial.path.open("rb") as source, (staging / filename).open("xb") as target:
                         shutil.copyfileobj(source, target, _TRANSFER_CHUNK_BYTES)
+                        target.flush()
+                        os.fsync(target.fileno())
             yield sum(sizes[name] for name, _ in pins)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
@@ -530,6 +532,8 @@ def _write_revision_marker(staging: Path, checkpoint_id: str = engine.CHECKPOINT
     checkpoint_spec = engine._CHECKPOINT_BY_ID[checkpoint_id]
     with open(staging / REVISION_MARKER, "x", encoding="utf-8", newline="\n") as marker:
         marker.write(f"{checkpoint_spec.revision}\n")
+        marker.flush()
+        os.fsync(marker.fileno())
 
 
 def _emit(
