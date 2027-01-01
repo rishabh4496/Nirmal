@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CoreConnection } from '../lib/coreClient'
 import {
+  cancelModelDownload,
+  fetchModelHub,
+  getModelDownloadSnapshot,
+  getModelHubSummary,
+  importKukkiriFolder,
+  isModelDownloading as isDownloading,
   normalizeHubItem,
-  type BackendDownloadState,
+  saveHuggingFaceToken,
+  startModelDownload,
   type HubModelEntry,
-  type RawHubModelItem,
-} from './ModelHubPanel'
+} from '../lib/modelHubClient'
 import { IconCheck, IconDownload, IconLayers, IconRefresh, IconX } from './StudioIcons'
 
 export interface TopBarModelPopoverProps {
@@ -15,9 +21,19 @@ export interface TopBarModelPopoverProps {
   fetchImpl?: typeof fetch
 }
 
-export const MODEL_HUB_PATH = '/api/v1/models/hub'
-export const KUKKIRI_IMPORT_PATH = '/api/v1/models/import-kukkiri'
-export const HUGGINGFACE_TOKEN_PATH = '/api/v1/credentials/huggingface'
+export {
+  HUGGINGFACE_TOKEN_PATH,
+  KUKKIRI_IMPORT_PATH,
+  MODEL_HUB_PATH,
+  cancelModelDownload,
+  fetchModelHub,
+  getModelDownloadSnapshot,
+  getModelHubSummary,
+  importKukkiriFolder,
+  parseModelHubItems,
+  saveHuggingFaceToken,
+  startModelDownload,
+} from '../lib/modelHubClient'
 
 const MODEL_POPOVER_STYLES = `
 .nrm-model-widget { position: relative; display: inline-flex; align-items: center; }
@@ -28,12 +44,9 @@ const MODEL_POPOVER_STYLES = `
 .nrm-popover-panel.nrm-model-panel { position: absolute; z-index: 1000; top: calc(100% + 8px); right: 0; display: flex; flex-direction: column; width: min(520px, calc(100vw - 24px)); max-height: min(78vh, 700px); padding: 14px; border: 1px solid var(--pro-border-strong, var(--nrm-border-strong, #515b64)); border-radius: 8px; color: var(--pro-text, var(--nrm-text-primary, #f2f4f6)); background: var(--pro-popover-bg, var(--nrm-bg-panel, #202428)); box-shadow: var(--pro-shadow-popover, var(--nrm-shadow-popover, 0 10px 28px rgba(0,0,0,.32))); }
 .nrm-model-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .nrm-model-panel-head h2 { margin: 0; font-size: 14px; font-weight: 650; }
-.nrm-model-close { display: inline-grid; place-items: center; width: 28px; height: 28px; border: 1px solid transparent; border-radius: 5px; color: inherit; background: transparent; cursor: pointer; }
-.nrm-model-close:hover { background: var(--pro-hover, var(--nrm-bg-raised, #292e33)); }
+.nrm-model-close { display: inline-grid; place-items: center; width: 28px; height: 28px; border: 1px solid transparent; border-radius: 5px; color: inherit; background: transparent; cursor: pointer; } .nrm-model-close:hover { background: var(--pro-hover, var(--nrm-bg-raised, #292e33)); }
 .nrm-model-summary { display: grid; grid-template-columns: repeat(3, 1fr) auto; align-items: center; gap: 7px; margin-top: 10px; }
-.nrm-model-count { display: grid; gap: 2px; padding: 7px; border: 1px solid var(--pro-border, var(--nrm-border, #3b4249)); border-radius: 5px; }
-.nrm-model-count span { color: var(--pro-text-muted, var(--nrm-text-muted, #a8b0b8)); font-size: 11px; }
-.nrm-model-count strong { font-size: 13px; font-variant-numeric: tabular-nums; }
+.nrm-model-count { display: grid; gap: 2px; padding: 7px; border: 1px solid var(--pro-border, var(--nrm-border, #3b4249)); border-radius: 5px; } .nrm-model-count span { color: var(--pro-text-muted, var(--nrm-text-muted, #a8b0b8)); font-size: 11px; } .nrm-model-count strong { font-size: 13px; font-variant-numeric: tabular-nums; }
 .nrm-model-small-btn, .nrm-model-action-btn, .nrm-model-full-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px; padding: 0 9px; border: 1px solid var(--pro-border, var(--nrm-border, #3b4249)); border-radius: 5px; color: inherit; background: var(--pro-surface, var(--nrm-bg-panel, #202428)); font: inherit; font-size: 12px; cursor: pointer; }
 .nrm-model-small-btn:hover:not(:disabled), .nrm-model-action-btn:hover:not(:disabled), .nrm-model-full-btn:hover:not(:disabled) { background: var(--pro-hover, var(--nrm-bg-raised, #292e33)); }
 .nrm-model-small-btn:disabled, .nrm-model-action-btn:disabled { opacity: .55; cursor: not-allowed; }
@@ -44,170 +57,15 @@ const MODEL_POPOVER_STYLES = `
 .nrm-model-meta { display: flex; flex-wrap: wrap; gap: 4px 9px; margin-top: 4px; color: var(--pro-text-muted, var(--nrm-text-muted, #a8b0b8)); font-size: 11px; }
 .nrm-model-verified { display: inline-flex; align-items: center; gap: 3px; color: var(--nrm-success, #56c596); }
 .nrm-model-unverified { color: var(--nrm-warning, #e6b45e); }
-.nrm-model-progress { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 11px; font-variant-numeric: tabular-nums; }
-.nrm-model-progress progress { width: 88px; height: 5px; accent-color: var(--nrm-accent, #79bfff); }
-.nrm-model-details { margin-top: 10px; border-top: 1px solid var(--pro-border, var(--nrm-border, #3b4249)); }
-.nrm-model-details summary { padding: 9px 0 5px; font-size: 12px; font-weight: 600; cursor: pointer; }
-.nrm-model-form { display: grid; gap: 7px; padding: 3px 0 9px; }
-.nrm-model-form label { font-size: 11px; color: var(--pro-text-muted, var(--nrm-text-muted, #a8b0b8)); }
-.nrm-model-form input { width: 100%; min-height: 30px; box-sizing: border-box; padding: 5px 8px; border: 1px solid var(--pro-border, var(--nrm-border, #3b4249)); border-radius: 5px; color: var(--pro-text, var(--nrm-text-primary, #f2f4f6)); background: var(--pro-surface, var(--nrm-bg-panel, #202428)); font: inherit; font-size: 12px; }
-.nrm-model-form button { justify-self: start; }
+.nrm-model-progress { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 11px; font-variant-numeric: tabular-nums; } .nrm-model-progress progress { width: 88px; height: 5px; accent-color: var(--nrm-accent, #79bfff); }
+.nrm-model-details { margin-top: 10px; border-top: 1px solid var(--pro-border, var(--nrm-border, #3b4249)); } .nrm-model-details summary { padding: 9px 0 5px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.nrm-model-form { display: grid; gap: 7px; padding: 3px 0 9px; } .nrm-model-form label { font-size: 11px; color: var(--pro-text-muted, var(--nrm-text-muted, #a8b0b8)); }
+.nrm-model-form input { width: 100%; min-height: 30px; box-sizing: border-box; padding: 5px 8px; border: 1px solid var(--pro-border, var(--nrm-border, #3b4249)); border-radius: 5px; color: var(--pro-text, var(--nrm-text-primary, #f2f4f6)); background: var(--pro-surface, var(--nrm-bg-panel, #202428)); font: inherit; font-size: 12px; } .nrm-model-form button { justify-self: start; }
 .nrm-model-full-btn { margin-top: 9px; }
 @media (max-width: 560px) { .nrm-popover-panel.nrm-model-panel { right: -50px; } .nrm-model-summary { grid-template-columns: repeat(3, 1fr); } .nrm-model-summary > button { grid-column: 1 / -1; justify-self: start; } }
 @media (prefers-reduced-motion: reduce) { .nrm-model-widget *, .nrm-model-widget *::before, .nrm-model-widget *::after { transition: none !important; } }
 html[data-nirmal-lite="on"] .nrm-popover-panel.nrm-model-panel, html[data-nirmal-gpu-saver="active"] .nrm-popover-panel.nrm-model-panel { box-shadow: none; backdrop-filter: none; }
 `
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function apiBase(connection: CoreConnection): string {
-  if (!connection.connected || connection.port === null || !connection.sessionToken) {
-    throw new Error('Core runtime is not connected.')
-  }
-  return `http://127.0.0.1:${connection.port}`
-}
-
-function authHeaders(connection: CoreConnection): Record<string, string> {
-  apiBase(connection)
-  return {
-    Accept: 'application/json',
-    Authorization: `Bearer ${connection.sessionToken}`,
-    'Content-Type': 'application/json',
-  }
-}
-
-async function responseError(response: Response): Promise<Error> {
-  const payload: unknown = await response.json().catch(() => null)
-  if (isRecord(payload)) {
-    const nested = isRecord(payload.error) ? payload.error : payload
-    if (typeof nested.message === 'string' && nested.message.trim()) return new Error(nested.message)
-  }
-  return new Error(`Core request failed (${response.status}).`)
-}
-
-export function parseModelHubItems(
-  payload: unknown,
-  existing: readonly HubModelEntry[] = [],
-): HubModelEntry[] {
-  if (!isRecord(payload)) return []
-  const rawItems = Array.isArray(payload.items) ? payload.items : Array.isArray(payload.models) ? payload.models : []
-  const byId = new Map(existing.map((model) => [model.model_id, model]))
-  const normalized: HubModelEntry[] = []
-  for (const item of rawItems) {
-    if (!isRecord(item) || typeof item.model_id !== 'string' || !item.model_id.trim()) continue
-    normalized.push(normalizeHubItem(item as unknown as RawHubModelItem, byId.get(item.model_id)))
-  }
-  return normalized
-}
-
-export async function fetchModelHub(
-  connection: CoreConnection,
-  fetchImpl: typeof fetch = fetch,
-  signal?: AbortSignal,
-): Promise<HubModelEntry[]> {
-  const response = await fetchImpl(`${apiBase(connection)}${MODEL_HUB_PATH}`, {
-    headers: authHeaders(connection),
-    ...(signal ? { signal } : {}),
-  })
-  if (!response.ok) throw await responseError(response)
-  return parseModelHubItems(await response.json())
-}
-
-export async function startModelDownload(
-  connection: CoreConnection,
-  modelId: string,
-  fetchImpl: typeof fetch = fetch,
-  signal?: AbortSignal,
-): Promise<void> {
-  const response = await fetchImpl(`${apiBase(connection)}/api/v1/models/${encodeURIComponent(modelId)}/download`, {
-    method: 'POST',
-    headers: authHeaders(connection),
-    body: JSON.stringify({}),
-    ...(signal ? { signal } : {}),
-  })
-  if (!response.ok) throw await responseError(response)
-}
-
-export async function getModelDownloadSnapshot(
-  connection: CoreConnection,
-  modelId: string,
-  fetchImpl: typeof fetch = fetch,
-  signal?: AbortSignal,
-): Promise<BackendDownloadState | string | null> {
-  const response = await fetchImpl(`${apiBase(connection)}/api/v1/models/${encodeURIComponent(modelId)}/download`, {
-    headers: authHeaders(connection),
-    ...(signal ? { signal } : {}),
-  })
-  if (!response.ok) throw await responseError(response)
-  const payload: unknown = await response.json()
-  if (!isRecord(payload)) return null
-  const snapshot = payload.download ?? payload.download_state
-  return typeof snapshot === 'string' || isRecord(snapshot) ? snapshot as BackendDownloadState | string : null
-}
-
-export async function cancelModelDownload(
-  connection: CoreConnection,
-  modelId: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<void> {
-  const response = await fetchImpl(`${apiBase(connection)}/api/v1/models/${encodeURIComponent(modelId)}/download/cancel`, {
-    method: 'POST',
-    headers: authHeaders(connection),
-  })
-  if (!response.ok) throw await responseError(response)
-}
-
-export async function importKukkiriFolder(
-  connection: CoreConnection,
-  rootPath: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<{ matchedPins: number; restorationReady: boolean | null }> {
-  const root = rootPath.trim()
-  if (!root) throw new Error('Enter a Kukkiri folder path.')
-  const response = await fetchImpl(`${apiBase(connection)}${KUKKIRI_IMPORT_PATH}`, {
-    method: 'POST',
-    headers: authHeaders(connection),
-    body: JSON.stringify({ root_path: root }),
-  })
-  if (!response.ok) throw await responseError(response)
-  const payload: unknown = await response.json()
-  const summary = isRecord(payload) && isRecord(payload.summary) ? payload.summary : null
-  const matchedValue = summary?.sha256_matched_registry_pins ?? (isRecord(payload) ? payload.matched_count : null)
-  const matchedPins = typeof matchedValue === 'number' && Number.isFinite(matchedValue) ? matchedValue : 0
-  const restorationReady = typeof summary?.restoration_ready === 'boolean' ? summary.restoration_ready : null
-  return { matchedPins, restorationReady }
-}
-
-export async function saveHuggingFaceToken(
-  connection: CoreConnection,
-  token: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<string> {
-  const trimmedToken = token.trim()
-  if (!trimmedToken) throw new Error('Enter a Hugging Face token.')
-  const response = await fetchImpl(`${apiBase(connection)}${HUGGINGFACE_TOKEN_PATH}`, {
-    method: 'PUT',
-    headers: authHeaders(connection),
-    body: JSON.stringify({ token: trimmedToken }),
-  })
-  if (!response.ok) {
-    // Do not display a server payload for credential requests; it could repeat a submitted value.
-    throw new Error(`Could not store the Hugging Face token (HTTP ${response.status}).`)
-  }
-  return 'Hugging Face token stored for this core session.'
-}
-
-function isDownloading(model: HubModelEntry): boolean {
-  return model.download_state === 'downloading' || model.download_state === 'verifying'
-}
-
-export function getModelHubSummary(models: readonly HubModelEntry[]) {
-  const ready = models.filter((model) => model.ready).length
-  const downloading = models.filter(isDownloading).length
-  return { ready, downloading, missing: Math.max(0, models.length - ready - downloading), total: models.length }
-}
 
 function downloadLabel(state: string): string {
   if (state === 'verifying') return 'Verifying'
