@@ -561,6 +561,17 @@ interface SceneController {
   dispose: () => void
 }
 
+// Chromium/WebView2 cap live WebGL contexts (about 16 per page). dispose() frees GPU
+// resources but does not always release the context itself, so repeated tab mounts
+// could exhaust the cap. forceContextLoss() releases it explicitly.
+function releaseRendererContext(renderer: WebGLRenderer | null): void {
+  if (!renderer) return
+  renderer.dispose()
+  if (typeof renderer.forceContextLoss === 'function') {
+    renderer.forceContextLoss()
+  }
+}
+
 function getStageWorldX(index: number): number {
   return (index - (STAGE_ORDER.length - 1) / 2) * 1.95
 }
@@ -1087,7 +1098,7 @@ export function PipelineVisualizer3D({
           resizeObserver?.disconnect()
           for (const geo of geometries) geo.dispose()
           for (const mat of materials) mat.dispose()
-          renderer?.dispose()
+          releaseRendererContext(renderer)
         },
       }
       controllerRef.current = controller
@@ -1100,7 +1111,7 @@ export function PipelineVisualizer3D({
     } catch {
       for (const geo of geometries) geo.dispose()
       for (const mat of materials) mat.dispose()
-      renderer?.dispose()
+      releaseRendererContext(renderer)
       controllerRef.current = null
       setRenderMode('css3d')
     }
