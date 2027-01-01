@@ -15,6 +15,7 @@ import {
 import { convertFileSrc, isTauri } from '@tauri-apps/api/core'
 import type { CoreConnection } from '../lib/coreClient'
 import {
+  DEFAULT_RESTORATION_SETTINGS_V2,
   identifyArtifactAtPoint,
   sampleVideoArtifacts,
   type ArtifactSampleReport,
@@ -24,6 +25,9 @@ import {
   PRESET_FAMILY_MAP,
   SPLICE_MODES,
   createDefaultConvertSettings,
+  createDefaultOutputSettings,
+  createDefaultSubtitleWorkflowSettings,
+  createDefaultUpscaleSettings,
   type ConvertSettings,
   type DraftSourceItem,
   type OutputSettings,
@@ -57,11 +61,13 @@ import {
   type StudioStageId,
 } from '../lib/studioProfiles'
 import {
+  cancelPreviewRequest,
   probeVideoPreview,
   renderPreviewFrame,
   requestPlayableMediaStream,
   type PreviewConvertEstimate,
   type PreviewDemosaicParams,
+  type PreviewMediaStreamMode,
   type PreviewUpscaleParams,
   type PreviewVideoInfo,
 } from '../lib/previewClient'
@@ -85,8 +91,13 @@ import {
 
 const AUTO_RENDER_DEBOUNCE_MS = 350
 const ORIGINAL_DEBOUNCE_MS = 150
-const SPLIT_MIN = 5
-const SPLIT_MAX = 95
+const SPLIT_MIN = 0
+const SPLIT_MAX = 100
+const MAX_STREAM_RETRIES = 2
+const STREAM_POLL_INTERVAL_MS = 900
+const STREAM_POLL_MAX_ATTEMPTS = 20
+const BROWSER_NATIVE_EXTENSIONS = new Set(['mp4', 'webm', 'm4v'])
+const NON_NATIVE_EXTENSIONS = new Set(['mkv', 'ts', 'm2ts', 'avi', 'mov', 'wmv', 'flv'])
 const ZOOM_LEVELS = [100, 200, 400] as const
 type ZoomLevel = (typeof ZOOM_LEVELS)[number]
 type ViewMode = 'player' | 'split' | 'side' | 'original' | 'rendered'
@@ -142,6 +153,8 @@ export interface ProStudioWorkspaceProps {
   onOpenModels?: () => void
   spanTrackSlot?: ReactNode
   activeScanJobId?: string | null
+  readyRestorationModels?: readonly string[]
+  readyUpscaleModels?: readonly string[]
 }
 
 interface ProbeState {
@@ -168,9 +181,10 @@ interface FrameState {
 }
 
 interface MediaStreamState {
-  status: 'idle' | 'loading' | 'ready' | 'error'
+  status: 'idle' | 'loading' | 'preparing' | 'ready' | 'error'
   url: string | null
   transcoded: boolean
+  mode?: PreviewMediaStreamMode
   message: string | null
 }
 
@@ -329,6 +343,8 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     onSubmitBatch,
     spanTrackSlot,
     activeScanJobId,
+    readyRestorationModels,
+    readyUpscaleModels,
   } = props
 
   const desktopShell = typeof window !== 'undefined' && isTauri()
@@ -349,16 +365,34 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const [splitPercent, setSplitPercent] = useState(50)
   const [viewMode, setViewMode] = useState<ViewMode>('player')
   const [zoom, setZoom] = useState<ZoomLevel>(100)
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const [isPanning, setIsPanning] = useState(false)
+  const [isFullscreen, setIsFullscreen] = useState(false)
   const [activeLayout, setActiveLayout] = useState<StudioLayoutId>(() => loadStudioLayout())
   const [oledDrawerOpen, setOledDrawerOpen] = useState(false)
   const frameSeqRef = useRef(0)
   const frameAbortRef = useRef<AbortController | null>(null)
+  const activePreviewRequestIdRef = useRef<string | null>(null)
+  const previewReqCounterRef = useRef(0)
+  const connectionRef = useRef(connection)
+  const mediaStreamAbortRef = useRef<AbortController | null>(null)
+  const mediaStreamSeqRef = useRef(0)
+  const streamRetryCountRef = useRef(0)
+  const panDragRef = useRef<{
+    pointerId: number
+    startClientX: number
+    startClientY: number
+    startPanX: number
+    startPanY: number
+  } | null>(null)
+  const didPanMoveRef = useRef(false)
   const wipeDraggingRef = useRef(false)
   const wipePercentRef = useRef(50)
   const wipeOverlayRef = useRef<HTMLDivElement | null>(null)
   const wipeHandleRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const wantPlayRef = useRef(false)
+  const monitorStageRef = useRef<HTMLDivElement | null>(null)
   const mediaBoxRef = useRef<HTMLDivElement | null>(null)
   const [mediaBoxSize, setMediaBoxSize] = useState<{ width: number; height: number } | null>(null)
 
@@ -495,10 +529,29 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     }
   }, [activeLayout])
 
+  useEffect(() => {
+    connectionRef.current = connection
+  }, [connection])
+
   useEffect(() => () => {
     frameAbortRef.current?.abort()
+    const activeId = activePreviewRequestIdRef.current
+    activePreviewRequestIdRef.current = null
+    if (activeId && connectionRef.current.connected) {
+      void cancelPreviewRequest(connectionRef.current, activeId)
+    }
+    mediaStreamAbortRef.current?.abort()
     artifactAbortRef.current?.abort()
     pickAbortRef.current?.abort()
+  }, [])
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const handleFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement && document.fullscreenElement === monitorStageRef.current))
+    }
+    document.addEventListener('fullscreenchange', handleFullscreenChange)
+    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange)
   }, [])
 
   useEffect(() => {
@@ -512,8 +565,8 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const [playbackRate, setPlaybackRate] = useState<number>(1)
   const [muted, setMuted] = useState<boolean>(false)
   const [instantDeblur, setInstantDeblur] = useState<boolean>(false)
-  const [instantFace, setInstantFace] = useState<boolean>(false)
-  const [instantSubtitle, setInstantSubtitle] = useState<boolean>(false)
+  const [instantFaceOverride, setInstantFaceOverride] = useState<boolean | null>(null)
+  const [instantSubtitleOverride, setInstantSubtitleOverride] = useState<boolean | null>(null)
   const convertSettings = convertSettingsProp ?? localConvertSettings
   const handleConvertSettingsChange = (next: ConvertSettings) => {
     setLocalConvertSettings(next)
@@ -523,9 +576,9 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const primaryPath = primarySource?.path ?? null
   const stages = useMemo(() => togglesFromMode(mode), [mode])
   const convertActive = Boolean(convertEnabledProp ?? stages.convert ?? (mode === 'convert_only' || mode === 'convert_and_subtitle'))
-  const convertOnlyVisual = convertActive && !stages.demosaic && !stages.upscale && !instantDeblur && !instantFace && !instantSubtitle
-  const effectiveFaceInstant = instantFace || Boolean(restorationSettings.face_enhancement_enabled)
-  const effectiveSubtitleInstant = instantSubtitle || stages.subtitles
+  const convertOnlyVisual = convertActive && !stages.demosaic && !stages.upscale && !instantDeblur && !(instantFaceOverride ?? Boolean(restorationSettings.face_enhancement_enabled)) && !(instantSubtitleOverride ?? stages.subtitles)
+  const effectiveFaceInstant = instantFaceOverride ?? Boolean(restorationSettings.face_enhancement_enabled)
+  const effectiveSubtitleInstant = instantSubtitleOverride ?? stages.subtitles
   const hasVisualStage =
     stages.demosaic
     || stages.upscale
@@ -536,19 +589,50 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const info = probe.status === 'ready' ? probe.info : null
   const coreReady = connection.connected && info !== null
   const maxFrame = info ? Math.max(0, info.frameCount - 1) : 0
-  const fallbackAssetSource = primaryPath ? (desktopShell ? convertFileSrc(primaryPath) : browserUrl) : null
-  const nativeSource = mediaStream.url ?? fallbackAssetSource
+  const nativePlayableContainer = isBrowserNativeContainer(primaryPath, info)
+  const rawFallbackAssetSource = primaryPath ? (desktopShell ? convertFileSrc(primaryPath) : browserUrl) : null
+  const fallbackAssetSource = nativePlayableContainer ? rawFallbackAssetSource : null
+  const nativeSource = mediaStream.url
+    ?? (
+      mediaStream.status === 'error'
+        ? (nativePlayableContainer ? fallbackAssetSource : null)
+        : !connection.connected
+          ? rawFallbackAssetSource
+          : nativePlayableContainer
+            ? fallbackAssetSource
+            : null
+    )
   const showRenderedFrame = coreReady && frame.original !== null
   const showingVideo = !showRenderedFrame || viewMode === 'player' || playing
   const hasNativePlayer = nativeSource !== null
+  const streamPreparing = Boolean(
+    showingVideo
+    && primaryPath
+    && connection.connected
+    && (mediaStream.status === 'loading' || mediaStream.status === 'preparing')
+    && !nativeSource,
+  )
   const scaleFactor = scaleFactorOf(upscaleSettings.scale)
   const pipelineLabel = useMemo(() => pipelineModeLabel(mode, scaleFactor), [mode, scaleFactor])
 
   useEffect(() => {
-    if (activeLayout === 'dual-bay' && primarySource !== null) {
+    if (activeLayout === 'dual-bay' && primarySource !== null && frame.rendered !== null) {
       setViewMode('side')
     }
-  }, [activeLayout, primarySource])
+  }, [activeLayout, primarySource, frame.rendered])
+
+  useEffect(() => {
+    if (zoom <= 100) {
+      setPan((prev) => (prev.x === 0 && prev.y === 0 ? prev : { x: 0, y: 0 }))
+    }
+  }, [zoom])
+
+  useEffect(() => {
+    setPan({ x: 0, y: 0 })
+    setIsPanning(false)
+    panDragRef.current = null
+    didPanMoveRef.current = false
+  }, [primaryPath])
 
   const syncFrameFromVideo = useCallback((video: HTMLVideoElement) => {
     const fps = info?.fps ?? 0
@@ -593,21 +677,38 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     if (typeof ResizeObserver === 'undefined') return
     const node = mediaBoxRef.current
     if (!node) return
-    const updateSize = () => {
-      const rect = node.getBoundingClientRect()
-      if (rect.width > 0 && rect.height > 0) {
+    const applySize = (width: number, height: number) => {
+      if (width > 0 && height > 0) {
         setMediaBoxSize((prev) =>
-          prev && Math.abs(prev.width - rect.width) < 1 && Math.abs(prev.height - rect.height) < 1
+          prev && Math.abs(prev.width - width) < 1 && Math.abs(prev.height - height) < 1
             ? prev
-            : { width: rect.width, height: rect.height },
+            : { width, height },
         )
       }
     }
-    updateSize()
-    const observer = new ResizeObserver(updateSize)
+    applySize(node.clientWidth, node.clientHeight)
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0]
+      if (entry) {
+        applySize(entry.contentRect.width, entry.contentRect.height)
+      } else {
+        applySize(node.clientWidth, node.clientHeight)
+      }
+    })
     observer.observe(node)
     return () => observer.disconnect()
   }, [primaryPath, showingVideo, viewMode, zoom])
+
+  const rawBlurBackend = restorationSettings.blur_backend
+  const safeBlurBackend: 'auto' | 'restormer_defocus' | 'restormer_motion' =
+    rawBlurBackend === 'restormer_defocus' || rawBlurBackend === 'restormer_motion'
+      ? rawBlurBackend
+      : 'auto'
+  const rawFaceBackend = restorationSettings.face_backend
+  const safeFaceBackend: 'auto' | 'codeformer' | 'gfpgan' =
+    rawFaceBackend === 'codeformer' || rawFaceBackend === 'gfpgan' ? rawFaceBackend : 'auto'
+  const safeSubtitleTask: 'transcribe' | 'translate' =
+    subtitleWorkflow.task === 'translate' ? 'translate' : 'transcribe'
 
   const demosaicParams: PreviewDemosaicParams = useMemo(() => ({
     enabled: stages.demosaic,
@@ -629,34 +730,43 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     preset: upscaleSettings.quality_preset,
     scaleFactor,
   }), [stages.upscale, upscaleSettings.model_id, upscaleSettings.family, upscaleSettings.quality_preset, scaleFactor])
-  // Only settings that actually affect instant frame preview invalidate the render cache.
-  const renderKey = useMemo(() => JSON.stringify({
+  // Complete cache key covering every setting sent in PreviewFrameRequest.
+  const renderKey = useMemo(() => buildRenderCacheKey({
     demosaic: {
-      enabled: stages.demosaic,
-      modelId: stages.demosaic ? restorationSettings.model_id : null,
-      strength: stages.demosaic ? restorationSettings.ltx_strength : null,
+      enabled: demosaicParams.enabled,
+      modelId: demosaicParams.modelId,
+      rescueMode: demosaicParams.rescueMode,
+      sensitivity: demosaicParams.sensitivity,
+      quantization: demosaicParams.quantization,
+      strength: restorationSettings.ltx_strength ?? 1.05,
     },
-    deblur: instantDeblur,
-    face: effectiveFaceInstant ? (restorationSettings.face_backend ?? 'auto') : false,
-    subtitle: effectiveSubtitleInstant ? subtitleWorkflow.checkpoint : false,
     upscale: {
-      enabled: stages.upscale,
-      modelId: stages.upscale ? upscaleSettings.model_id : null,
-      scaleFactor: stages.upscale ? scaleFactor : null,
+      enabled: upscaleParams.enabled,
+      modelId: upscaleParams.modelId,
+      family: upscaleParams.family,
+      preset: upscaleParams.preset,
+      scaleFactor: upscaleParams.scaleFactor,
     },
-    convert: convertOnlyVisual ? convertSettings : null,
+    blur: { enabled: instantDeblur, backend: safeBlurBackend },
+    face: { enabled: effectiveFaceInstant, backend: safeFaceBackend },
+    subtitle: {
+      enabled: effectiveSubtitleInstant,
+      checkpoint: subtitleWorkflow.checkpoint,
+      task: safeSubtitleTask,
+    },
+    roiBox: null,
+    convertSettings: convertOnlyVisual ? convertSettings : null,
   }), [
-    stages.demosaic,
-    restorationSettings.model_id,
+    demosaicParams,
     restorationSettings.ltx_strength,
-    restorationSettings.face_backend,
+    upscaleParams,
     instantDeblur,
+    safeBlurBackend,
     effectiveFaceInstant,
+    safeFaceBackend,
     effectiveSubtitleInstant,
     subtitleWorkflow.checkpoint,
-    stages.upscale,
-    upscaleSettings.model_id,
-    scaleFactor,
+    safeSubtitleTask,
     convertOnlyVisual,
     convertSettings,
   ])
@@ -718,9 +828,131 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     }
   }, [primaryPath, connection.connected, connection.port, connection.sessionToken, runArtifactSample])
 
+  const abortActiveFrameRequest = useCallback(() => {
+    frameAbortRef.current?.abort()
+    frameAbortRef.current = null
+    const activeId = activePreviewRequestIdRef.current
+    activePreviewRequestIdRef.current = null
+    if (activeId && connectionRef.current.connected) {
+      void cancelPreviewRequest(connectionRef.current, activeId)
+    }
+  }, [])
+
+  const resolvePlayableStream = useCallback(async (
+    targetPath: string,
+    options?: { loadingMessage?: string },
+  ) => {
+    if (!targetPath || !connection.connected) {
+      setMediaStream(EMPTY_MEDIA_STREAM)
+      return
+    }
+    const seq = mediaStreamSeqRef.current + 1
+    mediaStreamSeqRef.current = seq
+    mediaStreamAbortRef.current?.abort()
+    const controller = new AbortController()
+    mediaStreamAbortRef.current = controller
+    setMediaStream({
+      status: 'loading',
+      url: null,
+      transcoded: false,
+      message: options?.loadingMessage ?? 'Preparing instant stream…',
+    })
+
+    for (let attempt = 0; attempt <= STREAM_POLL_MAX_ATTEMPTS; attempt += 1) {
+      if (controller.signal.aborted || seq !== mediaStreamSeqRef.current) return
+      const result = await requestPlayableMediaStream(connection, targetPath, { signal: controller.signal })
+      if (controller.signal.aborted || seq !== mediaStreamSeqRef.current) return
+      if (!result.ok) {
+        if (result.code === 'cancelled') return
+        setMediaStream({
+          status: 'error',
+          url: null,
+          transcoded: false,
+          message: result.message || 'Could not prepare a playable video stream.',
+        })
+        return
+      }
+      const stream = result.value
+      if (stream.status === 'error') {
+        setMediaStream({
+          status: 'error',
+          url: null,
+          transcoded: stream.transcoded,
+          mode: stream.mode,
+          message: stream.message || 'Failed to prepare a playable video stream.',
+        })
+        return
+      }
+      if (stream.status === 'preparing' || stream.mode === 'preparing') {
+        if (attempt >= STREAM_POLL_MAX_ATTEMPTS) {
+          setMediaStream({
+            status: 'error',
+            url: null,
+            transcoded: stream.transcoded,
+            mode: 'preparing',
+            message: stream.message || 'Stream preparation timed out. Click Retry Stream to try again.',
+          })
+          return
+        }
+        setMediaStream({
+          status: 'preparing',
+          url: null,
+          transcoded: stream.transcoded,
+          mode: stream.mode ?? 'preparing',
+          message: stream.message || 'Preparing instant stream…',
+        })
+        const keptWaiting = await waitWithAbort(STREAM_POLL_INTERVAL_MS, controller.signal)
+        if (!keptWaiting) return
+        continue
+      }
+      setMediaStream({
+        status: 'ready',
+        url: stream.streamUrl,
+        transcoded: stream.transcoded,
+        mode: stream.mode,
+        message: stream.message ?? null,
+      })
+      return
+    }
+  }, [connection])
+
+  const handleRetryStream = useCallback(() => {
+    if (!primaryPath || !connection.connected) return
+    streamRetryCountRef.current = 0
+    void resolvePlayableStream(primaryPath, { loadingMessage: 'Requesting a fresh playable stream…' })
+  }, [connection.connected, primaryPath, resolvePlayableStream])
+
+  const handleVideoPlaybackError = useCallback(() => {
+    if (!primaryPath) return
+    if (connection.connected && streamRetryCountRef.current < MAX_STREAM_RETRIES) {
+      streamRetryCountRef.current += 1
+      void resolvePlayableStream(primaryPath, {
+        loadingMessage: `Retrying playable stream (${streamRetryCountRef.current}/${MAX_STREAM_RETRIES})…`,
+      })
+      return
+    }
+    if (mediaStream.url && nativePlayableContainer && fallbackAssetSource && mediaStream.url !== fallbackAssetSource) {
+      setMediaStream({
+        status: 'ready',
+        url: fallbackAssetSource,
+        transcoded: false,
+        mode: 'direct',
+        message: 'Stream ticket failed — playing direct local file.',
+      })
+      return
+    }
+    setMediaStream({
+      status: 'error',
+      url: null,
+      transcoded: mediaStream.transcoded,
+      mode: mediaStream.mode,
+      message: mediaStream.message || 'Video playback failed in this player. Try Retry Stream.',
+    })
+  }, [connection.connected, fallbackAssetSource, mediaStream.message, mediaStream.mode, mediaStream.transcoded, mediaStream.url, nativePlayableContainer, primaryPath, resolvePlayableStream])
+
   // Probe the primary file whenever the core connection or the source path changes.
   useEffect(() => {
-    frameAbortRef.current?.abort()
+    abortActiveFrameRequest()
     frameSeqRef.current += 1
     wantPlayRef.current = false
     setPlaying(false)
@@ -747,35 +979,23 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     return () => {
       active = false
     }
-  }, [connection, primaryPath])
+  }, [connection, primaryPath, abortActiveFrameRequest])
 
   // Mint a playable HTTP Range stream (with automatic FFmpeg proxy for .mkv/.ts/HEVC) whenever a video is loaded.
   useEffect(() => {
+    streamRetryCountRef.current = 0
     if (!primaryPath || !connection.connected) {
+      mediaStreamAbortRef.current?.abort()
+      mediaStreamSeqRef.current += 1
       setMediaStream(EMPTY_MEDIA_STREAM)
       return
     }
-    let active = true
-    const controller = new AbortController()
-    setMediaStream({ status: 'loading', url: null, transcoded: false, message: 'Preparing playable video stream…' })
-    void requestPlayableMediaStream(connection, primaryPath, { signal: controller.signal }).then((result) => {
-      if (!active) return
-      if (result.ok) {
-        setMediaStream({
-          status: 'ready',
-          url: result.value.streamUrl,
-          transcoded: result.value.transcoded,
-          message: null,
-        })
-      } else if (result.code !== 'cancelled') {
-        setMediaStream({ status: 'error', url: null, transcoded: false, message: result.message })
-      }
-    })
+    void resolvePlayableStream(primaryPath)
     return () => {
-      active = false
-      controller.abort()
+      mediaStreamAbortRef.current?.abort()
+      mediaStreamSeqRef.current += 1
     }
-  }, [connection, primaryPath])
+  }, [connection, primaryPath, resolvePlayableStream])
 
   // Sync playbackRate and mute state to the active video element.
   useEffect(() => {
@@ -805,33 +1025,36 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     }
     const seq = frameSeqRef.current + 1
     frameSeqRef.current = seq
-    frameAbortRef.current?.abort()
+    abortActiveFrameRequest()
     const controller = new AbortController()
     frameAbortRef.current = controller
+    previewReqCounterRef.current += 1
+    const requestId = `preview-${previewReqCounterRef.current}-${Date.now()}`
+    activePreviewRequestIdRef.current = requestId
     setFrame((previous) => ({ ...previous, status: 'loading', message: null }))
     const useDemosaic = overrides?.demosaic ?? demosaicParams.enabled
     const useDeblur = overrides?.deblur ?? instantDeblur
     const useFace = overrides?.face ?? effectiveFaceInstant
     const useUpscale = overrides?.upscale ?? upscaleParams.enabled
     const useSubtitle = overrides?.subtitle ?? effectiveSubtitleInstant
-    const rawFaceBackend = restorationSettings.face_backend
-    const safeFaceBackend: 'auto' | 'codeformer' | 'gfpgan' =
-      rawFaceBackend === 'codeformer' || rawFaceBackend === 'gfpgan' ? rawFaceBackend : 'auto'
+    const timestampSeconds = info && info.fps > 0 ? frameIndex / info.fps : undefined
     const result = await renderPreviewFrame(
       connection,
       {
         path: primaryPath,
         frameIndex,
+        timestampSeconds,
+        requestId,
         render: render && (useDemosaic || useDeblur || useFace || useUpscale || useSubtitle || convertOnlyVisual),
         demosaic: { ...demosaicParams, enabled: useDemosaic },
         upscale: { ...upscaleParams, enabled: useUpscale },
-        ...(useDeblur ? { blurRescue: { enabled: true, backend: 'auto' } } : {}),
+        ...(useDeblur ? { blurRescue: { enabled: true, backend: safeBlurBackend } } : {}),
         ...(useFace ? { faceEnhancement: { enabled: true, backend: safeFaceBackend } } : {}),
         ...(useSubtitle ? {
           subtitlePreview: {
             enabled: true,
             checkpoint: subtitleWorkflow.checkpoint,
-            task: subtitleWorkflow.task ?? 'transcribe',
+            task: safeSubtitleTask,
           },
         } : {}),
         nonCommercialAccepted: restorationSettings.non_commercial_accepted ?? licenseAccepted(),
@@ -842,6 +1065,9 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
       },
       { signal: controller.signal },
     )
+    if (activePreviewRequestIdRef.current === requestId) {
+      activePreviewRequestIdRef.current = null
+    }
     if (seq !== frameSeqRef.current) return
     if (result.ok) {
       setFrame({
@@ -985,15 +1211,15 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     setDropNotice(`Added ${extractBaseName(trimmed) || trimmed}.`)
   }
 
-  const stepFrame = (delta: number) => {
+  const stepFrame = useCallback((delta: number) => {
     wantPlayRef.current = false
     setPlaying(false)
     const nextFrame = clampFrame(frameIndex + delta, maxFrame)
     setFrameIndex(nextFrame)
     seekVideoToFrame(nextFrame)
-  }
+  }, [frameIndex, maxFrame, seekVideoToFrame])
 
-  const togglePlayback = () => {
+  const togglePlayback = useCallback(() => {
     if (!info && !nativeSource) return
     if (playing) {
       wantPlayRef.current = false
@@ -1023,7 +1249,97 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
       }
     }
     setPlaying(true)
+  }, [frameIndex, info, maxFrame, nativeSource, playing, seekVideoToFrame, viewMode])
+
+  const toggleFullscreen = useCallback(() => {
+    const stage = monitorStageRef.current
+    if (!stage || typeof document === 'undefined') return
+    if (document.fullscreenElement === stage) {
+      void document.exitFullscreen?.().catch(() => undefined)
+    } else if (stage.requestFullscreen) {
+      void stage.requestFullscreen().catch(() => undefined)
+    }
+  }, [])
+
+  // Scoped keyboard shortcuts when a clip is loaded.
+  useEffect(() => {
+    if (!primarySource || typeof window === 'undefined') return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+      if (isEditableEventTarget(event.target)) return
+      if (event.key === ' ' || event.code === 'Space') {
+        event.preventDefault()
+        togglePlayback()
+        return
+      }
+      if (event.key === 'ArrowLeft') {
+        if (!info) return
+        event.preventDefault()
+        const delta = event.shiftKey ? -Math.max(1, Math.round(info.fps * 5)) : -1
+        stepFrame(delta)
+        return
+      }
+      if (event.key === 'ArrowRight') {
+        if (!info) return
+        event.preventDefault()
+        const delta = event.shiftKey ? Math.max(1, Math.round(info.fps * 5)) : 1
+        stepFrame(delta)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [info, primarySource, stepFrame, togglePlayback])
+
+  const handleResetDefaults = () => {
+    onModeChange('restore_only')
+    onRestorationSettingsChange({ ...DEFAULT_RESTORATION_SETTINGS_V2 })
+    onUpscaleSettingsChange(createDefaultUpscaleSettings())
+    onSubtitleWorkflowChange(createDefaultSubtitleWorkflowSettings())
+    onOutputSettingsChange(createDefaultOutputSettings())
+    onConvertToggle?.(false)
+    handleConvertSettingsChange(createDefaultConvertSettings())
+    setInstantDeblur(false)
+    setInstantFaceOverride(null)
+    setInstantSubtitleOverride(null)
+    setAutoRender(false)
+    setZoom(100)
+    setPan({ x: 0, y: 0 })
   }
+
+  const handlePanPointerDown = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    if (zoom <= 100 || pickBlurMode || event.button !== 0) return
+    panDragRef.current = {
+      pointerId: event.pointerId,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startPanX: pan.x,
+      startPanY: pan.y,
+    }
+    didPanMoveRef.current = false
+    setIsPanning(true)
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+  }, [pan.x, pan.y, pickBlurMode, zoom])
+
+  const handlePanPointerMove = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    const drag = panDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    const dx = event.clientX - drag.startClientX
+    const dy = event.clientY - drag.startClientY
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+      didPanMoveRef.current = true
+    }
+    const boundsW = mediaBoxSize?.width ?? monitorStageRef.current?.clientWidth ?? 0
+    const boundsH = mediaBoxSize?.height ?? monitorStageRef.current?.clientHeight ?? 0
+    setPan(clampPanOffset(drag.startPanX + dx, drag.startPanY + dy, zoom, boundsW, boundsH))
+  }, [mediaBoxSize, zoom])
+
+  const finishPanDrag = useCallback((event?: ReactPointerEvent<HTMLElement>) => {
+    const drag = panDragRef.current
+    if (!drag) return
+    if (event && drag.pointerId !== event.pointerId) return
+    panDragRef.current = null
+    setIsPanning(false)
+  }, [])
 
   const handleStageToggle = (stage: StudioStageId) => {
     const nextToggles = {
@@ -1522,9 +1838,21 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     : 'auto'
   const spliceModeNote = getSpliceModeNote(mode, scaleFactor)
 
-  const restorationOption = ensureOption(RESTORATION_MODEL_OPTIONS, restorationSettings.model_id)
-  const upscaleModelOption = ensureOption(UPSCALE_MODEL_OPTIONS, upscaleSettings.model_id)
+  const restorationModelOptions = useMemo(
+    () => withInstalledBadge(RESTORATION_MODEL_OPTIONS, readyRestorationModels),
+    [readyRestorationModels],
+  )
+  const upscaleModelOptions = useMemo(
+    () => withInstalledBadge(UPSCALE_MODEL_OPTIONS, readyUpscaleModels),
+    [readyUpscaleModels],
+  )
+  const restorationOption = ensureOption(restorationModelOptions, restorationSettings.model_id)
+  const upscaleModelOption = ensureOption(upscaleModelOptions, upscaleSettings.model_id)
   const whisperModelOption = ensureOption(WHISPER_MODEL_OPTIONS, subtitleWorkflow.checkpoint)
+  const zoomPanTransform = zoom > 100
+    ? `translate(${pan.x}px, ${pan.y}px) scale(${zoom / 100})`
+    : 'none'
+  const panCursor = zoom > 100 && !pickBlurMode ? (isPanning ? 'grabbing' : 'grab') : undefined
 
   // Shown in both states so a folder-only selection can still be listed and removed.
   const sourceStrip = sources.length === 0 ? null : (
@@ -2056,7 +2384,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 type="button"
                 className="pro-quick-pill"
                 aria-pressed={effectiveFaceInstant}
-                onClick={() => setInstantFace((v) => !v)}
+                onClick={() => setInstantFaceOverride(!effectiveFaceInstant)}
                 title="Include GFPGAN / CodeFormer Face Enhancement on the instant frame preview"
               >
                 Face Restore
@@ -2074,7 +2402,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 type="button"
                 className="pro-quick-pill"
                 aria-pressed={effectiveSubtitleInstant}
-                onClick={() => setInstantSubtitle((v) => !v)}
+                onClick={() => setInstantSubtitleOverride(!effectiveSubtitleInstant)}
                 title="Include live Faster-Whisper subtitle preview around current timestamp"
               >
                 Subtitles
@@ -2084,8 +2412,10 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                   {frame.sharpnessDeltaPct >= 0 ? `+${frame.sharpnessDeltaPct}%` : `${frame.sharpnessDeltaPct}%`} sharpness
                 </span>
               )}
-              {mediaStream.status === 'loading' && (
-                <span className="pro-hud-pill" role="status">Preparing stream…</span>
+              {(mediaStream.status === 'loading' || mediaStream.status === 'preparing') && (
+                <span className="pro-hud-pill" role="status">
+                  {mediaStream.status === 'preparing' ? 'Preparing instant stream…' : 'Preparing stream…'}
+                </span>
               )}
               <button
                 type="button"
@@ -2106,124 +2436,243 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
               </button>
             </div>
 
-            <div className="pro-monitor-stage">
+            <div
+              ref={monitorStageRef}
+              className="pro-monitor-stage"
+              onDoubleClick={() => {
+                if (!pickBlurMode) toggleFullscreen()
+              }}
+            >
               {frame.status === 'loading' && <div className="pro-instant-scan-beam" aria-hidden="true" />}
 
               {/* Always-mounted playable video layer: never unmounts when toggling Play or switching compare views */}
               <div
-                ref={showingVideo ? mediaBoxRef : undefined}
+                onPointerDown={handlePanPointerDown}
+                onPointerMove={handlePanPointerMove}
+                onPointerUp={finishPanDrag}
+                onPointerCancel={finishPanDrag}
                 style={{
                   position: 'absolute',
                   inset: 0,
                   width: '100%',
                   height: '100%',
+                  overflow: 'hidden',
                   opacity: showingVideo ? 1 : 0,
                   zIndex: showingVideo ? 2 : 0,
                   pointerEvents: showingVideo ? 'auto' : 'none',
+                  cursor: panCursor,
                 }}
               >
-                <video
-                  ref={videoRef}
-                  key={primaryPath ?? 'none'}
-                  className="pro-native-video"
-                  src={nativeSource ?? undefined}
-                  controls
-                  playsInline
-                  muted={muted}
-                  preload="auto"
+                <div
+                  ref={showingVideo ? mediaBoxRef : undefined}
                   style={{
                     position: 'absolute',
                     inset: 0,
                     width: '100%',
                     height: '100%',
-                    objectFit: 'contain',
+                    transform: zoomPanTransform,
+                    transformOrigin: 'center center',
                   }}
-                  onLoadedMetadata={(event) => {
-                    const video = event.currentTarget
-                    video.playbackRate = playbackRate
-                    video.muted = muted
-                    if (primaryPath) {
-                      setNativeMeta({
-                        path: primaryPath,
-                        width: video.videoWidth,
-                        height: video.videoHeight,
-                      })
-                    }
-                    if (info && info.fps > 0 && frameIndex > 0) {
-                      const targetTime = frameIndex / info.fps
-                      if (Number.isFinite(targetTime)) {
-                        try {
-                          video.currentTime = targetTime
-                        } catch {
-                          // Ignore if media cannot seek yet.
+                >
+                  <video
+                    ref={videoRef}
+                    key={primaryPath ?? 'none'}
+                    className="pro-native-video"
+                    src={nativeSource ?? undefined}
+                    playsInline
+                    muted={muted}
+                    preload="auto"
+                    style={{
+                      position: 'absolute',
+                      inset: 0,
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'contain',
+                    }}
+                    onClick={() => {
+                      if (pickBlurMode) return
+                      if (didPanMoveRef.current) {
+                        didPanMoveRef.current = false
+                        return
+                      }
+                      togglePlayback()
+                    }}
+                    onLoadedMetadata={(event) => {
+                      const video = event.currentTarget
+                      video.playbackRate = playbackRate
+                      video.muted = muted
+                      if (primaryPath) {
+                        setNativeMeta({
+                          path: primaryPath,
+                          width: video.videoWidth,
+                          height: video.videoHeight,
+                        })
+                      }
+                      if (info && info.fps > 0 && frameIndex > 0) {
+                        const targetTime = frameIndex / info.fps
+                        if (Number.isFinite(targetTime)) {
+                          try {
+                            video.currentTime = targetTime
+                          } catch {
+                            // Ignore if media cannot seek yet.
+                          }
                         }
                       }
-                    }
-                    if ((wantPlayRef.current || playing) && video.readyState >= 2 && video.paused) {
+                      if ((wantPlayRef.current || playing) && video.readyState >= 2 && video.paused) {
+                        wantPlayRef.current = false
+                        void video.play().catch((err) => {
+                          if (err instanceof DOMException && err.name === 'AbortError') return
+                          setPlaying(false)
+                        })
+                      }
+                    }}
+                    onLoadedData={(event) => {
+                      const video = event.currentTarget
+                      if ((wantPlayRef.current || playing) && video.paused) {
+                        wantPlayRef.current = false
+                        void video.play().catch((err) => {
+                          if (err instanceof DOMException && err.name === 'AbortError') return
+                          setPlaying(false)
+                        })
+                      }
+                    }}
+                    onCanPlay={(event) => {
+                      const video = event.currentTarget
+                      if ((wantPlayRef.current || playing) && video.paused) {
+                        wantPlayRef.current = false
+                        void video.play().catch((err) => {
+                          if (err instanceof DOMException && err.name === 'AbortError') return
+                          setPlaying(false)
+                        })
+                      }
+                    }}
+                    onError={handleVideoPlaybackError}
+                    onTimeUpdate={(event) => syncFrameFromVideo(event.currentTarget)}
+                    onSeeked={(event) => syncFrameFromVideo(event.currentTarget)}
+                    onPlay={() => {
                       wantPlayRef.current = false
-                      void video.play().catch((err) => {
-                        if (err instanceof DOMException && err.name === 'AbortError') return
+                      setPlaying(true)
+                    }}
+                    onPause={(event) => {
+                      syncFrameFromVideo(event.currentTarget)
+                      if (!wantPlayRef.current) {
                         setPlaying(false)
-                      })
-                    }
-                  }}
-                  onLoadedData={(event) => {
-                    const video = event.currentTarget
-                    if ((wantPlayRef.current || playing) && video.paused) {
+                      }
+                    }}
+                    onEnded={(event) => {
                       wantPlayRef.current = false
-                      void video.play().catch((err) => {
-                        if (err instanceof DOMException && err.name === 'AbortError') return
-                        setPlaying(false)
-                      })
-                    }
-                  }}
-                  onCanPlay={(event) => {
-                    const video = event.currentTarget
-                    if ((wantPlayRef.current || playing) && video.paused) {
-                      wantPlayRef.current = false
-                      void video.play().catch((err) => {
-                        if (err instanceof DOMException && err.name === 'AbortError') return
-                        setPlaying(false)
-                      })
-                    }
-                  }}
-                  onError={() => {
-                    if (primaryPath && connection.connected && mediaStream.status === 'idle') {
-                      setMediaStream({ status: 'loading', url: null, transcoded: false, message: 'Retrying via Core media stream…' })
-                      void requestPlayableMediaStream(connection, primaryPath).then((res) => {
-                        if (res.ok) {
-                          setMediaStream({ status: 'ready', url: res.value.streamUrl, transcoded: res.value.transcoded, message: null })
-                        } else {
-                          setMediaStream({ status: 'error', url: null, transcoded: false, message: res.message })
-                        }
-                      })
-                    }
-                  }}
-                  onTimeUpdate={(event) => syncFrameFromVideo(event.currentTarget)}
-                  onSeeked={(event) => syncFrameFromVideo(event.currentTarget)}
-                  onPlay={() => {
-                    wantPlayRef.current = false
-                    setPlaying(true)
-                  }}
-                  onPause={(event) => {
-                    syncFrameFromVideo(event.currentTarget)
-                    if (!wantPlayRef.current) {
+                      syncFrameFromVideo(event.currentTarget)
                       setPlaying(false)
-                    }
-                  }}
-                  onEnded={(event) => {
-                    wantPlayRef.current = false
-                    syncFrameFromVideo(event.currentTarget)
-                    setPlaying(false)
-                  }}
-                />
-                {showingVideo && renderArtifactOverlayLayer()}
+                    }}
+                  />
+                  {showingVideo && renderArtifactOverlayLayer()}
+                </div>
               </div>
+
+              {streamPreparing && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    zIndex: 4,
+                    display: 'grid',
+                    placeItems: 'center',
+                    background: 'radial-gradient(circle at center, rgba(14, 22, 38, 0.92), rgba(5, 8, 14, 0.96))',
+                    pointerEvents: 'none',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'grid',
+                      justifyItems: 'center',
+                      gap: '10px',
+                      padding: '18px 24px',
+                      borderRadius: 'var(--nrm-radius-md, 10px)',
+                      border: '1px solid var(--nrm-border-strong, rgba(125, 211, 252, 0.35))',
+                      background: 'rgba(10, 16, 28, 0.85)',
+                      color: 'var(--nrm-text-primary, #f0f6ff)',
+                      textAlign: 'center',
+                      maxWidth: '360px',
+                    }}
+                  >
+                    <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="var(--nrm-accent, #38bdf8)" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="9" opacity="0.22" />
+                      <path d="M12 3a9 9 0 0 1 9 9">
+                        <animateTransform
+                          attributeName="transform"
+                          type="rotate"
+                          from="0 12 12"
+                          to="360 12 12"
+                          dur="0.85s"
+                          repeatCount="indefinite"
+                        />
+                      </path>
+                    </svg>
+                    <strong style={{ fontSize: '0.88rem', letterSpacing: '0.01em' }}>
+                      Preparing instant stream…
+                    </strong>
+                    <span style={{ fontSize: '0.75rem', color: 'var(--nrm-text-muted, #93a7c6)' }}>
+                      {mediaStream.message || 'Converting container for smooth browser-free playback.'}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {showingVideo && mediaStream.status === 'error' && (
+                <div
+                  role="alert"
+                  style={{
+                    position: 'absolute',
+                    inset: nativeSource ? 'auto 12px 12px 12px' : 0,
+                    zIndex: 4,
+                    display: 'grid',
+                    placeItems: 'center',
+                    background: nativeSource ? 'transparent' : 'rgba(8, 12, 20, 0.94)',
+                    pointerEvents: 'auto',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '10px',
+                      padding: '12px 16px',
+                      borderRadius: 'var(--nrm-radius-md, 8px)',
+                      border: '1px solid var(--nrm-danger, #f43f5e)',
+                      background: 'rgba(24, 10, 16, 0.94)',
+                      color: '#ffe4e6',
+                      fontSize: '0.8rem',
+                      maxWidth: '480px',
+                      textAlign: 'center',
+                    }}
+                  >
+                    <span>{mediaStream.message || 'Could not prepare a playable video stream.'}</span>
+                    {connection.connected && primaryPath && (
+                      <button
+                        type="button"
+                        className="pro-btn-tonal"
+                        onClick={handleRetryStream}
+                        style={{ minHeight: '28px', padding: '2px 12px', fontSize: '0.75rem' }}
+                      >
+                        Retry Stream
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Zero-cropping frame comparison overlay (hidden while playing or in Video mode) */}
               {showRenderedFrame && frame.original && (
                 <div
                   className="pro-frame-viewport"
+                  onPointerDown={viewMode === 'split' && zoom <= 100 ? undefined : handlePanPointerDown}
+                  onPointerMove={viewMode === 'split' && zoom <= 100 ? undefined : handlePanPointerMove}
+                  onPointerUp={finishPanDrag}
+                  onPointerCancel={finishPanDrag}
                   style={{
                     position: 'absolute',
                     inset: 0,
@@ -2232,68 +2681,26 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                     display: showingVideo ? 'none' : 'block',
                     zIndex: 3,
                     overflow: 'hidden',
+                    cursor: viewMode === 'split' && zoom <= 100 ? undefined : panCursor,
                   }}
                 >
-                  <div
-                    className="pro-frame-zoom"
-                    style={{
-                      position: 'relative',
-                      width: '100%',
-                      height: '100%',
-                      transform: `scale(${zoom / 100})`,
-                    }}
-                  >
-                    {viewMode === 'split' && frame.rendered ? (
-                      <div
-                        ref={!showingVideo ? mediaBoxRef : undefined}
-                        className="pro-wipe"
-                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
-                        onPointerDown={(event) => {
-                          if (!pickBlurMode) handleWipePointer(event, 'down')
-                        }}
-                        onPointerMove={(event) => {
-                          if (!pickBlurMode) handleWipePointer(event, 'move')
-                        }}
-                        onPointerUp={finishWipeDrag}
-                        onPointerCancel={finishWipeDrag}
-                      >
-                        <img
-                          className="pro-wipe-base"
-                          src={frame.rendered}
-                          alt="Rendered frame"
-                          draggable={false}
-                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
-                        />
-                        <div
-                          ref={wipeOverlayRef}
-                          className="pro-wipe-overlay"
-                          style={{
-                            position: 'absolute',
-                            inset: 0,
-                            width: '100%',
-                            height: '100%',
-                            clipPath: `inset(0 ${100 - splitPercent}% 0 0)`,
-                          }}
-                        >
-                          <img
-                            src={frame.original}
-                            alt="Original decoded frame"
-                            draggable={false}
-                            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
-                          />
-                        </div>
-                        <div ref={wipeHandleRef} className="pro-wipe-handle" style={{ left: `${splitPercent}%` }} aria-hidden="true" />
-                        {!showingVideo && renderArtifactOverlayLayer()}
-                      </div>
-                    ) : viewMode === 'side' ? (
-                      <div
-                        className="pro-side-by-side"
-                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
-                      >
-                        <figure style={{ minHeight: 0, minWidth: 0, width: '100%', height: '100%' }}>
+                  {viewMode === 'side' ? (
+                    <div
+                      className="pro-side-by-side"
+                      style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
+                    >
+                      <figure style={{ minHeight: 0, minWidth: 0, width: '100%', height: '100%' }}>
+                        <div style={{ position: 'relative', minHeight: 0, width: '100%', height: '100%', overflow: 'hidden' }}>
                           <div
                             ref={!showingVideo ? mediaBoxRef : undefined}
-                            style={{ position: 'relative', minHeight: 0, width: '100%', height: '100%' }}
+                            style={{
+                              position: 'absolute',
+                              inset: 0,
+                              width: '100%',
+                              height: '100%',
+                              transform: zoomPanTransform,
+                              transformOrigin: 'center center',
+                            }}
                           >
                             <img
                               src={frame.original}
@@ -2303,10 +2710,21 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                             />
                             {!showingVideo && renderArtifactOverlayLayer()}
                           </div>
-                          <figcaption>Original</figcaption>
-                        </figure>
-                        <figure style={{ minHeight: 0, minWidth: 0, width: '100%', height: '100%' }}>
-                          <div style={{ position: 'relative', minHeight: 0, width: '100%', height: '100%' }}>
+                        </div>
+                        <figcaption>Original</figcaption>
+                      </figure>
+                      <figure style={{ minHeight: 0, minWidth: 0, width: '100%', height: '100%' }}>
+                        <div style={{ position: 'relative', minHeight: 0, width: '100%', height: '100%', overflow: 'hidden' }}>
+                          <div
+                            style={{
+                              position: 'absolute',
+                              inset: 0,
+                              width: '100%',
+                              height: '100%',
+                              transform: zoomPanTransform,
+                              transformOrigin: 'center center',
+                            }}
+                          >
                             {frame.rendered ? (
                               <img
                                 src={frame.rendered}
@@ -2320,42 +2738,102 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                               </div>
                             )}
                           </div>
-                          <figcaption>Rendered</figcaption>
-                        </figure>
-                      </div>
-                    ) : viewMode === 'rendered' && frame.rendered ? (
-                      <div
-                        ref={!showingVideo ? mediaBoxRef : undefined}
-                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
-                      >
-                        <img
-                          src={frame.rendered}
-                          alt="Rendered frame"
-                          draggable={false}
-                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
-                        />
-                        {!showingVideo && renderArtifactOverlayLayer()}
-                      </div>
-                    ) : (
-                      <div
-                        ref={!showingVideo ? mediaBoxRef : undefined}
-                        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
-                      >
-                        <img
-                          src={frame.original}
-                          alt="Original decoded frame"
-                          draggable={false}
-                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
-                        />
-                        {!showingVideo && renderArtifactOverlayLayer()}
-                      </div>
-                    )}
-                  </div>
+                        </div>
+                        <figcaption>Rendered</figcaption>
+                      </figure>
+                    </div>
+                  ) : (
+                    <div
+                      className="pro-frame-zoom"
+                      style={{
+                        position: 'relative',
+                        width: '100%',
+                        height: '100%',
+                        transform: zoomPanTransform,
+                        transformOrigin: 'center center',
+                      }}
+                    >
+                      {viewMode === 'split' && frame.rendered ? (
+                        <div
+                          ref={!showingVideo ? mediaBoxRef : undefined}
+                          className="pro-wipe"
+                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
+                          onPointerDown={(event) => {
+                            if (!pickBlurMode && zoom <= 100) handleWipePointer(event, 'down')
+                          }}
+                          onPointerMove={(event) => {
+                            if (!pickBlurMode && zoom <= 100) handleWipePointer(event, 'move')
+                          }}
+                          onPointerUp={finishWipeDrag}
+                          onPointerCancel={finishWipeDrag}
+                        >
+                          <img
+                            className="pro-wipe-base"
+                            src={frame.rendered}
+                            alt="Rendered frame"
+                            draggable={false}
+                            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
+                          />
+                          <div
+                            ref={wipeOverlayRef}
+                            className="pro-wipe-overlay"
+                            style={{
+                              position: 'absolute',
+                              inset: 0,
+                              width: '100%',
+                              height: '100%',
+                              clipPath: `inset(0 ${100 - splitPercent}% 0 0)`,
+                            }}
+                          >
+                            <img
+                              src={frame.original}
+                              alt="Original decoded frame"
+                              draggable={false}
+                              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
+                            />
+                          </div>
+                          <div
+                            ref={wipeHandleRef}
+                            className="pro-wipe-handle"
+                            style={{ left: `${splitPercent}%`, transform: 'translateX(-1px)' }}
+                            aria-hidden="true"
+                          />
+                          {!showingVideo && renderArtifactOverlayLayer()}
+                        </div>
+                      ) : viewMode === 'rendered' && frame.rendered ? (
+                        <div
+                          ref={!showingVideo ? mediaBoxRef : undefined}
+                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
+                        >
+                          <img
+                            src={frame.rendered}
+                            alt="Rendered frame"
+                            draggable={false}
+                            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
+                          />
+                          {!showingVideo && renderArtifactOverlayLayer()}
+                        </div>
+                      ) : (
+                        <div
+                          ref={!showingVideo ? mediaBoxRef : undefined}
+                          style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
+                        >
+                          <img
+                            src={frame.original}
+                            alt="Original decoded frame"
+                            draggable={false}
+                            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain' }}
+                          />
+                          {!showingVideo && renderArtifactOverlayLayer()}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
               {frame.subtitleText && (
-                <div className="pro-subtitle-overlay" role="status" aria-label="Instant subtitle preview">
+                <div className="pro-subtitle-overlay" role="status" aria-label="Instant subtitle preview" style={{ zIndex: 7 }}>
                   {frame.subtitleLanguage ? `[${frame.subtitleLanguage.toUpperCase()}] ` : ''}{frame.subtitleText}
                 </div>
               )}
@@ -2437,6 +2915,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                   min={SPLIT_MIN}
                   max={SPLIT_MAX}
                   value={splitPercent}
+                  style={{ zIndex: 6 }}
                   onChange={(event) => {
                     const nextPercent = clampSplitPercent(Number(event.currentTarget.value))
                     wipePercentRef.current = nextPercent
@@ -2507,7 +2986,21 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 >
                   {muted ? 'Muted' : 'Audio'}
                 </button>
-                <span className="pro-timecode">{formatFrameReadout(frameIndex, info?.frameCount ?? null, info?.fps ?? 0)}</span>
+                <button
+                  type="button"
+                  className="pro-icon-btn"
+                  aria-pressed={isFullscreen}
+                  aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                  title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen preview'}
+                  onClick={toggleFullscreen}
+                >
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                    {isFullscreen
+                      ? <path d="M9 4v5H4M15 4v5h5M4 15h5v5M20 15h-5v5" />
+                      : <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />}
+                  </svg>
+                </button>
+                <span className="pro-timecode" style={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{formatFrameReadout(frameIndex, info?.frameCount ?? null, info?.fps ?? 0)}</span>
                 <label
                   className="pro-auto-render"
                   style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', whiteSpace: 'nowrap', fontSize: '0.75rem', marginLeft: 'auto' }}
@@ -2572,17 +3065,27 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
         <section className="pro-profiles-bar" aria-label="Saved profiles">
           <div className="pro-profiles-head">
             <h3>Saved Profiles</h3>
-            <button
-              type="button"
-              className="pro-btn-ghost"
-              aria-expanded={saveOpen}
-              onClick={() => {
-                setSaveOpen((open) => !open)
-                setSaveError(null)
-              }}
-            >
-              + Save Profile
-            </button>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+              <button
+                type="button"
+                className="pro-btn-ghost"
+                onClick={handleResetDefaults}
+                title="Reset pipeline and output settings to defaults"
+              >
+                Reset Defaults
+              </button>
+              <button
+                type="button"
+                className="pro-btn-ghost"
+                aria-expanded={saveOpen}
+                onClick={() => {
+                  setSaveOpen((open) => !open)
+                  setSaveError(null)
+                }}
+              >
+                + Save Profile
+              </button>
+            </div>
           </div>
           <ul className="pro-profile-chips">
             {profiles.map((profile) => (
@@ -3185,6 +3688,118 @@ function SelectField({
 function ensureOption(options: SelectOption[], value: string): { value: string; options: SelectOption[] } {
   if (options.some((option) => option.value === value)) return { value, options }
   return { value, options: [{ value, label: value }, ...options] }
+}
+
+function withInstalledBadge(options: SelectOption[], readyIds?: readonly string[]): SelectOption[] {
+  if (!readyIds || readyIds.length === 0) return options
+  const readySet = new Set(readyIds.map((id) => id.trim()).filter((id) => id.length > 0))
+  return options.map((option) => {
+    if (option.value === 'auto' || !readySet.has(option.value)) return option
+    return { ...option, label: `${option.label} (Installed)` }
+  })
+}
+
+function isBrowserNativeContainer(path: string | null, info: PreviewVideoInfo | null): boolean {
+  if (info?.canDirectPlay === true) return true
+  if (info?.needsTranscode === true || info?.canDirectPlay === false) return false
+  if (!path) return true
+  const ext = extractVideoExtension(path).trim().toLowerCase().replace(/^\./, '')
+  if (NON_NATIVE_EXTENSIONS.has(ext)) return false
+  return BROWSER_NATIVE_EXTENSIONS.has(ext)
+}
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (target.isContentEditable) return true
+  return Boolean(target.closest('[contenteditable="true"], [contenteditable=""]'))
+}
+
+function clampPanOffset(
+  nextX: number,
+  nextY: number,
+  zoomLevel: ZoomLevel,
+  viewportWidth: number,
+  viewportHeight: number,
+): { x: number; y: number } {
+  if (zoomLevel <= 100 || viewportWidth <= 0 || viewportHeight <= 0) {
+    return { x: 0, y: 0 }
+  }
+  const scale = zoomLevel / 100
+  const maxX = ((scale - 1) * viewportWidth) / 2
+  const maxY = ((scale - 1) * viewportHeight) / 2
+  return {
+    x: Math.min(maxX, Math.max(-maxX, nextX)),
+    y: Math.min(maxY, Math.max(-maxY, nextY)),
+  }
+}
+
+function waitWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      window.clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(!signal.aborted)
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+export function buildRenderCacheKey(input: {
+  demosaic: {
+    enabled: boolean
+    modelId: string
+    rescueMode: string
+    sensitivity: string
+    quantization: string
+    strength: number
+  }
+  upscale: {
+    enabled: boolean
+    modelId: string
+    family: string
+    preset: string
+    scaleFactor: number
+  }
+  blur: { enabled: boolean; backend: string }
+  face: { enabled: boolean; backend: string }
+  subtitle: { enabled: boolean; checkpoint: string; task: string }
+  roiBox: [number, number, number, number] | null
+  convertSettings: ConvertSettings | null
+}): string {
+  return JSON.stringify({
+    demosaic: input.demosaic.enabled
+      ? {
+          enabled: true,
+          modelId: input.demosaic.modelId,
+          rescueMode: input.demosaic.rescueMode,
+          sensitivity: input.demosaic.sensitivity,
+          quantization: input.demosaic.quantization,
+          strength: input.demosaic.strength,
+        }
+      : { enabled: false },
+    upscale: input.upscale.enabled
+      ? {
+          enabled: true,
+          modelId: input.upscale.modelId,
+          family: input.upscale.family,
+          preset: input.upscale.preset,
+          scaleFactor: input.upscale.scaleFactor,
+        }
+      : { enabled: false },
+    blur: input.blur.enabled ? { enabled: true, backend: input.blur.backend } : { enabled: false },
+    face: input.face.enabled ? { enabled: true, backend: input.face.backend } : { enabled: false },
+    subtitle: input.subtitle.enabled
+      ? { enabled: true, checkpoint: input.subtitle.checkpoint, task: input.subtitle.task }
+      : { enabled: false },
+    roiBox: input.roiBox,
+    convert_settings: input.convertSettings,
+  })
 }
 
 function timelineStatus(input: {

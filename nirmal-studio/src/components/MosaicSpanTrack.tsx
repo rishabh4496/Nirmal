@@ -117,8 +117,11 @@ const SPAN_TRACK_CSS = `
 .nrm-span-list {
   display: grid;
   gap: 4px;
+  max-height: 120px;
   margin: 0;
   padding: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
   list-style: none;
 }
 .nrm-span-row {
@@ -281,7 +284,7 @@ export function MosaicSpanTrack({
   const spans = visibleManifest?.spans ?? []
   const frameCount = Number.isSafeInteger(totalFrames) && totalFrames > 0 ? totalFrames : 0
   const playheadPercent = frameCount > 0
-    ? clampPercent((Math.min(frameCount - 1, Math.max(0, currentFrame)) / frameCount) * 100)
+    ? clampPercent((Math.min(frameCount - 1, Math.max(0, currentFrame)) / Math.max(1, frameCount - 1)) * 100)
     : 0
 
   const updateEnabled = async (span: MosaicSpan) => {
