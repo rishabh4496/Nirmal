@@ -39,9 +39,9 @@
       "driverKind": "claudeAgent",
       "displayName": "crishabh",
       "allowed_models": [
-        { "model": "claude-sonnet-5-6", "options": { "effort": "high" } },
         { "model": "claude-haiku-5-5", "options": { "effort": "high" } }
       ],
+      "policy_note": "User directive (2027-01-02T03:47+05:30): Future Claude subagents MUST ONLY use claude-haiku-5-5 (effort: high). Existing Stage 3 tasks finish as-is.",
       "status": "verified_live_active_stage3"
     },
     "claude_acct_2": {
@@ -49,9 +49,9 @@
       "driverKind": "claudeAgent",
       "displayName": "rish.royal",
       "allowed_models": [
-        { "model": "claude-sonnet-5-6", "options": { "effort": "high" } },
         { "model": "claude-haiku-5-5", "options": { "effort": "high" } }
       ],
+      "policy_note": "User directive (2027-01-02T03:47+05:30): Future Claude subagents MUST ONLY use claude-haiku-5-5 (effort: high). Existing Stage 3 tasks finish as-is.",
       "status": "verified_live_active_stage3"
     },
     "codex_acct_1": {
@@ -102,7 +102,9 @@
       "gemini-4-carbon",
       "gemini-pro-orchestrator",
       "claude-opus-5-6",
-      "claude-opus-5-5"
+      "claude-opus-5-5",
+      "claude-sonnet-5-6 (blocked for future subagents after Stage 3)",
+      "claude-sonnet-5-5 (blocked for future subagents after Stage 3)"
     ]
   },
   "failover_policy": {
