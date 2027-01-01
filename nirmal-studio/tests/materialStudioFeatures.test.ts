@@ -190,6 +190,9 @@ describe('ModelHubPanel (11 AI models, search, badges & LoRA stacker)', () => {
         BUILTIN_MODEL_CATALOG,
         MODEL_HUB_CATEGORIES,
         getModelDownloadButtonPresentation,
+        getModelSourceLinks,
+        estimateModelSizeBytes,
+        normalizeHubItem,
       } = mod
 
       assert.equal(BUILTIN_MODEL_CATALOG.length, 11)
@@ -227,6 +230,25 @@ describe('ModelHubPanel (11 AI models, search, badges & LoRA stacker)', () => {
       }
 
       assert.match(html, /aria-label="Search AI models"/)
+      assert.match(html, /First-run model setup/)
+      assert.match(html, /Choose models to install/)
+      assert.match(html, /Nirmal verified downloads/)
+      assert.match(html, /Existing Kukkiri folder/)
+      assert.match(html, /Select all/)
+      assert.match(html, /Select none/)
+      assert.match(html, /Unavailable: verified download pin is not published/)
+      assert.match(html, /https:\/\/huggingface\.co\/treehog\/kukkiri/)
+      assert.match(html, /https:\/\/huggingface\.co\/Lightricks\/LTX-2\.5/)
+      const withInstallerProgress = renderToStaticMarkup(
+        createElement(ModelHubPanel, {
+          coreBaseUrl: null,
+          sessionToken: null,
+          coreConnected: false,
+          installerProgressSlot: createElement('div', null, 'Shared installer progress'),
+        }),
+      )
+      assert.match(withInstallerProgress, /data-installer-progress-slot="model-install-queue"/)
+      assert.match(withInstallerProgress, /Shared installer progress/)
       assert.match(html, /6 GB Safe/)
       assert.match(html, /12 GB FP8/)
       assert.match(html, /Import from Kukkiri/)
@@ -268,6 +290,73 @@ describe('ModelHubPanel (11 AI models, search, badges & LoRA stacker)', () => {
         ),
         { label: 'Download & Verify (SHA-256)', primary: true },
       )
+      assert.deepEqual(getModelSourceLinks('open-jasna-ltx'), [
+        {
+          label: 'ppphhh26/PH-SR-Studio',
+          href: 'https://huggingface.co/ppphhh26/PH-SR-Studio',
+        },
+      ])
+      assert.equal(estimateModelSizeBytes({ size_bytes: null, size_label: '197 MB (weights + FP16 ONNX)' }), 197 * 1024 ** 2)
+      const specialist = normalizeHubItem({
+        model_id: 'codeformer-face',
+        category: 'specialist',
+        expected_artifacts: [{
+          name: 'codeformer.pth',
+          expected_bytes: 376637898,
+          source_repository: 'sczhou/CodeFormer',
+          download_url: 'https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth',
+        }],
+      })
+      assert.equal(specialist.size_bytes, 376637898)
+      assert.equal(specialist.size_label, '359 MB')
+      assert.deepEqual(specialist.source_links, [
+        { label: 'sczhou/CodeFormer', href: 'https://huggingface.co/sczhou/CodeFormer' },
+        {
+          label: 'Official file: codeformer.pth',
+          href: 'https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth',
+        },
+      ])
+    })
+  })
+
+  it('waits for each verified download to reach a terminal state and reports failures', async () => {
+    await withStudioServer(async (server) => {
+      const { waitForDownloadTerminal } = await server.ssrLoadModule('/src/components/ModelHubPanel.tsx')
+      const states = [
+        { download_state: { state: 'downloading', percent: 23 } },
+        { download_state: { state: 'verifying', percent: 100 } },
+        { download_state: { state: 'completed', percent: 100 } },
+      ]
+      const seenStates: string[] = []
+      const fetchSequence = (async () => ({
+        ok: true,
+        status: 200,
+        json: async () => states.shift(),
+      })) as typeof fetch
+
+      const completed = await waitForDownloadTerminal(
+        fetchSequence,
+        'http://127.0.0.1:43127',
+        'kiyo-v4',
+        { Authorization: 'Bearer test' },
+        { pollIntervalMs: 0, onState: (state: string) => seenStates.push(state) },
+      )
+      assert.deepEqual(completed, { state: 'completed', message: 'Download and SHA-256 verification completed.' })
+      assert.deepEqual(seenStates, ['downloading', 'verifying'])
+
+      const failedFetch = (async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ download_state: { state: 'failed', reason: 'SHA-256 mismatch' } }),
+      })) as typeof fetch
+      const failed = await waitForDownloadTerminal(
+        failedFetch,
+        'http://127.0.0.1:43127',
+        'kiyo-v4',
+        { Authorization: 'Bearer test' },
+        { pollIntervalMs: 0 },
+      )
+      assert.deepEqual(failed, { state: 'failed', message: 'SHA-256 mismatch' })
     })
   })
 

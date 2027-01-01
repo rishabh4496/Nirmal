@@ -1,5 +1,6 @@
 import { licenseAccepted, pushLicenseChoice, storeLicenseChoice } from '../lib/licenseAcceptance'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { FxSurface3D } from './FxSurface3D'
 
 export type ModelCategory = 'all' | 'restoration' | 'detector' | 'upscale' | 'subtitle' | 'lora'
@@ -32,7 +33,15 @@ export interface RawHubModelItem {
   sha256_badge?: string | null
   sha256?: string | null
   artifact_sha256?: string | null
-  expected_artifacts?: Array<{ sha256?: string | null }> | null
+  source_repository?: string | null
+  download_url?: string | null
+  expected_artifacts?: Array<{
+    name?: string | null
+    expected_bytes?: number | null
+    sha256?: string | null
+    source_repository?: string | null
+    download_url?: string | null
+  }> | null
   specialist?: boolean | null
   local_path?: string | null
   download_supported?: boolean | null
@@ -57,6 +66,7 @@ export interface HubModelEntry {
   ready: boolean
   requires_hf_token: boolean
   size_label: string
+  size_bytes?: number | null
   vram_badge: '6 GB Safe' | '12 GB FP8' | '12 GB+ · Experimental'
   sha256_badge: string
   local_path: string | null
@@ -73,6 +83,19 @@ export interface HubModelEntry {
   reason?: string | null
   experimental_badge?: string | null
   specialist?: boolean
+  source_links?: HubModelSourceLink[]
+}
+
+export interface HubModelSourceLink {
+  label: string
+  href: string
+}
+
+type SetupQueueStatus = 'queued' | 'downloading' | 'verifying' | 'completed' | 'failed' | 'cancelled'
+
+interface SetupQueueEntry {
+  state: SetupQueueStatus
+  message?: string
 }
 
 const VALID_CATEGORIES = new Set<Exclude<ModelCategory, 'all'>>([
@@ -127,6 +150,162 @@ export function formatByteSize(bytes: number): string {
   }
   const rounded = unitIndex === 0 ? Math.round(value).toString() : value.toFixed(value >= 100 ? 0 : 1)
   return `${rounded} ${units[unitIndex]}`
+}
+
+const PINNED_MODEL_SOURCE_REPOSITORIES: Record<string, string> = {
+  'kiyo-ltx-v1.2': 'treehog/kukkiri',
+  'rfdetr-seg-medium': 'treehog/kukkiri',
+  'kiyo-v4': 'treehog/kukkiri',
+  'fast.realesrgan-x4plus': 'Comfy-Org/Real-ESRGAN',
+  'fast.span': 'Phips/4xNomosUni_span_multijpg',
+  'fast.realplksr': 'xocialize/4x_webphoto_realplksr',
+  'faster-whisper-tiny': 'Systran/faster-whisper-tiny',
+  'faster-whisper-base': 'Systran/faster-whisper-base',
+  'faster-whisper-small': 'Systran/faster-whisper-small',
+  'faster-whisper-medium': 'Systran/faster-whisper-medium',
+  'faster-whisper-large-v3-turbo': 'mobiuslabsgmbh/faster-whisper-large-v3-turbo',
+  'open-jasna-ltx': 'ppphhh26/PH-SR-Studio',
+  'seedvr2-3b': 'ByteDance-Seed/SeedVR2-3B',
+  'generative.seedvr2-3b': 'ByteDance-Seed/SeedVR2-3B',
+  'flashvsr-plus': 'ruchangyao/FlashVSR_plus',
+  'generative.flashvsr-plus': 'ruchangyao/FlashVSR_plus',
+  'ltx-2.5-ic-loras': 'Lightricks/LTX-2.5',
+}
+
+const REPOSITORY_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+
+function officialRepositoryUrl(repository: string): string | null {
+  const trimmed = repository.trim()
+  if (!REPOSITORY_NAME_RE.test(trimmed)) return null
+  return `https://huggingface.co/${trimmed.split('/').map(encodeURIComponent).join('/')}`
+}
+
+function safeOfficialArtifactUrl(value: string | null | undefined): string | null {
+  if (!value) return null
+  try {
+    const url = new URL(value)
+    if (url.protocol !== 'https:' || !['github.com', 'huggingface.co'].includes(url.hostname.toLowerCase())) {
+      return null
+    }
+    return url.toString()
+  } catch {
+    return null
+  }
+}
+
+export function getModelSourceLinks(
+  modelId: string,
+  sourceRepository?: string | null,
+  expectedArtifacts?: RawHubModelItem['expected_artifacts'],
+): HubModelSourceLink[] {
+  const links = new Map<string, HubModelSourceLink>()
+  const repositories = new Set<string>()
+  if (typeof sourceRepository === 'string') repositories.add(sourceRepository)
+  for (const artifact of expectedArtifacts ?? []) {
+    if (typeof artifact.source_repository === 'string') repositories.add(artifact.source_repository)
+  }
+  const fallbackRepository = PINNED_MODEL_SOURCE_REPOSITORIES[modelId]
+  if (fallbackRepository) repositories.add(fallbackRepository)
+
+  for (const repository of repositories) {
+    const href = officialRepositoryUrl(repository)
+    if (!href) continue
+    links.set(href, { label: repository, href })
+  }
+  for (const artifact of expectedArtifacts ?? []) {
+    const href = safeOfficialArtifactUrl(artifact.download_url)
+    if (!href) continue
+    const label = artifact.name?.trim() ? `Official file: ${artifact.name.trim()}` : 'Official file source'
+    links.set(href, { label, href })
+  }
+  return [...links.values()]
+}
+
+export function estimateModelSizeBytes(model: Pick<HubModelEntry, 'size_bytes' | 'size_label'>): number | null {
+  if (typeof model.size_bytes === 'number' && Number.isFinite(model.size_bytes) && model.size_bytes > 0) {
+    return model.size_bytes
+  }
+  const match = model.size_label.match(/(?:^|\b)(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB)\b/i)
+  if (!match) return null
+  const unitPower = ['B', 'KB', 'MB', 'GB', 'TB'].indexOf(match[2]!.toUpperCase())
+  return Math.round(Number(match[1]) * 1024 ** unitPower)
+}
+
+export interface DownloadWaitResult {
+  state: 'completed' | 'failed' | 'cancelled'
+  message: string
+}
+
+export async function waitForDownloadTerminal(
+  fetchImpl: typeof fetch,
+  baseUrl: string,
+  modelId: string,
+  headers: Record<string, string>,
+  options: {
+    pollIntervalMs?: number
+    maxConsecutiveErrors?: number
+    shouldStop?: () => boolean
+    onState?: (state: 'downloading' | 'verifying') => void
+  } = {},
+): Promise<DownloadWaitResult> {
+  const pollIntervalMs = options.pollIntervalMs ?? 1200
+  const maxConsecutiveErrors = options.maxConsecutiveErrors ?? 5
+  let consecutiveErrors = 0
+
+  while (!options.shouldStop?.()) {
+    try {
+      const response = await fetchImpl(
+        `${baseUrl}/api/v1/models/${encodeURIComponent(modelId)}/download`,
+        { headers },
+      )
+      if (!response.ok) {
+        if (response.status === 404) {
+          return { state: 'failed', message: 'The download status endpoint returned 404. Refresh the Model Hub and retry.' }
+        }
+        consecutiveErrors += 1
+        if (consecutiveErrors >= maxConsecutiveErrors) {
+          return {
+            state: 'failed',
+            message: `Could not check download status after ${consecutiveErrors} attempts (HTTP ${response.status}). Retry this model.`,
+          }
+        }
+      } else {
+        const payload = (await response.json().catch(() => ({}))) as {
+          download?: BackendDownloadState | null
+          download_state?: string | BackendDownloadState | null
+        }
+        const snapshot = payload.download ?? payload.download_state
+        const state = typeof snapshot === 'string'
+          ? snapshot.trim().toLowerCase()
+          : snapshot?.state?.trim().toLowerCase() ?? ''
+        consecutiveErrors = 0
+        if (state === 'completed') return { state: 'completed', message: 'Download and SHA-256 verification completed.' }
+        if (state === 'failed') {
+          const detail = typeof snapshot === 'object' && snapshot
+            ? (snapshot.reason?.trim() || snapshot.reason_code?.trim() || 'The download or SHA-256 verification failed.')
+            : 'The download or SHA-256 verification failed.'
+          return { state: 'failed', message: detail }
+        }
+        if (state === 'cancelled' || state === 'canceled') {
+          return { state: 'cancelled', message: 'The download was cancelled.' }
+        }
+        if (state === 'idle' || !state) {
+          return { state: 'failed', message: 'The download did not start. Check the model status and retry.' }
+        }
+        if (state === 'downloading' || state === 'verifying') options.onState?.(state)
+      }
+    } catch {
+      consecutiveErrors += 1
+      if (consecutiveErrors >= maxConsecutiveErrors) {
+        return {
+          state: 'failed',
+          message: `Could not check download status after ${consecutiveErrors} network errors. Check the connection and retry.`,
+        }
+      }
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, pollIntervalMs))
+  }
+  return { state: 'cancelled', message: 'The setup queue was stopped.' }
 }
 
 function clampPercent(value: number): number {
@@ -259,13 +438,19 @@ export function normalizeHubItem(
     ? incoming.license_label
     : existing?.license_label ?? 'Unverified'
   const licenseLabel = getClearLicenseBadge(incoming.model_id, licenseId, requiresHfToken, incomingLicenseLabel)
+  const artifactSizes = (incoming.expected_artifacts ?? []).map((artifact) => artifact.expected_bytes)
+  const expectedArtifactBytes = artifactSizes.length > 0
+    && artifactSizes.every((bytes): bytes is number => typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0)
+    ? artifactSizes.reduce((total, bytes) => total + bytes, 0)
+    : null
   const sizeLabel =
     typeof incoming.size_label === 'string' && incoming.size_label.trim()
       ? incoming.size_label
-      : existing?.size_label ??
-        (typeof incoming.size_bytes === 'number' && incoming.size_bytes > 0
-          ? formatByteSize(incoming.size_bytes)
-        : 'Size not reported')
+      : typeof incoming.size_bytes === 'number' && incoming.size_bytes > 0
+        ? formatByteSize(incoming.size_bytes)
+        : expectedArtifactBytes !== null
+          ? formatByteSize(expectedArtifactBytes)
+          : existing?.size_label ?? 'Size not reported'
   const artifactSha256 = incoming.artifact_sha256 ?? incoming.sha256 ?? incoming.expected_artifacts?.[0]?.sha256
   const sha256Badge =
     typeof incoming.sha256_badge === 'string' && incoming.sha256_badge.trim()
@@ -294,6 +479,10 @@ export function normalizeHubItem(
     ready: typeof incoming.ready === 'boolean' ? incoming.ready : (existing?.ready ?? false),
     requires_hf_token: requiresHfToken,
     size_label: sizeLabel,
+    size_bytes:
+      typeof incoming.size_bytes === 'number' && Number.isFinite(incoming.size_bytes) && incoming.size_bytes > 0
+        ? incoming.size_bytes
+        : expectedArtifactBytes ?? existing?.size_bytes ?? null,
     vram_badge: incoming.vram_badge ?? existing?.vram_badge ?? '6 GB Safe',
     sha256_badge: sha256Badge,
     local_path:
@@ -324,6 +513,7 @@ export function normalizeHubItem(
         : (existing?.reason ?? null),
     experimental_badge: existing?.experimental_badge ?? null,
     ...(specialist ? { specialist: true } : {}),
+    source_links: getModelSourceLinks(incoming.model_id, incoming.source_repository, incoming.expected_artifacts),
   }
 }
 
@@ -1597,6 +1787,113 @@ html[data-nirmal-theme="high-contrast"] .m3-hub-scope {
   align-items: stretch;
 }
 
+.m3-hub-scope .nle-first-run-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+}
+
+.m3-hub-scope .nle-setup-source-options,
+.m3-hub-scope .nle-setup-controls,
+.m3-hub-scope .nle-setup-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.m3-hub-scope .nle-setup-source-option {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border: 1px solid var(--m3-outline);
+  border-radius: var(--m3-radius-md);
+  background: var(--m3-surface-container-high);
+  cursor: pointer;
+}
+
+.m3-hub-scope .nle-setup-source-option input,
+.m3-hub-scope .nle-setup-model-checkbox {
+  margin-top: 2px;
+  accent-color: var(--m3-primary);
+}
+
+.m3-hub-scope .nle-setup-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  color: var(--m3-on-surface-variant);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.m3-hub-scope .nle-setup-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 420px;
+  overflow: auto;
+}
+
+.m3-hub-scope .nle-setup-model-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 9px 10px;
+  border: 1px solid var(--m3-outline);
+  border-radius: var(--m3-radius-md);
+  background: color-mix(in srgb, var(--m3-surface-container-high) 70%, transparent);
+}
+
+.m3-hub-scope .nle-setup-model-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+}
+
+.m3-hub-scope .nle-setup-model-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 0.8125rem;
+}
+
+.m3-hub-scope .nle-setup-model-copy small,
+.m3-hub-scope .nle-setup-model-status {
+  color: var(--m3-on-surface-variant);
+  font-size: 0.75rem;
+}
+
+.m3-hub-scope .nle-setup-model-copy a {
+  color: var(--m3-primary);
+  overflow-wrap: anywhere;
+}
+
+.m3-hub-scope .nle-setup-model-status-error {
+  color: var(--m3-danger);
+}
+
+.m3-hub-scope .nle-setup-model-status-success {
+  color: var(--m3-success);
+}
+
+.m3-hub-scope .nle-setup-status-line {
+  margin: 0;
+  color: var(--m3-on-surface-variant);
+  font-size: 0.8125rem;
+}
+
+@media (max-width: 640px) {
+  .m3-hub-scope .nle-setup-model-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .m3-hub-scope .nle-hub-utility-card,
 .m3-hub-scope .nle-model-card,
 .m3-hub-scope .nle-lora-stack-card {
@@ -2369,6 +2666,8 @@ export interface ModelHubPanelProps {
   onActiveLoraChange?: (loraPath: string | null) => void
   onLicenseAcceptedChange?: (accepted: boolean) => void
   onModelsChanged?: () => void
+  /** Integration mount for the shared installer progress dashboard. */
+  installerProgressSlot?: ReactNode
 }
 
 /** The job settings carry their own acceptance flag; keep it in step with the Model Hub. */
@@ -2387,6 +2686,7 @@ export function ModelHubPanel({
   onActiveLoraChange,
   onLicenseAcceptedChange,
   onModelsChanged,
+  installerProgressSlot,
 }: ModelHubPanelProps) {
   // Refs keep callbacks stable even when the parent passes new closures each render.
   const licenseAcceptedRef = useRef(onLicenseAcceptedChange)
@@ -2404,6 +2704,11 @@ export function ModelHubPanel({
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [busyModelId, setBusyModelId] = useState<string | null>(null)
+  const [setupSource, setSetupSource] = useState<'nirmal' | 'kukkiri'>('nirmal')
+  const [setupSelectedIds, setSetupSelectedIds] = useState<string[]>(['kiyo-ltx-v1.2', 'rfdetr-seg-medium'])
+  const [setupQueueStatuses, setSetupQueueStatuses] = useState<Record<string, SetupQueueEntry>>({})
+  const [setupQueueRunning, setSetupQueueRunning] = useState(false)
+  const [setupQueueCurrentModelId, setSetupQueueCurrentModelId] = useState<string | null>(null)
   const [ltxNonCommercialAccepted, setLtxNonCommercialAccepted] = useState(() => licenseAccepted())
   const [licenseAcceptanceBusy, setLicenseAcceptanceBusy] = useState(false)
   const [licenseAcceptanceError, setLicenseAcceptanceError] = useState<string | null>(null)
@@ -2415,6 +2720,9 @@ export function ModelHubPanel({
   const modelActionSeqRef = useRef<Record<string, number>>({})
   const pollErrorCountsRef = useRef<Record<string, number>>({})
   const pollStoppedRef = useRef<Set<string>>(new Set())
+  const setupQueueStopRequestedRef = useRef(false)
+  const setupQueueCurrentModelIdRef = useRef<string | null>(null)
+  const setupQueueRunActiveRef = useRef(false)
   const setCardMessage = useCallback((modelId: string, text: string, tone: 'error' | 'warning' | 'info' = 'info') => {
     setCardMessages((prev) => ({ ...prev, [modelId]: { text, tone } }))
   }, [])
@@ -2453,6 +2761,7 @@ export function ModelHubPanel({
   useEffect(() => {
     const controllers = abortControllersRef.current
     return () => {
+      setupQueueStopRequestedRef.current = true
       for (const controller of Object.values(controllers)) {
         controller.abort()
       }
@@ -3143,6 +3452,161 @@ export function ModelHubPanel({
     onModelsChangedRef.current?.()
   }, [customLoras, selectActiveLora, selectedLoraPath])
 
+  const setupSelectableModels = useMemo(
+    () => models.filter((model) =>
+      model.download_supported
+      && !model.ready
+      && !(model.installed && model.verified)
+      && model.download_state !== 'downloading'
+      && model.download_state !== 'verifying'
+      && (!model.requires_hf_token || hfTokenSaved),
+    ),
+    [hfTokenSaved, models],
+  )
+  const selectedSetupModels = useMemo(
+    () => setupSelectableModels.filter((model) => setupSelectedIds.includes(model.model_id)),
+    [setupSelectableModels, setupSelectedIds],
+  )
+  const selectedSetupSize = useMemo(() => {
+    let bytes = 0
+    let unknownCount = 0
+    let approximate = false
+    for (const model of selectedSetupModels) {
+      const size = estimateModelSizeBytes(model)
+      if (size === null) {
+        unknownCount += 1
+      } else {
+        bytes += size
+        if (!(typeof model.size_bytes === 'number' && model.size_bytes > 0)) approximate = true
+      }
+    }
+    return { bytes, unknownCount, approximate }
+  }, [selectedSetupModels])
+
+  const selectAllSetupModels = useCallback(() => {
+    setSetupSelectedIds(setupSelectableModels.map((model) => model.model_id))
+  }, [setupSelectableModels])
+
+  const clearSetupSelection = useCallback(() => {
+    setSetupSelectedIds([])
+  }, [])
+
+  const toggleSetupModel = useCallback((modelId: string) => {
+    setSetupSelectedIds((previous) => previous.includes(modelId)
+      ? previous.filter((id) => id !== modelId)
+      : [...previous, modelId])
+  }, [])
+
+  const runSetupQueue = useCallback(async (requestedIds: string[] = setupSelectedIds) => {
+    if (setupQueueRunActiveRef.current || setupSource !== 'nirmal') return
+    if (!coreConnected || !coreBaseUrl || !authHeaders) {
+      setStatusMessage('Connect Nirmal Core before starting the verified model setup queue.')
+      return
+    }
+    const queueIds = [...new Set(requestedIds)]
+    if (queueIds.length === 0) {
+      setStatusMessage('Select at least one model with a verified download source.')
+      return
+    }
+
+    setupQueueRunActiveRef.current = true
+    setupQueueStopRequestedRef.current = false
+    setSetupQueueRunning(true)
+    setSetupQueueStatuses((previous) => ({
+      ...previous,
+      ...Object.fromEntries(queueIds.map((modelId) => [modelId, { state: 'queued' as const }])),
+    }))
+
+    try {
+      for (const modelId of queueIds) {
+        if (setupQueueStopRequestedRef.current) {
+          setSetupQueueStatuses((previous) => {
+            const next = { ...previous }
+            for (const id of queueIds) {
+              if (next[id]?.state === 'queued') {
+                next[id] = { state: 'cancelled', message: 'Not started because the queue was stopped.' }
+              }
+            }
+            return next
+          })
+          break
+        }
+
+        const model = modelsRef.current.find((item) => item.model_id === modelId)
+        if (!model || !model.download_supported || (model.requires_hf_token && !hfTokenSaved)) {
+          setSetupQueueStatuses((previous) => ({
+            ...previous,
+            [modelId]: { state: 'failed', message: 'This model does not currently have an available verified download.' },
+          }))
+          continue
+        }
+        if (model.ready) {
+          setSetupQueueStatuses((previous) => ({ ...previous, [modelId]: { state: 'completed', message: 'Already ready on this device.' } }))
+          continue
+        }
+
+        setupQueueCurrentModelIdRef.current = modelId
+        setSetupQueueCurrentModelId(modelId)
+        setSetupQueueStatuses((previous) => ({ ...previous, [modelId]: { state: 'downloading' } }))
+        await handleDownloadModel(modelId)
+        const result = await waitForDownloadTerminal(fetch, coreBaseUrl, modelId, authHeaders, {
+          shouldStop: () => setupQueueStopRequestedRef.current,
+          onState: (state) => setSetupQueueStatuses((previous) => ({ ...previous, [modelId]: { state } })),
+        })
+
+        if (result.state === 'completed') {
+          setModels((previous) => previous.map((item) => item.model_id === modelId
+            ? { ...item, download_state: 'completed', download_percent: 100 }
+            : item))
+          setSetupQueueStatuses((previous) => ({ ...previous, [modelId]: { state: 'completed', message: result.message } }))
+          setCardMessage(modelId, result.message, 'info')
+          await refreshHub()
+          onModelsChangedRef.current?.()
+        } else if (result.state === 'cancelled') {
+          setSetupQueueStatuses((previous) => ({ ...previous, [modelId]: { state: 'cancelled', message: result.message } }))
+          setCardMessage(modelId, result.message, 'warning')
+        } else {
+          const message = `Download failed: ${result.message}`
+          setSetupQueueStatuses((previous) => ({ ...previous, [modelId]: { state: 'failed', message } }))
+          setCardMessage(modelId, message, 'error')
+          setStatusMessage(`${model.display_name}: ${message}`)
+        }
+        setupQueueCurrentModelIdRef.current = null
+        setSetupQueueCurrentModelId(null)
+        if (setupQueueStopRequestedRef.current) break
+      }
+    } catch (error) {
+      const modelId = setupQueueCurrentModelIdRef.current
+      const message = `Download queue error: ${error instanceof Error ? error.message : String(error)}`
+      if (modelId) {
+        setSetupQueueStatuses((previous) => ({ ...previous, [modelId]: { state: 'failed', message } }))
+        setCardMessage(modelId, message, 'error')
+      }
+      setStatusMessage(message)
+    } finally {
+      setupQueueRunActiveRef.current = false
+      setupQueueCurrentModelIdRef.current = null
+      setSetupQueueCurrentModelId(null)
+      setSetupQueueRunning(false)
+    }
+  }, [authHeaders, coreBaseUrl, coreConnected, handleDownloadModel, hfTokenSaved, refreshHub, setCardMessage, setupSelectedIds, setupSource])
+
+  const stopSetupQueue = useCallback(async () => {
+    setupQueueStopRequestedRef.current = true
+    const modelId = setupQueueCurrentModelIdRef.current
+    setSetupQueueStatuses((previous) => {
+      const next = { ...previous }
+      for (const [id, entry] of Object.entries(next)) {
+        if (entry.state === 'queued') {
+          next[id] = { state: 'cancelled', message: 'Not started because the queue was stopped.' }
+        }
+      }
+      return next
+    })
+    setStatusMessage(modelId ? `Stopping the queue and cancelling ${modelId}…` : 'Stopping the model setup queue…')
+    if (modelId) await handleCancelDownload(modelId)
+  }, [handleCancelDownload])
+
   const categoryCounts = useMemo(() => {
     const counts: Record<ModelCategory, number> = {
       all: models.length,
@@ -3448,6 +3912,220 @@ export function ModelHubPanel({
           </div>
         </FxSurface3D>
       </div>
+
+      <FxSurface3D accent="cyan" intensity="subtle" className="nle-hub-utility-card nle-first-run-setup">
+        <div>
+          <p className="nle-eyebrow">First-run model setup</p>
+          <h3>Choose models to install</h3>
+          <p className="nle-muted-text">
+            Nirmal downloads only catalog-pinned files and checks their SHA-256 before installation. Network or server failures can still happen; failed models can be retried here.
+          </p>
+        </div>
+
+        <div className="nle-setup-source-options" role="radiogroup" aria-label="Model setup source">
+          <label className="nle-setup-source-option">
+            <input
+              type="radio"
+              name="model-setup-source"
+              value="nirmal"
+              checked={setupSource === 'nirmal'}
+              disabled={setupQueueRunning}
+              onChange={() => setSetupSource('nirmal')}
+            />
+            <span>
+              <strong>Nirmal verified downloads</strong>
+              <small>Sequentially install selected models from their pinned HTTPS sources.</small>
+            </span>
+          </label>
+          <label className="nle-setup-source-option">
+            <input
+              type="radio"
+              name="model-setup-source"
+              value="kukkiri"
+              checked={setupSource === 'kukkiri'}
+              disabled={setupQueueRunning}
+              onChange={() => setSetupSource('kukkiri')}
+            />
+            <span>
+              <strong>Existing Kukkiri folder</strong>
+              <small>Read-only scan; adopts every matching verified file and does not copy weights.</small>
+            </span>
+          </label>
+        </div>
+
+        {setupSource === 'kukkiri' ? (
+          <div className="nle-inline-form">
+            <input
+              type="text"
+              className="m3-hub-input"
+              value={kukkiriRoot}
+              onChange={(event) => setKukkiriRoot(event.target.value)}
+              placeholder={String.raw`Existing folder (e.g. F:\kukkiri\models)`}
+              aria-label="Existing Kukkiri model folder for setup"
+            />
+            <button
+              type="button"
+              className="m3-hub-btn m3-hub-btn-primary"
+              disabled={!coreConnected || !kukkiriRoot.trim() || adoptingTarget !== null}
+              onClick={() => void handleImportKukkiri()}
+            >
+              {adoptingTarget ? 'Scanning read-only…' : 'Scan and adopt verified matches'}
+            </button>
+          </div>
+        ) : null}
+
+        <div className="nle-setup-controls">
+          {setupSource === 'nirmal' ? (
+            <>
+              <div className="nle-setup-summary" aria-live="polite">
+                <span>Selected: {selectedSetupModels.length} of {setupSelectableModels.length} downloadable models</span>
+                <span>
+                  {selectedSetupSize.bytes > 0
+                    ? `${selectedSetupSize.approximate ? 'Estimated total: ~' : 'Total: '}${formatByteSize(selectedSetupSize.bytes)}`
+                    : 'Total size not available'}
+                  {selectedSetupSize.unknownCount > 0 ? ` + ${selectedSetupSize.unknownCount} unknown` : ''}
+                </span>
+                {setupQueueRunning && setupQueueCurrentModelId ? (
+                  <span>Current: {models.find((model) => model.model_id === setupQueueCurrentModelId)?.display_name ?? setupQueueCurrentModelId}</span>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                className="m3-hub-btn"
+                disabled={setupQueueRunning || setupSelectableModels.length === 0}
+                onClick={selectAllSetupModels}
+              >
+                Select all
+              </button>
+              <button
+                type="button"
+                className="m3-hub-btn"
+                disabled={setupQueueRunning || setupSelectedIds.length === 0}
+                onClick={clearSetupSelection}
+              >
+                Select none
+              </button>
+              {setupQueueRunning ? (
+                <button type="button" className="m3-hub-btn m3-hub-btn-danger" onClick={() => void stopSetupQueue()}>
+                  Stop queue
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="m3-hub-btn m3-hub-btn-primary"
+                  disabled={!coreConnected || selectedSetupModels.length === 0}
+                  title={!coreConnected ? 'Connect Nirmal Core to install verified downloads.' : undefined}
+                  onClick={() => void runSetupQueue()}
+                >
+                  Install selected ({selectedSetupModels.length})
+                </button>
+              )}
+            </>
+          ) : (
+            <p className="nle-setup-status-line" role="note">
+              This scan checks all pinned catalog files in the existing folder; it does not use the Nirmal download selection or total-size estimate.
+            </p>
+          )}
+        </div>
+
+        {installerProgressSlot ? (
+          <div data-installer-progress-slot="model-install-queue">{installerProgressSlot}</div>
+        ) : null}
+
+        {setupSource === 'kukkiri' ? (
+          <p className="nle-setup-status-line" role="note">
+            The existing-folder import scans all pinned catalog files, so the model checkboxes below are disabled while this source is selected.
+          </p>
+        ) : null}
+
+        <div className="nle-setup-model-list" aria-label="Selectable model setup catalog">
+          {models.map((model) => {
+            const canSelect = setupSelectableModels.some((item) => item.model_id === model.model_id)
+            const checked = canSelect && setupSelectedIds.includes(model.model_id)
+            const queueEntry = setupQueueStatuses[model.model_id]
+            const sourceLinks = model.source_links?.length
+              ? model.source_links
+              : getModelSourceLinks(model.model_id)
+            const active = model.download_state === 'downloading' || model.download_state === 'verifying'
+            const availability = queueEntry
+              ? queueEntry.state === 'failed'
+                ? `Failed: ${queueEntry.message ?? 'Download failed.'}`
+                : queueEntry.state === 'completed'
+                  ? 'Installed and SHA-256 verified'
+                  : queueEntry.state === 'cancelled'
+                    ? `Cancelled${queueEntry.message ? `: ${queueEntry.message}` : ''}`
+                    : queueEntry.state === 'verifying'
+                      ? 'Verifying SHA-256…'
+                      : queueEntry.state === 'downloading'
+                        ? 'Downloading…'
+                        : 'Queued'
+              : model.ready
+                ? 'Ready on this device'
+                : active
+                  ? (model.download_state === 'verifying' ? 'Verifying SHA-256…' : 'Download in progress')
+                  : !model.download_supported
+                    ? 'Unavailable: verified download pin is not published'
+                    : model.requires_hf_token && !hfTokenSaved
+                      ? 'Requires a Hugging Face token'
+                      : model.installed && model.verified
+                        ? 'Installed and verified; runtime not ready'
+                        : model.installed
+                        ? 'Installed; verification required'
+                        : 'Verified download available'
+            const statusClass = queueEntry?.state === 'failed'
+              ? 'nle-setup-model-status nle-setup-model-status-error'
+              : queueEntry?.state === 'completed' || model.ready
+                ? 'nle-setup-model-status nle-setup-model-status-success'
+                : 'nle-setup-model-status'
+
+            return (
+              <div className="nle-setup-model-row" key={model.model_id} data-setup-model-id={model.model_id}>
+                <label className="nle-setup-model-choice">
+                  <input
+                    className="nle-setup-model-checkbox"
+                    type="checkbox"
+                    checked={checked}
+                    disabled={setupSource !== 'nirmal' || setupQueueRunning || !canSelect}
+                    onChange={() => toggleSetupModel(model.model_id)}
+                    aria-label={`Select ${model.display_name} for verified install`}
+                  />
+                  <span className="nle-setup-model-copy">
+                    <strong>{model.display_name}</strong>
+                    <small>Size: {model.size_label}</small>
+                    {sourceLinks.length > 0 ? (
+                      <small>
+                        Official source: {sourceLinks.map((link, index) => (
+                          <span key={link.href}>
+                            {index > 0 ? ' · ' : ''}
+                            <a href={link.href} target="_blank" rel="noreferrer">{link.label}</a>
+                          </span>
+                        ))}
+                      </small>
+                    ) : (
+                      <small>Official source link is not available in the catalog metadata.</small>
+                    )}
+                  </span>
+                </label>
+                <div className="nle-setup-row-actions">
+                  <span className={statusClass} role={queueEntry?.state === 'failed' ? 'alert' : undefined}>
+                    {availability}
+                  </span>
+                  {queueEntry?.state === 'failed' && setupSource === 'nirmal' && !setupQueueRunning ? (
+                    <button
+                      type="button"
+                      className="m3-hub-btn"
+                      disabled={!coreConnected}
+                      onClick={() => void runSetupQueue([model.model_id])}
+                    >
+                      Retry
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      </FxSurface3D>
 
       {statusMessage ? <p className="nle-inline-note" role="status">{statusMessage}</p> : null}
 
