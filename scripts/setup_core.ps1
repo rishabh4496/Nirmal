@@ -319,6 +319,25 @@ if ($useUv -and -not (Test-Path -LiteralPath (Join-Path $venvPath 'Lib\site-pack
     Invoke-Checked -FilePath $python -Arguments @('-m', 'pip', 'check') -FailureMessage 'pip check failed'
 }
 
+$ortDistributionCheck = @'
+import importlib.metadata as metadata
+import sys
+
+def installed(name):
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+
+cpu = installed("onnxruntime")
+gpu = installed("onnxruntime-gpu")
+if cpu and gpu:
+    print(f"Conflicting ONNX Runtime distributions are installed: onnxruntime {cpu} and onnxruntime-gpu {gpu}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"ONNX Runtime distribution check passed (CPU={cpu or 'absent'}, GPU={gpu or 'absent'}).")
+'@
+Invoke-Checked -FilePath $python -Arguments @('-c', $ortDistributionCheck) -FailureMessage 'ONNX Runtime CPU/GPU distribution conflict detected'
+
 $probeScript = @'
 import json
 import struct

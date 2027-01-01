@@ -72,6 +72,12 @@ cuda-windows = [
     "tensorrt-cu13==11.5.0.63; sys_platform == 'win32'",
     "triton-windows==3.9.0.post30; sys_platform == 'win32'",
 ]
+# ONNX Runtime GPU is a separate optional install because RF-DETR's detect
+# dependency currently resolves the CPU distribution. Do not install both: they
+# expose the same `onnxruntime` import package and the CPU wheel can shadow CUDA.
+ort-cuda = [
+    "onnxruntime-gpu==1.32.0; sys_platform == 'win32'",
+]
 # Deliberately absent:
 # - LTX is not installed in this environment. Kukkiri's checked-in Windows build
 #   recipe pins the official Apache-2.0 Lightricks/LTX-2 source at
@@ -100,6 +106,13 @@ include = ["nirmal", "nirmal.*"]
 # whether it is launched from nirmal-core/ or from the repository root.
 [tool.pytest.ini_options]
 pythonpath = ["..", "."]
+
+# `detect` pulls the CPU onnxruntime through RF-DETR. Keep it separate from the
+# optional GPU wheel, whose import module has the same name.
+[tool.uv]
+conflicts = [
+    [{ extra = "detect" }, { extra = "ort-cuda" }],
+]
 
 [[tool.uv.index]]
 name = "pytorch-cu130"

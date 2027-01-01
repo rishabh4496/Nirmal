@@ -1,18 +1,23 @@
-"""Read-only resolver for Nirmal-owned TensorRT engine artifacts.
+"""Safe TensorRT engine resolution and TensorRT-RTX runtime-cache helpers.
 
-This module never builds or writes an engine. Cache entries are accepted only
-when their model digest, GPU architecture, TensorRT major/minor, CUDA version,
-precision, and shape tag match the requested runtime.
+Engine resolution never builds or writes an engine. Engine entries are accepted
+only when their model digest, GPU architecture, TensorRT major/minor, CUDA
+version, precision, and shape tag match the requested runtime. Separate runtime
+cache helpers persist compiled TRT-RTX kernels, never deprecated timing caches.
 """
 
 from __future__ import annotations
 
 import importlib
+import hashlib
 import os
 import re
+import subprocess
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Iterator, Literal
 
 
 class SafePathError(ValueError):
@@ -65,12 +70,215 @@ def validate_cache_dir(path: str | Path) -> Path:
 
 
 def get_cache_dir(cache_dir: str | Path | None = None) -> Path:
+    """Return a safe TensorRT cache root using a short Windows app-local path.
+
+    ``cache_dir`` remains the highest-priority override for callers and tests
+    that already use the legacy API.
+    """
     override = cache_dir or os.environ.get("NIRMAL_TRT_CACHE_DIR")
     if override:
         return validate_cache_dir(override)
     local_app_data = os.environ.get("LOCALAPPDATA")
     base = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
-    return validate_cache_dir(base / "Nirmal" / "cache" / "tensorrt")
+    gpu, driver = _runtime_identity()
+    digest = hashlib.sha256(f"{gpu}|{driver}".encode("utf-8")).hexdigest()[:8]
+    return validate_cache_dir(base / "NirmalStudio" / "trt_cache" / f"{gpu}_{driver}_{digest}")
+
+
+def _runtime_identity() -> tuple[str, str]:
+    """Return path-safe GPU and driver tags without importing an inference stack."""
+    gpu, driver = "unknown_gpu", "unknown_driver"
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if result.returncode == 0:
+            row = next((line for line in result.stdout.splitlines() if line.strip()), "")
+            parts = [item.strip() for item in row.split(",", 1)]
+            if parts and parts[0]:
+                gpu = parts[0]
+            if len(parts) > 1 and parts[1]:
+                driver = parts[1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return _path_tag(gpu), _path_tag(driver)
+
+
+def probe_wddm_mode() -> str | None:
+    """Return Windows NVIDIA driver model (WDDM/TCC), when nvidia-smi reports it."""
+    if os.name != "nt":
+        return None
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=driver_model.current", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    candidate = next((line.strip() for line in result.stdout.splitlines() if line.strip()), "")
+    return candidate if candidate and candidate.casefold() not in {"n/a", "[n/a]"} else None
+
+
+def probe_trt_runtime_details(cache_dir: str | Path | None = None) -> dict[str, object]:
+    """Extended runtime facts without changing the legacy ``probe_trt_runtime`` shape."""
+    details = probe_trt_runtime(cache_dir)
+    gpu, driver = _runtime_identity()
+    try:
+        importlib.import_module("tensorrt_rtx")
+        tensorrt_rtx_available = True
+    except Exception:
+        tensorrt_rtx_available = False
+    return {
+        **details,
+        "gpu_tag": gpu,
+        "driver_tag": driver,
+        "wddm_mode": probe_wddm_mode(),
+        "tensorrt_rtx_available": tensorrt_rtx_available,
+    }
+
+
+def _path_tag(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip()).strip("._-").casefold()
+    return cleaned[:48] or "unknown"
+
+
+@contextmanager
+def short_jit_temp(cache_dir: str | Path | None = None) -> Iterator[Path]:
+    """Temporarily direct JIT temp files to a short Nirmal-owned directory."""
+    root = get_cache_dir(cache_dir)
+    temp_dir = validate_cache_dir(root.parent.parent / "tmp" / "trt")
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    previous = {name: os.environ.get(name) for name in ("TEMP", "TMP", "TMPDIR")}
+    try:
+        for name in previous:
+            os.environ[name] = str(temp_dir)
+        yield temp_dir
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def static_shape_bucket_key(shape: tuple[int, ...] | list[int] | int) -> str:
+    """Build a stable cache tag for 256/512/768/1024 spatial shape buckets."""
+    if isinstance(shape, int):
+        height = width = shape
+    else:
+        dimensions = tuple(int(item) for item in shape)
+        if len(dimensions) < 2:
+            raise ValueError("shape must include height and width")
+        height, width = dimensions[-2:]
+    if min(height, width) <= 0:
+        raise ValueError("shape dimensions must be positive")
+    from nirmal.core.gpu_preflight import StaticShapeBuckets
+
+    bucket = StaticShapeBuckets.bucket_for(max(height, width))
+    return f"{bucket}x{bucket}"
+
+
+@dataclass(slots=True)
+class RuntimeCacheBinding:
+    """TensorRT-RTX runtime configuration and its persistent runtime cache."""
+
+    runtime_config: Any
+    runtime_cache: Any
+    cache_path: Path
+
+    def save(self) -> bool:
+        """Atomically persist changed TRT-RTX JIT cache bytes, preserving old data on failure."""
+        changed = getattr(self.runtime_cache, "has_unserialized_changes", None)
+        if callable(changed) and not changed():
+            return False
+        serialized = self.runtime_cache.serialize()
+        if serialized is None:
+            return False
+        data = bytes(serialized)
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix=".trt-", suffix=".tmp", dir=self.cache_path.parent, delete=False
+            ) as handle:
+                temporary = handle.name
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.cache_path)
+            return True
+        finally:
+            if temporary is not None:
+                try:
+                    Path(temporary).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def configure_builder_config(builder_config: Any, trt_module: Any | None = None) -> Any:
+    """Disable layer profiling metadata for compact TensorRT-RTX engine builds."""
+    if trt_module is None:
+        try:
+            trt_module = importlib.import_module("tensorrt_rtx")
+        except Exception:
+            trt_module = importlib.import_module("tensorrt")
+    verbosity = getattr(getattr(trt_module, "ProfilingVerbosity", None), "NONE", None)
+    if verbosity is None:
+        raise RuntimeError("TensorRT runtime does not expose ProfilingVerbosity.NONE")
+    builder_config.profiling_verbosity = verbosity
+    return builder_config
+
+
+def configure_tensorrt_rtx_builder(builder_config: Any, trt_module: Any) -> Any:
+    """Configure an on-device (`kCURRENT`) TensorRT-RTX build with quiet profiling."""
+    configure_builder_config(builder_config, trt_module)
+    compute_capability = getattr(trt_module, "ComputeCapability", None)
+    current = getattr(compute_capability, "CURRENT", None)
+    if current is None:
+        current = getattr(compute_capability, "K_CURRENT", None)
+    set_capability = getattr(builder_config, "set_compute_capability", None)
+    if current is None or not callable(set_capability):
+        raise RuntimeError("TensorRT-RTX runtime does not expose ComputeCapability.CURRENT")
+    builder_config.num_compute_capabilities = 1
+    if set_capability(current, 0) is False:
+        raise RuntimeError("TensorRT-RTX rejected the current-device build target")
+    return builder_config
+
+
+def create_runtime_cache(
+    engine: Any,
+    cache_path: str | Path,
+) -> RuntimeCacheBinding:
+    """Create/load a TensorRT-RTX Runtime Cache (never an ITimingCache)."""
+    target = validate_cache_dir(cache_path)
+    runtime_config_factory = getattr(engine, "create_runtime_config", None)
+    if not callable(runtime_config_factory):
+        raise RuntimeError("Engine does not expose the TensorRT-RTX runtime cache API")
+    runtime_config = runtime_config_factory()
+    cache_factory = getattr(runtime_config, "create_runtime_cache", None)
+    set_cache = getattr(runtime_config, "set_runtime_cache", None)
+    if not callable(cache_factory) or not callable(set_cache):
+        raise RuntimeError("Runtime config does not expose the TensorRT-RTX Runtime Cache API")
+    runtime_cache = cache_factory()
+    if target.is_file():
+        try:
+            data = target.read_bytes()
+            if data:
+                runtime_cache.deserialize(data)
+        except (OSError, RuntimeError, ValueError):
+            # A missing or incompatible/corrupt cache is a cold-cache start.
+            pass
+    set_cache(runtime_cache)
+    return RuntimeCacheBinding(runtime_config, runtime_cache, target)
 
 
 def _trt_major_minor(version: str | None) -> str | None:
@@ -194,10 +402,14 @@ def probe_trt_runtime(cache_dir: str | Path | None = None) -> dict[str, object]:
     root = get_cache_dir(cache_dir)
     trt_version: str | None = None
     try:
-        tensorrt = importlib.import_module("tensorrt")
+        tensorrt = importlib.import_module("tensorrt_rtx")
         trt_version = str(getattr(tensorrt, "__version__", "unknown"))
     except Exception:
-        pass
+        try:
+            tensorrt = importlib.import_module("tensorrt")
+            trt_version = str(getattr(tensorrt, "__version__", "unknown"))
+        except Exception:
+            pass
     arch: str | None = None
     try:
         torch = importlib.import_module("torch")

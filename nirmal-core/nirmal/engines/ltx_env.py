@@ -217,6 +217,26 @@ def build_worker_env(
         if upper in WORKER_ENV_ALLOWLIST or upper.startswith("CUDA_PATH_"):
             env[key] = value
 
+    # os.add_dll_directory is process-local, so keep the discovered runtime
+    # directories in the worker's PATH as well. TEMP/TMP below remain the short,
+    # request-local paths already owned by Nirmal.
+    from nirmal.core.gpu_preflight import cuda_dll_directories, register_cuda_dll_directories
+
+    register_cuda_dll_directories()
+    dll_dirs = list(cuda_dll_directories())
+    if dll_dirs:
+        path_value = env.get("PATH", "")
+        path_entries = [entry for entry in path_value.split(os.pathsep) if entry]
+        known = {os.path.normcase(os.path.abspath(entry)) for entry in path_entries}
+        prefix = []
+        for entry in dll_dirs:
+            key = os.path.normcase(os.path.abspath(entry))
+            if key not in known:
+                known.add(key)
+                prefix.append(entry)
+        if prefix:
+            env["PATH"] = os.pathsep.join((*prefix, *path_entries))
+
     # Redirect every compilation, cache, home, and temp path to Nirmal-owned dirs.
     for var_name, subdir in WORKER_CACHE_ENV_VARS.items():
         target = resolved_cache / subdir
