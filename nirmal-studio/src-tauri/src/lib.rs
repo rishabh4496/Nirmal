@@ -232,6 +232,48 @@ fn launch_explorer_select(_path: &str) -> Result<(), String> {
     Err("Opening the output location is supported on Windows only.".to_owned())
 }
 
+fn sleep_command_spec() -> (&'static str, &'static [&'static str]) {
+    ("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"])
+}
+
+fn map_sleep_exit(success: bool, code: Option<i32>) -> Result<bool, String> {
+    if success {
+        Ok(true)
+    } else {
+        Err(format!(
+            "Windows sleep command exited with status {}.",
+            code.map_or_else(|| "unknown".to_owned(), |value| value.to_string())
+        ))
+    }
+}
+
+/// Requests Windows sleep when explicitly invoked by user-armed Overnight Mode.
+#[tauri::command]
+async fn request_system_sleep() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(invoke_system_sleep)
+        .await
+        .map_err(|error| format!("System sleep task failed: {error}"))?
+}
+
+#[cfg(windows)]
+fn invoke_system_sleep() -> Result<bool, String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let (program, args) = sleep_command_spec();
+    let status = std::process::Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|error| format!("Could not invoke Windows sleep: {error}"))?;
+    map_sleep_exit(status.success(), status.code())
+}
+
+#[cfg(not(windows))]
+fn invoke_system_sleep() -> Result<bool, String> {
+    Err("System sleep is supported on Windows only.".to_owned())
+}
+
 #[tauri::command]
 async fn check_for_updates(
     manual: Option<bool>,
@@ -426,8 +468,31 @@ pub fn run() {
             upscale_picker::pick_upscale_folder,
             upscale_picker::pick_output_directory,
             upscale_picker::inspect_upscale_source_path,
-            open_output_in_explorer
+            upscale_picker::list_upscale_folder_media,
+            open_output_in_explorer,
+            request_system_sleep
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nirmal Studio");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{map_sleep_exit, sleep_command_spec};
+
+    #[test]
+    fn sleep_command_spec_uses_expected_windows_suspend_args() {
+        let (program, args) = sleep_command_spec();
+        assert_eq!(program, "rundll32.exe");
+        assert_eq!(args, &["powrprof.dll,SetSuspendState", "0,1,0"]);
+    }
+
+    #[test]
+    fn sleep_exit_mapping_reports_success_and_failure() {
+        assert_eq!(map_sleep_exit(true, Some(0)), Ok(true));
+        let err = map_sleep_exit(false, Some(1)).expect_err("non-zero exit should fail");
+        assert!(err.contains("1"));
+        let unknown = map_sleep_exit(false, None).expect_err("signal exit should fail");
+        assert!(unknown.contains("unknown"));
+    }
 }
