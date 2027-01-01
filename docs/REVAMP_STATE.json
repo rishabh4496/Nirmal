@@ -3,11 +3,12 @@
   "spec_path": "docs/MASTER_REVAMP_SPEC.md",
   "gate_thresholds_path": "docs/GATE_THRESHOLDS.json",
   "started_at": "2027-01-02T02:06:36+05:30",
-  "updated_at": "2027-01-02T03:28:00+05:30",
+  "updated_at": "2027-01-02T03:54:00+05:30",
   "base_commit": "893735f",
   "stage0_lock_commit": "0dc1aef",
   "stage1_gate_commit": "7bbb65e",
-  "current_stage": "STAGE_3",
+  "stage2_gate_commit": "8d79d2d",
+  "current_stage": "STAGE_4",
   "host_environment": {
     "os": "Windows",
     "gpu": "NVIDIA GeForce RTX 4070",
@@ -41,8 +42,8 @@
       "allowed_models": [
         { "model": "claude-haiku-5-5", "options": { "effort": "high" } }
       ],
-      "policy_note": "User directive (2027-01-02T03:47+05:30): Future Claude subagents MUST ONLY use claude-haiku-5-5 (effort: high). Existing Stage 3 tasks finish as-is.",
-      "status": "verified_live_active_stage3"
+      "policy_note": "Future Claude subagents strictly use ONLY claude-haiku-5-5 (effort: high).",
+      "status": "verified_live"
     },
     "claude_acct_2": {
       "providerInstanceId": "claudeAgent_rish_royal",
@@ -51,8 +52,8 @@
       "allowed_models": [
         { "model": "claude-haiku-5-5", "options": { "effort": "high" } }
       ],
-      "policy_note": "User directive (2027-01-02T03:47+05:30): Future Claude subagents MUST ONLY use claude-haiku-5-5 (effort: high). Existing Stage 3 tasks finish as-is.",
-      "status": "verified_live_active_stage3"
+      "policy_note": "Future Claude subagents strictly use ONLY claude-haiku-5-5 (effort: high).",
+      "status": "verified_live"
     },
     "codex_acct_1": {
       "providerInstanceId": "codex_2",
@@ -103,8 +104,8 @@
       "gemini-pro-orchestrator",
       "claude-opus-5-6",
       "claude-opus-5-5",
-      "claude-sonnet-5-6 (blocked for future subagents after Stage 3)",
-      "claude-sonnet-5-5 (blocked for future subagents after Stage 3)"
+      "claude-sonnet-5-6 (blocked for all post-Stage-3 Claude subagents)",
+      "claude-sonnet-5-5 (blocked for all post-Stage-3 Claude subagents)"
     ]
   },
   "failover_policy": {
@@ -115,69 +116,47 @@
   "stages": {
     "STAGE_0": {
       "status": "completed",
-      "commit": "0dc1aef",
-      "tasks": {
-        "S0-SYNC-CONTRACTS": { "agent": "ORCHESTRATOR", "status": "completed" },
-        "S0-PROBE": { "agent": "SA-00-PROBE", "status": "completed" }
-      }
+      "commit": "0dc1aef"
     },
     "STAGE_1": {
       "status": "completed",
-      "commit": "7bbb65e",
-      "tasks": {
-        "s1-gpu-ladder": { "agent": "SA-05-CODEX1A", "merged_commit": "1dabcea", "status": "completed" },
-        "s1-media-splice": { "agent": "SA-06-CODEX1B", "merged_commit": "7671721", "status": "completed" },
-        "s1-pipeline-truth": { "agent": "SA-07-CODEX2A", "merged_commit": "1d4a4b0", "weights_gate_status": "PASSED_CONTRACT_PENDING_LOCAL_ASSET", "status": "completed" },
-        "s1-scanner-roi": { "agent": "SA-11-AG2A", "merged_commit": "bcdd22c", "status": "completed" }
-      }
+      "commit": "7bbb65e"
     },
     "STAGE_2": {
       "status": "completed",
-      "gate_summary": "All 3 Stage 2 worktrees merged cleanly; cargo test --lib 45/45 passed (incl. real Win32 Job Object child+grandchild kill test), bootstrap_e2e 6/6, updater_e2e 8/8; Instant Frame WS + preview pytest 52 passed, 1 skipped; frontend Stage 2 tests 18/18 passed; multi-page Vite build (dist/index.html + dist/splash/index.html) passed.",
-      "tasks": {
-        "s2-instant-frame": { "agent": "SA-09-AG1A", "merged_commit": "6a448f8", "status": "completed" },
-        "s2-tauri-desktop": { "agent": "SA-08-CODEX2B", "merged_commit": "5c0d4ce", "status": "completed" },
-        "s2-scene-icons": { "agent": "SA-10-AG1B", "merged_commit": "90d1c8b", "status": "completed" }
-      }
+      "commit": "8d79d2d"
     },
     "STAGE_3": {
-      "status": "in_progress",
+      "status": "completed",
+      "gate_summary": "All 4 Stage 3 worktrees merged cleanly with 0 conflicts; 9 legacy TSX monoliths + 2 legacy CSS monoliths retired; tsc --noEmit 0 errors; vite build 0 CSS warnings (CSS 237 KB -> 89.9 KB, startup JS 1,004 KB -> 778 KB + lazy Three.js); compositor-only motion audit passed; migrated npm test suite 364/364 passed across 84 suites.",
       "tasks": {
-        "s3-optical-styles": {
-          "agent": "SA-02-CLAUDE1B",
-          "providerInstanceId": "claudeAgent",
-          "model": "claude-sonnet-5-6 (high)",
-          "branch": "t3/sa-02-claude1b-stage-3-optical-prism-css",
-          "merged_commit": "2d0f8d5",
-          "verification": "vite build passed (CSS shrunk 237 KB -> 79 KB); 0 compositor violations across 30 transitions & 13 keyframes; verified in headless Edge",
-          "status": "completed"
-        },
-        "s3-stores-deck-tests": {
-          "agent": "SA-04-CLAUDE2B",
-          "providerInstanceId": "claudeAgent_rish_royal",
-          "model": "claude-sonnet-5-6 (high)",
-          "branch": "t3/sa-04-claude2b-stage-3-transient-stores",
-          "merged_commit": "eb18037",
-          "verification": "tsc --noEmit, vite build, and full migrated npm test suite (364/364 passed across 84 suites, 0 failures) verified on main",
-          "status": "completed"
-        },
-        "s3-studio-shell": { "agent": "SA-01-CLAUDE1A", "providerInstanceId": "claudeAgent", "model": "claude-sonnet-5-6 (high)", "status": "in_progress" },
-        "s3-optical-stage": {
-          "agent": "SA-03-CLAUDE2A",
-          "providerInstanceId": "claudeAgent_rish_royal",
-          "model": "claude-sonnet-5-6 (high)",
-          "branch": "t3/sa-03-claude2a-stage-3-opticalstage",
-          "merged_commit": "508de0b",
-          "verification": "tsc --noEmit & vite build passed; live browser harness against Python core verified Tier 1->2 Instant Frame video+image streaming and 0 React timeline re-renders across 60 scrub events",
-          "status": "completed"
-        }
+        "s3-optical-styles": { "agent": "SA-02-CLAUDE1B", "merged_commit": "2d0f8d5", "status": "completed" },
+        "s3-stores-deck-tests": { "agent": "SA-04-CLAUDE2B", "merged_commit": "eb18037", "status": "completed" },
+        "s3-studio-shell": { "agent": "SA-01-CLAUDE1A", "merged_commit": "e44eae0", "status": "completed" },
+        "s3-optical-stage": { "agent": "SA-03-CLAUDE2A", "merged_commit": "508de0b", "status": "completed" }
       }
     },
     "STAGE_4": {
-      "status": "pending",
+      "status": "in_progress",
       "tasks": {
-        "s4-bootstrapper-iss": { "agent": "SA-08-CODEX2B", "branch": "revamp/s4-bootstrapper-iss", "status": "pending" },
-        "s4-installer-art": { "agent": "SA-02-CLAUDE1B", "branch": "revamp/s4-installer-art", "status": "pending" }
+        "s4-bootstrapper-iss": {
+          "agent": "SA-08-CODEX2B",
+          "providerInstanceId": "codex",
+          "model": "gpt-6-luna (xhigh)",
+          "status": "in_progress"
+        },
+        "s4-installer-art": {
+          "agent": "SA-02-CLAUDE1B",
+          "providerInstanceId": "claudeAgent",
+          "model": "claude-haiku-5-5 (high)",
+          "status": "in_progress"
+        },
+        "s4-desktop-overnight-folder": {
+          "agent": "SA-11-AG2B",
+          "providerInstanceId": "antigravity_antigravity_premlata",
+          "model": "gemini-helium (high)",
+          "status": "in_progress"
+        }
       }
     },
     "STAGE_5": {

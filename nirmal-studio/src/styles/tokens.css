@@ -4,13 +4,6 @@
  * Accent: [data-workflow-mode="demosaic|deblur|upscale|convert_subtitles"] (see scene/themes.ts).
  */
 
-/* Parity with the retired studio-tokens.css for Tailwind utilities used by legacy TSX. */
-@theme inline {
-  --spacing: 4px;
-  --font-sans: var(--op-font-sans);
-  --font-mono: var(--op-font-mono);
-}
-
 /* ---- Static (theme independent) -------------------------------------------------------- */
 :root {
   /* 120 Hz critically damped optical springs (no overshoot). */

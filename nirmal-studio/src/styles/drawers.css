@@ -111,6 +111,8 @@
   }
 
   .op-queue-row,
+  .op-queue-batch,
+  .op-queue-item,
   .op-problem-item {
     display: grid;
     flex: none;
@@ -121,6 +123,35 @@
     border: 1px solid var(--op-border-subtle);
     border-radius: var(--op-radius-md);
     background: var(--op-well);
+  }
+
+  .op-drawer-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--op-border-subtle);
+  }
+
+  .op-queue-items {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .op-overnight-countdown,
+  .op-overnight-floating {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border: 1px solid var(--op-accent-glow);
+    border-radius: var(--op-radius-md);
+    background: var(--op-accent-soft);
+    font-family: var(--op-font-mono);
+    font-variant-numeric: var(--op-numeric);
   }
 
   .op-problem-item {

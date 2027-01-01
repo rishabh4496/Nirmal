@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import type { CapabilitiesProbe } from '../components/upscale/subtitleWorkflow.ts'
 import type { CoreConnection } from '../lib/coreClient.ts'
 import { createUpscaleApiV2Client } from '../lib/upscaleApiV2.ts'
-import { telemetryActions } from '../stores/telemetryStore.ts'
+import { telemetryActions, telemetryStore } from '../stores/telemetryStore.ts'
 import { parseHubStatuses, type InstallState } from './deckModel.tsx'
 import { coreBaseUrl } from './deckSubmit.tsx'
 
@@ -31,7 +31,13 @@ export function useDeckRuntime(connection: CoreConnection) {
         return
       }
       setCapabilities({ state: 'loaded', value: result.data })
-      if (result.data.gpu_preflight) telemetryActions.setGpuPreflight(result.data.gpu_preflight)
+      if (result.data.gpu_preflight) {
+        const currentPref = telemetryStore.getState().allowDiagnosticCpuFallback
+        telemetryActions.setGpuPreflight({
+          ...result.data.gpu_preflight,
+          diagnostic_cpu_fallback_allowed: currentPref || result.data.gpu_preflight.diagnostic_cpu_fallback_allowed,
+        })
+      }
     })
     fetch(`${baseUrl}/api/v1/models/hub`, {
       headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },

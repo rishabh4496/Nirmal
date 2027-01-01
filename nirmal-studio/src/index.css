@@ -1,5 +1,12 @@
 /* Nirmal Studio stylesheet barrel. Rules live in ./styles/*.css; order matters. */
 @import "tailwindcss";
+
+@theme inline {
+  --spacing: 4px;
+  --font-sans: var(--op-font-sans);
+  --font-mono: var(--op-font-mono);
+}
+
 @import "./styles/tokens.css";
 @import "./styles/app.css";
 @import "./styles/stage.css";
