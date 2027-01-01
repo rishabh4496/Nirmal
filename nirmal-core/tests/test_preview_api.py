@@ -5,6 +5,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -157,6 +158,148 @@ def test_cancel_route_sets_active_request_event(api):
     missing = api.post("/api/v1/preview/cancel", headers=auth(), json={"request_id": request_id})
     assert missing.status_code == 200
     assert missing.json() == {"cancelled": False}
+
+
+def test_ltx_preview_cancellation_reaches_worker_without_holding_cache_lock(api, generated_videos, monkeypatch):
+    request_id = f"preview-ltx-cancel-{uuid4()}"
+    body = preview_api._FrameBody.model_validate(
+        {
+            "path": str(generated_videos["mp4"]),
+            "frame_index": 2,
+            "request_id": request_id,
+            "render_mode": "demosaic",
+            "restoration_model_id": "kiyo-ltx-v1.2",
+            "non_commercial_accepted": True,
+        }
+    )
+    entered_worker = threading.Event()
+    release_worker = threading.Event()
+    cache_unloaded = threading.Event()
+    observed_cancel_events: list[threading.Event | None] = []
+    worker_errors: list[BaseException] = []
+
+    def block_ltx_restore(
+        _frames,
+        *,
+        manifest_path,
+        strength,
+        cancel_event=None,
+    ):
+        del manifest_path, strength
+        observed_cancel_events.append(cancel_event)
+        entered_worker.set()
+        if cancel_event is None:
+            release_worker.wait(timeout=3)
+        else:
+            cancel_event.wait(timeout=3)
+        preview_api._CANCELLATIONS.check(request_id)
+        return _frames[1]
+
+    monkeypatch.setattr(preview_api, "_demosaic_ltx", block_ltx_restore)
+    request_event = preview_api._CANCELLATIONS.begin(request_id)
+
+    def render() -> None:
+        try:
+            preview_api._render_frame_request(
+                body,
+                Path(body.path),
+                None,
+                request_event,
+            )
+        except BaseException as exc:
+            worker_errors.append(exc)
+
+    render_thread = threading.Thread(target=render, daemon=True)
+    unload_thread = threading.Thread(
+        target=lambda: (preview_api._CACHE.unload(), cache_unloaded.set()),
+        daemon=True,
+    )
+    unloaded_while_ltx_waited = False
+    try:
+        render_thread.start()
+        assert entered_worker.wait(timeout=2), "LTX preview did not reach the worker call"
+        unload_thread.start()
+        unloaded_while_ltx_waited = cache_unloaded.wait(timeout=0.25)
+        preview_api._CANCELLATIONS.cancel(request_id)
+        release_worker.set()
+        render_thread.join(timeout=2)
+        unload_thread.join(timeout=2)
+    finally:
+        release_worker.set()
+        preview_api._CANCELLATIONS.cancel(request_id)
+        preview_api._CANCELLATIONS.end(request_id, request_event)
+        if render_thread.ident is not None:
+            render_thread.join(timeout=2)
+        if unload_thread.ident is not None:
+            unload_thread.join(timeout=2)
+
+    assert unloaded_while_ltx_waited, "LTX inference held the shared preview cache lock"
+    assert observed_cancel_events == [request_event]
+    assert not render_thread.is_alive()
+    assert worker_errors and isinstance(worker_errors[0], preview_api._PreviewFault)
+    assert worker_errors[0].code == "preview_cancelled"
+
+
+def test_ltx_worker_client_receives_preview_cancellation_event(monkeypatch):
+    import numpy as np
+
+    from types import SimpleNamespace
+
+    crops = np.zeros((3, 8, 8, 3), dtype=np.uint8)
+    cancellation = threading.Event()
+    observed: list[threading.Event | None] = []
+
+    class FakeClient:
+        def check_availability(self, *, probe_runtime: bool):
+            assert probe_runtime is False
+            return SimpleNamespace(available=True, reason=None)
+
+        def restore(self, frames, **kwargs):
+            observed.append(kwargs.get("cancel_event"))
+            assert frames.shape == crops.shape
+            restored = np.ascontiguousarray(frames)
+            return SimpleNamespace(data=restored.tobytes(), shape=restored.shape)
+
+    client = FakeClient()
+    runtime = SimpleNamespace(
+        restoration_roots=lambda: [Path("verified-weights")],
+        ltx_python=lambda: "python.exe",
+        ltx_client=lambda _root, _python: client,
+    )
+    monkeypatch.setattr(preview_api, "_local_model_runtime", lambda _manifest: runtime)
+
+    restored = preview_api._demosaic_ltx(crops, cancel_event=cancellation)
+
+    assert restored.shape == (8, 8, 3)
+    assert observed == [cancellation]
+
+
+def test_ltx_license_error_is_not_overwritten_by_subtitle_preview(api, generated_videos, monkeypatch):
+    monkeypatch.setattr(preview_api, "_persisted_non_commercial_acceptance", lambda _manifest: False)
+    monkeypatch.setattr(
+        preview_api,
+        "_preview_subtitle_at",
+        lambda *_args, **_kwargs: ("subtitle", "en"),
+    )
+
+    response = api.post(
+        "/api/v1/preview/frame",
+        headers=auth(),
+        json={
+            "path": str(generated_videos["mp4"]),
+            "frame_index": 2,
+            "render_mode": "multi",
+            "demosaic_enabled": True,
+            "restoration_model_id": "kiyo-ltx-v1.2",
+            "subtitle_preview_enabled": True,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["render_available"] is False
+    assert body["render_error_code"] == "non_commercial_acceptance_required"
+    assert body["subtitle_text"] is None
 
 
 def test_path_validation_rejects_relative_unc_traversal_and_missing_files(api, tmp_path):

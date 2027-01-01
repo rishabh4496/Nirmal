@@ -33,8 +33,10 @@ import {
   buildPreviewFrameBody,
   parseFrameResponse,
   parseProbeResponse,
+  previewFrameTimeoutMs,
   probeVideoPreview,
   redactPreviewText,
+  requestPlayableMediaStream,
   renderPreviewFrame,
   unloadPreviewModels,
   type PreviewFrameRequest,
@@ -461,9 +463,73 @@ describe('previewClient', () => {
     const body = JSON.parse(String(call.init.body)) as Record<string, unknown>
     assert.deepEqual(body, buildPreviewFrameBody(frameRequest))
     assert.equal(body.frame_index, 42)
+    assert.equal('timestamp_seconds' in body, false, 'frame-index requests must send only one selector')
     assert.equal(body.render_mode, 'demosaic')
     assert.equal(body.restoration_model_id, 'kiyo-v4')
     assert.equal(body.upscale_model_id, 'fast.span')
+  })
+
+  it('sends only timestamp_seconds for timestamp-selected frame requests', async () => {
+    const timestampRequest: PreviewFrameRequest = {
+      path: frameRequest.path,
+      timestampSeconds: 1.75,
+      render: false,
+      demosaic: frameRequest.demosaic,
+      upscale: frameRequest.upscale,
+    }
+    const { calls, fetchImpl } = mockFetch(() => json(200, {
+      frame_index: 42,
+      original_data_url: PNG_DATA_URL,
+      rendered_data_url: null,
+      render_ms: null,
+      model_used: null,
+    }))
+
+    const result = await renderPreviewFrame(CONNECTED, timestampRequest, { fetchImpl })
+    assert.equal(result.ok, true)
+    const [call] = calls
+    assert.ok(call)
+    const body = JSON.parse(String(call.init.body)) as Record<string, unknown>
+    assert.equal(body.timestamp_seconds, 1.75)
+    assert.equal('frame_index' in body, false, 'timestamp requests must send only one selector')
+  })
+
+  it('keeps non-native playback in preparing state until a seekable proxy is ready and supports retry', async () => {
+    const { calls, fetchImpl } = mockFetch(() => json(200, {
+      stream_path: '/api/v1/preview/stream/opaque-ticket',
+      media_type: 'video/mp4',
+      transcoded: true,
+      mode: 'preparing',
+      status: 'preparing',
+      message: 'Preparing a seekable playback copy…',
+    }))
+    const result = await requestPlayableMediaStream(CONNECTED, 'F:\\Videos\\long.mkv', {
+      fetchImpl,
+      retry: true,
+    })
+    assert.equal(result.ok, true)
+    if (result.ok) {
+      assert.equal(result.value.status, 'preparing')
+      assert.equal(result.value.mode, 'preparing')
+    }
+    assert.deepEqual(JSON.parse(String(calls[0]?.init.body)), {
+      path: 'F:\\Videos\\long.mkv',
+      retry: true,
+    })
+  })
+
+  it('gives LTX preview inference its worker timeout while keeping other previews bounded', () => {
+    const ltxRequest: PreviewFrameRequest = {
+      ...frameRequest,
+      demosaic: { ...frameRequest.demosaic, modelId: 'kiyo-ltx-v1.2' },
+    }
+    assert.equal(previewFrameTimeoutMs(ltxRequest), 1_260_000)
+    assert.equal(previewFrameTimeoutMs(frameRequest), 90_000)
+    assert.equal(previewFrameTimeoutMs({ ...ltxRequest, render: false }), 90_000)
+    assert.equal(previewFrameTimeoutMs({
+      ...ltxRequest,
+      demosaic: { ...ltxRequest.demosaic, enabled: false },
+    }), 90_000)
   })
 
   it('returns only the original frame when render is false', async () => {
@@ -782,5 +848,52 @@ describe('ProStudioWorkspace SSR markup', () => {
   it('shows the submit blocker as the single footer hint', async () => {
     const markup = await render(propsFor({ sources: [source], canSubmit: false, submitBlocker: 'Pick an output folder first.' }))
     assert.match(markup, /Pick an output folder first\./)
+  })
+
+  it('describes localized-only blur removal on the Remove Blur control and normalizes picked ROI boxes', async () => {
+    await withStudioServer(async (server) => {
+      const mod = await server.ssrLoadModule('/src/components/ProStudioWorkspace.tsx')
+      const markup = renderToStaticMarkup(createElement(mod.ProStudioWorkspace, propsFor({ sources: [source] })))
+      assert.match(markup, /Remove Blur/)
+      assert.match(markup, /localized smudged \/ prior-demosaiced or blurred regions/i)
+      assert.deepEqual(
+        mod.normalizedRoiBoxFromHighlight({
+          box: [100, 50, 300, 250],
+          frameWidth: 1000,
+          frameHeight: 500,
+        }),
+        [0.1, 0.1, 0.2, 0.4],
+      )
+      assert.equal(
+        mod.normalizedRoiBoxFromHighlight({
+          box: null,
+          frameWidth: 1000,
+          frameHeight: 500,
+        }),
+        null,
+      )
+      assert.deepEqual(
+        mod.manualSmudgeBoxFromPoint(0.5, 0.5, 1000, 500),
+        [360, 180, 640, 320],
+      )
+      const smudgeTimeout = previewFrameTimeoutMs({
+        path: 'F:\\Videos\\clip.mkv',
+        frameIndex: 5,
+        render: true,
+        demosaic: { enabled: false, modelId: 'kiyo-ltx-v1.2', rescueMode: 'auto_guided', sensitivity: 'normal', quantization: 'auto' },
+        upscale: { enabled: false, modelId: 'fast.span', family: 'fast', preset: 'fast', scaleFactor: 4 },
+        blurRescue: { enabled: true, backend: 'auto' },
+      })
+      assert.equal(smudgeTimeout, 1_260_000)
+      const bodyWithRescue = buildPreviewFrameBody({
+        path: 'F:\\Videos\\clip.mkv',
+        frameIndex: 5,
+        render: true,
+        demosaic: { enabled: false, modelId: 'kiyo-ltx-v1.2', rescueMode: 'two_stage', sensitivity: 'normal', quantization: 'auto' },
+        upscale: { enabled: false, modelId: 'fast.span', family: 'fast', preset: 'fast', scaleFactor: 4 },
+        blurRescue: { enabled: true, backend: 'auto' },
+      })
+      assert.equal(bodyWithRescue.rescue_mode, 'two_stage')
+    })
   })
 })

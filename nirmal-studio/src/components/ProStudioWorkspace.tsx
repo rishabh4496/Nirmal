@@ -94,8 +94,8 @@ const ORIGINAL_DEBOUNCE_MS = 150
 const SPLIT_MIN = 0
 const SPLIT_MAX = 100
 const MAX_STREAM_RETRIES = 2
-const STREAM_POLL_INTERVAL_MS = 900
-const STREAM_POLL_MAX_ATTEMPTS = 20
+const STREAM_POLL_INITIAL_INTERVAL_MS = 900
+const STREAM_POLL_MAX_INTERVAL_MS = 10_000
 const BROWSER_NATIVE_EXTENSIONS = new Set(['mp4', 'webm', 'm4v'])
 const NON_NATIVE_EXTENSIONS = new Set(['mkv', 'ts', 'm2ts', 'avi', 'mov', 'wmv', 'flv'])
 const ZOOM_LEVELS = [100, 200, 400] as const
@@ -411,6 +411,13 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     kind: 'matched' | 'miss' | 'error'
     message: string
     canOpenPicker: boolean
+    manualTarget?: {
+      xNorm: number
+      yNorm: number
+      frameWidth: number
+      frameHeight: number
+      frameIndex: number
+    }
   } | null>(null)
   const pickAbortRef = useRef<AbortController | null>(null)
   const pickSeqRef = useRef(0)
@@ -567,6 +574,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const [instantDeblur, setInstantDeblur] = useState<boolean>(false)
   const [instantFaceOverride, setInstantFaceOverride] = useState<boolean | null>(null)
   const [instantSubtitleOverride, setInstantSubtitleOverride] = useState<boolean | null>(null)
+  const [renderElapsedSec, setRenderElapsedSec] = useState<number>(0)
   const convertSettings = convertSettingsProp ?? localConvertSettings
   const handleConvertSettingsChange = (next: ConvertSettings) => {
     setLocalConvertSettings(next)
@@ -665,13 +673,26 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   }, [primaryPath])
 
   useEffect(() => {
-    if (stages.demosaic) return
+    if (stages.demosaic || instantDeblur) return
     pickAbortRef.current?.abort()
     setPickBlurMode(false)
     setPickLoading(false)
     setPickedHighlight(null)
     setPickToast(null)
-  }, [stages.demosaic])
+  }, [stages.demosaic, instantDeblur])
+
+  useEffect(() => {
+    if (frame.status !== 'loading') {
+      setRenderElapsedSec(0)
+      return
+    }
+    const startedAt = Date.now()
+    setRenderElapsedSec(0)
+    const interval = window.setInterval(() => {
+      setRenderElapsedSec(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)))
+    }, 1000)
+    return () => window.clearInterval(interval)
+  }, [frame.status])
 
   useEffect(() => {
     if (typeof ResizeObserver === 'undefined') return
@@ -730,6 +751,8 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     preset: upscaleSettings.quality_preset,
     scaleFactor,
   }), [stages.upscale, upscaleSettings.model_id, upscaleSettings.family, upscaleSettings.quality_preset, scaleFactor])
+  const activeHighlight = pickedHighlight && pickedHighlight.frameIndex === frameIndex ? pickedHighlight : null
+  const activeRoiBox = useMemo(() => normalizedRoiBoxFromHighlight(activeHighlight), [activeHighlight])
   // Complete cache key covering every setting sent in PreviewFrameRequest.
   const renderKey = useMemo(() => buildRenderCacheKey({
     demosaic: {
@@ -754,7 +777,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
       checkpoint: subtitleWorkflow.checkpoint,
       task: safeSubtitleTask,
     },
-    roiBox: null,
+    roiBox: activeRoiBox,
     convertSettings: convertOnlyVisual ? convertSettings : null,
   }), [
     demosaicParams,
@@ -767,6 +790,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     effectiveSubtitleInstant,
     subtitleWorkflow.checkpoint,
     safeSubtitleTask,
+    activeRoiBox,
     convertOnlyVisual,
     convertSettings,
   ])
@@ -838,9 +862,19 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     }
   }, [])
 
+  const handleCancelRender = useCallback(() => {
+    frameSeqRef.current += 1
+    abortActiveFrameRequest()
+    setFrame((previous) => ({
+      ...previous,
+      status: previous.original ? 'ready' : 'idle',
+      message: 'Preview render cancelled.',
+    }))
+  }, [abortActiveFrameRequest])
+
   const resolvePlayableStream = useCallback(async (
     targetPath: string,
-    options?: { loadingMessage?: string },
+    options?: { loadingMessage?: string; retry?: boolean },
   ) => {
     if (!targetPath || !connection.connected) {
       setMediaStream(EMPTY_MEDIA_STREAM)
@@ -858,9 +892,15 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
       message: options?.loadingMessage ?? 'Preparing instant stream…',
     })
 
-    for (let attempt = 0; attempt <= STREAM_POLL_MAX_ATTEMPTS; attempt += 1) {
+    let retryProxy = options?.retry === true
+    let pollIntervalMs = STREAM_POLL_INITIAL_INTERVAL_MS
+    for (;;) {
       if (controller.signal.aborted || seq !== mediaStreamSeqRef.current) return
-      const result = await requestPlayableMediaStream(connection, targetPath, { signal: controller.signal })
+      const result = await requestPlayableMediaStream(connection, targetPath, {
+        signal: controller.signal,
+        retry: retryProxy,
+      })
+      retryProxy = false
       if (controller.signal.aborted || seq !== mediaStreamSeqRef.current) return
       if (!result.ok) {
         if (result.code === 'cancelled') return
@@ -884,16 +924,6 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
         return
       }
       if (stream.status === 'preparing' || stream.mode === 'preparing') {
-        if (attempt >= STREAM_POLL_MAX_ATTEMPTS) {
-          setMediaStream({
-            status: 'error',
-            url: null,
-            transcoded: stream.transcoded,
-            mode: 'preparing',
-            message: stream.message || 'Stream preparation timed out. Click Retry Stream to try again.',
-          })
-          return
-        }
         setMediaStream({
           status: 'preparing',
           url: null,
@@ -901,8 +931,9 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
           mode: stream.mode ?? 'preparing',
           message: stream.message || 'Preparing instant stream…',
         })
-        const keptWaiting = await waitWithAbort(STREAM_POLL_INTERVAL_MS, controller.signal)
+        const keptWaiting = await waitWithAbort(pollIntervalMs, controller.signal)
         if (!keptWaiting) return
+        pollIntervalMs = Math.min(STREAM_POLL_MAX_INTERVAL_MS, Math.ceil(pollIntervalMs * 1.6))
         continue
       }
       setMediaStream({
@@ -919,7 +950,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
   const handleRetryStream = useCallback(() => {
     if (!primaryPath || !connection.connected) return
     streamRetryCountRef.current = 0
-    void resolvePlayableStream(primaryPath, { loadingMessage: 'Requesting a fresh playable stream…' })
+    void resolvePlayableStream(primaryPath, { loadingMessage: 'Requesting a fresh playable stream…', retry: true })
   }, [connection.connected, primaryPath, resolvePlayableStream])
 
   const handleVideoPlaybackError = useCallback(() => {
@@ -928,6 +959,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
       streamRetryCountRef.current += 1
       void resolvePlayableStream(primaryPath, {
         loadingMessage: `Retrying playable stream (${streamRetryCountRef.current}/${MAX_STREAM_RETRIES})…`,
+        retry: true,
       })
       return
     }
@@ -1037,13 +1069,11 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     const useFace = overrides?.face ?? effectiveFaceInstant
     const useUpscale = overrides?.upscale ?? upscaleParams.enabled
     const useSubtitle = overrides?.subtitle ?? effectiveSubtitleInstant
-    const timestampSeconds = info && info.fps > 0 ? frameIndex / info.fps : undefined
     const result = await renderPreviewFrame(
       connection,
       {
         path: primaryPath,
         frameIndex,
-        timestampSeconds,
         requestId,
         render: render && (useDemosaic || useDeblur || useFace || useUpscale || useSubtitle || convertOnlyVisual),
         demosaic: { ...demosaicParams, enabled: useDemosaic },
@@ -1057,6 +1087,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
             task: safeSubtitleTask,
           },
         } : {}),
+        ...(activeRoiBox ? { roiBox: activeRoiBox } : {}),
         nonCommercialAccepted: restorationSettings.non_commercial_accepted ?? licenseAccepted(),
         strength: restorationSettings.ltx_strength ?? 1.05,
         ...(convertOnlyVisual && !useDemosaic && !useDeblur && !useFace && !useUpscale && !useSubtitle
@@ -1088,6 +1119,9 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
       return
     }
     if (result.code === 'cancelled') return
+    if (result.code === 'unreachable' && connection.connected) {
+      void cancelPreviewRequest(connection, requestId)
+    }
     setFrame((previous) => ({ ...previous, status: 'error', message: result.message }))
   }
 
@@ -1650,10 +1684,21 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
         })
       } else {
         setPickedHighlight(null)
+        const targetW = result.frame_width || mediaNaturalWidth
+        const targetH = result.frame_height || mediaNaturalHeight
         setPickToast({
           kind: 'miss',
-          message: result.message || 'No mosaic or blur detected at that spot — try clicking directly on a pixelated or blurred area.',
+          message: result.message || 'No mosaic or blur auto-detected at that spot — you can still target the clicked smudged area directly.',
           canOpenPicker: false,
+          manualTarget: targetW > 0 && targetH > 0
+            ? {
+                xNorm: point.xNorm,
+                yNorm: point.yNorm,
+                frameWidth: targetW,
+                frameHeight: targetH,
+                frameIndex: activeFrameIndex,
+              }
+            : undefined,
         })
       }
     } catch (err) {
@@ -1684,7 +1729,6 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
     () => getSampleBoxesForFrame(artifactSample.report, frameIndex),
     [artifactSample.report, frameIndex],
   )
-  const activeHighlight = pickedHighlight && pickedHighlight.frameIndex === frameIndex ? pickedHighlight : null
   const containedOverlayStyle = useMemo(() => {
     if (!mediaBoxSize || mediaNaturalWidth <= 0 || mediaNaturalHeight <= 0) {
       return { left: 0, top: 0, width: '100%', height: '100%' }
@@ -2239,11 +2283,11 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                   type="button"
                   className="pro-segment-btn"
                   aria-pressed={pickBlurMode}
-                  disabled={!stages.demosaic}
+                  disabled={!stages.demosaic && !instantDeblur}
                   title={
-                    stages.demosaic
-                      ? 'Click directly on any mosaic or blur in the video frame to select it for whole-video removal'
-                      : 'Enable the Demosaic stage to pick blur on screen'
+                    stages.demosaic || instantDeblur
+                      ? 'Click directly on any mosaic or blurred/smudged spot in the video frame to target only that area'
+                      : 'Enable Demosaic or Remove Blur to pick a target region on screen'
                   }
                   onClick={() => {
                     setPickBlurMode((active) => {
@@ -2360,8 +2404,20 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true" focusable="false">
                   <path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z" />
                 </svg>
-                {frame.status === 'loading' ? 'Rendering…' : 'Render Frame'}
+                {frame.status === 'loading'
+                  ? (renderElapsedSec > 0 ? `Rendering… ${renderElapsedSec}s` : 'Rendering…')
+                  : 'Render Frame'}
               </button>
+              {frame.status === 'loading' && (
+                <button
+                  type="button"
+                  className="pro-quick-pill"
+                  onClick={handleCancelRender}
+                  title="Cancel the active preview render"
+                >
+                  Cancel
+                </button>
+              )}
               <button
                 type="button"
                 className="pro-quick-pill"
@@ -2376,7 +2432,7 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                 className="pro-quick-pill"
                 aria-pressed={instantDeblur}
                 onClick={() => setInstantDeblur((v) => !v)}
-                title="Include Restormer Blur Removal on the instant frame preview"
+                title="Rescue localized smudged / prior-demosaiced or blurred regions only (uses Guided Re-Anchor LTX with kiyo-ltx-v1.2, or localized Restormer with kiyo-v4 — rest of video stays untouched)"
               >
                 Remove Blur
               </button>
@@ -2886,6 +2942,47 @@ export function ProStudioWorkspace(props: ProStudioWorkspaceProps) {
                   }}
                 >
                   <span style={{ flex: '1 1 220px' }}>{pickToast.message}</span>
+                  {pickToast.manualTarget && (
+                    <button
+                      type="button"
+                      className="pro-btn-tonal"
+                      onClick={() => {
+                        const target = pickToast.manualTarget
+                        if (!target) return
+                        const manualBox = manualSmudgeBoxFromPoint(
+                          target.xNorm,
+                          target.yNorm,
+                          target.frameWidth,
+                          target.frameHeight,
+                        )
+                        applyPickedArtifactSelection({
+                          artifactType: 'prior_demosaic_smear',
+                          label: 'Prior-Demosaic / Smeared Patch (Manual Target)',
+                          confidence: 1.0,
+                          box: manualBox,
+                          frameWidth: target.frameWidth,
+                          frameHeight: target.frameHeight,
+                          frameIndex: target.frameIndex,
+                        })
+                      }}
+                      style={{ minHeight: '26px', padding: '2px 10px', fontSize: '0.75rem' }}
+                    >
+                      Target Clicked Smudge Area
+                    </button>
+                  )}
+                  {activeHighlight && (
+                    <button
+                      type="button"
+                      className="pro-btn-ghost"
+                      onClick={() => {
+                        setPickedHighlight(null)
+                        setPickToast(null)
+                      }}
+                      style={{ minHeight: '26px', padding: '2px 8px', fontSize: '0.75rem' }}
+                    >
+                      Clear Target
+                    </button>
+                  )}
                   {pickToast.canOpenPicker && (
                     <button
                       type="button"
@@ -3802,6 +3899,57 @@ export function buildRenderCacheKey(input: {
   })
 }
 
+export function manualSmudgeBoxFromPoint(
+  xNorm: number,
+  yNorm: number,
+  frameWidth: number,
+  frameHeight: number,
+  boxFraction = 0.28,
+): [number, number, number, number] {
+  const safeW = Math.max(16, Math.round(frameWidth))
+  const safeH = Math.max(16, Math.round(frameHeight))
+  const cx = Math.max(0, Math.min(1, xNorm)) * safeW
+  const cy = Math.max(0, Math.min(1, yNorm)) * safeH
+  const halfW = Math.max(32, Math.round((safeW * boxFraction) / 2))
+  const halfH = Math.max(32, Math.round((safeH * boxFraction) / 2))
+  const x0 = Math.max(0, Math.min(safeW - 16, Math.round(cx - halfW)))
+  const y0 = Math.max(0, Math.min(safeH - 16, Math.round(cy - halfH)))
+  const x1 = Math.max(x0 + 16, Math.min(safeW, Math.round(cx + halfW)))
+  const y1 = Math.max(y0 + 16, Math.min(safeH, Math.round(cy + halfH)))
+  return [x0, y0, x1, y1]
+}
+
+export function normalizedRoiBoxFromHighlight(
+  highlight: {
+    box: [number, number, number, number] | null
+    frameWidth: number
+    frameHeight: number
+  } | null,
+): [number, number, number, number] | null {
+  if (!highlight?.box) return null
+  const { frameWidth, frameHeight } = highlight
+  if (!Number.isFinite(frameWidth) || !Number.isFinite(frameHeight) || frameWidth <= 0 || frameHeight <= 0) {
+    return null
+  }
+  const [rawX0, rawY0, rawX1, rawY1] = highlight.box
+  if (![rawX0, rawY0, rawX1, rawY1].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    return null
+  }
+  const x0 = Math.max(0, Math.min(1, rawX0 / frameWidth))
+  const y0 = Math.max(0, Math.min(1, rawY0 / frameHeight))
+  const x1 = Math.max(0, Math.min(1, rawX1 / frameWidth))
+  const y1 = Math.max(0, Math.min(1, rawY1 / frameHeight))
+  const w = x1 - x0
+  const h = y1 - y0
+  if (w <= 0 || h <= 0) return null
+  return [
+    Math.round(x0 * 10_000) / 10_000,
+    Math.round(y0 * 10_000) / 10_000,
+    Math.round(w * 10_000) / 10_000,
+    Math.round(h * 10_000) / 10_000,
+  ]
+}
+
 function timelineStatus(input: {
   probe: ProbeState
   frame: FrameState
@@ -3823,6 +3971,9 @@ function timelineStatus(input: {
   if (frame.status === 'error') return frame.message ?? 'Frame request failed.'
   if (!hasVisualStage) return 'Subtitles only: there is no visual stage to render. Scrub to check the decoded frame.'
   if (renderedStale) return 'Settings changed. Press Render Frame or enable auto-render.'
+  if (frame.stagesApplied.includes('blur:no_localized_region') && frame.rendered) {
+    return `No localized blur detected on frame ${frame.frameIndex ?? frameIndex} — rest kept untouched. Use Pick Blur on Screen to target a smudged spot.`
+  }
   if (frame.rendered && frame.renderMs !== null) {
     return `Rendered frame ${frame.frameIndex ?? frameIndex} in ${Math.round(frame.renderMs)} ms.`
   }

@@ -1352,6 +1352,46 @@ class MultiSpecialistOrchestrator:
                         for fi in win_indices
                     ]
                     crop_stack = np.ascontiguousarray(np.stack(src_crops))
+                    call_strength = self.config.ltx_strength
+
+                    # Re-anchor strictly inside prior_demosaic_rescue ROIs so LTX
+                    # synthesizes fresh detail instead of repeating prior BasicVSR smudges.
+                    has_prior_rescue = any(
+                        region.kind == "prior_demosaic_rescue"
+                        for fi in win_indices
+                        for region in regions[fi].regions
+                    )
+                    if has_prior_rescue:
+                        from nirmal.engines.prior_demosaic_rescue import (
+                            DEFAULT_GUIDED_REANCHOR_STRENGTH,
+                            apply_guided_reanchor_grid,
+                        )
+
+                        rescue_masks = np.zeros((len(win_indices), scale_h, scale_w), dtype=np.float32)
+                        sx = float(scale_w) / float(max(1, crop_w))
+                        sy = float(scale_h) / float(max(1, crop_h))
+                        for local_i, fi in enumerate(win_indices):
+                            for region in regions[fi].regions:
+                                if region.kind != "prior_demosaic_rescue":
+                                    continue
+                                rx0 = max(0, min(scale_w, int(math.floor((region.box[0] - cx0) * sx))))
+                                ry0 = max(0, min(scale_h, int(math.floor((region.box[1] - cy0) * sy))))
+                                rx1 = max(0, min(scale_w, int(math.ceil((region.box[2] - cx0) * sx))))
+                                ry1 = max(0, min(scale_h, int(math.ceil((region.box[3] - cy0) * sy))))
+                                if rx1 > rx0 and ry1 > ry0:
+                                    rescue_masks[local_i, ry0:ry1, rx0:rx1] = 1.0
+                        if bool(np.any(rescue_masks > 0.5)):
+                            elevated_strength = min(
+                                1.40,
+                                max(float(self.config.ltx_strength), float(DEFAULT_GUIDED_REANCHOR_STRENGTH)),
+                            )
+                            reanchor = apply_guided_reanchor_grid(
+                                crop_stack,
+                                rescue_masks,
+                                strength=elevated_strength,
+                            )
+                            crop_stack = reanchor.anchored_crops
+                            call_strength = reanchor.effective_strength
 
                     lead_stack = None
                     if win_idx > 0 and overlap_indices:
@@ -1375,7 +1415,7 @@ class MultiSpecialistOrchestrator:
                         lead_dtype="uint8" if lead_stack is not None else None,
                         lead_color_order="RGB" if lead_stack is not None else None,
                         output_color_order="RGB",
-                        strength=self.config.ltx_strength,
+                        strength=call_strength,
                     )
                     runtime_report = getattr(result, "runtime", {})
                     restored_list = _as_frame_list(result, len(win_indices))

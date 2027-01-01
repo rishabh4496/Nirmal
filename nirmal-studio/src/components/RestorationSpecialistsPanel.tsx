@@ -477,9 +477,9 @@ export function RestorationSpecialistsPanel({
                     patch({ blur_backend: nextBlur })
                   }}
                 >
-                  <option value="auto">Auto (defocus / motion routing)</option>
-                  <option value="restormer_defocus">Restormer Defocus Deblur</option>
-                  <option value="restormer_motion">Restormer Motion Deblur</option>
+                  <option value="auto">Auto (Guided Re-Anchor LTX for smudged patches + localized Restormer)</option>
+                  <option value="restormer_defocus">Restormer Defocus Deblur (localized)</option>
+                  <option value="restormer_motion">Restormer Motion Deblur (localized)</option>
                   <option value="off">Off (skip localized blur specialist)</option>
                 </select>
               </label>

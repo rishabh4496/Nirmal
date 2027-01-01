@@ -54,7 +54,16 @@ export const PREVIEW_UNLOAD_PATH = '/api/v1/preview/unload'
 export const PREVIEW_MEDIA_TICKET_PATH = '/api/v1/preview/media-ticket'
 export const PREVIEW_CANCEL_PATH = '/api/v1/preview/cancel'
 
-const TIMEOUT_MS = { probe: 15_000, frame: 90_000, unload: 10_000, mediaTicket: 30_000, cancel: 5_000 } as const
+const TIMEOUT_MS = {
+  probe: 15_000,
+  frame: 90_000,
+  // The isolated LTX worker permits a 20-minute first inference. Leave one minute
+  // for the preview API to serialize and return the completed image response.
+  ltxFrame: 1_260_000,
+  unload: 10_000,
+  mediaTicket: 30_000,
+  cancel: 5_000,
+} as const
 const MAX_MESSAGE_LENGTH = 300
 const DATA_URL_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/
 const NOT_READY_CODES = new Set(['model_not_ready', 'gpu_not_ready', 'not_ready'])
@@ -120,11 +129,8 @@ export interface PreviewSubtitleParams {
   task?: 'transcribe' | 'translate'
 }
 
-export interface PreviewFrameRequest {
+interface PreviewFrameRequestOptions {
   path: string
-  frameIndex: number
-  /** Optional presentation timestamp in seconds for O(1) keyframe seeking on the backend. */
-  timestampSeconds?: number
   /** Optional client-generated request ID for cooperative backend cancellation. */
   requestId?: string
   /** false decodes and returns only the original frame; true also runs the enabled GPU stages. */
@@ -139,6 +145,12 @@ export interface PreviewFrameRequest {
   strength?: number
   convert_settings?: ConvertSettings
 }
+
+/** The preview API accepts exactly one frame selector. */
+export type PreviewFrameRequest = PreviewFrameRequestOptions & (
+  | { frameIndex: number; timestampSeconds?: never }
+  | { frameIndex?: never; timestampSeconds: number }
+)
 
 export interface PreviewFrameResult {
   frameIndex: number
@@ -160,6 +172,8 @@ export interface PreviewRequestOptions {
   signal?: AbortSignal
   fetchImpl?: typeof fetch
   timeoutMs?: number
+  /** Clear a failed playback-proxy result and attempt preparation again. */
+  retry?: boolean
 }
 
 export async function probeVideoPreview(
@@ -189,18 +203,35 @@ export async function renderPreviewFrame(
   if (request.path.trim().length === 0) {
     return failure('rejected', 'No video path to preview.', false)
   }
-  if (!Number.isSafeInteger(request.frameIndex) || request.frameIndex < 0) {
+  if (request.frameIndex !== undefined && (!Number.isSafeInteger(request.frameIndex) || request.frameIndex < 0)) {
     return failure('rejected', 'Preview frame index must be a non-negative integer.', false)
+  }
+  if (request.frameIndex === undefined && (
+    typeof request.timestampSeconds !== 'number'
+    || !Number.isFinite(request.timestampSeconds)
+    || request.timestampSeconds < 0
+  )) {
+    return failure('rejected', 'Preview timestamp must be a non-negative finite number.', false)
   }
   const response = await postPreviewRoute(
     connection,
     PREVIEW_FRAME_PATH,
     buildPreviewFrameBody(request),
-    options.timeoutMs ?? TIMEOUT_MS.frame,
+    options.timeoutMs ?? previewFrameTimeoutMs(request),
     options,
   )
   if (!response.ok) return response
   return parseFrameResponse(response.value)
+}
+
+export function previewFrameTimeoutMs(request: PreviewFrameRequest): number {
+  const usesLtxDemosaic = request.demosaic.enabled && request.demosaic.modelId === 'kiyo-ltx-v1.2'
+  const usesLtxSmudgeRescue = Boolean(request.blurRescue?.enabled)
+    && request.demosaic.modelId === 'kiyo-ltx-v1.2'
+    && (request.blurRescue?.backend ?? 'auto') === 'auto'
+  return request.render && (usesLtxDemosaic || usesLtxSmudgeRescue)
+    ? TIMEOUT_MS.ltxFrame
+    : TIMEOUT_MS.frame
 }
 
 export async function requestPlayableMediaStream(
@@ -218,7 +249,7 @@ export async function requestPlayableMediaStream(
   const response = await postPreviewRoute(
     connection,
     PREVIEW_MEDIA_TICKET_PATH,
-    { path },
+    { path, ...(options.retry === true ? { retry: true } : {}) },
     options.timeoutMs ?? TIMEOUT_MS.mediaTicket,
     options,
   )
@@ -332,17 +363,18 @@ export function buildPreviewFrameBody(request: PreviewFrameRequest): Record<stri
   const restorationModelId = request.demosaic.modelId === 'kiyo-ltx-v1.2' ? 'kiyo-ltx-v1.2' : 'kiyo-v4'
   const allowedUpscalers = new Set(['auto', 'fast.span', 'fast.realplksr', 'fast.realesrgan-x4plus'])
   const upscaleModelId = allowedUpscalers.has(request.upscale.modelId) ? request.upscale.modelId : 'auto'
+  const frameSelector = request.frameIndex !== undefined
+    ? { frame_index: request.frameIndex }
+    : { timestamp_seconds: request.timestampSeconds }
   return {
     path: request.path,
-    frame_index: request.frameIndex,
-    ...(typeof request.timestampSeconds === 'number' && Number.isFinite(request.timestampSeconds) && request.timestampSeconds >= 0
-      ? { timestamp_seconds: request.timestampSeconds }
-      : {}),
+    ...frameSelector,
     ...(typeof request.requestId === 'string' && request.requestId.trim().length > 0
       ? { request_id: request.requestId.trim() }
       : {}),
     render_mode: renderMode,
     restoration_model_id: restorationModelId,
+    ...(request.demosaic.rescueMode ? { rescue_mode: request.demosaic.rescueMode } : {}),
     upscale_model_id: upscaleModelId,
     max_preview_edge: 1280,
     ...(request.upscale.enabled && [1.5, 2.0, 4.0].includes(request.upscale.scaleFactor)

@@ -263,6 +263,10 @@ def scan_video(
         selected_artifact_types is not None
         and "prior_demosaic_smear" not in selected_artifact_types
     )
+    detect_general_smudge_patches = (
+        selected_artifact_types is not None
+        and "prior_demosaic_smear" in selected_artifact_types
+    )
     if checkpoint_interval_frames < 1:
         raise ValueError("checkpoint_interval_frames must be positive")
     if control_interval_frames < 1:
@@ -390,6 +394,39 @@ def scan_video(
                     threshold=threshold,
                     prior_demosaic_sensitivity=prior_demosaic_sensitivity,
                 ))
+            if detect_general_smudge_patches:
+                from .frequency import assess_prior_demosaic
+                from .multi_pattern import detect_localized_blur
+
+                cpu_image = image.detach().cpu().numpy() if getattr(getattr(image, "device", None), "type", None) == "cuda" else image
+                existing_boxes = tuple(item.box for item in detections)
+                extra_smudges: list[Detection] = []
+                for candidate in detect_localized_blur(
+                    cpu_image,
+                    exclude_boxes=existing_boxes,
+                    min_area_percent=max(0.5, min(float(minimum_area_percent), 2.0)),
+                ):
+                    evidence = assess_prior_demosaic(
+                        cpu_image,
+                        candidate.box,
+                        sensitivity=prior_demosaic_sensitivity,
+                    )
+                    if evidence is not None and evidence.confidence > 0.0:
+                        score = min(float(candidate.confidence), float(evidence.confidence))
+                    elif float(candidate.confidence) >= (0.45 if prior_demosaic_sensitivity == "high" else 0.55):
+                        score = float(candidate.confidence)
+                    else:
+                        continue
+                    extra_smudges.append(
+                        Detection(
+                            frame_index,
+                            "prior_demosaic_rescue",
+                            score,
+                            candidate.box,
+                        )
+                    )
+                if extra_smudges:
+                    detections = (*detections, *extra_smudges)
             if exact_subtype_filtering:
                 detections, filtered_count = filter_detections_by_artifact_selection(
                     detections,

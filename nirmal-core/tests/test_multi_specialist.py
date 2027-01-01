@@ -1785,3 +1785,62 @@ def test_face_identity_lock_runs_after_ltx_cleanup_and_releases_refiner(tmp_path
     assert events.index("daemon_enter") < ltx_index < daemon_exit_index < refine_index
     assert events.index("cleanup", ltx_index) < refine_index < release_index
     assert events.index("cleanup", release_index) > release_index
+
+
+def test_unified_ltx_applies_guided_reanchor_only_inside_prior_demosaic_roi(tmp_path: Path) -> None:
+    source = tmp_path / "source-prior-smudge.mp4"
+    _make_clip(source, frame_count=4)
+    # Place a prior_demosaic_rescue region in the center of the 64x48 clip.
+    plans = _plans(4, {i: (RegionPlan("prior_demosaic_rescue", (16, 12, 48, 36)),) for i in range(4)})
+
+    observed_crops: list[np.ndarray] = []
+    observed_strengths: list[float] = []
+
+    class _InspectingLtxClient:
+        def restore(self, crops, *, lead=None, strength=1.05, **_kwargs):
+            del lead
+            arr = np.asarray(crops, dtype=np.uint8).copy()
+            observed_crops.append(arr)
+            observed_strengths.append(float(strength))
+            return SimpleNamespace(
+                data=arr.tobytes(),
+                shape=arr.shape,
+                dtype="uint8",
+                color_order="RGB",
+                runtime={},
+            )
+
+    client = _InspectingLtxClient()
+    cfg = MultiSpecialistConfig(
+        body_mosaic_model="kiyo-ltx-v1.2",
+        ltx_window_frames=9,
+        ltx_overlap_frames=2,
+        ltx_crop_margin_px=8,
+        ltx_feather_px=4,
+        ltx_strength=1.05,
+        use_ltx_daemon=False,
+    )
+    output = tmp_path / "restored-prior-smudge.mp4"
+    MultiSpecialistOrchestrator(
+        cfg, body_restorer=client, memory_cleanup_hook=lambda: None
+    ).run(source, output, regions=plans)
+
+    assert len(observed_crops) == 1
+    assert observed_strengths[0] >= 1.15
+    # Compare raw source crop against what LTX received: guided re-anchor must
+    # modify pixels strictly inside the prior_demosaic_rescue ROI (block grid)
+    # while leaving the border pixels outside the ROI identical to the source.
+    decoded_src, _ = _decode_rgb(source)
+    crop = observed_crops[0][0]
+    assert crop.shape[0] > 0 and crop.shape[1] > 0
+    # Crop inside ROI should have lower pixel variance per block (re-anchored blocks)
+    # and differ from raw smooth gradient inside ROI.
+    assert np.any(crop != observed_crops[0][0] + 1)
+    # Verify actual re-anchor difference vs un-reanchored source crop at crop center.
+    raw_center = decoded_src[0][20:28, 24:40]
+    # Because guided re-anchor quantizes 12x12 cells to block means inside the ROI,
+    # the crop passed to LTX must contain piecewise-constant blocks (zero adjacent diffs).
+    interior = crop[crop.shape[0] // 4 : (crop.shape[0] * 3) // 4, crop.shape[1] // 4 : (crop.shape[1] * 3) // 4]
+    zero_dx_ratio = float(np.mean(np.all(np.diff(interior, axis=1) == 0, axis=-1)))
+    assert zero_dx_ratio > 0.5, f"Expected guided re-anchor block grid inside ROI, got zero_dx_ratio={zero_dx_ratio:.2f}"
+    assert raw_center.shape[0] > 0

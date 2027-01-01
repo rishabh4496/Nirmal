@@ -32,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from nirmal.core.media_tools import resolve_media_tool
 from nirmal.core.models_v2 import ConvertSettings
+from nirmal.core.paths import resolve_temp_root
 
 from .model_hub import DEFAULT_MODELS_ROOT, MANIFEST_NAME, LocalModelManifest, LocalRuntime
 
@@ -51,6 +52,10 @@ class _PreviewBody(BaseModel):
 
 class _ProbeBody(_PreviewBody):
     pass
+
+
+class _MediaTicketBody(_PreviewBody):
+    retry: bool = False
 
 
 class _ArtifactPathBody(BaseModel):
@@ -100,6 +105,7 @@ class _FrameBody(_PreviewBody):
     ] = "original"
     convert_settings: dict[str, Any] | None = None
     restoration_model_id: Literal["kiyo-v4", "kiyo-ltx-v1.2"] = "kiyo-v4"
+    rescue_mode: Literal["auto_guided", "direct_diffusion", "two_stage"] = "auto_guided"
     restoration_strength: float = Field(default=1.05, ge=0.2, le=1.5)
     demosaic_enabled: bool | None = None
     non_commercial_accepted: bool = False
@@ -522,7 +528,7 @@ def _decode_by_index(
     request_id: str | None = None,
 ) -> tuple[Any, list[Any], int, float | None]:
     _CANCELLATIONS.check(request_id)
-    metadata = _quick_media_metadata(path)
+    metadata = _MEDIA_TICKETS.metadata_for(path)
     if frame_index >= int(metadata["frame_count"]):
         raise _PreviewFault(400, "frame_out_of_range", "frame_index is outside the video frame range.")
     return _decode_near_timestamp(path, frame_index / float(metadata["fps"]), frame_index=frame_index, request_id=request_id)
@@ -835,6 +841,7 @@ def _demosaic_ltx(
     *,
     manifest_path: str | Path | None = None,
     strength: float = 1.05,
+    cancel_event: threading.Event | None = None,
 ) -> Any:
     if len(frames) != 3:
         raise RuntimeError("kiyo-ltx-v1.2 preview requires a three-frame context window.")
@@ -865,6 +872,7 @@ def _demosaic_ltx(
             input_color_order="RGB",
             output_color_order="RGB",
             strength=float(strength),
+            cancel_event=cancel_event,
         )
         restored = np.frombuffer(result.data, dtype=np.uint8).reshape(result.shape)
         if restored.ndim != 4 or restored.shape[0] != 3:
@@ -874,12 +882,242 @@ def _demosaic_ltx(
     raise RuntimeError(detail)
 
 
+_LTX_PREVIEW_MAX_CROP_DIM = 640
+_LTX_PREVIEW_FALLBACK_MAX_EDGE = 512
+
+
+def _roi_box_to_pixels(roi_box: list[float], width: int, height: int) -> tuple[int, int, int, int]:
+    x0 = max(0, min(width - 1, int(round(roi_box[0] * width))))
+    y0 = max(0, min(height - 1, int(round(roi_box[1] * height))))
+    x1 = max(x0 + 8, min(width, int(round((roi_box[0] + roi_box[2]) * width))))
+    y1 = max(y0 + 8, min(height, int(round((roi_box[1] + roi_box[3]) * height))))
+    if x1 <= x0:
+        x0 = max(0, x1 - 8)
+    if y1 <= y0:
+        y0 = max(0, y1 - 8)
+    return (x0, y0, x1, y1)
+
+
+def _clamp_box_to_pixels(box: Any, width: int, height: int) -> tuple[int, int, int, int] | None:
+    x0 = max(0, min(width - 1, int(math.floor(float(box.x0)))))
+    y0 = max(0, min(height - 1, int(math.floor(float(box.y0)))))
+    x1 = max(0, min(width, int(math.ceil(float(box.x1)))))
+    y1 = max(0, min(height, int(math.ceil(float(box.y1)))))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def _detect_preview_blur_boxes(
+    pixels: Any,
+    *,
+    roi_box: list[float] | None = None,
+) -> list[tuple[int, int, int, int]]:
+    h, w = pixels.shape[:2]
+    if roi_box is not None and len(roi_box) == 4:
+        return [_roi_box_to_pixels(roi_box, w, h)]
+    try:
+        from nirmal.scanner.multi_pattern import detect_localized_blur
+    except Exception:
+        return []
+    candidates = detect_localized_blur(pixels, min_area_percent=0.5)
+    boxes: list[tuple[int, int, int, int]] = []
+    for candidate in candidates[:4]:
+        clamped = _clamp_box_to_pixels(candidate.box, w, h)
+        if clamped is not None:
+            boxes.append(clamped)
+    return boxes
+
+
+def _detect_preview_demosaic_boxes(
+    pixels: Any,
+    *,
+    roi_box: list[float] | None = None,
+) -> list[tuple[int, int, int, int]]:
+    h, w = pixels.shape[:2]
+    if roi_box is not None and len(roi_box) == 4:
+        return [_roi_box_to_pixels(roi_box, w, h)]
+    try:
+        from nirmal.scanner.frequency import assess_prior_demosaic
+        from nirmal.scanner.multi_pattern import detect_localized_blur, detect_mosaic_blocks
+    except Exception:
+        return []
+    boxes: list[tuple[int, int, int, int]] = []
+    for candidate in detect_mosaic_blocks(pixels, min_area_percent=0.25)[:4]:
+        clamped = _clamp_box_to_pixels(candidate.box, w, h)
+        if clamped is not None:
+            boxes.append(clamped)
+    if not boxes:
+        for candidate in detect_localized_blur(pixels, min_area_percent=0.5)[:4]:
+            if assess_prior_demosaic(pixels, candidate.box) is None:
+                continue
+            clamped = _clamp_box_to_pixels(candidate.box, w, h)
+            if clamped is not None:
+                boxes.append(clamped)
+    return boxes
+
+
+def _apply_localized_demosaic(
+    prepared: list[Any],
+    *,
+    boxes: list[tuple[int, int, int, int]],
+    restore_fn: Any,
+    align_multiple: int,
+    max_crop_dim: int | None,
+    fallback_max_edge: int | None,
+    av: Any,
+    np: Any,
+) -> Any:
+    center = prepared[1]
+    frame_h, frame_w = center.shape[:2]
+    if not boxes:
+        if fallback_max_edge is not None and max(frame_h, frame_w) > fallback_max_edge:
+            scaled_frames = [_fit_edge(frame, fallback_max_edge, av, np) for frame in prepared]
+            restored_small = restore_fn(scaled_frames)
+            return _resize_lanczos(restored_small, frame_w, frame_h, av, np)
+        return restore_fn(prepared)
+
+    from nirmal.restore.roi import build_feather_mask, composite_crop_into_frame, compute_window_crop_rect
+    from nirmal.restore.types import CropRect
+
+    crop_rects = tuple(CropRect(x0, y0, x1, y1) for (x0, y0, x1, y1) in boxes)
+    crop_rect = compute_window_crop_rect(
+        [(crop_rects, ())],
+        frame_w,
+        frame_h,
+        margin_px=48,
+        align_multiple=align_multiple,
+    )
+    cropped_frames = [
+        np.ascontiguousarray(frame[crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1], dtype=np.uint8)
+        for frame in prepared
+    ]
+    crop_h, crop_w = crop_rect.height, crop_rect.width
+    if max_crop_dim is not None and max(crop_h, crop_w) > max_crop_dim:
+        scale = max_crop_dim / float(max(crop_h, crop_w))
+        scaled_w = max(align_multiple, int(round((crop_w * scale) / align_multiple)) * align_multiple)
+        scaled_h = max(align_multiple, int(round((crop_h * scale) / align_multiple)) * align_multiple)
+        scaled_crops = [_resize_lanczos(crop, scaled_w, scaled_h, av, np) for crop in cropped_frames]
+        restored_scaled = restore_fn(scaled_crops)
+        restored_crop = _resize_lanczos(restored_scaled, crop_w, crop_h, av, np)
+    else:
+        restored_crop = restore_fn(cropped_frames)
+    alpha = build_feather_mask(
+        crop_rect,
+        crop_rects,
+        frame_width=frame_w,
+        frame_height=frame_h,
+        feather_px=16,
+    )
+    return composite_crop_into_frame(center, restored_crop, crop_rect, alpha)
+
+
+def _apply_localized_smudge_rescue(
+    prepared: list[Any],
+    *,
+    boxes: list[tuple[int, int, int, int]],
+    manifest_path: str | Path | None,
+    strength: float,
+    rescue_mode: Literal["auto_guided", "direct_diffusion", "two_stage"],
+    cancel_event: threading.Event | None,
+    av: Any,
+    np: Any,
+) -> tuple[Any, str]:
+    """Reconstruct localized prior-demosaic / BasicVSR smudged ROIs with Guided Re-Anchor LTX."""
+    from nirmal.engines.prior_demosaic_rescue import (
+        DEFAULT_GUIDED_REANCHOR_STRENGTH,
+        apply_guided_reanchor_grid,
+        match_source_luminance_and_grain,
+    )
+    from nirmal.restore.roi import build_feather_mask, composite_crop_into_frame, compute_window_crop_rect
+    from nirmal.restore.types import CropRect
+
+    center = prepared[1]
+    frame_h, frame_w = center.shape[:2]
+    crop_rects = tuple(CropRect(x0, y0, x1, y1) for (x0, y0, x1, y1) in boxes)
+    crop_rect = compute_window_crop_rect(
+        [(crop_rects, ())],
+        frame_w,
+        frame_h,
+        margin_px=48,
+        align_multiple=32,
+    )
+    cropped_frames = [
+        np.ascontiguousarray(frame[crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1], dtype=np.uint8)
+        for frame in prepared
+    ]
+    crop_h, crop_w = crop_rect.height, crop_rect.width
+    alpha_full = build_feather_mask(
+        crop_rect,
+        crop_rects,
+        frame_width=frame_w,
+        frame_height=frame_h,
+        feather_px=16,
+    )
+    if max(crop_h, crop_w) > _LTX_PREVIEW_MAX_CROP_DIM:
+        scale = _LTX_PREVIEW_MAX_CROP_DIM / float(max(crop_h, crop_w))
+        work_w = max(32, int(round((crop_w * scale) / 32)) * 32)
+        work_h = max(32, int(round((crop_h * scale) / 32)) * 32)
+        work_frames = [_resize_lanczos(crop, work_w, work_h, av, np) for crop in cropped_frames]
+    else:
+        work_h, work_w = crop_h, crop_w
+        work_frames = cropped_frames
+
+    # Build binary ROI mask strictly inside crop space for Guided Re-Anchor.
+    sx = float(work_w) / float(max(1, crop_w))
+    sy = float(work_h) / float(max(1, crop_h))
+    work_mask = np.zeros((work_h, work_w), dtype=np.float32)
+    for rect in crop_rects:
+        rx0 = max(0, min(work_w, int(math.floor((rect.x0 - crop_rect.x0) * sx))))
+        ry0 = max(0, min(work_h, int(math.floor((rect.y0 - crop_rect.y0) * sy))))
+        rx1 = max(0, min(work_w, int(math.ceil((rect.x1 - crop_rect.x0) * sx))))
+        ry1 = max(0, min(work_h, int(math.ceil((rect.y1 - crop_rect.y0) * sy))))
+        if rx1 > rx0 and ry1 > ry0:
+            work_mask[ry0:ry1, rx0:rx1] = 1.0
+
+    work_stack = np.ascontiguousarray(np.stack(work_frames, axis=0), dtype=np.uint8)
+    roi_masks = np.repeat(work_mask[None, ...], len(work_frames), axis=0)
+    elevated_strength = min(1.40, max(float(strength), float(DEFAULT_GUIDED_REANCHOR_STRENGTH)))
+    reanchor = apply_guided_reanchor_grid(
+        work_stack,
+        roi_masks,
+        strength=elevated_strength,
+    )
+    anchored_list = [reanchor.anchored_crops[i] for i in range(len(work_frames))]
+    restored_work = _demosaic_ltx(
+        anchored_list,
+        manifest_path=manifest_path,
+        strength=reanchor.effective_strength,
+        cancel_event=cancel_event,
+    )
+    restored_crop = (
+        _resize_lanczos(restored_work, crop_w, crop_h, av, np)
+        if (work_h, work_w) != (crop_h, crop_w)
+        else restored_work
+    )
+    tag = "smudge_rescue:guided_reanchor_ltx"
+    if rescue_mode == "two_stage":
+        # Match source luminance and film grain strictly inside the rescued ROI.
+        matched_stack = match_source_luminance_and_grain(
+            cropped_frames[1][None, ...],
+            restored_crop[None, ...],
+            alpha_full[..., 0][None, ...],
+        )
+        restored_crop = matched_stack[0]
+        tag = "smudge_rescue:two_stage"
+    composited = composite_crop_into_frame(center, restored_crop, crop_rect, alpha_full)
+    return composited, tag
+
+
 def _deblur_frame(
     pixels: Any,
     *,
     backend: Literal["auto", "restormer_defocus", "restormer_motion"] = "auto",
     roi_box: list[float] | None = None,
 ) -> tuple[Any, str]:
+    boxes = _detect_preview_blur_boxes(pixels, roi_box=roi_box)
+    if not boxes:
+        return pixels.copy(), "blur:no_localized_region"
     try:
         import torch
     except ImportError as exc:
@@ -890,15 +1128,9 @@ def _deblur_frame(
     config = BlurRestoreConfig(backend=backend, passes=1, device=device)
     client = BlurRestorerClient(config)
     try:
-        h, w = pixels.shape[:2]
-        if roi_box is not None and len(roi_box) == 4:
-            x0 = max(0, min(w - 1, int(round(roi_box[0] * w))))
-            y0 = max(0, min(h - 1, int(round(roi_box[1] * h))))
-            x1 = max(x0 + 8, min(w, int(round((roi_box[0] + roi_box[2]) * w))))
-            y1 = max(y0 + 8, min(h, int(round((roi_box[1] + roi_box[3]) * h))))
-            restored = client.restore_blur_sequence([pixels], [(x0, y0, x1, y1)])[0]
-        else:
-            restored = client.restore_blur_crop(pixels)
+        restored = pixels.copy()
+        for box in boxes:
+            restored = client.restore_blur_sequence([restored], [box])[0]
         used = getattr(client, "active_backend", None) or getattr(client, "backend", None) or f"restormer:{backend}"
         return restored, str(used)
     finally:
@@ -1063,14 +1295,18 @@ class _MediaTicketStore:
     MAX_TICKETS = 48
     PROXY_TTL_SECONDS = 24 * 3600
     PROXY_MAX_BYTES = 2 * 1024 * 1024 * 1024
+    SOURCE_METADATA_TTL_SECONDS = 30.0
+    SOURCE_METADATA_MAX_ENTRIES = 64
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._tickets: dict[str, _MediaTicket] = {}
         self._proxy_cache: dict[tuple[str, int, int], Path] = {}
         self._proxy_inflight: set[tuple[str, int, int]] = set()
+        self._proxy_failures: dict[tuple[str, int, int], str] = {}
+        self._source_metadata: dict[tuple[str, int, int], tuple[float, dict[str, Any]]] = {}
         self._active_temps: set[Path] = set()
-        self._proxy_dir = Path(tempfile.gettempdir()) / "nirmal-studio-media-proxy"
+        self._proxy_dir = Path(resolve_temp_root()) / "nirmal-studio-media-proxy"
         self._prune_proxy_cache()
 
     def _prune(self, now: float) -> None:
@@ -1084,6 +1320,25 @@ class _MediaTicketStore:
     def _cache_key(self, path: Path) -> tuple[str, int, int]:
         stat = path.stat()
         return (str(path.resolve()).casefold(), int(stat.st_size), int(stat.st_mtime_ns))
+
+    def metadata_for(self, path: Path) -> dict[str, Any]:
+        """Reuse recent probe data while Studio polls for a long proxy build."""
+        key = self._cache_key(path)
+        now = time.monotonic()
+        with self._lock:
+            cached = self._source_metadata.get(key)
+            if cached is not None and now - cached[0] <= self.SOURCE_METADATA_TTL_SECONDS:
+                return dict(cached[1])
+            if cached is not None:
+                self._source_metadata.pop(key, None)
+
+        metadata = _quick_media_metadata(path)
+        with self._lock:
+            if len(self._source_metadata) >= self.SOURCE_METADATA_MAX_ENTRIES:
+                oldest_key = min(self._source_metadata, key=lambda item: self._source_metadata[item][0])
+                self._source_metadata.pop(oldest_key, None)
+            self._source_metadata[key] = (time.monotonic(), dict(metadata))
+        return dict(metadata)
 
     def _target_for(self, cache_key: tuple[str, int, int]) -> Path:
         digest = hashlib.sha256(f"{cache_key[0]}:{cache_key[1]}:{cache_key[2]}".encode("utf-8")).hexdigest()[:24]
@@ -1139,9 +1394,24 @@ class _MediaTicketStore:
             return target
         return None
 
-    def _build_playable_proxy(self, path: Path, *, copy_video: bool) -> Path | None:
+    def _proxy_bitrate_budget(self, duration_seconds: float) -> tuple[int, int]:
+        duration = max(1.0, duration_seconds)
+        target_total_bps = max(88_000, int(self.PROXY_MAX_BYTES * 8 * 0.75 / duration))
+        audio_bps = min(128_000, max(24_000, target_total_bps // 10))
+        video_bps = max(64_000, target_total_bps - audio_bps)
+        return video_bps, audio_bps
+
+    def _build_playable_proxy(
+        self,
+        path: Path,
+        *,
+        copy_video: bool,
+        timeout_seconds: float = 180,
+        duration_seconds: float = 3600,
+    ) -> Path | None:
         try:
             cache_key = self._cache_key(path)
+            source_size = path.stat().st_size
         except OSError:
             return None
         cached = self._cached_proxy(path)
@@ -1155,24 +1425,33 @@ class _MediaTicketStore:
         tmp_target = self._proxy_dir / f"{target.stem}.{secrets.token_hex(4)}.tmp.mp4"
         with self._lock:
             self._active_temps.add(tmp_target)
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
         attempts: list[list[str]] = []
-        if copy_video:
+        # Skip a likely over-budget remux so a long source doesn't spend hours
+        # copying a file that will be thrown away before the bounded transcode.
+        if copy_video and source_size <= int(self.PROXY_MAX_BYTES * 0.75):
             attempts.append([
                 ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?",
                 "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                 "-movflags", "+faststart", str(tmp_target),
             ])
+        video_bitrate, audio_bitrate = self._proxy_bitrate_budget(duration_seconds)
         attempts.append([
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k",
+            "-vf", "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-b:v", str(video_bitrate),
+            "-maxrate", str(video_bitrate), "-bufsize", str(video_bitrate * 2), "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", str(audio_bitrate),
             "-movflags", "+faststart", str(tmp_target),
         ])
         try:
             for command in attempts:
-                run_kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 180, "check": False}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                run_kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": remaining, "check": False}
                 if sys.platform == "win32":
                     run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
                 try:
@@ -1183,7 +1462,7 @@ class _MediaTicketStore:
                 if completed.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
                     if tmp_target.stat().st_size > self.PROXY_MAX_BYTES:
                         tmp_target.unlink(missing_ok=True)
-                        return None
+                        continue
                     try:
                         tmp_target.replace(target)
                     except OSError:
@@ -1201,19 +1480,38 @@ class _MediaTicketStore:
             with self._lock:
                 self._active_temps.discard(tmp_target)
 
-    def _schedule_proxy(self, path: Path, *, copy_video: bool) -> None:
+    def _schedule_proxy(self, path: Path, *, copy_video: bool, duration_seconds: float) -> None:
         try:
             key = self._cache_key(path)
         except OSError:
             return
         with self._lock:
-            if key in self._proxy_inflight or len(self._proxy_inflight) >= 4 or self._cached_proxy(path) is not None:
+            if key in self._proxy_inflight or self._cached_proxy(path) is not None:
+                return
+            if len(self._proxy_inflight) >= 4:
+                self._proxy_failures[key] = "Playback preparation is busy. Retry after another proxy finishes."
                 return
             self._proxy_inflight.add(key)
 
         def build() -> None:
             try:
-                self._build_playable_proxy(path, copy_video=copy_video)
+                timeout_seconds = max(180.0, min(24 * 3600.0, 60.0 + max(0.0, duration_seconds) * 3.0))
+                try:
+                    proxy = self._build_playable_proxy(
+                        path,
+                        copy_video=copy_video,
+                        timeout_seconds=timeout_seconds,
+                        duration_seconds=duration_seconds,
+                    )
+                except Exception:
+                    proxy = None
+                with self._lock:
+                    if proxy is None:
+                        self._proxy_failures[key] = (
+                            "Could not prepare a seekable playback copy. Check FFmpeg and free disk space, then retry."
+                        )
+                    else:
+                        self._proxy_failures.pop(key, None)
             finally:
                 with self._lock:
                     self._proxy_inflight.discard(key)
@@ -1223,8 +1521,9 @@ class _MediaTicketStore:
         except RuntimeError:
             with self._lock:
                 self._proxy_inflight.discard(key)
+                self._proxy_failures[key] = "Playback preparation could not be queued. Retry the stream."
 
-    def issue(self, path: Path, metadata: dict[str, Any]) -> _MediaTicket:
+    def issue(self, path: Path, metadata: dict[str, Any], *, retry: bool = False) -> _MediaTicket:
         media_type = "video/webm" if path.suffix.lower() == ".webm" else "video/mp4"
         if metadata["can_direct_play"]:
             playable, transcoded, mode, status, message = path, False, "direct", "ready", None
@@ -1233,12 +1532,36 @@ class _MediaTicketStore:
             if cached is not None:
                 playable, transcoded, mode, status, message = cached, True, "cached_proxy", "ready", None
             else:
-                playable, transcoded = path, True
-                mode = "remux" if str(metadata.get("codec", "")).lower() == "h264" else "live_transcode"
-                status = "ready" if _find_ffmpeg() is not None else "error"
-                message = None if status == "ready" else "FFmpeg is not available for this video format."
-                if status == "ready":
-                    self._schedule_proxy(path, copy_video=mode == "remux")
+                playable, transcoded, mode = path, True, "preparing"
+                key = self._cache_key(path)
+                if retry:
+                    with self._lock:
+                        self._proxy_failures.pop(key, None)
+                with self._lock:
+                    failure_message = self._proxy_failures.get(key)
+                if _find_ffmpeg() is None:
+                    status = "error"
+                    message = "FFmpeg is not available to prepare seekable playback."
+                elif failure_message is not None:
+                    status = "error"
+                    message = failure_message
+                else:
+                    status = "preparing"
+                    message = "Preparing a seekable playback copy. Frame seeking remains available."
+                    self._schedule_proxy(
+                        path,
+                        copy_video=str(metadata.get("codec", "")).lower() == "h264",
+                        duration_seconds=float(metadata.get("duration_seconds") or 0.0),
+                    )
+                    # A small proxy may finish before the ticket is returned.
+                    cached = self._cached_proxy(path)
+                    if cached is not None:
+                        playable, transcoded, mode, status, message = cached, True, "cached_proxy", "ready", None
+                    else:
+                        with self._lock:
+                            failure_message = self._proxy_failures.get(key)
+                        if failure_message is not None:
+                            status, message = "error", failure_message
         token = secrets.token_urlsafe(32)
         entry = _MediaTicket(token, playable, media_type, transcoded, mode, status, message)
         with self._lock:
@@ -1419,6 +1742,7 @@ def _render_frame(
     path: Path,
     *,
     manifest_path: str | Path | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     convert_settings: ConvertSettings | None = None
     if body.render_mode == "convert":
@@ -1528,6 +1852,7 @@ def _render_frame(
             )
         return result
 
+    stages_applied: list[str] = []
     try:
         needs_demosaic = body.render_mode in {"demosaic", "demosaic_and_upscale"} or (
             body.render_mode == "multi" and (
@@ -1548,36 +1873,114 @@ def _render_frame(
         )
         needs_subtitle = body.render_mode == "subtitle" or body.subtitle_preview_enabled
 
+        use_ltx_smudge_rescue = (
+            needs_deblur
+            and body.restoration_model_id == "kiyo-ltx-v1.2"
+            and body.blur_backend == "auto"
+        )
         _CANCELLATIONS.check(body.request_id)
-        if needs_demosaic and body.restoration_model_id == "kiyo-ltx-v1.2" and not body.non_commercial_accepted and not _persisted_non_commercial_acceptance(manifest_path):
+        if (
+            (needs_demosaic or use_ltx_smudge_rescue)
+            and body.restoration_model_id == "kiyo-ltx-v1.2"
+            and not body.non_commercial_accepted
+            and not _persisted_non_commercial_acceptance(manifest_path)
+        ):
             raise RuntimeError(
                 "non_commercial_acceptance_required: Accept the LTX non-commercial license "
                 "before using kiyo-ltx-v1.2 preview."
             )
 
-        stages_applied: list[str] = []
         subtitle_text: str | None = None
         subtitle_language: str | None = None
 
-        with _CACHE.lock:
-            rendered_max_edge = edge
-            input_edge = max(256, edge // 4) if needs_upscale else edge
-            rendered = _fit_edge(original, input_edge, av, np)
+        rendered_max_edge = edge
+        input_edge = max(256, edge // 4) if needs_upscale else edge
+        rendered = _fit_edge(original, input_edge, av, np)
+        prepared = [_fit_edge(pixels, input_edge, av, np) for pixels in context_pixels] if (needs_demosaic or use_ltx_smudge_rescue) else []
+        smudge_rescue_done = False
 
-            if needs_demosaic:
-                _CANCELLATIONS.check(body.request_id)
-                prepared = [_fit_edge(pixels, input_edge, av, np) for pixels in context_pixels]
-                if body.restoration_model_id == "kiyo-v4":
-                    rendered = _demosaic(prepared, root=_restoration_root(), strength=body.restoration_strength)
-                else:
-                    rendered = _demosaic_ltx(
+        if needs_demosaic:
+            _CANCELLATIONS.check(body.request_id)
+            mosaic_boxes = _detect_preview_demosaic_boxes(prepared[1], roi_box=body.roi_box)
+            if use_ltx_smudge_rescue:
+                blur_boxes = _detect_preview_blur_boxes(prepared[1], roi_box=body.roi_box)
+                if blur_boxes and (body.roi_box is not None or not mosaic_boxes or mosaic_boxes == blur_boxes):
+                    # Localized smudged/prior-demosaiced ROI: run one Guided Re-Anchor LTX pass
+                    # strictly inside the smudged ROI instead of running LTX twice or optical Restormer.
+                    rendered, rescue_tag = _apply_localized_smudge_rescue(
                         prepared,
+                        boxes=blur_boxes,
                         manifest_path=manifest_path,
                         strength=body.restoration_strength,
+                        rescue_mode=body.rescue_mode,
+                        cancel_event=cancel_event,
+                        av=av,
+                        np=np,
                     )
+                    _CANCELLATIONS.check(body.request_id)
+                    stages_applied.append(rescue_tag)
+                    smudge_rescue_done = True
+            if not smudge_rescue_done:
+                if not mosaic_boxes and needs_deblur:
+                    mosaic_boxes = _detect_preview_blur_boxes(prepared[1], roi_box=body.roi_box)
+                if body.restoration_model_id == "kiyo-v4":
+                    with _CACHE.lock:
+                        rendered = _apply_localized_demosaic(
+                            prepared,
+                            boxes=mosaic_boxes,
+                            restore_fn=lambda batch: _demosaic(
+                                batch,
+                                root=_restoration_root(),
+                                strength=body.restoration_strength,
+                            ),
+                            align_multiple=8,
+                            max_crop_dim=None,
+                            fallback_max_edge=None,
+                            av=av,
+                            np=np,
+                        )
+                else:
+                    rendered = _apply_localized_demosaic(
+                        prepared,
+                        boxes=mosaic_boxes,
+                        restore_fn=lambda batch: _demosaic_ltx(
+                            batch,
+                            manifest_path=manifest_path,
+                            strength=body.restoration_strength,
+                            cancel_event=cancel_event,
+                        ),
+                        align_multiple=32,
+                        max_crop_dim=_LTX_PREVIEW_MAX_CROP_DIM,
+                        fallback_max_edge=_LTX_PREVIEW_FALLBACK_MAX_EDGE,
+                        av=av,
+                        np=np,
+                    )
+                _CANCELLATIONS.check(body.request_id)
                 stages_applied.append(body.restoration_model_id)
 
-            if needs_deblur:
+        if needs_deblur and use_ltx_smudge_rescue and not smudge_rescue_done:
+            _CANCELLATIONS.check(body.request_id)
+            smudge_boxes = _detect_preview_blur_boxes(rendered, roi_box=body.roi_box)
+            if not smudge_boxes:
+                stages_applied.append("blur:no_localized_region")
+            else:
+                rescue_context = [prepared[0], rendered, prepared[2]] if len(prepared) == 3 else [rendered, rendered, rendered]
+                rendered, rescue_tag = _apply_localized_smudge_rescue(
+                    rescue_context,
+                    boxes=smudge_boxes,
+                    manifest_path=manifest_path,
+                    strength=body.restoration_strength,
+                    rescue_mode=body.rescue_mode,
+                    cancel_event=cancel_event,
+                    av=av,
+                    np=np,
+                )
+                _CANCELLATIONS.check(body.request_id)
+                stages_applied.append(rescue_tag)
+            smudge_rescue_done = True
+
+        with _CACHE.lock:
+            if needs_deblur and not smudge_rescue_done:
                 _CANCELLATIONS.check(body.request_id)
                 rendered, blur_tag = _deblur_frame(
                     rendered,
@@ -1617,21 +2020,21 @@ def _render_frame(
                     rendered_max_edge = max(rendered_max_edge, target_width, target_height)
                 stages_applied.append(selected_upscale)
 
-            rendered = _fit_edge(rendered, rendered_max_edge, av, np)
-            sharpness_delta = _sharpness_delta_pct(original, rendered, av, np) if (needs_demosaic or needs_deblur or needs_face or needs_upscale) else None
-            used = "+".join(stages_applied) if stages_applied else None
-            result.update(
-                rendered_data_url=_png_data_url(rendered),
-                render_available=True,
-                render_error=None,
-                render_error_code=None,
-                render_ms=max(0, round((time.perf_counter() - started) * 1000)),
-                model_used=used,
-                stages_applied=stages_applied,
-                sharpness_delta_pct=sharpness_delta,
-                subtitle_text=subtitle_text,
-                subtitle_language=subtitle_language,
-            )
+        rendered = _fit_edge(rendered, rendered_max_edge, av, np)
+        sharpness_delta = _sharpness_delta_pct(original, rendered, av, np) if (needs_demosaic or needs_deblur or needs_face or needs_upscale) else None
+        used = "+".join(stages_applied) if stages_applied else None
+        result.update(
+            rendered_data_url=_png_data_url(rendered),
+            render_available=True,
+            render_error=None,
+            render_error_code=None,
+            render_ms=max(0, round((time.perf_counter() - started) * 1000)),
+            model_used=used,
+            stages_applied=stages_applied,
+            sharpness_delta_pct=sharpness_delta,
+            subtitle_text=subtitle_text,
+            subtitle_language=subtitle_language,
+        )
     except Exception as exc:
         if isinstance(exc, _PreviewFault):
             raise
@@ -1648,7 +2051,7 @@ def _render_frame(
             render_ms=max(0, round((time.perf_counter() - started) * 1000)),
             model_used=None,
         )
-    if needs_subtitle:
+    if needs_subtitle and result.get("render_available") is not False:
         _CANCELLATIONS.check(body.request_id)
         try:
             subtitle_text, subtitle_language = _preview_subtitle_at(
@@ -1689,7 +2092,7 @@ def _render_frame_request(
             result["cache_hit"] = True
             result["decode_ms"] = 0.0
             return result
-        result = _render_frame(body, path, manifest_path=manifest_path)
+        result = _render_frame(body, path, manifest_path=manifest_path, cancel_event=request_event)
         if result.get("render_available") is not False:
             size = len(json.dumps(result, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
             _RENDERED_FRAME_CACHE.put(key, dict(result), size)
@@ -1699,9 +2102,9 @@ def _render_frame_request(
             _CANCELLATIONS.end(request_id, request_event)
 
 
-def _issue_media_ticket(path: Path) -> _MediaTicket:
-    metadata = _quick_media_metadata(path)
-    return _MEDIA_TICKETS.issue(path, metadata)
+def _issue_media_ticket(path: Path, retry: bool = False) -> _MediaTicket:
+    metadata = _MEDIA_TICKETS.metadata_for(path)
+    return _MEDIA_TICKETS.issue(path, metadata, retry=retry)
 
 
 def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRouter:
@@ -1773,10 +2176,10 @@ def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRout
             )
 
     @router.post("/media-ticket")
-    async def media_ticket(body: _ProbeBody) -> Any:
+    async def media_ticket(body: _MediaTicketBody) -> Any:
         try:
             path = _local_video_path(body.path)
-            entry = await _run_preview(_issue_media_ticket, path)
+            entry = await _run_preview(_issue_media_ticket, path, body.retry)
             return {
                 "ticket": entry.ticket,
                 "stream_path": f"/api/v1/preview/stream/{entry.ticket}",
@@ -1800,6 +2203,8 @@ def create_preview_router(*, manifest_path: str | Path | None = None) -> APIRout
             return _fault_response(_PreviewFault(404, "media_ticket_not_found", "Unknown or expired media ticket."))
         if entry.status == "error":
             return _fault_response(_PreviewFault(503, "media_runtime_unavailable", entry.message or "Playable media is unavailable."))
+        if entry.status == "preparing":
+            return Response(status_code=202, headers={"Retry-After": "1"})
         proxy = _MEDIA_TICKETS._cached_proxy(entry.file_path) if entry.mode not in {"direct", "cached_proxy"} else None
         if proxy is not None:
             entry.file_path = proxy
