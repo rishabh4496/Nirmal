@@ -1608,6 +1608,8 @@ class JobStore:
         return self.get_v2_job(job_id)
 
     def control_v2_job(self, job_id: str, action: str) -> dict[str, Any]:
+        if action == "cancel":
+            raise ConflictError("V2 jobs use non-destructive Stop; cancellation is not supported")
         if action not in {"pause", "resume", "cancel"}:
             raise ValidationFailure("Invalid job action", details={"field": "action"})
         with self._tx() as (connection, _emitted):
@@ -2104,17 +2106,41 @@ class JobStore:
                 raise ConflictError("Committed part ranges contain a gap")
         return ready
 
-    def discard_job_parts(self, job_id: str, part_ids: list[str]) -> None:
-        """Forget explicitly selected, non-active part records after filesystem cleanup."""
+    def discard_job_parts(
+        self,
+        job_id: str,
+        part_ids: list[str],
+        *,
+        before_delete: Callable[[], None] | None = None,
+    ) -> None:
+        """Forget selected inactive parts, validating state before filesystem cleanup."""
         if not _valid_job_id(job_id) or not part_ids or len(set(part_ids)) != len(part_ids):
             raise ValidationFailure("part_ids must be a non-empty unique list")
         with self._tx() as (connection, _emitted):
+            job = connection.execute("SELECT state FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if job is None:
+                raise NotFoundError("Job not found")
+            if job["state"] in {
+                "queued",
+                "probing",
+                "scanning",
+                "restoring",
+                "verifying",
+                "upscaling",
+                "output_verifying",
+                "assembling",
+                "stopping",
+                "cancelling",
+            }:
+                raise ConflictError("Parts cannot be discarded while the job is active")
             for part_id in part_ids:
                 row = connection.execute("SELECT state FROM job_parts WHERE job_id=? AND part_id=?", (job_id, part_id)).fetchone()
                 if row is None:
                     raise NotFoundError("Part not found")
                 if row["state"] in {"queued", "processing", "finalizing"}:
                     raise ConflictError("An active part cannot be discarded")
+            if before_delete is not None:
+                before_delete()
             connection.executemany("DELETE FROM job_parts WHERE job_id=? AND part_id=?", [(job_id, part_id) for part_id in part_ids])
 
     def request_v2_stop(self, job_id: str) -> dict[str, Any]:

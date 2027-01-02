@@ -1687,7 +1687,17 @@ class ProductionV2Executor:
         for stop_event in tuple(self._stop_events.values()):
             stop_event.set()
         if self._tasks:
-            await asyncio.gather(*tuple(self._tasks.values()), return_exceptions=True)
+            tasks = tuple(self._tasks.values())
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=5.0,
+                )
+            except TimeoutError:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                logger.warning("Timed out waiting for v2 executor tasks to close; cancelled remaining tasks.")
         with self._metadata_lock:
             self._performance_mode_metadata.clear()
 
@@ -2790,17 +2800,15 @@ class ProductionV2Executor:
                         "Stage 3 quality needs review; preserving restored frames under telemetry_only policy.",
                         extra={"source": "job", "job_id": ctx.job_id, "stage": "verify"},
                     )
-                    review_payload = {
-                        "telemetry_badges": [
-                            {
-                                "start_frame": item.start_frame,
-                                "end_frame": item.end_frame,
-                                "badges": list(item.telemetry_badges),
-                                "quality_scores": item.quality_scores,
-                            }
-                            for item in verified.results
-                        ],
-                    }
+                    telemetry_badges = [
+                        {
+                            "start_frame": item.start_frame,
+                            "end_frame": item.end_frame,
+                            "badges": list(item.telemetry_badges),
+                            "quality_scores": item.quality_scores,
+                        }
+                        for item in verified.results
+                    ]
                     self._store.complete_v2_stage(ctx.job_id, "restore", {
                         "replacement_frame_count": len(replacements.frame_indices),
                         "verification_retries": attempt,
@@ -2814,7 +2822,7 @@ class ProductionV2Executor:
                         "final_strength": current_strength,
                         "final_rescue_mode": current_rescue_mode,
                         "verification_policy": "telemetry_only",
-                        "telemetry_badges": review_payload["telemetry_badges"],
+                        "telemetry_badges": telemetry_badges,
                     }
                     ctx.telemetry.report("restore", len(replacements.frame_indices), reconstructed, force=True)
                     ctx.telemetry.finish_stage("restore", len(replacements.frame_indices))
@@ -2935,7 +2943,7 @@ class ProductionV2Executor:
         if expected != list(replacements.frame_indices):
             raise _ExecutionError("verification_coverage_mismatch", "Verified frame coverage does not match restored frames.", stage="verify")
         digests = {index: replacements.frame_sha256(index) for index in expected}
-        self._store.complete_v2_stage(ctx.job_id, "verify", {
+        review_payload = {
             "verified_span_count": len(results),
             "verified_frame_count": verified_frames,
             "thresholds_calibrated": all(result.thresholds_calibrated for result in results),
@@ -2952,7 +2960,8 @@ class ProductionV2Executor:
                 for result in results
             ],
             "detector_load_error": detector_load_error,
-        })
+        }
+        self._store.complete_v2_stage(ctx.job_id, "verify", review_payload)
         ctx.telemetry.report("verify", verified_frames, total_frames, force=True)
         ctx.telemetry.finish_stage("verify", verified_frames)
         ctx.metrics["restore"] = {"replacement_frames": len(expected), "verified_spans": len(results)}
