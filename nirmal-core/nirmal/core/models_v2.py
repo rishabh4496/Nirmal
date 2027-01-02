@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path, PureWindowsPath
 from typing import Annotated, Any, Literal, TypeAlias
@@ -184,6 +185,7 @@ class RestorationSettings(StrictV2Model):
     reference_face_path: str | None = None
     coverage_mode: Literal["auto_spans", "manual_brush", "full_frame"] = "auto_spans"
     manual_strokes: list[dict[str, Any]] = Field(default_factory=list)
+    roi_box: tuple[float, float, float, float] | None = None
     face_fidelity: Annotated[float, Field(strict=True, ge=0.0, le=1.0, allow_inf_nan=False)] = 0.7
     reference_frame_index: Annotated[int, Field(strict=True, ge=0)] | None = None
     lora_modules: list[dict[str, Any]] = Field(default_factory=list)
@@ -217,6 +219,23 @@ class RestorationSettings(StrictV2Model):
     @classmethod
     def valid_reference_face_path(cls, value: str | None) -> str | None:
         return _absolute_local_path(value, "restoration_settings.reference_face_path") if value is not None else None
+
+    @field_validator("roi_box")
+    @classmethod
+    def valid_roi_box(cls, value: tuple[float, float, float, float] | None) -> tuple[float, float, float, float] | None:
+        if value is None:
+            return None
+        if len(value) != 4:
+            raise ValueError("roi_box must contain exactly 4 values: (x, y, w, h)")
+        x, y, w, h = value
+        if any(isinstance(coord, bool) or not isinstance(coord, (int, float)) or not math.isfinite(float(coord)) for coord in (x, y, w, h)):
+            raise ValueError("roi_box coordinates must be finite numbers in [0, 1]")
+        xf, yf, wf, hf = float(x), float(y), float(w), float(h)
+        if not (0.0 <= xf <= 1.0 and 0.0 <= yf <= 1.0 and 0.0 < wf <= 1.0 and 0.0 < hf <= 1.0):
+            raise ValueError("roi_box values must satisfy 0 <= x,y <= 1 and 0 < w,h <= 1")
+        if xf + wf > 1.0 + 1e-6 or yf + hf > 1.0 + 1e-6:
+            raise ValueError("roi_box must fit within normalized frame bounds [0, 1]")
+        return (xf, yf, wf, hf)
 
     @field_validator("manual_strokes")
     @classmethod
@@ -305,6 +324,7 @@ class RestorationSettings(StrictV2Model):
                 "reference_face_path",
                 "coverage_mode",
                 "manual_strokes",
+                "roi_box",
                 "face_fidelity",
                 "reference_frame_index",
                 "lora_modules",

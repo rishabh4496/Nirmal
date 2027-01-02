@@ -1134,7 +1134,26 @@ def mux_video_with_replacements(
                                 )
                                 out_frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
                                 if config.pix_fmt != "rgb24":
-                                    out_frame = out_frame.reformat(format=config.pix_fmt)
+                                    raw_colorspace = getattr(in_vs.cctx, "colorspace", None)
+                                    src_space = int(raw_colorspace) if raw_colorspace not in (None, 0, 2) else None
+                                    raw_color_range = getattr(in_vs.cctx, "color_range", None)
+                                    try:
+                                        dst_range = (
+                                            av.video.reformatter.ColorRange(raw_color_range)
+                                            if raw_color_range not in (None, 0)
+                                            else av.video.reformatter.ColorRange.MPEG
+                                        )
+                                    except (TypeError, ValueError):
+                                        dst_range = av.video.reformatter.ColorRange.MPEG
+                                    reformat_kwargs: dict[str, Any] = {
+                                        "format": config.pix_fmt,
+                                        "src_color_range": av.video.reformatter.ColorRange.JPEG,
+                                        "dst_color_range": dst_range,
+                                    }
+                                    if src_space is not None:
+                                        reformat_kwargs["src_colorspace"] = src_space
+                                        reformat_kwargs["dst_colorspace"] = src_space
+                                    out_frame = out_frame.reformat(**reformat_kwargs)
                                 replaced_count += 1
                                 consumed_indices.add(frame_idx)
                             else:

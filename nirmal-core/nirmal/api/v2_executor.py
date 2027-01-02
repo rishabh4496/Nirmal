@@ -71,6 +71,7 @@ from nirmal.muxer.subtitles import (
 )
 from nirmal.subtitles.engine import SubtitleEngineError, generate_subtitles
 from nirmal.scanner.artifact_sampler import allowed_span_kinds_for_artifacts
+from nirmal.scanner.frequency import get_sensitivity_calibration
 
 from .model_hub import LocalRuntime
 from .v2_dispatch import V2WorkerUnavailable
@@ -196,6 +197,9 @@ def _active_replacement_sink(
     return sink
 
 
+_SPECIALIST_STREAM_WINDOW_FRAMES = 128
+
+
 def _restore_with_optional_specialist_adapter(
     fallback: Callable[..., Any],
     *,
@@ -280,26 +284,10 @@ def _restore_with_optional_specialist_adapter(
 
     import av
 
-    frames: list[Any] = []
     cancel_check = restore_kwargs.get("cancel_check")
     performance_mode = str(specialist_kwargs.get("performance_mode", "balanced"))
     device = str(restore_kwargs.get("device", "cuda" if performance_mode == "turbo_trt" else "cpu"))
     require_cuda_decode = performance_mode == "turbo_trt" and device.casefold().startswith("cuda")
-    source_container = _open_v2_video_container(
-        av,
-        source_path,
-        require_cuda_decode=require_cuda_decode,
-        stage="restore",
-    )
-    with source_container as container:
-        if not container.streams.video:
-            raise ValueError("The specialist source has no video stream.")
-        stream = container.streams.video[0]
-        stream.codec_context.thread_type = "AUTO"
-        for frame_index, frame in enumerate(container.decode(stream)):
-            if frame_index % 32 == 0 and callable(cancel_check) and cancel_check():
-                raise _StopRequested()
-            frames.append(frame.to_ndarray(format="rgb24"))
 
     spans = filtered_spans
     active_frame_indices = frozenset(
@@ -308,8 +296,55 @@ def _restore_with_optional_specialist_adapter(
         if str(getattr(getattr(span, "kind", ""), "value", getattr(span, "kind", ""))) != "clean_passthrough"
         for frame_index in range(int(span.start_frame), int(span.end_frame) + 1)
     )
-    per_frame_regions: list[list[Any]] = [[] for _ in frames]
-    per_frame_shots = [0 for _ in frames]
+
+    # First pass: inspect stream frame count without retaining all decoded RGB24 arrays in RAM.
+    max_roi_frame = -1
+    for span in spans:
+        span_kind = getattr(span, "kind", "")
+        if str(getattr(span_kind, "value", span_kind)) == "clean_passthrough":
+            continue
+        for roi in getattr(span, "rois", ()):
+            max_roi_frame = max(max_roi_frame, int(roi.frame))
+
+    total_frames = 0
+    stream_meta_container = _open_v2_video_container(
+        av,
+        source_path,
+        require_cuda_decode=require_cuda_decode,
+        stage="restore",
+    )
+    with stream_meta_container as container:
+        if not container.streams.video:
+            raise ValueError("The specialist source has no video stream.")
+        stream = container.streams.video[0]
+        stream.codec_context.thread_type = "AUTO"
+        hinted_frames = int(stream.frames or 0)
+        if hinted_frames > _SPECIALIST_STREAM_WINDOW_FRAMES:
+            # Count exact frames cleanly without buffering RGB arrays.
+            for frame_index, _frame in enumerate(container.decode(stream)):
+                if frame_index % 64 == 0 and callable(cancel_check) and cancel_check():
+                    raise _StopRequested()
+                total_frames += 1
+        else:
+            buffered_frames: list[Any] = []
+            for frame_index, frame in enumerate(container.decode(stream)):
+                if frame_index % 32 == 0 and callable(cancel_check) and cancel_check():
+                    raise _StopRequested()
+                buffered_frames.append(frame.to_ndarray(format="rgb24"))
+            total_frames = len(buffered_frames)
+            if total_frames > _SPECIALIST_STREAM_WINDOW_FRAMES:
+                # Re-stream in bounded windows rather than retaining the full buffer.
+                buffered_frames.clear()
+            else:
+                small_frames: list[Any] | None = buffered_frames
+    if hinted_frames > _SPECIALIST_STREAM_WINDOW_FRAMES:
+        small_frames = None
+
+    if max_roi_frame >= total_frames:
+        raise ValueError("A restoration ROI references a frame outside the decoded source.")
+
+    per_frame_regions_by_idx: dict[int, list[Any]] = {}
+    per_frame_shots_by_idx: dict[int, int] = {}
     for span in spans:
         span_kind = getattr(span, "kind", "")
         kind = str(getattr(span_kind, "value", span_kind))
@@ -321,24 +356,29 @@ def _restore_with_optional_specialist_adapter(
         confidence = 1.0 if confidence_value is None else float(confidence_value)
         for roi in getattr(span, "rois", ()):
             frame_index = int(roi.frame)
-            if not 0 <= frame_index < len(frames):
-                raise ValueError("A restoration ROI references a frame outside the decoded source.")
-            per_frame_regions[frame_index].append(
+            per_frame_regions_by_idx.setdefault(frame_index, []).append(
                 RegionPlan(
                     kind=kind,
                     box=(int(roi.x0), int(roi.y0), int(roi.x1), int(roi.y1)),
                     confidence=confidence,
                 )
             )
-            per_frame_shots[frame_index] = shot_index
-    regions = tuple(
-        FrameRegions(
-            frame_index,
-            tuple(sorted(items, key=lambda item: (item.box[1], item.box[0], item.box[3], item.box[2]))),
-            per_frame_shots[frame_index],
+            per_frame_shots_by_idx[frame_index] = shot_index
+
+    def _build_frame_regions(global_start: int, count: int) -> tuple[Any, ...]:
+        return tuple(
+            FrameRegions(
+                local_idx,
+                tuple(
+                    sorted(
+                        per_frame_regions_by_idx.get(global_start + local_idx, ()),
+                        key=lambda item: (item.box[1], item.box[0], item.box[3], item.box[2]),
+                    )
+                ),
+                per_frame_shots_by_idx.get(global_start + local_idx, 0),
+            )
+            for local_idx in range(count)
         )
-        for frame_index, items in enumerate(per_frame_regions)
-    )
 
     face_backend = str(specialist_kwargs.get("face_backend", "gfpgan")) if face_enhancement else "off"
     restore_config = restore_kwargs.get("config")
@@ -393,18 +433,85 @@ def _restore_with_optional_specialist_adapter(
         face_identity_refiner=identity_locker,
     )
     try:
-        adapter_result = orchestrator.restore_frames_to_sink(
-            frames,
-            regions,
-            _active_replacement_sink(frame_sink, active_frame_indices),
-            cancel_check=cancel_check if callable(cancel_check) else None,
-        )
+        if small_frames is not None:
+            regions = _build_frame_regions(0, len(small_frames))
+            adapter_result = orchestrator.restore_frames_to_sink(
+                small_frames,
+                regions,
+                _active_replacement_sink(frame_sink, active_frame_indices),
+                cancel_check=cancel_check if callable(cancel_check) else None,
+            )
+            frames_written = adapter_result.get("frames_written") if isinstance(adapter_result, Mapping) else None
+            completed = type(frames_written) is int and frames_written == total_frames
+        else:
+            # Bounded window streaming: only decode/restore windows that contain active frames.
+            frames_written = 0
+            completed = True
+            stream_container = _open_v2_video_container(
+                av,
+                source_path,
+                require_cuda_decode=require_cuda_decode,
+                stage="restore",
+            )
+            with stream_container as container:
+                stream = container.streams.video[0]
+                stream.codec_context.thread_type = "AUTO"
+                chunk: list[Any] = []
+                chunk_start = 0
+
+                def _flush_chunk(start_idx: int, frames_buf: list[Any]) -> bool:
+                    nonlocal frames_written
+                    if not frames_buf:
+                        return True
+                    window_end = start_idx + len(frames_buf)
+                    window_active = any(start_idx <= idx < window_end for idx in active_frame_indices)
+                    if not window_active:
+                        frames_written += len(frames_buf)
+                        frames_buf.clear()
+                        return True
+
+                    def _offset_sink(local_idx: int, out_frame: Any) -> None:
+                        global_idx = start_idx + local_idx
+                        if global_idx in active_frame_indices:
+                            frame_sink(global_idx, out_frame)
+
+                    res = orchestrator.restore_frames_to_sink(
+                        frames_buf,
+                        _build_frame_regions(start_idx, len(frames_buf)),
+                        _offset_sink,
+                        cancel_check=cancel_check if callable(cancel_check) else None,
+                    )
+                    written = res.get("frames_written") if isinstance(res, Mapping) else None
+                    ok = type(written) is int and written == len(frames_buf)
+                    if ok:
+                        frames_written += written
+                    frames_buf.clear()
+                    return ok
+
+                for frame_index, frame in enumerate(container.decode(stream)):
+                    if frame_index % 32 == 0 and callable(cancel_check) and cancel_check():
+                        raise _StopRequested()
+                    if not chunk:
+                        chunk_start = frame_index
+                    chunk_has_active = any(
+                        chunk_start <= idx < chunk_start + _SPECIALIST_STREAM_WINDOW_FRAMES
+                        for idx in active_frame_indices
+                    )
+                    if chunk_has_active:
+                        chunk.append(frame.to_ndarray(format="rgb24"))
+                    else:
+                        chunk.append(None)
+                    if len(chunk) >= _SPECIALIST_STREAM_WINDOW_FRAMES:
+                        if not _flush_chunk(chunk_start, chunk):
+                            completed = False
+                            break
+                if completed and chunk:
+                    completed = _flush_chunk(chunk_start, chunk)
+            completed = completed and frames_written == total_frames
     finally:
         if identity_locker is not None:
             identity_locker.close()
 
-    frames_written = adapter_result.get("frames_written") if isinstance(adapter_result, Mapping) else None
-    completed = type(frames_written) is int and frames_written == len(frames)
     return _SpecialistSinkResult(
         status="completed" if completed else "failed",
         error_code=None if completed else "specialist_restore_incomplete",
@@ -469,12 +576,6 @@ def _manual_scan_rois(
         points = stroke.get("points")
         radius = stroke.get("radius_px")
         propagate = stroke.get("propagate_mode", "none")
-        if (
-            type(start) is not int or type(end) is not int or start < 0 or end < start or end >= frame_count
-            or not isinstance(points, Sequence) or isinstance(points, (str, bytes)) or not points
-            or isinstance(radius, bool) or not isinstance(radius, (int, float)) or not math.isfinite(float(radius)) or radius <= 0
-        ):
-            raise _ExecutionError("manual_stroke_invalid", "A manual brush stroke has invalid frame, point, or radius data.", stage="scan")
         if propagate == "optical_flow":
             raise _ExecutionError(
                 "manual_optical_flow_unavailable",
@@ -485,6 +586,12 @@ def _manual_scan_rois(
             raise _ExecutionError("manual_stroke_invalid", "A manual brush propagation mode is unsupported.", stage="scan")
         if propagate == "none":
             start = end = stroke.get("frame_index")
+        if (
+            type(start) is not int or type(end) is not int or start < 0 or end < start or end >= frame_count
+            or not isinstance(points, Sequence) or isinstance(points, (str, bytes)) or not points
+            or isinstance(radius, bool) or not isinstance(radius, (int, float)) or not math.isfinite(float(radius)) or radius <= 0
+        ):
+            raise _ExecutionError("manual_stroke_invalid", "A manual brush stroke has invalid frame, point, or radius data.", stage="scan")
         normalized: list[tuple[float, float]] = []
         for point in points:
             if not isinstance(point, Sequence) or isinstance(point, (str, bytes)) or len(point) != 2:
@@ -553,7 +660,7 @@ def _default_load_verification_detector(settings: dict[str, Any], weights_root: 
         weights_root,
         device=device,
         temp_dir=temp_dir,
-        threshold=0.25 if settings.get("sensitivity") == "high" else 0.35,
+        threshold=get_sensitivity_calibration(settings.get("sensitivity", "balanced")).detector_threshold,
         prior_demosaic_sensitivity=settings.get("prior_demosaic_sensitivity", "normal"),
         include_kinds=("mosaic_ltx", "prior_demosaic_rescue"),
     )
@@ -2368,7 +2475,7 @@ class ProductionV2Executor:
                 job_id=ctx.job_id,
                 detector=detector,
                 coarse_stride=6,
-                threshold=0.25 if settings.get("sensitivity") == "high" else 0.35,
+                threshold=get_sensitivity_calibration(settings.get("sensitivity", "balanced")).detector_threshold,
                 prior_demosaic_sensitivity=settings.get("prior_demosaic_sensitivity", "normal"),
                 selected_artifact_types=(
                     [] if coverage_mode != "auto_spans" else settings.get("selected_artifact_types")
@@ -2394,6 +2501,32 @@ class ProductionV2Executor:
             del detector
             _release_cuda_memory()
         manifest = result.manifest
+        roi_box = settings.get("roi_box")
+        if roi_box is not None and len(roi_box) == 4:
+            rx, ry, rw, rh = (float(v) for v in roi_box)
+            src_w, src_h = int(probe.video_stream.width), int(probe.video_stream.height)
+            rx0 = max(0.0, min(float(src_w), rx * src_w))
+            ry0 = max(0.0, min(float(src_h), ry * src_h))
+            rx1 = max(0.0, min(float(src_w), (rx + rw) * src_w))
+            ry1 = max(0.0, min(float(src_h), (ry + rh) * src_h))
+            clipped_spans = []
+            for span in manifest.spans:
+                if str(getattr(span.kind, "value", span.kind)) == SpanKind.CLEAN_PASSTHROUGH.value:
+                    clipped_spans.append(span)
+                    continue
+                span_rois = []
+                for roi in getattr(span, "rois", ()):
+                    box = roi.box
+                    ix0, iy0 = max(float(box.x0), rx0), max(float(box.y0), ry0)
+                    ix1, iy1 = min(float(box.x1), rx1), min(float(box.y1), ry1)
+                    if ix1 > ix0 and iy1 > iy0:
+                        span_rois.append(replace(roi, box=replace(box, x0=ix0, y0=iy0, x1=ix1, y1=iy1)))
+                if span_rois:
+                    clipped_spans.append(replace(span, rois=tuple(span_rois)))
+            if hasattr(manifest, "model_copy"):
+                manifest = manifest.model_copy(update={"spans": tuple(clipped_spans)})
+            else:
+                manifest = replace(manifest, spans=tuple(clipped_spans))
         filtered_detection_count = int(getattr(result, "filtered_detection_count", 0))
         active = [span for span in manifest.spans if str(getattr(span.kind, "value", span.kind)) != SpanKind.CLEAN_PASSTHROUGH.value]
         reconstructed = sum(span.end_frame - span.start_frame + 1 for span in active)
@@ -2658,11 +2791,6 @@ class ProductionV2Executor:
                         extra={"source": "job", "job_id": ctx.job_id, "stage": "verify"},
                     )
                     review_payload = {
-                        "verification_policy": "telemetry_only",
-                        "strict_auto_revert": False,
-                        "verified_span_count": len(verified.results),
-                        "verified_frame_count": sum(item.frame_count for item in verified.results),
-                        "statuses": [item.status.value for item in verified.results],
                         "telemetry_badges": [
                             {
                                 "start_frame": item.start_frame,
@@ -2673,7 +2801,6 @@ class ProductionV2Executor:
                             for item in verified.results
                         ],
                     }
-                    self._store.complete_v2_stage(ctx.job_id, "verify", review_payload)
                     self._store.complete_v2_stage(ctx.job_id, "restore", {
                         "replacement_frame_count": len(replacements.frame_indices),
                         "verification_retries": attempt,
@@ -2917,12 +3044,24 @@ class ProductionV2Executor:
                 preserve_metadata=True,
                 expected_clean_ranges=restore.clean_ranges,
             )
-            if any(item.name == "splice_mode" for item in dataclass_fields(FrameMuxConfig)):
-                config_values["splice_mode"] = (
-                    "full_reencode"
-                    if turbo_gpu
-                    else output_settings.get("splice_mode", "auto")
+            src_pix_fmt = getattr(source_info, "pixel_format", None)
+            if (
+                isinstance(src_pix_fmt, str)
+                and src_pix_fmt
+                and src_pix_fmt != "unknown"
+                and not selected_encoder_is_nvenc
+                and (
+                    selected_encoder != "libx264"
+                    or src_pix_fmt in {"yuv420p", "yuv422p", "yuv444p"}
                 )
+            ):
+                config_values["pix_fmt"] = src_pix_fmt
+            if any(item.name == "splice_mode" for item in dataclass_fields(FrameMuxConfig)):
+                requested_splice_mode = output_settings.get("splice_mode")
+                if requested_splice_mode in {"smart_gop", "full_reencode"}:
+                    config_values["splice_mode"] = requested_splice_mode
+                else:
+                    config_values["splice_mode"] = "full_reencode" if turbo_gpu else "auto"
         config = FrameMuxConfig(**config_values)
         total = source_info.frame_count
 

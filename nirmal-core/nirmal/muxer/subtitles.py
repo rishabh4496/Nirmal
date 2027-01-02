@@ -67,7 +67,10 @@ def resolve_subtitle_container(requested: str, existing_codecs: Sequence[str | N
 
 
 def _executable(explicit: str | None, name: str) -> str:
-    value = explicit or shutil.which(name)
+    from nirmal.core.media_tools import resolve_media_tool
+
+    resolved = resolve_media_tool(name) if name in {"ffmpeg", "ffprobe"} else None
+    value = explicit or resolved or shutil.which(name)
     if not value:
         raise SubtitleMuxError(f"{name} executable was not found")
     return value

@@ -95,8 +95,11 @@ class VerificationVerdict(str, Enum):
 
 
 class Sensitivity(str, Enum):
+    LOW = "low"
     NORMAL = "normal"
+    BALANCED = "balanced"
     HIGH = "high"
+    AGGRESSIVE = "aggressive"
 
 
 class RescueMode(str, Enum):

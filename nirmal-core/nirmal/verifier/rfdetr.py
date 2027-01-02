@@ -16,13 +16,13 @@ from typing import Any, Protocol
 
 from nirmal.core.models import SpanROI
 from nirmal.scanner.detector import DetectorArtifact, RfdetrDetector
-from nirmal.scanner.frequency import Sensitivity
+from nirmal.scanner.frequency import VALID_SENSITIVITIES, Sensitivity, normalize_sensitivity
 from nirmal.scanner.types import Box, Detection, PositiveSpanKind, SpanKind
 
 _SUPPORTED_POSITIVE_KINDS: frozenset[PositiveSpanKind] = frozenset(
     ("mosaic_ltx", "prior_demosaic_rescue")
 )
-_SUPPORTED_SENSITIVITIES: frozenset[Sensitivity] = frozenset(("normal", "high"))
+_SUPPORTED_SENSITIVITIES: frozenset[str] = VALID_SENSITIVITIES
 _MISSING = object()
 _Rect = tuple[float, float, float, float]
 
@@ -50,8 +50,11 @@ def _validate_threshold(threshold: float) -> float:
 
 
 def _validate_sensitivity(sensitivity: Sensitivity) -> Sensitivity:
-    if sensitivity not in _SUPPORTED_SENSITIVITIES:
-        raise ValueError("prior_demosaic_sensitivity must be 'normal' or 'high'")
+    if not isinstance(sensitivity, str) or sensitivity not in _SUPPORTED_SENSITIVITIES:
+        raise ValueError(
+            "prior_demosaic_sensitivity must be one of 'low', 'normal', 'balanced', 'high', or 'aggressive'"
+        )
+    normalize_sensitivity(sensitivity)
     return sensitivity
 
 

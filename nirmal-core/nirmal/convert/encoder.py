@@ -21,6 +21,7 @@ from typing import Any, Callable
 from nirmal.adapters.gpu_video import terminate_process_tree
 from nirmal.core.media_tools import resolve_media_tool
 from nirmal.core.models_v2 import ConvertSettings
+from nirmal.muxer.subtitles import subtitle_codecs_fit_container
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,10 @@ class _MediaProbe:
     audio_streams: int
     audio_bitrate: int
     color: dict[str, str | None]
+    subtitle_codecs: tuple[str | None, ...] = ()
+
+    def subtitle_streams_supported_by(self, container: str) -> bool:
+        return bool(self.subtitle_codecs) and subtitle_codecs_fit_container(self.subtitle_codecs, container)
 
 
 def _tool(name: str) -> str:
@@ -490,7 +495,7 @@ def _probe(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> _Me
             "-v",
             "error",
             "-show_entries",
-            "format=duration,size:stream=codec_type,pix_fmt,bit_rate,color_primaries,color_transfer,color_space,color_range",
+            "format=duration,size:stream=codec_type,codec_name,pix_fmt,bit_rate,color_primaries,color_transfer,color_space,color_range",
             "-of",
             "json",
             str(path),
@@ -505,6 +510,11 @@ def _probe(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> _Me
         duration = 0.0
     video = next((item for item in payload.get("streams", []) if item.get("codec_type") == "video"), {})
     audio = [item for item in payload.get("streams", []) if item.get("codec_type") == "audio"]
+    subtitles = [item for item in payload.get("streams", []) if item.get("codec_type") == "subtitle"]
+    subtitle_codecs = tuple(
+        item.get("codec_name") if isinstance(item.get("codec_name"), str) else None
+        for item in subtitles
+    )
     audio_bitrate = sum(int(item.get("bit_rate") or 0) for item in audio)
     color = {key: video.get(key) for key in ("color_primaries", "color_transfer", "color_space", "color_range")}
     return _MediaProbe(
@@ -514,6 +524,7 @@ def _probe(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> _Me
         audio_streams=len(audio),
         audio_bitrate=audio_bitrate,
         color={key: value if isinstance(value, str) and value not in {"unknown", "N/A", "reserved"} else None for key, value in color.items()},
+        subtitle_codecs=subtitle_codecs,
     )
 
 
@@ -961,6 +972,11 @@ def _execute_convert_encode(
         "0:v:0",
         "-map",
         "0:a?",
+        *(
+            ["-map", "0:s?", "-c:s", "copy"]
+            if source.subtitle_streams_supported_by(container)
+            else []
+        ),
         "-vf",
         filter_chain,
         "-fps_mode",
