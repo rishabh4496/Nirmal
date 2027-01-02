@@ -14,7 +14,7 @@ import { shallowEqual, useStageStore } from '../stores/stageStore.ts'
 import { useTimelineStore } from '../stores/timelineStore.ts'
 import { InfoTip, Note, Section, Segmented, Toggle } from './controls.tsx'
 import { ConvertSubtitlesSection, SubtitleSection } from './ConvertSubtitlesSection.tsx'
-import { buildDeckChecks, pickerFailureMessage, readBuildContext, tabStepTarget, useLicenseAccepted } from './deckModel.tsx'
+import { buildDeckChecks, ctaLabel, pickerFailureMessage, readBuildContext, tabStepTarget, useLicenseAccepted } from './deckModel.tsx'
 import { queueSources, submitDeck, type SubmitKind } from './deckSubmit.tsx'
 import { FaceIdentitySection } from './FaceIdentitySection.tsx'
 import { LoraSection } from './LoraSection.tsx'
@@ -69,7 +69,7 @@ export function SpecialistDeck({
     spliceMode: s.spliceMode, performanceMode: s.performanceMode, strictAutoRevert: s.strictAutoRevert,
     restoration: s.restoration, faceIdentity: s.faceIdentity, loraModules: s.loraModules,
     upscale: s.upscale, subtitle: s.subtitle, convert: s.convert, output: s.output,
-    chainUpscale: s.chainUpscale, chainSubtitles: s.chainSubtitles, chainDeblur: s.chainDeblur,
+    chainUpscale: s.chainUpscale, chainSubtitles: s.chainSubtitles, chainDeblur: s.chainDeblur, chainDemosaic: s.chainDemosaic,
     convertEnabled: s.convertEnabled, subtitlesEnabled: s.subtitlesEnabled,
   }), shallowEqual)
   const media = useStageStore((s) => s.activeMedia)
@@ -326,7 +326,7 @@ export function SpecialistDeck({
             disabled={busy || blocked.length > 0}
             onClick={() => void submit('now')}
           >
-            {converting ? 'Convert Now' : workflowMode === 'upscale' ? 'Upscale Now' : 'Restore Now'}
+            {ctaLabel(workflowMode, mode)}
           </button>
           <button
             type="button"

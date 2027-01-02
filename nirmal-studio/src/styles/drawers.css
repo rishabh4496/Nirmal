@@ -330,9 +330,17 @@
     min-width: 180px;
   }
 
+  /* Theme tokens, not the shared .op-field fallback: the box stays crisp on the light frosted-silica theme. */
   .op-term-search input {
     flex: 1;
     min-width: 120px;
+    min-height: 28px;
+    padding: 4px 8px;
+    border: 1px solid var(--op-border-strong);
+    border-radius: 10px;
+    background: var(--op-well);
+    color: var(--op-ink);
+    font: inherit;
   }
 
   .op-term-count {

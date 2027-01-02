@@ -44,7 +44,7 @@ const CSS = `
 :where(.op-muted){opacity:.65}
 :where(.op-warn){color:#fbbf24}
 :where(.op-error){color:#f87171}
-:where(.op-field){background:rgba(0,0,0,.35);color:inherit;border:1px solid rgba(255,255,255,.14);border-radius:6px;padding:2px 6px}
+:where(.op-field){background:var(--op-well,rgba(0,0,0,.35));color:inherit;border:1px solid var(--op-border-strong,rgba(255,255,255,.14));border-radius:6px;padding:2px 6px}
 :where(.op-stage-empty){position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;pointer-events:none}
 :where(.op-fade-in){animation:op-fade .22s cubic-bezier(.22,1,.36,1) both}
 :where(.op-paint-surface){opacity:.45}

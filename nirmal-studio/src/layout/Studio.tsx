@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import type { BatchSummaryView } from '../components/upscale/types'
 import {
   ACTIVE_ITEM_STATES, applyApiV2EventToBatches, batchHasActiveWork, computeItemProgress, mergeBatchSnapshot,
@@ -29,6 +29,14 @@ import { TopBar, type TopBarProps } from './TopBar'
 
 /** API v2 events that move progress; each one refreshes the live telemetry projection. */
 const PROGRESS_EVENT_TYPES: ReadonlySet<string> = new Set(['upscale.progress', 'part.progress', 'batch.item'])
+
+/*
+ * The log stream flushes about every 50 ms and re-renders Studio each time. These children take only stable
+ * props, so memo lets them skip those renders. Their own stores still update them when they change.
+ */
+const MemoScene = memo(Scene)
+const MemoSpecialistDeck = memo(SpecialistDeck)
+const MemoTimelineStrip = memo(TimelineStrip)
 
 export interface StudioNotice {
   tone: 'info' | 'error'
@@ -160,7 +168,10 @@ export function Studio({
   const terminalOpen = useThemeStore((state) => state.terminalOpen)
   const [viewportHeight, setViewportHeight] = useState(() => (typeof window === 'undefined' ? 900 : window.innerHeight))
   const [topBarHeight, setTopBarHeight] = useState(0)
-  const closeDrawer = () => queueStore.setState({ activeBottomDrawer: 'none' })
+  const closeDrawer = useCallback(() => queueStore.setState({ activeBottomDrawer: 'none' }), [])
+  const openModelHub = useCallback(() => themeStore.setState({ modelHubOpen: true }), [])
+  const selectDrawer = useCallback((drawer: BottomDrawerId) => queueStore.setState({ activeBottomDrawer: drawer }), [])
+  const sceneStyle = useMemo(() => ({ zIndex: -1 }), [])
   // The log stream runs for the whole session so the TopBar dot and error badge stay live while the overlay is shut.
   const { connected, port, sessionToken } = connection
   const terminalTarget = useMemo(() => logStreamTarget({ connected, port, sessionToken }), [connected, port, sessionToken])
@@ -198,17 +209,19 @@ export function Studio({
   // Leaves 360px for the stage and chrome (a usable stage at 960x640), so the drawer never eats the viewer. The saved height is kept.
   const bottomMax = Math.max(PANEL_LIMITS.bottom.min, Math.min(PANEL_LIMITS.bottom.max, viewportHeight - 360))
   const drawerHeight = Math.max(PANEL_LIMITS.bottom.min, Math.min(bottomHeight, bottomMax))
-  const sizes = {
+  // The terminal sits 10px below the TopBar island. The TopBar starts 10px down the root, so its bottom is at topBarHeight + 10.
+  const sizes = useMemo(() => ({
     '--op-left-bin-w': `${leftWidth}px`,
     '--op-right-deck-w': `${rightWidth}px`,
     '--op-bottom-drawer-h': `${drawerHeight}px`,
-    '--op-terminal-top': `${topBarHeight + 10}px`,
-  } as CSSProperties
-  const terminalStatus = { connectionState: terminal.connectionState, errorCount: terminal.errorCount }
+    '--op-terminal-top': `${topBarHeight + 20}px`,
+  }) as CSSProperties, [leftWidth, rightWidth, drawerHeight, topBarHeight])
+  const { connectionState, errorCount } = terminal
+  const terminalStatus = useMemo(() => ({ connectionState, errorCount }), [connectionState, errorCount])
 
   return (
     <div ref={rootRef} className="op-studio-root" data-optical-theme={theme} data-workflow-mode={workflowMode} style={sizes}>
-      <Scene theme={theme} workflowMode={workflowMode} isInferring={isInferring} style={{ zIndex: -1 }} />
+      <MemoScene theme={theme} workflowMode={workflowMode} isInferring={isInferring} style={sceneStyle} />
       <TopBar {...topBar} terminal={terminalStatus} />
       <div className="op-studio-body">
         {leftBinOpen ? (
@@ -251,12 +264,12 @@ export function Studio({
         />
         {rightDeckOpen ? (
           <div className="op-studio-right op-floating-island">
-            <SpecialistDeck
+            <MemoSpecialistDeck
               connection={connection}
               workflowMode={workflowMode}
               onStartRestoreNow={onStartRestoreNow}
               onAddToQueue={onAddToQueue}
-              onOpenModelHub={() => themeStore.setState({ modelHubOpen: true })}
+              onOpenModelHub={openModelHub}
             />
           </div>
         ) : null}
@@ -275,11 +288,11 @@ export function Studio({
       ) : null}
       {timelineOpen ? (
         <div className="op-studio-timeline op-floating-island">
-          <TimelineStrip
+          <MemoTimelineStrip
             connection={connection}
             isStillImage={isStillImage}
             activeDrawer={activeDrawer}
-            onSelectDrawer={(drawer) => queueStore.setState({ activeBottomDrawer: drawer })}
+            onSelectDrawer={selectDrawer}
           />
         </div>
       ) : null}
