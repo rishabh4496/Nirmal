@@ -8,7 +8,8 @@ param(
     [ValidateSet('yes','no')][string]$IncludeOfflineModels = 'no',
     [ValidateSet('yes','no')][string]$IsPatch = 'no',
     [string]$PatchFromVersion = '',
-    [string]$PayloadDirectory
+    [string]$PayloadDirectory,
+    [string]$SignToolCommand = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
@@ -22,6 +23,8 @@ if (!$InnoCompiler) {
         $candidate = Join-Path $base 'Inno Setup 6\ISCC.exe'
         if (!$InnoCompiler -and (Test-Path -LiteralPath $candidate)) { $InnoCompiler = $candidate }
     }
+    $ideInno = Join-Path $env:LOCALAPPDATA 'Programs\Antigravity IDE\resources\app\node_modules\innosetup\bin\ISCC.exe'
+    if (!$InnoCompiler -and (Test-Path -LiteralPath $ideInno)) { $InnoCompiler = $ideInno }
 }
 if (!$InnoCompiler -or !(Test-Path -LiteralPath $InnoCompiler -PathType Leaf)) {
     throw 'ISCC.exe is required for a release. For UI verification run compile_bootstrapper.ps1 -SkipInno.'
@@ -52,15 +55,23 @@ try {
             Copy-Item -LiteralPath $file.FullName -Destination $folder
         }
     }
+    $issPath = Join-Path $PSScriptRoot '..\windows\nirmal.iss'
+    $issText = Get-Content -LiteralPath $issPath -Raw
+    $appVersion = if ($issText -match '#define\s+AppVersion\s+"([^"]+)"') { $Matches[1] } else { throw 'AppVersion not found in nirmal.iss' }
+    $setupBaseName = "NirmalStudioSetup-$appVersion-x64"
+    $setupExe = Join-Path $innoOut "$setupBaseName.exe"
     $flags = @("/DIncludeRuntime=$IncludeRuntime","/DIncludeOfflineModels=$IncludeOfflineModels","/DIsPatch=$IsPatch",
         "/DPatchFromVersion=$PatchFromVersion","/DStageDir=$work","/DStudioExe=$((Resolve-Path -LiteralPath $StudioExe).Path)",
-        "/DCoreStage=$((Resolve-Path -LiteralPath $CoreStage).Path)","/O$innoOut",'/FNirmalStudioSetup')
-    & $InnoCompiler @flags "$PSScriptRoot\..\windows\nirmal.iss"
-    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath "$innoOut\NirmalStudioSetup.exe")) { throw "ISCC failed ($LASTEXITCODE)" }
+        "/DCoreStage=$((Resolve-Path -LiteralPath $CoreStage).Path)","/O$innoOut","/F$setupBaseName")
+    if ($SignToolCommand) {
+        $flags += @('/DSignToolCommand=1', "/SSignToolCommand=$SignToolCommand")
+    }
+    & $InnoCompiler @flags $issPath
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $setupExe)) { throw "ISCC failed ($LASTEXITCODE)" }
     if ($spanned) {
         Write-Output "Standalone offline installer and required .bin slices: $innoOut"
     } else {
-        & "$PSScriptRoot\compile_bootstrapper.ps1" -PayloadPath "$work\NirmalStudioSetup.exe" -OutputDir $OutputDir
+        & "$PSScriptRoot\compile_bootstrapper.ps1" -PayloadPath $setupExe -OutputDir $OutputDir
     }
 }
 finally {

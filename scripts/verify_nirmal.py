@@ -64,6 +64,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORE_ROOT = REPO_ROOT / "nirmal-core"
 DEFAULT_VENV_PYTHON = CORE_ROOT / ".venv" / "Scripts" / "python.exe"
+ROOT_VENV_PYTHON = REPO_ROOT / ".venv" / "Scripts" / "python.exe"
 REPORT_SCHEMA = "nirmal.verify_report/1"
 REPORT_NAME = "verify-report.json"
 READY_PREFIX = "NIRMAL_READY "
@@ -1526,12 +1527,17 @@ def print_summary(report: Mapping[str, Any], report_path: Path) -> None:
 
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
-    default_venv = str(DEFAULT_VENV_PYTHON) if DEFAULT_VENV_PYTHON.is_file() else sys.executable
+    if DEFAULT_VENV_PYTHON.is_file():
+        default_venv = str(DEFAULT_VENV_PYTHON)
+    elif ROOT_VENV_PYTHON.is_file():
+        default_venv = str(ROOT_VENV_PYTHON)
+    else:
+        default_venv = sys.executable
     parser = argparse.ArgumentParser(description="Truthful headless verification of the Nirmal core and FFmpeg media path.")
     parser.add_argument("--output-dir", type=Path, default=None,
                         help="fresh directory outside the repository for the report, media, and core state")
     parser.add_argument("--core-python", type=Path, default=Path(default_venv),
-                        help="interpreter that imports the Nirmal core (default: nirmal-core/.venv)")
+                        help="interpreter that imports the Nirmal core (default: nirmal-core/.venv or .venv)")
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg") or "ffmpeg")
     parser.add_argument("--ffprobe", default=shutil.which("ffprobe") or "ffprobe")
     parser.add_argument("--media", type=Path, default=None, help="optional local media file to probe read-only")

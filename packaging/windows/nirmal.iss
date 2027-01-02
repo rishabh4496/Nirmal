@@ -72,8 +72,9 @@ SignTool=SignToolCommand
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "offline"; Description: "Install from the adjacent offline payload bundle"; GroupDescription: "Bootstrap mode:"; Flags: unchecked
-Name: "patch"; Description: "Reuse validated runtime and model assets from this installation"; GroupDescription: "Bootstrap mode:"; Flags: unchecked
+Name: "online"; Description: "Online/automatic mode (download missing runtime and models)"; GroupDescription: "Bootstrap mode:"; Flags: exclusive
+Name: "offline"; Description: "Install from the adjacent offline payload bundle"; GroupDescription: "Bootstrap mode:"; Flags: exclusive unchecked
+Name: "patch"; Description: "Reuse validated runtime and model assets from this installation"; GroupDescription: "Bootstrap mode:"; Flags: exclusive unchecked
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
 [Files]
@@ -163,9 +164,21 @@ end;
 procedure InitializeWizard;
 begin
   WizardForm.Color := $000D0A09;
+  WizardForm.MainPanel.Color := $000D0A09;
+  WizardForm.InnerPage.Color := $000D0A09;
+  WizardForm.WelcomePage.Color := $000D0A09;
+  WizardForm.FinishedPage.Color := $000D0A09;
   WizardForm.Font.Color := clWhite;
   WizardForm.PageNameLabel.Font.Color := clWhite;
   WizardForm.PageDescriptionLabel.Font.Color := $00B8C0CA;
+  WizardForm.WelcomeLabel1.Font.Color := clWhite;
+  WizardForm.WelcomeLabel2.Font.Color := $00B8C0CA;
+  WizardForm.FinishedHeadingLabel.Font.Color := clWhite;
+  WizardForm.FinishedLabel.Font.Color := $00B8C0CA;
+  WizardForm.DirEdit.Color := $0012151C;
+  WizardForm.DirEdit.Font.Color := clWhite;
+  WizardForm.TasksList.Color := $0012151C;
+  WizardForm.TasksList.Font.Color := clWhite;
 #if IsPatch == "yes"
   WizardForm.DirEdit.Text := PatchFolder;
   WizardForm.DirEdit.Enabled := False;
@@ -175,12 +188,21 @@ begin
     'Keep this folder separate from the application. Setup preserves existing weights.', False, SetupMessage(msgNewFolderName));
   ModelPage.Add('Model files');
   ModelPage.Values[0] := ReadModelPath;
+  ModelPage.Surface.Color := $000D0A09;
+  ModelPage.SubCaptionLabel.Font.Color := $00B8C0CA;
+  ModelPage.PromptLabels[0].Font.Color := clWhite;
+  ModelPage.Edits[0].Color := $0012151C;
+  ModelPage.Edits[0].Font.Color := clWhite;
   PackPage := CreateInputOptionPage(ModelPage.ID, 'Restoration pack', 'Select initial models.',
     'Review the selection and licenses in Nirmal Studio Setup.', True, False);
   PackPage.Add('Starter Fast');
   PackPage.Add('Pro Studio');
   PackPage.Add('Full Cinema & Identity');
   PackPage.Values[0] := True;
+  PackPage.Surface.Color := $000D0A09;
+  PackPage.SubCaptionLabel.Font.Color := $00B8C0CA;
+  PackPage.CheckListBox.Color := $0012151C;
+  PackPage.CheckListBox.Font.Color := clWhite;
 #endif
 end;
 

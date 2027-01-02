@@ -72,6 +72,15 @@ cuda-windows = [
     "tensorrt-cu13==11.5.0.63; sys_platform == 'win32'",
     "triton-windows==3.9.0.post30; sys_platform == 'win32'",
 ]
+# Optional TensorRT-RTX runtime stack for Rung 1 acceleration on Windows x64.
+# Separate from `cuda-windows` (classic tensorrt-cu13) so the two proprietary
+# NVIDIA runtimes stay opt-in and do not shadow each other. Versions match
+# packaging/bootstrapper/runtime-assets.json.
+trt-rtx-windows = [
+    "tensorrt-rtx-cu13-libs==1.8.2.18; sys_platform == 'win32'",
+    "tensorrt-rtx-cu13-bindings==1.8.2.18; sys_platform == 'win32'",
+    "torch-tensorrt-rtx==2.14.0; sys_platform == 'win32'",
+]
 # ONNX Runtime GPU is a separate optional install because RF-DETR's detect
 # dependency currently resolves the CPU distribution. Do not install both: they
 # expose the same `onnxruntime` import package and the CPU wheel can shadow CUDA.
