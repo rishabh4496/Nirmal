@@ -111,6 +111,17 @@ class StillImageRestoreRequest(BaseModel):
     face_identity_lock_enabled: bool = False
     allow_non_commercial_identity_models: bool = False
     output_format: Literal["lossless", "match_input"] = "lossless"
+    face_fidelity: float = Field(default=0.7, ge=0.0, le=1.0)
+    reference_face_path: str | None = None
+    detect_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+    restoration_model_id: str | None = None
+    blur_rescue_enabled: bool = True
+    blur_backend: Literal["auto", "restormer_defocus", "restormer_motion", "off"] = "auto"
+    upscale_enabled: bool = False
+    upscale_model_id: str | None = None
+    scale_factor: float = Field(default=2.0, gt=0.0, le=4.0)
+    roi_box: tuple[float, float, float, float] | None = None
+    lora_modules: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def _validate_reference_face_file(value: str) -> str:
@@ -246,9 +257,11 @@ def _header_values(scope: dict[str, Any], name: bytes) -> list[bytes]:
     return [value for key, value in scope.get("headers", []) if key.lower() == name]
 
 
-_ORIGIN_RE = re.compile(r"^(https?)://(tauri\.localhost|localhost)(:[0-9]{1,5})?$")
+_ORIGIN_RE = re.compile(r"^(https?)://(tauri\.localhost|localhost|127\.0\.0\.1)(:[0-9]{1,5})?$")
 CORS_ALLOWED_METHODS = ("GET", "POST")
 CORS_ALLOWED_REQUEST_HEADERS = ("authorization", "content-type")
+CORS_EXTENDED_REQUEST_HEADERS = ("accept", "x-nirmal-token", "range")
+CORS_EXPOSE_HEADERS = b"Accept-Ranges, Content-Range, Content-Length"
 CORS_MAX_AGE_SECONDS = 600
 
 
@@ -314,7 +327,10 @@ class _SecurityMiddleware:
     ) -> None:
         self.app = app
         self._token = session_token.encode("utf-8")
-        self._host = f"127.0.0.1:{bound_port}".encode("ascii")
+        self._hosts = (
+            f"127.0.0.1:{bound_port}".encode("ascii"),
+            f"localhost:{bound_port}".encode("ascii"),
+        )
         self._origins = tuple(origin.encode("utf-8") for origin in allowed_origins) if allowed_origins is not None else None
         self._max_body_bytes = max_body_bytes
 
@@ -326,7 +342,9 @@ class _SecurityMiddleware:
 
         host_headers = _header_values(scope, b"host")
         origins = _header_values(scope, b"origin")
-        host_ok = len(host_headers) == 1 and secrets.compare_digest(host_headers[0].lower(), self._host)
+        host_ok = len(host_headers) == 1 and any(
+            secrets.compare_digest(host_headers[0].lower(), allowed_host) for allowed_host in self._hosts
+        )
         origin_ok = not origins or (
             len(origins) == 1
             and self._origins is not None
@@ -360,6 +378,8 @@ class _SecurityMiddleware:
                 if allowed_origin_header is not None:
                     if not any(key.lower() == b"access-control-allow-origin" for key, _ in headers):
                         headers.append((b"access-control-allow-origin", allowed_origin_header))
+                    if not any(key.lower() == b"access-control-expose-headers" for key, _ in headers):
+                        headers.append((b"access-control-expose-headers", CORS_EXPOSE_HEADERS))
                     vary = next((value for key, value in headers if key.lower() == b"vary"), b"")
                     vary_tokens = {token.strip().lower() for token in vary.split(b",")}
                     if b"origin" not in vary_tokens:
@@ -384,19 +404,27 @@ class _SecurityMiddleware:
                 if item.strip()
             }
             allowed_methods = CORS_ALLOWED_METHODS if is_v2_path else ("GET", "POST", "PUT", "PATCH", "DELETE")
-            allowed_headers = CORS_ALLOWED_REQUEST_HEADERS if is_v2_path else ("authorization", "content-type", "accept", "last-event-id")
+            base_headers = (
+                CORS_ALLOWED_REQUEST_HEADERS
+                if is_v2_path
+                else ("authorization", "content-type", "accept", "last-event-id")
+            )
+            allowed_headers = tuple(dict.fromkeys((*base_headers, *CORS_EXTENDED_REQUEST_HEADERS)))
             method_ok = len(requested_method) == 1 and requested_method[0].decode("ascii", "replace").upper() in allowed_methods
             headers_ok = requested_header_names <= set(allowed_headers)
             if not method_ok or not headers_ok:
                 await _error_response(send_cors, 403, "cors_rejected", "The requested method or header is not allowed.")
                 return
+            response_allow_headers = list(base_headers) + [
+                header for header in CORS_EXTENDED_REQUEST_HEADERS if header in requested_header_names and header not in base_headers
+            ]
             await send_cors({
                 "type": "http.response.start",
                 "status": 204,
                 "headers": [
                     (b"vary", b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers"),
                     (b"access-control-allow-methods", ", ".join(allowed_methods).encode("ascii")),
-                    (b"access-control-allow-headers", ", ".join(name.title() for name in allowed_headers).encode("ascii")),
+                    (b"access-control-allow-headers", ", ".join(name.title() for name in response_allow_headers).encode("ascii")),
                     (b"access-control-max-age", str(CORS_MAX_AGE_SECONDS).encode("ascii")),
                     (b"content-length", b"0"),
                 ],
@@ -937,10 +965,14 @@ def _subtitle_engine_reason(settings: SubtitleSettings | None) -> str | None:
 
 def _subtitle_worker_reason(settings: SubtitleSettings | None) -> str | None:
     """Require both the pinned inference engine and its real mux runtime."""
+    from nirmal.core.media_tools import resolve_media_tool
+
     reason = _subtitle_engine_reason(settings)
     if reason is not None:
         return reason
-    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+    ffmpeg = resolve_media_tool("ffmpeg") or shutil.which("ffmpeg")
+    ffprobe = resolve_media_tool("ffprobe") or shutil.which("ffprobe")
+    if ffmpeg is None or ffprobe is None:
         return "subtitle_mux_runtime_unavailable"
     return None
 
@@ -1382,6 +1414,14 @@ def create_app(
         nonlocal closing
         closing = True
         import_stop.set()
+        pending_imports = list(import_tasks)
+        if pending_imports:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending_imports, return_exceptions=True), timeout=5.0)
+            except TimeoutError:
+                for task in pending_imports:
+                    task.cancel()
+                await asyncio.gather(*pending_imports, return_exceptions=True)
         import_executor.shutdown(wait=False, cancel_futures=True)
         await v2_dispatcher.close()
         if owned_v2_executor:
@@ -1707,32 +1747,62 @@ def create_app(
     async def restore_v2_image(
         body: StillImageRestoreRequest = _V2_IMAGE_RESTORE_BODY,
     ) -> JSONResponse:
-        from nirmal.restore.image_restorer import ImageRestoreConfig, restore_image
+        from nirmal.restore.image_restorer import (
+            ImageRestoreConfig,
+            build_identity_locked_orchestrator,
+            restore_image,
+        )
 
         try:
             input_path, output_path = _validate_still_image_paths(
                 body.input_path,
                 body.output_path,
             )
+            reference_face_path = (
+                _validate_reference_face_file(body.reference_face_path)
+                if body.reference_face_path is not None
+                else None
+            )
             config = ImageRestoreConfig(
                 performance_mode=body.performance_mode,
                 restore_general_enabled=body.restore_general_enabled,
                 face_enhancement_enabled=body.face_enhancement_enabled,
                 face_backend=body.face_backend,
+                face_fidelity=body.face_fidelity,
                 face_identity_lock_enabled=body.face_identity_lock_enabled,
+                reference_face_path=reference_face_path,
                 allow_non_commercial_identity_models=body.allow_non_commercial_identity_models,
+                detect_threshold=body.detect_threshold,
                 output_format=body.output_format,
+                restoration_model_id=body.restoration_model_id,
+                blur_rescue_enabled=body.blur_rescue_enabled,
+                blur_backend=body.blur_backend,
+                upscale_enabled=body.upscale_enabled,
+                upscale_model_id=body.upscale_model_id,
+                scale_factor=body.scale_factor,
+                roi_box=body.roi_box,
+                lora_modules=tuple(body.lora_modules),
             )
         except ValueError as exc:
             raise _ApiFault(422, "validation_error", str(exc)) from None
 
+        def _run_image_restore() -> Any:
+            if not config.face_identity_lock_enabled:
+                return restore_image(input_path, output_path, config=config)
+            orchestrator, identity_locker = build_identity_locked_orchestrator(config)
+            try:
+                return restore_image(
+                    input_path,
+                    output_path,
+                    config=config,
+                    orchestrator=orchestrator,
+                )
+            finally:
+                if identity_locker is not None:
+                    identity_locker.close()
+
         try:
-            result = await asyncio.to_thread(
-                restore_image,
-                input_path,
-                output_path,
-                config=config,
-            )
+            result = await asyncio.to_thread(_run_image_restore)
         except FileExistsError as exc:
             raise _ApiFault(409, "output_exists", str(exc)) from None
         except ValueError as exc:

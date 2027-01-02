@@ -882,6 +882,48 @@ def _packet_time_signature(packet: Any) -> tuple[Fraction | None, Fraction | Non
     return pts, dts, duration
 
 
+def _audio_timings_match(
+    source_timings: list[tuple[Fraction | None, Fraction | None, Fraction | None]],
+    output_timings: list[tuple[Fraction | None, Fraction | None, Fraction | None]],
+    *,
+    is_mp4_mov: bool,
+) -> bool:
+    """Compare packet timelines; allow bounded AAC priming shift/tail trim in MP4/MOV."""
+    if source_timings == output_timings:
+        return True
+    if not is_mp4_mov or len(source_timings) != len(output_timings) or not source_timings:
+        return False
+    src_pts_vals = [pts for pts, _, _ in source_timings if pts is not None]
+    out_pts_vals = [pts for pts, _, _ in output_timings if pts is not None]
+    if not src_pts_vals or not out_pts_vals:
+        return False
+    src_min_pts = min(src_pts_vals)
+    out_min_pts = min(out_pts_vals)
+    if src_min_pts >= 0:
+        return False
+    # Allow only a bounded priming shift when negative edit-list priming is re-zeroed.
+    max_priming_shift = Fraction(4096, 48000)
+    max_tail_pad = Fraction(2048, 48000)
+    shift = out_min_pts - src_min_pts
+    if shift < 0 or shift > max_priming_shift:
+        return False
+    last_index = len(source_timings) - 1
+    for idx, ((s_pts, s_dts, s_dur), (o_pts, o_dts, o_dur)) in enumerate(zip(source_timings, output_timings)):
+        if (s_pts is None) != (o_pts is None) or (s_dts is None) != (o_dts is None) or (s_dur is None) != (o_dur is None):
+            return False
+        if s_pts is not None and o_pts is not None and o_pts != s_pts + shift:
+            return False
+        if s_dts is not None and o_dts is not None and o_dts != s_dts + shift:
+            return False
+        if s_dur is not None and o_dur is not None:
+            if idx == last_index:
+                if o_dur < s_dur or (o_dur - s_dur) > max_tail_pad:
+                    return False
+            elif o_dur != s_dur:
+                return False
+    return True
+
+
 def _verify_spliced_output(
     source_path: Path,
     output_path: Path,
@@ -893,8 +935,9 @@ def _verify_spliced_output(
     preserve_metadata: bool,
 ) -> tuple[tuple[str, ...], int, int, int, int, bool]:
     import av
+    from nirmal.core.media_tools import resolve_media_tool
 
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = resolve_media_tool("ffmpeg") or shutil.which("ffmpeg")
     if ffmpeg is None:
         return ("ffmpeg_unavailable",), 0, 0, 0, 0, False
     try:
@@ -1032,7 +1075,15 @@ def _verify_spliced_output(
         problems.append("clean_packet_normalized_hash_mismatch")
     if preserve_audio and source_audio != output_audio:
         problems.append("audio_packet_hash_mismatch")
-    if preserve_audio and source_audio_timing != output_audio_timing:
+    container_lower = (inspection.container_name or "").casefold()
+    is_mp4_mov = any(token in container_lower for token in ("mov", "mp4", "m4v"))
+    if preserve_audio and (
+        len(source_audio_timing) != len(output_audio_timing)
+        or any(
+            not _audio_timings_match(src_t, out_t, is_mp4_mov=is_mp4_mov)
+            for src_t, out_t in zip(source_audio_timing, output_audio_timing)
+        )
+    ):
         problems.append("audio_timeline_mismatch")
     if preserve_subtitles and source_subtitle != output_subtitle:
         problems.append("subtitle_packet_hash_mismatch")
@@ -1187,6 +1238,15 @@ def execute_smart_gop_splice(
                 ]
                 if unsupported:
                     return None, ("unsupported_stream_type",)
+            if config.preserve_audio and pre_audio:
+                container_lower = (inspection.container_name or "").casefold()
+                is_matroska = "matroska" in container_lower or "webm" in container_lower
+                if is_matroska:
+                    if input_video.start_time is not None and int(input_video.start_time) > 0:
+                        return None, ("matroska_priming_unsupported",)
+                    for a_stream in pre_audio:
+                        if a_stream.start_time is not None and int(a_stream.start_time) < 0:
+                            return None, ("matroska_priming_unsupported",)
             for span in plan.gops:
                 if span.index not in dirty_gops:
                     continue

@@ -40,7 +40,10 @@ fn shell_status(runtime: &CoreRuntime, connection: &CoreConnection) -> ShellStat
         protocol_version: 1,
         core_runtime_present: runtime.runtime_present(),
         core_process_connected: connection.connected,
-        processing_workers_ready: false,
+        processing_workers_ready: runtime
+            .startup_milestone()
+            .processing_workers_ready
+            .unwrap_or(false),
         status_message: connection.status_message.clone(),
     }
 }
@@ -204,6 +207,9 @@ fn reveal_output_in_explorer(raw: &str) -> Result<String, String> {
     {
         return Err("Output paths must not contain '..' segments.".to_owned());
     }
+    if has_reparse_or_symlink_component(Path::new(requested))? {
+        return Err("Symbolic links and reparse points cannot be opened from Nirmal Studio.".to_owned());
+    }
     let canonical = std::fs::canonicalize(requested)
         .map_err(|_| "The output path does not exist on disk.".to_owned())?;
     let display = canonical.to_string_lossy().into_owned();
@@ -213,6 +219,27 @@ fn reveal_output_in_explorer(raw: &str) -> Result<String, String> {
     let display = display.strip_prefix(r"\\?\").unwrap_or(&display).to_owned();
     launch_explorer_select(&display)?;
     Ok(display)
+}
+
+fn has_reparse_or_symlink_component(path: &std::path::Path) -> Result<bool, String> {
+    let mut current = std::path::PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        if let Ok(metadata) = std::fs::symlink_metadata(&current) {
+            if metadata.file_type().is_symlink() {
+                return Ok(true);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(windows)]

@@ -978,6 +978,8 @@ fn extract_archive_atomically(
     fs::create_dir(&staged_dir)
         .map_err(|error| format!("Could not create staged archive directory: {error}"))?;
     let result = (|| {
+        crate::updater::reject_windows_reparse_entries(archive_path)
+            .map_err(|error| error.message)?;
         let file = File::open(archive_path).map_err(|error| error.to_string())?;
         let mut archive =
             ZipArchive::new(file).map_err(|error| format!("Invalid ZIP archive: {error}"))?;
@@ -1271,8 +1273,26 @@ fn component_status(
     }
 }
 
+fn is_symlink_or_reparse_point(path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn find_python_under(root: &Path) -> Option<PathBuf> {
-    if !root.is_dir() {
+    if is_symlink_or_reparse_point(root) || !root.is_dir() {
         return None;
     }
     let mut dirs = vec![root.to_path_buf()];
@@ -1283,14 +1303,19 @@ fn find_python_under(root: &Path) -> Option<PathBuf> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file()
+            if is_symlink_or_reparse_point(&path) {
+                continue;
+            }
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_file()
                 && path
                     .file_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case("python.exe"))
             {
                 candidates.push(path.clone());
-            }
-            if path.is_dir() {
+            } else if metadata.is_dir() {
                 dirs.push(path);
             }
         }

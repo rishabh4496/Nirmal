@@ -121,13 +121,19 @@ def _restore_worker(settings: dict[str, Any]) -> LtxWorkerClient:
     )
 
 
+def _sensitivity_threshold(sensitivity: Any) -> float:
+    from nirmal.scanner.frequency import get_sensitivity_calibration
+
+    return get_sensitivity_calibration(sensitivity if sensitivity is not None else "balanced").detector_threshold
+
+
 def _verification_detector(settings: dict[str, Any]) -> RfdetrResidualBlockDetector:
     """Load the residual detector for every positive span kind Stage 3 supports."""
     return RfdetrResidualBlockDetector.load_verified(
         settings.get("weights_root"),
         device=_resolve_scan_device(settings),
         temp_dir=settings.get("temp_root") if isinstance(settings.get("temp_root"), str) else None,
-        threshold=0.25 if settings.get("sensitivity") == "high" else 0.35,
+        threshold=_sensitivity_threshold(settings.get("sensitivity", "balanced")),
         prior_demosaic_sensitivity=settings.get("prior_demosaic_sensitivity", "normal"),
         include_kinds=("mosaic_ltx", "prior_demosaic_rescue"),
     )
@@ -643,7 +649,7 @@ class ScanJobDispatcher:
 
                 options: dict[str, Any] = {
                     "coarse_stride": 6,
-                    "threshold": 0.25 if settings.get("sensitivity") == "high" else 0.35,
+                    "threshold": _sensitivity_threshold(settings.get("sensitivity", "balanced")),
                     "prior_demosaic_sensitivity": settings.get("prior_demosaic_sensitivity", "normal"),
                     "gap_bridge_frames": settings.get("gap_bridge_frames", 18),
                     "context_padding_frames": settings.get("context_padding_frames", 12),

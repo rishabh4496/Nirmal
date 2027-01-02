@@ -170,7 +170,11 @@ def _tool(name: str, explicit: str | Path | None = None) -> str:
         if not Path(path).is_file():
             raise GpuVideoIOError(f"Configured {name} executable does not exist: {path}")
         return path
-    found = shutil.which(name)
+    from nirmal.core.media_tools import resolve_media_tool
+
+    found = resolve_media_tool(name) if name in {"ffmpeg", "ffprobe"} else None
+    if not found:
+        found = shutil.which(name)
     if found:
         return found
     windows_path = Path("D:/ffmpeg/bin") / f"{name}.exe"

@@ -444,3 +444,13 @@ class V2JobDispatcher:
 
     async def close(self) -> None:
         self._closed = True
+        pending = list(self._stop_notification_tasks.values())
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=5.0)
+            except TimeoutError:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            finally:
+                self._stop_notification_tasks.clear()

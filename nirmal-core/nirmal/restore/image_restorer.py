@@ -50,6 +50,7 @@ SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"
 _PERFORMANCE_MODES = frozenset({"turbo_trt", "balanced", "cinema"})
 _OUTPUT_FORMATS = frozenset({"lossless", "match_input"})
 _FACE_BACKENDS = frozenset({"auto", "codeformer", "gfpgan", "off"})
+_BLUR_BACKENDS = frozenset({"auto", "restormer_defocus", "restormer_motion", "off"})
 # 16-bit and float modes cannot be converted to 8-bit RGB without silent precision loss.
 _HIGH_BIT_DEPTH_MODES = frozenset({"I", "I;16", "I;16L", "I;16B", "I;16N", "F"})
 _ALPHA_CAPABLE_SUFFIXES = frozenset({".png", ".webp", ".tif", ".tiff"})
@@ -96,6 +97,14 @@ class ImageRestoreConfig:
     detect_threshold: float = 0.35
     verify_outside_mask: bool = True
     output_format: str = "lossless"
+    restoration_model_id: str | None = None
+    blur_rescue_enabled: bool = True
+    blur_backend: str = "auto"
+    upscale_enabled: bool = False
+    upscale_model_id: str | None = None
+    scale_factor: float = 2.0
+    roi_box: tuple[float, float, float, float] | None = None
+    lora_modules: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         if self.performance_mode not in _PERFORMANCE_MODES:
@@ -106,11 +115,31 @@ class ImageRestoreConfig:
             "face_identity_lock_enabled",
             "allow_non_commercial_identity_models",
             "verify_outside_mask",
+            "blur_rescue_enabled",
+            "upscale_enabled",
         ):
             if type(getattr(self, name)) is not bool:
                 raise TypeError(f"{name} must be bool")
         if self.face_backend not in _FACE_BACKENDS:
             raise ValueError(f"unsupported face_backend: {self.face_backend!r}")
+        if self.blur_backend not in _BLUR_BACKENDS:
+            raise ValueError(f"unsupported blur_backend: {self.blur_backend!r}")
+        if isinstance(self.scale_factor, bool) or not isinstance(self.scale_factor, (int, float)):
+            raise TypeError("scale_factor must be a number")
+        if not math.isfinite(float(self.scale_factor)) or not 1.0 <= float(self.scale_factor) <= 4.0:
+            raise ValueError("scale_factor must be finite and in [1.0, 4.0]")
+        if self.roi_box is not None:
+            if len(self.roi_box) != 4:
+                raise ValueError("roi_box must contain 4 normalized values (x, y, w, h)")
+            rx, ry, rw, rh = self.roi_box
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in (rx, ry, rw, rh)):
+                raise ValueError("roi_box values must be finite numbers in [0, 1]")
+            if not (0.0 <= float(rx) <= 1.0 and 0.0 <= float(ry) <= 1.0 and 0.0 < float(rw) <= 1.0 and 0.0 < float(rh) <= 1.0):
+                raise ValueError("roi_box must satisfy 0 <= x,y <= 1 and 0 < w,h <= 1")
+        if self.restoration_model_id is not None and not isinstance(self.restoration_model_id, str):
+            raise TypeError("restoration_model_id must be a string or None")
+        if self.upscale_model_id is not None and not isinstance(self.upscale_model_id, str):
+            raise TypeError("upscale_model_id must be a string or None")
         if isinstance(self.face_fidelity, bool) or not isinstance(self.face_fidelity, (int, float)):
             raise TypeError("face_fidelity must be a number")
         if not math.isfinite(float(self.face_fidelity)) or not 0.0 <= float(self.face_fidelity) <= 1.0:
@@ -196,6 +225,20 @@ def restore_image(
         width=width,
         height=height,
     )
+    if cfg.roi_box is not None and regions:
+        rx, ry, rw, rh = cfg.roi_box
+        roi_x0 = max(0, min(width, math.floor(float(rx) * width)))
+        roi_y0 = max(0, min(height, math.floor(float(ry) * height)))
+        roi_x1 = max(0, min(width, math.ceil((float(rx) + float(rw)) * width)))
+        roi_y1 = max(0, min(height, math.ceil((float(ry) + float(rh)) * height)))
+        clipped_regions: list[RegionPlan] = []
+        for region in regions:
+            bx0, by0, bx1, by1 = region.box
+            ix0, iy0 = max(bx0, roi_x0), max(by0, roi_y0)
+            ix1, iy1 = min(bx1, roi_x1), min(by1, roi_y1)
+            if ix1 > ix0 and iy1 > iy0:
+                clipped_regions.append(RegionPlan(kind=region.kind, box=(ix0, iy0, ix1, iy1), confidence=region.confidence))
+        regions = tuple(clipped_regions)
     timings["detect"] = time.perf_counter() - stage_started
 
     clean_passthrough = not regions
@@ -449,23 +492,70 @@ def _default_scanner() -> Any:
     return MultiPatternScanner()
 
 
+def _multi_specialist_config(cfg: ImageRestoreConfig) -> MultiSpecialistConfig:
+    active_adapter = next(
+        (
+            str(module["path"])
+            for module in cfg.lora_modules
+            if isinstance(module, Mapping) and module.get("enabled") is True and isinstance(module.get("path"), str)
+        ),
+        None,
+    )
+    body_model = (
+        cfg.restoration_model_id
+        if cfg.restoration_model_id in {"kiyo-v4", "kiyo-ltx-v1.2"}
+        else "kiyo-v4"
+    )
+    return MultiSpecialistConfig(
+        body_mosaic_model=body_model,  # type: ignore[arg-type]
+        performance_mode=cfg.performance_mode,
+        restore_general_enabled=cfg.restore_general_enabled,
+        face_backend=cfg.face_backend if cfg.face_enhancement_enabled else "off",
+        blur_backend=cfg.blur_backend if cfg.blur_rescue_enabled else "off",
+        face_fidelity=float(cfg.face_fidelity),
+        enable_face_identity_lock=cfg.face_identity_lock_enabled,
+        reference_face_path=cfg.reference_face_path,
+        adapter_path=active_adapter,
+        # Video LTX windows need many consecutive frames; a single still never qualifies.
+        unified_ltx_subject=False,
+    )
+
+
+def build_identity_locked_orchestrator(
+    cfg: ImageRestoreConfig,
+) -> tuple[MultiSpecialistOrchestrator, Any | None]:
+    """Construct an orchestrator wired with a ``FaceIdentityLocker`` when enabled.
+
+    Callers own the returned locker and must call ``locker.close()`` in a
+    ``finally`` block after restoration finishes.
+    """
+    identity_locker = None
+    if cfg.face_identity_lock_enabled:
+        from ..engines.face_identity import FaceIdentityConfig, FaceIdentityLocker
+
+        identity_locker = FaceIdentityLocker(
+            FaceIdentityConfig(
+                swapper_backend="hyperswap_1a_256",
+                allow_non_commercial_identity_models=cfg.allow_non_commercial_identity_models,
+                face_fidelity=float(cfg.face_fidelity),
+            )
+        )
+    return (
+        MultiSpecialistOrchestrator(
+            _multi_specialist_config(cfg),
+            face_identity_refiner=identity_locker,
+        ),
+        identity_locker,
+    )
+
+
 def _default_orchestrator(cfg: ImageRestoreConfig) -> MultiSpecialistOrchestrator:
     if cfg.face_identity_lock_enabled:
         raise ValueError(
             "face_identity_lock_enabled needs an orchestrator built with a face_identity_refiner; "
             "pass orchestrator=... explicitly"
         )
-    return MultiSpecialistOrchestrator(
-        MultiSpecialistConfig(
-            performance_mode=cfg.performance_mode,
-            restore_general_enabled=cfg.restore_general_enabled,
-            face_backend=cfg.face_backend if cfg.face_enhancement_enabled else "off",
-            face_fidelity=float(cfg.face_fidelity),
-            reference_face_path=cfg.reference_face_path,
-            # Video LTX windows need many consecutive frames; a single still never qualifies.
-            unified_ltx_subject=False,
-        )
-    )
+    return MultiSpecialistOrchestrator(_multi_specialist_config(cfg))
 
 
 def _remove_quietly(path: Path) -> None:

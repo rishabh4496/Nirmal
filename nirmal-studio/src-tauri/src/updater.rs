@@ -1008,7 +1008,7 @@ fn extract_portable_zip(payload: &Path, destination: &Path) -> Result<(), Update
     Ok(())
 }
 
-fn reject_windows_reparse_entries(payload: &Path) -> Result<(), UpdateError> {
+pub(crate) fn reject_windows_reparse_entries(payload: &Path) -> Result<(), UpdateError> {
     let mut file = File::open(payload)?;
     let file_len = file.metadata()?.len();
     let tail_len = file_len.min(65_557) as usize;
@@ -1044,8 +1044,25 @@ fn reject_windows_reparse_entries(payload: &Path) -> Result<(), UpdateError> {
             "ZIP64 central directories are not supported.",
         ));
     }
-    file.seek(SeekFrom::Start(central_offset as u64))?;
+    let central_start = central_offset as u64;
+    let central_end = central_start
+        .checked_add(central_size as u64)
+        .ok_or_else(|| UpdateError::new("invalid_zip", "The ZIP central directory overflows."))?;
+    if central_start > file_len || central_end > file_len {
+        return Err(UpdateError::new(
+            "invalid_zip",
+            "The ZIP central directory exceeds archive bounds.",
+        ));
+    }
+    file.seek(SeekFrom::Start(central_start))?;
+    let mut cursor = central_start;
     for _ in 0..entries {
+        if cursor.saturating_add(46) > central_end {
+            return Err(UpdateError::new(
+                "invalid_zip",
+                "The ZIP central directory entry exceeds declared bounds.",
+            ));
+        }
         let mut header = [0u8; 46];
         file.read_exact(&mut header)?;
         if &header[..4] != b"PK\x01\x02" {
@@ -1062,12 +1079,24 @@ fn reject_windows_reparse_entries(payload: &Path) -> Result<(), UpdateError> {
                 "Windows reparse-point ZIP entries are forbidden.",
             ));
         }
-        let name_len = u16::from_le_bytes([header[28], header[29]]) as i64;
-        let extra_len = u16::from_le_bytes([header[30], header[31]]) as i64;
-        let comment_len = u16::from_le_bytes([header[32], header[33]]) as i64;
-        file.seek(SeekFrom::Current(name_len + extra_len + comment_len))?;
+        let name_len = u16::from_le_bytes([header[28], header[29]]) as u64;
+        let extra_len = u16::from_le_bytes([header[30], header[31]]) as u64;
+        let comment_len = u16::from_le_bytes([header[32], header[33]]) as u64;
+        let entry_end = cursor
+            .checked_add(46)
+            .and_then(|pos| pos.checked_add(name_len))
+            .and_then(|pos| pos.checked_add(extra_len))
+            .and_then(|pos| pos.checked_add(comment_len))
+            .ok_or_else(|| UpdateError::new("invalid_zip", "The ZIP entry header overflows."))?;
+        if entry_end > central_end {
+            return Err(UpdateError::new(
+                "invalid_zip",
+                "The ZIP entry exceeds central directory bounds.",
+            ));
+        }
+        file.seek(SeekFrom::Start(entry_end))?;
+        cursor = entry_end;
     }
-    let _ = central_size;
     Ok(())
 }
 

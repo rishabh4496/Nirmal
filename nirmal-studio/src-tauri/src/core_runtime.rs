@@ -1039,7 +1039,28 @@ fn start_session(
         command.env("PYTHONPATH", python_path);
     }
     if !runtime.weights_roots.is_empty() {
-        command.env("NIRMAL_WEIGHTS_ROOTS", runtime.weights_roots.join(";"));
+        let joined_roots = env::join_paths(runtime.weights_roots.iter().map(PathBuf::from))
+            .unwrap_or_else(|_| OsString::from(runtime.weights_roots.join(";")));
+        command.env("NIRMAL_WEIGHTS_ROOTS", &joined_roots);
+    }
+    if !runtime.packaged {
+        for var in ["NIRMAL_UPSCALE_MODEL_ROOT", "NIRMAL_RESTORATION_MODEL_ROOT"] {
+            if let Some(value) = env::var_os(var) {
+                if !value.is_empty() {
+                    let entries: Vec<PathBuf> = env::split_paths(&value).collect();
+                    if let Ok(joined) = env::join_paths(entries) {
+                        command.env(var, joined);
+                    }
+                }
+            }
+        }
+        for var in ["NIRMAL_SUBTITLE_MODEL_ROOT", "NIRMAL_MODELS_ROOT"] {
+            if let Some(value) = env::var_os(var) {
+                if !value.is_empty() {
+                    command.env(var, value);
+                }
+            }
+        }
     }
     if let Some(ltx_worker_python) = &runtime.ltx_worker_python {
         command.env("NIRMAL_LTX_WORKER_PYTHON", ltx_worker_python);
@@ -2622,9 +2643,9 @@ fn is_supported_python_version(output: &str) -> bool {
 
 fn allowed_origins() -> &'static str {
     if cfg!(debug_assertions) {
-        "http://localhost:1420,http://tauri.localhost"
+        "http://localhost:1420,http://127.0.0.1:1420,http://localhost:4173,http://127.0.0.1:4173,https://tauri.localhost,http://tauri.localhost"
     } else {
-        "http://tauri.localhost"
+        "https://tauri.localhost,http://tauri.localhost"
     }
 }
 
