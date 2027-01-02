@@ -35,11 +35,11 @@ function createMemoryStorage(initial: Record<string, string> = {}) {
 }
 
 describe('Updater client, banner, preferences UI, and readiness wiring', () => {
-  it('returns appVersion 1.7.1 from shell.ts outside Tauri', async () => {
+  it('returns appVersion 2.0.0 from shell.ts outside Tauri', async () => {
     await withStudioServer(async (server) => {
       const shellMod = await server.ssrLoadModule('/src/lib/shell.ts')
       const status = await shellMod.loadShellStatus()
-      assert.equal(status.appVersion, '1.7.1')
+      assert.equal(status.appVersion, '2.0.0')
       assert.equal(status.appName, 'Nirmal Studio')
       assert.equal(status.coreProcessConnected, false)
     })
@@ -51,12 +51,12 @@ describe('Updater client, banner, preferences UI, and readiness wiring', () => {
 
       const check = await mod.checkForUpdates({ manual: true })
       assert.equal(check.status, 'unsupported')
-      assert.equal(check.current_version, '1.7.1')
+      assert.equal(check.current_version, '2.0.0')
       assert.equal(check.target_version, null)
       assert.equal(check.should_notify, false)
 
       const state = await mod.getUpdateState()
-      assert.equal(state.current_version, '1.7.1')
+      assert.equal(state.current_version, '2.0.0')
       assert.equal(state.supported, false)
       assert.equal(state.auto_check_enabled, true)
 

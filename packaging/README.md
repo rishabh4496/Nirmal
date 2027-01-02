@@ -1,6 +1,6 @@
 # Windows Runtime Bootstrap & Packaging
 
-Updated: 2027-01-02 (v1.7.1 Wave 4 bootstrapper & installer polish)
+Updated: 2027-01-02 (v2.0.0 Optical Prism bootstrapper & installer release)
 
 ## Packaging policy
 
