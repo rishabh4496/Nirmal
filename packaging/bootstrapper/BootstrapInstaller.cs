@@ -213,7 +213,11 @@ namespace Nirmal.Bootstrapper
                     if (a.Model != null) Files.Adopt(source, dest, a, token);
                     else
                     {
-                        state.Assets[a.Id] = Extract(a, source, dest, token);
+                        InstalledAsset previous;
+                        state.Assets.TryGetValue(a.Id, out previous);
+                        InstalledAsset extracted = Extract(a, source, dest, token);
+                        PruneSupersededFiles(previous, extracted, dest);
+                        state.Assets[a.Id] = extracted;
                         Files.Text(ledger, Json.Write(state));
                     }
                 }
@@ -244,16 +248,70 @@ namespace Nirmal.Bootstrapper
             return true;
         }
 
+        internal static int PruneSupersededFiles(InstalledAsset previous, InstalledAsset current, string root)
+        {
+            if (previous == null || previous.Files == null || previous.Files.Length == 0 || String.IsNullOrWhiteSpace(root))
+                return 0;
+            string fullRoot = Path.GetFullPath(root);
+            string rootPrefix = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+            var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (current != null && current.Files != null)
+            {
+                foreach (var file in current.Files)
+                {
+                    if (file != null && !String.IsNullOrWhiteSpace(file.Path))
+                        keep.Add(Path.GetFullPath(file.Path));
+                }
+            }
+            int removed = 0;
+            foreach (var old in previous.Files)
+            {
+                if (old == null || String.IsNullOrWhiteSpace(old.Path)) continue;
+                string fullOld;
+                try { fullOld = Path.GetFullPath(old.Path); }
+                catch { continue; }
+                if (!fullOld.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                if (keep.Contains(fullOld)) continue;
+                try
+                {
+                    if (!File.Exists(fullOld)) continue;
+                    if ((File.GetAttributes(fullOld) & FileAttributes.ReparsePoint) != 0) continue;
+                    File.Delete(fullOld);
+                    removed++;
+                    string dir = Path.GetDirectoryName(fullOld);
+                    while (!String.IsNullOrEmpty(dir)
+                        && dir.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)
+                        && !String.Equals(dir.TrimEnd('\\'), fullRoot.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+                        {
+                            Directory.Delete(dir);
+                            dir = Path.GetDirectoryName(dir);
+                        }
+                        else break;
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return removed;
+        }
+
         internal static InstalledAsset Extract(Asset asset, string source, string dest, CancellationToken token)
         {
+            const int WindowsFileAttributeReparsePoint = 0x0400;
             var files = new List<InstalledFile>();
             using (var archive = ZipFile.OpenRead(source))
             {
                 foreach (var entry in archive.Entries)
                 {
                     token.ThrowIfCancellationRequested();
+                    if (((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
+                        throw new InvalidDataException("Symlink in archive.");
+                    if ((entry.ExternalAttributes & WindowsFileAttributeReparsePoint) != 0)
+                        throw new InvalidDataException("Reparse point in archive.");
                     if (entry.Name.Length == 0) continue;
-                    if (((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000) throw new InvalidDataException("Symlink in archive.");
                     string path = PathPolicy.ResolveUnder(dest, entry.FullName);
                     using (var input = entry.Open())
                         Files.Atomic(path, output => input.CopyToAsync(output, 131072, token).GetAwaiter().GetResult(), null, token);

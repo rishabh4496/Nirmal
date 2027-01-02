@@ -9,8 +9,11 @@ schema_version 1 manifest matching UpdateManifest in nirmal-studio/src-tauri/src
 min_supported_version, and assets { nsis_exe?, portable_zip? } are emitted.
 
 At least one complete asset pair is required: -NsisPath with -NsisUrl, and/or -PortableZipPath with
--PortableZipUrl. Asset URLs must be HTTPS, or plain HTTP to 127.0.0.1 or localhost with an explicit
-port for local testing. Whitespace, backslashes, and embedded credentials are rejected.
+-PortableZipUrl. By default -NsisPath must be the compiled NirmalBootstrapper.exe wrapper (which
+supports --in-place-update, --wait-pid, and --relaunch and embeds app-setup.exe); pass -AllowRawInno
+only when intentionally manifesting a raw Inno Setup executable or mock test fixture. Asset URLs
+must be HTTPS, or plain HTTP to 127.0.0.1 or localhost with an explicit port for local testing.
+Whitespace, backslashes, and embedded credentials are rejected.
 
 The manifest is written outside the folder that holds the release assets, so it never lands in a
 folder that validate_windows_assets.ps1 has already approved. Nothing is uploaded, signed, or downloaded.
@@ -35,7 +38,8 @@ param(
     [string]$PublishedAt = '',
     [string]$BootstrapperMetadataPath = '',
     [string]$RuntimeAssetsManifestPath = '',
-    [string]$ModelAssetsManifestPath = ''
+    [string]$ModelAssetsManifestPath = '',
+    [switch]$AllowRawInno
 )
 
 Set-StrictMode -Version 2.0
@@ -43,7 +47,7 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
 $tauriConfPath = Join-Path $root 'nirmal-studio\src-tauri\tauri.conf.json'
-$strictSemverPattern = '\A(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\z'
+$strictSemverPattern = '\A(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\z'
 $maxAssetBytes = 2147483648
 $invariant = [System.Globalization.CultureInfo]::InvariantCulture
 
@@ -255,10 +259,126 @@ function Assert-OutsideAssetDirectories {
     }
 }
 
-function Assert-StrictSemver {
-    param([string]$Value, [string]$Label)
+function Parse-SemVer {
+    param([Parameter(Mandatory = $true)][string]$Value, [Parameter(Mandatory = $true)][string]$Label)
     if ($Value -cnotmatch $strictSemverPattern) {
-        throw "$Label must be a strict x.y.z semantic version (no prerelease or build suffix): '$Value'"
+        throw "$Label must be a valid SemVer 2.0.0 version (x.y.z with optional -prerelease and +build): '$Value'"
+    }
+    $withoutBuild = ($Value -split '\+', 2)[0]
+    $parts = $withoutBuild -split '-', 2
+    $nums = $parts[0] -split '\.'
+    $preIds = @()
+    if ($parts.Length -eq 2 -and -not [string]::IsNullOrEmpty($parts[1])) {
+        foreach ($id in ($parts[1] -split '\.')) {
+            if ($id -cmatch '\A[0-9]+\z') {
+                if ($id.Length -gt 1 -and $id.StartsWith('0')) {
+                    throw "$Label has an invalid numeric prerelease identifier: '$Value'"
+                }
+                $numVal = [uint64]0
+                if (-not [uint64]::TryParse($id, [System.Globalization.NumberStyles]::None, $invariant, [ref]$numVal)) {
+                    throw "$Label has an out-of-range numeric prerelease identifier: '$Value'"
+                }
+                $preIds += [pscustomobject]@{ IsNumeric = $true; Numeric = $numVal; Text = $id }
+            } else {
+                $preIds += [pscustomobject]@{ IsNumeric = $false; Numeric = [uint64]0; Text = $id }
+            }
+        }
+    }
+    return [pscustomobject]@{
+        Major = [int64]$nums[0]
+        Minor = [int64]$nums[1]
+        Patch = [int64]$nums[2]
+        PreRelease = @($preIds)
+    }
+}
+
+function Compare-SemVer {
+    param([Parameter(Mandatory = $true)]$Left, [Parameter(Mandatory = $true)]$Right)
+    if ($Left.Major -ne $Right.Major) { return $(if ($Left.Major -lt $Right.Major) { -1 } else { 1 }) }
+    if ($Left.Minor -ne $Right.Minor) { return $(if ($Left.Minor -lt $Right.Minor) { -1 } else { 1 }) }
+    if ($Left.Patch -ne $Right.Patch) { return $(if ($Left.Patch -lt $Right.Patch) { -1 } else { 1 }) }
+    $leftEmpty = ($Left.PreRelease.Count -eq 0)
+    $rightEmpty = ($Right.PreRelease.Count -eq 0)
+    if ($leftEmpty -and $rightEmpty) { return 0 }
+    if ($leftEmpty) { return 1 }
+    if ($rightEmpty) { return -1 }
+    $minCount = [Math]::Min($Left.PreRelease.Count, $Right.PreRelease.Count)
+    for ($i = 0; $i -lt $minCount; $i++) {
+        $a = $Left.PreRelease[$i]
+        $b = $Right.PreRelease[$i]
+        if ($a.IsNumeric -and $b.IsNumeric) {
+            if ($a.Numeric -ne $b.Numeric) { return $(if ($a.Numeric -lt $b.Numeric) { -1 } else { 1 }) }
+        } elseif ($a.IsNumeric -and -not $b.IsNumeric) {
+            return -1
+        } elseif (-not $a.IsNumeric -and $b.IsNumeric) {
+            return 1
+        } else {
+            $cmp = [string]::CompareOrdinal($a.Text, $b.Text)
+            if ($cmp -ne 0) { return $(if ($cmp -lt 0) { -1 } else { 1 }) }
+        }
+    }
+    if ($Left.PreRelease.Count -eq $Right.PreRelease.Count) { return 0 }
+    return $(if ($Left.PreRelease.Count -lt $Right.PreRelease.Count) { -1 } else { 1 })
+}
+
+function Assert-BootstrapperWrapper {
+    param([Parameter(Mandatory = $true)][string]$FilePath)
+    $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        if ($fs.Length -lt 1024) {
+            throw "NSIS installer is too small to be a valid NirmalBootstrapper wrapper: $FilePath"
+        }
+        $header = New-Object byte[] 64
+        if ($fs.Read($header, 0, 64) -ne 64 -or $header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
+            throw "NSIS installer is not a valid Windows PE executable: $FilePath"
+        }
+        $peOffset = [BitConverter]::ToInt32($header, 0x3C)
+        if ($peOffset -lt 64 -or ($peOffset + 8) -gt $fs.Length) {
+            throw "NSIS installer has an invalid PE header offset: $FilePath"
+        }
+        [void]$fs.Seek($peOffset, [System.IO.SeekOrigin]::Begin)
+        $peSig = New-Object byte[] 8
+        if ($fs.Read($peSig, 0, 8) -ne 8 -or $peSig[0] -ne 0x50 -or $peSig[1] -ne 0x45 -or $peSig[2] -ne 0 -or $peSig[3] -ne 0) {
+            throw "NSIS installer is missing a valid PE signature: $FilePath"
+        }
+        $numSections = [BitConverter]::ToUInt16($peSig, 6)
+        if ($numSections -eq 0) {
+            throw "NSIS installer PE executable has no sections: $FilePath"
+        }
+
+        # Stream-scan for bootstrapper metadata/resource markers without loading large installers into RAM.
+        $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+        $foundPayload = $false
+        $foundNs = $false
+        $chunkSize = 4 * 1024 * 1024
+        $overlap = 64
+        $buffer = New-Object byte[] ($chunkSize + $overlap)
+        $carry = 0
+        [void]$fs.Seek(0, [System.IO.SeekOrigin]::Begin)
+        while ($true) {
+            $read = $fs.Read($buffer, $carry, $chunkSize)
+            if ($read -le 0) { break }
+            $total = $carry + $read
+            $chunkText = $latin1.GetString($buffer, 0, $total)
+            if (-not $foundPayload) {
+                $foundPayload = $chunkText.IndexOf('app-setup.exe', [System.StringComparison]::Ordinal) -ge 0
+            }
+            if (-not $foundNs) {
+                $foundNs = $chunkText.IndexOf('Nirmal.Bootstrapper', [System.StringComparison]::Ordinal) -ge 0
+            }
+            if ($foundPayload -and $foundNs) { break }
+            if ($total -gt $overlap) {
+                [Array]::Copy($buffer, $total - $overlap, $buffer, 0, $overlap)
+                $carry = $overlap
+            } else {
+                $carry = $total
+            }
+        }
+        if (-not ($foundPayload -and $foundNs)) {
+            throw "Refusing raw Inno Setup executable for -NsisPath (missing NirmalBootstrapper wrapper markers 'Nirmal.Bootstrapper' and 'app-setup.exe'). Wrap it with packaging/bootstrapper/build.ps1 or pass -AllowRawInno explicitly."
+        }
+    } finally {
+        $fs.Dispose()
     }
 }
 
@@ -399,9 +519,9 @@ try {
         }
         $Version = [string]$tauriConf.version
     }
-    Assert-StrictSemver -Value $Version -Label 'Version'
-    Assert-StrictSemver -Value $MinSupportedVersion -Label 'MinSupportedVersion'
-    if (([version]$MinSupportedVersion) -gt ([version]$Version)) {
+    $parsedVersion = Parse-SemVer -Value $Version -Label 'Version'
+    $parsedMinSupported = Parse-SemVer -Value $MinSupportedVersion -Label 'MinSupportedVersion'
+    if ((Compare-SemVer -Left $parsedMinSupported -Right $parsedVersion) -gt 0) {
         throw "MinSupportedVersion ($MinSupportedVersion) must not exceed Version ($Version)."
     }
 
@@ -422,8 +542,17 @@ try {
     $assets = [ordered]@{}
     $assetFullPaths = @()
     if ($nsisPair) {
+        $nsisResolved = Resolve-InputPath -Path $NsisPath
+        if (-not $AllowRawInno) {
+            Assert-NoReparseInLineage -TargetPath $NsisPath -Label 'NSIS installer file'
+            Assert-NoReparseInLineage -TargetPath $nsisResolved -Label 'NSIS installer file'
+            if (-not (Test-Path -LiteralPath $nsisResolved -PathType Leaf)) {
+                throw "NSIS installer file not found: $nsisResolved"
+            }
+            Assert-BootstrapperWrapper -FilePath $nsisResolved
+        }
         $assets['nsis_exe'] = New-AssetRecord -Path $NsisPath -Url $NsisUrl -ExpectedExtension '.exe' -Label 'NSIS installer'
-        $assetFullPaths += (Resolve-InputPath -Path $NsisPath)
+        $assetFullPaths += $nsisResolved
     }
     if ($zipPair) {
         $assets['portable_zip'] = New-AssetRecord -Path $PortableZipPath -Url $PortableZipUrl -ExpectedExtension '.zip' -Label 'Portable ZIP'

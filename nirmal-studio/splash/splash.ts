@@ -10,6 +10,18 @@ interface StartupMilestone {
   updatedAtMs: number
 }
 
+interface BootstrapProgressEvent {
+  component: string
+  stage: string
+  percent: number | null
+  message: string
+  done: boolean
+  error: string | null
+}
+
+const FALLBACK_IDLE_MS = 25_000
+const MAX_BOOTSTRAP_WAIT_MS = 10 * 60 * 1000
+
 const milestoneElement = document.querySelector<HTMLElement>('#milestone')
 const metaElement = document.querySelector<HTMLElement>('#status-meta')
 const labels: Record<string, string> = {
@@ -20,8 +32,10 @@ const labels: Record<string, string> = {
   degraded_ready: 'Studio ready · processing setup needed',
 }
 
+const splashStartedAt = Date.now()
 let transitionStarted = false
 let unlistenMilestones: (() => void) | undefined
+let unlistenBootstrap: (() => void) | undefined
 let milestoneTimer: number | undefined
 let fallbackTimer: number | undefined
 
@@ -36,6 +50,23 @@ function clearTimers() {
   }
 }
 
+function scheduleFallbackTimer() {
+  if (transitionStarted) return
+  if (fallbackTimer !== undefined) {
+    window.clearTimeout(fallbackTimer)
+    fallbackTimer = undefined
+  }
+  const remainingCap = Math.max(0, MAX_BOOTSTRAP_WAIT_MS - (Date.now() - splashStartedAt))
+  if (remainingCap === 0) {
+    void completeTransition()
+    return
+  }
+  fallbackTimer = window.setTimeout(() => {
+    fallbackTimer = undefined
+    void completeTransition()
+  }, Math.min(FALLBACK_IDLE_MS, remainingCap))
+}
+
 function showMilestone(value: StartupMilestone) {
   if (milestoneElement) milestoneElement.textContent = value.message || labels[value.phase] || 'Starting Nirmal Studio'
   if (metaElement) {
@@ -44,12 +75,29 @@ function showMilestone(value: StartupMilestone) {
       ? value.processingWorkersReady === false ? 'SERVICE READY · WORKERS PENDING' : gpu
       : gpu
   }
-  if ((value.phase === 'ready' || value.phase === 'degraded_ready') && !transitionStarted && milestoneTimer === undefined) {
-    milestoneTimer = window.setTimeout(() => {
-      milestoneTimer = undefined
-      void completeTransition()
-    }, 260)
+  if (value.phase === 'ready' || value.phase === 'degraded_ready') {
+    if (!transitionStarted && milestoneTimer === undefined) {
+      milestoneTimer = window.setTimeout(() => {
+        milestoneTimer = undefined
+        void completeTransition()
+      }, 260)
+    }
+    return
   }
+  scheduleFallbackTimer()
+}
+
+function showBootstrapProgress(value: BootstrapProgressEvent) {
+  if (transitionStarted) return
+  if (milestoneElement && value.message) {
+    milestoneElement.textContent = value.message
+  }
+  if (metaElement && !value.done) {
+    metaElement.textContent = value.percent !== null
+      ? `SETTING UP · ${Math.round(value.percent)}%`
+      : 'SETTING UP LOCAL RUNTIME'
+  }
+  scheduleFallbackTimer()
 }
 
 async function completeTransition() {
@@ -61,6 +109,10 @@ async function completeTransition() {
     if (unlistenMilestones) {
       unlistenMilestones()
       unlistenMilestones = undefined
+    }
+    if (unlistenBootstrap) {
+      unlistenBootstrap()
+      unlistenBootstrap = undefined
     }
   } catch {
     // The timeout still leaves the splash responsive if the native bridge is unavailable.
@@ -75,14 +127,22 @@ async function completeTransition() {
 
 async function connectStartupEvents() {
   try {
-    const dispose = await listen<StartupMilestone>('core-startup-milestone', (event) => {
+    const disposeMilestones = await listen<StartupMilestone>('core-startup-milestone', (event) => {
       showMilestone(event.payload)
     })
     if (transitionStarted) {
-      dispose()
+      disposeMilestones()
       return
     }
-    unlistenMilestones = dispose
+    unlistenMilestones = disposeMilestones
+    const disposeBootstrap = await listen<BootstrapProgressEvent>('bootstrap-progress', (event) => {
+      showBootstrapProgress(event.payload)
+    })
+    if (transitionStarted) {
+      disposeBootstrap()
+      return
+    }
+    unlistenBootstrap = disposeBootstrap
     const current = await invoke<StartupMilestone>('get_startup_milestone')
     showMilestone(current)
   } catch {
@@ -90,8 +150,5 @@ async function connectStartupEvents() {
   }
 }
 
-fallbackTimer = window.setTimeout(() => {
-  fallbackTimer = undefined
-  void completeTransition()
-}, 25_000)
+scheduleFallbackTimer()
 void connectStartupEvents()

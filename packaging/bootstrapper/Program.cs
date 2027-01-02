@@ -22,6 +22,7 @@ namespace Nirmal.Bootstrapper
     internal static class Program
     {
         private const string SetupMutexName = @"Local\NirmalOnlineSetup";
+        private const string StudioInstanceMutexName = @"Local\NirmalStudioInstance";
 
         internal static Stream Payload() { return typeof(Program).Assembly.GetManifestResourceStream("app-setup.exe"); }
         internal static string ReadEmbeddedText(string name)
@@ -53,8 +54,23 @@ namespace Nirmal.Bootstrapper
         }
 
         private const int WaitParentTimeoutMs = 20000;
+        private const int StudioInstanceMutexWaitTimeoutMs = 10000;
         private const int SetupMutexWaitTimeoutMs = 30000;
         private const int SetupInstallerTimeoutMs = 300000;
+
+        internal static string ResolveFailedVersionArg(string[] args)
+        {
+            string raw = Arg(args, "update-version");
+            if (String.IsNullOrWhiteSpace(raw)) return "unknown";
+            string trimmed = raw.Trim();
+            foreach (char ch in trimmed)
+            {
+                bool ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                    || ch == '.' || ch == '-' || ch == '+';
+                if (!ok) return "unknown";
+            }
+            return trimmed;
+        }
 
         internal static string ResolveInPlaceInstallDir(string[] args)
         {
@@ -97,18 +113,21 @@ namespace Nirmal.Bootstrapper
             catch { }
         }
 
-        internal static void TryRelaunchStudio(string installDir)
+        internal static void TryRelaunchStudio(string installDir, string arguments = null)
         {
             try
             {
                 string studioExe = Path.Combine(installDir, "nirmal-studio.exe");
                 if (File.Exists(studioExe) && new FileInfo(studioExe).Length > 0)
                 {
-                    Process.Start(new ProcessStartInfo(studioExe)
+                    var psi = new ProcessStartInfo(studioExe)
                     {
                         UseShellExecute = true,
                         WorkingDirectory = installDir
-                    });
+                    };
+                    if (!String.IsNullOrWhiteSpace(arguments))
+                        psi.Arguments = arguments;
+                    Process.Start(psi);
                 }
             }
             catch (Exception relaunchError)
@@ -154,14 +173,21 @@ namespace Nirmal.Bootstrapper
 
             bool relaunch = args.Any(a => String.Equals(a, "--relaunch", StringComparison.OrdinalIgnoreCase));
             using (var setupMutex = new Mutex(false, SetupMutexName))
+            using (var studioMutex = new Mutex(false, StudioInstanceMutexName))
             {
                 bool ownsMutex = false;
+                bool ownsStudioMutex = false;
                 try
                 {
                     try { ownsMutex = setupMutex.WaitOne(SetupMutexWaitTimeoutMs); }
                     catch (AbandonedMutexException) { ownsMutex = true; }
                     if (!ownsMutex)
                         throw new IOException("Another Nirmal Studio Setup is already running. Finish or close it before updating.");
+
+                    try { ownsStudioMutex = studioMutex.WaitOne(StudioInstanceMutexWaitTimeoutMs); }
+                    catch (AbandonedMutexException) { ownsStudioMutex = true; }
+                    if (!ownsStudioMutex)
+                        throw new IOException("Another Nirmal Studio instance is still running. Close it before updating.");
 
                     using (var input = Payload())
                     {
@@ -210,6 +236,11 @@ namespace Nirmal.Bootstrapper
                 }
                 finally
                 {
+                    if (ownsStudioMutex)
+                    {
+                        try { studioMutex.ReleaseMutex(); }
+                        catch (ApplicationException) { }
+                    }
                     if (ownsMutex)
                     {
                         try { setupMutex.ReleaseMutex(); }
@@ -257,7 +288,7 @@ namespace Nirmal.Bootstrapper
                     if (silent) Console.Error.WriteLine("FAILED: " + reason);
                     else MessageBox.Show(message, "Nirmal Studio Update", MessageBoxButton.OK, MessageBoxImage.Error);
                     if (canRelaunch)
-                        TryRelaunchStudio(installDir);
+                        TryRelaunchStudio(installDir, "--update-failed=" + ResolveFailedVersionArg(args));
                     return 1;
                 }
             }
