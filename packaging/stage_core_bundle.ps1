@@ -37,6 +37,118 @@ function Assert-NotReparsePoint {
     }
 }
 
+function Assert-NoReparseInLineage {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [string]$Label = 'path'
+    )
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
+        return
+    }
+    $rawTrimmed = $TargetPath.Trim()
+    $rawCandidate = if ([System.IO.Path]::IsPathRooted($rawTrimmed)) {
+        $rawTrimmed
+    } else {
+        Join-Path $root $rawTrimmed
+    }
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
+    if ($rawCandidate -match '(?:^|[\\/])\.\.(?:[\\/]|$)') {
+        $rawRoot = [System.IO.Path]::GetPathRoot($rawCandidate)
+        if (-not [string]::IsNullOrEmpty($rawRoot)) {
+            $rawRest = $rawCandidate.Substring($rawRoot.Length).TrimStart('\', '/')
+            $acc = $rawRoot
+            foreach ($seg in ($rawRest -split '[\\/]+')) {
+                if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.') {
+                    continue
+                }
+                if ($seg -eq '..') {
+                    $parent = [System.IO.Path]::GetDirectoryName($acc.TrimEnd('\', '/'))
+                    if (-not [string]::IsNullOrEmpty($parent)) {
+                        $acc = $parent
+                    }
+                    continue
+                }
+                $acc = Join-Path $acc $seg
+                [void]$candidates.Add($acc)
+            }
+        }
+    }
+    $full = [System.IO.Path]::GetFullPath($rawCandidate)
+    [void]$candidates.Add($full)
+
+    $checked = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($candidate in $candidates) {
+        $pathRoot = [System.IO.Path]::GetPathRoot($candidate)
+        if ([string]::IsNullOrEmpty($pathRoot)) {
+            throw "Refusing to use unrooted path for ${Label}: $TargetPath"
+        }
+        $curr = $pathRoot
+        $rest = $candidate.Substring($pathRoot.Length).TrimStart('\', '/')
+        $steps = New-Object 'System.Collections.Generic.List[string]'
+        [void]$steps.Add($curr)
+        if (-not [string]::IsNullOrEmpty($rest)) {
+            foreach ($part in ($rest -split '[\\/]+')) {
+                if ([string]::IsNullOrEmpty($part) -or $part -eq '.') {
+                    continue
+                }
+                $curr = Join-Path $curr $part
+                [void]$steps.Add($curr)
+            }
+        }
+        foreach ($step in $steps) {
+            if (-not $checked.Add($step)) {
+                continue
+            }
+            if (-not (Test-Path -LiteralPath $step)) {
+                break
+            }
+            $item = Get-Item -LiteralPath $step -Force -ErrorAction Stop
+            $attrs = [System.IO.File]::GetAttributes($step)
+            if ((($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or
+                (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw "Security violation: refusing to use reparse point/symlink/junction in ${Label} lineage: $step (target: $TargetPath)"
+            }
+        }
+    }
+}
+
+function Assert-NoReparseWithinRoot {
+    param(
+        [Parameter(Mandatory = $true)][string]$BaseDir,
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [string]$Label = 'source path'
+    )
+    $baseFull = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\', '/')
+    $baseCheckPath = if ($baseFull -match '\A[A-Za-z]:\z') { $baseFull + '\' } else { $baseFull }
+    $targetFull = [System.IO.Path]::GetFullPath($TargetPath)
+    $basePrefix = $baseFull + [System.IO.Path]::DirectorySeparatorChar
+    if (-not $targetFull.StartsWith($basePrefix, [System.StringComparison]::OrdinalIgnoreCase) -and
+        -not [string]::Equals($targetFull.TrimEnd('\', '/'), $baseFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Security violation: ${Label} resolves outside repository root: $TargetPath"
+    }
+    Assert-NotReparsePoint -Path $baseCheckPath -Label 'repository root'
+    if ([string]::Equals($targetFull.TrimEnd('\', '/'), $baseFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return
+    }
+    $relative = $targetFull.Substring($basePrefix.Length)
+    $curr = $baseFull
+    foreach ($part in ($relative -split '[\\/]+')) {
+        if ([string]::IsNullOrEmpty($part) -or $part -eq '.') {
+            continue
+        }
+        $curr = Join-Path $curr $part
+        if (-not (Test-Path -LiteralPath $curr)) {
+            break
+        }
+        $item = Get-Item -LiteralPath $curr -Force -ErrorAction Stop
+        $attrs = [System.IO.File]::GetAttributes($curr)
+        if ((($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or
+            (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Security violation: refusing to stage reparse point/symlink/junction in ${Label}: $curr (target: $TargetPath)"
+        }
+    }
+}
+
 function Get-CorePayloadHash {
     param([Parameter(Mandatory = $true)][string]$StageDirectory)
 
@@ -75,25 +187,28 @@ $secretNamePattern = '(?i)(?:^\.env(?:\..*)?$|^\.(?:npmrc|pypirc|netrc)$|(?:^|[.
 if (-not (Test-Path -LiteralPath $coreDir -PathType Container)) {
     throw "Missing nirmal-core directory: $coreDir"
 }
-Assert-NotReparsePoint -Path $coreDir -Label 'nirmal-core directory'
+Assert-NoReparseWithinRoot -BaseDir $root -TargetPath $coreDir -Label 'nirmal-core directory'
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $stageBase = Join-Path $PSScriptRoot 'out'
 } elseif ([System.IO.Path]::IsPathRooted($OutputDir)) {
+    Assert-NoReparseInLineage -TargetPath $OutputDir -Label 'OutputDir'
     $stageBase = [System.IO.Path]::GetFullPath($OutputDir)
 } else {
+    Assert-NoReparseInLineage -TargetPath $OutputDir -Label 'OutputDir'
     $stageBase = [System.IO.Path]::GetFullPath((Join-Path $root $OutputDir))
 }
 
-if (Test-Path -LiteralPath $stageBase) {
-    Assert-NotReparsePoint -Path $stageBase -Label 'staging output base'
-}
+Assert-NoReparseInLineage -TargetPath $stageBase -Label 'staging output base'
 
 $stageDir = Join-Path $stageBase 'nirmal-core-stage'
+Assert-NoReparseInLineage -TargetPath $stageDir -Label 'stage directory'
+
 $initFile = Join-Path $coreDir 'nirmal\__init__.py'
 if (-not (Test-Path -LiteralPath $initFile -PathType Leaf)) {
     throw "Missing nirmal package version file: $initFile"
 }
+Assert-NoReparseWithinRoot -BaseDir $root -TargetPath $initFile -Label 'nirmal package version file'
 $initText = [System.IO.File]::ReadAllText($initFile)
 $versionMatch = [regex]::Match($initText, '__version__\s*=\s*"([^"]+)"')
 if (-not $versionMatch.Success) {
@@ -102,8 +217,8 @@ if (-not $versionMatch.Success) {
 $coreVersion = $versionMatch.Groups[1].Value
 
 # Reset only the dedicated nirmal-core-stage subfolder (never delete arbitrary caller roots).
+Assert-NoReparseInLineage -TargetPath $stageDir -Label 'stage directory'
 if (Test-Path -LiteralPath $stageDir) {
-    Assert-NotReparsePoint -Path $stageDir -Label 'stage directory'
     Remove-Item -LiteralPath $stageDir -Recurse -Force
 }
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
@@ -119,6 +234,7 @@ foreach ($name in @('pyproject.toml', 'uv.lock', 'README.md')) {
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
         throw "Required core metadata file missing: $src"
     }
+    Assert-NoReparseWithinRoot -BaseDir $root -TargetPath $src -Label "core metadata file $name"
     Copy-Item -LiteralPath $src -Destination (Join-Path $coreTarget $name) -Force
 }
 
@@ -127,6 +243,7 @@ foreach ($name in @('LICENSE', 'NOTICE.md')) {
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
         throw "Required legal file missing: $src"
     }
+    Assert-NoReparseWithinRoot -BaseDir $root -TargetPath $src -Label "legal file $name"
     Copy-Item -LiteralPath $src -Destination (Join-Path $stageDir $name) -Force
 }
 
@@ -137,6 +254,7 @@ foreach ($name in @('setup_core.ps1', 'smoke_core_bootstrap.py')) {
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
         throw "Required bootstrap script missing: $src"
     }
+    Assert-NoReparseWithinRoot -BaseDir $root -TargetPath $src -Label "bootstrap script $name"
     Copy-Item -LiteralPath $src -Destination (Join-Path $scriptsTarget $name) -Force
 }
 
@@ -145,7 +263,7 @@ $packageSrc = Join-Path $coreDir 'nirmal'
 if (-not (Test-Path -LiteralPath $packageSrc -PathType Container)) {
     throw "Missing nirmal package directory: $packageSrc"
 }
-Assert-NotReparsePoint -Path $packageSrc -Label 'nirmal package directory'
+Assert-NoReparseWithinRoot -BaseDir $root -TargetPath $packageSrc -Label 'nirmal package directory'
 $packageDst = Join-Path $coreTarget 'nirmal'
 $packagePrefix = [System.IO.Path]::GetFullPath($packageSrc).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
 $allowedPackageExtensions = @('.py', '.json', '.sql', '.md', '.txt')
@@ -210,6 +328,7 @@ $modelsSrc = Join-Path $packageSrc 'models'
 if (-not (Test-Path -LiteralPath $modelsSrc -PathType Container)) {
     throw "Missing nirmal/models source package: $modelsSrc"
 }
+Assert-NoReparseWithinRoot -BaseDir $root -TargetPath $modelsSrc -Label 'nirmal/models directory'
 $modelsDst = Join-Path $packageDst 'models'
 $sourceModelModules = @(Get-ChildItem -LiteralPath $modelsSrc -File -Force | Where-Object { $_.Extension -eq '.py' } | ForEach-Object { $_.Name })
 foreach ($required in @('__init__.py', 'downloader.py', 'kukkiri_weights.py')) {
@@ -264,9 +383,11 @@ if ($CreateZip) {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zipDir = Join-Path $stageBase 'portable'
+    Assert-NoReparseInLineage -TargetPath $zipDir -Label 'portable ZIP output directory'
     New-Item -ItemType Directory -Path $zipDir -Force | Out-Null
-    Assert-NotReparsePoint -Path $zipDir -Label 'portable ZIP output directory'
+    Assert-NoReparseInLineage -TargetPath $zipDir -Label 'portable ZIP output directory'
     $zipPath = Join-Path $zipDir ("nirmal-core-portable-{0}.zip" -f $coreVersion)
+    Assert-NoReparseInLineage -TargetPath $zipPath -Label 'portable ZIP file'
     if (Test-Path -LiteralPath $zipPath) {
         Remove-Item -LiteralPath $zipPath -Force
     }
