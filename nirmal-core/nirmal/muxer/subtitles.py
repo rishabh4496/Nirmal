@@ -234,6 +234,11 @@ def mux_generated_english_subtitles(
         raise SubtitleMuxError(_incompatible_message(source_subtitle_codecs, container))
     generated_ordinal = source_subtitle_count
     expected_generated_codec = "mov_text" if container == "mp4" else "subrip"
+    preserved_source_streams = (
+        [stream for stream in source_streams if stream.get("codec_type") in {"video", "audio", "subtitle"}]
+        if container == "mp4"
+        else source_streams
+    )
 
     def build_command(ffmpeg_exe: str, partial: Path) -> list[str]:
         command = [
@@ -241,7 +246,7 @@ def mux_generated_english_subtitles(
             "-hide_banner", "-nostdin", "-xerror", "-n",
             "-i", str(source),
             "-i", str(subtitle),
-            "-map", "0",
+            *( ["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"] if container == "mp4" else ["-map", "0"] ),
             "-map", "1:s:0",
             "-map_metadata", "0",
             "-map_chapters", "0",
@@ -257,9 +262,9 @@ def mux_generated_english_subtitles(
         return command
 
     def verify(output_streams: list[dict[str, Any]]) -> None:
-        if len(output_streams) != len(source_streams) + 1:
+        if len(output_streams) != len(preserved_source_streams) + 1:
             raise SubtitleMuxError("muxed output stream count does not match source streams plus generated subtitle")
-        for source_stream, output_stream in zip(source_streams, output_streams):
+        for source_stream, output_stream in zip(preserved_source_streams, output_streams):
             if (source_stream.get("codec_type"), source_stream.get("codec_name")) != (
                 output_stream.get("codec_type"), output_stream.get("codec_name")
             ):

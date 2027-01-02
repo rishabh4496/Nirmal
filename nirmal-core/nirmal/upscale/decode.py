@@ -92,10 +92,20 @@ def iter_windows(
                     pts = frame.pts
                     frame_index = decoded_count
                     frame_time_base = frame.time_base
+                    raw_colorspace = getattr(frame, "colorspace", None)
+                    if raw_colorspace in (None, 0, 2):
+                        raw_colorspace = getattr(stream.codec_context, "colorspace", None)
+                    if raw_colorspace in (None, 0, 2):
+                        source_colorspace = Colorspace.ITU709
+                    else:
+                        try:
+                            source_colorspace = Colorspace(raw_colorspace)
+                        except (TypeError, ValueError):
+                            source_colorspace = Colorspace.ITU709
                     rgb_frame = frame.reformat(
                         format="rgb24",
-                        src_colorspace=Colorspace.ITU709,
-                        dst_colorspace=Colorspace.ITU709,
+                        src_colorspace=source_colorspace,
+                        dst_colorspace=source_colorspace,
                     )
                     pixels = np.asarray(rgb_frame.to_ndarray(), dtype=np.uint8)
                 if frame_index != decoded_count:

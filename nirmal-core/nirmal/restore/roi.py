@@ -269,8 +269,10 @@ def _pad_and_snap_1d(lo: int, hi: int, limit: int, pad_px: int, snap: int) -> tu
         elif slo - grow >= 0:
             slo -= grow
         else:
-            # Shrink symmetrically by ``rem`` only if we cannot grow inside frame bounds.
-            shi = max(slo + snap, shi - rem) if shi - rem >= slo + snap else limit
+            # The frame edge can make a snap-sized crop impossible. Preserve the
+            # original ROI bounds even when the final crop extent is unaligned.
+            slo = min(slo, lo)
+            shi = max(shi, hi)
     if slo < 0:
         slo = 0
     if shi > limit:
@@ -788,6 +790,7 @@ def composite_crop_into_frame_torch(
     feather_px: int = 16,
     mode: FeatherMode = "raised_cosine",
     sigma_px: float | None = None,
+    validate_mask: bool = False,
 ) -> Any:
     """Composite a PyTorch ROI crop ``[B, 3, H_c, W_c]`` or ``[3, H_c, W_c]`` with zero CPU copy.
 
@@ -866,10 +869,11 @@ def composite_crop_into_frame_torch(
                 f"alpha_mask spatial shape {tuple(mask_4d.shape[2:])} != crop {(crop_rect.height, crop_rect.width)}"
             )
         mask_4d = mask_4d.to(dtype=blend_dtype)
-        if not bool(torch.isfinite(mask_4d).all().item()):
-            raise RestoreContractError("alpha_mask contains non-finite values")
-        if float(mask_4d.min().item()) < 0.0 or float(mask_4d.max().item()) > 1.0:
-            raise RestoreContractError("alpha_mask values must lie within [0.0, 1.0]")
+        if validate_mask:
+            if not bool(torch.isfinite(mask_4d).all().item()):
+                raise RestoreContractError("alpha_mask contains non-finite values")
+            if float(mask_4d.min().item()) < 0.0 or float(mask_4d.max().item()) > 1.0:
+                raise RestoreContractError("alpha_mask values must lie within [0.0, 1.0]")
 
     out = orig_4d.clone()
     orig_patch = orig_4d[:, :, crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1]

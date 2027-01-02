@@ -276,6 +276,7 @@ class MosaicFaceRecoverer:
             landmarker = YuNetFaceRouter()
         self.landmarker = landmarker
         self.grid: MosaicGrid | None = None
+        self._grid_context: tuple[int, tuple[int, int]] | None = None
 
     def close(self) -> None:
         self.client.close()
@@ -296,24 +297,37 @@ class MosaicFaceRecoverer:
         ]
         if not planned:
             return out
-        if self.grid is None:
-            self.grid = estimate_grid([frames[p[0]] for p in planned], [p[1] for p in planned])
-            logger.info("mosaic grid: %s", self.grid)
-        if self.grid is None:
-            restored = self.client.restore_face_sequence([frames[p[0]] for p in planned], [p[1] for p in planned])
-            for plan, image in zip(planned, restored, strict=True):
-                out[plan[0]] = image
-            return out
-        blocks = _Blocks(self.torch, self.grid, frames[0].shape[:2], self.config.device)
-        track: list[tuple[int, PixelBox]] = []
-        previous: tuple[int, PixelBox, int] | None = None
-        for index, box, shot, number in planned:
-            if previous is not None and (number - previous[0] > 4 or shot != previous[2] or _iou(box, previous[1]) < 0.2):
-                self._restore_track(blocks, frames, track, out, cancel_check)
-                track = []
-            track.append((index, box))
-            previous = (number, box, shot)
-        self._restore_track(blocks, frames, track, out, cancel_check)
+        groups: dict[tuple[int, tuple[int, int]], list[tuple[int, PixelBox, int, int]]] = {}
+        for item in planned:
+            shape = tuple(int(dim) for dim in frames[item[0]].shape[:2])
+            groups.setdefault((item[2], shape), []).append(item)
+        for context, shot_plans in groups.items():
+            if self._grid_context != context:
+                self.grid = estimate_grid(
+                    [frames[item[0]] for item in shot_plans],
+                    [item[1] for item in shot_plans],
+                )
+                self._grid_context = context
+                logger.info("mosaic grid for shot=%s shape=%s: %s", context[0], context[1], self.grid)
+            if self.grid is None:
+                restored = self.client.restore_face_sequence(
+                    [frames[item[0]] for item in shot_plans],
+                    [item[1] for item in shot_plans],
+                )
+                for item, image in zip(shot_plans, restored, strict=True):
+                    out[item[0]] = image
+                continue
+
+            blocks = _Blocks(self.torch, self.grid, context[1], self.config.device)
+            track: list[tuple[int, PixelBox]] = []
+            previous: tuple[int, PixelBox, int] | None = None
+            for index, box, shot, number in shot_plans:
+                if previous is not None and (number - previous[0] > 4 or shot != previous[2] or _iou(box, previous[1]) < 0.2):
+                    self._restore_track(blocks, frames, track, out, cancel_check)
+                    track = []
+                track.append((index, box))
+                previous = (number, box, shot)
+            self._restore_track(blocks, frames, track, out, cancel_check)
         return out
 
     def _prepare(self, blocks: _Blocks, index: int, frame: np.ndarray, box: PixelBox) -> _Face:

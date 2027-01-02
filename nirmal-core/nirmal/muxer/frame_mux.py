@@ -956,7 +956,7 @@ def mux_video_with_replacements(
                     error_code="invalid_source_dimensions",
                     error_message=f"Source video has invalid dimensions ({width}x{height}).",
                 )
-            if config.pix_fmt == "yuv420p" and (width % 2 != 0 or height % 2 != 0):
+            if config.pix_fmt.casefold() in {"yuv420p", "yuv420p10le", "yuv422p", "nv12", "p010le", "yuvj420p"} and (width % 2 != 0 or height % 2 != 0):
                 return _result(
                     FrameMuxStatus.FAILED,
                     src_codec=src_video_codec,
@@ -1043,6 +1043,10 @@ def mux_video_with_replacements(
                 try:
                     for s in audio_streams:
                         out_s = oc.add_stream_from_template(s)
+                        try:
+                            out_s.time_base = s.time_base
+                        except (AttributeError, TypeError, ValueError):
+                            pass
                         if config.preserve_metadata:
                             s_meta = _filtered_metadata(s.metadata)
                             if s_meta:
@@ -1051,6 +1055,10 @@ def mux_video_with_replacements(
                         audio_copied += 1
                     for s in subtitle_streams:
                         out_s = oc.add_stream_from_template(s)
+                        try:
+                            out_s.time_base = s.time_base
+                        except (AttributeError, TypeError, ValueError):
+                            pass
                         if config.preserve_metadata:
                             s_meta = _filtered_metadata(s.metadata)
                             if s_meta:

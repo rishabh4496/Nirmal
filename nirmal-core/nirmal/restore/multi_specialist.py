@@ -1454,7 +1454,7 @@ class MultiSpecialistOrchestrator:
                         )[cy0:cy1, cx0:cx1]
                         for fi in win_indices
                     ]), dtype=np.float32)
-                    call_strength = self.config.ltx_strength if self.config.lora_strength is None else float(self.config.lora_strength)
+                    call_strength = self.config.ltx_strength
 
                     lead_stack = None
                     if win_idx > 0 and overlap_indices:

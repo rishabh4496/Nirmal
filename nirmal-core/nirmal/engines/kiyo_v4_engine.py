@@ -577,40 +577,99 @@ def _resize_nchw(torch: Any, tensor: Any, size: tuple[int, int]) -> Any:
 
 
 def _fit_to_canvas(np: Any, torch: Any, frames: Any) -> tuple[Any, tuple[int, int, int, int, int, int]]:
-    """Aspect-fit NHWC RGB frames to a padded 256px BasicVSR++ canvas."""
+    """Pad NHWC RGB frames to BasicVSR++ alignment without resampling source pixels."""
     _, src_h, src_w, _ = frames.shape
-    scale = min(256.0 / float(src_h), 256.0 / float(src_w))
-    fit_h = max(1, min(256, int(round(src_h * scale))))
-    fit_w = max(1, min(256, int(round(src_w * scale))))
-    source = torch.from_numpy(np.array(frames, copy=True, order="C")).permute(0, 3, 1, 2).to(dtype=torch.float32)
-    if (fit_h, fit_w) != (src_h, src_w):
-        mode = "area" if scale < 1.0 else "bilinear"
-        source = torch.nn.functional.interpolate(
-            source,
-            size=(fit_h, fit_w),
-            mode=mode,
-            **({"align_corners": False} if mode == "bilinear" else {}),
-        )
-    fitted = source.round().clamp(0.0, 255.0).to(dtype=torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-    canvas_h = canvas_w = 256
-    top = (canvas_h - fit_h) // 2
-    left = (canvas_w - fit_w) // 2
-    bottom = canvas_h - fit_h - top
-    right = canvas_w - fit_w - left
+    stride = 64
+    canvas_h = max(256, ((src_h + stride - 1) // stride) * stride)
+    canvas_w = max(256, ((src_w + stride - 1) // stride) * stride)
+    top = (canvas_h - src_h) // 2
+    left = (canvas_w - src_w) // 2
+    bottom = canvas_h - src_h - top
+    right = canvas_w - src_w - left
     canvas = np.pad(
-        np.ascontiguousarray(fitted),
+        np.ascontiguousarray(frames),
         ((0, 0), (top, bottom), (left, right), (0, 0)),
         mode="edge",
     )
-    return np.ascontiguousarray(canvas), (fit_h, fit_w, top, left, src_h, src_w)
+    return np.ascontiguousarray(canvas), (src_h, src_w, top, left, canvas_h, canvas_w)
 
 
 def _unfit_from_canvas(torch: Any, frames: Any, geometry: tuple[int, int, int, int, int, int]) -> Any:
-    fit_h, fit_w, top, left, src_h, src_w = geometry
-    frames = frames[..., top : top + fit_h, left : left + fit_w]
-    if (fit_h, fit_w) != (src_h, src_w):
-        frames = _resize_nchw(torch, frames, (src_h, src_w))
-    return frames.clamp(0.0, 1.0)
+    src_h, src_w, top, left, _canvas_h, _canvas_w = geometry
+    return frames[..., top : top + src_h, left : left + src_w].clamp(0.0, 1.0)
+
+
+def _tile_starts(length: int, tile_size: int, overlap: int) -> list[int]:
+    if length <= tile_size:
+        return [0]
+    step = max(1, tile_size - overlap)
+    starts = list(range(0, length - tile_size + 1, step))
+    final = length - tile_size
+    if starts[-1] != final:
+        starts.append(final)
+    return starts
+
+
+def _infer_tiled(torch: Any, model: Any, tensor: Any, tile_size: int) -> Any:
+    """Infer aligned overlapping spatial tiles and blend overlaps on device."""
+    height, width = int(tensor.shape[-2]), int(tensor.shape[-1])
+    overlap = min(64, tile_size // 4)
+    y_starts = _tile_starts(height, tile_size, overlap)
+    x_starts = _tile_starts(width, tile_size, overlap)
+    if len(y_starts) == len(x_starts) == 1:
+        raise ValueError("spatial dimensions are too small for a tiled OOM retry")
+    accum = torch.zeros_like(tensor)
+    weight_sum = torch.zeros((1, 1, 1, height, width), device=tensor.device, dtype=tensor.dtype)
+
+    def axis_weights(starts: list[int], index: int, extent: int) -> Any:
+        values = torch.ones(extent, device=tensor.device, dtype=tensor.dtype)
+        if index > 0:
+            previous_end = starts[index - 1] + tile_size
+            shared = max(0, min(extent, previous_end - starts[index]))
+            if shared:
+                values[:shared] = torch.linspace(0.0, 1.0, shared + 2, device=tensor.device, dtype=tensor.dtype)[1:-1]
+        if index + 1 < len(starts):
+            shared = max(0, min(extent, starts[index] + tile_size - starts[index + 1]))
+            if shared:
+                values[-shared:] = torch.linspace(1.0, 0.0, shared + 2, device=tensor.device, dtype=tensor.dtype)[1:-1]
+        return values
+
+    for yi, y0 in enumerate(y_starts):
+        y1 = min(height, y0 + tile_size)
+        wy = axis_weights(y_starts, yi, y1 - y0)
+        for xi, x0 in enumerate(x_starts):
+            x1 = min(width, x0 + tile_size)
+            wx = axis_weights(x_starts, xi, x1 - x0)
+            predicted = model(tensor[..., y0:y1, x0:x1])
+            weight = (wy[:, None] * wx[None, :]).view(1, 1, 1, y1 - y0, x1 - x0)
+            accum[..., y0:y1, x0:x1] += predicted * weight
+            weight_sum[..., y0:y1, x0:x1] += weight
+    return accum / weight_sum.clamp_min(1e-6)
+
+
+def _infer_with_cuda_oom_tiles(torch: Any, model: Any, tensor: Any) -> Any:
+    try:
+        return model(tensor)
+    except Exception as first_error:
+        oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", ())
+        is_oom = isinstance(first_error, oom_type) or "out of memory" in str(first_error).casefold()
+        if tensor.device.type != "cuda" or not is_oom:
+            raise
+        torch.cuda.empty_cache()
+        height, width = int(tensor.shape[-2]), int(tensor.shape[-1])
+        last_error: Exception = first_error
+        for tile_size in (512, 256):
+            if height <= tile_size and width <= tile_size:
+                continue
+            try:
+                return _infer_tiled(torch, model, tensor, tile_size)
+            except Exception as exc:
+                is_oom = isinstance(exc, oom_type) or "out of memory" in str(exc).casefold()
+                if not is_oom:
+                    raise
+                last_error = exc
+                torch.cuda.empty_cache()
+        raise last_error
 
 
 def _overlap_ramp(np: Any, count: int, *, entering: bool) -> Any:
@@ -806,8 +865,8 @@ class KiyoV4WorkerClient:
                 total_vram_bytes = int(torch.cuda.get_device_properties(device).total_memory)
             chunk_frames, overlap = _chunk_plan(
                 len(model_rgb),
-                256,
-                256,
+                int(model_rgb.shape[1]),
+                int(model_rgb.shape[2]),
                 str(device),
                 total_vram_bytes,
                 gpu_memory_cap_percent=gpu_memory_cap_percent,
@@ -835,7 +894,7 @@ class KiyoV4WorkerClient:
                 tensor = torch.from_numpy(clip).to(device=device, dtype=precision)
                 tensor = tensor.permute(0, 3, 1, 2).unsqueeze(0).div_(255.0).contiguous()
                 with torch.inference_mode():
-                    restored_tensor = model(tensor)
+                    restored_tensor = _infer_with_cuda_oom_tiles(torch, model, tensor)
                 expected_canvas = (int(model_rgb.shape[1]), int(model_rgb.shape[2]))
                 if tuple(restored_tensor.shape) != (1, 3, 3, *expected_canvas):
                     raise KiyoV4Error(f"BasicVSR++ returned unexpected shape {tuple(restored_tensor.shape)}")
@@ -868,7 +927,7 @@ class KiyoV4WorkerClient:
                     tensor = torch.from_numpy(chunk).to(device=device, dtype=precision)
                     tensor = tensor.permute(0, 3, 1, 2).unsqueeze(0).div_(255.0).contiguous()
                     with torch.inference_mode():
-                        restored_tensor = model(tensor)
+                        restored_tensor = _infer_with_cuda_oom_tiles(torch, model, tensor)
                     expected_canvas = (int(model_rgb.shape[1]), int(model_rgb.shape[2]))
                     if tuple(restored_tensor.shape) != (1, end - start, 3, *expected_canvas):
                         raise KiyoV4Error(f"BasicVSR++ returned unexpected shape {tuple(restored_tensor.shape)}")

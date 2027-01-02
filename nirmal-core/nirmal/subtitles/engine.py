@@ -188,6 +188,10 @@ _ALLOWED_CHECKPOINT_ENTRIES = _PINNED_CHECKPOINT_FILES | frozenset(
 )
 
 local_model_root = default_models_root() / "subtitles"
+
+
+def _default_subtitles_root() -> Path:
+    return default_models_root() / "subtitles"
 checkpoint = CHECKPOINT
 device = "auto"
 
@@ -447,7 +451,7 @@ def _faster_whisper_source_revision() -> str | None:
 
 
 def engine_status(
-    model_root: str | os.PathLike[str] = local_model_root,
+    model_root: str | os.PathLike[str] | None = None,
     checkpoint: str = checkpoint,
     device: str = device,
     *,
@@ -476,7 +480,7 @@ def engine_status(
         )
 
     try:
-        root = Path(model_root).expanduser().resolve(strict=False)
+        root = Path(model_root if model_root is not None else _default_subtitles_root()).expanduser().resolve(strict=False)
     except (OSError, TypeError, ValueError) as exc:
         return _unavailable(
             "invalid_model_root",
@@ -583,7 +587,7 @@ def engine_status(
 
 
 def list_subtitle_model_statuses(
-    model_root: str | os.PathLike[str] = local_model_root,
+    model_root: str | os.PathLike[str] | None = None,
     *,
     use_cache: bool = True,
 ) -> tuple[SubtitleEngineStatus, ...]:
@@ -711,12 +715,15 @@ def _load_windows_cublas() -> object | None:
     except importlib.metadata.PackageNotFoundError:
         # Custom runtimes can provide cuBLAS through the system CUDA toolkit.
         return None
-    return ctypes.WinDLL(str(package.locate_file("nvidia/cublas/bin/cublas64_12.dll")))
+    try:
+        return ctypes.WinDLL(str(package.locate_file("nvidia/cublas/bin/cublas64_12.dll")))
+    except (OSError, FileNotFoundError):
+        return None
 
 
 def generate_subtitles(
     source: str | os.PathLike[str],
-    model_root: str | os.PathLike[str] = local_model_root,
+    model_root: str | os.PathLike[str] | None = None,
     checkpoint: str = checkpoint,
     device: str = device,
     *,
@@ -798,7 +805,7 @@ def generate_subtitles(
             for segment in segments
         )
         srt = format_srt(cues)
-        if sidecar_path is not None:
+        if sidecar_path is not None and srt:
             _write_srt_sidecar(sidecar_path, srt)
         return SubtitleJobResult(
             status="generated",

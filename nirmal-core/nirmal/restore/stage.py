@@ -268,10 +268,13 @@ def _finalize_frame(
     frame_width: int,
     frame_height: int,
     feather_px: int,
+    *,
+    precomposited: bool = False,
 ) -> Any:
-    if len(parts) == 1:
-        part = parts[0]
-        alpha = build_feather_mask(
+    def alpha_for(part: _OverlapPart) -> Any:
+        if precomposited:
+            return np.ones((part.crop_rect.height, part.crop_rect.width, 1), dtype=np.float32)
+        return build_feather_mask(
             part.crop_rect,
             boxes,
             frame_width=frame_width,
@@ -279,6 +282,10 @@ def _finalize_frame(
             feather_px=feather_px,
             polygons=polys,
         )
+
+    if len(parts) == 1:
+        part = parts[0]
+        alpha = alpha_for(part)
         return composite_crop_into_frame(orig_frame, part.restored_crop, part.crop_rect, alpha)
 
     total_weight = sum(p.weight for p in parts)
@@ -294,14 +301,7 @@ def _finalize_frame(
     accum = np.zeros((union_rect.height, union_rect.width, 3), dtype=np.float32)
     any_nonzero = np.zeros((union_rect.height, union_rect.width), dtype=bool)
     for part in parts:
-        alpha = build_feather_mask(
-            part.crop_rect,
-            boxes,
-            frame_width=frame_width,
-            frame_height=frame_height,
-            feather_px=feather_px,
-            polygons=polys,
-        )
+        alpha = alpha_for(part)
         composited = composite_crop_into_frame(orig_frame, part.restored_crop, part.crop_rect, alpha)
         patch = composited[union_rect.y0 : union_rect.y1, union_rect.x0 : union_rect.x1, :]
         accum += (part.weight / total_weight) * patch.astype(np.float32)
@@ -1087,6 +1087,13 @@ def restore_span(
                         frame_width,
                         frame_height,
                         config.feather_px,
+                        precomposited=(
+                            active_rescue_mode is PriorDemosaicRescueMode.DIRECT_DIFFUSION_REFINE
+                            or (
+                                active_rescue_mode is PriorDemosaicRescueMode.MAX_PHOTOREALISM_TWO_STAGE
+                                and polisher_engine is not None
+                            )
+                        ),
                     )
                     if frame_sink is not None:
                         frame_sink(fi, composited)

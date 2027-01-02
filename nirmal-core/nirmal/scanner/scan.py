@@ -400,6 +400,8 @@ def scan_video(
                             if getattr(getattr(frame_img, "device", None), "type", None) == "cuda"
                             else frame_img
                         )
+                    if fi > max(needed_indices):
+                        break
                     if control_callback is not None and fi % control_interval_frames == 0:
                         control_callback()
                 resolved_brush_frames = decoded_map
@@ -498,6 +500,7 @@ def scan_video(
         "coarse_stride": coarse_stride,
         "threshold": threshold,
         "prior_demosaic_sensitivity": prior_demosaic_sensitivity,
+        "canonical_sensitivity": canonical_sensitivity,
         "selected_artifact_types": normalized_artifact_selection,
         "decode_backend": "pynv_cuda_rgb" if require_cuda_decode else "pyav_software_rgb",
         "cuda_device_index": cuda_device_index if require_cuda_decode else None,

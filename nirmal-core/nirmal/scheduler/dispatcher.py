@@ -273,6 +273,7 @@ class GpuDispatcher:
                 device.vram_free_bytes or 0,
                 cap_ratio=cap_ratio,
                 reserve_bytes=reserve_bytes,
+                device_name=device.name,
             )
             weight = max(0.5, budget.usable_bytes / (1024 * 1024 * 1024)) if budget.usable_bytes > 0 else 0.5
             norm = normalize_gpu_uuid(device.uuid)
@@ -536,6 +537,7 @@ class GpuDispatcher:
             reserve_bytes=self._reserve_bytes,
             min_free_ram_bytes=self._min_free_ram_bytes,
             max_ram_load_percent=self._max_ram_load_percent,
+            device_name=slot.device.name,
         )
 
     @contextmanager
