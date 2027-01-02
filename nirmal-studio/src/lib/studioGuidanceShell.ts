@@ -202,4 +202,12 @@ export const SHELL_GUIDANCE = {
     recommendation: 'Bright rooms and daytime review; switch to a dark theme for final colour checks.',
     speedVram: 'Animated 3D · moderate GPU use',
   },
+
+  // ---- Multi-stage pipeline ---------------------------------------------------------------
+  'deck.pipeline': {
+    title: 'Multi-stage pipeline',
+    whatItDoes: 'Runs De-Mosaic, Deblur, Upscale and Subtitles in one job. The focused stage sets the inspector tab; chips, the + buttons and Shift or Ctrl+click add other stages to the same run.',
+    clipEffect: 'Restoration runs first, with De-Mosaic and Deblur together when both are on, then the upscale, then subtitles. Each added stage adds time and output. Convert runs alone, because a chained restoration or upscale replaces it.',
+    recommendation: 'Pair De-Mosaic with Deblur to clear mosaic and blur in one pass. The last active stage cannot be switched off, so one stage always runs.',
+  },
 } satisfies Record<string, StudioGuidance>

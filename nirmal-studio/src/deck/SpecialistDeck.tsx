@@ -20,6 +20,7 @@ import { FaceIdentitySection } from './FaceIdentitySection.tsx'
 import { LoraSection } from './LoraSection.tsx'
 import { ModelCards } from './ModelCards.tsx'
 import { CoverageSection, PresetBar, RestorationTuningSection, SpliceSection, UpscaleTuningSection } from './RestorationPanels.tsx'
+import { StageChainBar } from './StageChainBar.tsx'
 import { useDeckRuntime } from './useDeckRuntime.tsx'
 
 const TITLES: Record<WorkflowMode, string> = {
@@ -68,7 +69,7 @@ export function SpecialistDeck({
     spliceMode: s.spliceMode, performanceMode: s.performanceMode, strictAutoRevert: s.strictAutoRevert,
     restoration: s.restoration, faceIdentity: s.faceIdentity, loraModules: s.loraModules,
     upscale: s.upscale, subtitle: s.subtitle, convert: s.convert, output: s.output,
-    chainUpscale: s.chainUpscale, chainSubtitles: s.chainSubtitles,
+    chainUpscale: s.chainUpscale, chainSubtitles: s.chainSubtitles, chainDeblur: s.chainDeblur,
     convertEnabled: s.convertEnabled, subtitlesEnabled: s.subtitlesEnabled,
   }), shallowEqual)
   const media = useStageStore((s) => s.activeMedia)
@@ -174,6 +175,7 @@ export function SpecialistDeck({
             <span>Reset</span>
           </button>
         </div>
+        <StageChainBar />
         {!converting && <PresetBar />}
         <div
           ref={tablistRef}
@@ -215,7 +217,7 @@ export function SpecialistDeck({
               {restoring && (
                 <>
                   <CoverageSection />
-                  {workflowMode === 'deblur' && (
+                  {(workflowMode === 'deblur' || config.chainDeblur) && (
                     <ModelCards slot="blur" statuses={statuses} licenseOk={licenseOk} onOpenModelHub={onOpenModelHub} />
                   )}
                   <ModelCards slot="restoration" statuses={statuses} licenseOk={licenseOk} onOpenModelHub={onOpenModelHub} />
