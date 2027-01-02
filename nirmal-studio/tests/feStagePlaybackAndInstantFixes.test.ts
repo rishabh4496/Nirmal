@@ -628,11 +628,35 @@ describe('Instant Frame request builder', () => {
     stageStore.setState({ activeMedia: videoItem() })
   })
 
-  it('returns nothing without media or for subtitle-only work', () => {
+  it('returns nothing without media, or for convert/subtitle work with both switched off', () => {
     stageStore.setState({ activeMedia: null })
     assert.equal(buildInstantFrameRequest('demosaic', [1]), null)
     stageStore.setState({ activeMedia: videoItem() })
+    queueStore.setState({ convertEnabled: false, subtitlesEnabled: false })
     assert.equal(buildInstantFrameRequest('convert_subtitles', [1]), null)
+  })
+
+  it('renders a convert preview when conversion is on, and a subtitle preview when only subtitles are', () => {
+    queueStore.setState({ convertEnabled: true, subtitlesEnabled: false })
+    const convert = buildInstantFrameRequest('convert_subtitles', [1])
+    assert.equal(convert?.render_mode, 'convert')
+    assert.deepEqual(convert?.convert_settings, queueStore.getState().convert)
+    assert.equal('subtitle_preview' in (convert ?? {}), false)
+
+    queueStore.setState({ convertEnabled: false, subtitlesEnabled: true })
+    const subtitle = buildInstantFrameRequest('convert_subtitles', [1])
+    assert.equal(subtitle?.render_mode, 'subtitle')
+    assert.deepEqual(subtitle?.subtitle_preview, {
+      enabled: true,
+      checkpoint: queueStore.getState().subtitle.checkpoint,
+      task: queueStore.getState().subtitle.task ?? 'transcribe',
+    })
+    assert.equal('convert_settings' in (subtitle ?? {}), false)
+  })
+
+  it('prefers the convert preview when both convert and subtitles are on', () => {
+    queueStore.setState({ convertEnabled: true, subtitlesEnabled: true })
+    assert.equal(buildInstantFrameRequest('convert_subtitles', [1])?.render_mode, 'convert')
   })
 
   it('sends blur_backend for deblur only, and maps an off setting to auto there', () => {

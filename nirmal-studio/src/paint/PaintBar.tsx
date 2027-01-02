@@ -7,10 +7,11 @@ import { ensureStageStyles } from '../stage/baseStyles'
 const MIN_RADIUS = 8
 const MAX_RADIUS = 120
 
-const PROPAGATE_OPTIONS: Array<[StageViewportState['propagateMode'], string]> = [
-  ['none', 'This frame only'],
-  ['bbox_track', 'Track box'],
-  ['optical_flow', 'Optical flow'],
+// Optical flow has no worker build, and deck preflight blocks it, so the bar must not offer it either.
+const PROPAGATE_OPTIONS: Array<[StageViewportState['propagateMode'], string, boolean]> = [
+  ['none', 'This frame only', false],
+  ['bbox_track', 'Track box', false],
+  ['optical_flow', 'Optical flow (unavailable)', true],
 ]
 
 export function PaintBar() {
@@ -53,7 +54,9 @@ export function PaintBar() {
             onChange={(event) =>
               stageStore.setState({ propagateMode: event.target.value as StageViewportState['propagateMode'] })}
           >
-            {PROPAGATE_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            {PROPAGATE_OPTIONS.map(([value, label, disabled]) => (
+              <option key={value} value={value} disabled={disabled}>{label}</option>
+            ))}
           </select>
         </>
       )}

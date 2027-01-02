@@ -51,12 +51,12 @@ describe('Updater client, banner, preferences UI, and readiness wiring', () => {
 
       const check = await mod.checkForUpdates({ manual: true })
       assert.equal(check.status, 'unsupported')
-      assert.equal(check.current_version, '1.6.0')
+      assert.equal(check.current_version, '1.7.1')
       assert.equal(check.target_version, null)
       assert.equal(check.should_notify, false)
 
       const state = await mod.getUpdateState()
-      assert.equal(state.current_version, '1.6.0')
+      assert.equal(state.current_version, '1.7.1')
       assert.equal(state.supported, false)
       assert.equal(state.auto_check_enabled, true)
 

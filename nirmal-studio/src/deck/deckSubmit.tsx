@@ -6,6 +6,7 @@ import { licenseAccepted, pushLicenseChoice } from '../lib/licenseAcceptance.ts'
 import {
   createUpscaleApiV2Client,
   restoreStillImageV2,
+  type StillImageRestoreRequestV2,
   type UpscaleSource,
 } from '../lib/upscaleApiV2.ts'
 import { queueActions, queueStore, type QueueStoreState } from '../stores/queueStore.ts'
@@ -39,6 +40,30 @@ export function queueSources(): UpscaleSource[] {
   const mediaBound = coverageMode === 'manual_brush' || (faceActive && faceIdentity.reference_frame_index != null)
   const videos = mediaBound ? [activeMedia] : mediaBin
   return videos.flatMap((item) => (item && item.mediaKind === 'video' ? [{ kind: 'file' as const, path: item.path }] : []))
+}
+
+/**
+ * The still-image route takes the same blur, upscale, face, and LoRA choices as a batch run, so it carries them too.
+ * Face reference and LoRA entries follow the batch builder: a reference binds only while face work is on,
+ * and disabled or pathless LoRA entries are dropped.
+ */
+export function stillImageSettings(queue: QueueStoreState): Partial<StillImageRestoreRequestV2> {
+  const { faceIdentity, restoration, upscale } = queue
+  const faceActive = faceIdentity.face_enhancement_enabled || faceIdentity.face_identity_lock_enabled
+  const deblur = queue.workflowMode === 'deblur'
+  const configuredBlur = restoration.blur_backend ?? 'auto'
+  return {
+    restoration_model_id: restoration.model_id,
+    // Blur rescue is the deblur workflow's job; other workflows send the backend off, as the batch builder does.
+    blur_rescue_enabled: deblur,
+    blur_backend: deblur ? (configuredBlur === 'off' ? 'auto' : configuredBlur) : 'off',
+    upscale_enabled: queue.chainUpscale || queue.workflowMode === 'upscale',
+    upscale_model_id: upscale.model_id,
+    scale_factor: upscale.scale.kind === 'factor' ? upscale.scale.value : undefined,
+    reference_face_path: faceActive ? faceIdentity.reference_face_path ?? null : null,
+    face_fidelity: faceIdentity.fidelity,
+    lora_modules: queue.loraModules.filter((module) => module.enabled && module.path).map((module) => ({ ...module })),
+  }
 }
 
 function record(view: BatchSummaryView): void {
@@ -85,6 +110,7 @@ export async function submitDeck(
       output_format: 'lossless',
       // The crop frame is the region to restore; the still route takes it as roi_box.
       roi_box: cropCornersToRoiBox(stageStore.getState().cropBox),
+      ...stillImageSettings(queue),
     })
     return result.ok ? { ok: true, message: 'Image restored.' } : { ok: false, message: result.error.message }
   }

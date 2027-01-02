@@ -35,12 +35,15 @@ export function InstantFrameHud({ onPin }: { onPin: (slot: CompareSlot) => void 
   const shown = phase === 'error' && ready ? (tier === 2 ? 'tier2_temporal' : 'tier1_fast') : phase
 
   return (
-    <div className="op-hud op-float op-glass" data-op-chrome aria-label="Instant Frame" role="status">
+    <div className="op-hud op-float op-glass" data-op-chrome aria-label="Instant Frame" role="group">
       {PHASES.map(([id, label]) => (
         <span key={id} className="op-step" data-status={shown === id ? 'active' : undefined}>{label}</span>
       ))}
-      {inferring && <span className="op-muted">Rendering…</span>}
-      {hint && !inferring && <span className="op-muted" role="note">{hint}</span>}
+      {/* Only the status and hint are announced; the frame counter and timings tick on every frame. */}
+      <span role="status" style={{ display: 'contents' }}>
+        {inferring && <span className="op-muted">Rendering…</span>}
+        {hint && !inferring && <span className="op-muted" role="note">{hint}</span>}
+      </span>
       {ready && meta.httpFallback && <span className="op-warn">HTTP fallback: coverage mode and brush mask not applied</span>}
       {meta.excluded && <span className="op-warn">Span excluded</span>}
       {ready && meta.gpuRung && <span className={cpu ? 'op-warn' : 'op-muted'}>{RUNG_LABELS[meta.gpuRung]}</span>}
