@@ -7,6 +7,8 @@ export const MAX_TERMINAL_LOGS = 2500
 export const MAX_BUFFERED_TAURI_EVENTS = 2000
 const DEDUPE_WINDOW_MS = 1500
 const POLL_INTERVAL_MS = 2500
+/** Live Tauri lines are coalesced into one state update per window so log bursts do not copy the whole list per line. */
+const TAURI_LIVE_FLUSH_MS = 50
 const INITIAL_SSE_BACKOFF_MS = 1000
 const MAX_SSE_BACKOFF_MS = 15_000
 
@@ -772,10 +774,35 @@ export function useLiveTerminalLogs(
   const lastBackendSeqRef = useRef<number>(0)
   const uiSeqRef = useRef<number>(0)
   const tracebackTrackerRef = useRef<StderrTracebackTracker>(new StderrTracebackTracker())
+  const pendingTauriRef = useRef<TerminalLogEntry[]>([])
+  const tauriFlushTimerRef = useRef<number | null>(null)
 
   const appendEntries = useCallback((incoming: TerminalLogEntry[]) => {
     if (incoming.length === 0) return
     setEntries((current) => mergeTerminalEntries(current, incoming, MAX_TERMINAL_LOGS))
+  }, [])
+
+  const flushPendingTauri = useCallback(() => {
+    tauriFlushTimerRef.current = null
+    const batch = pendingTauriRef.current
+    if (batch.length === 0) return
+    pendingTauriRef.current = []
+    appendEntries(batch)
+  }, [appendEntries])
+
+  const queueTauriEntries = useCallback((incoming: TerminalLogEntry[]) => {
+    if (incoming.length === 0) return
+    pendingTauriRef.current.push(...incoming)
+    if (tauriFlushTimerRef.current === null) {
+      tauriFlushTimerRef.current = window.setTimeout(flushPendingTauri, TAURI_LIVE_FLUSH_MS)
+    }
+  }, [flushPendingTauri])
+
+  // Unmount cancels the pending flush; the dropped lines belong to a component that no longer renders.
+  useEffect(() => () => {
+    if (tauriFlushTimerRef.current !== null) window.clearTimeout(tauriFlushTimerRef.current)
+    tauriFlushTimerRef.current = null
+    pendingTauriRef.current = []
   }, [])
 
   // Stream A: Tauri process stdout/stderr stream (works even when nirmal-core fails before FastAPI binds)
@@ -789,12 +816,10 @@ export function useLiveTerminalLogs(
     const bufferedEvents: CoreLogEntry[] = []
     let tailLoaded = false
 
-    const processTauriBatch = (rawList: CoreLogEntry[]) => {
-      const normalized = rawList.map((raw) =>
-        tracebackTrackerRef.current.ingest(raw, tokenRef.current),
-      )
-      appendEntries(normalized)
-    }
+    const normalizeTauri = (rawList: CoreLogEntry[]) => rawList.map((raw) =>
+      tracebackTrackerRef.current.ingest(raw, tokenRef.current),
+    )
+    const processTauriBatch = (rawList: CoreLogEntry[]) => appendEntries(normalizeTauri(rawList))
 
     const start = async () => {
       try {
@@ -804,7 +829,7 @@ export function useLiveTerminalLogs(
             bufferEarlyLogEvent(bufferedEvents, event.payload)
             return
           }
-          processTauriBatch([event.payload])
+          queueTauriEntries(normalizeTauri([event.payload]))
         })
         if (!active) {
           unlisten()
@@ -846,7 +871,7 @@ export function useLiveTerminalLogs(
         unlisten = null
       }
     }
-  }, [appendEntries])
+  }, [appendEntries, queueTauriEntries])
 
   // Stream B: Backend structured HTTP/SSE stream with polling fallback & exponential backoff
   useEffect(() => {
@@ -854,6 +879,12 @@ export function useLiveTerminalLogs(
       setBackendMode('none')
       return
     }
+
+    // Backend ids are `backend:${seq}` and a restarted Core resets seq to 0, so lines from the previous session
+    // must go before the new session's lines arrive; Tauri lines are kept as they are.
+    setEntries((cur) => (cur.some((entry) => entry.origin === 'backend')
+      ? cur.filter((entry) => entry.origin !== 'backend')
+      : cur))
 
     let cancelled = false
     let backoffMs = INITIAL_SSE_BACKOFF_MS
@@ -889,7 +920,7 @@ export function useLiveTerminalLogs(
         }
         setBackendMode((prev) => (prev === 'sse' ? 'sse' : 'polling'))
         const payload = await res.json().catch(() => null) as unknown
-        if (!isRecord(payload) || !Array.isArray(payload.entries)) return
+        if (cancelled || !isRecord(payload) || !Array.isArray(payload.entries)) return
         const parsed: TerminalLogEntry[] = []
         for (const raw of payload.entries) {
           const item = normalizeBackendLogEntry(raw, connection.token)
@@ -962,7 +993,7 @@ export function useLiveTerminalLogs(
 
         while (!cancelled) {
           const { done, value } = await reader.read()
-          if (done) break
+          if (done || cancelled) break
           if (!value) continue
           buffer += decoder.decode(value, { stream: true })
           const blocks = buffer.split(/\r?\n\r?\n/)
@@ -1052,13 +1083,20 @@ export function useLiveTerminalLogs(
 
   const clearAllLogs = useCallback(async () => {
     tracebackTrackerRef.current.reset()
-    setEntries([])
-    const [, backendNextSeq] = await Promise.all([
-      clearCoreLogs(),
-      clearBackendLogs(connection),
-    ])
-    if (backendNextSeq !== null && backendNextSeq > lastBackendSeqRef.current) {
-      lastBackendSeqRef.current = backendNextSeq - 1
+    let backendNextSeq: number | null = null
+    try {
+      // Clearing last: SSE/Tauri lines that arrive during the round trip are also pre-clear and must not survive.
+      const [, nextSeq] = await Promise.all([
+        clearCoreLogs(),
+        clearBackendLogs(connection),
+      ])
+      backendNextSeq = nextSeq
+    } finally {
+      pendingTauriRef.current = []
+      setEntries([])
+      if (backendNextSeq !== null && backendNextSeq > lastBackendSeqRef.current) {
+        lastBackendSeqRef.current = backendNextSeq - 1
+      }
     }
   }, [connection])
 

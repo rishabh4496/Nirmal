@@ -113,6 +113,30 @@ export function useScenePrefs<U = ScenePrefsState>(
   return useTransientSelector(scenePrefsStore, selector, isEqual)
 }
 
+// Mirrors PREFERENCES_STORAGE_KEY in components/StudioPreferencesPanel.tsx (not imported: that module pulls in React UI).
+const PREFERENCES_STORAGE_KEY = 'nirmal.studio-preferences.v1'
+
+function storedPreferenceLiteMode(): boolean {
+  try {
+    const raw = typeof window !== 'undefined' && window.localStorage ? window.localStorage.getItem(PREFERENCES_STORAGE_KEY) : null
+    return raw ? (JSON.parse(raw) as { liteMode?: unknown }).liteMode === true : false
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Single writer for Lite mode DOM state. `data-calm` follows the scene toggle; `data-nirmal-lite`
+ * (the selector used by upscale.css, MediaDropzone.css and tokens.css) is on when either the scene
+ * toggle or the saved Preferences Lite setting is on, so neither source clobbers the other.
+ */
+export function applyLiteModeAttributes(lite: boolean): void {
+  if (typeof document === 'undefined') return
+  const root = document.documentElement
+  root.toggleAttribute('data-calm', lite)
+  root.setAttribute('data-nirmal-lite', lite || storedPreferenceLiteMode() ? 'on' : 'off')
+}
+
 export const scenePrefsActions = {
   setEffect(effect: SceneEffectId, pinnedByUser = true): void {
     if (!isEffectId(effect)) return
@@ -135,9 +159,7 @@ export const scenePrefsActions = {
   },
   setLiteMode(liteMode: boolean): void {
     scenePrefsStore.setState({ liteMode })
-    if (typeof document !== 'undefined') {
-      document.documentElement.toggleAttribute('data-calm', liteMode)
-    }
+    applyLiteModeAttributes(liteMode)
     saveScenePrefs()
   },
   setPanels(patch: Partial<Pick<ScenePrefsState, 'rightDeckOpen' | 'timelineOpen'>>): void {
