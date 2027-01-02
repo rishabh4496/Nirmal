@@ -38,6 +38,8 @@ export function InstantFrameHud({ onPin }: { onPin: (slot: CompareSlot) => void 
   const hint = useSyncExternalStore(stageNoticeStore.subscribe, () => stageNoticeStore.getState().previewHint ?? null)
   const view = meta.selectedView
   const ready = useStageStore((s) => s.livePreviewUrl !== null && s.instantPhase !== 'source')
+  // Snapshot B pairs with Snapshot A, so it waits until A exists; pinning B first would silently create A.
+  const hasSnapshotA = useStageStore((s) => s.pinnedSnapshotA !== null)
   const cpu = meta.gpuRung === 'RUNG_4_DIAGNOSTIC_CPU'
   // After a failed Tier 2 pass the Tier 1 result is still what is on screen.
   const shown = phase === 'error' && ready ? (tier === 2 ? 'tier2_temporal' : 'tier1_fast') : phase
@@ -92,7 +94,7 @@ export function InstantFrameHud({ onPin }: { onPin: (slot: CompareSlot) => void 
       {ready && meta.temporalWindow > 1 && <span className="op-muted">{meta.temporalWindow}-frame window</span>}
       {ready && <span className="op-muted">f {meta.frameIndex}</span>}
       <button type="button" className="op-btn" disabled={!pinnable} onClick={() => onPin('A')}>Pin Snapshot A</button>
-      <button type="button" className="op-btn" disabled={!pinnable} onClick={() => onPin('B')}>Pin Snapshot B</button>
+      <button type="button" className="op-btn" disabled={!pinnable || !hasSnapshotA} title={hasSnapshotA ? undefined : 'Pin Snapshot A first'} onClick={() => onPin('B')}>Pin Snapshot B</button>
       <InfoTip info="stage.pin" />
       {phase === 'error' && error && (
         <span className="op-error" role="alert" style={{ flexBasis: '100%' }}>{error.message}</span>

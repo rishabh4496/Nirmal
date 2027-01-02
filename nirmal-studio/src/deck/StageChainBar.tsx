@@ -17,6 +17,8 @@ const STAGE_CHIPS: ReadonlyArray<{ mode: WorkflowMode; label: string }> = [
 export function StageChainBar() {
   const focus = useQueueStore((state) => state.workflowMode)
   const activeStages = useQueueStore((state) => getActiveStages(state), shallowEqual)
+  const convertEnabled = useQueueStore((state) => state.convertEnabled)
+  const subtitlesEnabled = useQueueStore((state) => state.subtitlesEnabled)
   return (
     <div className="op-stage-chain" role="group" aria-label="Active pipeline">
       <div className="op-stage-chain-head">
@@ -25,7 +27,11 @@ export function StageChainBar() {
       </div>
       <div className="op-stage-chain-chips">
         {STAGE_CHIPS.map(({ mode, label }) => {
-          const on = activeStages.includes(mode)
+          // In Convert focus the Subtitles chip reports and sets subtitlesEnabled; Convert itself is the focus.
+          const subtitleChip = mode === 'convert_subtitles' && focus === 'convert_subtitles'
+          const on = subtitleChip ? subtitlesEnabled : activeStages.includes(mode)
+          // A chip that is on cannot be removed when it is the last stage. Subtitles can go in Convert focus only while Convert still runs.
+          const canTurnOff = subtitleChip ? convertEnabled || activeStages.length > 1 : activeStages.length > 1
           return (
             <button
               key={mode}
@@ -34,8 +40,13 @@ export function StageChainBar() {
               data-stage={mode}
               data-focused={focus === mode ? 'true' : undefined}
               aria-pressed={on}
-              title={on ? `${label} runs in this pipeline. Click to remove it.` : `Add ${label} to this pipeline`}
-              onClick={() => queueActions.toggleStageChain(mode)}
+              disabled={on && !canTurnOff}
+              title={on && !canTurnOff
+                ? `${label} is the only stage in this pipeline`
+                : on ? `${label} runs in this pipeline. Click to remove it.` : `Add ${label} to this pipeline`}
+              onClick={() => (subtitleChip
+                ? queueActions.setChain({ subtitlesEnabled: !subtitlesEnabled })
+                : queueActions.toggleStageChain(mode))}
             >
               {on ? '✓ ' : ''}{label}
             </button>

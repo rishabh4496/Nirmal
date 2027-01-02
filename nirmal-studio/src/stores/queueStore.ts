@@ -163,6 +163,35 @@ export function frameScopeOf(timeline: TimelineTrimInput | null | undefined): {
   }
 }
 
+/**
+ * The frame range a stroke propagates over, shared by the batch run and Instant Frame preview so both cover the same
+ * frames: the selected span when one is selected, otherwise the trim bounds. Null when the clip has no frames.
+ */
+export function propagationFrameRange(
+  timeline: Pick<TimelineStoreState, 'totalFrames' | 'trimInFrame' | 'trimOutFrame' | 'spans' | 'selectedSpanId'>,
+): [number, number] | null {
+  if (timeline.totalFrames <= 0) return null
+  const selected = timeline.spans.find((span) => span.spanId === timeline.selectedSpanId)
+  return selected
+    ? [selected.startFrame, Math.min(selected.endFrame, timeline.totalFrames - 1)]
+    : [timeline.trimInFrame, timeline.trimOutFrame]
+}
+
+/**
+ * The scale factor a still-image or Instant Frame run sends. A target size resolves against the clip's own
+ * dimensions and is clamped to the 1x–4x range the API accepts. Null when a target's source size is unknown,
+ * so the caller blocks the run rather than letting Core fall back to its default 2x.
+ */
+export function resolveUpscaleFactor(
+  scale: { kind: 'factor'; value: number } | { kind: 'target'; width: number; height: number },
+  source: { width: number; height: number } | null | undefined,
+): number | null {
+  if (scale.kind === 'factor') return scale.value
+  if (!source || !(source.width > 0) || !(source.height > 0)) return null
+  const fit = Math.min(scale.width / source.width, scale.height / source.height)
+  return Math.min(4, Math.max(1, fit))
+}
+
 /** Pipeline stages in execution order. The focused `workflowMode` and the chain flags both count. */
 export const PIPELINE_STAGES: readonly WorkflowMode[] = ['demosaic', 'deblur', 'upscale', 'convert_subtitles']
 
@@ -261,17 +290,21 @@ export function buildRestorationSettings(state: QueueStoreState, context: V2Buil
 
 function buildSharedRequest(state: QueueStoreState, mode: UpscaleMode, context: V2BuildContext) {
   const converting = mode === 'convert_only' || mode === 'convert_and_subtitle'
+  // Convert focused beside a chained restoration or upscale: its settings ride that run instead of being dropped.
+  const convertChained = !converting && state.workflowMode === 'convert_subtitles' && state.convertEnabled
+    && mode !== 'subtitle_only' && (mode.startsWith('restore') || mode.includes('upscale'))
+  const carriesConvert = converting || convertChained
   return {
     mode,
     performance_mode: state.performanceMode,
     restoration_settings: mode.startsWith('restore') ? buildRestorationSettings(state, context) : null,
     upscale: mode.startsWith('upscale') || mode.startsWith('restore_then_upscale') ? state.upscale : null,
     subtitle: mode.includes('subtitle') ? toSubtitleWireSettings(state.subtitle) : null,
-    convert: converting ? state.convert : null,
+    convert: carriesConvert ? state.convert : null,
     output: {
       ...state.output,
       splice_mode: state.spliceMode,
-      codec: converting ? state.convert.codec : state.output.codec,
+      codec: carriesConvert ? state.convert.codec : state.output.codec,
     },
   }
 }
@@ -320,6 +353,30 @@ export function countQueueWork(batches: readonly BatchSummaryView[]): FinishedCo
       else if (item.state === 'stopped' || item.state === 'cancelled') counts.interrupted += 1
       else if (item.state !== 'rejected' && item.state !== 'skipped') counts.pending += 1
     }
+  }
+  return counts
+}
+
+/**
+ * The pipeline pills a batch mode answers to. Restoration answers to both De-Mosaic and Deblur, since one run serves
+ * either; upscale answers to Upscale; any convert or subtitle route answers to Convert & Subtitles.
+ */
+export function stagesForBatchMode(mode: UpscaleMode | null | undefined): WorkflowMode[] {
+  if (!mode) return []
+  const stages: WorkflowMode[] = []
+  if (mode.startsWith('restore')) stages.push('demosaic', 'deblur')
+  if (mode.includes('upscale')) stages.push('upscale')
+  if (mode.startsWith('convert') || mode.startsWith('subtitle') || mode.includes('_and_subtitle')) stages.push('convert_subtitles')
+  return stages
+}
+
+/** Pending item count per pipeline pill, so each pill shows only the work its own stage queued. */
+export function pendingCountsByStage(batches: readonly BatchSummaryView[]): Partial<Record<WorkflowMode, number>> {
+  const counts: Partial<Record<WorkflowMode, number>> = {}
+  for (const batch of batches) {
+    const pending = countQueueWork([batch]).pending
+    if (pending === 0) continue
+    for (const stage of stagesForBatchMode(batch.mode)) counts[stage] = (counts[stage] ?? 0) + pending
   }
   return counts
 }
@@ -465,9 +522,11 @@ export const queueActions = {
   buildBatchRequest(sources: UpscaleSource[], context: V2BuildContext): CreateBatchRequest | null {
     const mode = resolveUpscaleMode(state())
     if (!mode) return null
+    // The timeline belongs to the active clip. A multi-clip batch applies it to every source, so it is left out.
+    const batchContext: V2BuildContext = sources.length > 1 ? { ...context, timeline: null } : context
     return {
       sources, recursive: false, on_error: 'continue', profile_id: null,
-      ...buildSharedRequest(state(), mode, context),
+      ...buildSharedRequest(state(), mode, batchContext),
     }
   },
 
