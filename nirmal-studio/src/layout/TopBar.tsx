@@ -22,7 +22,7 @@ import {
   shouldPauseOpticalScene,
   type WorkflowMode,
 } from '../scene/themes.ts'
-import { countQueueWork, getActiveStages, queueActions, useQueueStore } from '../stores/queueStore.ts'
+import { getActiveStages, pendingCountsByStage, queueActions, useQueueStore } from '../stores/queueStore.ts'
 import { shallowEqual } from '../stores/stageStore.ts'
 import { useTelemetryStore } from '../stores/telemetryStore.ts'
 import { themeActions, themeStore, useThemeStore } from '../stores/themeStore.ts'
@@ -60,7 +60,7 @@ export function TopBar({ gpu, update, terminal = OFFLINE_TERMINAL }: TopBarProps
   const inferring = useTelemetryStore((state) => state.isInferring)
   const workflowMode = useQueueStore((state) => state.workflowMode)
   const activeStages = useQueueStore((state) => getActiveStages(state), shallowEqual)
-  const pendingJobs = useQueueStore((state) => countQueueWork(state.batches).pending)
+  const pendingByStage = useQueueStore((state) => pendingCountsByStage(state.batches), shallowEqual)
   const liteMode = useScenePrefs((state) => state.liteMode)
   const isProcessing = gpu.isProcessing === true
   // Inference only pauses the emblem loop (`paused`); its WebGL context survives the job. Only Lite tears it down.
@@ -109,8 +109,8 @@ export function TopBar({ gpu, update, terminal = OFFLINE_TERMINAL }: TopBarProps
               >
                 {MODE_ICONS[mode]}
                 <span>{label}</span>
-                {active && pendingJobs > 0 && (
-                  <b className="op-mode-count" aria-label={`${pendingJobs} active in queue`}>{pendingJobs}</b>
+                {(pendingByStage[mode] ?? 0) > 0 && (
+                  <b className="op-mode-count" aria-label={`${pendingByStage[mode]} active in queue for ${label}`}>{pendingByStage[mode]}</b>
                 )}
               </button>
               <button

@@ -8,7 +8,7 @@ import { licenseAccepted } from '../lib/licenseAcceptance.ts'
 import { InstantFrameSessionClient, type InstantFrameDelivered, type InstantFrameRequestInput } from '../lib/previewClient.ts'
 import type { GpuAccelerationRung, InstantFrameTier } from '../lib/telemetry_types.ts'
 import { queueStore, stageStore, telemetryActions, telemetryStore, timelineStore } from '../stores/index.ts'
-import { getActiveStages, isStageEnabled } from '../stores/queueStore.ts'
+import { getActiveStages, isStageEnabled, propagationFrameRange, resolveUpscaleFactor } from '../stores/queueStore.ts'
 import { createTransientStore } from '../stores/stageStore.ts'
 import type { WorkflowMode } from '../contracts/opticalStudioContract.ts'
 import { BROWSER_PREVIEW_HINT, stageNoticeStore } from './diagnostics.ts'
@@ -153,7 +153,8 @@ export function liveTierBlocker(): string | null {
   if (isPlaying) return 'Pause to render Tier 1 or Tier 2. Live tiers render on a paused frame.'
   if (!coreOnline) return 'Nirmal Core is offline, so Tier 1 and Tier 2 cannot render. Source playback still works.'
   const frame = stageStore.getState().activeMedia?.mediaKind === 'image' ? 0 : currentFrame
-  const excluded = queueStore.getState().coverageMode === 'auto_spans' && spanAt(spans, frame)?.included === false
+  // Batch runs drop excluded spans under every coverage mode, so the preview checks them under every mode too.
+  const excluded = spanAt(spans, frame)?.included === false
   if (excluded) return 'This frame sits in an excluded span, so there is nothing to restore. Include the span to preview it.'
   return null
 }
@@ -174,6 +175,19 @@ export function previewModelId(mode: WorkflowMode, request: InstantFrameRequestI
     return `subtitle:${typeof checkpoint === 'string' ? checkpoint : 'unknown'}`
   }
   return request.restoration_model_id ?? 'unknown'
+}
+
+/**
+ * The reason an upscale target cannot render yet: a target size needs the clip's own dimensions to become a factor.
+ * Null when no target is in use, or when it resolves.
+ */
+export function upscaleTargetBlocker(mode: WorkflowMode): string | null {
+  const media = stageStore.getState().activeMedia
+  if (!media) return null
+  const queue = queueStore.getState()
+  if (!isStageEnabled({ ...queue, workflowMode: mode }, 'upscale')) return null
+  if (resolveUpscaleFactor(queue.upscale.scale, media) !== null) return null
+  return 'The upscale target needs this clip\'s dimensions, which are not known yet. Pick a scale factor to preview.'
 }
 
 /**
@@ -200,12 +214,14 @@ export function buildInstantFrameRequest(mode: WorkflowMode, tiers: InstantFrame
   const { restoration, faceIdentity, upscale } = queue
   const faceActive = faceIdentity.face_enhancement_enabled || faceIdentity.face_identity_lock_enabled
   const image = media.mediaKind === 'image'
-  const factor = upscale.scale.kind === 'factor' ? upscale.scale.value : null
+  const factor = resolveUpscaleFactor(upscale.scale, media)
   const window = restoration.ltx_window_frames
   // The requested mode is the focus, so it counts even when the store names another workflow.
   const focused = { ...queue, workflowMode: mode }
   const restores = getActiveStages(focused).filter((item) => item === 'demosaic' || item === 'deblur')
   const upscaling = isStageEnabled(focused, 'upscale')
+  // An unresolved target has no factor to send, and Core would default to 2x; the preview waits instead.
+  if (upscaling && factor === null) return null
   // Convert & Subtitles keeps its own preview unless a restoration or upscale chain takes over, as the batch run does.
   const convertOnly = mode === 'convert_subtitles' && restores.length === 0 && !upscaling
 
@@ -213,32 +229,37 @@ export function buildInstantFrameRequest(mode: WorkflowMode, tiers: InstantFrame
   // With general restoration off and a face feature on, only the face pass runs.
   if (restoration.restore_general_enabled === false && faceActive) renderMode = 'face'
   // Convert and subtitle previews carry their own settings; convert wins when both are on, as in the batch run.
+  const subtitlePreview = { enabled: true, checkpoint: queue.subtitle.checkpoint, task: queue.subtitle.task ?? 'transcribe' }
   let convertFields: Partial<Pick<InstantFrameRequestInput, 'convert_settings' | 'subtitle_preview'>> = {}
   if (convertOnly) {
     if (queue.convertEnabled) {
       renderMode = 'convert'
-      convertFields = { convert_settings: queue.convert as unknown as Record<string, unknown> }
+      // Convert & Subtitles with both on previews both, as the batch run's convert_and_subtitle mode does.
+      convertFields = {
+        convert_settings: queue.convert as unknown as Record<string, unknown>,
+        ...(queue.subtitlesEnabled ? { subtitle_preview: subtitlePreview } : {}),
+      }
     } else if (queue.subtitlesEnabled) {
       renderMode = 'subtitle'
-      convertFields = {
-        subtitle_preview: { enabled: true, checkpoint: queue.subtitle.checkpoint, task: queue.subtitle.task ?? 'transcribe' },
-      }
+      convertFields = { subtitle_preview: subtitlePreview }
     } else {
       return null
     }
   } else if (queue.chainSubtitles || (mode === 'convert_subtitles' && queue.subtitlesEnabled)) {
     // Subtitles ride alongside the restoration or upscale render, as the combined batch mode does.
-    convertFields = { subtitle_preview: { enabled: true, checkpoint: queue.subtitle.checkpoint, task: queue.subtitle.task ?? 'transcribe' } }
+    convertFields = { subtitle_preview: subtitlePreview }
   }
 
   const configuredBlur = restoration.blur_backend ?? 'auto'
   const blurBackend = restores.includes('deblur') ? (configuredBlur === 'off' ? 'auto' : configuredBlur) : 'off'
   const strength = restoration.ltx_strength != null ? clampStrength(restoration.ltx_strength) : DEFAULT_STRENGTH
 
-  // A stroke painted without propagation follows the global setting, over the trim range.
+  // A stroke painted without propagation follows the global setting, over the same span-or-trim range the batch run uses.
+  // With no clip length yet there is no span to clamp to, so the trim bounds stand in.
+  const range = propagationFrameRange(timeline) ?? [timeline.trimInFrame, timeline.trimOutFrame]
   const strokes = stage.manualStrokes.map((stroke) => (
     stage.propagateMode !== 'none' && (stroke.propagate_mode ?? 'none') === 'none'
-      ? { ...stroke, propagate_mode: stage.propagateMode, start_frame: timeline.trimInFrame, end_frame: timeline.trimOutFrame }
+      ? { ...stroke, propagate_mode: stage.propagateMode, start_frame: range[0], end_frame: range[1] }
       : stroke
   ))
   const cropBox = stage.cropBox
@@ -369,11 +390,9 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
           // After a clip switch nothing is in flight, so a late error from the previous clip must not surface.
           if (isIgnoredRequestError(error.requestSeq, sent?.seq ?? null)) return
           stageNoticeStore.setState({ previewError: { code: String(error.code), message: error.message } })
-          const meta = previewMetaStore.getState()
-          const media = stageStore.getState().activeMedia
-          const tier1OnScreen = Boolean(sent && media && meta.mediaId === media.id && meta.frameIndex === sent.frame && meta.tier1Url)
-          if (sent?.request.tiers?.includes(2) && tier1OnScreen) {
-            // A Tier 2 failure keeps the Tier 1 frame on screen and says so, rather than clearing the stage.
+          // Only a frame delivered for this very request counts as Tier 1 to keep; an older frame on screen does not.
+          if (sent?.request.tiers?.includes(2) && deliveredSeq === sent.seq) {
+            // A Tier 2 failure keeps the Tier 1 frame from this request on screen and says so, rather than clearing the stage.
             previewMetaStore.setState({ tier2Failed: true })
           } else {
             previewMetaStore.setState({ tier2Failed: false })
@@ -426,10 +445,11 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
       stageNoticeStore.setState({ previewHint: null })
       if (!client) return
       const frame = media.mediaKind === 'image' ? 0 : currentFrame
-      const excluded = queueStore.getState().coverageMode === 'auto_spans'
-        && spanAt(spans, frame)?.included === false
+      const excluded = spanAt(spans, frame)?.included === false
       const request = excluded ? null : buildInstantFrameRequest(modeRef.current, tiers)
       if (!request) {
+        // Say why nothing renders when an unresolved upscale target is the cause, rather than going quiet.
+        if (!excluded) stageNoticeStore.setState({ previewHint: upscaleTargetBlocker(modeRef.current) })
         abandon()
         previewMetaStore.setState({ excluded })
         stageStore.setState({ instantPhase: 'source' })

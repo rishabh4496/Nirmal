@@ -9,7 +9,16 @@ import type { PickerResult } from '../lib/upscalePicker.ts'
 import type { MediaBinItem } from '../contracts/opticalStudioContract.ts'
 import type { WorkflowMode } from '../scene/themes.ts'
 import { isBrowserOnlyPath } from '../stage/browserStaging.ts'
-import { buildJobRequestFrom, frameScopeOf, resolveUpscaleMode, type QueueStoreState, type V2BuildContext } from '../stores/queueStore.ts'
+import {
+  buildJobRequestFrom,
+  frameScopeOf,
+  isStageEnabled,
+  propagationFrameRange,
+  resolveUpscaleFactor,
+  resolveUpscaleMode,
+  type QueueStoreState,
+  type V2BuildContext,
+} from '../stores/queueStore.ts'
 import { stageStore } from '../stores/stageStore.ts'
 import { useThemeStore } from '../stores/themeStore.ts'
 import { timelineStore } from '../stores/timelineStore.ts'
@@ -135,15 +144,12 @@ export function readBuildContext(
   licenseAcceptedNow: boolean,
   stage: StageBuildInputs = stageStore.getState(),
 ): V2BuildContext {
-  const { totalFrames, trimInFrame, trimOutFrame, spans, selectedSpanId } = timelineStore.getState()
-  const selected = spans.find((span) => span.spanId === selectedSpanId)
-  const spanFrames: [number, number] | null = totalFrames <= 0
-    ? null
-    : selected ? [selected.startFrame, Math.min(selected.endFrame, totalFrames - 1)] : [trimInFrame, trimOutFrame]
+  const timeline = timelineStore.getState()
+  const { totalFrames, trimInFrame, trimOutFrame, spans } = timeline
   return {
     manualStrokes: stage.manualStrokes,
     propagateMode: stage.propagateMode,
-    spanFrames,
+    spanFrames: propagationFrameRange(timeline),
     licenseAccepted: licenseAcceptedNow,
     cropBox: cropCornersToRoiBox(stage.cropBox),
     timeline: { totalFrames, trimInFrame, trimOutFrame, spans },
@@ -208,10 +214,10 @@ export function buildDeckChecks({
   add('output-root', 'Output folder', rootProblem ? 'blocked' : 'ready', rootProblem ?? queue.output.output_root)
 
   if (!mode) add('mode', 'Workflow', 'blocked', 'Enable format conversion or subtitles.')
-  // Convert has no combined route: a chained restoration or upscale replaces it, so the conversion does not run.
+  // Convert has no combined route: a chained restoration or upscale carries its settings, so the output uses the Convert codec.
   if (queue.workflowMode === 'convert_subtitles' && queue.convertEnabled
     && (queue.chainDemosaic || queue.chainDeblur || queue.chainUpscale)) {
-    add('convert-chain', 'Convert', 'warning', 'Convert will not run alongside a chained stage: the chain runs instead. Unchain the other stages to convert alone.')
+    add('convert-chain', 'Convert', 'warning', 'Convert settings ride the chained run, so the output uses the Convert codec. Unchain the other stages to convert alone.')
   }
 
   if (still) {
@@ -224,6 +230,9 @@ export function buildDeckChecks({
     }
     if (queue.faceIdentity.face_identity_lock_enabled && !queue.faceIdentity.reference_face_path) {
       add('still-identity-reference', 'Face identity', 'blocked', 'Identity lock on an image needs a reference face image.')
+    }
+    if (isStageEnabled(queue, 'upscale') && queue.upscale.scale.kind === 'target' && resolveUpscaleFactor(queue.upscale.scale, activeMedia) === null) {
+      add('still-scale', 'Upscale target', 'blocked', 'The target size needs this image\'s dimensions, which are not known yet. Pick a scale factor instead.')
     }
   }
 
