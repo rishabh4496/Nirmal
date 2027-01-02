@@ -25,6 +25,28 @@ export interface ResolvedReleaseEntry extends ReleaseHistoryEntry {
 
 export const RELEASE_HISTORY: readonly ReleaseHistoryEntry[] = [
   {
+    version: '2.0.4',
+    date: '2027-01-02',
+    title: 'Real GPU RF-DETR, All-Mode Engine Fixes, Interactive Tier 1/2, (i) InfoTips, TopBar Terminal & Multi-Select Stages',
+    summary: 'Fixes real demosaic, deblur, upscale, convert, and subtitle execution end-to-end on RTX GPUs while adding interactive Tier 1/2 switching, (i) info tooltips, a TopBar Terminal tab, and multi-select pipeline stage chaining.',
+    improvements: [
+      '170× faster GPU RF-DETR mosaic detection (5,468 ms CPU heuristic -> 32.1 ms warm GPU worker) returning exact per-region (96×96) segmentation masks with zero background smudging.',
+      '40× faster warm Kiyo v4 Instant Frame Tier 1 (8,782 ms -> 221 ms) and 8.3× faster warm Kiyo LTX v1.2 Tier 2 (66.1 s -> 7.9 s) via warm resident GPU engines and persistent SHM daemon.',
+      'Interactive Source / Tier 1 Fast / Tier 2 Temporal buttons in the Instant Frame HUD with live engine chips, detected-region counts, and on-demand tier switching.',
+      'Comprehensive (i) InfoTip guidance popovers across every tier, layout, theme, scene effect, AI model, and tuning control with What It Does, What It Does To Your Clip, and Recommended guidance.',
+      'Moved Live Terminal out of the bottom dock into a dedicated TopBar Terminal tab with pulsing status dot, error count badge, category/severity filters, search stepping, expandable tracebacks/JSON, pause/resume, Copy All, and Export .log.',
+      'Multi-Select Pipeline Stage Tabs (+ / Ctrl+Click in TopBar and Active Pipeline bar in Deck) to combine De-Mosaic + Deblur, Upscale + Subtitles, or any multi-stage chain in one run.',
+      '50× faster Convert preview (52.4 s -> 1.04 s H.264 / 1.07 s AV1) with LGPL FFmpeg 9.1 NVENC/OpenH264 auto-selection.',
+    ],
+    bugFixes: [
+      'Fixed Kiyo v4 and Kiyo LTX v1.2 producing identical output in V2 jobs (v2_executor.py omitted body_mosaic_model and multi_specialist.py forced kiyo-v4 in Balanced/Turbo).',
+      'Fixed Deblur silently falling back to classical 9×9 deconvolution (mae_diff 0.04) instead of loading real Restormer weights from NIRMAL_WEIGHTS_ROOTS / models.path.',
+      'Fixed Tauri packaged desktop mode stripping NIRMAL_LTX_WORKER_PYTHON and missing %LOCALAPPDATA%\\Nirmal\\models.path, which caused runtime errors on Instant Frame LTX.',
+      'Fixed Instant Frame hiding real errors behind generic "Preview render failed (RuntimeError).", painting a synthetic 12×12 fallback grid on missing weights, and silently returning untouched frames on missing Whisper checkpoints.',
+      'Fixed Upscale running single-frame neural inference redundantly on both Tier 1 and Tier 2, and fixed Convert H.264 crashing on LGPL FFmpeg 9.1 builds without libx264.',
+    ],
+  },
+  {
     version: '2.0.3',
     date: '2027-01-02',
     title: 'Structured Point-Wise Release Notes & Full Version History',

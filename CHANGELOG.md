@@ -4,6 +4,25 @@ All notable releases, improvements, and bug fixes for Nirmal Studio from `v1.0.0
 
 ---
 
+## v2.0.4 (2027-01-02) — Real GPU RF-DETR, All-Mode Engine Fixes, Interactive Tier 1/2, `(i)` InfoTips, TopBar Terminal & Multi-Select Stages
+**Improvements & New Features**
+- **170× faster GPU RF-DETR mosaic detection (`5,468 ms` → `32.1 ms`):** Persistent SHM GPU worker detects all mosaic regions with exact `(96×96)` segmentation masks and per-region tight crops (zero background smudging).
+- **40× faster warm Kiyo v4 Tier 1 (`8,782 ms` → `221 ms`) & 8.3× faster warm Kiyo LTX v1.2 Tier 2 (`66.1 s` → `7.9 s`):** Warm resident GPU engines inside `_WarmPreviewSession` + persistent LTX SHM daemon + CPU-slice feathered compositing (`2.74 ms`).
+- **Interactive `Source` / `Tier 1 Fast` / `Tier 2 Temporal` controls:** Clickable pills switch displayed layers or trigger on-demand Tier 1/2 renders with live engine chips and region counts.
+- **Comprehensive `(i)` InfoTips:** Hover/focus/pin popovers across every tier, layout, theme, scene effect, AI model, and tuning slider with crystal-clear descriptions & recommendations (WCAG AA across all 5 themes).
+- **Dedicated TopBar `Terminal` Tab:** Removed terminal from the cramped bottom dock into a TopBar tab (live pulsing status dot + red error badge) opening a full-canvas structured log view with category/level filters, search match stepping, expandable tracebacks & JSON metadata, pause/resume, Copy All, and Export `.log`.
+- **Multi-Select Pipeline Stage Tabs:** Combine `De-Mosaic + Deblur`, `Upscale + Subtitles`, or any multi-stage chain via `+` / `Ctrl+Click` on TopBar pills or the Active Pipeline bar in the Deck.
+- **50× faster Convert preview (`52.4 s` → `1.04 s` H.264 / `1.07 s` AV1):** Fast short-window preview with LGPL FFmpeg 9.1 `h264_nvenc` / `libopenh264` / `h264_mf` auto-selection.
+
+**Bugs Found & Fixed**
+- Fixed Kiyo v4 and Kiyo LTX v1.2 producing identical output (`v2_executor.py` omitted `body_mosaic_model` and `multi_specialist.py` forcibly overrode `kiyo-ltx-v1.2` back to `kiyo-v4` in Balanced/Turbo).
+- Fixed Deblur silently falling back to classical 9×9 deconvolution (`mae_diff 0.04`) instead of loading real Restormer checkpoints from `NIRMAL_WEIGHTS_ROOTS` / `models.path`.
+- Fixed Tauri desktop mode stripping `NIRMAL_LTX_WORKER_PYTHON` and missing `%LOCALAPPDATA%\Nirmal\models.path` (auto-discovers managed/local LTX worker Python & merges `models.path`).
+- Fixed masked `Preview render failed (RuntimeError).` errors, removed synthetic 12×12 fallback grid on missing weights, and surfaced actionable `subtitle_weights_missing` guidance for Whisper checkpoints.
+- Fixed Upscale redundantly running neural inference twice across Tier 1 & Tier 2, and fixed Convert H.264 crashing on LGPL FFmpeg 9.1.
+
+---
+
 ## v2.0.3 (2027-01-02) — Structured Point-Wise Release Notes & Full Version History
 **Improvements & New Features**
 - Structured point-wise release notes inside both the Update Banner and Preferences (**What's New & Version History**).

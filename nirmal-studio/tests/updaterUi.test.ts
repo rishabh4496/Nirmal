@@ -35,11 +35,11 @@ function createMemoryStorage(initial: Record<string, string> = {}) {
 }
 
 describe('Updater client, banner, preferences UI, and readiness wiring', () => {
-  it('returns appVersion 2.0.3 from shell.ts outside Tauri', async () => {
+  it('returns appVersion 2.0.4 from shell.ts outside Tauri', async () => {
     await withStudioServer(async (server) => {
       const shellMod = await server.ssrLoadModule('/src/lib/shell.ts')
       const status = await shellMod.loadShellStatus()
-      assert.equal(status.appVersion, '2.0.3')
+      assert.equal(status.appVersion, '2.0.4')
       assert.equal(status.appName, 'Nirmal Studio')
       assert.equal(status.coreProcessConnected, false)
     })
@@ -51,12 +51,12 @@ describe('Updater client, banner, preferences UI, and readiness wiring', () => {
 
       const check = await mod.checkForUpdates({ manual: true })
       assert.equal(check.status, 'unsupported')
-      assert.equal(check.current_version, '2.0.3')
+      assert.equal(check.current_version, '2.0.4')
       assert.equal(check.target_version, null)
       assert.equal(check.should_notify, false)
 
       const state = await mod.getUpdateState()
-      assert.equal(state.current_version, '2.0.3')
+      assert.equal(state.current_version, '2.0.4')
       assert.equal(state.supported, false)
       assert.equal(state.auto_check_enabled, true)
 
@@ -553,13 +553,13 @@ describe('Updater client, banner, preferences UI, and readiness wiring', () => {
     })
   })
 
-  it('documents every shipped release from v2.0.3 down to v1.0.0 with point-wise improvements and bug fixes', async () => {
+  it('documents every shipped release from v2.0.4 down to v1.0.0 with point-wise improvements and bug fixes', async () => {
     await withStudioServer(async (server) => {
       const historyMod = await server.ssrLoadModule('/src/lib/releaseHistory.ts')
       const { RELEASE_HISTORY, compareVersions, mergeReleaseHistoryWithRemote, parseReleaseNotesPoints } = historyMod
 
       assert.ok(RELEASE_HISTORY.length >= 15)
-      assert.equal(RELEASE_HISTORY[0].version, '2.0.3')
+      assert.equal(RELEASE_HISTORY[0].version, '2.0.4')
       assert.equal(RELEASE_HISTORY[RELEASE_HISTORY.length - 1].version, '1.0.0')
       for (let i = 1; i < RELEASE_HISTORY.length; i += 1) {
         assert.ok(compareVersions(RELEASE_HISTORY[i - 1].version, RELEASE_HISTORY[i].version) > 0)
@@ -589,7 +589,7 @@ describe('Updater client, banner, preferences UI, and readiness wiring', () => {
       const html = renderToStaticMarkup(
         createElement(VersionHistoryPanel, {
           currentVersion: '2.0.0',
-          targetVersion: '2.0.3',
+          targetVersion: '2.0.4',
         }),
       )
       assert.match(html, /Installed:.*v2\.0\.0/)

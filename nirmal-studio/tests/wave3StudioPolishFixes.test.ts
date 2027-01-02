@@ -192,7 +192,7 @@ describe('W3-BRG-05: the updater reports the shipped version', () => {
   it('matches package.json and the Tauri config', () => {
     const pkg = JSON.parse(readSource('package.json')) as { version: string }
     const tauri = JSON.parse(readSource('src-tauri/tauri.conf.json')) as { version: string }
-    assert.equal(updater.CURRENT_APP_VERSION, '2.0.3')
+    assert.equal(updater.CURRENT_APP_VERSION, '2.0.4')
     assert.equal(updater.CURRENT_APP_VERSION, pkg.version)
     assert.equal(updater.CURRENT_APP_VERSION, tauri.version)
   })
