@@ -257,6 +257,7 @@ def verify_frame_pairs(
     seam_missing_frame: int | None = None
     seam_unmeasurable = False
     sharpness_unmeasurable = False
+    prior_rois: tuple[SpanROI, ...] = ()
 
     sentinel = object()
     while True:
@@ -347,9 +348,18 @@ def verify_frame_pairs(
 
         residual = restored_luma - source_luma
         if prior_residual is not None:
-            temporal_excess_sum += float(np.mean(np.abs(residual - prior_residual)))
+            pair_rois = (*prior_rois, *frame_rois)
+            residual_delta = np.abs(residual - prior_residual)
+            if pair_rois:
+                roi_union = np.zeros(expected_shape[:2], dtype=bool)
+                for roi in pair_rois:
+                    roi_union[roi.y0 : roi.y1, roi.x0 : roi.x1] = True
+                temporal_excess_sum += float(np.mean(residual_delta[roi_union]))
+            else:
+                temporal_excess_sum += float(np.mean(residual_delta))
             temporal_pairs += 1
         prior_residual = residual
+        prior_rois = frame_rois
 
         if detector is not None and detector_error is None:
             try:
@@ -413,7 +423,7 @@ def verify_frame_pairs(
             "at least two paired frames are required" if not temporal_pairs else None,
         ),
         "seam_edge_excess": _upper_check(
-            seam_edge_excess_max,
+            None if seam_missing_frame is not None or seam_unmeasurable else seam_edge_excess_max,
             CALIBRATED_MAX_SEAM_EDGE_EXCESS,
             _seam_unavailable_reason(seam_missing_frame, seam_unmeasurable),
         ),
@@ -529,6 +539,8 @@ def run_verification_escalation_loop(
     settings: VerificationSettings | None = None,
     strength_step: float = CALIBRATED_STRENGTH_STEP,
     max_strength: float = CALIBRATED_MAX_STRENGTH,
+    calibrated: bool = True,
+    strict_auto_revert: bool = False,
 ) -> EscalationLoopResult:
     """Run bounded Stage 3 verification with automatic escalation retries (default ``max_retries=2``).
 
@@ -556,8 +568,9 @@ def run_verification_escalation_loop(
             source_sha256=source_sha256,
             retries_used=retry_idx,
             settings=effective_settings,
-            calibrated=True,
+            calibrated=calibrated,
             span_kind=span_kind,
+            strict_auto_revert=strict_auto_revert,
         )
         escalation = plan_verification_escalation(
             verification,

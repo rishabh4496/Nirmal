@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -427,6 +427,8 @@ def restore_span(
     direct_refine_engine: Any = None,
     polisher_engine: Any = None,
     hardware_profile: Any = None,
+    lora_strength: float | None = None,
+    lora_modules: Sequence[tuple[str | Path, float]] = (),
 ) -> SpanRestoreResult:
     """Restore one ``SpanRecord`` via bounded decode, isolated LTX worker, and feathered compositing."""
     if span.kind is SpanKind.CLEAN_PASSTHROUGH:
@@ -972,6 +974,8 @@ def restore_span(
                         output_color_order="RGB",
                         strength=call_strength,
                         adapter_path=config.adapter_path,
+                        lora_strength=lora_strength,
+                        lora_modules=lora_modules,
                         resident_blocks=config.resident_blocks,
                         map_blocks=config.map_blocks,
                         low_memory=config.low_memory,
@@ -1186,6 +1190,8 @@ def restore_manifest(
     direct_refine_engine: Any = None,
     polisher_engine: Any = None,
     hardware_profile: Any = None,
+    lora_strength: float | None = None,
+    lora_modules: Sequence[tuple[str | Path, float]] = (),
 ) -> ManifestRestoreResult:
     """Restore every span in a ``SpanManifest`` in deterministic frame order."""
     ordered_spans = sorted(
@@ -1251,6 +1257,8 @@ def restore_manifest(
             direct_refine_engine=direct_refine_engine,
             polisher_engine=polisher_engine,
             hardware_profile=hardware_profile,
+            lora_strength=lora_strength,
+            lora_modules=lora_modules,
         )
         results.append(res)
         total_inference_calls += res.inference_calls

@@ -32,6 +32,7 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OS",
         "PATH",
         "PATHEXT",
+        "PYTORCH_CUDA_ALLOC_CONF",
         "PROCESSOR_ARCHITECTURE",
         "PROCESSOR_IDENTIFIER",
         "PROGRAMFILES",
@@ -47,9 +48,6 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset(
 
 # Relative subdirectory under cache_root for each redirected env var.
 WORKER_CACHE_ENV_VARS: dict[str, str] = {
-    "TEMP": "tmp",
-    "TMP": "tmp",
-    "TMPDIR": "tmp",
     "TORCHINDUCTOR_CACHE_DIR": "inductor",
     "TRITON_CACHE_DIR": "triton",
     "TRITON_HOME": "triton",
