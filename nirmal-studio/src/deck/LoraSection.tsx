@@ -9,7 +9,7 @@ import {
 import { pickUpscaleFiles, pickUpscaleFolder } from '../lib/upscalePicker.ts'
 import { queueActions, useQueueStore } from '../stores/queueStore.ts'
 import { pickerFailureMessage } from './deckModel.tsx'
-import { Note, Section, SliderField, Toggle } from './controls.tsx'
+import { InfoTip, Note, Section, SliderField, Toggle } from './controls.tsx'
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : 'LoRA request failed.')
 
@@ -109,14 +109,20 @@ export function LoraSection({ connection }: { connection: CoreConnection }) {
       >
         Add weight file
       </button>
-      <label className="op-field">
-        <span>Adapter manifest</span>
-        <input type="text" value={manifestPath} onChange={(event) => setManifestPath(event.currentTarget.value)} />
-      </label>
-      <label className="op-field">
-        <span>Allowed root folder</span>
-        <input type="text" value={allowedRoot} onChange={(event) => setAllowedRoot(event.currentTarget.value)} />
-      </label>
+      <div className="op-info-host">
+        <label className="op-field">
+          <span>Adapter manifest</span>
+          <input type="text" value={manifestPath} onChange={(event) => setManifestPath(event.currentTarget.value)} />
+        </label>
+        <InfoTip info="lora.manifest" />
+      </div>
+      <div className="op-info-host">
+        <label className="op-field">
+          <span>Allowed root folder</span>
+          <input type="text" value={allowedRoot} onChange={(event) => setAllowedRoot(event.currentTarget.value)} />
+        </label>
+        <InfoTip info="lora.allowedRoot" />
+      </div>
       <div className="op-row">
         <button type="button" className="op-button" onClick={() => void browseInto(pickUpscaleFiles, 'Choose adapter manifest', setManifestPath)}>
           Browse manifest

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type CSSProperties } from 'react'
 import { InfoTip } from '../components/InfoTip.tsx'
+import type { StudioGuideKey } from '../lib/studioGuidance.ts'
 
 export type ConvertPreset =
   | 'cinema_projector'
@@ -501,6 +502,22 @@ export function ConvertStageCard({
     if (committed !== settings.min_vmaf_floor) patch({ min_vmaf_floor: parsed })
   }
 
+  // Target MB follows the same rule: typed locally, committed on blur or Enter, so clearing the field to retype it is not snapped back.
+  const [targetMbDraft, setTargetMbDraft] = useState(() => String(targetMbValue))
+  useEffect(() => {
+    setTargetMbDraft(String(targetMbValue))
+  }, [targetMbValue])
+  const commitTargetMb = () => {
+    const parsed = Number(targetMbDraft)
+    if (targetMbDraft.trim() === '' || !Number.isFinite(parsed) || parsed <= 0) {
+      setTargetMbDraft(String(targetMbValue))
+      return
+    }
+    if (parsed !== targetMbValue) {
+      patch({ rate_mode: 'target_size', target_size_percent: null, target_size_mb: parsed })
+    }
+  }
+
   // The 10-bit (or 8-bit) choice made on a non-H.264 codec. H.264 locks output to 8-bit without forgetting it,
   // so switching AV1 -> H.264 -> AV1 restores the user's depth.
   const preferredBitDepth = useRef<ConvertBitDepth>(settings.codec === 'h264' ? 10 : settings.bit_depth)
@@ -551,39 +568,44 @@ export function ConvertStageCard({
           <div role="group" aria-label="Compression presets" style={PRESET_GRID}>
             {CONVERT_PRESETS.map((preset) => {
               const active = settings.preset === preset.id
+              // The (i) sits beside the card, not inside it: a button cannot contain another interactive control.
               return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  aria-pressed={active}
-                  disabled={disabled}
-                  onClick={() => onChange(applyConvertPreset(preset.id, settings))}
-                  style={{
-                    display: 'grid',
-                    gap: '2px',
-                    minHeight: '44px',
-                    padding: '6px var(--nrm-space-2)',
-                    border: `1px solid ${active ? 'var(--nrm-accent)' : 'var(--nrm-border)'}`,
-                    borderRadius: 'var(--nrm-radius-sm)',
-                    background: active ? 'var(--nrm-bg-raised)' : 'var(--nrm-bg-app)',
-                    color: 'var(--nrm-text-primary)',
-                    textAlign: 'left',
-                  }}
-                >
-                  <span style={{ fontSize: '0.75rem', fontWeight: 600, lineHeight: 1.25 }}>
-                    {preset.label}
-                  </span>
-                  <span
+                <div key={preset.id} style={{ display: 'flex', alignItems: 'stretch', gap: 2, minWidth: 0 }}>
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    disabled={disabled}
+                    onClick={() => onChange(applyConvertPreset(preset.id, settings))}
                     style={{
-                      fontSize: '0.75rem',
-                      lineHeight: 1.2,
-                      color: 'var(--nrm-text-muted)',
-                      fontVariantNumeric: 'tabular-nums',
+                      flex: 1,
+                      minWidth: 0,
+                      display: 'grid',
+                      gap: '2px',
+                      minHeight: '44px',
+                      padding: '6px var(--nrm-space-2)',
+                      border: `1px solid ${active ? 'var(--nrm-accent)' : 'var(--nrm-border)'}`,
+                      borderRadius: 'var(--nrm-radius-sm)',
+                      background: active ? 'var(--nrm-bg-raised)' : 'var(--nrm-bg-app)',
+                      color: 'var(--nrm-text-primary)',
+                      textAlign: 'left',
                     }}
                   >
-                    {preset.detail}
-                  </span>
-                </button>
+                    <span style={{ fontSize: '0.75rem', fontWeight: 600, lineHeight: 1.25 }}>
+                      {preset.label}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: '0.75rem',
+                        lineHeight: 1.2,
+                        color: 'var(--nrm-text-muted)',
+                        fontVariantNumeric: 'tabular-nums',
+                      }}
+                    >
+                      {preset.detail}
+                    </span>
+                  </button>
+                  <InfoTip info={`convert.preset.${preset.id}` as StudioGuideKey} />
+                </div>
               )
             })}
           </div>
@@ -765,19 +787,12 @@ export function ConvertStageCard({
                       min="1"
                       max="1000000"
                       step="1"
-                      value={targetMbValue}
+                      value={targetMbDraft}
                       disabled={disabled}
                       style={NUMBER_INPUT_STYLE}
-                      onChange={(event) => {
-                        const value = Number(event.currentTarget.value)
-                        if (Number.isFinite(value) && value > 0) {
-                          patch({
-                            rate_mode: 'target_size',
-                            target_size_percent: null,
-                            target_size_mb: value,
-                          })
-                        }
-                      }}
+                      onChange={(event) => setTargetMbDraft(event.currentTarget.value)}
+                      onBlur={commitTargetMb}
+                      onKeyDown={(event) => { if (event.key === 'Enter') commitTargetMb() }}
                     />
                     {computedTargetPercent !== null && ratioFromMb !== null && (
                       <span style={{ ...HINT_STYLE, fontFamily: 'var(--nrm-font-mono)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>

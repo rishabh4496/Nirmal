@@ -32,7 +32,7 @@
 }
 
 .op-infotip-trigger:focus-visible {
-  outline: 2px solid var(--op-accent);
+  outline: 2px solid var(--op-accent-ink);
   outline-offset: 2px;
 }
 
@@ -56,9 +56,8 @@
   z-index: 960;
   box-sizing: border-box;
   width: min(304px, calc(100vw - 24px));
-  /* A tall entry scrolls inside the popover instead of running off the bottom of the viewport. */
-  max-height: calc(100vh - 24px);
-  overflow: auto;
+  /* Visible, not scrolling: the arrow sits outside the box and would be clipped. The body scrolls instead. */
+  overflow: visible;
   padding: 12px 14px;
   border: 1px solid var(--op-infotip-rule);
   border-radius: 12px;
@@ -157,6 +156,13 @@
 
 .op-infotip-pop:focus {
   outline: none;
+}
+
+/* A tall entry scrolls inside its body, so it never runs off the viewport. 50px covers the popover's padding, border and 24px margin. */
+.op-infotip-body {
+  max-height: calc(100vh - 50px);
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .op-infotip-head {

@@ -85,14 +85,16 @@ export function PopoverMenu({ icon, label, hint, wide = false, info, children }:
         return
       }
       if (event.key !== 'Escape') return
+      // On document, ahead of LiveTerminalDrawer's window listener: the menu closes and the drawer underneath stays open.
+      event.preventDefault()
       setOpen(false)
       buttonRef.current?.focus()
     }
     window.addEventListener('pointerdown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
+    document.addEventListener('keydown', onKeyDown)
     return () => {
       window.removeEventListener('pointerdown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('keydown', onKeyDown)
     }
   }, [open])
 
