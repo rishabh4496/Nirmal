@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import os
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -25,6 +26,8 @@ from .frequency import (
     normalize_sensitivity,
 )
 from .types import Box, Detection
+
+logger = logging.getLogger(__name__)
 
 try:  # pragma: no cover - availability is environment-specific
     from scipy import ndimage as _ndi
@@ -430,6 +433,7 @@ def _expand_box_to_local_mosaic_edges(
     margin: int = 96,
     use_gpu: bool = False,
     require_gpu: bool = False,
+    sensitivity: Sensitivity | SensitivityPreset | str = "balanced",
 ) -> Box:
     """Tighten a tracked box to nearby repeated mosaic block boundaries.
 
@@ -459,6 +463,7 @@ def _expand_box_to_local_mosaic_edges(
                 min_block=8,
                 max_block=42,
                 min_area_percent=0.15,
+                sensitivity=sensitivity,
             )
         except Exception:
             if require_gpu:
@@ -878,8 +883,6 @@ class YuNetFaceRouter:
         for candidate in (
             models_root / "specialists" / filename,
             models_root / filename,
-            Path(r"F:\Nirmal\nirmal-core\models\restoration\specialists") / filename,
-            Path(r"F:\Nirmal\nirmal-core\models\restoration") / filename,
         ):
             if candidate.is_file():
                 return candidate
@@ -968,14 +971,16 @@ class YuNetFaceRouter:
             obj_map = self._flat_channels(obj_value, 1)[:, 0]
             bbox_map = self._flat_channels(bbox_value, 4)
             kps_map = self._flat_channels(kps_value, 10)
-            expected_count = (640 // stride) * (640 // stride)
+            target_h = max(1, int(round(height / scale_y)))
+            target_w = max(1, int(round(width / scale_x)))
+            cols = target_w // stride
+            expected_count = (target_h // stride) * cols
             if any(value.shape[0] != expected_count for value in (cls_map, obj_map, bbox_map, kps_map)):
                 continue
 
             scores = np.sqrt(
                 np.clip(cls_map, 0.0, 1.0) * np.clip(obj_map, 0.0, 1.0)
             )
-            cols = 640 // stride
             for flat_index in np.flatnonzero(np.isfinite(scores) & (scores >= score_threshold)):
                 dx, dy, dw, dh = (float(value) for value in bbox_map[flat_index])
                 keypoint_values = kps_map[flat_index]
@@ -1537,11 +1542,12 @@ class MultiPatternScanner:
                 mosaic_candidates = detect_mosaic_blocks_gpu(
                     image,
                     min_area_percent=self.mosaic_min_area_percent,
+                    sensitivity=self.sensitivity,
                 )
             except Exception as exc:
                 if self.require_gpu:
                     raise RuntimeError("CUDA mosaic scan failed; CPU fallback is disabled") from exc
-                self.use_gpu = False
+                logger.warning("CUDA mosaic scan failed on frame %s; using CPU for this frame: %s", frame_index, exc)
                 mosaic_candidates = detect_mosaic_blocks(
                     image,
                     min_area_percent=self.mosaic_min_area_percent,
@@ -1583,11 +1589,12 @@ class MultiPatternScanner:
                     image,
                     exclude_boxes=tuple(mosaicked_face_boxes),
                     min_area_percent=self.blur_min_area_percent,
+                    sensitivity=self.sensitivity,
                 )
             except Exception as exc:
                 if self.require_gpu:
                     raise RuntimeError("CUDA blur scan failed; CPU fallback is disabled") from exc
-                self.use_gpu = False
+                logger.warning("CUDA blur scan failed on frame %s; using CPU for this frame: %s", frame_index, exc)
                 blur_candidates = detect_localized_blur(
                     image,
                     exclude_boxes=tuple(mosaicked_face_boxes),
@@ -1627,7 +1634,7 @@ class MultiPatternScanner:
             except Exception as exc:
                 if self.require_gpu:
                     raise RuntimeError("CUDA torso scan failed; CPU fallback is disabled") from exc
-                self.use_gpu = False
+                logger.warning("CUDA torso scan failed on frame %s; using CPU for this frame: %s", frame_index, exc)
                 torso_blurs = detect_subject_torso_blur(
                     image,
                     detected_face_boxes,
@@ -1852,6 +1859,7 @@ class MultiPatternScanner:
                                     detection.box,
                                     use_gpu=self.use_gpu,
                                     require_gpu=self.require_gpu,
+                    sensitivity=self.sensitivity,
                                 ),
                             )
                             if detection.kind in ("face_mosaic", "mosaic_ltx")

@@ -488,11 +488,16 @@ def detect_localized_blur_gpu(
     frame_rgb: Any,
     *,
     exclude_boxes: Sequence[Any] = (),
-    min_area_percent: float = 1.0,
+    min_area_percent: float | None = None,
+    sensitivity: Any = "balanced",
 ):
     """Find spatially bounded low-detail regions using CUDA filtering and RMS Laplacians."""
 
-    if not math.isfinite(min_area_percent) or not 0.0 <= min_area_percent <= 100.0:
+    from .frequency import get_sensitivity_calibration
+
+    cal = get_sensitivity_calibration(sensitivity)
+    resolved_min_area = cal.blur_min_area_percent if min_area_percent is None else min_area_percent
+    if not math.isfinite(resolved_min_area) or not 0.0 <= resolved_min_area <= 100.0:
         raise ValueError("min_area_percent must be in [0, 100]")
     torch = _torch_cuda()
     from .multi_pattern import BlurCandidate, _box_iou, _component_boxes
@@ -526,12 +531,14 @@ def detect_localized_blur_gpu(
         detail = torch.sqrt(torch.clamp_min(grad_norm * lap_norm, 0.0))
         frame_median = _median(torch, detail)
         local_context = _uniform_torch(torch, detail, max(31, (min(height, width) // 10) | 1))
-        global_low = (detail < max(0.035, frame_median * 0.42)) & (
-            detail < torch.maximum(torch.tensor(frame_median * 0.52, device=gray.device), local_context * 0.55)
+        global_factor = cal.blur_global_factor
+        local_factor = cal.blur_local_factor
+        global_low = (detail < max(0.035, frame_median * global_factor)) & (
+            detail < torch.maximum(torch.tensor(frame_median * (global_factor + 0.10), device=gray.device), local_context * (local_factor + 0.03))
         )
-        local_low = (detail < local_context * 0.52) & (
+        local_low = (detail < local_context * local_factor) & (
             local_context >= max(0.15, frame_median * 0.85)
-        ) & (detail < max(0.65, frame_median * 0.72))
+        ) & (detail < max(0.65, frame_median * (local_factor + 0.18)))
         low_detail = global_low | local_low
         excluded = torch.zeros((height, width), device=gray.device, dtype=torch.bool)
         for box in exclude_boxes:
@@ -542,7 +549,7 @@ def detect_localized_blur_gpu(
             x0, y0, x1, y1 = map(int, (clipped.x0, clipped.y0, clipped.x1, clipped.y1))
             excluded[y0:y1, x0:x1] = True
         low_detail &= ~excluded
-        minimum_area = width * height * min_area_percent / 100.0
+        minimum_area = width * height * resolved_min_area / 100.0
         low_detail = _binary_opening_gpu(torch, low_detail, 3)
         low_detail = _binary_closing_gpu(torch, low_detail, 9)
         support_pixels = int(low_detail.sum().item())
@@ -565,7 +572,7 @@ def detect_localized_blur_gpu(
             inside_energy = _median(torch, detail[y0:y1, x0:x1])
             outside_values = outer_values[ring_mask]
             outside_energy = _median(torch, outside_values) if outside_values.numel() else 0.0
-            if outside_energy < max(frame_median * 0.55, inside_energy * 1.55):
+            if outside_energy < max(frame_median * 0.55, inside_energy * cal.blur_outside_ratio_min):
                 continue
             strip = max(2, min(8, pad))
             sides = (
@@ -575,10 +582,10 @@ def detect_localized_blur_gpu(
                 detail[y0:y1, max(0, x1 - strip):min(width, x1 + strip)],
             )
             side_contrasts = [_median(torch, side) for side in sides if side.numel()]
-            strong_sides = sum(value >= max(inside_energy * 1.45, frame_median * 0.30) for value in side_contrasts)
+            strong_sides = sum(value >= max(inside_energy * cal.blur_side_contrast_factor, frame_median * 0.30) for value in side_contrasts)
             if strong_sides < 2:
                 continue
-            confidence = float(np.clip((outside_energy / max(inside_energy, 0.015) - 1.30) / 3.0, 0.0, 1.0))
+            confidence = float(np.clip((outside_energy / max(inside_energy, 0.015) - (cal.blur_outside_ratio_min - 0.25)) / 3.0, 0.0, 1.0))
             candidates.append(BlurCandidate(Box(float(x0), float(y0), float(x1), float(y1)), confidence))
 
         result: list[BlurCandidate] = []

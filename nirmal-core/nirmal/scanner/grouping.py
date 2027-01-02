@@ -311,12 +311,12 @@ def _track_patch_sad(
     for dy in range(-search_radius, search_radius + 1, coarse_step):
         ny0 = y0 + dy
         ny1 = ny0 + th * step
-        if ny0 < 0 or ny1 > h:
+        if ny0 < 0 or ny0 + (th - 1) * step >= h:
             continue
         for dx in range(-search_radius, search_radius + 1, coarse_step):
             nx0 = x0 + dx
             nx1 = nx0 + tw * step
-            if nx0 < 0 or nx1 > w:
+            if nx0 < 0 or nx0 + (tw - 1) * step >= w:
                 continue
             cand = next_gray[ny0:ny1:step, nx0:nx1:step]
             if cand.shape != template.shape:
@@ -477,76 +477,98 @@ def manual_brush_strokes_to_spans(
 
     parsed_strokes = [_normalize_stroke(raw, frame_count=frame_count) for raw in strokes]
 
-    # Index additive bbox_track anchors sharing the same non-empty stroke_id for interpolation.
-    bbox_anchors: dict[str, list[tuple[int, Box]]] = defaultdict(list)
-    for item in parsed_strokes:
+    bbox_groups: dict[str, list[tuple[int, Mapping[str, Any], Box]]] = defaultdict(list)
+    for order, item in enumerate(parsed_strokes):
         if not item["erase"] and item["propagate_mode"] == "bbox_track" and item["stroke_id"]:
             box = brush_stroke_to_box(item, frame_width, frame_height)
             if box is not None:
-                bbox_anchors[item["stroke_id"]].append((item["frame_index"], box))
-    for anchor_list in bbox_anchors.values():
-        anchor_list.sort(key=lambda pair: pair[0])
+                bbox_groups[item["stroke_id"]].append((order, item, box))
 
-    # Apply ordered additive and erase tracks per frame.
-    per_frame_boxes: dict[int, list[Box]] = defaultdict(list)
-    per_frame_erase_boxes: dict[int, list[Box]] = defaultdict(list)
-    for item in parsed_strokes:
+    # Expand each logical bbox stroke once, interpolating through all of its anchors.
+    operations: list[tuple[int, bool, dict[int, Box]]] = []
+    grouped_orders: set[int] = set()
+    for anchors in bbox_groups.values():
+        anchors.sort(key=lambda entry: (entry[1]["frame_index"], entry[0]))
+        grouped_orders.update(entry[0] for entry in anchors)
+        first_item = min(entry[0] for entry in anchors)
+        start = max(0, min(item[1]["start_frame"] for item in anchors))
+        end = min(frame_count - 1, max(item[1]["end_frame"] for item in anchors))
+        anchor_frames: list[tuple[int, Box]] = []
+        for _order, item, box in anchors:
+            frame = item["frame_index"]
+            if anchor_frames and anchor_frames[-1][0] == frame:
+                anchor_frames[-1] = (frame, box)
+            else:
+                anchor_frames.append((frame, box))
+        tracked: dict[int, Box] = {}
+        for fi in range(start, end + 1):
+            left = next((pair for pair in reversed(anchor_frames) if pair[0] <= fi), None)
+            right = next((pair for pair in anchor_frames if pair[0] >= fi), None)
+            if left is None:
+                tracked[fi] = right[1]
+            elif right is None or left[0] == right[0]:
+                tracked[fi] = left[1]
+            else:
+                t = (fi - left[0]) / float(right[0] - left[0])
+                a, b = left[1], right[1]
+                tracked[fi] = Box(
+                    a.x0 + (b.x0 - a.x0) * t,
+                    a.y0 + (b.y0 - a.y0) * t,
+                    a.x1 + (b.x1 - a.x1) * t,
+                    a.y1 + (b.y1 - a.y1) * t,
+                ).clamped(frame_width, frame_height)
+        operations.append((first_item, False, tracked))
+
+    for order, item in enumerate(parsed_strokes):
+        if order in grouped_orders:
+            continue
         anchor_box = brush_stroke_to_box(item, frame_width, frame_height)
         if anchor_box is None:
             continue
-        mode = item["propagate_mode"]
         fi_anchor = item["frame_index"]
-        sf, ef = item["start_frame"], item["end_frame"]
-        if mode == "none":
+        if item["propagate_mode"] == "none":
             tracked = {fi_anchor: anchor_box}
-        elif mode == "bbox_track":
-            sid = item["stroke_id"]
-            peers = [pair for pair in bbox_anchors.get(sid, ()) if pair[0] != fi_anchor] if sid and not item["erase"] else []
-            target = min(peers, key=lambda pair: abs(pair[0] - fi_anchor)) if peers else None
+        elif item["propagate_mode"] == "bbox_track":
             tracked = propagate_brush_bbox(
                 anchor_box,
-                sf,
-                ef,
+                item["start_frame"],
+                item["end_frame"],
                 fi_anchor,
-                target_box=target[1] if target is not None else None,
-                target_frame=target[0] if target is not None else None,
                 frame_width=frame_width,
                 frame_height=frame_height,
             )
-        else:  # optical_flow
+        else:
             tracked = propagate_brush_optical_flow(
                 anchor_box,
                 fi_anchor,
-                sf,
-                ef,
+                item["start_frame"],
+                item["end_frame"],
                 frames=frames,
                 frame_width=frame_width,
                 frame_height=frame_height,
                 search_radius=search_radius,
             )
-        if item["erase"]:
-            for fi, box in tracked.items():
-                if 0 <= fi < frame_count:
-                    per_frame_erase_boxes[fi].append(box)
-        else:
-            for fi, box in tracked.items():
-                if 0 <= fi < frame_count:
-                    per_frame_boxes[fi].append(box)
+        operations.append((order, item["erase"], tracked))
 
-    detections: list[Detection] = []
-    for fi in sorted(per_frame_boxes):
-        boxes = list(per_frame_boxes[fi])
-        for ebox in per_frame_erase_boxes.get(fi, ()):
-            updated: list[Box] = []
-            for b in boxes:
-                remainder = _subtract_erase_box(b, ebox, frame_width, frame_height)
-                if remainder is not None:
-                    updated.append(remainder)
-            boxes = updated
-        if not boxes:
-            continue
-        for b in boxes:
-            detections.append(Detection(fi, forced_kind, 1.0, b))
+    per_frame_boxes: dict[int, list[Box]] = defaultdict(list)
+    for _order, erase, tracked in sorted(operations, key=lambda entry: entry[0]):
+        for fi, box in tracked.items():
+            if not 0 <= fi < frame_count:
+                continue
+            if erase:
+                per_frame_boxes[fi] = [
+                    remainder
+                    for existing in per_frame_boxes[fi]
+                    if (remainder := _subtract_erase_box(existing, box, frame_width, frame_height)) is not None
+                ]
+            else:
+                per_frame_boxes[fi].append(box)
+
+    detections = [
+        Detection(fi, forced_kind, 1.0, box)
+        for fi in sorted(per_frame_boxes)
+        for box in per_frame_boxes[fi]
+    ]
 
     return group_positive_spans(
         detections,

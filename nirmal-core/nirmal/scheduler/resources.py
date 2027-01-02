@@ -373,6 +373,7 @@ def assess_resource_pressure(
     reserve_bytes: int = 0,
     min_free_ram_bytes: int = DEFAULT_MIN_FREE_RAM_BYTES,
     max_ram_load_percent: float = DEFAULT_MAX_RAM_LOAD_PERCENT,
+    device_name: str | None = None,
 ) -> PressureAssessment:
     """Evaluate live RAM/VRAM pressure right before dispatching a task."""
     required = _validate_non_negative_int(required_vram_bytes, "required_vram_bytes")
@@ -406,6 +407,7 @@ def assess_resource_pressure(
             vram_free_bytes,
             cap_ratio=ratio,
             reserve_bytes=reserve_bytes,
+            device_name=device_name,
         )
         usable_bytes = budget.usable_bytes
         if required > budget.usable_bytes:

@@ -13,8 +13,9 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -101,6 +102,10 @@ class _MediaProbe:
     audio_bitrate: int
     color: dict[str, str | None]
     subtitle_codecs: tuple[str | None, ...] = ()
+    audio_codecs: tuple[str | None, ...] = ()
+    subtitle_stream_indexes: tuple[int, ...] = ()
+    width: int = 0
+    height: int = 0
 
     def subtitle_streams_supported_by(self, container: str) -> bool:
         return bool(self.subtitle_codecs) and subtitle_codecs_fit_container(self.subtitle_codecs, container)
@@ -207,6 +212,11 @@ def _is_nvenc_unsupported_error(error: ConvertExecutionError) -> bool:
         for marker in (
             "unsupported codec",
             "unsupported profile",
+            "invalid argument",
+            "option not found",
+            "error setting option",
+            "error initializing output stream",
+            "function not implemented",
             "no capable devices found",
             "no nvenc capable devices",
             "cannot load nvidia",
@@ -285,6 +295,20 @@ def build_filter_chain(
     if output_format != chain[0].removeprefix("format="):
         chain.append(f"format={output_format}")
     return ",".join(chain)
+
+
+def _pad_subsampled_odd_dimensions(
+    filter_chain: str,
+    pixel_format: str,
+    width: int,
+    height: int,
+) -> str:
+    if (
+        pixel_format.casefold() in {"yuv420p", "yuv420p10le", "yuv422p", "nv12", "p010le", "yuvj420p"}
+        and (width % 2 or height % 2)
+    ):
+        return "pad=ceil(iw/2)*2:ceil(ih/2)*2," + filter_chain
+    return filter_chain
 
 
 def resolve_convert_plan(
@@ -495,7 +519,7 @@ def _probe(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> _Me
             "-v",
             "error",
             "-show_entries",
-            "format=duration,size:stream=codec_type,codec_name,pix_fmt,bit_rate,color_primaries,color_transfer,color_space,color_range",
+            "format=duration,size:stream=index,codec_type,codec_name,pix_fmt,width,height,bit_rate,color_primaries,color_transfer,color_space,color_range",
             "-of",
             "json",
             str(path),
@@ -525,6 +549,15 @@ def _probe(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> _Me
         audio_bitrate=audio_bitrate,
         color={key: value if isinstance(value, str) and value not in {"unknown", "N/A", "reserved"} else None for key, value in color.items()},
         subtitle_codecs=subtitle_codecs,
+        audio_codecs=tuple(
+            item.get("codec_name") if isinstance(item.get("codec_name"), str) else None
+            for item in audio
+        ),
+        subtitle_stream_indexes=tuple(
+            int(item["index"]) for item in subtitles if isinstance(item.get("index"), int)
+        ),
+        width=int(video.get("width") or 0),
+        height=int(video.get("height") or 0),
     )
 
 
@@ -598,6 +631,8 @@ def _encode_probe(
     duration: float,
     *,
     cancel_check: Callable[[], bool] | None = None,
+    source_width: int = 0,
+    source_height: int = 0,
 ) -> None:
     _run_command(
         [
@@ -615,7 +650,7 @@ def _encode_probe(
             "0:v:0",
             "-an",
             "-vf",
-            plan.filter_chain,
+            _pad_subsampled_odd_dimensions(plan.filter_chain, plan.pixel_format, source_width, source_height),
             "-fps_mode",
             "passthrough",
             "-c:v",
@@ -726,6 +761,7 @@ def search_optimal_crf(
     workdir: Path,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    plan_override: ResolvedConvertPlan | None = None,
 ) -> SampleSearchResult:
     """Probe representative real clips and bisect CRF/CQ against quality or target size."""
     source_path = Path(source_path)
@@ -733,7 +769,7 @@ def search_optimal_crf(
     workdir.mkdir(parents=True, exist_ok=True)
     encoders = _available_encoders()
     filters = _available_filters()
-    plan = resolve_convert_plan(settings, available_encoders=encoders, available_filters=filters, container=container)
+    plan = plan_override or resolve_convert_plan(settings, available_encoders=encoders, available_filters=filters, container=container)
     source = _probe(source_path, cancel_check=cancel_check)
     windows = _window_starts(source.duration)
 
@@ -753,7 +789,10 @@ def search_optimal_crf(
             xpsnr_scores: list[float] = []
             for index, ((start, duration), reference) in enumerate(zip(windows, references)):
                 probe = probe_root / f"probe-{parameter}-{index}.mkv"
-                _encode_probe(source_path, probe, plan, parameter, start, duration, cancel_check=cancel_check)
+                _encode_probe(
+                    source_path, probe, plan, parameter, start, duration,
+                    cancel_check=cancel_check, source_width=source.width, source_height=source.height,
+                )
                 encoded.append(probe)
                 vmaf, xpsnr = _measure_quality(probe, reference, filters, cancel_check=cancel_check)
                 if vmaf is not None:
@@ -789,7 +828,7 @@ def search_optimal_crf(
         if chosen not in results:
             evaluate(chosen)
         predicted, estimated_vmaf, estimated_xpsnr, metric = results[chosen]
-        floor_warning = estimated_vmaf is None or estimated_vmaf < settings.min_vmaf_floor
+        floor_warning = estimated_vmaf is not None and estimated_vmaf < settings.min_vmaf_floor
         return SampleSearchResult(
             chosen_crf=chosen,
             predicted_bytes=predicted,
@@ -813,12 +852,61 @@ def _decode_verify(path: Path, *, cancel_check: Callable[[], bool] | None = None
 def _color_params_for_policy(source: _MediaProbe, color_policy: str) -> dict[str, str | None]:
     if color_policy == "preserve_source":
         return dict(source.color)
+    source_space = (source.color.get("color_space") or "").casefold()
+    source_transfer = (source.color.get("color_transfer") or "").casefold()
+    if source_space in {"bt2020nc", "bt2020ncl", "bt2020c"} and source_transfer in {"smpte2084", "pq"}:
+        # No tonemapping/colorspace transform runs here, so retain HDR10 tags.
+        return dict(source.color)
     return {
         "color_primaries": "bt709",
         "color_transfer": "bt709",
         "color_space": "bt709",
         "color_range": "tv",
     }
+
+
+def _without_nvenc_uhq_options(plan: ResolvedConvertPlan) -> ResolvedConvertPlan:
+    args = list(plan.video_args)
+    filtered: list[str] = []
+    index = 0
+    while index < len(args):
+        option = args[index]
+        value = args[index + 1] if index + 1 < len(args) else None
+        if (option == "-tune" and value == "uhq") or (option == "-b_ref_mode" and value == "middle"):
+            index += 2
+            continue
+        filtered.append(option)
+        index += 1
+    return replace(plan, video_args=tuple(filtered))
+
+
+def _audio_args_for_container(plan: ResolvedConvertPlan, source: _MediaProbe, container: str) -> tuple[str, ...]:
+    if container == "mp4" and plan.audio_args == ("-c:a", "copy"):
+        incompatible = {"flac", "opus", "vorbis", "dts", "truehd"}
+        if any(codec and (codec.casefold() in incompatible or codec.casefold().startswith("pcm_")) for codec in source.audio_codecs):
+            return ("-c:a", "aac", "-b:a", "192k")
+    return plan.audio_args
+
+
+def _subtitle_map_args(source: _MediaProbe, container: str) -> list[str]:
+    if not source.subtitle_codecs:
+        return []
+    if container == "mp4":
+        supported = {"subrip", "srt", "webvtt", "mov_text"}
+        selected = [
+            index
+            for index, codec in zip(source.subtitle_stream_indexes, source.subtitle_codecs)
+            if codec is not None and codec.casefold() in supported
+        ]
+        return [item for stream_index in selected for item in ("-map", f"0:{stream_index}")] + (
+            ["-c:s", "mov_text"] if selected else []
+        )
+    if not source.subtitle_streams_supported_by(container):
+        return []
+    selected = list(source.subtitle_stream_indexes)
+    return [item for stream_index in selected for item in ("-map", f"0:{stream_index}")] + (
+        ["-c:s", "copy"] if selected else []
+    )
 
 
 def _video_args_with_color(plan: ResolvedConvertPlan, color_params: dict[str, str | None]) -> list[str]:
@@ -865,56 +953,69 @@ def run_convert_encode(
     filters = _available_filters()
     plan = resolve_convert_plan(settings, available_encoders=encoders, available_filters=filters, container=container)
     source = _probe(source_path, cancel_check=cancel_check)
+    if not math.isfinite(source.duration) or source.duration <= 0:
+        raise ConvertExecutionError("The source has no measurable duration.")
     if color_policy == "preserve_source" and _pixel_bit_depth(source.pixel_format) >= 10 and plan.bit_depth < 10:
         raise ValueError("preserve_source requires a 10-bit output for a 10-bit source.")
 
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{output_path.stem}.partial.{uuid.uuid4().hex}.",
+        suffix=output_path.suffix,
+        dir=output_path.parent,
+    )
+    os.close(fd)
+    partial_path = Path(temporary_name)
+    partial_path.unlink(missing_ok=True)
     try:
-        return _execute_convert_encode(
-            source_path=source_path,
-            output_path=output_path,
-            settings=settings,
-            plan=plan,
-            source=source,
-            container=container,
-            color_policy=color_policy,
-            filters=filters,
-            cancel_check=cancel_check,
-            progress_callback=progress_callback,
-            workdir=workdir,
-        )
-    except ConversionCancelled:
-        with contextlib.suppress(OSError):
-            output_path.unlink(missing_ok=True)
-        raise
-    except ConvertExecutionError as exc:
-        with contextlib.suppress(OSError):
-            output_path.unlink(missing_ok=True)
-        if (
-            plan.encoder.endswith("_nvenc")
-            and settings.encoder_preference == "auto"
-            and _is_nvenc_unsupported_error(exc)
-        ):
-            cpu_settings = settings.model_copy(update={"encoder_preference": "cpu"})
-            cpu_plan = resolve_convert_plan(
-                cpu_settings,
-                available_encoders=encoders,
-                available_filters=filters,
-                container=container,
+        active_plan = plan
+        active_settings = settings
+        try:
+            outcome = _execute_convert_encode(
+                source_path=source_path, output_path=partial_path, settings=settings, plan=active_plan,
+                source=source, container=container, color_policy=color_policy, filters=filters,
+                cancel_check=cancel_check, progress_callback=progress_callback, workdir=workdir,
             )
-            return _execute_convert_encode(
-                source_path=source_path,
-                output_path=output_path,
-                settings=cpu_settings,
-                plan=cpu_plan,
-                source=source,
-                container=container,
-                color_policy=color_policy,
-                filters=filters,
-                cancel_check=cancel_check,
-                progress_callback=progress_callback,
-                workdir=workdir,
-            )
-        raise
+        except ConversionCancelled:
+            raise
+        except ConvertExecutionError as first_error:
+            error = first_error
+            if plan.encoder.endswith("_nvenc") and _is_nvenc_unsupported_error(error):
+                simplified = _without_nvenc_uhq_options(plan)
+                if simplified.video_args != plan.video_args:
+                    try:
+                        active_plan = simplified
+                        outcome = _execute_convert_encode(
+                            source_path=source_path, output_path=partial_path, settings=settings, plan=active_plan,
+                            source=source, container=container, color_policy=color_policy, filters=filters,
+                            cancel_check=cancel_check, progress_callback=progress_callback, workdir=workdir,
+                        )
+                    except ConversionCancelled:
+                        raise
+                    except ConvertExecutionError as retry_error:
+                        error = retry_error
+                    else:
+                        os.replace(partial_path, output_path)
+                        return replace(outcome, output_path=output_path)
+                if settings.encoder_preference == "auto" and _is_nvenc_unsupported_error(error):
+                    active_settings = settings.model_copy(update={"encoder_preference": "cpu"})
+                    active_plan = resolve_convert_plan(
+                        active_settings, available_encoders=encoders, available_filters=filters, container=container
+                    )
+                    outcome = _execute_convert_encode(
+                        source_path=source_path, output_path=partial_path, settings=active_settings, plan=active_plan,
+                        source=source, container=container, color_policy=color_policy, filters=filters,
+                        cancel_check=cancel_check, progress_callback=progress_callback, workdir=workdir,
+                    )
+                else:
+                    raise error
+            else:
+                raise
+        os.replace(partial_path, output_path)
+        return replace(outcome, output_path=output_path)
+    finally:
+        with contextlib.suppress(OSError):
+            partial_path.unlink(missing_ok=True)
 
 
 def _execute_convert_encode(
@@ -931,6 +1032,8 @@ def _execute_convert_encode(
     progress_callback: Callable[[dict[str, Any]], None] | None,
     workdir: Path,
 ) -> ConvertOutcome:
+    if not math.isfinite(source.duration) or source.duration <= 0:
+        raise ConvertExecutionError("The source has no measurable duration.")
     sample: SampleSearchResult | None = None
     quality = min(settings.crf, _quality_parameter_max(plan)) if plan.rate_mode == "crf" and settings.crf is not None else None
     if plan.rate_mode != "crf":
@@ -941,6 +1044,7 @@ def _execute_convert_encode(
             workdir=workdir,
             cancel_check=cancel_check,
             progress_callback=progress_callback,
+            plan_override=plan,
         )
         quality = sample.chosen_crf
     if quality is None:
@@ -953,7 +1057,10 @@ def _execute_convert_encode(
         available_filters=filters,
         color_params=color_params,
     )
+    filter_chain = _pad_subsampled_odd_dimensions(filter_chain, plan.pixel_format, source.width, source.height)
     video_args = _video_args_with_color(plan, color_params)
+    audio_args = _audio_args_for_container(plan, source, container)
+    subtitle_args = _subtitle_map_args(source, container)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     command = [
@@ -972,11 +1079,7 @@ def _execute_convert_encode(
         "0:v:0",
         "-map",
         "0:a?",
-        *(
-            ["-map", "0:s?", "-c:s", "copy"]
-            if source.subtitle_streams_supported_by(container)
-            else []
-        ),
+        *subtitle_args,
         "-vf",
         filter_chain,
         "-fps_mode",
@@ -987,15 +1090,12 @@ def _execute_convert_encode(
         plan.pixel_format,
         *video_args,
         *_quality_args(plan.encoder, quality),
-        *plan.audio_args,
+        *audio_args,
         *plan.mux_args,
     ]
-    if color_policy == "preserve_source":
-        for key, option in (("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc"), ("color_space", "-colorspace"), ("color_range", "-color_range")):
-            if source.color.get(key):
-                command += [option, str(source.color[key])]
-    else:
-        command += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
+    for key, option in (("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc"), ("color_space", "-colorspace"), ("color_range", "-color_range")):
+        if color_params.get(key):
+            command += [option, str(color_params[key])]
     command += ["-f", "matroska" if container == "mkv" else "mp4", str(output_path)]
     try:
         _run_command(
@@ -1087,19 +1187,51 @@ def preview_convert_frame(
 ) -> dict[str, Any]:
     """Encode a local one-second GOP window and return the exact selected frame as PNG."""
     source_path, workdir = Path(source_path), Path(workdir)
+    source = _probe(source_path)
+    if not math.isfinite(source.duration) or source.duration <= 0:
+        raise ConvertExecutionError("The source has no measurable duration.")
     timestamps = _frame_timestamps(source_path)
     if frame_index < 0 or frame_index >= len(timestamps):
         raise ValueError("frame_index is outside the source video.")
     workdir.mkdir(parents=True, exist_ok=True)
     filters = _available_filters()
-    source = _probe(source_path)
     container = "mkv" if settings.audio_mode == "opus_128k" else "mp4"
-    plan = resolve_convert_plan(settings, available_encoders=_available_encoders(), available_filters=filters, container=container)
+    encoders = _available_encoders()
+    plan = resolve_convert_plan(settings, available_encoders=encoders, available_filters=filters, container=container)
     if plan.rate_mode == "crf":
         chosen = min(settings.crf, _quality_parameter_max(plan)) if settings.crf is not None else None
         sample = None
     else:
-        sample = search_optimal_crf(source_path, settings, container=container, workdir=workdir)
+        sample = None
+        try:
+            sample = search_optimal_crf(
+                source_path, settings, container=container, workdir=workdir, plan_override=plan
+            )
+        except ConvertExecutionError as first_error:
+            error = first_error
+            if plan.encoder.endswith("_nvenc") and _is_nvenc_unsupported_error(error):
+                simplified = _without_nvenc_uhq_options(plan)
+                if simplified.video_args != plan.video_args:
+                    try:
+                        sample = search_optimal_crf(
+                            source_path, settings, container=container, workdir=workdir, plan_override=simplified
+                        )
+                        plan = simplified
+                        error = None
+                    except ConvertExecutionError as retry_error:
+                        error = retry_error
+                if sample is None and plan.encoder.endswith("_nvenc") and settings.encoder_preference == "auto" and error is not None and _is_nvenc_unsupported_error(error):
+                    cpu_settings = settings.model_copy(update={"encoder_preference": "cpu"})
+                    plan = resolve_convert_plan(
+                        cpu_settings, available_encoders=encoders, available_filters=filters, container=container
+                    )
+                    sample = search_optimal_crf(
+                        source_path, cpu_settings, container=container, workdir=workdir, plan_override=plan
+                    )
+                elif sample is None and plan.encoder.endswith("_nvenc"):
+                    raise error
+            else:
+                raise
         chosen = sample.chosen_crf
     if chosen is None:
         raise ValueError("A preview quality value could not be resolved.")
@@ -1133,30 +1265,45 @@ def preview_convert_frame(
                 str(reference),
             ]
         )
-        _run_command(
-            [
-                _tool("ffmpeg"),
-                "-hide_banner",
-                "-nostdin",
-                "-y",
-                "-i",
-                str(reference),
-                "-vf",
-                plan.filter_chain,
-                "-an",
-                "-fps_mode",
-                "passthrough",
-                "-c:v",
-                plan.encoder,
-                "-pix_fmt",
-                plan.pixel_format,
-                *plan.video_args,
-                *_quality_args(plan.encoder, int(chosen)),
-                "-f",
-                "matroska",
-                str(encoded),
-            ]
-        )
+        def encode_preview(candidate: ResolvedConvertPlan) -> None:
+            _run_command(
+                [
+                    _tool("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-i", str(reference),
+                    "-vf", _pad_subsampled_odd_dimensions(candidate.filter_chain, candidate.pixel_format, source.width, source.height),
+                    "-an", "-fps_mode", "passthrough",
+                    "-c:v", candidate.encoder, "-pix_fmt", candidate.pixel_format,
+                    *candidate.video_args, *_quality_args(candidate.encoder, int(chosen)),
+                    "-f", "matroska", str(encoded),
+                ]
+            )
+
+        active_plan = plan
+        try:
+            encode_preview(active_plan)
+        except ConvertExecutionError as first_error:
+            error = first_error
+            if plan.encoder.endswith("_nvenc") and _is_nvenc_unsupported_error(error):
+                simplified = _without_nvenc_uhq_options(plan)
+                if simplified.video_args != plan.video_args:
+                    try:
+                        encode_preview(simplified)
+                        active_plan = simplified
+                    except ConvertExecutionError as retry_error:
+                        error = retry_error
+                if active_plan is plan and settings.encoder_preference == "auto" and _is_nvenc_unsupported_error(error):
+                    cpu_settings = settings.model_copy(update={"encoder_preference": "cpu"})
+                    cpu_plan = resolve_convert_plan(
+                        cpu_settings,
+                        available_encoders=_available_encoders(),
+                        available_filters=filters,
+                        container=container,
+                    )
+                    encode_preview(cpu_plan)
+                    active_plan = cpu_plan
+                elif active_plan is plan:
+                    raise error
+            else:
+                raise
         local_frame = frame_index - first
         png = subprocess.run(
             [
@@ -1192,7 +1339,7 @@ def preview_convert_frame(
         estimated_xpsnr = sample.estimated_xpsnr if sample and sample.estimated_xpsnr is not None else measured_xpsnr
         vmaf_floor_warning = bool(
             (sample.vmaf_floor_warning if sample else False)
-            or (estimated_vmaf is None or estimated_vmaf < settings.min_vmaf_floor)
+            or (estimated_vmaf is not None and estimated_vmaf < settings.min_vmaf_floor)
         )
         return {
             "png_bytes": png,
@@ -1201,7 +1348,7 @@ def preview_convert_frame(
             "estimated_vmaf": estimated_vmaf,
             "estimated_xpsnr": estimated_xpsnr,
             "chosen_crf": int(chosen),
-            "encoder": plan.encoder,
+            "encoder": active_plan.encoder,
             "vmaf_floor_warning": vmaf_floor_warning,
         }
 

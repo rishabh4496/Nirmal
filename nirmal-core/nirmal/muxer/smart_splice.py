@@ -629,8 +629,8 @@ def _cancelled(cancel_event: threading.Event | None, cancel_check: Any) -> bool:
 
 def _reformat_rgb_frame(av: Any, rgb: Any, *, pix_fmt: str, source_color: tuple[int | None, int | None, int | None, int | None, tuple[int, int] | None]) -> Any:
     frame = av.VideoFrame.from_ndarray(rgb, format="rgb24")
-    src_space = source_color[2]
-    dst_space = source_color[2]
+    raw_space = source_color[2]
+    src_space = raw_space if raw_space not in (None, 0, 2) else None
     src_range = av.video.reformatter.ColorRange.JPEG
     dst_range_value = source_color[3]
     dst_range = (
@@ -640,13 +640,15 @@ def _reformat_rgb_frame(av: Any, rgb: Any, *, pix_fmt: str, source_color: tuple[
     )
     if pix_fmt == "rgb24":
         return frame
-    return frame.reformat(
-        format=pix_fmt,
-        src_colorspace=src_space,
-        dst_colorspace=dst_space,
-        src_color_range=src_range,
-        dst_color_range=dst_range,
-    )
+    kwargs: dict[str, Any] = {
+        "format": pix_fmt,
+        "src_color_range": src_range,
+        "dst_color_range": dst_range,
+    }
+    if src_space is not None:
+        kwargs["src_colorspace"] = src_space
+        kwargs["dst_colorspace"] = src_space
+    return frame.reformat(**kwargs)
 
 
 def _decode_gop_frames(path: Path, inspection: _Inspection, span: GopSpan) -> dict[int, Any]:
@@ -774,7 +776,7 @@ def _encode_dirty_gop(
             encoder.options["profile"] = str(profile).casefold()
             encoder.profile = profile
     except (AttributeError, TypeError, ValueError):
-        pass
+        encoder.options.pop("profile", None)
     if inspection.level is not None:
         try:
             encoder.level = inspection.level
@@ -902,7 +904,7 @@ def _audio_timings_match(
     if src_min_pts >= 0:
         return False
     # Allow only a bounded priming shift when negative edit-list priming is re-zeroed.
-    max_priming_shift = Fraction(4096, 48000)
+    max_priming_shift = Fraction(1024, 48000)
     max_tail_pad = Fraction(2048, 48000)
     shift = out_min_pts - src_min_pts
     if shift < 0 or shift > max_priming_shift:
@@ -1197,7 +1199,7 @@ def execute_smart_gop_splice(
             return None, ("invalid_video_stream",)
         if replacements.expected_hw is not None and replacements.expected_hw != (inspection.height, inspection.width):
             return None, ("replacement_shape_mismatch",)
-        if config.pix_fmt == "yuv420p" and (inspection.width % 2 or inspection.height % 2):
+        if config.pix_fmt.casefold() in {"yuv420p", "yuv420p10le", "yuv422p", "nv12", "p010le", "yuvj420p"} and (inspection.width % 2 or inspection.height % 2):
             return None, ("unsupported_dimensions",)
         if plan.reencoded_gop_count and config.pix_fmt != inspection.pix_fmt:
             return None, ("pix_fmt_mismatch",)
