@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -51,6 +52,77 @@ namespace Nirmal.Bootstrapper
             catch { }
         }
 
+        internal static int RunInPlaceUpdate(string[] args)
+        {
+            string installDir = Arg(args, "install-dir");
+            if (String.IsNullOrWhiteSpace(installDir))
+                installDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Nirmal Studio");
+            installDir = Path.GetFullPath(installDir.Trim().Trim('"'));
+
+            string waitPidRaw = Arg(args, "wait-pid");
+            int waitPid;
+            if (!String.IsNullOrWhiteSpace(waitPidRaw) && Int32.TryParse(waitPidRaw.Trim(), out waitPid) && waitPid > 0)
+            {
+                try
+                {
+                    using (var proc = Process.GetProcessById(waitPid))
+                    {
+                        proc.WaitForExit(20000);
+                    }
+                }
+                catch { }
+                // Give Windows a brief moment to release the executable image mapping after process exit.
+                Thread.Sleep(350);
+            }
+
+            bool relaunch = args.Any(a => String.Equals(a, "--relaunch", StringComparison.OrdinalIgnoreCase));
+            using (var input = Payload())
+            {
+                if (input == null || input.Length < 1024)
+                    throw new IOException("In-place update requires a full installer build with embedded payload.");
+                string staging = Path.Combine(Path.GetTempPath(), "NirmalUpdate-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(staging);
+                string file = Path.Combine(staging, "NirmalUpdateSetup.exe");
+                try
+                {
+                    using (var output = new FileStream(file, FileMode.CreateNew, FileAccess.Write))
+                        input.CopyTo(output, 131072);
+                    var startInfo = new ProcessStartInfo(file)
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WorkingDirectory = staging,
+                        Arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /BOOTSTRAP=1 /DIR=\"" + installDir.Replace("\"", "") + "\""
+                    };
+                    using (var setupProc = Process.Start(startInfo))
+                    {
+                        if (setupProc == null) throw new IOException("Could not launch silent update payload.");
+                        setupProc.WaitForExit();
+                        if (setupProc.ExitCode != 0)
+                            throw new IOException("In-place update installer exited with code " + setupProc.ExitCode + ".");
+                    }
+                }
+                finally
+                {
+                    try { if (Directory.Exists(staging)) Directory.Delete(staging, true); } catch { }
+                }
+            }
+
+            if (relaunch)
+            {
+                string studioExe = Path.Combine(installDir, "nirmal-studio.exe");
+                if (File.Exists(studioExe))
+                {
+                    Process.Start(new ProcessStartInfo(studioExe)
+                    {
+                        UseShellExecute = true,
+                        WorkingDirectory = installDir
+                    });
+                }
+            }
+            return 0;
+        }
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -58,13 +130,26 @@ namespace Nirmal.Bootstrapper
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             string shots = Arg(args, "ui-shots");
             bool silent = args.Any(a => String.Equals(a, "--silent", StringComparison.OrdinalIgnoreCase));
+            bool inPlaceUpdate = args.Any(a => String.Equals(a, "--in-place-update", StringComparison.OrdinalIgnoreCase));
             bool help = args.Any(a => String.Equals(a, "--help", StringComparison.OrdinalIgnoreCase) || String.Equals(a, "-h", StringComparison.OrdinalIgnoreCase));
             bool demo = shots != null || args.Any(a => String.Equals(a, "--ui-demo", StringComparison.OrdinalIgnoreCase)) || Arg(args, "ui-demo") != null;
 
             if (help)
             {
-                Console.WriteLine("Nirmal Studio Setup [--mode=auto|online|offline|patch] [--model-dir=PATH] [--adopt=PATH] [--bundle=PATH] [--silent] [--accept-licenses] [--accept-restricted] [--ui-demo[=fail]] [--ui-shots=DIR]");
+                Console.WriteLine("Nirmal Studio Setup [--mode=auto|online|offline|patch] [--model-dir=PATH] [--adopt=PATH] [--bundle=PATH] [--silent] [--in-place-update --install-dir=DIR --wait-pid=PID --relaunch] [--accept-licenses] [--accept-restricted] [--ui-demo[=fail]] [--ui-shots=DIR]");
                 return 0;
+            }
+
+            if (inPlaceUpdate && !demo)
+            {
+                try { return RunInPlaceUpdate(args); }
+                catch (Exception ex)
+                {
+                    string reason = Preflight.Reason(ex);
+                    LogSetupFailure("In-place update failed: " + ex);
+                    MessageBox.Show("Nirmal Studio could not finish updating automatically:\n\n" + reason, "Nirmal Studio Update", MessageBoxButton.OK, MessageBoxImage.Error);
+                    return 1;
+                }
             }
 
             // Skip single-instance mutex for preview/screenshot capture so parallel renders work cleanly.

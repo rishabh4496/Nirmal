@@ -364,12 +364,13 @@ async fn download_and_stage_update(
 
 #[tauri::command]
 async fn apply_staged_update(
+    app: tauri::AppHandle,
     runtime: State<'_, std::sync::Arc<CoreRuntime>>,
     staged_id: Option<String>,
     launch_after: Option<bool>,
 ) -> Result<updater::ApplyUpdateResult, updater::UpdateError> {
     let runtime = std::sync::Arc::clone(&runtime);
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let staged_id = staged_id.ok_or_else(|| updater::UpdateError {
             code: "missing_staged_id".to_owned(),
             message: "A staged update ID is required.".to_owned(),
@@ -399,7 +400,18 @@ async fn apply_staged_update(
     .map_err(|error| updater::UpdateError {
         code: "update_apply_task_failed".to_owned(),
         message: error.to_string(),
-    })?
+    })??;
+
+    // Exit cleanly so the detached --in-place-update installer can swap nirmal-studio.exe
+    // and relaunch the updated version seamlessly.
+    if result.launched_installer && result.requires_restart {
+        let app_to_exit = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            app_to_exit.exit(0);
+        });
+    }
+    Ok(result)
 }
 
 fn stop_core_runtime_for_update(runtime: &CoreRuntime) -> Result<(), updater::UpdateError> {

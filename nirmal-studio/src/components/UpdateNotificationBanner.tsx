@@ -234,10 +234,10 @@ export function UpdateNotificationBanner({
                 {flowState === 'staging'
                   ? 'Downloading…'
                   : flowState === 'applying'
-                    ? 'Applying…'
+                    ? 'Installing & Restarting…'
                     : flowState === 'error'
                       ? 'Retry Update'
-                      : 'Update Now'}
+                      : 'Download & Update Now'}
               </button>
               <button
                 type="button"

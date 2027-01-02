@@ -468,7 +468,7 @@ pub fn apply_staged_update(
         }
     }
     match staged.kind {
-        AssetKind::NsisExe => apply_nsis(ctx, staged, launch_after),
+        AssetKind::NsisExe => apply_nsis(ctx, staged, install_dir, launch_after),
         AssetKind::PortableZip => apply_portable(ctx, staged, install_dir),
     }
 }
@@ -545,6 +545,7 @@ pub fn verify_staged_update_payload(
 fn apply_nsis(
     ctx: &UpdaterContext,
     staged: &StagedUpdate,
+    install_dir: &Path,
     launch_after: bool,
 ) -> Result<ApplyUpdateResult, UpdateError> {
     if staged.payload_path.extension().and_then(|ext| ext.to_str()) != Some("exe") {
@@ -564,6 +565,11 @@ fn apply_nsis(
         });
     }
     let mut command = Command::new(&staged.payload_path);
+    command
+        .arg("--in-place-update")
+        .arg(format!("--install-dir={}", install_dir.display()))
+        .arg(format!("--wait-pid={}", std::process::id()))
+        .arg("--relaunch");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

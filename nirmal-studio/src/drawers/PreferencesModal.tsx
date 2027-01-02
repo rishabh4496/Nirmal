@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { UpdateNotificationBanner, type UpdateNotificationBannerProps } from '../components/UpdateNotificationBanner'
 import { PERFORMANCE_MODES, type PerformanceMode } from '../components/upscale/types'
 import { validateManifestUrl } from '../lib/updaterClient'
 import { SCENE_EFFECTS, scenePrefsActions, scenePrefsStore, useScenePrefs, type SceneEffectId } from '../scene/scenePrefsStore'
@@ -75,6 +76,7 @@ export interface PreferencesModalProps {
   onAutoCheckChange: (enabled: boolean) => void
   onCheckForUpdates: () => void
   updateMessage: string | null
+  updateBanner?: UpdateNotificationBannerProps
   allowCpuFallback: boolean
   onAllowCpuFallbackChange: (allow: boolean) => void
 }
@@ -101,7 +103,7 @@ const PREFS_STYLES = `
 
 export function PreferencesModal({
   open, onClose, manifestUrl, onSaveManifestUrl, autoCheckEnabled, onAutoCheckChange, onCheckForUpdates, updateMessage,
-  allowCpuFallback, onAllowCpuFallbackChange,
+  updateBanner, allowCpuFallback, onAllowCpuFallbackChange,
 }: PreferencesModalProps) {
   const theme = useThemeStore((state) => state.theme)
   const performanceMode = useQueueStore((state) => state.performanceMode)
@@ -222,6 +224,7 @@ export function PreferencesModal({
           />
         </label>
         {updateMessage ? <p className="op-prefs-note" role="status">{updateMessage}</p> : null}
+        {updateBanner ? <UpdateNotificationBanner {...updateBanner} /> : null}
       </section>
     </div>
   )

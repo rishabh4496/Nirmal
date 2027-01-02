@@ -205,6 +205,7 @@ function useUpdater() {
   useEffect(() => {
     if (!isTauri()) return
     let active = true
+    let pollTimer: number | undefined
     let unlisten: (() => void) | null = null
     void listenUpdateProgress((event) => { if (active) setProgress(event) })
       .then((stop) => { if (active) unlisten = stop; else stop() })
@@ -219,10 +220,15 @@ function useUpdater() {
         saveCustomManifestUrl(state.feed_url)
       }
       if (!state.auto_check_enabled) return
-      const result = await checkForUpdates({ manual: false, manifestUrl: stored || state.feed_url || undefined })
-      if (active) setCheckResult(result)
+      const feed = stored || state.feed_url || undefined
+      const poll = async () => {
+        const result = await checkForUpdates({ manual: false, manifestUrl: feed })
+        if (active) setCheckResult(result)
+      }
+      await poll()
+      pollTimer = window.setInterval(() => { void poll() }, 10 * 60 * 1000)
     })().catch(() => undefined)
-    return () => { active = false; unlisten?.() }
+    return () => { active = false; window.clearInterval(pollTimer); unlisten?.() }
   }, [])
 
   const check = async (manifestOverride?: string) => {
@@ -285,6 +291,14 @@ export default function App({ onOpenOutputFile }: AppProps = {}) {
     if (result && !result.ok) showError(result.message)
   }
 
+  const updateBannerProps = {
+    checkResult: updater.checkResult,
+    updateState: updater.updateState,
+    manifestUrl: updater.manifestUrl || undefined,
+    progress: updater.progress,
+    onSnoozed: (state: UpdateState) => updater.setUpdateState(state),
+  }
+
   return (
     <>
       <Studio
@@ -294,13 +308,7 @@ export default function App({ onOpenOutputFile }: AppProps = {}) {
             connection, preflight, activeFps, isProcessing: isInferring,
             health: runtime.health, capabilities: runtime.capabilities,
           },
-          update: {
-            checkResult: updater.checkResult,
-            updateState: updater.updateState,
-            manifestUrl: updater.manifestUrl || undefined,
-            progress: updater.progress,
-            onSnoozed: (state) => updater.setUpdateState(state),
-          },
+          update: updateBannerProps,
         }}
         notice={notice}
         onError={showError}
@@ -319,6 +327,7 @@ export default function App({ onOpenOutputFile }: AppProps = {}) {
         onAutoCheckChange={updater.setAutoCheck}
         onCheckForUpdates={() => { void updater.check() }}
         updateMessage={updater.message}
+        updateBanner={updateBannerProps}
         allowCpuFallback={allowCpu}
         onAllowCpuFallbackChange={changeAllowCpu}
       />
