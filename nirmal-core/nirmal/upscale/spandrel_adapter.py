@@ -89,6 +89,10 @@ class _SpandrelFrameAdapter:
         self._precision = "fp16" if self._autocast_fp16 else str(model_dtype).removeprefix("torch.")
         self._scale = int(descriptor.scale)
 
+    def set_input_geometry(self, input_geometry: StreamGeometry) -> None:
+        """Update per-stream metadata when a resident model serves another clip."""
+        self._input_geometry = input_geometry
+
     @staticmethod
     def _should_use_fp16(precision: str, device: object, torch: object) -> bool:
         if getattr(device, "type", None) != "cuda" or precision == "fp32":
@@ -208,9 +212,14 @@ class _SpandrelFrameAdapter:
         model_dtype = self._torch.float32 if autocast_fp16 else getattr(
             self, "_model_dtype", getattr(self, "_dtype", self._torch.float32)
         )
-        value = images.to(dtype=model_dtype).contiguous()
+        # ``process_window`` already hands CUDA tensors to this method in
+        # channels-last form. Preserve that layout instead of materializing a
+        # contiguous NCHW copy and converting it back on every frame.
+        value = images.to(dtype=model_dtype)
         if self._device.type == "cuda":
             value = value.contiguous(memory_format=self._torch.channels_last)
+        else:
+            value = value.contiguous()
         result = self._run_with_oom_tiles(value)
         return result.clamp(0.0, 1.0)
 
@@ -284,12 +293,13 @@ class _SpandrelFrameAdapter:
             result_array = (
                 result[0]
                 .detach()
-                .to(device="cpu", dtype=self._torch.float32)
                 .clamp(0.0, 1.0)
                 .mul(255.0)
                 .round()
                 .to(self._torch.uint8)
                 .permute(1, 2, 0)
+                .contiguous()
+                .to(device="cpu")
                 .numpy()
             )
             expected_shape = (

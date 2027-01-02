@@ -1273,13 +1273,14 @@ class _PreviewCache:
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.adapters: dict[tuple[str, str, int, int], Any] = {}
+        self.adapters: dict[tuple[str, str], Any] = {}
 
     def adapter(self, model_id: str, root: Path, width: int, height: int, geometry: Any) -> Any:
-        key = (model_id, str(root.resolve()), width, height)
+        key = (model_id, str(root.resolve()))
         with self.lock:
             existing = self.adapters.get(key)
             if existing is not None:
+                existing.set_input_geometry(geometry)
                 return existing
             # Keep at most one GPU model resident for previews.
             self.adapters.clear()

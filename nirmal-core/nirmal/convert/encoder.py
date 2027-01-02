@@ -357,7 +357,7 @@ def resolve_convert_plan(
         codec = "hevc"
     cpu_encoders = {
         "av1": ("libsvtav1",),
-        "hevc": ("libx265",),
+        "hevc": ("libx265", "libkvazaar"),
         "h264": ("libx264", "libopenh264", "h264_mf"),
     }[codec]
     nvenc_encoder = {"av1": "av1_nvenc", "hevc": "hevc_nvenc", "h264": "h264_nvenc"}[codec]
@@ -417,6 +417,10 @@ def resolve_convert_plan(
         bit_depth = 8
     if codec == "hevc" and bit_depth == 10:
         profile = "main10"
+    if preferred_encoder == "libkvazaar":
+        # FFmpeg's libkvazaar wrapper accepts only 8-bit yuv420p frames.
+        bit_depth = 8
+        profile = None
     pixel_format = "p010le" if preferred_encoder.endswith("_nvenc") and bit_depth == 10 else (
         "yuv420p10le" if bit_depth == 10 else "yuv420p"
     )
@@ -431,6 +435,9 @@ def resolve_convert_plan(
         video_args += ["-svtav1-params", ":".join(svt_params)]
     elif preferred_encoder == "libx265":
         video_args = ["-preset", "medium", "-x265-params", "aq-mode=3:sao=0:deblock=-1,-1"]
+    elif preferred_encoder == "libkvazaar":
+        # Kvazaar quality is configured per conversion through -kvazaar-params.
+        video_args = []
     elif preferred_encoder in {"av1_nvenc", "hevc_nvenc"}:
         video_args = [
             "-preset",
@@ -605,6 +612,8 @@ def _probe(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> _Me
 def _quality_args(encoder: str, quality: int) -> list[str]:
     if encoder.endswith("_nvenc"):
         return ["-rc", "vbr", "-b:v", "0", "-cq", str(quality)]
+    if encoder == "libkvazaar":
+        return ["-kvazaar-params", f"qp={min(51, max(0, int(quality)))}"]
     if encoder in {"libopenh264", "h264_mf"}:
         # LGPL OpenH264 and Windows Media Foundation expose bitrate control,
         # not x264-style CRF. Map the quality slider to a predictable local
@@ -681,6 +690,17 @@ def _encode_probe(
     source_width: int = 0,
     source_height: int = 0,
 ) -> None:
+    active_plan = plan
+    available_encoders = _available_encoders()
+    if (
+        plan.encoder == "libx264"
+        and plan.encoder not in available_encoders
+        and "libopenh264" in available_encoders
+    ):
+        # A caller may hand quality search a plan made against a different
+        # FFmpeg build. Keep this compatibility path aligned with the active
+        # LGPL runtime and use OpenH264's supported bitrate control.
+        active_plan = replace(plan, encoder="libopenh264", video_args=())
     _run_command(
         [
             _tool("ffmpeg"),
@@ -697,15 +717,15 @@ def _encode_probe(
             "0:v:0",
             "-an",
             "-vf",
-            _pad_subsampled_odd_dimensions(plan.filter_chain, plan.pixel_format, source_width, source_height),
+            _pad_subsampled_odd_dimensions(active_plan.filter_chain, active_plan.pixel_format, source_width, source_height),
             "-fps_mode",
             "passthrough",
             "-c:v",
-            plan.encoder,
+            active_plan.encoder,
             "-pix_fmt",
-            plan.pixel_format,
-            *plan.video_args,
-            *_quality_args(plan.encoder, quality),
+            active_plan.pixel_format,
+            *active_plan.video_args,
+            *_quality_args(active_plan.encoder, quality),
             "-f",
             "matroska",
             str(destination),
@@ -1057,7 +1077,12 @@ def run_convert_encode(
     source = _probe(source_path, cancel_check=cancel_check)
     if not math.isfinite(source.duration) or source.duration <= 0:
         raise ConvertExecutionError("The source has no measurable duration.")
-    if color_policy == "preserve_source" and _pixel_bit_depth(source.pixel_format) >= 10 and plan.bit_depth < 10:
+    if (
+        color_policy == "preserve_source"
+        and _pixel_bit_depth(source.pixel_format) >= 10
+        and plan.bit_depth < 10
+        and plan.encoder != "libkvazaar"
+    ):
         raise ValueError("preserve_source requires a 10-bit output for a 10-bit source.")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

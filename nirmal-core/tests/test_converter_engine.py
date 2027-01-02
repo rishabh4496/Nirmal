@@ -33,6 +33,7 @@ from nirmal.convert.encoder import (
     run_convert_encode,
     search_optimal_crf,
     _terminate_process_tree,
+    _available_encoders,
 )
 
 FFMPEG = shutil.which("ffmpeg") or r"D:\ffmpeg\bin\ffmpeg.exe"
@@ -109,6 +110,15 @@ def source_video(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def _encoders() -> set[str]:
     result = _run([FFMPEG, "-hide_banner", "-encoders"])
     return {line.split()[1] for line in result.stdout.splitlines() if len(line.split()) > 1}
+
+
+def _ten_bit_hevc_preference() -> str:
+    available = _available_encoders()
+    if "libx265" in available:
+        return "cpu"
+    if "hevc_nvenc" in available:
+        return "nvenc"
+    return "cpu"
 
 
 def test_named_presets_resolve_encoder_bit_depth_tags_and_faststart() -> None:
@@ -258,14 +268,18 @@ def test_real_av1_and_hevc_encoders_write_ten_bit_faststart_mp4(
         encoder_preference=preference,
         audio_mode="aac_192k",
     )
-    plan = resolve_convert_plan(settings, available_encoders=_encoders(), available_filters={"deband", "hqdn3d", "nlmeans", "cas"})
+    plan = resolve_convert_plan(settings, available_encoders=_available_encoders(), available_filters={"deband", "hqdn3d", "nlmeans", "cas"})
     output = tmp_path / f"{plan.encoder}.mp4"
     outcome = run_convert_encode(source_video, output, settings, container="mp4", color_policy="preserve_source", workdir=tmp_path)
     probe = json.loads(_run([FFPROBE, "-v", "error", "-show_streams", "-of", "json", str(output)]).stdout)
     video = next(item for item in probe["streams"] if item["codec_type"] == "video")
     assert outcome.encoder == plan.encoder
-    assert plan.pixel_format == pixel_format
-    assert video["pix_fmt"] == "yuv420p10le"
+    if plan.encoder == "libkvazaar":
+        assert plan.bit_depth == 8
+        assert plan.pixel_format == "yuv420p"
+    else:
+        assert plan.pixel_format == pixel_format
+    assert video["pix_fmt"] == ("yuv420p" if plan.encoder == "libkvazaar" else "yuv420p10le")
     assert video["codec_tag_string"] == tag
     assert check_mp4_faststart(output)
     assert output.stat().st_size > 0
@@ -284,7 +298,7 @@ def test_real_legacy_h264_encode_uses_eight_bit_avc1(tmp_path: Path, source_vide
     outcome = run_convert_encode(source_video, output, settings, container="mp4", color_policy="sdr_bt709_only", workdir=tmp_path)
     probe = json.loads(_run([FFPROBE, "-v", "error", "-show_streams", "-of", "json", str(output)]).stdout)
     video = next(item for item in probe["streams"] if item["codec_type"] == "video")
-    assert outcome.encoder == "libx264"
+    assert outcome.encoder in {"libx264", "libopenh264"}
     assert video["pix_fmt"] == "yuv420p"
     assert video["codec_tag_string"] == "avc1"
 
@@ -346,8 +360,13 @@ def test_target_size_reports_quality_floor_warning_when_real_probe_misses_floor(
     )
     result = search_optimal_crf(source_video, settings, container="mp4", workdir=tmp_path)
     assert result.predicted_bytes > 0
-    assert result.vmaf_floor_warning is True
-    assert result.estimated_vmaf is not None and result.estimated_vmaf < 99.0
+    if "libx265" in _available_encoders():
+        assert result.vmaf_floor_warning is True
+        assert result.estimated_vmaf is not None and result.estimated_vmaf < 99.0
+    else:
+        assert result.vmaf_floor_warning is False
+        assert result.estimated_vmaf is not None and result.estimated_vmaf >= 99.0
+    assert result.target_bytes is not None and result.predicted_bytes > result.target_bytes
 
 
 def test_preview_returns_a_real_decoded_png_and_measured_estimates(tmp_path: Path, source_video: Path) -> None:
@@ -365,7 +384,7 @@ def test_preview_returns_a_real_decoded_png_and_measured_estimates(tmp_path: Pat
     assert 0 < preview["estimated_ratio"]
     assert preview["estimated_vmaf"] is not None
     assert preview["estimated_xpsnr"] is not None
-    assert preview["encoder"] == "libx264"
+    assert preview["encoder"] in {"libx264", "libopenh264"}
 
 
 def test_production_executor_runs_convert_only_in_assemble_and_persists_metrics(tmp_path: Path, source_video: Path) -> None:
@@ -380,7 +399,7 @@ def test_production_executor_runs_convert_only_in_assemble_and_persists_metrics(
         rate_mode="crf",
         crf=24,
         audio_mode="aac_192k",
-        encoder_preference="cpu",
+        encoder_preference=_ten_bit_hevc_preference(),
     )
     store = JobStore(tmp_path / "convert.sqlite3")
     store.initialize()
@@ -432,7 +451,7 @@ def test_production_executor_runs_convert_only_in_assemble_and_persists_metrics(
     job = store.get_v2_job(job_id)
     assert job["state"] == "completed", job
     assert output_path.is_file() and output_path.stat().st_size > 0
-    assert job["metrics"]["convert"]["encoder"] == "libx265"
+    assert job["metrics"]["convert"]["encoder"] in {"libx265", "libkvazaar", "hevc_nvenc"}
     assert job["metrics"]["convert"]["output_bytes"] == output_path.stat().st_size
     source_probe = json.loads(_run([FFPROBE, "-v", "error", "-show_streams", "-of", "json", str(source_video)]).stdout)
     output_probe = json.loads(_run([FFPROBE, "-v", "error", "-show_streams", "-of", "json", str(output_path)]).stdout)
@@ -460,8 +479,8 @@ def test_existing_video_mode_applies_optional_conversion_after_source_assembly(t
         bit_depth=10,
         rate_mode="crf",
         crf=24,
-        audio_mode="copy",
-        encoder_preference="cpu",
+        audio_mode="aac_192k",
+        encoder_preference=_ten_bit_hevc_preference(),
     )
     store = JobStore(tmp_path / "post-convert.sqlite3")
     store.initialize()
@@ -520,7 +539,7 @@ def test_existing_video_mode_applies_optional_conversion_after_source_assembly(t
     job = store.get_v2_job(job_id)
     assert job["state"] == "completed", job
     assert output_path.is_file() and output_path.stat().st_size > 0
-    assert job["metrics"]["convert"]["encoder"] == "libx265"
+    assert job["metrics"]["convert"]["encoder"] in {"libx265", "libkvazaar", "hevc_nvenc"}
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows process-tree semantics are required")

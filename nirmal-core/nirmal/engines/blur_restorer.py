@@ -1006,11 +1006,11 @@ class BlurRestorerClient:
     def _infer_tile(self, tile_rgb: np.ndarray) -> np.ndarray:
         return self._infer_tiles([tile_rgb])[0]
 
-    def _infer_tiles(self, tiles_rgb: Sequence[np.ndarray]) -> list[np.ndarray]:
+    def _predict_tile_batch(self, tiles_rgb: Sequence[np.ndarray]) -> tuple[object, bool]:
         if self._descriptor is None:
             raise RuntimeError("BlurRestorerClient is closed")
         if not tiles_rgb:
-            return []
+            raise ValueError("a Restormer inference batch cannot be empty")
         torch = self._torch
         expected_shape = tiles_rgb[0].shape
         if any(tile.shape != expected_shape for tile in tiles_rgb):
@@ -1030,17 +1030,30 @@ class BlurRestorerClient:
                     if not self._is_dtype_error(exc):
                         raise
                     self._disable_autocast()
+                    autocast_used = False
                     prediction = self._descriptor(image)
             else:
                 prediction = self._descriptor(image)
+        if tuple(prediction.shape) != (len(tiles_rgb), 3, expected_shape[0], expected_shape[1]):
+            raise ValueError(
+                f"Restormer returned batch shape {tuple(prediction.shape)}; "
+                f"expected {(len(tiles_rgb), 3, expected_shape[0], expected_shape[1])}"
+            )
+        return prediction.detach(), autocast_used
+
+    def _infer_tiles(self, tiles_rgb: Sequence[np.ndarray]) -> list[np.ndarray]:
+        if not tiles_rgb:
+            return []
+        torch = self._torch
+        expected_shape = tiles_rgb[0].shape
+        prediction, autocast_used = self._predict_tile_batch(tiles_rgb)
         # The required GPU-to-CPU copy already synchronizes the stream. Validate
         # on the host after that copy rather than issuing one or two extra .item()
         # synchronization points for every tile batch.
         host_prediction = prediction.detach().to(device="cpu", dtype=torch.float32).permute(0, 2, 3, 1).numpy()
         if not np.isfinite(host_prediction).all() and autocast_used and self._autocast_fp16:
             self._disable_autocast()
-            with torch.inference_mode():
-                prediction = self._descriptor(image)
+            prediction, _ = self._predict_tile_batch(tiles_rgb)
             host_prediction = prediction.detach().to(device="cpu", dtype=torch.float32).permute(0, 2, 3, 1).numpy()
         if not np.isfinite(host_prediction).all():
             raise ValueError("Restormer returned non-finite output")
@@ -1058,8 +1071,6 @@ class BlurRestorerClient:
         tile_width = min(self.config.tile_size, width)
         y_starts = _tile_starts(height, tile_height, min(self.config.tile_overlap, tile_height - 1))
         x_starts = _tile_starts(width, tile_width, min(self.config.tile_overlap, tile_width - 1))
-        accumulation = np.zeros((height, width, 3), dtype=np.float32)
-        weight_sum = np.zeros((height, width), dtype=np.float32)
         tiles: list[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]] = []
         for yi, top in enumerate(y_starts):
             y_weights = _cosine_axis_weights(top, tile_height, y_starts, yi)
@@ -1067,25 +1078,75 @@ class BlurRestorerClient:
                 x_weights = _cosine_axis_weights(left, tile_width, x_starts, xi)
                 tile = padded_rgb[top : top + tile_height, left : left + tile_width]
                 tiles.append((top, left, y_weights, x_weights, tile))
-        batch_size = self.config.tile_batch_size if self.device.type == "cuda" else 1
-        for start in range(0, len(tiles), batch_size):
-            tile_batch = tiles[start : start + batch_size]
-            predictions = self._infer_tiles([tile[4] for tile in tile_batch])
-            for (top, left, y_weights, x_weights, _), prediction in zip(
-                tile_batch, predictions
-            ):
-                _accumulate_weighted_tile(
-                    accumulation,
-                    weight_sum,
-                    prediction,
-                    top,
-                    left,
-                    y_weights,
-                    x_weights,
-                )
+
+        if self.device.type == "cuda":
+            return self._infer_tiled_cuda(tiles, height, width)
+
+        accumulation = np.zeros((height, width, 3), dtype=np.float32)
+        weight_sum = np.zeros((height, width), dtype=np.float32)
+        for tile in tiles:
+            top, left, y_weights, x_weights, source = tile
+            prediction = self._infer_tiles([source])[0]
+            _accumulate_weighted_tile(
+                accumulation,
+                weight_sum,
+                prediction,
+                top,
+                left,
+                y_weights,
+                x_weights,
+            )
         if np.any(weight_sum <= 0.0):
             raise RuntimeError("cosine tile blending left uncovered pixels")
         return np.rint(np.clip(accumulation / weight_sum[..., None], 0.0, 255.0)).astype(np.uint8)
+
+    def _infer_tiled_cuda(
+        self,
+        tiles: Sequence[tuple[int, int, np.ndarray, np.ndarray, np.ndarray]],
+        height: int,
+        width: int,
+    ) -> np.ndarray:
+        """Blend FP32 tile predictions on CUDA and copy the final uint8 image once."""
+        torch = self._torch
+        canvas = torch.zeros((1, 3, height, width), device=self.device, dtype=torch.float32)
+        weight_sum = torch.zeros((1, 1, height, width), device=self.device, dtype=torch.float32)
+        valid = torch.ones((), device=self.device, dtype=torch.bool)
+        used_autocast = False
+        batch_size = self.config.tile_batch_size
+        for start in range(0, len(tiles), batch_size):
+            tile_batch = tiles[start : start + batch_size]
+            predictions, autocast_used = self._predict_tile_batch([tile[4] for tile in tile_batch])
+            used_autocast = used_autocast or autocast_used
+            valid = valid & torch.isfinite(predictions).all()
+            predictions = predictions.to(dtype=torch.float32)
+            for prediction, (top, left, y_weights, x_weights, _source) in zip(predictions, tile_batch):
+                tile_height, tile_width = prediction.shape[-2:]
+                y_weight = torch.as_tensor(y_weights, device=self.device, dtype=torch.float32)
+                x_weight = torch.as_tensor(x_weights, device=self.device, dtype=torch.float32)
+                weights = (y_weight[:, None] * x_weight[None, :]).view(1, 1, tile_height, tile_width)
+                region = (..., slice(top, top + tile_height), slice(left, left + tile_width))
+                canvas[region] += prediction.unsqueeze(0) * weights
+                weight_sum[region] += weights
+
+        blended = canvas / weight_sum.clamp_min(1.0e-12)
+        quantized = (
+            blended.mul(255.0)
+            .round()
+            .clamp(0.0, 255.0)
+            .to(torch.uint8)
+            .permute(0, 2, 3, 1)
+            .contiguous()
+        )
+        # Transfer validity beside the image so finite-output validation adds no
+        # per-batch GPU-to-CPU synchronization or extra device-to-host copy.
+        packed = torch.cat((quantized.reshape(-1), valid.to(torch.uint8).reshape(1)))
+        host = packed.to(device="cpu").numpy()
+        if host[-1] == 0:
+            if used_autocast and self._autocast_fp16:
+                self._disable_autocast()
+                return self._infer_tiled_cuda(tiles, height, width)
+            raise ValueError("Restormer returned non-finite output")
+        return np.ascontiguousarray(host[:-1].reshape(height, width, 3))
 
     def restore_blur_crop(self, crop_rgb: np.ndarray) -> np.ndarray:
         """Restore a context crop and preserve its low-frequency color balance."""
