@@ -444,7 +444,7 @@ def test_convert_preview_real_end_to_end_route(api, generated_videos) -> None:
     assert body["rendered_data_url"].startswith("data:image/png;base64,")
     assert body["image_data_url"] == body["rendered_data_url"]
     est = body["convert_estimate"]
-    assert est["encoder"] == "libx264"
+    assert est["encoder"] in {"libx264", "libopenh264"}
     assert est["estimated_bytes"] > 0
     assert est["estimated_ratio"] > 0
     assert isinstance(est["vmaf_floor_warning"], bool)

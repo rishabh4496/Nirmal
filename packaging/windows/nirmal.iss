@@ -1,5 +1,5 @@
 #define AppName "Nirmal Studio"
-#define AppVersion "2.0.4"
+#define AppVersion "2.0.5"
 #define AppPublisher "Nirmal Contributors"
 
 #ifndef IncludeRuntime
@@ -80,6 +80,9 @@ Name: "online"; Description: "Online/automatic mode (download missing runtime an
 Name: "offline"; Description: "Install from the adjacent offline payload bundle"; GroupDescription: "Bootstrap mode:"; Flags: exclusive unchecked
 Name: "patch"; Description: "Reuse validated runtime and model assets from this installation"; GroupDescription: "Bootstrap mode:"; Flags: exclusive unchecked
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\nirmal-core-runtime"
 
 [Files]
 Source: "{#StudioExe}"; DestDir: "{app}"; DestName: "nirmal-studio.exe"; Flags: ignoreversion

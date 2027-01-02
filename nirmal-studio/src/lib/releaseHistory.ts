@@ -25,6 +25,27 @@ export interface ResolvedReleaseEntry extends ReleaseHistoryEntry {
 
 export const RELEASE_HISTORY: readonly ReleaseHistoryEntry[] = [
   {
+    version: '2.0.5',
+    date: '2027-01-02',
+    title: 'Full-Clip RF-DETR Worker, Faster GPU Hot Paths, In-Place Self-Updater Hardening & 5-Theme UI Polish',
+    summary: 'Fixes silent in-place self-updates, extends persistent GPU RF-DETR detection to full-clip V2 jobs, accelerates SPAN 4× and Restormer GPU hot paths, adds LGPL FFmpeg HEVC (libkvazaar) support, and eliminates 57+ verified UI, updater, and pipeline bugs.',
+    improvements: [
+      '1.43× faster SPAN 4× GPU upscale (132 ms -> 92 ms on RTX 4070) via GPU uint8 quantization before D2H (177 MB -> 44 MB), zero channels-last roundtrip, and resolution-independent preview model caching.',
+      'Faster Restormer GPU deblur (1,161 ms -> 1,114 ms on RTX 4070) with CUDA tile overlap accumulation and single packed uint8 D2H transfer (14.2 MB -> 2.76 MB).',
+      'Persistent worker-backed RF-DETR GPU detection for full-clip V2 jobs (577 frames / 702 detections verified in 37.9 s on RTX 4070) with guaranteed worker cleanup on job exit.',
+      'LGPL FFmpeg 9.1 CPU HEVC fallback via libkvazaar (-kvazaar-params qp=) alongside NVENC and OpenH264.',
+      'Hardened 1-click self-updater with SemVer prerelease/downgrade/min_supported_version enforcement, URL/path-traversal guards, automatic core restart on apply failure, and UTF-16 models.path decoding.',
+      'Zero-re-render Studio canvas isolation during 50 ms live log bursts, light-theme (Frosted Silica) Terminal contrast, and full 5-theme + Splash automated Visual QA coverage (163/163 checks).',
+    ],
+    bugFixes: [
+      'Fixed critical --in-place-update silent abort in Inno Setup (added explicit /INPLACE=1 mode preserving existing models.path and skipping interactive pages) plus ProcessRunner quoting and single-instance wait bounds.',
+      'Fixed full-clip V2 jobs failing when host Python lacked rfdetr, aligned Turbo model routing, bounded terminal AAC audio tolerance, and logged post-stage VRAM cap overruns.',
+      'Fixed InfoTip Escape key trap (refocusing the trigger immediately reopened the popover and blocked Preferences Escape), TopBar menus closing on pinned InfoTip clicks, and traceback frames inflating Terminal error counts.',
+      'Fixed Min VMAF floor input rejecting typed digits, 4K brush stroke truncation & multi-touch bleed, transport hotkeys acting behind open modals, snoozed update banner hiding Preferences history, AV1->H.264->AV1 10-bit loss, and idle Compare loupe RAF spin.',
+      'Fixed startup pruning of unplugged external drives in weightsRoots and strict mandatory SHA-256 verification on custom bootstrapper archive URLs.',
+    ],
+  },
+  {
     version: '2.0.4',
     date: '2027-01-02',
     title: 'Real GPU RF-DETR, All-Mode Engine Fixes, Interactive Tier 1/2, (i) InfoTips, TopBar Terminal & Multi-Select Stages',

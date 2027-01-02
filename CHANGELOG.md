@@ -4,6 +4,24 @@ All notable releases, improvements, and bug fixes for Nirmal Studio from `v1.0.0
 
 ---
 
+## v2.0.5 (2027-01-02) — Full-Clip RF-DETR Worker, Faster GPU Hot Paths, In-Place Self-Updater Hardening & 5-Theme UI Polish
+**Improvements & New Features**
+- **1.43× faster SPAN 4× GPU upscale (`132 ms` → `92 ms` on RTX 4070):** Quantizes to `uint8` on CUDA before D2H (`177 MB` → `44 MB`), removes redundant channels-last roundtrips, and caches warm preview models across resolutions.
+- **Faster Restormer GPU deblur (`1,161 ms` → `1,114 ms` on RTX 4070):** Accumulates cosine-feathered tiles on CUDA with a single packed `uint8` D2H transfer (`14.2 MB` → `2.76 MB`).
+- **Full-clip worker-backed RF-DETR GPU detection:** V2 full-clip restoration jobs now reuse the persistent GPU RF-DETR worker (verified `577` frames / `702` detections in `37.9 s` on RTX 4070) with deterministic worker teardown.
+- **LGPL FFmpeg 9.1 CPU HEVC fallback (`libkvazaar`):** Automatically selects `libkvazaar` (`-kvazaar-params qp=`) when GPL `libx265` is absent, alongside `h264_nvenc` / `hevc_nvenc` / `av1_nvenc` and `libopenh264`.
+- **Hardened in-app self-updater & startup:** Enforces SemVer prerelease, downgrade, and `min_supported_version` checks, `tauri::Url::parse` and path-traversal/reparse guards, core restart on apply error, and UTF-16 `models.path` decoding.
+- **5-Theme Visual QA & Studio render isolation:** `React.memo` + ref-based Escape isolation eliminates 50 ms live-log re-render storms; live Edge CDP Visual QA passes `163/163` checks across all 5 themes × 3 viewports + Splash.
+
+**Bugs Found & Fixed**
+- Fixed critical `--in-place-update` silent abort in Inno Setup (`nirmal.iss` `/INPLACE=1` now skips `/MODELDIR` validation & interactive pages and preserves existing `models.path`), plus argument quoting, bounded mutex wait, and relaunch recovery in `Program.cs`.
+- Fixed full-clip V2 Stage 1 failing when host Python lacked `rfdetr`, aligned Turbo model routing, bounded terminal AAC duration tolerance, and recorded post-stage VRAM cap overruns.
+- Fixed InfoTip Escape key trap (refocusing the trigger immediately reopened the popover and blocked closing Preferences), TopBar menus closing when clicking pinned InfoTips, and Python traceback frames counting as 6+ separate Terminal errors.
+- Fixed `Min VMAF floor` input clamping on every keystroke, 4K brush stroke chord truncation & second-finger bleed, transport shortcuts firing behind open modals, snoozed update banner hiding Preferences history, AV1→H.264→AV1 10-bit loss, and Compare loupe RAF spinning on still frames.
+- Fixed startup pruning of unplugged external drives in `weightsRoots` and mandatory `*_SHA256` verification on custom bootstrapper archive URLs.
+
+---
+
 ## v2.0.4 (2027-01-02) — Real GPU RF-DETR, All-Mode Engine Fixes, Interactive Tier 1/2, `(i)` InfoTips, TopBar Terminal & Multi-Select Stages
 **Improvements & New Features**
 - **170× faster GPU RF-DETR mosaic detection (`5,468 ms` → `32.1 ms`):** Persistent SHM GPU worker detects all mosaic regions with exact `(96×96)` segmentation masks and per-region tight crops (zero background smudging).
