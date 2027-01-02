@@ -32,7 +32,7 @@ import { clearStrokes } from './paintStrokes.ts'
 import { InstantFrameHud, StageToolbar } from './StageChrome.tsx'
 import { initializeMediaState, samePath } from './transport.ts'
 import { useCompareRuns } from './useCompareRuns.ts'
-import { previewMetaStore, useInstantFrameBridge } from './useInstantFrameBridge.ts'
+import { liveSelection, previewMetaStore, useInstantFrameBridge, visibleLayers } from './useInstantFrameBridge.ts'
 import { useMediaSource } from './useMediaSource.ts'
 import { useVideoSync } from './useVideoSync.ts'
 import { createViewport } from './viewport.ts'
@@ -122,10 +122,12 @@ export function OpticalStage({ connection, workflowMode, className }: OpticalSta
 
   const visible = usePreviewVisible(mediaId)
   const meta = useSyncExternalStore(previewMetaStore.subscribe, previewMetaStore.getState)
-  const liveUrl = visible ? meta.tier2Url ?? meta.tier1Url : null
+  // The view decides the live frame: source shows none, Tier 1 shows Tier 1, auto and Tier 2 show Tier 2 ?? Tier 1.
+  const live = liveSelection(meta)
+  const layers = visibleLayers(meta)
   const pair = manager.resolveComparePair(
     { imageUrl: null, label: 'Source' },
-    { imageUrl: liveUrl, label: meta.tier2Url ? 'Live · Tier 2' : 'Live · Tier 1' },
+    { imageUrl: visible ? live.url : null, label: live.tier === 2 ? 'Live · Tier 2' : 'Live · Tier 1' },
   )
 
   const setVideoElement = useCallback((node: HTMLVideoElement | null) => {
@@ -272,11 +274,11 @@ export function OpticalStage({ connection, workflowMode, className }: OpticalSta
                 onError={onElementError}
               />
             ))}
-            {visible && !split && meta.tier1Url && (
-              <img className="op-layer" src={meta.tier1Url} alt="Tier 1 preview" draggable={false} />
+            {visible && !split && layers.tier1Url && (
+              <img className="op-layer" src={layers.tier1Url} alt="Tier 1 preview" draggable={false} />
             )}
-            {visible && !split && meta.tier2Url && (
-              <img key={meta.tier2Url} className="op-layer op-fade-in" src={meta.tier2Url} alt="Tier 2 preview" draggable={false} />
+            {visible && !split && layers.tier2Url && (
+              <img key={layers.tier2Url} className="op-layer op-fade-in" src={layers.tier2Url} alt="Tier 2 preview" draggable={false} />
             )}
           </div>
         )}

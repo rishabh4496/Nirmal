@@ -800,8 +800,21 @@ function isNullableString(value: unknown): value is string | null {
 // Stage 2 (Pillar C): Binary WebSocket Instant Frame Transport (v2)
 // ---------------------------------------------------------------------------
 
+/**
+ * Optional hints a core may add to a frame header. The shared telemetry contract is frozen, so they
+ * live here. An absent or malformed hint is simply missing: the frame still renders.
+ */
+export interface InstantFrameHeaderHints {
+  engine_used?: string
+  detected_regions?: number
+  fallback_used?: boolean
+  preview_note?: string
+}
+
+export type InstantFrameResponseHeader = InstantFrameWsResponseHeader & InstantFrameHeaderHints
+
 export interface ParsedInstantFramePacket {
-  header: InstantFrameWsResponseHeader
+  header: InstantFrameResponseHeader
   imageBytes: Uint8Array
 }
 
@@ -853,7 +866,19 @@ export function parseInstantFrameBinaryPacket(
   }
 }
 
-function parseInstantFrameHeader(value: unknown): InstantFrameWsResponseHeader | null {
+/** Reads the optional hints leniently: a wrong type is dropped, never a reason to reject the frame. */
+function parseHeaderHints(value: Record<string, unknown>): InstantFrameHeaderHints {
+  const hints: InstantFrameHeaderHints = {}
+  const engine = typeof value.engine_used === 'string' ? value.engine_used.trim() : ''
+  if (engine) hints.engine_used = engine
+  if (isNonNegativeInteger(value.detected_regions)) hints.detected_regions = value.detected_regions
+  if (typeof value.fallback_used === 'boolean') hints.fallback_used = value.fallback_used
+  const note = typeof value.preview_note === 'string' ? value.preview_note.trim() : ''
+  if (note) hints.preview_note = note
+  return hints
+}
+
+function parseInstantFrameHeader(value: unknown): InstantFrameResponseHeader | null {
   if (!isRecord(value)) return null
   const type = value.type
   if (typeof type !== 'string' || !WS_PACKET_TYPES.has(type as InstantFrameWsResponseHeader['type'])) {
@@ -919,6 +944,7 @@ function parseInstantFrameHeader(value: unknown): InstantFrameWsResponseHeader |
     cancelled,
     ...(assetUrl !== undefined ? { asset_url: assetUrl } : {}),
     ...(value.error !== undefined ? { error: parsedError } : {}),
+    ...parseHeaderHints(value),
   }
 }
 
@@ -963,7 +989,12 @@ export interface InstantFrameDelivered {
   blob: Blob
   objectUrl: string
   transport: 'ws' | 'http_fallback'
-  header: InstantFrameWsResponseHeader
+  header: InstantFrameResponseHeader
+  /** Normalized from the header hints. Absent on the HTTP fallback, which reports none. */
+  engineUsed?: string | null
+  detectedRegions?: number | null
+  fallbackUsed?: boolean
+  previewNote?: string | null
 }
 
 export interface InstantFrameCancelledEvent {
@@ -1000,6 +1031,8 @@ export interface InstantFrameSessionOptions {
 }
 
 const WS_OPEN_READY_STATE = 1
+/** How many cancelled sequence numbers are remembered. A late frame past this window is still stale by seq. */
+const CANCELLED_SEQ_MEMORY = 64
 
 function defaultUrlManager(): ObjectUrlManagerLike {
   return {
@@ -1101,6 +1134,8 @@ export class InstantFrameSessionClient {
   private activeTierUrls: Partial<Record<InstantFrameTier, string>> = {}
   private readonly wsReconnectCooldownMs: number
   private nextReconnectAt = 0
+  /** Sequence numbers the caller cancelled, so their late frames never allocate an object URL. */
+  private readonly cancelledSeqs = new Set<number>()
 
   constructor(options: InstantFrameSessionOptions) {
     this.connection = options.connection
@@ -1318,6 +1353,7 @@ export class InstantFrameSessionClient {
   cancel(requestSeq?: number): void {
     const seq = requestSeq ?? this.latestSeq
     if (seq <= 0) return
+    this.rememberCancelled(seq)
     if (this.fallbackAbort) {
       this.fallbackAbort.abort()
       this.fallbackAbort = null
@@ -1373,6 +1409,13 @@ export class InstantFrameSessionClient {
     if (next === 'fallback_http') this.nextReconnectAt = Date.now() + this.wsReconnectCooldownMs
     this.state = next
     this.options.onStateChange?.(next)
+  }
+
+  private rememberCancelled(seq: number): void {
+    this.cancelledSeqs.add(seq)
+    if (this.cancelledSeqs.size <= CANCELLED_SEQ_MEMORY) return
+    const oldest = this.cancelledSeqs.values().next().value
+    if (oldest !== undefined) this.cancelledSeqs.delete(oldest)
   }
 
   private replaceTierUrl(tier: InstantFrameTier, blob: Blob): string {
@@ -1440,6 +1483,10 @@ export class InstantFrameSessionClient {
       })
       return
     }
+    // A frame or error for a request the caller cancelled is dropped before any object URL is made.
+    if (this.cancelledSeqs.has(header.request_seq)) {
+      return
+    }
 
     if (header.type === 'preview.error') {
       if (this.activeWsRequest?.wire.request_seq === header.request_seq) {
@@ -1483,6 +1530,10 @@ export class InstantFrameSessionClient {
       objectUrl,
       transport: 'ws',
       header,
+      engineUsed: header.engine_used ?? null,
+      detectedRegions: header.detected_regions ?? null,
+      fallbackUsed: header.fallback_used ?? false,
+      previewNote: header.preview_note ?? null,
     }
     if (header.tier === 2 && this.activeWsRequest?.wire.request_seq === header.request_seq) {
       this.activeWsRequest = null
@@ -1510,7 +1561,7 @@ export class InstantFrameSessionClient {
     if (this.fallbackAbort === controller) {
       this.fallbackAbort = null
     }
-    if (this.disposed || wire.request_seq < this.latestSeq) return
+    if (this.disposed || wire.request_seq < this.latestSeq || this.cancelledSeqs.has(wire.request_seq)) return
     if (!result.ok) {
       if (result.code === 'cancelled') {
         this.options.onCancelled?.({

@@ -18,6 +18,8 @@ import {
 } from '../scene/scenePrefsStore.ts'
 import { OPTICAL_THEMES, type OpticalThemeId } from '../scene/themes.ts'
 import { themeStore, useThemeStore } from '../stores/themeStore.ts'
+import { InfoTip } from '../components/InfoTip.tsx'
+import type { StudioGuideKey } from '../lib/studioGuidance.ts'
 
 /** Radial View-Transition reveal spreading outward from the clicked theme card (ReCast pattern). */
 export function pickOpticalThemeWithReveal(id: OpticalThemeId, from?: Element | null): void {
@@ -58,10 +60,12 @@ interface PopoverMenuProps {
   label: string
   hint: string
   wide?: boolean
+  /** Guidance shown by an (i) at the top of the panel. */
+  info?: StudioGuideKey
   children: (close: () => void) => ReactNode
 }
 
-export function PopoverMenu({ icon, label, hint, wide = false, children }: PopoverMenuProps) {
+export function PopoverMenu({ icon, label, hint, wide = false, info, children }: PopoverMenuProps) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
@@ -106,6 +110,7 @@ export function PopoverMenu({ icon, label, hint, wide = false, children }: Popov
       </button>
       {open && (
         <div className={`op-menu-panel${wide ? ' op-menu-wide' : ''}`}>
+          {info ? <div className="op-info-row"><InfoTip info={info} /></div> : null}
           {children(() => {
             setOpen(false)
             buttonRef.current?.focus()
@@ -122,13 +127,13 @@ export function LayoutPopoverMenu() {
   const timelineOpen = useScenePrefs((s) => s.timelineOpen)
 
   return (
-    <PopoverMenu icon={<IconLayers size={15} />} label="Layout" hint="Arrange workspace panels">
+    <PopoverMenu icon={<IconLayers size={15} />} label="Layout" hint="Arrange workspace panels" info="layout.menu">
       {(close) => (
         <>
           <div className="op-menu-cards op-menu-cards-2" role="group" aria-label="Workspace arrangements">
             {STUDIO_LAYOUT_PRESETS.map((preset) => (
+              <div key={preset.id} className="op-card-cell">
               <button
-                key={preset.id}
                 type="button"
                 className="op-deal-card"
                 onClick={() => {
@@ -147,36 +152,47 @@ export function LayoutPopoverMenu() {
                 <strong>{preset.name}</strong>
                 <small>{preset.hint}</small>
               </button>
+              <InfoTip info={`layout.${preset.id}` as StudioGuideKey} className="op-card-info" />
+              </div>
             ))}
           </div>
           <div className="op-menu-controls">
-            <label className="op-switch-row">
-              <span>Media Bin shelf</span>
-              <input
-                type="checkbox"
-                className="op-switch"
-                checked={leftBinOpen}
-                onChange={(e) => themeStore.setState({ leftBinOpen: e.currentTarget.checked })}
-              />
-            </label>
-            <label className="op-switch-row">
-              <span>Specialist Deck inspector</span>
-              <input
-                type="checkbox"
-                className="op-switch"
-                checked={rightDeckOpen}
-                onChange={(e) => scenePrefsActions.setPanels({ rightDeckOpen: e.currentTarget.checked })}
-              />
-            </label>
-            <label className="op-switch-row">
-              <span>Timeline &amp; span strip</span>
-              <input
-                type="checkbox"
-                className="op-switch"
-                checked={timelineOpen}
-                onChange={(e) => scenePrefsActions.setPanels({ timelineOpen: e.currentTarget.checked })}
-              />
-            </label>
+            <div className="op-info-host">
+              <label className="op-switch-row">
+                <span>Media Bin shelf</span>
+                <input
+                  type="checkbox"
+                  className="op-switch"
+                  checked={leftBinOpen}
+                  onChange={(e) => themeStore.setState({ leftBinOpen: e.currentTarget.checked })}
+                />
+              </label>
+              <InfoTip info="panel.bin" />
+            </div>
+            <div className="op-info-host">
+              <label className="op-switch-row">
+                <span>Specialist Deck inspector</span>
+                <input
+                  type="checkbox"
+                  className="op-switch"
+                  checked={rightDeckOpen}
+                  onChange={(e) => scenePrefsActions.setPanels({ rightDeckOpen: e.currentTarget.checked })}
+                />
+              </label>
+              <InfoTip info="panel.deck" />
+            </div>
+            <div className="op-info-host">
+              <label className="op-switch-row">
+                <span>Timeline &amp; span strip</span>
+                <input
+                  type="checkbox"
+                  className="op-switch"
+                  checked={timelineOpen}
+                  onChange={(e) => scenePrefsActions.setPanels({ timelineOpen: e.currentTarget.checked })}
+                />
+              </label>
+              <InfoTip info="panel.timeline" />
+            </div>
             <p className="op-menu-hint">Drag the floating bars between panels to resize, or double-click a bar to reset.</p>
           </div>
         </>
@@ -203,7 +219,7 @@ export function SceneEffectsPopoverMenu() {
   }
 
   return (
-    <PopoverMenu icon={<IconSpark size={15} />} label="Scene" hint={`3D WebGL background: ${activeMeta.name}`} wide>
+    <PopoverMenu icon={<IconSpark size={15} />} label="Scene" hint={`3D WebGL background: ${activeMeta.name}`} wide info="scene.effects">
       {() => (
         <>
           <div className="op-menu-cards" role="radiogroup" aria-label="3D background animation">
@@ -227,6 +243,7 @@ export function SceneEffectsPopoverMenu() {
               <div className="op-menu-slider-top">
                 <span><IconBolt size={13} /> Motion speed</span>
                 <output className="op-tabular">{speed.toFixed(2).replace(/\.?0+$/, '')}×</output>
+                <InfoTip info="scene.motion" />
               </div>
               <input
                 type="range"
@@ -243,6 +260,7 @@ export function SceneEffectsPopoverMenu() {
               <div className="op-menu-slider-top">
                 <span><IconSliders size={13} /> Prism intensity</span>
                 <output className="op-tabular">{strength.toFixed(2).replace(/\.?0+$/, '')}×</output>
+                <InfoTip info="scene.intensity" />
               </div>
               <input
                 type="range"
@@ -255,15 +273,18 @@ export function SceneEffectsPopoverMenu() {
                 onChange={(e) => scenePrefsActions.setStrength(Number(e.currentTarget.value))}
               />
             </div>
-            <label className="op-switch-row">
-              <span>Lite mode (turn 3D scene &amp; glass blur off)</span>
-              <input
-                type="checkbox"
-                className="op-switch"
-                checked={liteMode}
-                onChange={(e) => scenePrefsActions.setLiteMode(e.currentTarget.checked)}
-              />
-            </label>
+            <div className="op-info-host">
+              <label className="op-switch-row">
+                <span>Lite mode (turn 3D scene &amp; glass blur off)</span>
+                <input
+                  type="checkbox"
+                  className="op-switch"
+                  checked={liteMode}
+                  onChange={(e) => scenePrefsActions.setLiteMode(e.currentTarget.checked)}
+                />
+              </label>
+              <InfoTip info="scene.lite" />
+            </div>
           </div>
         </>
       )}
@@ -277,12 +298,12 @@ export function ThemeCardsPopoverMenu() {
   const icon = current.colorScheme === 'light' ? <IconSun size={15} /> : <IconMoon size={15} />
 
   return (
-    <PopoverMenu icon={icon} label="Theme" hint={`Optical Prism theme: ${current.label}`} wide>
+    <PopoverMenu icon={icon} label="Theme" hint={`Optical Prism theme: ${current.label}`} wide info="theme.menu">
       {(close) => (
         <div className="op-menu-cards" role="radiogroup" aria-label="Optical Prism theme cards">
           {OPTICAL_THEMES.map((item) => (
+            <div key={item.id} className="op-card-cell">
             <button
-              key={item.id}
               type="button"
               role="radio"
               aria-checked={item.id === theme}
@@ -307,6 +328,8 @@ export function ThemeCardsPopoverMenu() {
                 {item.animated ? 'Living 3D glass' : '0%-GPU neutral grading'}
               </small>
             </button>
+            <InfoTip info={`theme.${item.id}` as StudioGuideKey} className="op-card-info" />
+            </div>
           ))}
         </div>
       )}

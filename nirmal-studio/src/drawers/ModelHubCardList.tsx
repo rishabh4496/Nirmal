@@ -1,4 +1,6 @@
 import { formatByteSize, isModelDownloading, type HubModelEntry } from '../lib/modelHubClient'
+import { modelGuideKey } from '../lib/studioGuidance'
+import { InfoTip } from '../components/InfoTip'
 
 const CLEANUP = "Move or remove that model's folder and download again."
 
@@ -62,6 +64,7 @@ export function ModelHubCardList({ models, busyId, onDownload, onCancel, onAdopt
     <ul className="op-hub-list">
       {models.map((model) => {
         const downloading = isModelDownloading(model)
+        const guideKey = modelGuideKey(model.model_id)
         const failed = model.download_state === 'failed' || model.download_state === 'cancelled'
         const adopt = needsAdoption(model) && model.local_path !== null
         const status = model.ready ? 'Ready'
@@ -73,7 +76,7 @@ export function ModelHubCardList({ models, busyId, onDownload, onCancel, onAdopt
         return (
           <li key={model.model_id} className="op-hub-card">
             <div className="op-hub-card-head">
-              <strong>{model.display_name}</strong>
+              <span className="op-info-host"><strong>{model.display_name}</strong>{guideKey ? <InfoTip info={guideKey} /> : null}</span>
               <span className="op-hub-status" data-ready={model.ready}>{status}</span>
             </div>
             <div className="op-hub-badges">

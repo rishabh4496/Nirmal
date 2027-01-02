@@ -1,6 +1,7 @@
 import type { SpliceAssemblySummary } from '../../lib/upscaleApiV2';
 import { SPLICE_MODES, type OutputSettings, type PreflightCheck, type SpliceMode, type UpscaleMode } from './types';
 import './upscale.css';
+import { InfoTip } from '../InfoTip.tsx';
 
 type OutputEncoderPreference = 'auto' | 'nvenc' | 'cpu';
 type OutputSettingsExt = OutputSettings & {
@@ -90,7 +91,10 @@ export function OutputPreflightPanel({
       <header className="nirmal-upscale-panel-head">
         <div>
           <p className="nirmal-upscale-eyebrow">OUTPUT SAFETY</p>
-          <h2 id="nirmal-upscale-output-title">Output and preflight</h2>
+          <div className="op-info-host">
+            <h2 id="nirmal-upscale-output-title">Output and preflight</h2>
+            <InfoTip info="output.section" />
+          </div>
         </div>
       </header>
       <div className="nirmal-upscale-advanced-body">
@@ -132,10 +136,13 @@ export function OutputPreflightPanel({
         </fieldset>
 
         <div className="nirmal-upscale-field-row">
-          <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-output-root">
-            <span>Output folder</span>
-            <input id="nirmal-upscale-output-root" value={settings.output_root} onChange={(event) => update('output_root', event.currentTarget.value)} placeholder="Choose an absolute local path" />
-          </label>
+          <div className="op-info-host">
+            <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-output-root">
+              <span>Output folder</span>
+              <input id="nirmal-upscale-output-root" value={settings.output_root} onChange={(event) => update('output_root', event.currentTarget.value)} placeholder="Choose an absolute local path" />
+            </label>
+            <InfoTip info="deck.destination" />
+          </div>
           {onBrowseOutputRoot && <button className="nirmal-upscale-button nirmal-upscale-button-secondary" type="button" onClick={onBrowseOutputRoot}>Browse…</button>}
         </div>
         <div className="nirmal-upscale-field-row">
@@ -147,40 +154,49 @@ export function OutputPreflightPanel({
         </div>
 
         <div className="nirmal-upscale-grid">
-          <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-container">
-            <span>Container</span>
-            <select id="nirmal-upscale-container" value={settings.container} onChange={(event) => update('container', event.currentTarget.value as OutputSettings['container'])}>
-              <option value="auto">Automatic</option>
-              <option value="mp4">MP4</option>
-              <option value="mkv">MKV</option>
-            </select>
-          </label>
-          <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-codec">
-            <span>Video codec</span>
-            <select id="nirmal-upscale-codec" value={settings.codec} onChange={(event) => update('codec', event.currentTarget.value as OutputSettings['codec'])}>
-              <option value="h264">H.264</option>
-              <option value="hevc">HEVC</option>
-              <option value="av1">AV1</option>
-            </select>
-          </label>
-          <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-encoder">
-            <span>Encoder</span>
-            <select
-              id="nirmal-upscale-encoder"
-              value={encoderPreference}
-              onChange={(event) => {
-                const nextSettings: OutputSettingsExt = {
-                  ...settings,
-                  encoder_preference: event.currentTarget.value as OutputEncoderPreference,
-                };
-                onSettingsChange(nextSettings);
-              }}
-            >
-              <option value="auto">Auto (NVENC if available)</option>
-              <option value="nvenc">NVIDIA NVENC</option>
-              <option value="cpu">CPU Software</option>
-            </select>
-          </label>
+          <div className="op-info-host">
+            <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-container">
+              <span>Container</span>
+              <select id="nirmal-upscale-container" value={settings.container} onChange={(event) => update('container', event.currentTarget.value as OutputSettings['container'])}>
+                <option value="auto">Automatic</option>
+                <option value="mp4">MP4</option>
+                <option value="mkv">MKV</option>
+              </select>
+            </label>
+            <InfoTip info="output.container" />
+          </div>
+          <div className="op-info-host">
+            <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-codec">
+              <span>Video codec</span>
+              <select id="nirmal-upscale-codec" value={settings.codec} onChange={(event) => update('codec', event.currentTarget.value as OutputSettings['codec'])}>
+                <option value="h264">H.264</option>
+                <option value="hevc">HEVC</option>
+                <option value="av1">AV1</option>
+              </select>
+            </label>
+            <InfoTip info="convert.codec" />
+          </div>
+          <div className="op-info-host">
+            <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-encoder">
+              <span>Encoder</span>
+              <select
+                id="nirmal-upscale-encoder"
+                value={encoderPreference}
+                onChange={(event) => {
+                  const nextSettings: OutputSettingsExt = {
+                    ...settings,
+                    encoder_preference: event.currentTarget.value as OutputEncoderPreference,
+                  };
+                  onSettingsChange(nextSettings);
+                }}
+              >
+                <option value="auto">Auto (NVENC if available)</option>
+                <option value="nvenc">NVIDIA NVENC</option>
+                <option value="cpu">CPU Software</option>
+              </select>
+            </label>
+            <InfoTip info="convert.encoder" />
+          </div>
           <label className="nirmal-upscale-field" htmlFor="nirmal-upscale-quality">
             <span>Output quality</span>
             <select id="nirmal-upscale-quality" value={settings.quality} onChange={(event) => update('quality', event.currentTarget.value as OutputSettings['quality'])}>
@@ -195,19 +211,22 @@ export function OutputPreflightPanel({
               <option value="replace">Replace explicitly</option>
             </select>
           </label>
-          <label className="nirmal-upscale-field" htmlFor="nirmal-splice-mode">
-            <span>Smart Splicing</span>
-            <select
-              id="nirmal-splice-mode"
-              value={spliceMode}
-              aria-describedby="nirmal-splice-mode-help"
-              onChange={(event) => update('splice_mode', event.currentTarget.value as SpliceMode)}
-            >
-              <option value="auto">Auto (Smart GOP with safe fallback)</option>
-              <option value="smart_gop">Smart GOP only (fail if ineligible)</option>
-              <option value="full_reencode">Full re-encode</option>
-            </select>
-          </label>
+          <div className="op-info-host">
+            <label className="nirmal-upscale-field" htmlFor="nirmal-splice-mode">
+              <span>Smart Splicing</span>
+              <select
+                id="nirmal-splice-mode"
+                value={spliceMode}
+                aria-describedby="nirmal-splice-mode-help"
+                onChange={(event) => update('splice_mode', event.currentTarget.value as SpliceMode)}
+              >
+                <option value="auto">Auto (Smart GOP with safe fallback)</option>
+                <option value="smart_gop">Smart GOP only (fail if ineligible)</option>
+                <option value="full_reencode">Full re-encode</option>
+              </select>
+            </label>
+            <InfoTip info="output.smartSplice" />
+          </div>
         </div>
         <p id="nirmal-splice-mode-help" className="nirmal-upscale-hint">{SPLICE_HELPER_COPY}</p>
         {spliceModeNote && (

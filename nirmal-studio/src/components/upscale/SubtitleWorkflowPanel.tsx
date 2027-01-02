@@ -16,6 +16,7 @@ import {
   modeNeedsUpscale,
 } from './subtitleWorkflow';
 import './upscale.css';
+import { InfoTip } from '../InfoTip.tsx';
 
 type SubtitleWorkflowExt = SubtitleWorkflowSettings & {
   vad_filter?: boolean;
@@ -106,7 +107,10 @@ export function SubtitleWorkflowPanel({
       <header className="nirmal-upscale-panel-head">
         <div>
           <p className="nirmal-upscale-eyebrow">SUBTITLE WORKFLOW · NIR-015</p>
-          <h2 id="nirmal-subtitle-workflow-title">{MODE_LABELS[mode]}</h2>
+          <div className="op-info-host">
+            <h2 id="nirmal-subtitle-workflow-title">{MODE_LABELS[mode]}</h2>
+            <InfoTip info="subtitles.section" />
+          </div>
         </div>
         <span className="nirmal-upscale-protocol">
           {blockedCount > 0 ? 'Readiness blocked' : pendingCount > 0 ? 'Checking readiness' : 'API v2 ready'}
@@ -118,22 +122,25 @@ export function SubtitleWorkflowPanel({
       </p>
 
       <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">
-        <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-source-language">
-          <span>Source language</span>
-          <input
-            id="nirmal-subtitle-source-language"
-            type="text"
-            value={settings.source_language ?? 'auto'}
-            placeholder="auto (or ISO code, e.g. ja, ko, zh, en)"
-            onChange={(event) => {
-              const raw = event.currentTarget.value.trim();
-              update('source_language', raw.length === 0 ? 'auto' : raw);
-            }}
-          />
-          <small className="nirmal-upscale-hint">
-            Use <code>auto</code> for automatic language detection, or specify an ISO-639-1 code (e.g. <code>ja</code>, <code>ko</code>, <code>es</code>) sent in <code>request.subtitle.source_language</code>.
-          </small>
-        </label>
+        <div className="op-info-host">
+          <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-source-language">
+            <span>Source language</span>
+            <input
+              id="nirmal-subtitle-source-language"
+              type="text"
+              value={settings.source_language ?? 'auto'}
+              placeholder="auto (or ISO code, e.g. ja, ko, zh, en)"
+              onChange={(event) => {
+                const raw = event.currentTarget.value.trim();
+                update('source_language', raw.length === 0 ? 'auto' : raw);
+              }}
+            />
+            <small className="nirmal-upscale-hint">
+              Use <code>auto</code> for automatic language detection, or specify an ISO-639-1 code (e.g. <code>ja</code>, <code>ko</code>, <code>es</code>) sent in <code>request.subtitle.source_language</code>.
+            </small>
+          </label>
+          <InfoTip info="subtitles.task" />
+        </div>
         <div className="nirmal-subtitle-policy-card">
           <span className="nirmal-subtitle-policy-label">{SUBTITLE_WORKFLOW_POLICIES.outputLanguage.label}</span>
           <strong>{taskMode === 'transcribe' ? 'Source language transcript' : SUBTITLE_WORKFLOW_POLICIES.outputLanguage.status}</strong>
@@ -147,7 +154,10 @@ export function SubtitleWorkflowPanel({
 
       <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">
         <div className="nirmal-upscale-field">
-          <label htmlFor="nirmal-subtitle-checkpoint">Whisper checkpoint</label>
+          <div className="op-info-host">
+            <label htmlFor="nirmal-subtitle-checkpoint">Whisper checkpoint</label>
+            <InfoTip info="subtitles.checkpoint" />
+          </div>
           <select
             id="nirmal-subtitle-checkpoint"
             value={checkpointSupported ? settings.checkpoint : rawCheckpoint}
@@ -195,98 +205,113 @@ export function SubtitleWorkflowPanel({
             All 5 MIT-licensed Faster-Whisper checkpoints are available offline ({SUBTITLE_CHECKPOINTS.join(', ')}). Unknown checkpoint IDs are rejected by the backend as <code>unknown_checkpoint</code>.
           </small>
         </div>
-        <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-device">
-          <span>Subtitle device</span>
-          <select
-            id="nirmal-subtitle-device"
-            value={settings.device}
-            onChange={(event) => update('device', event.currentTarget.value as SubtitleWorkflowSettings['device'])}
-          >
-            <option value="auto">Automatic</option>
-            <option value="cuda">CUDA</option>
-            <option value="cpu">CPU</option>
-          </select>
-          <small className="nirmal-upscale-hint">
-            Explicit CUDA fails closed if CTranslate2 cannot see a CUDA device.
-          </small>
-        </label>
+        <div className="op-info-host">
+          <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-device">
+            <span>Subtitle device</span>
+            <select
+              id="nirmal-subtitle-device"
+              value={settings.device}
+              onChange={(event) => update('device', event.currentTarget.value as SubtitleWorkflowSettings['device'])}
+            >
+              <option value="auto">Automatic</option>
+              <option value="cuda">CUDA</option>
+              <option value="cpu">CPU</option>
+            </select>
+            <small className="nirmal-upscale-hint">
+              Explicit CUDA fails closed if CTranslate2 cannot see a CUDA device.
+            </small>
+          </label>
+          <InfoTip info="subtitles.device" />
+        </div>
       </div>
 
       <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">
-        <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-task">
-          <span>Language / task</span>
-          <select
-            id="nirmal-subtitle-task"
-            value={taskMode}
-            onChange={(event) => {
-              const raw = event.currentTarget.value;
-              const nextTask: SubtitleWorkflowSettings['task'] =
-                raw === 'transcribe' || raw === 'translate' ? raw : undefined;
-              onSettingsChange({
-                ...settings,
-                task: nextTask,
-              });
-            }}
-          >
-            <option value="auto">Auto → English</option>
-            <option value="transcribe">Transcribe source language</option>
-            <option value="translate">Translate to English</option>
-          </select>
-          <small className="nirmal-upscale-hint">
-            Controls whether non-English audio is translated to English or transcribed in its source language.
-          </small>
-        </label>
+        <div className="op-info-host">
+          <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-task">
+            <span>Language / task</span>
+            <select
+              id="nirmal-subtitle-task"
+              value={taskMode}
+              onChange={(event) => {
+                const raw = event.currentTarget.value;
+                const nextTask: SubtitleWorkflowSettings['task'] =
+                  raw === 'transcribe' || raw === 'translate' ? raw : undefined;
+                onSettingsChange({
+                  ...settings,
+                  task: nextTask,
+                });
+              }}
+            >
+              <option value="auto">Auto → English</option>
+              <option value="transcribe">Transcribe source language</option>
+              <option value="translate">Translate to English</option>
+            </select>
+            <small className="nirmal-upscale-hint">
+              Controls whether non-English audio is translated to English or transcribed in its source language.
+            </small>
+          </label>
+          <InfoTip info="subtitles.task" />
+        </div>
 
         <div className="nirmal-subtitle-policy-card">
-          <label className="nirmal-upscale-checkbox" htmlFor="nirmal-subtitle-vad-filter">
-            <input
-              id="nirmal-subtitle-vad-filter"
-              type="checkbox"
-              checked={vadFilterEnabled}
-              onChange={(event) => {
-                const nextSettings: SubtitleWorkflowExt = {
-                  ...settings,
-                  vad_filter: event.currentTarget.checked,
-                };
-                onSettingsChange(nextSettings);
-              }}
-            />
-            <span>VAD speech filter</span>
-          </label>
+          <div className="op-info-host">
+            <label className="nirmal-upscale-checkbox" htmlFor="nirmal-subtitle-vad-filter">
+              <input
+                id="nirmal-subtitle-vad-filter"
+                type="checkbox"
+                checked={vadFilterEnabled}
+                onChange={(event) => {
+                  const nextSettings: SubtitleWorkflowExt = {
+                    ...settings,
+                    vad_filter: event.currentTarget.checked,
+                  };
+                  onSettingsChange(nextSettings);
+                }}
+              />
+              <span>VAD speech filter</span>
+            </label>
+            <InfoTip info="subtitles.vad" />
+          </div>
           <small>Suppresses non-speech silence and background noise before decoding.</small>
-          <label className="nirmal-upscale-checkbox" htmlFor="nirmal-subtitle-save-srt">
-            <input
-              id="nirmal-subtitle-save-srt"
-              type="checkbox"
-              checked={saveSrtSidecar}
-              onChange={(event) => {
-                const nextSettings: SubtitleWorkflowExt = {
-                  ...settings,
-                  sidecar_srt: event.currentTarget.checked,
-                };
-                onSettingsChange(nextSettings);
-              }}
-            />
-            <span>Export .srt sidecar</span>
-          </label>
+          <div className="op-info-host">
+            <label className="nirmal-upscale-checkbox" htmlFor="nirmal-subtitle-save-srt">
+              <input
+                id="nirmal-subtitle-save-srt"
+                type="checkbox"
+                checked={saveSrtSidecar}
+                onChange={(event) => {
+                  const nextSettings: SubtitleWorkflowExt = {
+                    ...settings,
+                    sidecar_srt: event.currentTarget.checked,
+                  };
+                  onSettingsChange(nextSettings);
+                }}
+              />
+              <span>Export .srt sidecar</span>
+            </label>
+            <InfoTip info="subtitles.srt" />
+          </div>
           <small>Saves a standalone .srt file beside the output video in addition to muxed tracks.</small>
         </div>
       </div>
 
       <div className="nirmal-upscale-grid nirmal-subtitle-settings-grid">
-        <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-container">
-          <span>Output container behavior</span>
-          <select
-            id="nirmal-subtitle-container"
-            value={outputContainer}
-            onChange={(event) => onOutputContainerChange(event.currentTarget.value as OutputContainer)}
-          >
-            <option value="auto">Automatic (prefer MP4, then MKV)</option>
-            <option value="mp4">MP4 (mov_text only)</option>
-            <option value="mkv">MKV (subrip/ass/webvtt)</option>
-          </select>
-          <small className="nirmal-upscale-hint">{describeSubtitleContainerBehavior(outputContainer)}</small>
-        </label>
+        <div className="op-info-host">
+          <label className="nirmal-upscale-field" htmlFor="nirmal-subtitle-container">
+            <span>Output container behavior</span>
+            <select
+              id="nirmal-subtitle-container"
+              value={outputContainer}
+              onChange={(event) => onOutputContainerChange(event.currentTarget.value as OutputContainer)}
+            >
+              <option value="auto">Automatic (prefer MP4, then MKV)</option>
+              <option value="mp4">MP4 (mov_text only)</option>
+              <option value="mkv">MKV (subrip/ass/webvtt)</option>
+            </select>
+            <small className="nirmal-upscale-hint">{describeSubtitleContainerBehavior(outputContainer)}</small>
+          </label>
+          <InfoTip info="subtitles.container" />
+        </div>
 
         <div className="nirmal-subtitle-policy-card">
           <label className="nirmal-upscale-checkbox" htmlFor="nirmal-subtitle-skip-existing">

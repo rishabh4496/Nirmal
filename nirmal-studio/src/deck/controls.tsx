@@ -1,10 +1,16 @@
 import { useId, type CSSProperties, type ReactNode } from 'react'
+import { InfoTip } from '../components/InfoTip.tsx'
+import type { StudioGuideKey } from '../lib/studioGuidance.ts'
 
-export function Section({ id, title, summary, defaultOpen = true, children }: {
+export { InfoTip }
+
+export function Section({ id, title, summary, defaultOpen = true, info, children }: {
   id: string
   title: string
   summary?: string
   defaultOpen?: boolean
+  /** Guidance shown by an (i) beside the title. */
+  info?: StudioGuideKey
   children: ReactNode
 }) {
   return (
@@ -12,6 +18,7 @@ export function Section({ id, title, summary, defaultOpen = true, children }: {
       <summary className="op-deck-section-summary">
         <span className="op-deck-section-title">{title}</span>
         {summary ? <span className="op-deck-section-note">{summary}</span> : null}
+        {info ? <InfoTip info={info} /> : null}
       </summary>
       <div className="op-deck-section-body">{children}</div>
     </details>
@@ -25,13 +32,14 @@ export interface SegmentOption<T extends string> {
   hint?: string
 }
 
-export function Segmented<T extends string>({ label, value, options, onChange }: {
+export function Segmented<T extends string>({ label, value, options, onChange, info }: {
   label: string
   value: T | null
   options: readonly SegmentOption<T>[]
   onChange: (value: T) => void
+  info?: StudioGuideKey
 }) {
-  return (
+  const group = (
     <div className="op-segmented" role="group" aria-label={label}>
       {options.map((option) => (
         <button
@@ -49,15 +57,17 @@ export function Segmented<T extends string>({ label, value, options, onChange }:
       ))}
     </div>
   )
+  return info ? <div className="op-info-host">{group}<InfoTip info={info} /></div> : group
 }
 
-export function Toggle({ label, checked, onChange, disabled }: {
+export function Toggle({ label, checked, onChange, disabled, info }: {
   label: string
   checked: boolean
   onChange: (checked: boolean) => void
   disabled?: boolean
+  info?: StudioGuideKey
 }) {
-  return (
+  const toggle = (
     <label className="op-toggle">
       <span>{label}</span>
       <input
@@ -69,9 +79,10 @@ export function Toggle({ label, checked, onChange, disabled }: {
       />
     </label>
   )
+  return info ? <div className="op-info-host">{toggle}<InfoTip info={info} /></div> : toggle
 }
 
-export function SliderField({ label, value, min, max, step, onChange, format }: {
+export function SliderField({ label, value, min, max, step, onChange, format, info }: {
   label: string
   value: number
   min: number
@@ -79,6 +90,7 @@ export function SliderField({ label, value, min, max, step, onChange, format }: 
   step: number
   onChange: (value: number) => void
   format?: (value: number) => string
+  info?: StudioGuideKey
 }) {
   const id = useId()
   const span = Math.max(1e-6, max - min)
@@ -88,6 +100,7 @@ export function SliderField({ label, value, min, max, step, onChange, format }: 
       <div className="op-slider-head">
         <label htmlFor={id}>{label}</label>
         <output htmlFor={id} className="op-tabular">{format ? format(value) : value.toFixed(2)}</output>
+        {info ? <InfoTip info={info} /> : null}
       </div>
       <input
         id={id}

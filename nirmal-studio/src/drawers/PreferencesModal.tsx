@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { InfoTip } from '../components/InfoTip'
 import { UpdateNotificationBanner, type UpdateNotificationBannerProps } from '../components/UpdateNotificationBanner'
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel'
 import { PERFORMANCE_MODES, type PerformanceMode } from '../components/upscale/types'
@@ -149,54 +150,69 @@ export function PreferencesModal({
         </div>
 
         <div className="op-prefs-grid-2">
-          <label className="op-prefs-field">
-            <span>Optical Prism theme</span>
-            <select value={theme} onChange={(event) => { if (isOpticalThemeId(event.target.value)) themeStore.setState({ theme: event.target.value }) }}>
-              {OPTICAL_THEMES.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
-            </select>
-          </label>
+          <div className="op-info-host">
+            <label className="op-prefs-field">
+              <span>Optical Prism theme</span>
+              <select value={theme} onChange={(event) => { if (isOpticalThemeId(event.target.value)) themeStore.setState({ theme: event.target.value }) }}>
+                {OPTICAL_THEMES.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+              </select>
+            </label>
+            <InfoTip info="theme.menu" />
+          </div>
 
-          <label className="op-prefs-field">
-            <span>3D WebGL backdrop</span>
-            <select
-              value={sceneEffect}
-              onChange={(event) => {
-                chooseSceneBackdrop(event.target.value as SceneEffectId)
-                if (theme === 'reference-obsidian') themeStore.setState({ theme: 'prism-caustics' })
-              }}
-            >
-              {SCENE_EFFECTS.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-            </select>
-          </label>
+          <div className="op-info-host">
+            <label className="op-prefs-field">
+              <span>3D WebGL backdrop</span>
+              <select
+                value={sceneEffect}
+                onChange={(event) => {
+                  chooseSceneBackdrop(event.target.value as SceneEffectId)
+                  if (theme === 'reference-obsidian') themeStore.setState({ theme: 'prism-caustics' })
+                }}
+              >
+                {SCENE_EFFECTS.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </select>
+            </label>
+            <InfoTip info="scene.effects" />
+          </div>
         </div>
         <p className="op-prefs-note">{OPTICAL_THEMES.find((item) => item.id === theme)?.description}</p>
 
-        <label className="op-switch-row">
-          <span>Lite mode (turn 3D scene motion &amp; glass blur off)</span>
-          <input
-            type="checkbox"
-            className="op-switch"
-            checked={liteMode}
-            onChange={(event) => scenePrefsActions.setLiteMode(event.target.checked)}
-          />
-        </label>
+        <div className="op-info-host">
+          <label className="op-switch-row">
+            <span>Lite mode (turn 3D scene motion &amp; glass blur off)</span>
+            <input
+              type="checkbox"
+              className="op-switch"
+              checked={liteMode}
+              onChange={(event) => scenePrefsActions.setLiteMode(event.target.checked)}
+            />
+          </label>
+          <InfoTip info="scene.lite" />
+        </div>
 
-        <label className="op-prefs-field">
-          <span>Default performance mode</span>
-          <select value={performanceMode} onChange={(event) => queueActions.setDefaultPerformanceMode(event.target.value as PerformanceMode)}>
-            {PERFORMANCE_MODES.map((mode) => <option key={mode} value={mode}>{PERFORMANCE_LABELS[mode]}</option>)}
-          </select>
-        </label>
+        <div className="op-info-host">
+          <label className="op-prefs-field">
+            <span>Default performance mode</span>
+            <select value={performanceMode} onChange={(event) => queueActions.setDefaultPerformanceMode(event.target.value as PerformanceMode)}>
+              {PERFORMANCE_MODES.map((mode) => <option key={mode} value={mode}>{PERFORMANCE_LABELS[mode]}</option>)}
+            </select>
+          </label>
+          <InfoTip info="deck.performance" />
+        </div>
 
-        <label className="op-switch-row">
-          <span>Allow Diagnostic CPU Fallback (Rung 4)</span>
-          <input
-            type="checkbox"
-            className="op-switch"
-            checked={allowCpuFallback}
-            onChange={(event) => onAllowCpuFallbackChange(event.target.checked)}
-          />
-        </label>
+        <div className="op-info-host">
+          <label className="op-switch-row">
+            <span>Allow Diagnostic CPU Fallback (Rung 4)</span>
+            <input
+              type="checkbox"
+              className="op-switch"
+              checked={allowCpuFallback}
+              onChange={(event) => onAllowCpuFallbackChange(event.target.checked)}
+            />
+          </label>
+          <InfoTip info="pref.cpuFallback" />
+        </div>
         <p className="op-prefs-warning">
           When on, the diagnostic readiness check allows CPU fallback (Rung 4); normal runs are unchanged. Diagnostic only.
           Without a usable NVIDIA GPU, processing on the CPU can be many times slower than on CUDA and is not suitable for
@@ -204,10 +220,13 @@ export function PreferencesModal({
         </p>
 
         <form className="op-prefs-field" onSubmit={saveUrl}>
-          <label className="op-prefs-field">
-            <span>Custom update manifest URL</span>
-            <input type="text" value={draft} placeholder="Leave empty for the default feed" onChange={(event) => setDraft(event.target.value)} />
-          </label>
+          <div className="op-info-host">
+            <label className="op-prefs-field">
+              <span>Custom update manifest URL</span>
+              <input type="text" value={draft} placeholder="Leave empty for the default feed" onChange={(event) => setDraft(event.target.value)} />
+            </label>
+            <InfoTip info="pref.updateManifest" />
+          </div>
           {urlError ? <p className="op-prefs-warning" role="alert">{urlError}</p> : null}
           <div className="op-prefs-row">
             <button type="submit">Save URL</button>
@@ -215,15 +234,18 @@ export function PreferencesModal({
           </div>
         </form>
 
-        <label className="op-switch-row">
-          <span>Check for updates automatically</span>
-          <input
-            type="checkbox"
-            className="op-switch"
-            checked={autoCheckEnabled}
-            onChange={(event) => onAutoCheckChange(event.target.checked)}
-          />
-        </label>
+        <div className="op-info-host">
+          <label className="op-switch-row">
+            <span>Check for updates automatically</span>
+            <input
+              type="checkbox"
+              className="op-switch"
+              checked={autoCheckEnabled}
+              onChange={(event) => onAutoCheckChange(event.target.checked)}
+            />
+          </label>
+          <InfoTip info="pref.autoUpdate" />
+        </div>
         {updateMessage ? <p className="op-prefs-note" role="status">{updateMessage}</p> : null}
         {updateBanner ? <UpdateNotificationBanner {...updateBanner} defaultExpanded /> : null}
         {updateBanner?.checkResult?.status !== 'update_available' ? (

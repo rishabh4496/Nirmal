@@ -9,7 +9,7 @@ import { stageActions, useStageStore } from '../stores/stageStore.ts'
 // Clears through the paint module so coverage returns to its previous mode once no strokes remain.
 import { clearStrokes } from '../stage/paintStrokes.ts'
 import type { BlurBackend, QualityPreset, RestorationSettingsSubset } from '../lib/upscaleApiV2.ts'
-import { Note, Section, Segmented, SliderField, Toggle, type SegmentOption } from './controls.tsx'
+import { InfoTip, Note, Section, Segmented, SliderField, Toggle, type SegmentOption } from './controls.tsx'
 
 /** Tile overlap paired with each tile size; Core needs both or neither. */
 export const UPSCALE_TILE_OVERLAP = 32
@@ -31,6 +31,7 @@ export function PresetBar() {
           <small>{preset.detail}</small>
         </button>
       ))}
+      <div className="op-info-row"><InfoTip info="deck.presets" /></div>
     </div>
   )
 }
@@ -42,7 +43,7 @@ export function CoverageSection() {
   const strokeCount = useStageStore((s) => s.manualStrokes.length)
 
   return (
-    <Section id="coverage" title="Coverage Mode">
+    <Section id="coverage" title="Coverage Mode" info="coverage.mode">
       <Segmented
         label="Coverage mode"
         value={coverageMode}
@@ -59,7 +60,7 @@ export function CoverageSection() {
       {coverageMode === 'auto_spans' && (
         <>
           <Segmented
-            label="Detection sensitivity"
+            label="Detection sensitivity" info="coverage.sensitivity"
             value={sensitivity}
             options={[
               { value: 'low', label: 'Low' },
@@ -74,7 +75,7 @@ export function CoverageSection() {
       {coverageMode === 'manual_brush' && (
         <>
           <Segmented
-            label="Span propagation"
+            label="Span propagation" info="coverage.propagation"
             value={propagateMode}
             options={[
               { value: 'none', label: 'This frame' },
@@ -122,9 +123,10 @@ export function RestorationTuningSection() {
   const deblur = useQueueStore((s) => s.workflowMode === 'deblur')
 
   return (
-    <Section id="tuning" title="Fine tuning" defaultOpen={false}>
+    <Section id="tuning" title="Fine tuning" defaultOpen={false} info="tune.section">
       <SliderField
         label="LTX strength"
+        info="tune.ltxStrength"
         min={0.5}
         max={1.4}
         step={0.05}
@@ -132,20 +134,20 @@ export function RestorationTuningSection() {
         onChange={(ltx_strength) => queueActions.updateRestoration({ ltx_strength })}
       />
       <Segmented
-        label="LTX window frames"
+        label="LTX window frames" info="tune.ltxWindow"
         value={restoration.ltx_window_frames == null ? 'default' : String(restoration.ltx_window_frames)}
         options={WINDOW_FRAME_OPTIONS}
         onChange={(value) => queueActions.updateRestoration({ ltx_window_frames: value === 'default' ? null : Number(value) })}
       />
       <Segmented
-        label="Rescue mode"
+        label="Rescue mode" info="tune.rescue"
         value={restoration.rescue_mode}
         options={RESCUE_MODES}
         onChange={(rescue_mode) => queueActions.updateRestoration({ rescue_mode })}
       />
       {deblur && (
         <Segmented
-          label="Blur backend"
+          label="Blur backend" info="tune.blurBackend"
           value={restoration.blur_backend ?? 'auto'}
           options={BLUR_BACKEND_OPTIONS}
           onChange={(blur_backend) => queueActions.updateRestoration({ blur_backend })}
@@ -181,21 +183,21 @@ export function UpscaleTuningSection() {
   const scaleValue = upscale.scale.kind === 'factor' ? String(upscale.scale.value) : 'target'
 
   return (
-    <Section id="upscale-tuning" title="Upscale settings">
+    <Section id="upscale-tuning" title="Upscale settings" info="upscale.section">
       <Segmented
-        label="Upscale factor"
+        label="Upscale factor" info="upscale.factor"
         value={scaleValue}
         options={SCALE_OPTIONS}
         onChange={(value) => queueActions.updateUpscale({ scale: { kind: 'factor', value: Number(value) as 1.5 | 2 | 4 } })}
       />
       <Segmented
-        label="Quality preset"
+        label="Quality preset" info="upscale.quality"
         value={upscale.quality_preset}
         options={QUALITY_OPTIONS}
         onChange={(quality_preset) => queueActions.updateUpscale({ quality_preset })}
       />
       <Segmented
-        label="Tile size"
+        label="Tile size" info="upscale.tile"
         value={upscale.tile_size == null ? 'auto' : String(upscale.tile_size)}
         options={TILE_OPTIONS}
         onChange={(value) => {
@@ -213,9 +215,9 @@ export function SpliceSection() {
   const strict = useQueueStore((s) => s.strictAutoRevert)
 
   return (
-    <Section id="splice" title="Splice Mode">
+    <Section id="splice" title="Splice Mode" info="splice.section">
       <Segmented
-        label="Splice mode"
+        label="Splice mode" info="splice.mode"
         value={spliceMode}
         options={[
           { value: 'smart_gop', label: 'Smart GOP Splice' },
@@ -226,6 +228,7 @@ export function SpliceSection() {
       />
       <Toggle
         label="Strict auto-revert (replace failing spans with source frames)"
+        info="splice.strictRevert"
         checked={strict}
         onChange={queueActions.setStrictAutoRevert}
       />

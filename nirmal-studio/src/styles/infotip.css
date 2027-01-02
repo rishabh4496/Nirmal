@@ -1,0 +1,278 @@
+/* InfoTip: the (i) trigger, its portaled popover, and the row helpers that sit beside a control.
+ * The popover is portaled to <body>, so it carries its own palette per Optical Prism theme rather than
+ * inheriting the theme tokens. Every text pair below meets WCAG AA (4.5:1) in its theme; the unit test
+ * reads these values to check that.
+ */
+
+/* ---- Trigger ------------------------------------------------------------------------------ */
+.op-infotip-trigger {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--op-border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--op-ink-muted);
+  line-height: 0;
+  cursor: help;
+  vertical-align: middle;
+  transition: color var(--op-dur-fast) var(--op-ease-spring), background-color var(--op-dur-fast) var(--op-ease-spring);
+}
+
+.op-infotip-trigger:hover,
+.op-infotip-trigger[aria-expanded='true'] {
+  color: var(--op-ink);
+  background: var(--op-hover);
+}
+
+.op-infotip-trigger:focus-visible {
+  outline: 2px solid var(--op-accent);
+  outline-offset: 2px;
+}
+
+.op-infotip-glyph {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+/* ---- Popover (portaled; palette per theme) ------------------------------------------------- */
+.op-infotip-pop {
+  --op-infotip-bg: #161b25;
+  --op-infotip-ink: #f2f5fa;
+  --op-infotip-muted: #c3ccda;
+  --op-infotip-rule: #323b4c;
+  --op-infotip-badge-bg: #0c4a57;
+  --op-infotip-badge-ink: #e0fbff;
+  --op-infotip-chip-bg: #222a38;
+  --op-infotip-chip-ink: #f2f5fa;
+  position: fixed;
+  z-index: 960;
+  box-sizing: border-box;
+  width: min(304px, calc(100vw - 24px));
+  padding: 12px 14px;
+  border: 1px solid var(--op-infotip-rule);
+  border-radius: 12px;
+  background: var(--op-infotip-bg);
+  color: var(--op-infotip-ink);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.45);
+  font-family: var(--op-font-sans, system-ui, sans-serif);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  text-align: left;
+  text-transform: none;
+  letter-spacing: normal;
+  animation: op-infotip-in var(--op-dur-fast, 140ms) var(--op-ease-spring, ease-out) both;
+}
+
+.op-infotip-pop[data-optical-theme='reference-obsidian'] {
+  --op-infotip-bg: #161b25;
+  --op-infotip-ink: #f2f5fa;
+  --op-infotip-muted: #c3ccda;
+  --op-infotip-rule: #323b4c;
+  --op-infotip-badge-bg: #0c4a57;
+  --op-infotip-badge-ink: #e0fbff;
+  --op-infotip-chip-bg: #222a38;
+  --op-infotip-chip-ink: #f2f5fa;
+}
+
+.op-infotip-pop[data-optical-theme='prism-caustics'] {
+  --op-infotip-bg: #121b26;
+  --op-infotip-ink: #f2f6fb;
+  --op-infotip-muted: #c6d0de;
+  --op-infotip-rule: #2e4256;
+  --op-infotip-badge-bg: #0f4c5c;
+  --op-infotip-badge-ink: #e6fbff;
+  --op-infotip-chip-bg: #1c2a3a;
+  --op-infotip-chip-ink: #f2f6fb;
+}
+
+.op-infotip-pop[data-optical-theme='anamorphic-bokeh'] {
+  --op-infotip-bg: #1a1724;
+  --op-infotip-ink: #f5f2fb;
+  --op-infotip-muted: #cbc3da;
+  --op-infotip-rule: #3a3350;
+  --op-infotip-badge-bg: #4a2f6b;
+  --op-infotip-badge-ink: #f3eaff;
+  --op-infotip-chip-bg: #241f31;
+  --op-infotip-chip-ink: #f5f2fb;
+}
+
+.op-infotip-pop[data-optical-theme='pixel-dissolve-lattice'] {
+  --op-infotip-bg: #121a17;
+  --op-infotip-ink: #f1f7f4;
+  --op-infotip-muted: #c3d3cb;
+  --op-infotip-rule: #2c3f37;
+  --op-infotip-badge-bg: #0d4f3c;
+  --op-infotip-badge-ink: #dcfff0;
+  --op-infotip-chip-bg: #1b2722;
+  --op-infotip-chip-ink: #f1f7f4;
+}
+
+.op-infotip-pop[data-optical-theme='frosted-silica'] {
+  --op-infotip-bg: #ffffff;
+  --op-infotip-ink: #0b1220;
+  --op-infotip-muted: #3d4a5c;
+  --op-infotip-rule: #c9d2de;
+  --op-infotip-badge-bg: #d7f3fa;
+  --op-infotip-badge-ink: #0b3a46;
+  --op-infotip-chip-bg: #eef2f7;
+  --op-infotip-chip-ink: #0b1220;
+}
+
+/* Arrow that points back at the trigger; its horizontal position follows the anchor. */
+.op-infotip-pop::before {
+  content: '';
+  position: absolute;
+  left: var(--op-infotip-arrow-x, 50%);
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  background: var(--op-infotip-bg);
+  border: 1px solid var(--op-infotip-rule);
+  transform: rotate(45deg);
+}
+
+.op-infotip-pop[data-placement='bottom']::before {
+  top: -6px;
+  border-right: 0;
+  border-bottom: 0;
+}
+
+.op-infotip-pop[data-placement='top']::before {
+  bottom: -6px;
+  border-left: 0;
+  border-top: 0;
+}
+
+.op-infotip-pop:focus {
+  outline: none;
+}
+
+.op-infotip-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-bottom: 2px;
+}
+
+.op-infotip-title {
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--op-infotip-ink);
+}
+
+.op-infotip-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--op-infotip-badge-bg);
+  color: var(--op-infotip-badge-ink);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.op-infotip-sec {
+  margin-top: 9px;
+}
+
+.op-infotip-sec h3 {
+  margin: 0 0 2px;
+  color: var(--op-infotip-muted);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.op-infotip-sec p {
+  margin: 0;
+  color: var(--op-infotip-ink);
+}
+
+.op-infotip-chip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  margin: 11px 0 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--op-infotip-chip-bg);
+  color: var(--op-infotip-chip-ink);
+  font-size: 11.5px;
+}
+
+.op-infotip-chip span {
+  color: var(--op-infotip-chip-ink);
+  font-weight: 650;
+}
+
+@keyframes op-infotip-in {
+  from { opacity: 0; transform: translate3d(0, 4px, 0); }
+}
+
+/* ---- Row helpers: an InfoTip beside a control without changing the control's own markup --- */
+.op-info-host {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.op-info-host > :not(.op-infotip-trigger) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.op-info-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+/* A card with its own (i) in the top-right corner. The card keeps its full width; the trigger overlays it. */
+.op-card-cell {
+  position: relative;
+  min-width: 0;
+}
+
+.op-card-cell > .op-deal-card {
+  width: 100%;
+  padding-right: 30px;
+}
+
+.op-card-info {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 18px;
+  height: 18px;
+}
+
+.op-step-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+[data-calm] .op-infotip-pop,
+.op-infotip-pop[data-calm] {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .op-infotip-pop {
+    animation: none;
+  }
+}

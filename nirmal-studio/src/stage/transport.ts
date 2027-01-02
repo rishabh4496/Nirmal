@@ -1,21 +1,28 @@
 /** Timeline transport helpers shared by the stage, timeline strip and drawers. */
 import { stageStore, timelineStore } from '../stores/index.ts'
 import type { MediaBinItem, SpanHeatmapEntry } from '../contracts/opticalStudioContract.ts'
+import type { InstantFrameTier } from '../lib/telemetry_types.ts'
 import { nextPlaybackRate } from '../stores/timelineStore.ts'
 
-const previewListeners = new Set<() => void>()
+/** Listeners receive the tiers asked for, or nothing when the caller leaves the choice to the bridge. */
+type InstantFrameListener = (tiers?: InstantFrameTier[]) => void
+
+const previewListeners = new Set<InstantFrameListener>()
 let initializedMediaId: string | null = null
 
-export function onInstantFrameRequest(listener: () => void): () => void {
+export function onInstantFrameRequest(listener: InstantFrameListener): () => void {
   previewListeners.add(listener)
   return () => {
     previewListeners.delete(listener)
   }
 }
 
-/** Forces a fresh Instant Frame even when the playhead does not move. */
-export function requestInstantFrame(): void {
-  for (const listener of previewListeners) listener()
+/**
+ * Forces a fresh Instant Frame even when the playhead does not move. Pass `tiers` to render only
+ * those tiers now, such as Tier 2 alone when Tier 1 is already on screen.
+ */
+export function requestInstantFrame(tiers?: InstantFrameTier[]): void {
+  for (const listener of previewListeners) listener(tiers)
 }
 
 export function lastFrameOf(totalFrames: number): number {

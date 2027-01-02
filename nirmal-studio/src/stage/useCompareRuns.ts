@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState, type RefObject } from 'react'
 import { createCompareRunsManager, type CompareSlot } from '../lib/compareRuns'
 import { queueStore, stageStore } from '../stores'
-import type { PinnableResult } from './useInstantFrameBridge'
+import { pinnableForView, previewMetaStore, type PinnableResult } from './useInstantFrameBridge'
 
 export function useCompareRuns(mediaPath: string | null, latest: RefObject<PinnableResult | null>) {
   const [manager] = useState(() => createCompareRunsManager())
@@ -34,7 +34,9 @@ export function useCompareRuns(mediaPath: string | null, latest: RefObject<Pinna
   const pin = useCallback((slot: CompareSlot) => {
     const result = latest.current
     if (!result) return
-    const { delivered } = result
+    // The snapshot is the tier on screen: Tier 1 for a Tier 1 view, Tier 2 for Tier 2, the best for auto.
+    const delivered = pinnableForView(result, previewMetaStore.getState().selectedView)
+    if (!delivered) return
     const media = stageStore.getState().activeMedia
     manager.pinSnapshot({
       mediaPath: result.mediaPath,

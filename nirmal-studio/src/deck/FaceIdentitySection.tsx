@@ -3,7 +3,7 @@ import { pickUpscaleFiles } from '../lib/upscalePicker.ts'
 import { queueActions, useQueueStore } from '../stores/queueStore.ts'
 import { useStageStore } from '../stores/stageStore.ts'
 import { timelineStore } from '../stores/timelineStore.ts'
-import { Note, Section, Segmented, SliderField, Toggle } from './controls.tsx'
+import { InfoTip, Note, Section, Segmented, SliderField, Toggle } from './controls.tsx'
 
 const REFERENCE_IMAGE = /\.(png|jpe?g|webp)$/i
 
@@ -36,14 +36,16 @@ export function FaceIdentitySection() {
   }
 
   return (
-    <Section id="face" title="Face Identity & Face Restore" summary={active ? 'On' : 'Off'} defaultOpen={active}>
+    <Section id="face" title="Face Identity & Face Restore" summary={active ? 'On' : 'Off'} defaultOpen={active} info="face.section">
       <Toggle
         label="Restore faces"
+        info="face.restore"
         checked={face.face_enhancement_enabled}
         onChange={(checked) => queueActions.updateFaceIdentity({ face_enhancement_enabled: checked })}
       />
       <Segmented
         label="Face restorer"
+        info="face.restorer"
         value={face.face_backend}
         options={[
           { value: 'gfpgan', label: 'GFPGAN' },
@@ -54,11 +56,13 @@ export function FaceIdentitySection() {
       />
       <Toggle
         label="Lock identity to a reference face"
+        info="face.identityLock"
         checked={face.face_identity_lock_enabled}
         onChange={(checked) => queueActions.updateFaceIdentity({ face_identity_lock_enabled: checked })}
       />
       <Toggle
         label="I will use identity models for non-commercial work only"
+        info="face.nonCommercial"
         checked={face.allow_non_commercial_identity_models === true}
         onChange={(checked) => queueActions.updateFaceIdentity({ allow_non_commercial_identity_models: checked })}
       />
@@ -67,6 +71,7 @@ export function FaceIdentitySection() {
         <button type="button" className="op-button" disabled={!isVideo} onClick={lockPlayheadReference}>
           Lock playhead frame
         </button>
+        <InfoTip info="face.reference" />
       </div>
       <p className="op-reference" data-testid="face-reference">
         {face.reference_face_path
@@ -81,6 +86,7 @@ export function FaceIdentitySection() {
       )}
       <SliderField
         label="Fidelity"
+        info="face.fidelity"
         min={0}
         max={1}
         step={0.05}
