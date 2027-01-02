@@ -11,6 +11,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from nirmal.core.media_tools import resolve_media_tool
+
 from .types import FrameStamp, MediaProbe, MediaStream
 
 
@@ -23,7 +25,7 @@ _STREAM_FIELDS = (
     "sample_rate,channels,avg_frame_rate,r_frame_rate,time_base,start_pts,duration_ts,"
     "duration,nb_frames,nb_read_frames"
 )
-_FRAME_FIELDS = "media_type,stream_index,key_frame,best_effort_timestamp,pkt_pts,pkt_duration"
+_FRAME_FIELDS = "media_type,stream_index,key_frame,best_effort_timestamp,pts,pkt_pts,duration,pkt_duration"
 
 
 def _fraction(value: Any) -> Fraction | None:
@@ -89,12 +91,17 @@ def _frame_stamps(raw_frames: list[dict[str, Any]], stream_index: int, time_base
             continue
         pts = _integer(raw.get("best_effort_timestamp"))
         if pts is None:
+            pts = _integer(raw.get("pts"))
+        if pts is None:
             pts = _integer(raw.get("pkt_pts"))
+        duration = _integer(raw.get("duration"))
+        if duration is None:
+            duration = _integer(raw.get("pkt_duration"))
         stamps.append(FrameStamp(
             frame_index=len(stamps),
             pts=pts,
             time_base=time_base,
-            duration=_integer(raw.get("pkt_duration")),
+            duration=duration,
             key_frame=bool(_integer(raw.get("key_frame")) or 0),
         ))
     return tuple(stamps)
@@ -192,9 +199,9 @@ def probe_media(path: str | Path, *, ffprobe_path: str | None = None, timeout_se
     source = Path(path).resolve(strict=True)
     if not source.is_file():
         raise MediaProbeError("input must be a local file")
-    executable = ffprobe_path or shutil.which("ffprobe")
+    executable = ffprobe_path or resolve_media_tool("ffprobe") or shutil.which("ffprobe")
     if not executable:
-        raise MediaProbeError("ffprobe was not found on PATH")
+        raise MediaProbeError("ffprobe was not found on PATH or in managed tool directories")
 
     command = [
         executable,
@@ -209,7 +216,17 @@ def probe_media(path: str | Path, *, ffprobe_path: str | None = None, timeout_se
         str(source),
     ]
     try:
-        completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=timeout_seconds)
+        completed = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         payload = json.loads(completed.stdout)
     except subprocess.TimeoutExpired as exc:
         raise MediaProbeError("ffprobe timed out while scanning the media timeline") from exc

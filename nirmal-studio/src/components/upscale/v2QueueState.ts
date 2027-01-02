@@ -988,8 +988,13 @@ export function applyApiV2EventToBatches(
         const prevItem = batch.items.find(
           (item) => (incoming.job_id && item.job_id === incoming.job_id) || item.input === incoming.input,
         );
-        const nextItems = prevItem
-          ? mergeBatchItems(batch.items, [incoming], batch.state)
+        // mergeBatchItems(items, [incoming]) returns only the merged incoming row, so
+        // replace prevItem in place and keep every sibling row of the batch.
+        const merged = prevItem
+          ? mergeBatchItems(batch.items, [incoming], batch.state)[0]
+          : undefined;
+        const nextItems = merged && prevItem
+          ? batch.items.map((it) => (it === prevItem ? merged : it))
           : [...batch.items, incoming];
         const itemSkippedCount = nextItems.filter((item) => item.state === 'skipped').length;
         const wasSkipped = prevItem?.state === 'skipped';

@@ -36,12 +36,10 @@ def classify_vram_tier(total_bytes: int, device_name: str | None = None) -> Vram
     """Map physical VRAM capacity to canonical and legacy Nirmal tiers."""
     total = _validate_non_negative_int(total_bytes, "total_bytes")
     name = (device_name or "").casefold()
-    if total <= 6 * GiB and "rtx 3060" in name:
+    if total <= 6 * GiB:
         return "TIER_6GB_RTX3060"
     if 10 * GiB <= total <= 13 * GiB and "rtx 4070" in name:
         return "TIER_12GB_RTX4070"
-    if total < 8 * GiB:
-        return "TIER_8GB"
     if total < 12 * GiB:
         return "TIER_8GB"
     if total < 16 * GiB:

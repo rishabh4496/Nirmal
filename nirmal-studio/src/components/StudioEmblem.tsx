@@ -10,6 +10,7 @@ import {
   WebGLRenderer,
 } from 'three'
 import type { BufferGeometry, Material } from 'three'
+import { useThemeStore } from '../stores/themeStore.ts'
 
 interface StudioEmblemProps {
   /** Stop drawing while an inference workload is active to release the render loop. */
@@ -17,6 +18,31 @@ interface StudioEmblemProps {
   /** Fully unmount/dispose WebGL when Lite Mode or GPU Saver is active. */
   suspendWebgl?: boolean
 }
+
+interface EmblemStroke {
+  color: number
+  opacity: number
+}
+
+const DARK_STROKES: Record<'outer' | 'inner' | 'orbit' | 'orbitWide', EmblemStroke> = {
+  outer: { color: 0x79bfff, opacity: 0.72 },
+  inner: { color: 0xa8b0b8, opacity: 0.62 },
+  orbit: { color: 0x79bfff, opacity: 0.45 },
+  orbitWide: { color: 0x56c596, opacity: 0.34 },
+}
+
+// Dark cyan and slate at full opacity: each is at least 3:1 against #f3f5f8 (W6-UI-09).
+const LIGHT_STROKES: Record<'outer' | 'inner' | 'orbit' | 'orbitWide', EmblemStroke> = {
+  outer: { color: 0x0e7490, opacity: 1 },
+  inner: { color: 0x334155, opacity: 1 },
+  orbit: { color: 0x0e7490, opacity: 1 },
+  orbitWide: { color: 0x0f766e, opacity: 1 },
+}
+
+// Rotation in radians per second (the former per-frame steps at 60 Hz). Stepped by elapsed time (W6-UI-12).
+const SPIN = { outerY: 0.15, outerX: 0.048, innerY: -0.18, orbitZ: 0.108, orbitWideY: -0.072 }
+// Draw at most ~30 fps, matching Scene.tsx, so 120/144 Hz monitors do not spin faster or burn idle GPU.
+const FRAME_INTERVAL_MS = 32
 
 function isMotionBlockedByRoot(): boolean {
   if (typeof document === 'undefined') return false
@@ -31,11 +57,15 @@ function isMotionBlockedByRoot(): boolean {
 }
 
 export default function StudioEmblem({ paused = false, suspendWebgl = false }: StudioEmblemProps) {
+  // Light theme (frosted-silica) switches to the high-contrast strokes (W6-UI-09).
+  const lightTheme = useThemeStore((state) => state.theme) === 'frosted-silica'
   const hostRef = useRef<HTMLDivElement>(null)
   const pausedRef = useRef(paused || suspendWebgl)
-  const loopRef = useRef<{ start: () => void; stop: () => void; draw: () => void } | null>(null)
+  const lightRef = useRef(lightTheme)
+  const loopRef = useRef<{ start: () => void; stop: () => void; draw: () => void; applyStrokes: (light: boolean) => void } | null>(null)
   const [unavailable, setUnavailable] = useState(false)
   pausedRef.current = paused || suspendWebgl
+  lightRef.current = lightTheme
 
   useEffect(() => {
     if (suspendWebgl || typeof document === 'undefined') return
@@ -108,6 +138,19 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
         if (!disposed) renderer?.render(scene, camera)
       }
 
+      const tint = (material: MeshBasicMaterial, stroke: EmblemStroke) => {
+        material.color.setHex(stroke.color)
+        material.opacity = stroke.opacity
+      }
+      const applyStrokes = (light: boolean) => {
+        const strokes = light ? LIGHT_STROKES : DARK_STROKES
+        tint(outerMaterial, strokes.outer)
+        tint(innerMaterial, strokes.inner)
+        tint(orbitMaterial, strokes.orbit)
+        tint(orbitWideMaterial, strokes.orbitWide)
+        draw()
+      }
+
       const resize = () => {
         const bounds = canvas.getBoundingClientRect()
         const width = Math.max(1, Math.round(bounds.width))
@@ -124,19 +167,25 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
       }
       resize()
 
-      const animate = () => {
+      let lastStepMs: number | null = null
+      const animate = (nowMs: number) => {
         animationFrameId = 0
         if (isFrozen()) return
-        outer.rotation.y += 0.0025
-        outer.rotation.x += 0.0008
-        inner.rotation.y -= 0.003
-        orbit.rotation.z += 0.0018
-        orbitWide.rotation.y -= 0.0012
-        renderer?.render(scene, camera)
         animationFrameId = window.requestAnimationFrame(animate)
+        if (lastStepMs !== null && nowMs - lastStepMs < FRAME_INTERVAL_MS) return
+        // Step by elapsed seconds (capped after a long stall) so the spin rate is refresh-rate independent.
+        const dt = lastStepMs === null ? 1 / 30 : Math.min((nowMs - lastStepMs) / 1000, 0.1)
+        lastStepMs = nowMs
+        outer.rotation.y += SPIN.outerY * dt
+        outer.rotation.x += SPIN.outerX * dt
+        inner.rotation.y += SPIN.innerY * dt
+        orbit.rotation.z += SPIN.orbitZ * dt
+        orbitWide.rotation.y += SPIN.orbitWideY * dt
+        renderer?.render(scene, camera)
       }
       const start = () => {
         if (isFrozen() || animationFrameId !== 0) return
+        lastStepMs = null
         animationFrameId = window.requestAnimationFrame(animate)
       }
       const stop = () => {
@@ -151,7 +200,7 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
           start()
         }
       }
-      loopRef.current = { start, stop, draw }
+      loopRef.current = { start, stop, draw, applyStrokes }
       const onVisibilityChange = () => {
         if (document.hidden || pausedRef.current || Boolean(reducedMotionQuery?.matches) || isMotionBlockedByRoot()) {
           stop()
@@ -173,7 +222,7 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
       }
       document.addEventListener('visibilitychange', onVisibilityChange)
       reducedMotionQuery?.addEventListener('change', onMotionPreferenceChange)
-      draw()
+      applyStrokes(lightRef.current)
       start()
 
       return () => {
@@ -219,6 +268,10 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
       loop.start()
     }
   }, [paused, suspendWebgl])
+
+  useEffect(() => {
+    loopRef.current?.applyStrokes(lightTheme)
+  }, [lightTheme])
 
   if (unavailable || suspendWebgl) {
     return <div className="emblem-fallback" aria-hidden="true" />

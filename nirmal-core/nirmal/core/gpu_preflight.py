@@ -95,14 +95,28 @@ def diagnostic_cpu_fallback_allowed(value: bool | None = None) -> bool:
     return os.environ.get(_DIAGNOSTIC_CPU_ENV, "").strip().casefold() in {"1", "true", "yes", "on"}
 
 
+def _has_custom_cuda_visible_devices() -> bool:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return False
+    value = raw.strip()
+    if not value:
+        return False
+    return value.split(",", 1)[0].strip() != "0"
+
+
 def _run_nvidia_smi(fields: str) -> str | None:
     try:
         result = subprocess.run(
             ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2.0,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -151,17 +165,19 @@ def _probe() -> _Probe:
     except Exception:
         pass
 
+    custom_visible_devices = _has_custom_cuda_visible_devices()
     smi = _run_nvidia_smi("name,driver_version,memory.total,memory.free")
     if smi:
         fields = [item.strip() for item in smi.split(",")]
         if len(fields) >= 4:
-            device_name = fields[0] or device_name
             driver_version = fields[1] or driver_version
-            try:
-                total = float(fields[2])
-                free = float(fields[3])
-            except ValueError:
-                pass
+            if not (cuda_available and custom_visible_devices):
+                device_name = fields[0] or device_name
+                try:
+                    total = float(fields[2])
+                    free = float(fields[3])
+                except ValueError:
+                    pass
     wddm_mode = None
     if os.name == "nt":
         mode_row = _run_nvidia_smi("driver_model.current")

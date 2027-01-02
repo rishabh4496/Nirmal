@@ -1,4 +1,4 @@
-import { isModelDownloading, type HubModelEntry } from '../lib/modelHubClient'
+import { formatByteSize, isModelDownloading, type HubModelEntry } from '../lib/modelHubClient'
 
 const CLEANUP = "Move or remove that model's folder and download again."
 
@@ -32,6 +32,14 @@ export function describeReason(code: string | null, detail: string | null): stri
   return code ? `Status note: ${code}` : null
 }
 
+/** Status text for an active download. Unknown total (W6-UI-03) shows no fake percent. */
+export function describeDownloadStatus(model: Pick<HubModelEntry, 'download_state' | 'download_percent' | 'download_indeterminate' | 'download_bytes_done'>): string {
+  const verb = model.download_state === 'verifying' ? 'Verifying' : 'Downloading'
+  if (model.download_indeterminate !== true) return `${verb} ${Math.round(model.download_percent)}%`
+  const done = model.download_bytes_done
+  return done ? `${verb}… ${formatByteSize(done)} downloaded` : `${verb}…`
+}
+
 export function isNonCommercial(model: Pick<HubModelEntry, 'license_label' | 'license_id'>): boolean {
   return /non-?commercial|(^|-)nc(-|$)/i.test(`${model.license_label} ${model.license_id ?? ''}`)
 }
@@ -57,7 +65,7 @@ export function ModelHubCardList({ models, busyId, onDownload, onCancel, onAdopt
         const failed = model.download_state === 'failed' || model.download_state === 'cancelled'
         const adopt = needsAdoption(model) && model.local_path !== null
         const status = model.ready ? 'Ready'
-          : downloading ? `${model.download_state === 'verifying' ? 'Verifying' : 'Downloading'} ${Math.round(model.download_percent)}%`
+          : downloading ? describeDownloadStatus(model)
             : model.installed ? 'Installed · not ready' : 'Not installed'
         const note = failed
           ? describeReason(model.download_reason_code, model.download_reason) ?? 'Check the Live Terminal for details and retry.'
@@ -74,7 +82,13 @@ export function ModelHubCardList({ models, busyId, onDownload, onCancel, onAdopt
               <span>{model.verified ? 'SHA-256 verified' : 'Not verified'}</span>
             </div>
             {model.description ? <p className="op-hub-note">{model.description}</p> : null}
-            {downloading ? <progress max={100} value={model.download_percent} aria-label={`${model.display_name} download progress`} /> : null}
+            {downloading ? (
+              <progress
+                max={100}
+                value={model.download_indeterminate === true ? undefined : model.download_percent}
+                aria-label={`${model.display_name} download progress`}
+              />
+            ) : null}
             {note ? <p className="op-hub-note" data-error={failed}>{note}</p> : null}
             <div className="op-hub-actions">
               {downloading ? (

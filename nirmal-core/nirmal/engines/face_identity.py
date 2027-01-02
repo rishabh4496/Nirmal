@@ -841,7 +841,7 @@ class Scrfd5PtDetector:
         if color_order not in ("RGB", "BGR"):
             raise ValueError("color_order must be 'BGR' or 'RGB'")
         model = _resize_image(frame, self._height, self._width)
-        if color_order == "RGB":
+        if color_order == "BGR":
             model = model[..., ::-1]
         value = (model.astype(np.float32) - 127.5) / 128.0
         if self._layout == "NCHW":
@@ -854,6 +854,61 @@ class Scrfd5PtDetector:
             if match:
                 kind = "score" if match.group(1) in ("score", "cls") else match.group(1)
                 heads[(kind, int(match.group(2)))] = np.asarray(output)
+        strides = (8, 16, 32)
+        has_named_stride = any(
+            all((kind, stride) in heads for kind in ("score", "bbox", "kps"))
+            for stride in strides
+        )
+        if not has_named_stride:
+            kind_by_dim = {1: "score", 4: "bbox", 10: "kps"}
+            cells_by_stride = {
+                stride: int(math.ceil(self._height / stride)) * int(math.ceil(self._width / stride))
+                for stride in strides
+            }
+            by_kind_count: dict[tuple[str, int], np.ndarray] = {}
+            for output in outputs:
+                arr = np.asarray(output)
+                if arr.ndim < 2 or arr.shape[-1] not in kind_by_dim:
+                    raise ValueError(
+                        f"SCRFD output heads cannot be mapped: unexpected shape {arr.shape}"
+                    )
+                last_dim = int(arr.shape[-1])
+                count = int(arr.size // last_dim)
+                if count <= 0:
+                    raise ValueError(
+                        f"SCRFD output heads cannot be mapped: empty shape {arr.shape}"
+                    )
+                key = (kind_by_dim[last_dim], count)
+                if key in by_kind_count:
+                    raise ValueError(
+                        f"SCRFD output heads cannot be mapped: duplicate {key[0]} head with {count} entries"
+                    )
+                by_kind_count[key] = arr
+            counts = sorted({count for _, count in by_kind_count}, reverse=True)
+            if len(counts) != len(strides):
+                raise ValueError(
+                    f"SCRFD output heads cannot be mapped: expected {len(strides)} stride levels, got {len(counts)}"
+                )
+            anchors_per_stride: list[int] = []
+            for count, stride in zip(counts, strides):
+                cells = cells_by_stride[stride]
+                if cells <= 0 or count % cells != 0:
+                    raise ValueError(
+                        f"SCRFD output head count {count} is incompatible with stride {stride} ({cells} cells)"
+                    )
+                anchors_per_stride.append(count // cells)
+            if len(set(anchors_per_stride)) != 1 or anchors_per_stride[0] < 1:
+                raise ValueError(
+                    f"SCRFD output heads have inconsistent anchor counts across strides: {anchors_per_stride}"
+                )
+            heads = {}
+            for count, stride in zip(counts, strides):
+                for kind in ("score", "bbox", "kps"):
+                    if (kind, count) not in by_kind_count:
+                        raise ValueError(
+                            f"SCRFD stride {stride} (count={count}) is missing {kind} output head"
+                        )
+                    heads[(kind, stride)] = by_kind_count[(kind, count)]
         boxes: list[np.ndarray] = []
         landmarks: list[np.ndarray] = []
         scores: list[np.ndarray] = []

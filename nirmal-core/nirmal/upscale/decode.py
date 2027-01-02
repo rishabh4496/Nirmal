@@ -79,6 +79,8 @@ def iter_windows(
 
             def append_next_frame() -> bool:
                 nonlocal decoded_count, previous_pts
+                if output_device == "cpu" and cancel_check is not None and cancel_check():
+                    raise DecodeError("Video decode cancelled.")
                 try:
                     frame = next(decoded_frames)
                 except StopIteration:

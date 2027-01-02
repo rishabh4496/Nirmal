@@ -59,6 +59,10 @@ export interface HubModelEntry {
   download_supported: boolean
   download_state: string
   download_percent: number
+  /** True while a download is active with no known total and no reported percent (W6-UI-03). */
+  download_indeterminate?: boolean
+  /** Bytes downloaded so far, or null when not reported. */
+  download_bytes_done?: number | null
   download_reason_code: string | null
   download_reason: string | null
   description: string
@@ -124,6 +128,10 @@ export function normalizeHubItem(incoming: RawHubModelItem, existing?: HubModelE
   const total = finite(nested?.bytes_total)
   const reported = finite(nested?.percent) ?? (total && done !== null ? (done / total) * 100 : null) ?? finite(incoming.download_percent)
   const percent = reported !== null ? clampPercent(reported) : state === 'completed' ? 100 : nested ? 0 : existing?.download_percent ?? 0
+  // W6-UI-03: an active download with an unknown total has no percent to show. The numeric
+  // `download_percent` stays 0 for existing consumers; this flag tells the UI to render an
+  // indeterminate bar with the downloaded byte count instead of a fake 0% determinate one.
+  const indeterminate = state === 'downloading' && !total && reported === null
   const failedState = state === 'failed' || state === 'cancelled'
   const licenseId = incoming.license_id !== undefined ? incoming.license_id : existing?.license_id ?? null
   const gated = flag(incoming.requires_hf_token, existing?.requires_hf_token)
@@ -152,6 +160,8 @@ export function normalizeHubItem(incoming: RawHubModelItem, existing?: HubModelE
       : !UNPINNED_CANDIDATE_MODEL_IDS.has(incoming.model_id) && (existing?.download_supported ?? true),
     download_state: state,
     download_percent: percent,
+    download_indeterminate: indeterminate,
+    download_bytes_done: done,
     download_reason_code: nested ? text(nested.reason_code) : failedState ? existing?.download_reason_code ?? null : null,
     download_reason: nested ? text(nested.reason) : failedState ? existing?.download_reason ?? null : null,
     description: text(incoming.description) ?? existing?.description ?? '',

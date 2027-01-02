@@ -37,7 +37,8 @@
     transform: translate3d(0, -1px, 0);
   }
 
-  .op-timeline-strip .op-btn[aria-pressed='true'] {
+  .op-timeline-strip .op-btn[aria-pressed='true'],
+  .op-strip-btn[data-excluded='true'] {
     border-color: var(--op-accent);
     background: color-mix(in srgb, var(--op-accent) 18%, var(--op-glass-2));
     color: var(--op-ink);

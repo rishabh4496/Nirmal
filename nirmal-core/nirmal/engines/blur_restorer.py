@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import os
 from collections.abc import Sequence
@@ -274,7 +275,15 @@ def _postprocess_restored_crop(
     radius = max(1, min(12, min(source.shape[-2:]) // 16))
     if min(source.shape[-2:]) <= max(radius, 3):
         result_cpu = result[0].permute(1, 2, 0).to(device="cpu").numpy()
-        return _postprocess_restored_crop(reference, result_cpu, strength, device="cpu")
+        return _postprocess_restored_crop(
+            reference,
+            result_cpu,
+            strength,
+            device="cpu",
+            edge_strength=edge_strength,
+            edge_radius=edge_radius,
+            source_blend=source_blend,
+        )
 
     def lock_color(current: object) -> object:
         source_low = _torch_box_blur_rgb_tensor(source, radius, torch)
@@ -625,6 +634,7 @@ class BlurRestorerClient:
         )
         self._active_backend = active_backend
         self._descriptor = None
+        self._closed = False
         self._autocast_fp16 = self.device.type == "cuda"
         if checkpoint is not None:
             import spandrel
@@ -852,6 +862,8 @@ class BlurRestorerClient:
 
     def restore_blur_crop(self, crop_rgb: np.ndarray) -> np.ndarray:
         """Restore a context crop and preserve its low-frequency color balance."""
+        if getattr(self, "_closed", False):
+            raise RuntimeError("BlurRestorerClient is closed")
         original = _validate_rgb_u8(crop_rgb, "crop_rgb")
         selected_backend = self._select_backend_for_crop(original)
         if self._fallback_mode:
@@ -964,7 +976,10 @@ class BlurRestorerClient:
         return outputs
 
     def __enter__(self) -> BlurRestorerClient:
-        if getattr(self, "_descriptor", None) is None:
+        if getattr(self, "_closed", False) or (
+            not getattr(self, "_fallback_mode", False)
+            and getattr(self, "_descriptor", None) is None
+        ):
             raise RuntimeError("BlurRestorerClient is closed")
         return self
 
@@ -973,13 +988,25 @@ class BlurRestorerClient:
 
     def close(self) -> None:
         """Drop model references and release cached CUDA allocations."""
-        if getattr(self, "_descriptor", None) is None:
+        if getattr(self, "_closed", False):
             return
+        self._closed = True
         self._descriptor = None
         self._descriptors.clear()
         self._checkpoints.clear()
-        if getattr(self, "device", None) is not None and self.device.type == "cuda":
-            self._torch.cuda.empty_cache()
+        gc.collect()
+        torch = getattr(self, "_torch", None)
+        if (
+            torch is not None
+            and getattr(self, "device", None) is not None
+            and self.device.type == "cuda"
+        ):
+            cuda = getattr(torch, "cuda", None)
+            if cuda is not None and cuda.is_available():
+                cuda.empty_cache()
+                ipc_collect = getattr(cuda, "ipc_collect", None)
+                if callable(ipc_collect):
+                    ipc_collect()
 
 
 __all__ = ["BlurRestoreConfig", "BlurRestorerClient"]

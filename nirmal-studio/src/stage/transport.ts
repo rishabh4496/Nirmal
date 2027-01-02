@@ -155,7 +155,8 @@ export function resolveTransportShortcut(input: TransportKeyInput): TransportAct
     return { kind: 'playPause' }
   }
   switch (input.key.toLowerCase()) {
-    case 'k': return { kind: 'playPause' }
+    // Held K would otherwise toggle on every OS auto-repeat; match Space and act once per press.
+    case 'k': return input.repeat ? null : { kind: 'playPause' }
     case 'j': return { kind: 'slower' }
     case 'l': return { kind: 'faster' }
     case 'arrowleft': return { kind: 'step', frames: input.shift ? -10 : -1 }

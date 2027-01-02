@@ -6,6 +6,8 @@ import {
   useQueueStore,
 } from '../stores/queueStore.ts'
 import { stageActions, useStageStore } from '../stores/stageStore.ts'
+// Clears through the paint module so coverage returns to its previous mode once no strokes remain.
+import { clearStrokes } from '../stage/paintStrokes.ts'
 import type { BlurBackend, QualityPreset, RestorationSettingsSubset } from '../lib/upscaleApiV2.ts'
 import { Note, Section, Segmented, SliderField, Toggle, type SegmentOption } from './controls.tsx'
 
@@ -85,7 +87,7 @@ export function CoverageSection() {
             <span className="op-tabular">{strokeCount}</span> brush stroke{strokeCount === 1 ? '' : 's'}.
             Box tracking covers the selected span, or the trimmed range.
           </Note>
-          <button type="button" className="op-button" disabled={strokeCount === 0} onClick={stageActions.clearStrokes}>
+          <button type="button" className="op-button" disabled={strokeCount === 0} onClick={clearStrokes}>
             Clear strokes
           </button>
         </>

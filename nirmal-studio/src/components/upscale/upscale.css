@@ -813,11 +813,12 @@
   }
 }
 
+/* Unknown-total indeterminate state: a fixed 40% segment, never a 100% bar (W6-UI-02). */
 .nirmal-v2-track-indeterminate-static {
   position: absolute;
   inset: 0;
   display: block;
-  width: 100%;
+  width: 40%;
   transform: none;
   animation: none;
   background: var(--nrm-accent);
@@ -825,7 +826,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .nirmal-v2-track-indeterminate {
-    width: 100%;
+    width: 40%;
     transform: none;
     animation: none;
   }
@@ -834,7 +835,7 @@
 html[data-nirmal-motion='off'] .nirmal-v2-track-indeterminate,
 html[data-nirmal-lite='on'] .nirmal-v2-track-indeterminate,
 html[data-nirmal-gpu-saver='active'] .nirmal-v2-track-indeterminate {
-  width: 100%;
+  width: 40%;
   transform: none;
   animation: none;
 }

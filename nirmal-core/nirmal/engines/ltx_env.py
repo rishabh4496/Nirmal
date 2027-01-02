@@ -119,9 +119,9 @@ def assert_writable_path_allowed(
     if weights_root is not None:
         blocked.append(("read-only weights root", weights_root))
     for reason, root in blocked:
-        if is_path_within(resolved, root):
+        if is_path_within(resolved, root) or is_path_within(root, resolved):
             raise LtxWorkerError(
-                f"{label} ({resolved}) must not reside inside {reason} ({root})",
+                f"{label} ({resolved}) must not reside inside or enclose {reason} ({root})",
                 code=LtxWorkerErrorCode.CACHE_PATH_FORBIDDEN,
                 details={"label": label, "path": str(resolved), "blocked_root": str(root)},
             )
@@ -260,13 +260,17 @@ def build_worker_env(
     env["KUKKIRI_WEIGHTS_ROOT"] = str(Path(weights_root).resolve(strict=False))
 
     if extra_env:
-        protected = set(WORKER_CACHE_ENV_VARS) | {
+        protected = {name.upper() for name in WORKER_CACHE_ENV_VARS} | {
             "HF_HUB_OFFLINE",
             "KUKKIRI_WEIGHTS",
             "KUKKIRI_WEIGHTS_ROOT",
             "PYTHONDONTWRITEBYTECODE",
             "PYTHONNOUSERSITE",
             "PYTHONPYCACHEPREFIX",
+            "PYTHONUNBUFFERED",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
             "TRANSFORMERS_OFFLINE",
         }
         for key, value in extra_env.items():

@@ -649,22 +649,23 @@ def _resolve_resident_blocks(
 def _apply_low_vram_cap(torch: Any, device_index: int, total_gb: float) -> float | None:
     if total_gb > 8.0:
         return None
+    cap_gb = round(min(5.4, 0.90 * max(total_gb, 0.1)), 4)
     setter = getattr(torch.cuda, "set_per_process_memory_fraction", None)
     if not callable(setter):
         raise _WorkerFailure(
             "runtime_unavailable",
-            "This PyTorch runtime cannot enforce the 5.5 GiB low-VRAM memory cap.",
+            f"This PyTorch runtime cannot enforce the {cap_gb:.2f} GiB low-VRAM memory cap.",
             exit_code=3,
         )
     try:
-        setter(min(1.0, 5.5 / max(total_gb, 0.1)), device_index)
+        setter(min(0.90, cap_gb / max(total_gb, 0.1)), device_index)
     except Exception as exc:
         raise _WorkerFailure(
             "runtime_unavailable",
-            f"Failed to enforce the 5.5 GiB low-VRAM memory cap: {exc}",
+            f"Failed to enforce the {cap_gb:.2f} GiB low-VRAM memory cap: {exc}",
             exit_code=3,
         ) from exc
-    return 5.5
+    return cap_gb
 
 
 def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = None) -> int:
@@ -870,13 +871,13 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
                         )
                         if total_vram_gb <= 8.0 or free_vram_gb <= 8.0:
                             low_memory = True
-                    if total_vram_gb <= 8.0:
+                    if total_vram_gb <= 8.0 and gpu_memory_cap_percent is None:
                         if daemon_state is None or daemon_state.get("restorer") is None:
                             cap_gb = _apply_low_vram_cap(torch, device_index, total_vram_gb)
                             if cap_gb is not None:
                                 runtime["vram_cap_gb"] = cap_gb
                         else:
-                            runtime["vram_cap_gb"] = 5.5
+                            runtime["vram_cap_gb"] = round(min(5.4, 0.90 * total_vram_gb), 4)
                     runtime["auto_vram_gb"] = round(total_vram_gb, 2)
                     runtime["free_vram_gb"] = round(free_vram_gb, 2)
                     runtime["resolved_resident_blocks"] = resident_blocks

@@ -55,6 +55,33 @@ export interface PinnableResult {
 const clampStrength = (value: number): number => Math.min(1.5, Math.max(0.2, value))
 
 /**
+ * True when a request-scoped error belongs to work that is no longer on screen: a superseded request,
+ * or one sent before a clip switch cleared the in-flight request. Connection-level errors carry no
+ * request sequence and always surface.
+ */
+export function isIgnoredRequestError(requestSeq: number | null | undefined, sentSeq: number | null): boolean {
+  if (requestSeq === null || requestSeq === undefined) return false
+  return sentSeq === null || requestSeq !== sentSeq
+}
+
+/**
+ * The label a delivered preview is pinned under. Convert and subtitle previews run no restoration
+ * model, so they name their own work rather than the restoration model id.
+ */
+export function previewModelId(mode: WorkflowMode, request: InstantFrameRequestInput): string {
+  if (mode === 'upscale') return request.upscale_model_id ?? 'unknown'
+  if (request.render_mode === 'convert' || request.convert_settings) {
+    const codec = request.convert_settings?.codec
+    return `convert:${typeof codec === 'string' ? codec : 'unknown'}`
+  }
+  if (request.render_mode === 'subtitle' || request.render_mode === 'subtitles' || request.subtitle_preview) {
+    const checkpoint = request.subtitle_preview?.checkpoint
+    return `subtitle:${typeof checkpoint === 'string' ? checkpoint : 'unknown'}`
+  }
+  return request.restoration_model_id ?? 'unknown'
+}
+
+/**
  * Builds the Instant Frame request for the active media from every store that changes the result:
  * the workflow, restoration and face settings, chained upscale, brush strokes, and the crop box.
  * Returns null when there is nothing to render: no media, or convert/subtitle work with both switched off.
@@ -176,7 +203,7 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
         delivered,
         mediaPath: media.path,
         frameIndex: sent.frame,
-        modelId: (mode === 'upscale' ? request.upscale_model_id : request.restoration_model_id) ?? 'unknown',
+        modelId: previewModelId(mode, request),
         strength: request.restoration_strength ?? 1,
       }
       const meta = previewMetaStore.getState()
@@ -213,7 +240,8 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
           if (sent && info.requestSeq === sent.seq) settle()
         },
         onError: (error) => {
-          if (sent && error.requestSeq !== null && error.requestSeq < sent.seq) return
+          // After a clip switch nothing is in flight, so a late error from the previous clip must not surface.
+          if (isIgnoredRequestError(error.requestSeq, sent?.seq ?? null)) return
           stageNoticeStore.setState({ previewError: { code: String(error.code), message: error.message } })
           // Nothing arrived for these settings, so an older image must not stay up as their result.
           if (sent && deliveredSeq !== sent.seq) dropPreview()

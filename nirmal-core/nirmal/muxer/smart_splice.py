@@ -24,6 +24,13 @@ _H264_PARAM_TYPES = frozenset({7, 8})
 _HEVC_PARAM_TYPES = frozenset({32, 33, 34})
 
 
+class _PrePublishCheckError(BaseException):
+    """Wrap pre_publish_check exceptions so they bypass fallback handling."""
+
+    def __init__(self, original: Exception) -> None:
+        self.original = original
+
+
 @dataclass(frozen=True, slots=True)
 class GopSpan:
     index: int
@@ -1385,7 +1392,7 @@ def execute_smart_gop_splice(
                                         except ValueError:
                                             return None, ("dirty_packet_nal_parse_failed",)
                                         is_dirty_idr = any(
-                                            ((nal[0] & 0x1F) == 5 if source_family == "h264" else ((nal[0] >> 1) & 0x3F) == 20)
+                                            ((nal[0] & 0x1F) == 5 if source_family == "h264" else ((nal[0] >> 1) & 0x3F) in {19, 20})
                                             for nal in encoded_nals
                                         )
                                         payload_nals: list[bytes] = list(encoded_nals)
@@ -1462,13 +1469,16 @@ def execute_smart_gop_splice(
             if _cancelled(cancel_event, cancel_check):
                 return None, ("frame_mux_cancelled",)
             if pre_publish_check is not None:
-                pre_publish_check()
+                try:
+                    pre_publish_check()
+                except Exception as exc:
+                    raise _PrePublishCheckError(exc)
             if _cancelled(cancel_event, cancel_check):
                 return None, ("frame_mux_cancelled",)
+            _publish_output(partial, output, overwrite=config.overwrite)
             if config.consume_replacements:
                 for frame_index in plan.dirty_frame_indices:
                     replacements.pop(frame_index)
-            _publish_output(partial, output, overwrite=config.overwrite)
             details = {
                 "smart_splice": {
                     "clean_gop_ranges": list(plan.clean_gop_ranges),
@@ -1509,6 +1519,8 @@ def execute_smart_gop_splice(
         finally:
             if partial.exists():
                 partial.unlink(missing_ok=True)
+    except _PrePublishCheckError as wrapper:
+        raise wrapper.original
     except Exception as exc:
         logger.warning("Closed-GOP smart splice failed unexpectedly", exc_info=True)
         detail = f"smart_splice_failed:{type(exc).__name__}:{str(exc)[:160]}" if str(exc) else f"smart_splice_failed:{type(exc).__name__}"

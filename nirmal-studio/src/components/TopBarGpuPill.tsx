@@ -83,7 +83,9 @@ export function getGpuDeviceSnapshot(capabilities: Record<string, unknown> | nul
   if (!capabilities || !Array.isArray(capabilities.gpus)) return null
   const device = capabilities.gpus.find((item) => isRecord(item) && typeof item.name === 'string' && item.name.trim())
   if (!isRecord(device) || typeof device.name !== 'string') return null
-  const totalBytes = byteCount(device.vram_total_bytes)
+  // A zero total is an unusable probe value, not a real capacity (W6-UI-06): report it as unknown.
+  const reportedTotal = byteCount(device.vram_total_bytes)
+  const totalBytes = reportedTotal !== null && reportedTotal > 0 ? reportedTotal : null
   const freeBytes = byteCount(device.vram_free_bytes)
   const usedBytes = totalBytes !== null && freeBytes !== null && freeBytes <= totalBytes ? totalBytes - freeBytes : null
   return { name: device.name.trim(), totalBytes, freeBytes, usedBytes }
@@ -93,6 +95,8 @@ function preflightDevice(preflight: GpuPreflightStatus | null | undefined): GpuD
   if (!preflight?.device_name || preflight.vram_total_mb === null || preflight.vram_free_mb === null) return null
   const totalBytes = preflight.vram_total_mb * 1024 ** 2
   const freeBytes = preflight.vram_free_mb * 1024 ** 2
+  // W6-UI-06: a zero total is unknown, so it never renders as "0.0 / 0.0 GB".
+  if (!(totalBytes > 0)) return { name: preflight.device_name, totalBytes: null, freeBytes, usedBytes: null }
   return { name: preflight.device_name, totalBytes, freeBytes, usedBytes: Math.max(0, totalBytes - freeBytes) }
 }
 
@@ -249,7 +253,8 @@ export function TopBarGpuPill({
   }, [open])
 
   const label = getTopBarGpuLabel({ connection, health: healthSnapshot, capabilities: capabilitiesSnapshot, gpu, preflight: ladder, activeFps, isProcessing })
-  const rung = connection.connected ? getGpuRungBadge(ladder) : null
+  // W6-UI-07: same gate as the label, so the chip never shows while the label says "Core offline".
+  const rung = connection.connected && healthSnapshot?.http_ready !== false ? getGpuRungBadge(ladder) : null
   const dotTone = !connection.connected || healthSnapshot?.http_ready === false
     ? 'nrm-gpu-dot-offline'
     : healthSnapshot?.processing_workers_ready === false || rung?.tone === 'warning'
