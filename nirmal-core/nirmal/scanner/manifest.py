@@ -14,7 +14,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from .types import Box, FrameStamp, MediaProbe, ScanSpan, SpanKind
+from .types import Box, FrameStamp, MediaProbe, POSITIVE_SPAN_KINDS, ScanSpan, SpanKind
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -104,7 +104,7 @@ def _span_from_dict(value: Any) -> ScanSpan:
             raise ValueError("ROI entries must contain an integer frame and numeric rectangle coordinates")
         rois.append((roi["frame"], Box(float(roi["x0"]), float(roi["y0"]), float(roi["x1"]), float(roi["y1"]))))
     kind = value.get("kind")
-    if kind not in {"clean_passthrough", "mosaic_ltx", "prior_demosaic_rescue"}:
+    if kind not in {"clean_passthrough", *POSITIVE_SPAN_KINDS}:
         raise ValueError("unsupported span kind")
     return ScanSpan(
         span_id=str(value["span_id"]),

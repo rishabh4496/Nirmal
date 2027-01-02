@@ -73,8 +73,9 @@ class _SpandrelFrameAdapter:
                 "device_mismatch",
                 f"Spandrel descriptor was loaded on {descriptor_device}, not requested device {selected_device}.",
             )
+        normalized_device = descriptor_device if selected_device.index is None else selected_device
         model_dtype = parameter.dtype
-        if precision == "fp32" or (selected_device.type == "cpu" and precision in ("auto", "fp16")):
+        if precision == "fp32" or (normalized_device.type == "cpu" and precision in ("auto", "fp16")):
             descriptor.model.to(dtype=torch.float32)
             model_dtype = torch.float32
 
@@ -82,9 +83,9 @@ class _SpandrelFrameAdapter:
         self._spec = spec
         self._descriptor = descriptor
         self._input_geometry = input_geometry
-        self._device = selected_device
+        self._device = normalized_device
         self._model_dtype = model_dtype
-        self._autocast_fp16 = self._should_use_fp16(precision, selected_device, torch)
+        self._autocast_fp16 = self._should_use_fp16(precision, normalized_device, torch)
         self._precision = "fp16" if self._autocast_fp16 else str(model_dtype).removeprefix("torch.")
         self._scale = int(descriptor.scale)
 
@@ -176,6 +177,18 @@ class _SpandrelFrameAdapter:
             raise last_error
         raise RuntimeError("Spandrel OOM tile step-down did not run.")
 
+    @staticmethod
+    def _same_device(left: object, right: object) -> bool:
+        left_type = getattr(left, "type", None)
+        right_type = getattr(right, "type", None)
+        if left_type != right_type:
+            return False
+        left_index = getattr(left, "index", None)
+        right_index = getattr(right, "index", None)
+        if left_type == "cuda":
+            return (0 if left_index is None else left_index) == (0 if right_index is None else right_index)
+        return left_index == right_index
+
     def restore_tensor_batch(self, images: object) -> object:
         """Restore a CUDA float RGB batch in [0, 1] without a host round-trip.
 
@@ -187,7 +200,7 @@ class _SpandrelFrameAdapter:
             raise ValueError("images must be a BCHW RGB tensor")
         if not images.is_floating_point() or not bool(torch.isfinite(images).all()):
             raise ValueError("images must contain finite floating-point RGB values")
-        if images.device != self._device:
+        if not self._same_device(images.device, self._device):
             raise ValueError(f"images must already be on the adapter device {self._device}")
         if bool((images < 0.0).any()) or bool((images > 1.0).any()):
             raise ValueError("images must be normalized to [0, 1]")

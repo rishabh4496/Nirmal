@@ -458,7 +458,12 @@ def assess_prior_demosaic(
         import torch
 
         metrics = torch.stack([torch.stack((lap, high)) for lap, high in ring_metrics])
-        surrounding_values = torch.median(metrics, dim=0).values
+        sorted_metrics = torch.sort(metrics, dim=0).values
+        count = sorted_metrics.shape[0]
+        if count % 2 == 1:
+            surrounding_values = sorted_metrics[count // 2]
+        else:
+            surrounding_values = 0.5 * (sorted_metrics[count // 2 - 1] + sorted_metrics[count // 2])
         surrounding_laplacian_t, surrounding_high_t = surrounding_values.unbind()
         laplacian_ratio_t = candidate_laplacian / surrounding_laplacian_t
         high_ratio_t = candidate_high / surrounding_high_t

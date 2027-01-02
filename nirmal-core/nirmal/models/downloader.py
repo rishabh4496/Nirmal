@@ -761,7 +761,12 @@ def download_model(
 
         for idx, ((artifact, url, expected_bytes, _sha, dest), partial) in enumerate(zip(pending, partials), start=1):
             auth: dict[str, str] = {}
-            if artifact.gated and effective_token:
+            if (
+                artifact.gated
+                and effective_token
+                and (urlsplit(url).hostname or "").casefold().rstrip(".")
+                == (urlsplit(HF_ORIGIN).hostname or "").casefold().rstrip(".")
+            ):
                 auth["Authorization"] = f"Bearer {effective_token.strip()}"
             partial.fetch(
                 lambda extra, url=url, auth=auth: _open_response(active_opener, url, {**auth, **extra}),

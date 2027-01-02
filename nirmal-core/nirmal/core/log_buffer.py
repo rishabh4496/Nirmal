@@ -204,18 +204,21 @@ class RingBufferLogHandler(logging.Handler):
 
 class _TeeTextIO:
     def __init__(self, original: Any, buffer: LogRingBuffer, stream_name: str) -> None:
-        self.original, self.buffer, self.stream_name = original, buffer, stream_name
+        self.original, self._log_buffer, self.stream_name = original, buffer, stream_name
         self._local = threading.local()
         self._pending = ""
         self._pending_lock = threading.Lock()
 
     def write(self, text: str) -> int:
         if getattr(self._local, "active", False):
-            return self.original.write(text)
+            return self.original.write(text) if self.original is not None else len(text)
         self._local.active = True
         try:
-            written = self.original.write(text)
-            self.original.flush()
+            if self.original is not None:
+                written = self.original.write(text)
+                self.original.flush()
+            else:
+                written = len(text)
             with self._pending_lock:
                 self._pending += text
                 lines = self._pending.splitlines(keepends=True)
@@ -224,16 +227,17 @@ class _TeeTextIO:
                     self._pending, lines = lines.pop(), lines
                 for line in lines:
                     if line.strip():
-                        self.buffer.append(line.rstrip("\r\n"), level="ERROR" if self.stream_name == "stderr" else "INFO", source=self.stream_name)
+                        self._log_buffer.append(line.rstrip("\r\n"), level="ERROR" if self.stream_name == "stderr" else "INFO", source=self.stream_name)
             return written
         finally:
             self._local.active = False
 
     def flush(self) -> None:
-        self.original.flush()
+        if self.original is not None:
+            self.original.flush()
         with self._pending_lock:
             if self._pending.strip():
-                self.buffer.append(self._pending.rstrip("\r\n"), level="ERROR" if self.stream_name == "stderr" else "INFO", source=self.stream_name)
+                self._log_buffer.append(self._pending.rstrip("\r\n"), level="ERROR" if self.stream_name == "stderr" else "INFO", source=self.stream_name)
                 self._pending = ""
 
     def __getattr__(self, name: str) -> Any:
@@ -264,7 +268,7 @@ def install_process_logging(buffer: LogRingBuffer, secrets: tuple[str, ...] | li
             handler = RingBufferLogHandler(buffer)
             handler.setFormatter(logging.Formatter("%(message)s"))
             root.addHandler(handler)
-        if not any(getattr(h, "_nirmal_stderr", False) for h in root.handlers):
+        if sys.__stderr__ is not None and not any(getattr(h, "_nirmal_stderr", False) for h in root.handlers):
             stream = logging.StreamHandler(sys.__stderr__)
             stream._nirmal_stderr = True  # type: ignore[attr-defined]
             stream.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
@@ -272,11 +276,11 @@ def install_process_logging(buffer: LogRingBuffer, secrets: tuple[str, ...] | li
         if not isinstance(sys.stdout, _TeeTextIO):
             sys.stdout = _TeeTextIO(sys.__stdout__, buffer, "stdout")  # type: ignore[assignment]
         else:
-            sys.stdout.buffer = buffer
+            sys.stdout._log_buffer = buffer
         if not isinstance(sys.stderr, _TeeTextIO):
             sys.stderr = _TeeTextIO(sys.__stderr__, buffer, "stderr")  # type: ignore[assignment]
         else:
-            sys.stderr.buffer = buffer
+            sys.stderr._log_buffer = buffer
         sys.excepthook = lambda typ, value, tb: _record_uncaught(buffer, value, tb, "main")
         if hasattr(threading, "excepthook"):
             threading.excepthook = lambda args: _record_uncaught(buffer, args.exc_value, args.exc_traceback, args.thread.name if args.thread else "thread")
@@ -286,11 +290,12 @@ def _record_uncaught(buffer: LogRingBuffer, exc: BaseException, tb: TracebackTyp
     detail = format_exception_detail(exc)
     detail["traceback"] = "".join(traceback.format_exception(type(exc), exc, tb))
     buffer.append(f"Uncaught exception in {source}: {exc}", level="CRITICAL", source=source, exception=detail)
-    try:
-        sys.__stderr__.write(detail["traceback"])
-        sys.__stderr__.flush()
-    except Exception:
-        pass
+    if sys.__stderr__ is not None:
+        try:
+            sys.__stderr__.write(detail["traceback"])
+            sys.__stderr__.flush()
+        except Exception:
+            pass
 
 
 def install_asyncio_exception_handler(loop: asyncio.AbstractEventLoop, buffer: LogRingBuffer) -> None:

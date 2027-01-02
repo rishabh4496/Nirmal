@@ -145,7 +145,7 @@ def _has_independent_random_access_start(path: str | Path, codec_name: str | Non
                     nal_types = _length_prefixed_nal_types(payload, (extradata[4] & 0x03) + 1, hevc=False)
                 else:
                     nal_types = _annex_b_nal_types(payload, hevc=is_hevc)
-                safe_types = {16, 17, 18, 19, 20} if is_hevc else {5}
+                safe_types = {17, 18, 19, 20} if is_hevc else {5}
                 return any(nal_type in safe_types for nal_type in nal_types)
     except (ImportError, OSError, ValueError, StopIteration):
         return False
@@ -264,7 +264,9 @@ def _ffmpeg_executable(ffmpeg_path: str | None) -> str:
 
 def _quote_concat_path(path: str | Path) -> str:
     value = Path(path).resolve(strict=True).as_posix()
-    return value.replace("\\", "\\\\").replace("'", "\\'")
+    if "\r" in value or "\n" in value:
+        raise ValueError("concat manifest path must not contain CR or LF characters")
+    return value.replace("'", "'\\''")
 
 
 def concat_manifest_text(segments: Iterable[MuxSegment]) -> str:
@@ -363,14 +365,24 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
         _ffprobe_executable(ffprobe_path), "-v", "error", "-show_streams", "-show_packets", "-show_frames",
         "-show_entries",
         "stream=index,codec_type,time_base,sample_rate:packet=stream_index,pts,dts,duration,data_hash:"
-        "frame=stream_index,media_type,best_effort_timestamp,pkt_pts,nb_samples",
+        "frame=stream_index,media_type,best_effort_timestamp,pts,pkt_pts,nb_samples",
         "-show_data_hash", "sha256",
         "-of", "json", str(Path(path).resolve(strict=True)),
     ]
     try:
-        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300.0)
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         payload = json.loads(result.stdout)
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"ffprobe could not read packet/frame timelines ({type(exc).__name__})") from exc
     streams: dict[int, dict[str, object]] = {}
     for raw in payload.get("streams", []):
@@ -403,8 +415,12 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
     for frame in frame_records or []:
         index = frame.get("stream_index")
         if index in streams and frame.get("media_type") in {"video", "audio"}:
-            value = frame.get("best_effort_timestamp", frame.get("pkt_pts"))
-            if value in (None, "N/A"):
+            value = frame.get("best_effort_timestamp")
+            if value in (None, "N/A", ""):
+                value = frame.get("pts")
+            if value in (None, "N/A", ""):
+                value = frame.get("pkt_pts")
+            if value in (None, "N/A", ""):
                 raise ValueError("ffprobe returned a decoded audio/video frame without a presentation timestamp")
             if frame.get("media_type") == "video":
                 streams[index]["frames"].append(int(value))
@@ -599,6 +615,12 @@ def verify_stream_copy_video_content(
     for segment in segments:
         if not segment.source_passthrough:
             continue
+        if (
+            segment.start_frame < 0
+            or segment.end_frame < segment.start_frame
+            or segment.end_frame >= len(source_hashes)
+        ):
+            return (f"stream-copy segment frame range [{segment.start_frame}, {segment.end_frame}] is out of bounds",)
         for frame_index in range(segment.start_frame, segment.end_frame + 1):
             if source_hashes[frame_index] != output_hashes[frame_index]:
                 return (f"stream-copy clean frame differs from source at frame {frame_index}",)

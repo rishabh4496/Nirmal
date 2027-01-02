@@ -399,6 +399,47 @@ def load_verified_model(
             spec,
         )
 
+    if spec.family != FAST or spec.temporal_context != 0:
+        return EngineLoadResult(
+            EngineStatus(
+                model_id,
+                "invalid_weights",
+                "invalid_weights",
+                "The Spandrel image loader supports fast-family single-frame models only.",
+            ),
+            spec,
+        )
+
+    if artifact_path.suffix.casefold() != ".safetensors" or filename.suffix.casefold() != ".safetensors":
+        return EngineLoadResult(
+            EngineStatus(
+                model_id,
+                "format_failed",
+                "format_failed",
+                "Only .safetensors artifacts are accepted by this loader.",
+            ),
+            spec,
+        )
+
+    try:
+        file_stat = artifact_path.stat()
+    except OSError as exc:
+        return EngineLoadResult(
+            EngineStatus(model_id, "missing", "missing", f"The model artifact cannot be read: {exc}"),
+            spec,
+        )
+
+    if file_stat.st_size != spec.expected_bytes:
+        return EngineLoadResult(
+            EngineStatus(
+                model_id,
+                "size_failed",
+                "size_failed",
+                "The model artifact byte count does not match the registry pin.",
+            ),
+            spec,
+        )
+
     try:
         # Spandrel sees only a private copy of the bytes read and hashed below.
         # TemporaryDirectory's context manager removes it on every exit path,
