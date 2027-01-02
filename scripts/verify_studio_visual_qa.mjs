@@ -39,7 +39,7 @@ import { fileURLToPath } from 'node:url'
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
 const STUDIO_DIR = path.resolve(SCRIPT_DIR, '..', 'nirmal-studio')
-const DEFAULT_OUT_DIR = 'F:\\Nirmal\\temp\\visual-qa'
+const DEFAULT_OUT_DIR = path.resolve(SCRIPT_DIR, '..', 'temp', 'visual-qa')
 const THEME_STORAGE_KEY = 'nirmal.theme-workspace.v1'
 const VIEWPORTS = [
   { width: 1480, height: 940 },

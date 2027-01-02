@@ -225,6 +225,9 @@ fn has_reparse_or_symlink_component(path: &std::path::Path) -> Result<bool, Stri
     let mut current = std::path::PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
+        if matches!(component, std::path::Component::Prefix(_)) {
+            continue;
+        }
         if let Ok(metadata) = std::fs::symlink_metadata(&current) {
             if metadata.file_type().is_symlink() {
                 return Ok(true);
@@ -404,17 +407,11 @@ fn stop_core_runtime_for_update(runtime: &CoreRuntime) -> Result<(), updater::Up
     if !connection.connected {
         return Ok(());
     }
-    let port = connection.port.ok_or_else(|| updater::UpdateError {
-        code: "core_runtime_shutdown_failed".to_owned(),
-        message: "The running core runtime did not expose its local port.".to_owned(),
-    })?;
-    let token = connection
-        .session_token
-        .ok_or_else(|| updater::UpdateError {
-            code: "core_runtime_shutdown_failed".to_owned(),
-            message: "The running core runtime did not expose its session token.".to_owned(),
-        })?;
-    let response = ureq::AgentBuilder::new()
+    let (Some(port), Some(token)) = (connection.port, connection.session_token) else {
+        runtime.force_stop_session();
+        return Ok(());
+    };
+    let shutdown_requested = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(std::time::Duration::from_secs(2))
         .timeout_read(std::time::Duration::from_secs(2))
@@ -423,18 +420,10 @@ fn stop_core_runtime_for_update(runtime: &CoreRuntime) -> Result<(), updater::Up
         .post(&format!("http://127.0.0.1:{port}/api/v1/shutdown"))
         .set("Authorization", &format!("Bearer {token}"))
         .call()
-        .map_err(|error| updater::UpdateError {
-            code: "core_runtime_shutdown_failed".to_owned(),
-            message: format!("Could not request a clean core runtime shutdown: {error}"),
-        })?;
-    if response.status() != 202 {
-        return Err(updater::UpdateError {
-            code: "core_runtime_shutdown_failed".to_owned(),
-            message: format!(
-                "The core runtime rejected its shutdown request (HTTP {}).",
-                response.status()
-            ),
-        });
+        .is_ok_and(|response| response.status() == 202);
+    if !shutdown_requested {
+        runtime.force_stop_session();
+        return Ok(());
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while std::time::Instant::now() < deadline {
@@ -443,10 +432,8 @@ fn stop_core_runtime_for_update(runtime: &CoreRuntime) -> Result<(), updater::Up
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    Err(updater::UpdateError {
-        code: "core_runtime_shutdown_timeout".to_owned(),
-        message: "The core runtime did not exit cleanly before the update timeout.".to_owned(),
-    })
+    runtime.force_stop_session();
+    Ok(())
 }
 
 pub fn run() {

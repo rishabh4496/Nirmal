@@ -18,7 +18,9 @@ use zip::ZipArchive;
 const UV_ARCHIVE_URL: &str =
     "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip";
 const UV_ARCHIVE_SHA256: &str = "4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f";
-const FFMPEG_ARCHIVE_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+const FFMPEG_ARCHIVE_URL: &str = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2027-01-01-12-40/ffmpeg-n9.1-71-g6642cd76fc-win64-lgpl-shared-9.1.zip";
+const FFMPEG_ARCHIVE_SHA256: &str =
+    "acead485c36f4b4835981f8c93181ee6350027a7d18563e92fc76e8de64ff3f7";
 const LTX_REVISION: &str = "f0f2f8607189c78a72420b2b63cb1975b5eca179";
 const FASTER_WHISPER_REVISION: &str = "2ce7f9d7a9fbe315a5804a33bf7224d42e101174";
 // Use the locked x64 Python 3.12 wheels directly. With uv's first-index
@@ -397,7 +399,8 @@ impl BootstrapManager {
         let hash = env::var("NIRMAL_FFMPEG_ARCHIVE_SHA256").ok();
         let extracted = download_and_extract_archive_with_cancel(
             &url,
-            hash.as_deref(),
+            hash.as_deref()
+                .or_else(|| (url == FFMPEG_ARCHIVE_URL).then_some(FFMPEG_ARCHIVE_SHA256)),
             &paths.ffmpeg_bin_dir,
             ArchiveSelection::FfmpegTools,
             &self.cancel,
@@ -1014,7 +1017,7 @@ fn extract_archive_atomically(
                     "Archive contains duplicate selected file: {target_name}"
                 ));
             }
-            let target = staged_dir.join(target_name);
+            let target = staged_dir.join(&target_name);
             let mut output = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1023,7 +1026,7 @@ fn extract_archive_atomically(
             io::copy(&mut entry, &mut output)
                 .map_err(|error| format!("Could not extract {target_name}: {error}"))?;
             output.flush().map_err(|error| error.to_string())?;
-            outputs.push(target_name.to_owned());
+            outputs.push(target_name);
         }
         if outputs.is_empty() {
             return Err("Archive did not contain any requested files.".into());
@@ -1074,30 +1077,33 @@ fn validate_zip_entry_path(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn selected_target(name: &str, selection: ArchiveSelection) -> Option<&'static str> {
+fn selected_target(name: &str, selection: ArchiveSelection) -> Option<String> {
     let normalized = name.replace('\\', "/");
-    let basename = normalized.rsplit('/').next()?.to_ascii_lowercase();
+    let raw_basename = normalized.rsplit('/').next()?;
+    let basename = raw_basename.to_ascii_lowercase();
     match selection {
-        ArchiveSelection::Uv if basename == "uv.exe" => Some("uv.exe"),
+        ArchiveSelection::Uv if basename == "uv.exe" => Some("uv.exe".to_owned()),
         ArchiveSelection::FfmpegTools => {
             let parts: Vec<&str> = normalized.split('/').collect();
-            let has_bin = parts
-                .iter()
-                .take(parts.len().saturating_sub(1))
-                .any(|part| part.eq_ignore_ascii_case("bin"));
-            if has_bin && basename == "ffmpeg.exe" {
-                Some("ffmpeg.exe")
-            } else if has_bin && basename == "ffprobe.exe" {
-                Some("ffprobe.exe")
+            let in_bin = parts.len() >= 2 && parts[parts.len() - 2].eq_ignore_ascii_case("bin");
+            if !in_bin {
+                return None;
+            }
+            if basename == "ffmpeg.exe" {
+                Some("ffmpeg.exe".to_owned())
+            } else if basename == "ffprobe.exe" {
+                Some("ffprobe.exe".to_owned())
+            } else if basename.ends_with(".dll")
+                && !raw_basename.contains([':', '\0'])
+                && raw_basename != "."
+                && raw_basename != ".."
+            {
+                Some(raw_basename.to_owned())
             } else {
                 None
             }
         }
-        ArchiveSelection::All => Some(if basename == "uv.exe" {
-            "uv.exe"
-        } else {
-            return None;
-        }),
+        ArchiveSelection::All => (basename == "uv.exe").then(|| "uv.exe".to_owned()),
         _ => None,
     }
 }

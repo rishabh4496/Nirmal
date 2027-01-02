@@ -976,6 +976,32 @@ impl CoreRuntime {
         disconnected(&inner.status_message)
     }
 
+    /// Force-stops and drops the managed core session (terminating its JobObject tree on Windows).
+    pub(crate) fn force_stop_session(&self) -> bool {
+        let session = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return false;
+            };
+            let taken = inner.session.take();
+            if taken.is_some() {
+                inner.status_message = "Core runtime stopped for update.".to_owned();
+            }
+            taken
+        };
+        if let Some(session) = session {
+            let token = session.token.clone();
+            drop(session);
+            self.logs.push_system(
+                "warn",
+                "Force-stopped the core runtime session after graceful shutdown failed.",
+                &token,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether the source core package can be located for this installation.
     pub fn runtime_present(&self) -> bool {
         self.runtime_present
@@ -1715,7 +1741,7 @@ fn packaged_core_payload_hash_for(core_root: &Path, setup_script: &Path) -> Resu
         "The packaged Nirmal Core source directory could not be read. Repair or reinstall Nirmal Studio."
             .to_owned()
     })?;
-    if !core_metadata.is_dir() || core_metadata.file_type().is_symlink() {
+    if !core_metadata.is_dir() || is_reparse_point(&core_metadata) {
         return Err(
             "The packaged Nirmal Core source directory is not a regular directory. Repair or reinstall Nirmal Studio."
                 .to_owned(),
@@ -1728,7 +1754,7 @@ fn packaged_core_payload_hash_for(core_root: &Path, setup_script: &Path) -> Resu
         "The packaged Nirmal Core bootstrap script could not be read. Repair or reinstall Nirmal Studio."
             .to_owned()
     })?;
-    if !setup_metadata.is_file() || setup_metadata.file_type().is_symlink() {
+    if !setup_metadata.is_file() || is_reparse_point(&setup_metadata) {
         return Err(
             "The packaged Nirmal Core bootstrap script is not a regular file. Repair or reinstall Nirmal Studio."
                 .to_owned(),
@@ -1768,20 +1794,20 @@ fn collect_core_payload_files(
             "The packaged Nirmal Core source directory could not be read. Repair or reinstall Nirmal Studio."
                 .to_owned()
         })?;
-        let file_type = entry.file_type().map_err(|_| {
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|_| {
             "A file in the packaged Nirmal Core source payload could not be inspected. Repair or reinstall Nirmal Studio."
                 .to_owned()
         })?;
-        let path = entry.path();
-        if file_type.is_symlink() {
+        if is_reparse_point(&metadata) {
             return Err(
-                "The packaged Nirmal Core source payload contains a symbolic link. Repair or reinstall Nirmal Studio."
+                "The packaged Nirmal Core source payload contains a symbolic link or reparse point. Repair or reinstall Nirmal Studio."
                     .to_owned(),
             );
         }
-        if file_type.is_dir() {
+        if metadata.is_dir() {
             collect_core_payload_files(core_root, &path, files)?;
-        } else if file_type.is_file() {
+        } else if metadata.is_file() {
             let relative_path = path
                 .strip_prefix(core_root)
                 .map_err(|_| {
@@ -1842,7 +1868,7 @@ fn bootstrap_packaged_core(
     let runtime_metadata = fs::symlink_metadata(runtime_root).map_err(|_| {
         "Nirmal Studio could not inspect its private core-runtime app-data folder.".to_owned()
     })?;
-    if !runtime_metadata.is_dir() || runtime_metadata.file_type().is_symlink() {
+    if !runtime_metadata.is_dir() || is_reparse_point(&runtime_metadata) {
         return Err(
             "The private core-runtime app-data path is not a regular directory.".to_owned(),
         );
@@ -2000,7 +2026,7 @@ fn copy_staged_core_to_build(source: &Path, destination: &Path) -> Result<(), St
         "The packaged Nirmal Core source directory could not be inspected. Repair or reinstall Nirmal Studio."
             .to_owned()
     })?;
-    if !source_metadata.is_dir() || source_metadata.file_type().is_symlink() {
+    if !source_metadata.is_dir() || is_reparse_point(&source_metadata) {
         return Err(
             "The packaged Nirmal Core source directory is not a regular directory. Repair or reinstall Nirmal Studio."
                 .to_owned(),
@@ -2011,7 +2037,7 @@ fn copy_staged_core_to_build(source: &Path, destination: &Path) -> Result<(), St
         "Nirmal Studio could not resolve its private core build directory.".to_owned()
     })?;
     match fs::symlink_metadata(destination_parent) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(metadata) if metadata.is_dir() && !is_reparse_point(&metadata) => {}
         Ok(_) => {
             return Err(
                 "The private Nirmal Core build parent is not a regular directory.".to_owned(),
@@ -2029,7 +2055,7 @@ fn copy_staged_core_to_build(source: &Path, destination: &Path) -> Result<(), St
         }
     }
     if let Ok(metadata) = fs::symlink_metadata(destination) {
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        if !metadata.is_dir() || is_reparse_point(&metadata) {
             return Err(
                 "The private Nirmal Core build path is not a regular directory.".to_owned(),
             );
@@ -2048,7 +2074,7 @@ fn copy_core_directory_contents(source: &Path, destination: &Path) -> Result<(),
     let source_metadata = fs::symlink_metadata(source).map_err(|_| {
         "A file in the packaged Nirmal Core source payload could not be inspected.".to_owned()
     })?;
-    if source_metadata.file_type().is_symlink() {
+    if is_reparse_point(&source_metadata) {
         return Err(
             "The packaged Nirmal Core source payload contains a symbolic link. Repair or reinstall Nirmal Studio."
                 .to_owned(),
@@ -2104,9 +2130,9 @@ fn reject_symlinks_recursively(directory: &Path) -> Result<(), String> {
         let metadata = fs::symlink_metadata(&path).map_err(|_| {
             "The previous private Nirmal Core build copy could not be inspected.".to_owned()
         })?;
-        if metadata.file_type().is_symlink() {
+        if is_reparse_point(&metadata) {
             return Err(
-                "The previous private Nirmal Core build copy contains a symbolic link.".to_owned(),
+                "The previous private Nirmal Core build copy contains a symbolic link or reparse point.".to_owned(),
             );
         }
         if metadata.is_dir() {
@@ -2133,8 +2159,9 @@ fn parse_ready(json: &str) -> Result<ReadyMessage, String> {
         .and_then(Value::as_u64)
         .and_then(|value| u16::try_from(value).ok())
         .filter(|value| *value != 0);
+    let protocol_version = value.get("protocol_version").and_then(Value::as_u64);
     let valid = value.get("type").and_then(Value::as_str) == Some("nirmal.server.ready")
-        && value.get("protocol_version").and_then(Value::as_u64) == Some(1)
+        && matches!(protocol_version, Some(1 | 2))
         && value.get("session_id").and_then(Value::as_str).is_some();
     if !valid {
         return Err("The core runtime emitted an incompatible readiness message.".to_owned());
@@ -2682,6 +2709,17 @@ mod tests {
         assert!(
             parse_ready(r#"{"type":"nirmal.server.ready","protocol_version":2,"port":45678}"#)
                 .is_err()
+        );
+        let ready_v2 = parse_ready(
+            r#"{"type":"nirmal.server.ready","protocol_version":2,"session_id":"00000000-0000-4000-8000-000000000000","port":45679}"#,
+        )
+        .expect("valid v2 readiness message");
+        assert_eq!(ready_v2.port, 45679);
+        assert!(
+            parse_ready(
+                r#"{"type":"nirmal.server.ready","protocol_version":3,"session_id":"00000000-0000-4000-8000-000000000000","port":45679}"#,
+            )
+            .is_err()
         );
         assert!(
             parse_ready(r#"{"type":"nirmal.server.ready","protocol_version":1,"port":0}"#).is_err()

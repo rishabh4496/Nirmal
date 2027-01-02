@@ -644,7 +644,7 @@ fn apply_portable(
             let backup_target = backup_dir.join(&relative);
             if target.exists() {
                 let metadata = fs::symlink_metadata(&target)?;
-                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
                     return Err(UpdateError::new(
                         "target_conflict",
                         format!(
@@ -1134,6 +1134,22 @@ fn safe_relative_path(value: &str) -> Result<PathBuf, UpdateError> {
     Ok(relative)
 }
 
+fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn list_staged_files(root: &Path) -> Result<Vec<StagedFile>, UpdateError> {
     let mut result = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -1142,7 +1158,7 @@ fn list_staged_files(root: &Path) -> Result<Vec<StagedFile>, UpdateError> {
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let metadata = fs::symlink_metadata(entry.path())?;
-            if metadata.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&metadata) {
                 return Err(UpdateError::new(
                     "unsafe_path",
                     "A staged payload contains a reparse point or symlink.",
