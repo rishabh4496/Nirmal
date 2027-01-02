@@ -71,6 +71,7 @@ pub struct RuntimeConfigSnapshot {
     pub config: UserRuntimeConfig,
     pub active_python_executable: Option<String>,
     pub active_weights_roots: Vec<String>,
+    pub active_ltx_worker_python: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -583,6 +584,7 @@ struct RuntimeInner {
     config: UserRuntimeConfig,
     active_python: Option<PathBuf>,
     active_weights_roots: Vec<String>,
+    active_ltx_worker_python: Option<PathBuf>,
     /// Bumped by every configuration change so a superseded build is discarded.
     generation: u64,
     /// Warning from loading the saved configuration; consumed by the first startup.
@@ -646,6 +648,7 @@ impl CoreRuntime {
                 config,
                 active_python: None,
                 active_weights_roots: Vec::new(),
+                active_ltx_worker_python: None,
                 generation: 0,
                 config_warning,
             }),
@@ -820,6 +823,7 @@ impl CoreRuntime {
                         replaced = inner.session.replace(session);
                         inner.active_python = Some(location.python);
                         inner.active_weights_roots = location.weights_roots;
+                        inner.active_ltx_worker_python = location.ltx_worker_python;
                         inner.status_message = warning.unwrap_or_else(|| {
                             "Connected to the local Nirmal core runtime.".to_owned()
                         });
@@ -836,6 +840,7 @@ impl CoreRuntime {
                         replaced = inner.session.take();
                         inner.active_python = None;
                         inner.active_weights_roots.clear();
+                        inner.active_ltx_worker_python = None;
                         inner.status_message = warning
                             .map_or(message.clone(), |warning| format!("{warning} {message}"));
                         terminal_milestone = Some((
@@ -890,6 +895,7 @@ impl CoreRuntime {
                 config: UserRuntimeConfig::default(),
                 active_python_executable: None,
                 active_weights_roots: Vec::new(),
+                active_ltx_worker_python: None,
             };
         };
         RuntimeConfigSnapshot {
@@ -899,6 +905,10 @@ impl CoreRuntime {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             active_weights_roots: inner.active_weights_roots.clone(),
+            active_ltx_worker_python: inner
+                .active_ltx_worker_python
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
         }
     }
 
@@ -1136,6 +1146,14 @@ fn start_session(
         }
     }
     if let Some(ltx_worker_python) = &runtime.ltx_worker_python {
+        log_sink.push_system(
+            "info",
+            &format!(
+                "Configured LTX worker Python ({}).",
+                ltx_worker_python.display()
+            ),
+            &token,
+        );
         command.env("NIRMAL_LTX_WORKER_PYTHON", ltx_worker_python);
     }
     command
@@ -1560,13 +1578,20 @@ fn runtime_location(
         .unwrap_or_else(|| python_executable(&project_root, &core_root))?;
     let weights_roots =
         resolve_weights_roots(&config.weights_roots, env::var_os("LOCALAPPDATA").as_deref());
+    let weights_root_paths: Vec<PathBuf> = weights_roots.iter().map(PathBuf::from).collect();
+    let ltx_worker_python = discover_ltx_worker_python(
+        config.ltx_worker_python.as_deref().map(Path::new),
+        app_data_dir,
+        &weights_root_paths,
+        false,
+    );
     Ok(RuntimeLocation {
         python_path: config.python_executable.as_ref().map(|_| core_root.clone()),
         python,
         working_dir: core_root,
         packaged: false,
         weights_roots,
-        ltx_worker_python: config.ltx_worker_python.as_ref().map(PathBuf::from),
+        ltx_worker_python,
     })
 }
 
@@ -1651,6 +1676,13 @@ fn packaged_runtime_location(
 
     let weights_roots =
         resolve_weights_roots(&config.weights_roots, env::var_os("LOCALAPPDATA").as_deref());
+    let weights_root_paths: Vec<PathBuf> = weights_roots.iter().map(PathBuf::from).collect();
+    let ltx_worker_python = discover_ltx_worker_python(
+        config.ltx_worker_python.as_deref().map(Path::new),
+        Some(app_data_dir),
+        &weights_root_paths,
+        true,
+    );
     if let Some(python) = &config.python_executable {
         let python = PathBuf::from(python);
         return Ok(RuntimeLocation {
@@ -1659,7 +1691,7 @@ fn packaged_runtime_location(
             packaged: true,
             python_path: Some(core_root),
             weights_roots,
-            ltx_worker_python: config.ltx_worker_python.as_ref().map(PathBuf::from),
+            ltx_worker_python,
         });
     }
 
@@ -1696,7 +1728,7 @@ fn packaged_runtime_location(
         packaged: true,
         python_path: None,
         weights_roots,
-        ltx_worker_python: config.ltx_worker_python.as_ref().map(PathBuf::from),
+        ltx_worker_python,
     })
 }
 
@@ -2556,45 +2588,179 @@ fn standalone_ffmpeg_bin_dir() -> PathBuf {
         .join("bin")
 }
 
+fn is_safe_regular_file(path: &Path) -> bool {
+    validate_local_path(path, LocalPathKind::File, "Python executable").is_ok()
+}
+
+fn discover_ltx_worker_python(
+    configured: Option<&Path>,
+    app_local_data_dir: Option<&Path>,
+    weights_roots: &[PathBuf],
+    packaged: bool,
+) -> Option<PathBuf> {
+    let standard_kukkiri = if cfg!(windows) {
+        vec![PathBuf::from(r"F:\kukkiri\python.exe")]
+    } else {
+        Vec::new()
+    };
+    discover_ltx_worker_python_with_env(
+        configured,
+        app_local_data_dir,
+        weights_roots,
+        packaged,
+        env::var_os("NIRMAL_LTX_WORKER_PYTHON").as_deref(),
+        env::var_os("LOCALAPPDATA").as_deref(),
+        &standard_kukkiri,
+    )
+}
+
+fn discover_ltx_worker_python_with_env(
+    configured: Option<&Path>,
+    app_local_data_dir: Option<&Path>,
+    weights_roots: &[PathBuf],
+    packaged: bool,
+    env_ltx_worker_python: Option<&OsStr>,
+    local_app_data: Option<&OsStr>,
+    standard_kukkiri_candidates: &[PathBuf],
+) -> Option<PathBuf> {
+    // 1. Explicit configured path from runtime_config.json.
+    if let Some(path) = configured {
+        if is_safe_regular_file(path) {
+            return Some(path.to_path_buf());
+        }
+    }
+
+    // 2. In dev mode only, honor NIRMAL_LTX_WORKER_PYTHON.
+    if !packaged {
+        if let Some(env_path) = env_ltx_worker_python.filter(|value| !value.is_empty()) {
+            let path = PathBuf::from(env_path);
+            if is_safe_regular_file(&path) {
+                return Some(path);
+            }
+        }
+    }
+
+    // 3. Managed bootstrapper LTX worker venv under app_local_data_dir
+    //    (and %LOCALAPPDATA%\Nirmal Studio, matching BootstrapPaths::default()).
+    let managed_rel_paths = [
+        Path::new("tools")
+            .join("ltx-worker-venv")
+            .join("Scripts")
+            .join("python.exe"),
+        Path::new("ltx-worker-venv")
+            .join("Scripts")
+            .join("python.exe"),
+        Path::new("ltx-worker").join("Scripts").join("python.exe"),
+        Path::new("ltx_worker").join("Scripts").join("python.exe"),
+    ];
+    let mut managed_bases: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = app_local_data_dir {
+        if !dir.as_os_str().is_empty() {
+            managed_bases.push(dir.to_path_buf());
+        }
+    }
+    if let Some(local) = local_app_data.filter(|value| !value.is_empty()) {
+        let studio_dir = PathBuf::from(local).join("Nirmal Studio");
+        if !managed_bases.iter().any(|existing| {
+            weights_root_dedup_key(&existing.to_string_lossy())
+                == weights_root_dedup_key(&studio_dir.to_string_lossy())
+        }) {
+            managed_bases.push(studio_dir);
+        }
+    }
+    for base in &managed_bases {
+        for rel in &managed_rel_paths {
+            let candidate = base.join(rel);
+            if is_safe_regular_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 4. Configured/adopted weight roots (including models.path roots):
+    //    sibling (<root>/python.exe) and parent (<root>/../python.exe).
+    for root in weights_roots {
+        let sibling = root.join("python.exe");
+        if is_safe_regular_file(&sibling) {
+            return Some(sibling);
+        }
+        if let Some(parent) = root.parent() {
+            let parent_python = parent.join("python.exe");
+            if is_safe_regular_file(&parent_python) {
+                return Some(parent_python);
+            }
+        }
+    }
+
+    // 5. Standard local Kukkiri installs (regular file, non-reparse-safe).
+    if let Some(local) = local_app_data.filter(|value| !value.is_empty()) {
+        let local_kukkiri = PathBuf::from(local).join("Kukkiri").join("python.exe");
+        if is_safe_regular_file(&local_kukkiri) {
+            return Some(local_kukkiri);
+        }
+    }
+    for candidate in standard_kukkiri_candidates {
+        if is_safe_regular_file(candidate) {
+            return Some(candidate.clone());
+        }
+    }
+
+    None
+}
+
 fn weights_root_dedup_key(path: &str) -> String {
     path.trim()
         .trim_end_matches(['\\', '/'])
         .to_ascii_lowercase()
 }
 
-fn read_local_models_path_fallback(local_app_data: Option<&OsStr>) -> Option<String> {
-    let base = local_app_data?;
+fn read_local_models_paths_fallback(local_app_data: Option<&OsStr>) -> Vec<String> {
+    let Some(base) = local_app_data else {
+        return Vec::new();
+    };
     if base.is_empty() {
-        return None;
+        return Vec::new();
     }
     let models_path_file = PathBuf::from(base).join("Nirmal").join("models.path");
-    let metadata = fs::symlink_metadata(&models_path_file).ok()?;
+    let Ok(metadata) = fs::symlink_metadata(&models_path_file) else {
+        return Vec::new();
+    };
     if !metadata.is_file() || is_reparse_point(&metadata) {
-        return None;
+        return Vec::new();
     }
-    let raw = fs::read_to_string(&models_path_file).ok()?;
-    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
-    if trimmed.is_empty() || trimmed.contains(';') || trimmed.contains('\0') {
-        return None;
+    let Ok(raw) = fs::read_to_string(&models_path_file) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for line in raw.strip_prefix('\u{feff}').unwrap_or(&raw).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.contains(';') || trimmed.contains('\0') {
+            continue;
+        }
+        if validate_local_path(
+            Path::new(trimmed),
+            LocalPathKind::Directory,
+            "Models fallback root",
+        )
+        .is_ok()
+        {
+            roots.push(trimmed.to_owned());
+        }
     }
-    validate_local_path(
-        Path::new(trimmed),
-        LocalPathKind::Directory,
-        "Models fallback root",
-    )
-    .ok()?;
-    Some(trimmed.to_owned())
+    roots
 }
 
 fn resolve_weights_roots(configured: &[String], local_app_data: Option<&OsStr>) -> Vec<String> {
-    let mut roots = configured.to_vec();
-    if let Some(fallback) = read_local_models_path_fallback(local_app_data) {
-        let fallback_key = weights_root_dedup_key(&fallback);
-        let already_present = roots
-            .iter()
-            .any(|existing| weights_root_dedup_key(existing) == fallback_key);
-        if !already_present {
-            roots.push(fallback);
+    let mut roots = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for root in configured
+        .iter()
+        .cloned()
+        .chain(read_local_models_paths_fallback(local_app_data))
+    {
+        let key = weights_root_dedup_key(&root);
+        if !key.is_empty() && seen.insert(key) {
+            roots.push(root);
         }
     }
     roots
@@ -2767,11 +2933,11 @@ fn allowed_origins() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_log_line, configure_packaged_environment, health_request,
-        is_packaged_environment_denied, is_supported_python_version, load_runtime_config_file,
-        packaged_core_payload_hash, packaged_core_payload_hash_for, parse_ready,
-        prepend_runtime_dll_paths, project_root, read_lossy_line, redact_log_text, redact_secrets,
-        remove_runtime_config_file, resolve_core_directory, resolve_weights_roots,
+        classify_log_line, configure_packaged_environment, discover_ltx_worker_python_with_env,
+        health_request, is_packaged_environment_denied, is_supported_python_version,
+        load_runtime_config_file, packaged_core_payload_hash, packaged_core_payload_hash_for,
+        parse_ready, prepend_runtime_dll_paths, project_root, read_lossy_line, redact_log_text,
+        redact_secrets, remove_runtime_config_file, resolve_core_directory, resolve_weights_roots,
         run_command_with_timeout, runtime_dll_path_candidates, sanitized_packaged_environment,
         sha256_file, validate_user_runtime_config, verify_packaged_payload,
         write_runtime_config_file, CoreLogBuffer, CoreLogSink, CoreRuntime, CoreSession,
@@ -3467,6 +3633,311 @@ mod tests {
             );
             assert_eq!(result, vec![existing_str.clone()], "must reject {bad}");
         }
+    }
+
+    #[test]
+    fn resolve_weights_roots_merges_multiline_models_path_and_deduplicates() {
+        let stage = TestStage::new();
+        let local_app_data = stage.0.join("local-app-data");
+        let nirmal_dir = local_app_data.join("Nirmal");
+        let first_cfg = stage.0.join("first-models");
+        let second_fallback = stage.0.join("second-models");
+        let third_fallback = stage.0.join("third-models");
+        for dir in [&nirmal_dir, &first_cfg, &second_fallback, &third_fallback] {
+            fs::create_dir_all(dir).expect("create fixture directory");
+        }
+        let first_str = first_cfg.to_string_lossy().into_owned();
+        let first_dup_upper = format!("{}\\", first_str.to_ascii_uppercase());
+        let second_str = second_fallback.to_string_lossy().into_owned();
+        let third_str = third_fallback.to_string_lossy().into_owned();
+
+        let models_path_file = nirmal_dir.join("models.path");
+        fs::write(
+            &models_path_file,
+            format!(
+                "\u{feff}\n{first_dup_upper}\r\n{second_str}\r\nC:\\missing-nirmal-dir-xyz\r\n   \r\n{third_str}\r\n{second_str}\\\r\n"
+            ),
+        )
+        .expect("write multiline models.path");
+
+        let resolved = resolve_weights_roots(
+            &[first_str.clone(), first_dup_upper],
+            Some(local_app_data.as_os_str()),
+        );
+        assert_eq!(resolved, vec![first_str, second_str, third_str]);
+    }
+
+    #[test]
+    fn discover_ltx_worker_python_respects_priority_order() {
+        let stage = TestStage::new();
+        let configured_py = stage.0.join("configured/python.exe");
+        let env_py = stage.0.join("env/python.exe");
+        let app_data = stage.0.join("app-data");
+        let managed_tools_py = app_data.join("tools/ltx-worker-venv/Scripts/python.exe");
+        let managed_alt_py = app_data.join("ltx-worker/Scripts/python.exe");
+        let local_app_data = stage.0.join("local-app-data");
+        let studio_managed_py =
+            local_app_data.join("Nirmal Studio/tools/ltx-worker-venv/Scripts/python.exe");
+        let kukkiri_root = stage.0.join("kukkiri");
+        let kukkiri_models = kukkiri_root.join("models");
+        let parent_py = kukkiri_root.join("python.exe");
+        let sibling_py = kukkiri_models.join("python.exe");
+        let local_kukkiri_py = local_app_data.join("Kukkiri/python.exe");
+        let standard_py = stage.0.join("standard-kukkiri/python.exe");
+
+        for file in [
+            &configured_py,
+            &env_py,
+            &managed_tools_py,
+            &managed_alt_py,
+            &studio_managed_py,
+            &parent_py,
+            &sibling_py,
+            &local_kukkiri_py,
+            &standard_py,
+        ] {
+            fs::create_dir_all(file.parent().expect("python parent"))
+                .expect("create python parent");
+            fs::write(file, b"python fixture").expect("write python fixture");
+        }
+
+        let roots = vec![kukkiri_models.clone()];
+        let standard = [standard_py.clone()];
+
+        // 1. Explicit configured path always wins (packaged and dev).
+        assert_eq!(
+            discover_ltx_worker_python_with_env(
+                Some(&configured_py),
+                Some(&app_data),
+                &roots,
+                true,
+                Some(env_py.as_os_str()),
+                Some(local_app_data.as_os_str()),
+                &standard,
+            ),
+            Some(configured_py.clone())
+        );
+
+        // 2. Dev mode honors NIRMAL_LTX_WORKER_PYTHON over managed/weights/standard.
+        assert_eq!(
+            discover_ltx_worker_python_with_env(
+                None,
+                Some(&app_data),
+                &roots,
+                false,
+                Some(env_py.as_os_str()),
+                Some(local_app_data.as_os_str()),
+                &standard,
+            ),
+            Some(env_py.clone())
+        );
+
+        // 2b. Packaged mode ignores NIRMAL_LTX_WORKER_PYTHON and picks managed venv.
+        assert_eq!(
+            discover_ltx_worker_python_with_env(
+                None,
+                Some(&app_data),
+                &roots,
+                true,
+                Some(env_py.as_os_str()),
+                Some(local_app_data.as_os_str()),
+                &standard,
+            ),
+            Some(managed_tools_py.clone())
+        );
+
+        // 3. Removing tools/ltx-worker-venv falls back to ltx-worker/Scripts/python.exe.
+        fs::remove_file(&managed_tools_py).expect("remove tools managed python");
+        assert_eq!(
+            discover_ltx_worker_python_with_env(
+                None,
+                Some(&app_data),
+                &roots,
+                true,
+                None,
+                Some(local_app_data.as_os_str()),
+                &standard,
+            ),
+            Some(managed_alt_py.clone())
+        );
+
+        // 3b. Removing app_data managed venv falls back to %LOCALAPPDATA%\Nirmal Studio\tools\ltx-worker-venv.
+        fs::remove_file(&managed_alt_py).expect("remove alt managed python");
+        assert_eq!(
+            discover_ltx_worker_python_with_env(
+                None,
+                Some(&app_data),
+                &roots,
+                true,
+                None,
+                Some(local_app_data.as_os_str()),
+                &standard,
+            ),
+            Some(studio_managed_py.clone())
+        );
+
+        // 4. Removing managed venvs falls back to weight root sibling, then parent (<root>/../python.exe).
+        fs::remove_file(&studio_managed_py).expect("remove studio managed python");
+        assert_eq!(
+            discover_ltx_worker_python_with_env(
+                None,
+                Some(&app_data),
+                &roots,
+                true,
+                None,
+                Some(local_app_data.as_os_str()),
+                &standard,
+            ),
+            Some(sibling_py.clone())
+        );
+        fs::remove_file(&sibling_py).expect("remove sibling python");
+        assert_eq!(
+            discover_ltx_worker_python_with_env(
+                None,
+                Some(&app_data),
+                &roots,
+                true,
+                None,
+                Some(local_app_data.as_os_str()),
+                &standard,
+            ),
+            Some(parent_py.clone())
+        );
+
+        // 5. Removing weight root pythons falls back to %LOCALAPPDATA%\Kukkiri\python.exe, then standard candidate.
+        fs::remove_file(&parent_py).expect("remove parent python");
+        assert_eq!(
+            discover_ltx_worker_python_with_env(
+                None,
+                Some(&app_data),
+                &roots,
+                true,
+                None,
+                Some(local_app_data.as_os_str()),
+                &standard,
+            ),
+            Some(local_kukkiri_py.clone())
+        );
+        fs::remove_file(&local_kukkiri_py).expect("remove local kukkiri python");
+        assert_eq!(
+            discover_ltx_worker_python_with_env(
+                None,
+                Some(&app_data),
+                &roots,
+                true,
+                None,
+                Some(local_app_data.as_os_str()),
+                &standard,
+            ),
+            Some(standard_py.clone())
+        );
+
+        // 6. Relative path or directory (non-file) is ignored; returns None when nothing valid exists.
+        fs::remove_file(&standard_py).expect("remove standard python");
+        let dir_not_file = stage.0.join("dir-named-python.exe");
+        fs::create_dir_all(&dir_not_file).expect("create directory");
+        assert_eq!(
+            discover_ltx_worker_python_with_env(
+                Some(std::path::Path::new(r"relative\python.exe")),
+                Some(&app_data),
+                &roots,
+                false,
+                Some(dir_not_file.as_os_str()),
+                Some(local_app_data.as_os_str()),
+                &[],
+            ),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discover_ltx_worker_python_rejects_reparse_point_candidate() {
+        let stage = TestStage::new();
+        let real_dir = stage.0.join("real-kukkiri");
+        fs::create_dir_all(&real_dir).expect("create real dir");
+        fs::write(real_dir.join("python.exe"), b"python fixture").expect("write real python");
+
+        let junction = stage.0.join("junction-kukkiri");
+        let linked = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&real_dir)
+            .status()
+            .expect("run mklink");
+        assert!(linked.success(), "junction fixture");
+
+        let result = discover_ltx_worker_python_with_env(
+            Some(&junction.join("python.exe")),
+            None,
+            &[],
+            true,
+            None,
+            None,
+            &[],
+        );
+        let _ = fs::remove_dir(&junction);
+        assert_eq!(result, None, "must reject reparse-point Python candidate");
+    }
+
+    #[test]
+    fn runtime_config_snapshot_serializes_active_ltx_worker_python() {
+        let runtime = CoreRuntime::new_pending(None, None, None);
+        let initial = runtime.runtime_config_snapshot();
+        assert_eq!(initial.active_ltx_worker_python, None);
+        let initial_json = serde_json::to_value(&initial).expect("serialize initial snapshot");
+        assert!(initial_json.get("activeLtxWorkerPython").is_some());
+        assert!(initial_json["activeLtxWorkerPython"].is_null());
+        assert!(initial_json.get("activePythonExecutable").is_some());
+        assert!(initial_json.get("activeWeightsRoots").is_some());
+        assert!(initial_json.get("config").is_some());
+
+        let child = {
+            let exe = std::env::current_exe().expect("test executable");
+            Command::new(exe)
+                .args(["--exact", "core_runtime::tests::timeout_child_process"])
+                .env("NIRMAL_TIMEOUT_CHILD", "1")
+                .spawn()
+                .expect("spawn dummy child")
+        };
+        let ltx_path = PathBuf::from(r"F:\kukkiri\python.exe");
+        let location = RuntimeLocation {
+            python: PathBuf::from(r"C:\python\python.exe"),
+            working_dir: std::env::temp_dir(),
+            packaged: true,
+            python_path: None,
+            weights_roots: vec![r"F:\nirmal installed models".to_owned()],
+            ltx_worker_python: Some(ltx_path.clone()),
+        };
+        let session = CoreSession {
+            child,
+            port: 45680,
+            token: "snapshot-test".to_owned(),
+            processing_workers_ready: Some(true),
+            active_gpu_rung: Some("RUNG_1".to_owned()),
+            #[cfg(windows)]
+            job: None,
+        };
+        runtime.install_session(0, Ok((session, location)), None);
+        let snapshot = runtime.runtime_config_snapshot();
+        assert_eq!(
+            snapshot.active_ltx_worker_python.as_deref(),
+            Some(r"F:\kukkiri\python.exe")
+        );
+        let json = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        assert_eq!(
+            json.get("activeLtxWorkerPython").and_then(|v| v.as_str()),
+            Some(r"F:\kukkiri\python.exe")
+        );
+        assert_eq!(
+            json.get("activePythonExecutable").and_then(|v| v.as_str()),
+            Some(r"C:\python\python.exe")
+        );
+        assert_eq!(
+            json.get("activeWeightsRoots"),
+            Some(&serde_json::json!([r"F:\nirmal installed models"]))
+        );
+        runtime.force_stop_session();
     }
 
     #[test]
