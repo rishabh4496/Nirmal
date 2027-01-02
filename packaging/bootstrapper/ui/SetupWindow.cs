@@ -80,7 +80,7 @@ namespace Nirmal.Bootstrapper.UI
 
         public SetupWindow(IInstallRunner runner, Catalog catalog, string[] args, bool demo)
         {
-            this.runner = runner; this.catalog = catalog; this.version = "2.0.0"; this.args = args; this.demo = demo;
+            this.runner = runner; this.catalog = catalog; this.version = "2.0.1"; this.args = args; this.demo = demo;
             var theme = (ResourceDictionary)LoadXaml("Theme.xaml");
             OpticalPrismForm.Apply(theme);
             Application.Current.Resources.MergedDictionaries.Add(theme);

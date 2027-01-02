@@ -220,7 +220,8 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
     if (!connection.connected) return
     for (const item of mediaBin) {
       const key = probeKey(item)
-      if (item.width > 0 || errors[key] || probing.current.has(key) || isBrowserOnlyPath(item.path)) continue
+      const probed = item.width > 0 && (item.mediaKind === 'image' ? item.codec !== null : item.fps !== null)
+      if (probed || errors[key] || probing.current.has(key) || isBrowserOnlyPath(item.path)) continue
       probing.current.add(key)
       void probeMediaPreview(connection, item.path).then((result) => {
         probing.current.delete(key)
