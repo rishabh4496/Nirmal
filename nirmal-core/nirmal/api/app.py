@@ -820,12 +820,8 @@ def _load_upscale_api() -> Any:
 
 
 def _weight_root_candidates() -> list[str]:
-    """Configured read-only weight roots, shared by the v1 import scan and v2 upscaler status."""
-    roots: list[str] = []
-    if os.environ.get("KUKKIRI_WEIGHTS_ROOT"):
-        roots.append(os.environ["KUKKIRI_WEIGHTS_ROOT"])
-    roots.extend(part for part in os.environ.get("NIRMAL_WEIGHTS_ROOTS", "").split(os.pathsep) if part)
-    return list(dict.fromkeys(roots))
+    """Configured read-only weight roots, delegated to the active Model Hub runtime."""
+    return [str(root) for root in _root_runtime().restoration_roots()]
 
 
 # The hub's LocalRuntime, bound by create_app so module-level probes see the same
