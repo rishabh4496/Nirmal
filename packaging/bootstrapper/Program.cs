@@ -52,66 +52,57 @@ namespace Nirmal.Bootstrapper
             catch { }
         }
 
-        internal static int RunInPlaceUpdate(string[] args)
+        private const int WaitParentTimeoutMs = 20000;
+        private const int SetupMutexWaitTimeoutMs = 30000;
+        private const int SetupInstallerTimeoutMs = 300000;
+
+        internal static string ResolveInPlaceInstallDir(string[] args)
         {
             string installDir = Arg(args, "install-dir");
             if (String.IsNullOrWhiteSpace(installDir))
                 installDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Nirmal Studio");
-            installDir = Path.GetFullPath(installDir.Trim().Trim('"'));
+            return Path.GetFullPath(installDir.Trim().Trim('"'));
+        }
 
-            string waitPidRaw = Arg(args, "wait-pid");
-            int waitPid;
-            if (!String.IsNullOrWhiteSpace(waitPidRaw) && Int32.TryParse(waitPidRaw.Trim(), out waitPid) && waitPid > 0)
+        internal static string BuildInPlaceUpdateArguments(string installDir, string modelDir)
+        {
+            string args = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /INPLACE=1 "
+                + ProcessRunner.QuoteArgument("/DIR=" + installDir);
+            if (!String.IsNullOrWhiteSpace(modelDir) && Directory.Exists(modelDir))
+                args += " " + ProcessRunner.QuoteArgument("/MODELDIR=" + modelDir);
+            return args;
+        }
+
+        private static void KillProcessTree(Process process)
+        {
+            try
             {
+                if (process == null || process.HasExited) return;
                 try
                 {
-                    using (var proc = Process.GetProcessById(waitPid))
+                    var killer = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "taskkill.exe"),
+                        "/PID " + process.Id + " /T /F")
                     {
-                        proc.WaitForExit(20000);
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                    using (var killProc = Process.Start(killer))
+                    {
+                        if (killProc != null) killProc.WaitForExit(5000);
                     }
                 }
                 catch { }
-                // Give Windows a brief moment to release the executable image mapping after process exit.
-                Thread.Sleep(350);
+                if (!process.HasExited) process.Kill();
             }
+            catch { }
+        }
 
-            bool relaunch = args.Any(a => String.Equals(a, "--relaunch", StringComparison.OrdinalIgnoreCase));
-            using (var input = Payload())
-            {
-                if (input == null || input.Length < 1024)
-                    throw new IOException("In-place update requires a full installer build with embedded payload.");
-                string staging = Path.Combine(Path.GetTempPath(), "NirmalUpdate-" + Guid.NewGuid().ToString("N"));
-                Directory.CreateDirectory(staging);
-                string file = Path.Combine(staging, "NirmalUpdateSetup.exe");
-                try
-                {
-                    using (var output = new FileStream(file, FileMode.CreateNew, FileAccess.Write))
-                        input.CopyTo(output, 131072);
-                    var startInfo = new ProcessStartInfo(file)
-                    {
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        WorkingDirectory = staging,
-                        Arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /BOOTSTRAP=1 /DIR=\"" + installDir.Replace("\"", "") + "\""
-                    };
-                    using (var setupProc = Process.Start(startInfo))
-                    {
-                        if (setupProc == null) throw new IOException("Could not launch silent update payload.");
-                        setupProc.WaitForExit();
-                        if (setupProc.ExitCode != 0)
-                            throw new IOException("In-place update installer exited with code " + setupProc.ExitCode + ".");
-                    }
-                }
-                finally
-                {
-                    try { if (Directory.Exists(staging)) Directory.Delete(staging, true); } catch { }
-                }
-            }
-
-            if (relaunch)
+        internal static void TryRelaunchStudio(string installDir)
+        {
+            try
             {
                 string studioExe = Path.Combine(installDir, "nirmal-studio.exe");
-                if (File.Exists(studioExe))
+                if (File.Exists(studioExe) && new FileInfo(studioExe).Length > 0)
                 {
                     Process.Start(new ProcessStartInfo(studioExe)
                     {
@@ -120,6 +111,115 @@ namespace Nirmal.Bootstrapper
                     });
                 }
             }
+            catch (Exception relaunchError)
+            {
+                LogSetupFailure("Failed to relaunch existing Studio executable: " + relaunchError);
+            }
+        }
+
+        internal static int RunInPlaceUpdate(string[] args, out bool parentExited)
+        {
+            parentExited = true;
+            string installDir = ResolveInPlaceInstallDir(args);
+
+            string waitPidRaw = Arg(args, "wait-pid");
+            int waitPid;
+            if (!String.IsNullOrWhiteSpace(waitPidRaw) && Int32.TryParse(waitPidRaw.Trim(), out waitPid) && waitPid > 0)
+            {
+                bool exited = true;
+                try
+                {
+                    using (var proc = Process.GetProcessById(waitPid))
+                    {
+                        exited = proc.WaitForExit(WaitParentTimeoutMs);
+                    }
+                }
+                catch (ArgumentException)
+                {
+                    // Process already exited before we could open it.
+                    exited = true;
+                }
+                catch (InvalidOperationException)
+                {
+                    exited = true;
+                }
+                if (!exited)
+                {
+                    parentExited = false;
+                    throw new TimeoutException("Timed out waiting for Nirmal Studio (PID " + waitPid + ") to exit before updating.");
+                }
+                // Give Windows a brief moment to release the executable image mapping after process exit.
+                Thread.Sleep(350);
+            }
+
+            bool relaunch = args.Any(a => String.Equals(a, "--relaunch", StringComparison.OrdinalIgnoreCase));
+            using (var setupMutex = new Mutex(false, SetupMutexName))
+            {
+                bool ownsMutex = false;
+                try
+                {
+                    try { ownsMutex = setupMutex.WaitOne(SetupMutexWaitTimeoutMs); }
+                    catch (AbandonedMutexException) { ownsMutex = true; }
+                    if (!ownsMutex)
+                        throw new IOException("Another Nirmal Studio Setup is already running. Finish or close it before updating.");
+
+                    using (var input = Payload())
+                    {
+                        if (input == null || input.Length < 1024)
+                            throw new IOException("In-place update requires a full installer build with embedded payload.");
+                        string modelDir = null;
+                        try
+                        {
+                            string candidate = Preflight.SavedModelPath();
+                            if (!String.IsNullOrWhiteSpace(candidate) && Directory.Exists(candidate))
+                                modelDir = candidate;
+                        }
+                        catch { }
+
+                        string staging = Path.Combine(Path.GetTempPath(), "NirmalUpdate-" + Guid.NewGuid().ToString("N"));
+                        Directory.CreateDirectory(staging);
+                        string file = Path.Combine(staging, "NirmalUpdateSetup.exe");
+                        try
+                        {
+                            using (var output = new FileStream(file, FileMode.CreateNew, FileAccess.Write))
+                                input.CopyTo(output, 131072);
+                            var startInfo = new ProcessStartInfo(file)
+                            {
+                                UseShellExecute = false,
+                                CreateNoWindow = true,
+                                WorkingDirectory = staging,
+                                Arguments = BuildInPlaceUpdateArguments(installDir, modelDir)
+                            };
+                            using (var setupProc = Process.Start(startInfo))
+                            {
+                                if (setupProc == null) throw new IOException("Could not launch silent update payload.");
+                                if (!setupProc.WaitForExit(SetupInstallerTimeoutMs))
+                                {
+                                    KillProcessTree(setupProc);
+                                    throw new TimeoutException("In-place update installer timed out after " + (SetupInstallerTimeoutMs / 1000) + " seconds.");
+                                }
+                                if (setupProc.ExitCode != 0)
+                                    throw new IOException("In-place update installer exited with code " + setupProc.ExitCode + ".");
+                            }
+                        }
+                        finally
+                        {
+                            try { if (Directory.Exists(staging)) Directory.Delete(staging, true); } catch { }
+                        }
+                    }
+                }
+                finally
+                {
+                    if (ownsMutex)
+                    {
+                        try { setupMutex.ReleaseMutex(); }
+                        catch (ApplicationException) { }
+                    }
+                }
+            }
+
+            if (relaunch)
+                TryRelaunchStudio(installDir);
             return 0;
         }
 
@@ -142,12 +242,22 @@ namespace Nirmal.Bootstrapper
 
             if (inPlaceUpdate && !demo)
             {
-                try { return RunInPlaceUpdate(args); }
+                bool parentExited = true;
+                try { return RunInPlaceUpdate(args, out parentExited); }
                 catch (Exception ex)
                 {
                     string reason = Preflight.Reason(ex);
                     LogSetupFailure("In-place update failed: " + ex);
-                    MessageBox.Show("Nirmal Studio could not finish updating automatically:\n\n" + reason, "Nirmal Studio Update", MessageBoxButton.OK, MessageBoxImage.Error);
+                    bool relaunch = args.Any(a => String.Equals(a, "--relaunch", StringComparison.OrdinalIgnoreCase));
+                    string installDir = ResolveInPlaceInstallDir(args);
+                    string studioExe = Path.Combine(installDir, "nirmal-studio.exe");
+                    bool canRelaunch = parentExited && relaunch && File.Exists(studioExe) && new FileInfo(studioExe).Length > 0;
+                    string message = "Nirmal Studio could not finish updating automatically:\n\n" + reason
+                        + (canRelaunch ? "\n\nThe existing version of Nirmal Studio will be reopened." : "");
+                    if (silent) Console.Error.WriteLine("FAILED: " + reason);
+                    else MessageBox.Show(message, "Nirmal Studio Update", MessageBoxButton.OK, MessageBoxImage.Error);
+                    if (canRelaunch)
+                        TryRelaunchStudio(installDir);
                     return 1;
                 }
             }

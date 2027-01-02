@@ -370,12 +370,14 @@ async fn apply_staged_update(
     launch_after: Option<bool>,
 ) -> Result<updater::ApplyUpdateResult, updater::UpdateError> {
     let runtime = std::sync::Arc::clone(&runtime);
+    let runtime_for_apply = std::sync::Arc::clone(&runtime);
     let result = tauri::async_runtime::spawn_blocking(move || {
         let staged_id = staged_id.ok_or_else(|| updater::UpdateError {
             code: "missing_staged_id".to_owned(),
             message: "A staged update ID is required.".to_owned(),
         })?;
-        let staged = updater::load_staged_update(&updater::UpdaterContext::default(), &staged_id)?;
+        let ctx = updater::UpdaterContext::default();
+        let staged = updater::load_staged_update(&ctx, &staged_id)?;
         let install_dir = std::env::current_exe()
             .map_err(|error| updater::UpdateError {
                 code: "install_directory_unavailable".to_owned(),
@@ -387,14 +389,23 @@ async fn apply_staged_update(
                 code: "install_directory_unavailable".to_owned(),
                 message: "The application executable has no parent directory.".to_owned(),
             })?;
-        updater::verify_staged_update_payload(&updater::UpdaterContext::default(), &staged)?;
-        stop_core_runtime_for_update(&runtime)?;
-        updater::apply_staged_update(
-            &updater::UpdaterContext::default(),
+        updater::verify_staged_update_payload(&ctx, &staged)?;
+        if let Err(error) = stop_core_runtime_for_update(&runtime_for_apply) {
+            if !runtime_for_apply.connection().connected {
+                runtime_for_apply.spawn_startup();
+            }
+            return Err(error);
+        }
+        let apply_result = updater::apply_staged_update_verified(
+            &ctx,
             &staged,
             &install_dir,
             launch_after.unwrap_or(true),
-        )
+        );
+        if apply_result.is_err() {
+            runtime_for_apply.spawn_startup();
+        }
+        apply_result
     })
     .await
     .map_err(|error| updater::UpdateError {

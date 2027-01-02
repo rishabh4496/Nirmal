@@ -390,9 +390,10 @@ fn classify_log_line(stream: &str, line: &str, in_traceback: &mut bool) -> (&'st
     if is_syntax_error {
         return ("error", true);
     }
-    if is_traceback_header
-        || is_traceback_file_line
-        || line.contains("ERROR")
+    if is_traceback_header || is_traceback_file_line {
+        return ("info", false);
+    }
+    if line.contains("ERROR")
         || line.contains("CRITICAL")
         || line.contains("Exception:")
         || line.contains("Error:")
@@ -633,11 +634,12 @@ impl CoreRuntime {
     ) -> Self {
         let logs = CoreLogSink::new(app_handle);
         let runtime_present = runtime_source_present(resource_dir.as_deref());
-        let (config, config_warning) = match load_runtime_config_file(app_data_dir.as_deref()) {
-            Ok(Some(config)) => (config, None),
-            Ok(None) => (UserRuntimeConfig::default(), None),
-            Err(message) => (UserRuntimeConfig::default(), Some(message)),
-        };
+        let (config, config_warning) =
+            match load_runtime_config_file_with_warnings(app_data_dir.as_deref()) {
+                Ok(Some((config, warning))) => (config, warning),
+                Ok(None) => (UserRuntimeConfig::default(), None),
+                Err(message) => (UserRuntimeConfig::default(), Some(message)),
+            };
         if let Some(warning) = &config_warning {
             logs.push_system("warn", warning, "");
         }
@@ -1472,9 +1474,59 @@ fn runtime_config_path(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join(USER_RUNTIME_CONFIG_FILE)
 }
 
-fn load_runtime_config_file(
+fn validate_runtime_config_for_startup(
+    mut config: UserRuntimeConfig,
+) -> Result<(UserRuntimeConfig, Option<String>), String> {
+    if let Some(python) = &config.python_executable {
+        let path = Path::new(python);
+        validate_local_path(path, LocalPathKind::File, "Python executable")?;
+        if !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("python.exe"))
+        {
+            return Err("The configured Python executable must end in python.exe.".to_owned());
+        }
+        probe_supported_python_version(path)?;
+    }
+
+    let mut kept_roots = Vec::with_capacity(config.weights_roots.len());
+    let mut skipped_warnings = Vec::new();
+    for root in config.weights_roots {
+        if root.contains(';') {
+            skipped_warnings.push(format!("Skipped invalid weights root '{root}' (contains ';')."));
+            continue;
+        }
+        match validate_local_path(Path::new(&root), LocalPathKind::Directory, "Weights root") {
+            Ok(()) => kept_roots.push(root),
+            Err(reason) => {
+                skipped_warnings.push(format!("Skipped unavailable weights root '{root}': {reason}"));
+            }
+        }
+    }
+    config.weights_roots = kept_roots;
+
+    if let Some(python) = &config.ltx_worker_python {
+        let path = Path::new(python);
+        validate_local_path(path, LocalPathKind::File, "LTX worker Python executable")?;
+        if !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("python.exe"))
+        {
+            return Err("The LTX worker Python executable must end in python.exe.".to_owned());
+        }
+    }
+
+    let warning = if skipped_warnings.is_empty() {
+        None
+    } else {
+        Some(skipped_warnings.join(" "))
+    };
+    Ok((config, warning))
+}
+
+fn load_runtime_config_file_with_warnings(
     app_data_dir: Option<&Path>,
-) -> Result<Option<UserRuntimeConfig>, String> {
+) -> Result<Option<(UserRuntimeConfig, Option<String>)>, String> {
     let Some(app_data_dir) = app_data_dir else {
         return Ok(None);
     };
@@ -1491,8 +1543,15 @@ fn load_runtime_config_file(
         .map_err(|_| "The saved runtime configuration could not be read.".to_owned())?;
     let config: UserRuntimeConfig = serde_json::from_slice(&bytes)
         .map_err(|_| "The saved runtime configuration is invalid JSON.".to_owned())?;
-    validate_user_runtime_config(&config)?;
-    Ok(Some(config))
+    let (config, warning) = validate_runtime_config_for_startup(config)?;
+    Ok(Some((config, warning)))
+}
+
+#[cfg(test)]
+fn load_runtime_config_file(
+    app_data_dir: Option<&Path>,
+) -> Result<Option<UserRuntimeConfig>, String> {
+    load_runtime_config_file_with_warnings(app_data_dir).map(|opt| opt.map(|(cfg, _)| cfg))
 }
 
 fn write_runtime_config_file(
@@ -2714,6 +2773,31 @@ fn weights_root_dedup_key(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn decode_models_path_bytes(bytes: &[u8]) -> Option<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16(&units).ok();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        if rest.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16(&units).ok();
+    }
+    let utf8 = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8(utf8.to_vec()).ok()
+}
+
 fn read_local_models_paths_fallback(local_app_data: Option<&OsStr>) -> Vec<String> {
     let Some(base) = local_app_data else {
         return Vec::new();
@@ -2721,18 +2805,28 @@ fn read_local_models_paths_fallback(local_app_data: Option<&OsStr>) -> Vec<Strin
     if base.is_empty() {
         return Vec::new();
     }
-    let models_path_file = PathBuf::from(base).join("Nirmal").join("models.path");
+    let nirmal_dir = PathBuf::from(base).join("Nirmal");
+    let Ok(dir_meta) = fs::symlink_metadata(&nirmal_dir) else {
+        return Vec::new();
+    };
+    if !dir_meta.is_dir() || is_reparse_point(&dir_meta) {
+        return Vec::new();
+    }
+    let models_path_file = nirmal_dir.join("models.path");
     let Ok(metadata) = fs::symlink_metadata(&models_path_file) else {
         return Vec::new();
     };
     if !metadata.is_file() || is_reparse_point(&metadata) {
         return Vec::new();
     }
-    let Ok(raw) = fs::read_to_string(&models_path_file) else {
+    let Ok(bytes) = fs::read(&models_path_file) else {
+        return Vec::new();
+    };
+    let Some(raw) = decode_models_path_bytes(&bytes) else {
         return Vec::new();
     };
     let mut roots = Vec::new();
-    for line in raw.strip_prefix('\u{feff}').unwrap_or(&raw).lines() {
+    for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.contains(';') || trimmed.contains('\0') {
             continue;
@@ -4423,7 +4517,7 @@ mod tests {
                 "Traceback (most recent call last):",
                 &mut in_traceback
             ),
-            ("error", false)
+            ("info", false)
         );
         assert!(in_traceback);
 
@@ -4433,7 +4527,7 @@ mod tests {
                 "  File \"server.py\", line 42, in <module>",
                 &mut in_traceback
             ),
-            ("error", false)
+            ("info", false)
         );
         assert!(in_traceback);
 
@@ -4510,6 +4604,62 @@ mod tests {
         assert_eq!(
             classify_log_line("stdout", "server listening", &mut in_traceback),
             ("info", false)
+        );
+    }
+
+    #[test]
+    fn startup_config_prunes_missing_weights_roots_without_dropping_valid_fields() {
+        let stage = TestStage::new();
+        let app_data = stage.0.join("app-data");
+        let valid_models = stage.0.join("models-ok");
+        let missing_models = stage.0.join("models-missing");
+        let ltx_python = stage.0.join("python.exe");
+        fs::create_dir_all(&valid_models).expect("create valid models dir");
+        fs::write(&ltx_python, b"stub").expect("create ltx python stub");
+        let config = UserRuntimeConfig {
+            python_executable: None,
+            weights_roots: vec![
+                valid_models.to_string_lossy().into_owned(),
+                missing_models.to_string_lossy().into_owned(),
+            ],
+            ltx_worker_python: Some(ltx_python.to_string_lossy().into_owned()),
+        };
+        write_runtime_config_file(&app_data, &config).expect("write config");
+        let (loaded, warning) = super::load_runtime_config_file_with_warnings(Some(&app_data))
+            .expect("startup load should succeed")
+            .expect("config should exist");
+        assert_eq!(
+            loaded.weights_roots,
+            vec![valid_models.to_string_lossy().into_owned()]
+        );
+        assert_eq!(
+            loaded.ltx_worker_python.as_deref(),
+            Some(ltx_python.to_string_lossy().as_ref())
+        );
+        assert!(warning.is_some_and(|w| w.contains("models-missing")));
+        assert!(validate_user_runtime_config(&config).is_err());
+    }
+
+    #[test]
+    fn models_path_fallback_decodes_utf16_le_and_be_boms() {
+        let sample = "D:\\Models\\測試\r\n";
+        let mut le = vec![0xFFu8, 0xFE];
+        for unit in sample.encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(super::decode_models_path_bytes(&le).as_deref(), Some(sample));
+
+        let mut be = vec![0xFEu8, 0xFF];
+        for unit in sample.encode_utf16() {
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(super::decode_models_path_bytes(&be).as_deref(), Some(sample));
+
+        let mut utf8_bom = vec![0xEFu8, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(sample.as_bytes());
+        assert_eq!(
+            super::decode_models_path_bytes(&utf8_bom).as_deref(),
+            Some(sample)
         );
     }
 
