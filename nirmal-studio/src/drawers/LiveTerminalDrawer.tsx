@@ -56,6 +56,11 @@ function Terminal({ connection, onClose }: Omit<LiveTerminalDrawerProps, 'open'>
   }, [matching])
 
   const copy = () => {
+    // Some webviews expose no clipboard API; say so instead of throwing on a missing method.
+    if (!navigator.clipboard?.writeText) {
+      setCopyStatus('Clipboard is unavailable in this window')
+      return
+    }
     navigator.clipboard.writeText(formatEntriesForClipboard(matching)).then(
       () => setCopyStatus(`Copied ${matching.length} lines`),
       () => setCopyStatus('Copy failed'),

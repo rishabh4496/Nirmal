@@ -90,6 +90,8 @@ export function TimelineStrip({ connection, isStillImage, activeDrawer, onSelect
   useEffect(() => {
     if (!hasMedia) return
     const onKeyDown = (event: KeyboardEvent) => {
+      // A key a focused Splitter or deck tab already handled must not also step or jump the playhead.
+      if (event.defaultPrevented) return
       const action = resolveTransportShortcut({
         key: event.key,
         shift: event.shiftKey,

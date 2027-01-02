@@ -7,7 +7,6 @@ import { IconFolder, IconRefresh } from '../components/StudioIcons.tsx'
 import { ExecutionPlanPanel } from '../components/upscale/ExecutionPlanPanel.tsx'
 import { OutputPreflightPanel } from '../components/upscale/OutputPreflightPanel.tsx'
 import type { SpecialistDeckProps } from '../contracts/opticalStudioContract.ts'
-import { licenseAccepted } from '../lib/licenseAcceptance.ts'
 import { pickOutputDirectory } from '../lib/upscalePicker.ts'
 import type { WorkflowMode } from '../scene/themes.ts'
 import { queueActions, queueStore, resolveUpscaleMode, useQueueStore } from '../stores/queueStore.ts'
@@ -15,7 +14,7 @@ import { shallowEqual, useStageStore } from '../stores/stageStore.ts'
 import { useTimelineStore } from '../stores/timelineStore.ts'
 import { Note, Section, Segmented, Toggle } from './controls.tsx'
 import { ConvertSubtitlesSection, SubtitleSection } from './ConvertSubtitlesSection.tsx'
-import { buildDeckChecks, pickerFailureMessage, readBuildContext, tabStepTarget } from './deckModel.tsx'
+import { buildDeckChecks, pickerFailureMessage, readBuildContext, tabStepTarget, useLicenseAccepted } from './deckModel.tsx'
 import { queueSources, submitDeck, type SubmitKind } from './deckSubmit.tsx'
 import { FaceIdentitySection } from './FaceIdentitySection.tsx'
 import { LoraSection } from './LoraSection.tsx'
@@ -74,9 +73,8 @@ export function SpecialistDeck({
   }), shallowEqual)
   const media = useStageStore((s) => s.activeMedia)
   const binCount = useStageStore((s) => s.mediaBin.length)
-  // Subscribing to the array reference (not its length) re-renders the checks after every brush edit.
-  useStageStore((s) => s.manualStrokes)
-  useStageStore((s) => s.propagateMode)
+  // One shallow-compared slice: brush, propagation and crop edits re-render the checks, nothing else does.
+  const stage = useStageStore((s) => ({ manualStrokes: s.manualStrokes, propagateMode: s.propagateMode, cropBox: s.cropBox }), shallowEqual)
   const timelineEdited = useTimelineStore((s) => s.spans.some((span) => !span.included)
     || (s.totalFrames > 0 && (s.trimInFrame > 0 || s.trimOutFrame < s.totalFrames - 1)))
   const { capabilities, statuses } = useDeckRuntime(connection)
@@ -117,11 +115,11 @@ export function SpecialistDeck({
     tablistRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[target]?.focus()
   }
 
-  const licenseOk = licenseAccepted()
+  const licenseOk = useLicenseAccepted()
   const queue = { ...queueStore.getState(), ...config, workflowMode }
   const mode = resolveUpscaleMode(queue)
   const checks = buildDeckChecks({
-    connection, queue, activeMedia: media, context: readBuildContext(licenseOk), timelineEdited,
+    connection, queue, activeMedia: media, context: readBuildContext(licenseOk, stage), timelineEdited,
   })
   const blocked = checks.filter((check) => check.status === 'blocked')
   const converting = workflowMode === 'convert_subtitles'

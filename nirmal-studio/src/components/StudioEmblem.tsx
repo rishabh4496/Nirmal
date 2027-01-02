@@ -182,6 +182,8 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
         resizeObserver?.disconnect()
         for (const geometry of geometries) geometry.dispose()
         for (const material of materials) material.dispose()
+        // Release the context explicitly before dispose, so the browser frees it without waiting for GC.
+        renderer?.forceContextLoss()
         renderer?.dispose()
         loopRef.current = null
       }
@@ -196,6 +198,7 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
       resizeObserver?.disconnect()
       for (const geometry of geometries) geometry.dispose()
       for (const material of materials) material.dispose()
+      renderer?.forceContextLoss()
       renderer?.dispose()
       loopRef.current = null
     }

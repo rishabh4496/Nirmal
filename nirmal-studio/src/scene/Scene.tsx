@@ -204,6 +204,9 @@ export function Scene({
     let rafId: number | null = null
     let disposed = false
     let lastPaintMs = 0
+    // Size last applied to the renderer. Starts at 0 so a freshly built renderer always gets its first setSize.
+    let lastW = 0
+    let lastH = 0
     const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now()
 
     const paint = (elapsedSec: number) => {
@@ -214,9 +217,14 @@ export function Scene({
       const h = Math.max(1, Math.round(rect.height || window.innerHeight || 1))
       const gfx = graphicsRef.current
       if (gfx?.renderer && gfx.scene && gfx.camera && gfx.effect) {
-        gfx.renderer.setSize(w, h, false)
-        gfx.camera.aspect = w / h
-        gfx.camera.updateProjectionMatrix()
+        // Resize only on a real change: the loop runs at up to 30 fps and setSize reallocates the drawing buffer.
+        if (w !== lastW || h !== lastH) {
+          lastW = w
+          lastH = h
+          gfx.renderer.setSize(w, h, false)
+          gfx.camera.aspect = w / h
+          gfx.camera.updateProjectionMatrix()
+        }
         gfx.renderer.setClearColor(params.bgHex, 0)
         const p = pointerRef.current
         p.sx += (p.x - p.sx) * 0.08
@@ -307,7 +315,14 @@ export function Scene({
         ...style,
       }}
     >
-      {!liteMode && <canvas ref={canvasRef} style={{ display: 'block', width: '100%', height: '100%' }} />}
+      {/* A new key mounts a fresh canvas per effect: a context lost by forceContextLoss() can never be reused. */}
+      {!liteMode && (
+        <canvas
+          key={`${activeEffect}-${liteMode ? 'lite' : 'gl'}`}
+          ref={canvasRef}
+          style={{ display: 'block', width: '100%', height: '100%' }}
+        />
+      )}
     </div>
   )
 }

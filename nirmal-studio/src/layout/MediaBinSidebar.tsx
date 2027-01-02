@@ -13,6 +13,7 @@ import {
   type PickerResult,
   type SourcePathInspection,
 } from '../lib/upscalePicker.ts'
+import { isBrowserOnlyPath, stageBrowserFiles } from '../stage/browserStaging.ts'
 import { loadInteractiveStageDemo } from '../stage/demoShowcase.ts'
 import { queueActions, queueStore } from '../stores/queueStore.ts'
 import { stageStore, useStageStore } from '../stores/stageStore.ts'
@@ -215,6 +216,9 @@ export function mediaBadges(item: MediaBinItem): string[] {
   return badges
 }
 
+/** Errors and probes are keyed by id and path, so a patched path is probed afresh. */
+const probeKey = (item: MediaBinItem) => `${item.id}:${item.path}`
+
 export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
   const mediaBin = useStageStore((state) => state.mediaBin)
   const activeId = useStageStore((state) => state.activeMedia?.id ?? null)
@@ -232,13 +236,14 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
   useEffect(() => {
     if (!connection.connected) return
     for (const item of mediaBin) {
-      if (item.width > 0 || errors[item.id] || probing.current.has(item.id)) continue
-      probing.current.add(item.id)
+      const key = probeKey(item)
+      if (item.width > 0 || errors[key] || probing.current.has(key) || isBrowserOnlyPath(item.path)) continue
+      probing.current.add(key)
       void probeMediaPreview(connection, item.path).then((result) => {
-        probing.current.delete(item.id)
+        probing.current.delete(key)
         if (!mountedRef.current) return
         if (!result.ok) {
-          setErrors((previous) => ({ ...previous, [item.id]: result.message }))
+          setErrors((previous) => ({ ...previous, [key]: result.message }))
           return
         }
         const { width, height, fps, frameCount, durationSeconds, codec, mediaKind, sizeBytes } = result.value
@@ -281,15 +286,18 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
     else if (result.status !== 'cancelled') setNotice(result.message ?? 'The picker could not be opened.')
   }
 
+  // Browser picks and drops are staged from their bytes, so they play at once and reach the core when it is connected.
+  const addBrowserFiles = (files: File[]) => {
+    const added = stageBrowserFiles(files, connection)
+    if (added[0]) activateMedia(added[0])
+    setNotice(added.length > 0 ? null : 'No supported video or image files in that selection.')
+  }
+
   const remove = (id: string) => {
     const remaining = stageStore.getState().mediaBin.filter((item) => item.id !== id)
     stageStore.setState({ mediaBin: remaining })
     if (activeId === id) activateMedia(remaining[0] ?? null)
-    setErrors((previous) => {
-      const next = { ...previous }
-      delete next[id]
-      return next
-    })
+    setErrors((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => !key.startsWith(`${id}:`))))
   }
 
   const sources: DraftSourceItem[] = mediaBin.map((item) => ({ id: item.id, kind: 'file', path: item.path }))
@@ -307,6 +315,7 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
         onBrowseFiles={() => { void pickUpscaleFiles('Add videos or images').then((result) => handlePicked(result, 'file')) }}
         onBrowseFolder={() => { void pickUpscaleFolder('Add a batch folder').then((result) => handlePicked(result, 'directory')) }}
         onAddPaths={addPaths}
+        onPickBrowserFiles={addBrowserFiles}
       />
       {mediaBin.length === 0 ? (
         <button type="button" className="op-media-empty-demo" onClick={loadInteractiveStageDemo}>
@@ -327,7 +336,7 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
             <button type="button" className="op-media-select" aria-pressed={item.id === activeId} onClick={() => { if (item.id !== activeId) activateMedia(item) }}>
               <span className="op-media-name">{item.name}</span>
               <span className="op-media-badges">{mediaBadges(item).map((badge) => <span key={badge}>{badge}</span>)}</span>
-              {errors[item.id] ? <span className="op-media-note">Probe failed: {errors[item.id]}</span> : null}
+              {errors[probeKey(item)] ? <span className="op-media-note">Probe failed: {errors[probeKey(item)]}</span> : null}
             </button>
             <button type="button" className="op-media-remove" aria-label={`Remove ${item.name}`} onClick={() => remove(item.id)}>×</button>
           </li>

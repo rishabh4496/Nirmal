@@ -11,7 +11,7 @@ import {
 import { queueActions, queueStore, type QueueStoreState } from '../stores/queueStore.ts'
 import { stageStore } from '../stores/stageStore.ts'
 import { telemetryActions } from '../stores/telemetryStore.ts'
-import { LTX_MODEL_ID, readBuildContext, stillOutputPath } from './deckModel.tsx'
+import { LTX_MODEL_ID, cropCornersToRoiBox, readBuildContext, stillOutputPath } from './deckModel.tsx'
 
 export type SubmitKind = 'now' | 'queue'
 export interface SubmitResult {
@@ -83,6 +83,8 @@ export async function submitDeck(
       face_identity_lock_enabled: face.face_identity_lock_enabled,
       allow_non_commercial_identity_models: face.allow_non_commercial_identity_models === true,
       output_format: 'lossless',
+      // The crop frame is the region to restore; the still route takes it as roi_box.
+      roi_box: cropCornersToRoiBox(stageStore.getState().cropBox),
     })
     return result.ok ? { ok: true, message: 'Image restored.' } : { ok: false, message: result.error.message }
   }

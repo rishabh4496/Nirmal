@@ -1,12 +1,15 @@
-/** Pure deck logic: specialist catalog, build context, and preflight checks. */
+/** Pure deck logic: specialist catalog, build context, preflight checks, and the license-choice hook. */
+import { useEffect, useState } from 'react'
 import type { PreflightCheck } from '../components/upscale/types.ts'
 import { validateLocalOutputFilePath } from '../components/upscale/outputPathValidation.ts'
 import type { CoreConnection } from '../lib/coreClient.ts'
+import { licenseAccepted } from '../lib/licenseAcceptance.ts'
 import { isNormalizedRoiBox, validateCreateJobRequest } from '../lib/upscaleApiV2.ts'
 import type { PickerResult } from '../lib/upscalePicker.ts'
 import type { MediaBinItem } from '../contracts/opticalStudioContract.ts'
 import { buildJobRequestFrom, resolveUpscaleMode, type QueueStoreState, type V2BuildContext } from '../stores/queueStore.ts'
 import { stageStore } from '../stores/stageStore.ts'
+import { useThemeStore } from '../stores/themeStore.ts'
 import { timelineStore } from '../stores/timelineStore.ts'
 
 export const LTX_MODEL_ID = 'kiyo-ltx-v1.2'
@@ -107,17 +110,45 @@ export function stillOutputPath(root: string, inputName: string): string {
   return joinPath(root, `${stem}_restored.png`)
 }
 
-/** Reads the stores once at submit/check time so the deck never subscribes to the playhead. */
-export function readBuildContext(licenseAccepted: boolean): V2BuildContext {
-  const { manualStrokes, propagateMode } = stageStore.getState()
+/** The stage fields a build reads. A component can pass its own subscribed snapshot so it re-renders with them. */
+export type StageBuildInputs = Pick<ReturnType<typeof stageStore.getState>, 'manualStrokes' | 'propagateMode' | 'cropBox'>
+
+/**
+ * Reads the build inputs once at submit or check time, so the deck never subscribes to the playhead.
+ * The crop frame's corners become the `[x, y, width, height]` roi_box that Core accepts on restoration settings.
+ */
+export function readBuildContext(
+  licenseAcceptedNow: boolean,
+  stage: StageBuildInputs = stageStore.getState(),
+): V2BuildContext {
   const { totalFrames, trimInFrame, trimOutFrame, spans, selectedSpanId } = timelineStore.getState()
   const selected = spans.find((span) => span.spanId === selectedSpanId)
   const spanFrames: [number, number] | null = totalFrames <= 0
     ? null
     : selected ? [selected.startFrame, Math.min(selected.endFrame, totalFrames - 1)] : [trimInFrame, trimOutFrame]
-  // Crop is not sent to nirmal-core yet: RestorationSettings is extra="forbid" and has no roi_box field,
-  // so forwarding it would reject every job with a crop box. Re-enable once Core accepts roi_box.
-  return { manualStrokes, propagateMode, spanFrames, licenseAccepted, cropBox: null }
+  return {
+    manualStrokes: stage.manualStrokes,
+    propagateMode: stage.propagateMode,
+    spanFrames,
+    licenseAccepted: licenseAcceptedNow,
+    cropBox: cropCornersToRoiBox(stage.cropBox),
+  }
+}
+
+/**
+ * The license choice lives in storage, and the Model Hub writes it. The deck re-reads it on cross-tab
+ * storage events and whenever the Model Hub opens or closes, which is where a same-tab change is made.
+ */
+export function useLicenseAccepted(): boolean {
+  const [accepted, setAccepted] = useState(() => licenseAccepted())
+  const modelHubOpen = useThemeStore((state) => state.modelHubOpen)
+  useEffect(() => {
+    const refresh = () => setAccepted(licenseAccepted())
+    refresh()
+    window.addEventListener('storage', refresh)
+    return () => window.removeEventListener('storage', refresh)
+  }, [modelHubOpen])
+  return accepted
 }
 
 export interface DeckCheckInput {

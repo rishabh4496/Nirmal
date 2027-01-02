@@ -105,7 +105,9 @@ export const themeActions = {
   setPreferencesOpen(preferencesOpen: boolean): void {
     themeStore.setState({ preferencesOpen })
   },
+  /** Restores layout defaults. Open overlays (Model Hub, Preferences) stay as they are: closing them is not a layout choice. */
   reset(): void {
-    persist(INITIAL_THEME_STATE)
+    const { modelHubOpen, preferencesOpen } = themeStore.getState()
+    persist({ ...INITIAL_THEME_STATE, modelHubOpen, preferencesOpen })
   },
 }
