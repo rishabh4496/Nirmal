@@ -92,6 +92,8 @@ export function TimelineStrip({ connection, isStillImage, activeDrawer, onSelect
     const onKeyDown = (event: KeyboardEvent) => {
       // A key a focused Splitter or deck tab already handled must not also step or jump the playhead.
       if (event.defaultPrevented) return
+      // An open modal (Preferences, Model Hub) owns the keyboard, so K/J/L, Space and arrows must not act behind it.
+      if (document.querySelector('[aria-modal="true"]')) return
       const action = resolveTransportShortcut({
         key: event.key,
         shift: event.shiftKey,

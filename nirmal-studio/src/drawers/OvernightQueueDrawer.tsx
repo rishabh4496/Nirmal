@@ -25,6 +25,8 @@ import { canonicalJobStateFromBatches, telemetryActions } from '../stores/teleme
 
 export type BatchAction = 'pause' | 'resume' | 'stop' | 'cancel'
 const POLL_MS = 1500
+/** How long an armed Cancel stays armed before it lapses back to a plain button. */
+const CONFIRM_CANCEL_MS = 5000
 
 /** Stop is graceful (`stopping` then `stopped`, resumable); Cancel abandons unfinished work. */
 export function availableBatchActions(batch: BatchSummaryView): Record<BatchAction, boolean> {
@@ -104,9 +106,7 @@ export async function requestSystemSleep(invokeImpl?: (command: string) => Promi
   if (!run) return 'Sleep is only possible in the desktop app.'
   try {
     const result = await run('request_system_sleep')
-    if (result === false) {
-      return 'Windows did not enter sleep mode, so the PC was left awake.'
-    }
+    if (result === false) return 'Windows did not enter sleep mode, so the PC was left awake.'
     return null
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
@@ -194,6 +194,13 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
     return () => clearInterval(timer)
   }, [connected, port, sessionToken, polling])
 
+  // An armed Cancel lapses, so a stale first click never cancels a batch on a later single click.
+  useEffect(() => {
+    if (!confirmCancel) return undefined
+    const timer = setTimeout(() => setConfirmCancel(null), CONFIRM_CANCEL_MS)
+    return () => clearTimeout(timer)
+  }, [confirmCancel])
+
   const countdown = remaining === null ? null : (
     <div className="op-overnight-countdown" role="alert">
       <span>
@@ -208,10 +215,7 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
   }
 
   const act = async (batchId: string, action: BatchAction) => {
-    if (!client) {
-      setMessage(connection.statusMessage)
-      return
-    }
+    if (!client) { setMessage(connection.statusMessage); return }
     if (action === 'cancel' && confirmCancel !== batchId) {
       setConfirmCancel(batchId)
       return
@@ -266,12 +270,7 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
             disabled={!overnight.enabled}
             onChange={(event) => setCountdownDraft(event.currentTarget.value)}
             onBlur={commitCountdown}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault()
-                commitCountdown()
-              }
-            }}
+            onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); commitCountdown() } }}
           />
         </label>
         <button type="button" className="op-button" onClick={onClose}>Close</button>

@@ -215,6 +215,11 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
     return () => { mountedRef.current = false }
   }, [])
 
+  // A Core restart or a new session makes earlier probe failures stale, so the clips are probed again.
+  useEffect(() => {
+    setErrors((previous) => (Object.keys(previous).length ? {} : previous))
+  }, [connection.sessionToken, connection.port])
+
   // Probes anything still unmeasured, including files added before the core came up.
   useEffect(() => {
     if (!connection.connected) return
@@ -271,10 +276,16 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
   }
 
   // Browser picks and drops are staged from their bytes, so they play at once and reach the core when it is connected.
+  // A file already in the bin (same name and size) selects that clip rather than adding a second blob entry.
   const addBrowserFiles = (files: File[]) => {
-    const added = stageBrowserFiles(files, connection)
-    if (added[0]) activateMedia(added[0])
-    setNotice(added.length > 0 ? `Staged ${added.length} of ${files.length} file(s) for the bin.` : 'No supported video or image files in that selection.')
+    const bin = stageStore.getState().mediaBin
+    const matchOf = (file: File) => bin.find((item) => item.name === file.name && item.sizeBytes === file.size)
+    const fresh = files.filter((file) => !matchOf(file))
+    const reused = files.map(matchOf).find((item) => item !== undefined) ?? null
+    const added = stageBrowserFiles(fresh, connection)
+    const target = added[0] ?? reused
+    if (target && target.id !== activeId) activateMedia(target) // re-selecting the clip on stage keeps its strokes and view
+    setNotice(added.length > 0 ? `Staged ${added.length} of ${files.length} file(s) for the bin.` : reused ? 'That file is already in the bin, so its clip is selected.' : 'No supported video or image files in that selection.')
   }
 
   const remove = (id: string) => {

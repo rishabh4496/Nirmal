@@ -1,4 +1,4 @@
-import { useId, type CSSProperties } from 'react'
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react'
 import { InfoTip } from '../components/InfoTip.tsx'
 
 export type ConvertPreset =
@@ -485,6 +485,29 @@ export function ConvertStageCard({
     onChange(updateConvertSettings(settings, nextPatch))
   }
 
+  // The floor is typed locally and committed on blur or Enter, so "9" on the way to "93" is never clamped to 75.
+  const [vmafFloorDraft, setVmafFloorDraft] = useState(() => String(settings.min_vmaf_floor))
+  useEffect(() => {
+    setVmafFloorDraft(String(settings.min_vmaf_floor))
+  }, [settings.min_vmaf_floor])
+  const commitVmafFloor = () => {
+    const parsed = Number(vmafFloorDraft)
+    if (vmafFloorDraft.trim() === '' || !Number.isFinite(parsed)) {
+      setVmafFloorDraft(String(settings.min_vmaf_floor))
+      return
+    }
+    const committed = updateConvertSettings(settings, { min_vmaf_floor: parsed }).min_vmaf_floor
+    setVmafFloorDraft(String(committed))
+    if (committed !== settings.min_vmaf_floor) patch({ min_vmaf_floor: parsed })
+  }
+
+  // The 10-bit (or 8-bit) choice made on a non-H.264 codec. H.264 locks output to 8-bit without forgetting it,
+  // so switching AV1 -> H.264 -> AV1 restores the user's depth.
+  const preferredBitDepth = useRef<ConvertBitDepth>(settings.codec === 'h264' ? 10 : settings.bit_depth)
+  useEffect(() => {
+    if (settings.codec !== 'h264') preferredBitDepth.current = settings.bit_depth
+  }, [settings.codec, settings.bit_depth])
+
   return (
     <section
       className={`pro-stage-card${enabled ? ' pro-stage-card-on' : ''}`}
@@ -775,10 +798,12 @@ export function ConvertStageCard({
                   min="75"
                   max="99"
                   step="0.5"
-                  value={settings.min_vmaf_floor}
+                  value={vmafFloorDraft}
                   disabled={disabled}
                   style={NUMBER_INPUT_STYLE}
-                  onChange={(event) => patch({ min_vmaf_floor: Number(event.currentTarget.value) })}
+                  onChange={(event) => setVmafFloorDraft(event.currentTarget.value)}
+                  onBlur={commitVmafFloor}
+                  onKeyDown={(event) => { if (event.key === 'Enter') commitVmafFloor() }}
                 />
               </div>
             </div>
@@ -912,7 +937,8 @@ export function ConvertStageCard({
                     disabled={disabled}
                     onChange={(event) => {
                       const codec = event.currentTarget.value as ConvertCodec
-                      patch({ codec })
+                      // Returning from H.264 restores the remembered depth; H.264 itself is forced to 8-bit by updateConvertSettings.
+                      patch(codec === 'h264' ? { codec } : { codec, bit_depth: preferredBitDepth.current })
                     }}
                   >
                     <option value="av1">AV1</option>
@@ -925,7 +951,7 @@ export function ConvertStageCard({
                   <span className="pro-field-label">Bit depth</span>
                   <select
                     id={ids.bitDepth}
-                    value={isH264 ? '8' : String(settings.bit_depth)}
+                    value={String(isH264 ? 8 : settings.bit_depth)}
                     disabled={disabled || isH264}
                     aria-describedby={isH264 ? ids.bitDepthHint : undefined}
                     onChange={(event) => patch({ bit_depth: Number(event.currentTarget.value) as ConvertBitDepth })}

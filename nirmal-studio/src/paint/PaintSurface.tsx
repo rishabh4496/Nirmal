@@ -10,7 +10,8 @@ import { commitStroke, nearestMagnet, strokeCoversFrame } from '../stage/paintSt
 import { ensureStageStyles } from '../stage/baseStyles'
 
 const MAX_CANVAS_EDGE = 4096
-const MAX_POINTS = 2000
+/** Stored samples per stroke. Long strokes keep a live tail once this is reached (see onPointerMove). */
+const MAX_POINTS = 20000
 /** Minimum travel between samples, as a fraction of the brush radius. */
 const SAMPLE_SPACING = 0.15
 /** Snap distance as a fraction of the brush radius. */
@@ -29,6 +30,8 @@ export function PaintSurface({ mediaWidth = 0, mediaHeight = 0 }: PaintSurfacePr
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const cursorRef = useRef<HTMLDivElement>(null)
   const drawing = useRef<Points | null>(null)
+  /** The pointer that started the active stroke. Other contacts (a second finger or pen) never change it. */
+  const strokePointer = useRef<number | null>(null)
   const redraw = useRef(0)
   const pointer = useRef<{ x: number; y: number } | null>(null)
 
@@ -114,8 +117,9 @@ export function PaintSurface({ mediaWidth = 0, mediaHeight = 0 }: PaintSurfacePr
    */
   const finish = (event?: ReactPointerEvent) => {
     const points = drawing.current
-    if (!points) return
+    if (!points || (event && event.pointerId !== strokePointer.current)) return
     drawing.current = null
+    strokePointer.current = null
     if (event) {
       const end = locate(event)
       const tail = points[points.length - 1]
@@ -135,21 +139,26 @@ export function PaintSurface({ mediaWidth = 0, mediaHeight = 0 }: PaintSurfacePr
         height={Math.max(1, Math.round(mediaHeight * factor))}
         style={{ pointerEvents: active ? 'auto' : 'none', cursor: active ? 'crosshair' : undefined, touchAction: 'none' }}
         onPointerDown={(event) => {
-          if (!active || event.button !== 0) return
+          if (!active || event.button !== 0 || drawing.current) return
           timelineStore.setState({ isPlaying: false })
           event.currentTarget.setPointerCapture(event.pointerId)
+          strokePointer.current = event.pointerId
           const { x, y } = (pointer.current = locate(event))
           drawing.current = [[x, y]]
           schedule()
         }}
         onPointerMove={(event) => {
           if (!active) return
-          const at = (pointer.current = locate(event))
           const points = drawing.current
+          if (points && event.pointerId !== strokePointer.current) return
+          const at = (pointer.current = locate(event))
           if (points && points.length < MAX_POINTS) {
             const [lastX, lastY] = points[points.length - 1]
             const travel = Math.hypot((at.x - lastX) * mediaWidth, (at.y - lastY) * mediaHeight)
             if (travel >= stageStore.getState().brushRadiusPx * SAMPLE_SPACING) points.push([at.x, at.y])
+          } else if (points) {
+            // Buffer full: the tail tracks the pointer, so release never draws one long chord back to the last stored sample.
+            points[points.length - 1] = [at.x, at.y]
           }
           schedule()
         }}

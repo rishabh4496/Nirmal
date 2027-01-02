@@ -3,7 +3,7 @@ import { InfoTip } from '../components/InfoTip'
 import { UpdateNotificationBanner, type UpdateNotificationBannerProps } from '../components/UpdateNotificationBanner'
 import { VersionHistoryPanel } from '../components/VersionHistoryPanel'
 import { PERFORMANCE_MODES, type PerformanceMode } from '../components/upscale/types'
-import { CURRENT_APP_VERSION, validateManifestUrl } from '../lib/updaterClient'
+import { CURRENT_APP_VERSION, shouldShowUpdateNotification, validateManifestUrl } from '../lib/updaterClient'
 import { SCENE_EFFECTS, scenePrefsActions, scenePrefsStore, useScenePrefs, type SceneEffectId } from '../scene/scenePrefsStore'
 import { OPTICAL_THEMES, isOpticalThemeId } from '../scene/themes'
 import { queueActions, useQueueStore } from '../stores/queueStore'
@@ -114,11 +114,32 @@ export function PreferencesModal({
   const [draft, setDraft] = useState(manifestUrl)
   const [urlError, setUrlError] = useState<string | null>(null)
   const dialogRef = useRef<HTMLElement>(null)
+  // Snoozing or dismissing the banner hides it; the version history below must then stay visible. Keyed by version.
+  const [bannerHiddenFor, setBannerHiddenFor] = useState<string | null>(null)
+  const bannerVersion = updateBanner?.checkResult?.target_version ?? null
+  const bannerShown = Boolean(updateBanner) && bannerHiddenFor !== bannerVersion
+    && shouldShowUpdateNotification(updateBanner?.checkResult ?? null, updateBanner?.updateState)
+  const banner: UpdateNotificationBannerProps | null = updateBanner ? {
+    ...updateBanner,
+    onSnoozed: (state, version) => {
+      setBannerHiddenFor(version)
+      updateBanner.onSnoozed?.(state, version)
+    },
+    onDismissed: () => {
+      setBannerHiddenFor(bannerVersion)
+      updateBanner.onDismissed?.()
+    },
+  } : null
 
   useEffect(() => {
     setDraft(manifestUrl)
     setUrlError(null)
   }, [manifestUrl, open])
+
+  // A reopened dialog mounts the banner afresh, so its hidden state starts over too.
+  useEffect(() => {
+    if (!open) setBannerHiddenFor(null)
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -247,8 +268,8 @@ export function PreferencesModal({
           <InfoTip info="pref.autoUpdate" />
         </div>
         {updateMessage ? <p className="op-prefs-note" role="status">{updateMessage}</p> : null}
-        {updateBanner ? <UpdateNotificationBanner {...updateBanner} defaultExpanded /> : null}
-        {updateBanner?.checkResult?.status !== 'update_available' ? (
+        {banner ? <UpdateNotificationBanner {...banner} defaultExpanded /> : null}
+        {!bannerShown ? (
           <details className="op-prefs-field">
             <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
               What&apos;s new &amp; full version history (v{updateBanner?.checkResult?.current_version ?? CURRENT_APP_VERSION})
