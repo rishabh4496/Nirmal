@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { UpdateNotificationBanner, type UpdateNotificationBannerProps } from '../components/UpdateNotificationBanner'
+import { VersionHistoryPanel } from '../components/VersionHistoryPanel'
 import { PERFORMANCE_MODES, type PerformanceMode } from '../components/upscale/types'
-import { validateManifestUrl } from '../lib/updaterClient'
+import { CURRENT_APP_VERSION, validateManifestUrl } from '../lib/updaterClient'
 import { SCENE_EFFECTS, scenePrefsActions, scenePrefsStore, useScenePrefs, type SceneEffectId } from '../scene/scenePrefsStore'
 import { OPTICAL_THEMES, isOpticalThemeId } from '../scene/themes'
 import { queueActions, useQueueStore } from '../stores/queueStore'
@@ -224,7 +225,21 @@ export function PreferencesModal({
           />
         </label>
         {updateMessage ? <p className="op-prefs-note" role="status">{updateMessage}</p> : null}
-        {updateBanner ? <UpdateNotificationBanner {...updateBanner} /> : null}
+        {updateBanner ? <UpdateNotificationBanner {...updateBanner} defaultExpanded /> : null}
+        {updateBanner?.checkResult?.status !== 'update_available' ? (
+          <details className="op-prefs-field">
+            <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+              What&apos;s new &amp; full version history (v{updateBanner?.checkResult?.current_version ?? CURRENT_APP_VERSION})
+            </summary>
+            <VersionHistoryPanel
+              currentVersion={updateBanner?.checkResult?.current_version ?? CURRENT_APP_VERSION}
+              targetVersion={updateBanner?.checkResult?.target_version ?? null}
+              remoteNotes={updateBanner?.checkResult?.release_notes ?? null}
+              remotePublishedAt={updateBanner?.checkResult?.published_at ?? null}
+              showAllByDefault
+            />
+          </details>
+        ) : null}
       </section>
     </div>
   )

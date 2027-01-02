@@ -35,11 +35,11 @@ function createMemoryStorage(initial: Record<string, string> = {}) {
 }
 
 describe('Updater client, banner, preferences UI, and readiness wiring', () => {
-  it('returns appVersion 2.0.2 from shell.ts outside Tauri', async () => {
+  it('returns appVersion 2.0.3 from shell.ts outside Tauri', async () => {
     await withStudioServer(async (server) => {
       const shellMod = await server.ssrLoadModule('/src/lib/shell.ts')
       const status = await shellMod.loadShellStatus()
-      assert.equal(status.appVersion, '2.0.2')
+      assert.equal(status.appVersion, '2.0.3')
       assert.equal(status.appName, 'Nirmal Studio')
       assert.equal(status.coreProcessConnected, false)
     })
@@ -51,12 +51,12 @@ describe('Updater client, banner, preferences UI, and readiness wiring', () => {
 
       const check = await mod.checkForUpdates({ manual: true })
       assert.equal(check.status, 'unsupported')
-      assert.equal(check.current_version, '2.0.2')
+      assert.equal(check.current_version, '2.0.3')
       assert.equal(check.target_version, null)
       assert.equal(check.should_notify, false)
 
       const state = await mod.getUpdateState()
-      assert.equal(state.current_version, '2.0.2')
+      assert.equal(state.current_version, '2.0.3')
       assert.equal(state.supported, false)
       assert.equal(state.auto_check_enabled, true)
 
@@ -550,6 +550,56 @@ describe('Updater client, banner, preferences UI, and readiness wiring', () => {
       assert.match(embeddedHtml, /Software Updates/)
       assert.match(embeddedHtml, /Check for Updates Now/)
       assert.doesNotMatch(embeddedHtml, /nirmal-prefs-trigger/)
+    })
+  })
+
+  it('documents every shipped release from v2.0.3 down to v1.0.0 with point-wise improvements and bug fixes', async () => {
+    await withStudioServer(async (server) => {
+      const historyMod = await server.ssrLoadModule('/src/lib/releaseHistory.ts')
+      const { RELEASE_HISTORY, compareVersions, mergeReleaseHistoryWithRemote, parseReleaseNotesPoints } = historyMod
+
+      assert.ok(RELEASE_HISTORY.length >= 15)
+      assert.equal(RELEASE_HISTORY[0].version, '2.0.3')
+      assert.equal(RELEASE_HISTORY[RELEASE_HISTORY.length - 1].version, '1.0.0')
+      for (let i = 1; i < RELEASE_HISTORY.length; i += 1) {
+        assert.ok(compareVersions(RELEASE_HISTORY[i - 1].version, RELEASE_HISTORY[i].version) > 0)
+        assert.ok(RELEASE_HISTORY[i].improvements.length > 0)
+      }
+
+      const points = parseReleaseNotesPoints('- Fast scrub\n- Fixed seek overshoot\n- Auto relaunch')
+      assert.deepEqual(points, ['Fast scrub', 'Fixed seek overshoot', 'Auto relaunch'])
+
+      const merged = mergeReleaseHistoryWithRemote({
+        currentVersion: '2.0.0',
+        targetVersion: '2.1.0',
+        remoteNotes: 'Nirmal Studio v2.1.0: New feature A; Fixed bug B.',
+        remotePublishedAt: '2027-02-01T00:00:00Z',
+      })
+      assert.equal(merged[0].version, '2.1.0')
+      assert.equal(merged[0].relation, 'latest_update')
+      assert.deepEqual(merged[0].improvements, ['New feature A', 'Fixed bug B.'])
+      assert.equal(merged.find((e: { version: string }) => e.version === '2.0.0')?.relation, 'installed')
+      assert.equal(merged.find((e: { version: string }) => e.version === '1.7.1')?.relation, 'earlier')
+    })
+  })
+
+  it('renders VersionHistoryPanel and UpdateNotificationBanner with point-wise latest and older releases', async () => {
+    await withStudioServer(async (server) => {
+      const { VersionHistoryPanel } = await server.ssrLoadModule('/src/components/VersionHistoryPanel.tsx')
+      const html = renderToStaticMarkup(
+        createElement(VersionHistoryPanel, {
+          currentVersion: '2.0.0',
+          targetVersion: '2.0.3',
+        }),
+      )
+      assert.match(html, /Installed:.*v2\.0\.0/)
+      assert.match(html, /New update:.*v2\.0\.3/)
+      assert.match(html, /Improvements &amp; New Features/)
+      assert.match(html, /Bugs Found &amp; Fixed/)
+      assert.match(html, /All Previous Versions/)
+      assert.match(html, /v2\.0\.1/)
+      assert.match(html, /v1\.7\.0/)
+      assert.match(html, /v1\.0\.0/)
     })
   })
 

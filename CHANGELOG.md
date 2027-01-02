@@ -1,0 +1,160 @@
+# Changelog — Nirmal Studio
+
+All notable releases, improvements, and bug fixes for Nirmal Studio from `v1.0.0` to the latest release.
+
+---
+
+## v2.0.3 (2027-01-02) — Structured Point-Wise Release Notes & Full Version History
+**Improvements & New Features**
+- Structured point-wise release notes inside both the Update Banner and Preferences (**What's New & Version History**).
+- Clear version badges comparing **Latest Update**, **Installed**, **Newer**, and **Earlier** across all 15 shipped releases (`v1.0.0` → `v2.0.3`).
+- Automatic remote manifest note parser renders point-wise bullets for future releases.
+- Added canonical repository `CHANGELOG.md` matching the in-app version history.
+
+**Bugs Found & Fixed**
+- Replaced cramped raw `<pre>` single-line notes in the update banner with clear point-wise **Improvements & New Features** and **Bugs Found & Fixed** lists.
+- Made full release history readable at any time inside Preferences, even when already up to date.
+
+---
+
+## v2.0.2 (2027-01-02) — 1-Click Seamless In-App Auto-Update & Automatic Relaunch
+**Improvements & New Features**
+- Added **Download & Update Now** button, live download/SHA-256 progress bar, and release notes directly inside Preferences.
+- Added 10-minute automatic background update checking while Nirmal Studio is open.
+- Added `--in-place-update --install-dir --wait-pid --relaunch` silent self-update mode to the Windows bootstrapper (~2s upgrade preserving all models, Python runtime, and settings).
+- Tauri `apply_staged_update` cleanly stops `nirmal-core` and exits the old app so the installer replaces binaries and automatically relaunches the new version.
+
+**Bugs Found & Fixed**
+- Fixed Preferences displaying only plain text (`Version X is available.`) with no download button while the TopBar banner sat behind the modal backdrop.
+- Fixed `update-manifest.json` asset selection so desktop updates always launch the full setup executable (updating both `nirmal-studio.exe` and `nirmal-core-runtime`) rather than only the core ZIP.
+
+---
+
+## v2.0.1 (2027-01-02) — Instant Frame Decode Root-Cause Fixes, 86× Faster Scrub & LGPL FFmpeg Proxy
+**Improvements & New Features**
+- Persistent multi-threaded PyAV decoder (`thread_type=AUTO`, 8 threads, Win32 `FILE_SHARE_DELETE`) cuts 1080p sequential scrub from `450 ms/f` to `5.2 ms/f` (**86.5× faster**) and backward scrub to `4.4 ms/f` (**99.1× faster**).
+- 34-frame zero-swscale raw YUV lookback cuts Tier 1 → Tier 2 temporal window expansion (`w=11`) from `437.9 ms` to `20.8 ms` (**21.1× faster**).
+- Bit-exact lossless WebP encoding (`quality=0, method=0`, verified `max_diff=0`) cuts 1080p Tier 2 encode from `1,169.7 ms` to `89.6 ms` (**13.1× faster**) and Tier 1 lossy WebP to `57.0 ms` (**3.2× faster**).
+- In-process PyAV metadata probing cuts `/api/v1/preview/probe` upload latency from `382–847 ms` to `~3 ms` (**~200× faster**).
+- Cached FFmpeg H.264 encoder auto-selection (`h264_nvenc` → `libx264` → `libopenh264` → `h264_mf`) with hardware NVENC support.
+
+**Bugs Found & Fixed**
+- Fixed `No frames could be decoded in the requested window.` caused by PyAV backward-seek overshoot on MPEG-TS, interlaced TS, and unindexed streams via signed seeks + exponential container-timebase backoff.
+- Fixed frame-0 decode failures on unset `stream.start_time` / non-zero first-frame PTS via origin calibration and exact `frame.time_base` arithmetic.
+- Fixed VFR sparse timestamp gaps and trailing-audio EOF failures by tracking nearest bracketing frames (`best_before` / `first_after`).
+- Fixed embedded cover art (`attached_pic`) being chosen as video stream 0 and `1000`/`90000` Hz container timebases being misread as FPS.
+- Fixed playback proxy transcoding failing on bootstrapper LGPL FFmpeg 9.1 builds that omit GPL `libx264`.
+- Fixed `MediaBinSidebar` skipping backend FPS probing when `<video>` `onLoadedMetadata` populated `width` first.
+
+---
+
+## v2.0.0 (2027-01-02) — Optical Prism Darkroom UI, 4-Rung GPU Engine & ReCast-Grade Windows Installer
+**Improvements & New Features**
+- Optical Prism 5-theme darkroom UI (`Reference Obsidian`, `Tungsten Slate`, `Phosphor Night`, `OLED Pitch`, `Frosted Silica`), 3D WebGL stage with zero-GPU idle auto-pause, Loupe & multi-run A/B split compare, brush/ROI mask painting, and NLE trim/span timeline.
+- 4-rung NVIDIA GPU acceleration (`TensorRT-RTX` → `Torch Compile/ORT CUDA` → `PyTorch CUDA FP16` → `Diagnostic CPU`), Windows shared-memory LTX multi-LoRA worker IPC, and 6 GB / 12 GB VRAM caps.
+- 2-tier WebSocket Instant Frame preview across Kiyo v4, LTX rescue + LoRA, Restormer deblur, GFPGAN/CodeFormer/GPEN face restoration, SPAN/RealPLKSR/RealESRGAN upscaling, Faster-Whisper subtitles, and VMAF/XPSNR conversion.
+- Lossless Smart GOP splicing for H.264/HEVC, HDR/HLG metadata preservation, resumable SQLite overnight queue with Windows sleep inhibit, and batch folder import.
+- ReCast-grade frameless Win11 dark-glass WPF setup + Optical Prism Dark Inno Setup 6.4.1 with Starter/Pro/Full/Custom packs, existing weights SHA-256 adoption, offline bundles, HTTPS mirror, pause/resume/speed limit, and GPU readiness checks.
+
+**Bugs Found & Fixed**
+- Resolved 430+ verified bugs across 6 audit/fix waves including GFPGAN blend clamping, GPEN/SCRFD ONNX CUDA provider gating, Smart GOP post-publish replacement ordering, HEVC IDR boundaries, LTX 5.4 GiB cap enforcement, 512 MiB upload middleware streaming, WebSocket clip-switch races, single-item `batch.item` collapse, Tauri splash ACL & Job Object cleanup, WCAG AA focus contrast, and NTFS junction guards.
+
+---
+
+## v1.7.1 (2027-01-02) — First-Run Verified Model Setup & Localized Smudge Rescue
+**Improvements & New Features**
+- Guided first-run verified model setup with live per-model/aggregate progress, transfer speed, ETA, and SHA-256 verification status.
+- Localized prior-demosaic smudge rescue pass.
+
+**Bugs Found & Fixed**
+- Fixed first-launch model selection entry point wiring and download progress sync.
+
+---
+
+## v1.7.0 (2027-01-01) — Complete Multi-Agent Reliability Overhaul
+**Improvements & New Features**
+- Non-blocking packaged core bootstrap, async Rust commands, fsync-hardened downloads, and validated Windows Explorer file opener.
+- Metadata-only probe, instant fragmented MP4 streaming, keyframe seek, LRU preview caches, and cooperative cancel.
+- Smart ready-model resolution, React `ErrorBoundary` with token redaction, global runtime crash handlers, and WebGL context cleanup.
+
+**Bugs Found & Fixed**
+- Fixed footer/span-track contrast, full `0–100%` split-wipe clamping & z-index layering, resilient playback stream recovery, and lifecycle shutdown cleanup.
+
+---
+
+## v1.6.0 (2027-01-01) — True 10-Layout Structural Rebuild & Zero-Crop Playable Editor
+**Improvements & New Features**
+- True structural 10-layout rebuild with persistent Spatial Glass default theme and always-mounted zero-crop playable video stage.
+
+**Bugs Found & Fixed**
+- Fixed video player unmounting and viewport cropping across layout/panel switches.
+
+---
+
+## v1.5.0 (2027-01-01) — Spatial Glass UI, 10 Switchable Layouts & Instant Render
+**Improvements & New Features**
+- 10 switchable layouts in Settings Style tab, universal playable video streaming, and all-engine instant frame rendering.
+
+**Bugs Found & Fixed**
+- Fixed cross-engine instant preview routing when combining restoration and upscale stages.
+
+---
+
+## v1.4.0 (2027-01-01) — Standalone Setup, Bundled Licenses, In-App Updater & LTX Daemon Fixes
+**Improvements & New Features**
+- Standalone core bootstrap, bundled third-party licenses, public update manifest feed, and live terminal log drawer.
+- Persistent LTX daemon, CUDA vectorized scanner, selective blur/mosaic artifact sampler, perceptual converter, face identity lock, still-image restoration, and categorized Model Hub.
+
+**Bugs Found & Fixed**
+- Updated Kukkiri Hugging Face revision pin, persisted model roots, and fixed LTX window seam ghosting, daemon low-memory retention, transient scanner mask shrinkage, torso blur continuity, and Kiyo v4 artifacts.
+
+---
+
+## v1.3.1 (2026-12-30) — Full AI Model Wiring, NVENC & 5-Model MIT Whisper
+**Improvements & New Features**
+- Full end-to-end AI model wiring, NVENC hardware encoding, and 5 MIT-licensed Faster-Whisper subtitle models.
+
+**Bugs Found & Fixed**
+- Fixed real-media stress regressions in frame timing, audio preservation, and inter-stage VRAM release.
+
+---
+
+## v1.3.0 (2026-12-30) — Pro Reference Monitor UI Revamp
+**Improvements & New Features**
+- Redesigned workstation around a calibrated broadcast reference monitor layout with dedicated transport and telemetry readouts.
+
+**Bugs Found & Fixed**
+- Fixed monitor viewport scaling across desktop resolutions.
+
+---
+
+## v1.2.0 (2026-12-30) — Pro Video Studio UI, Instant Preview & Saved Profiles
+**Improvements & New Features**
+- Added instant per-frame preview, comparison slider, saved Studio profiles, and 1-click GPU setup.
+
+**Bugs Found & Fixed**
+- Stabilized local core connection handshake and preview frame caching.
+
+---
+
+## v1.1.1 (2026-12-30) — SHA-256 Parity Fix, Drag-and-Drop MediaDropzone & Standalone Demosaic
+**Improvements & New Features**
+- Added drag-and-drop `MediaDropzone` intake and Standalone Demosaic mode.
+
+**Bugs Found & Fixed**
+- Fixed SHA-256 integrity verification parity mismatches across downloaded assets.
+
+---
+
+## v1.1.0 (2026-12-30) — Upscale Pipeline Expansion & Local Model Hub
+**Improvements & New Features**
+- Added unified local Model Hub discovery/verification and expanded super-resolution model support.
+
+**Bugs Found & Fixed**
+- Fixed model path resolution and job status synchronization.
+
+---
+
+## v1.0.0 (2026-12-30) — Initial Release
+**Improvements & New Features**
+- Initial local-first Tauri desktop shell + isolated Python 3.12 / PyTorch CUDA Nirmal Core for offline mosaic detection, restoration, upscaling, and FFmpeg muxing.

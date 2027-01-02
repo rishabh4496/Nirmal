@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { VersionHistoryPanel } from './VersionHistoryPanel'
 import {
   CURRENT_APP_VERSION,
   applyStagedUpdate,
@@ -22,6 +23,8 @@ export interface UpdateNotificationBannerProps {
   onSnoozed?: (state: UpdateState, version: string) => void
   onApplied?: (result: ApplyUpdateResult) => void
   onDismissed?: () => void
+  /** When true, opens point-wise release notes and version history immediately. */
+  defaultExpanded?: boolean
   /** Optional dependency overrides for tests. */
   downloadAndStage?: (manifestUrl?: string) => Promise<StagedUpdateResult>
   applyStaged?: (stagedId?: string, launchAfter?: boolean) => Promise<ApplyUpdateResult>
@@ -80,11 +83,12 @@ export function UpdateNotificationBanner({
   onSnoozed,
   onApplied,
   onDismissed,
+  defaultExpanded = false,
   downloadAndStage = downloadAndStageUpdate,
   applyStaged = applyStagedUpdate,
   snooze = snoozeUpdate,
 }: UpdateNotificationBannerProps) {
-  const [notesExpanded, setNotesExpanded] = useState(false)
+  const [notesExpanded, setNotesExpanded] = useState(defaultExpanded)
   const [flowState, setFlowState] = useState<UpdateInstallFlowState>('idle')
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [applyResult, setApplyResult] = useState<ApplyUpdateResult | null>(null)
@@ -192,16 +196,14 @@ export function UpdateNotificationBanner({
                 Nirmal v{targetVersion} is available (installed: v{currentVersion})
               </strong>
               {sizeBadge && <span className="nrm-update-meta-chip">{sizeBadge}</span>}
-              {hasNotes && (
-                <button
-                  type="button"
-                  className="nrm-update-notes-toggle"
-                  aria-expanded={notesExpanded}
-                  onClick={() => setNotesExpanded((open) => !open)}
-                >
-                  {notesExpanded ? 'Hide release notes' : 'Release notes'}
-                </button>
-              )}
+              <button
+                type="button"
+                className="nrm-update-notes-toggle"
+                aria-expanded={notesExpanded}
+                onClick={() => setNotesExpanded((open) => !open)}
+              >
+                {notesExpanded ? 'Hide release notes & history' : 'Release notes & version history'}
+              </button>
             </div>
             {!isUpdating && flowState !== 'applied' && (
               <p className="nrm-update-subcopy">
@@ -292,10 +294,14 @@ export function UpdateNotificationBanner({
         </div>
       )}
 
-      {notesExpanded && hasNotes && (
+      {notesExpanded && (
         <div className="nrm-update-notes">
-          <p className="nrm-update-notes-label">Release notes for v{targetVersion}</p>
-          <pre className="nrm-update-notes-body">{checkResult?.release_notes}</pre>
+          <VersionHistoryPanel
+            currentVersion={currentVersion}
+            targetVersion={targetVersion}
+            remoteNotes={hasNotes ? checkResult?.release_notes : null}
+            remotePublishedAt={checkResult?.published_at ?? null}
+          />
         </div>
       )}
     </section>

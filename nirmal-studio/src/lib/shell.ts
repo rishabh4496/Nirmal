@@ -13,7 +13,7 @@ export interface ShellStatus {
 
 const browserStatus: ShellStatus = {
   appName: 'Nirmal Studio',
-  appVersion: '2.0.2',
+  appVersion: '2.0.3',
   stage: 'Stage 1',
   protocolVersion: 1,
   coreRuntimePresent: true,
