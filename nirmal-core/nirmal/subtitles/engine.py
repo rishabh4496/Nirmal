@@ -192,7 +192,52 @@ local_model_root = default_models_root() / "subtitles"
 
 
 def _default_subtitles_root() -> Path:
-    return default_models_root() / "subtitles"
+    return _default_subtitles_roots()[0]
+
+
+def _default_subtitles_roots() -> list[Path]:
+    roots: list[Path] = []
+    for name in (
+        "NIRMAL_SUBTITLE_MODEL_ROOT",
+        "NIRMAL_WEIGHTS_ROOTS",
+        "KUKKIRI_WEIGHTS_ROOT",
+        "NIRMAL_RESTORATION_MODEL_ROOT",
+    ):
+        raw = os.environ.get(name, "")
+        for value in raw.split(os.pathsep):
+            if not value.strip():
+                continue
+            root = Path(value.strip()).expanduser()
+            if name == "NIRMAL_SUBTITLE_MODEL_ROOT":
+                roots.append(root)
+            else:
+                roots.extend((root / "subtitles", root / "restoration" / "subtitles"))
+    try:
+        from nirmal.api.model_hub import MANIFEST_NAME, LocalModelManifest
+
+        data_dir = os.environ.get("NIRMAL_DATA_DIR", "").strip()
+        app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        manifest_value = os.environ.get("NIRMAL_MODEL_HUB_MANIFEST", "").strip()
+        manifest_path = (
+            Path(manifest_value)
+            if manifest_value
+            else (Path(data_dir) / MANIFEST_NAME if data_dir else (Path(app_data) / "Nirmal" / "core" / MANIFEST_NAME if app_data else None))
+        )
+        if manifest_path is not None and manifest_path.is_dir():
+            manifest_path = manifest_path / MANIFEST_NAME
+        for root in LocalModelManifest(manifest_path).adopted_roots():
+            roots.extend((root / "subtitles", root / "restoration" / "subtitles"))
+    except (ImportError, OSError, TypeError, ValueError):
+        pass
+    roots.append(default_models_root() / "subtitles")
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        key = os.path.normcase(str(root.expanduser().resolve(strict=False)))
+        if key not in seen:
+            seen.add(key)
+            unique.append(root.expanduser())
+    return unique
 checkpoint = CHECKPOINT
 device = "auto"
 
@@ -489,7 +534,11 @@ def engine_status(
         )
 
     try:
-        root = Path(model_root if model_root is not None else _default_subtitles_root()).expanduser().resolve(strict=False)
+        roots = (
+            [Path(model_root).expanduser().resolve(strict=False)]
+            if model_root is not None
+            else [root.expanduser().resolve(strict=False) for root in _default_subtitles_roots()]
+        )
     except (OSError, TypeError, ValueError) as exc:
         return _unavailable(
             "invalid_model_root",
@@ -498,10 +547,25 @@ def engine_status(
             requested_device=requested_device,
             model_path=None,
         )
-    model_path = root / checkpoint_spec.checkpoint_id
-    artifact_error = _validate_local_checkpoint(model_path, checkpoint_spec, use_cache=use_cache)
-    if artifact_error is not None:
-        reason_code, reason = artifact_error
+    model_path: Path | None = None
+    artifact_error: tuple[str, str] | None = None
+    for root in roots:
+        candidate = root / checkpoint_spec.checkpoint_id
+        candidate_error = _validate_local_checkpoint(candidate, checkpoint_spec, use_cache=use_cache)
+        if candidate_error is None:
+            model_path = candidate
+            artifact_error = None
+            break
+        if artifact_error is None or artifact_error[0] == "model_missing":
+            artifact_error = candidate_error
+            model_path = candidate
+    if artifact_error is not None or model_path is None:
+        reason_code, reason = artifact_error or ("model_missing", "Pinned subtitle checkpoint directory is unavailable.")
+        if reason_code == "model_missing":
+            reason += (
+                f" Download {checkpoint_spec.checkpoint_id} from Model Hub > Downloads, or place the pinned files under "
+                f"<subtitle-root>/{checkpoint_spec.checkpoint_id} and configure NIRMAL_SUBTITLE_MODEL_ROOT."
+            )
         return _unavailable(
             reason_code,
             reason,

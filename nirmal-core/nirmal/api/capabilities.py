@@ -26,7 +26,10 @@ SUBTITLE_CHECKPOINTS = [
     "faster-whisper-large-v3-turbo",
 ]
 
-CONVERTER_ENCODERS = {"libsvtav1", "av1_nvenc", "hevc_nvenc", "h264_nvenc", "libx265", "libx264"}
+CONVERTER_ENCODERS = {
+    "libsvtav1", "av1_nvenc", "hevc_nvenc", "h264_nvenc", "libx265", "libx264",
+    "libopenh264", "h264_mf",
+}
 CONVERTER_AUDIO_ENCODERS = {"libopus", "aac"}
 CONVERTER_FILTERS = {"libvmaf", "xpsnr", "deband", "nlmeans_vulkan"}
 
@@ -594,7 +597,13 @@ def _readiness_inputs(runtime: Any) -> dict[str, Any]:
         facts["restore_reason"] = None if restoration.ready else _safe_reason(restoration.reason_code, "restoration_engine_unavailable")
         facts["ltx_ready"] = bool(restoration.ltx_ready)
         facts["v4_ready"] = bool(getattr(restoration, "v4_ready", False))
-        ltx_model_ready = bool(getattr(restoration, "ltx_model_ready", facts["ltx_ready"]))
+        # A combined restoration stack can be ready through Kiyo v4 even when
+        # the separate LTX worker is unavailable. Keep each selectable model's
+        # readiness tied to the LTX probe itself.
+        ltx_model_ready = bool(
+            facts["ltx_ready"]
+            and getattr(restoration, "ltx_model_ready", facts["ltx_ready"])
+        )
         facts["restoration_models_ready"] = [
             model_id
             for model_id, ready in (("kiyo-v4", facts["v4_ready"]), ("kiyo-ltx-v1.2", ltx_model_ready))

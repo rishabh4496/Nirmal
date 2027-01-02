@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import logging
 import math
 import os
 from collections.abc import Sequence
@@ -14,6 +15,18 @@ import numpy as np
 
 
 BlurBackend = Literal["auto", "restormer_defocus", "restormer_motion"]
+logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class _NativeRestormerDescriptor:
+    model: object
+    input_channels: int = 3
+    output_channels: int = 3
+    scale: float = 1.0
+
+    def __call__(self, image: object) -> object:
+        return self.model(image)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +44,7 @@ class BlurRestoreConfig:
     feather_px: int = 24
     temporal_blend_alpha: float = 0.25
     device: str = "cuda"
+    weights_roots: Sequence[Path] | None = None
 
     def __post_init__(self) -> None:
         if self.backend not in ("auto", "restormer_defocus", "restormer_motion"):
@@ -66,6 +80,12 @@ class BlurRestoreConfig:
         )
         if not isinstance(self.device, str) or not self.device.strip():
             raise ValueError("device must be a non-empty torch device string")
+        if self.weights_roots is not None:
+            object.__setattr__(
+                self,
+                "weights_roots",
+                tuple(Path(root).expanduser() for root in self.weights_roots),
+            )
 
 
 def _validate_rgb_u8(image: np.ndarray, name: str = "image") -> np.ndarray:
@@ -562,15 +582,42 @@ def _motion_gated_temporal_blend(
     return blended.clamp(0.0, 255.0).round().to(torch.uint8).to(device="cpu").numpy()
 
 
-def _default_weight_roots() -> list[Path]:
+def _default_weight_roots(weights_roots: Sequence[Path] | None = None) -> list[Path]:
     roots: list[Path] = []
-    configured = os.environ.get("NIRMAL_MODELS_ROOT")
-    if configured:
-        base = Path(configured).expanduser()
-        roots.extend((base, base / "models"))
+    roots.extend(Path(root).expanduser() for root in (weights_roots or ()))
+    roots.extend(
+        Path(value.strip()).expanduser()
+        for value in os.environ.get("NIRMAL_WEIGHTS_ROOTS", "").split(os.pathsep)
+        if value.strip()
+    )
+    for name in ("KUKKIRI_WEIGHTS_ROOT", "NIRMAL_RESTORATION_MODEL_ROOT", "NIRMAL_MODELS_ROOT"):
+        configured = os.environ.get(name, "").strip()
+        if configured:
+            roots.append(Path(configured).expanduser())
+    try:
+        from nirmal.model_paths import default_models_root
+
+        roots.append(default_models_root())
+    except (ImportError, OSError, TypeError, ValueError):
+        pass
+    try:
+        from nirmal.api.model_hub import MANIFEST_NAME, LocalModelManifest
+
+        data_dir = os.environ.get("NIRMAL_DATA_DIR", "").strip()
+        app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        manifest_value = os.environ.get("NIRMAL_MODEL_HUB_MANIFEST", "").strip()
+        manifest_path = (
+            Path(manifest_value)
+            if manifest_value
+            else (Path(data_dir) / MANIFEST_NAME if data_dir else (Path(app_data) / "Nirmal" / "core" / MANIFEST_NAME if app_data else None))
+        )
+        if manifest_path is not None and manifest_path.is_dir():
+            manifest_path = manifest_path / MANIFEST_NAME
+        roots.extend(LocalModelManifest(manifest_path).adopted_roots())
+    except (ImportError, OSError, TypeError, ValueError):
+        pass
     core_root = Path(__file__).resolve().parents[2]
     roots.extend((core_root / "models", core_root.parent / "models"))
-    roots.append(Path("F:/Nirmal/nirmal-core/models"))
     unique: list[Path] = []
     for root in roots:
         normalized = root.resolve(strict=False)
@@ -579,7 +626,169 @@ def _default_weight_roots() -> list[Path]:
     return unique
 
 
-def _resolve_checkpoint(backend: BlurBackend, model_path: str | Path | None = None) -> Path:
+def _load_native_restormer(checkpoint: Path, device: object, torch: object) -> object:
+    """Load the pinned Restormer state dict when the optional Spandrel plugin is absent."""
+    nn = torch.nn
+    functional = torch.nn.functional
+
+    class LayerNorm(nn.Module):
+        def __init__(self, channels: int) -> None:
+            super().__init__()
+            self.body = nn.LayerNorm(channels, eps=1e-5, elementwise_affine=True)
+
+        def forward(self, value):
+            value = value.permute(0, 2, 3, 1)
+            return self.body(value).permute(0, 3, 1, 2).contiguous()
+
+    class Attention(nn.Module):
+        def __init__(self, channels: int, heads: int) -> None:
+            super().__init__()
+            self.num_heads = heads
+            self.temperature = nn.Parameter(torch.ones(heads, 1, 1))
+            self.qkv = nn.Conv2d(channels, channels * 3, 1, bias=False)
+            self.qkv_dwconv = nn.Conv2d(
+                channels * 3, channels * 3, 3, padding=1, groups=channels * 3, bias=False
+            )
+            self.project_out = nn.Conv2d(channels, channels, 1, bias=False)
+
+        def forward(self, value):
+            batch, channels, height, width = value.shape
+            q, k, v = self.qkv_dwconv(self.qkv(value)).chunk(3, dim=1)
+            q = q.reshape(batch, self.num_heads, channels // self.num_heads, height * width)
+            k = k.reshape(batch, self.num_heads, channels // self.num_heads, height * width)
+            v = v.reshape(batch, self.num_heads, channels // self.num_heads, height * width)
+            q = functional.normalize(q, dim=-1)
+            k = functional.normalize(k, dim=-1)
+            attention = (q @ k.transpose(-2, -1)) * self.temperature
+            attention = attention.softmax(dim=-1)
+            output = attention @ v
+            output = output.reshape(batch, channels, height, width)
+            return self.project_out(output)
+
+    class FeedForward(nn.Module):
+        def __init__(self, channels: int) -> None:
+            super().__init__()
+            hidden = int(channels * 2.66)
+            self.project_in = nn.Conv2d(channels, hidden * 2, 1, bias=False)
+            self.dwconv = nn.Conv2d(
+                hidden * 2, hidden * 2, 3, padding=1, groups=hidden * 2, bias=False
+            )
+            self.project_out = nn.Conv2d(hidden, channels, 1, bias=False)
+
+        def forward(self, value):
+            first, gate = self.dwconv(self.project_in(value)).chunk(2, dim=1)
+            return self.project_out(functional.gelu(first) * gate)
+
+    class TransformerBlock(nn.Module):
+        def __init__(self, channels: int, heads: int) -> None:
+            super().__init__()
+            self.norm1 = LayerNorm(channels)
+            self.attn = Attention(channels, heads)
+            self.norm2 = LayerNorm(channels)
+            self.ffn = FeedForward(channels)
+
+        def forward(self, value):
+            value = value + self.attn(self.norm1(value))
+            return value + self.ffn(self.norm2(value))
+
+    class Downsample(nn.Module):
+        def __init__(self, channels: int) -> None:
+            super().__init__()
+            self.body = nn.Sequential(
+                nn.Conv2d(channels, channels // 2, 3, padding=1, bias=False),
+                nn.PixelUnshuffle(2),
+            )
+
+        def forward(self, value):
+            return self.body(value)
+
+    class Upsample(nn.Module):
+        def __init__(self, channels: int) -> None:
+            super().__init__()
+            self.body = nn.Sequential(
+                nn.Conv2d(channels, channels * 2, 3, padding=1, bias=False),
+                nn.PixelShuffle(2),
+            )
+
+        def forward(self, value):
+            return self.body(value)
+
+    class Restormer(nn.Module):
+        def __init__(self, state: dict[str, object]) -> None:
+            super().__init__()
+            dim = int(state["patch_embed.proj.weight"].shape[0])
+
+            def block_count(name: str) -> int:
+                return 1 + max(
+                    int(key.split(".")[1])
+                    for key in state
+                    if key.startswith(name + ".") and key.split(".")[1].isdigit()
+                )
+
+            def stage(name: str, channels: int) -> nn.Sequential:
+                heads = int(state[f"{name}.0.attn.temperature"].shape[0])
+                return nn.Sequential(
+                    *(TransformerBlock(channels, heads) for _ in range(block_count(name)))
+                )
+
+            self.patch_embed = nn.Module()
+            self.patch_embed.proj = nn.Conv2d(3, dim, 3, padding=1, bias=False)
+            self.encoder_level1 = stage("encoder_level1", dim)
+            self.down1_2 = Downsample(dim)
+            self.encoder_level2 = stage("encoder_level2", dim * 2)
+            self.down2_3 = Downsample(dim * 2)
+            self.encoder_level3 = stage("encoder_level3", dim * 4)
+            self.down3_4 = Downsample(dim * 4)
+            self.latent = stage("latent", dim * 8)
+            self.up4_3 = Upsample(dim * 8)
+            self.reduce_chan_level3 = nn.Conv2d(dim * 8, dim * 4, 1, bias=False)
+            self.decoder_level3 = stage("decoder_level3", dim * 4)
+            self.up3_2 = Upsample(dim * 4)
+            self.reduce_chan_level2 = nn.Conv2d(dim * 4, dim * 2, 1, bias=False)
+            self.decoder_level2 = stage("decoder_level2", dim * 2)
+            self.up2_1 = Upsample(dim * 2)
+            self.decoder_level1 = stage("decoder_level1", dim * 2)
+            self.refinement = stage("refinement", dim * 2)
+            self.output = nn.Conv2d(dim * 2, 3, 3, padding=1, bias=False)
+
+        def forward(self, value):
+            level1 = self.encoder_level1(self.patch_embed.proj(value))
+            level2 = self.encoder_level2(self.down1_2(level1))
+            level3 = self.encoder_level3(self.down2_3(level2))
+            latent = self.latent(self.down3_4(level3))
+            decoded3 = self.decoder_level3(
+                self.reduce_chan_level3(torch.cat((self.up4_3(latent), level3), dim=1))
+            )
+            decoded2 = self.decoder_level2(
+                self.reduce_chan_level2(torch.cat((self.up3_2(decoded3), level2), dim=1))
+            )
+            decoded1 = self.decoder_level1(torch.cat((self.up2_1(decoded2), level1), dim=1))
+            return self.output(self.refinement(decoded1)) + value
+
+    try:
+        loaded = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    except TypeError:
+        loaded = torch.load(checkpoint, map_location="cpu")
+    if not isinstance(loaded, dict):
+        raise ValueError("Restormer checkpoint does not contain a state dictionary.")
+    state = loaded.get("params_ema", loaded.get("params", loaded.get("state_dict", loaded)))
+    if not isinstance(state, dict) or not state:
+        raise ValueError("Restormer checkpoint state dictionary is empty or invalid.")
+    if all(str(key).startswith("module.") for key in state):
+        state = {str(key)[7:]: value for key, value in state.items()}
+    model = Restormer(state)
+    model.load_state_dict(state, strict=True)
+    model.to(device=device, dtype=torch.float32)
+    model.eval()
+    return model
+
+
+def _resolve_checkpoint(
+    backend: BlurBackend,
+    model_path: str | Path | None = None,
+    *,
+    weights_roots: Sequence[Path] | None = None,
+) -> Path:
     if model_path is not None:
         path = Path(model_path).expanduser().resolve(strict=False)
         if path.is_file():
@@ -590,12 +799,13 @@ def _resolve_checkpoint(backend: BlurBackend, model_path: str | Path | None = No
         if backend == "auto"
         else (("single_image_defocus_deblurring.pth",) if backend == "restormer_defocus" else ("motion_deblurring.pth",))
     )
-    for root in _default_weight_roots():
-        specialists = root / "restoration" / "specialists"
+    for root in _default_weight_roots(weights_roots):
+        specialist_dirs = (root / "restoration" / "specialists", root / "specialists", root)
         for filename in filenames:
-            candidate = specialists / filename
-            if candidate.is_file():
-                return candidate
+            for specialists in specialist_dirs:
+                candidate = specialists / filename
+                if candidate.is_file():
+                    return candidate
     names = ", ".join(filenames)
     raise FileNotFoundError(f"no local blur-restoration checkpoint found ({names})")
 
@@ -611,7 +821,9 @@ class BlurRestorerClient:
     ) -> None:
         import torch
         try:
-            checkpoint = _resolve_checkpoint(config.backend, model_path)
+            checkpoint = _resolve_checkpoint(
+                config.backend, model_path, weights_roots=config.weights_roots
+            )
         except FileNotFoundError:
             checkpoint = None
         self._torch = torch
@@ -623,6 +835,10 @@ class BlurRestorerClient:
         self._descriptors: dict[BlurBackend, object] = {}
         self._checkpoints: dict[BlurBackend, Path] = {}
         self._fallback_mode = checkpoint is None
+        if checkpoint is None:
+            logger.warning(
+                "No local Restormer checkpoint was found; entering CUDA tensor deconvolution fallback."
+            )
         active_backend: BlurBackend = (
             config.backend
             if config.backend != "auto"
@@ -638,10 +854,18 @@ class BlurRestorerClient:
         self._autocast_fp16 = self.device.type == "cuda"
         if checkpoint is not None:
             import spandrel
-            from spandrel_extra_arches import EXTRA_REGISTRY
 
             registry = spandrel.MAIN_REGISTRY.copy()
-            registry.add(*EXTRA_REGISTRY.architectures(), ignore_duplicates=True)
+            self._native_restormer = False
+            try:
+                from spandrel_extra_arches import EXTRA_REGISTRY
+            except ImportError:
+                self._native_restormer = True
+                logger.warning(
+                    "spandrel_extra_arches is not installed; using the local Restormer checkpoint loader."
+                )
+            else:
+                registry.add(*EXTRA_REGISTRY.architectures(), ignore_duplicates=True)
             self._registry = registry
             self._spandrel = spandrel
             descriptor = self._load_descriptor(checkpoint)
@@ -650,7 +874,9 @@ class BlurRestorerClient:
             self._descriptor = descriptor
         if config.backend == "auto" and checkpoint is not None:
             try:
-                motion_checkpoint = _resolve_checkpoint("restormer_motion")
+                motion_checkpoint = _resolve_checkpoint(
+                    "restormer_motion", weights_roots=config.weights_roots
+                )
             except FileNotFoundError:
                 motion_checkpoint = None
             if motion_checkpoint is not None and motion_checkpoint != checkpoint:
@@ -665,6 +891,9 @@ class BlurRestorerClient:
         return self._active_backend
 
     def _load_descriptor(self, checkpoint: Path) -> object:
+        if getattr(self, "_native_restormer", False):
+            model = _load_native_restormer(checkpoint, self.device, self._torch)
+            return _NativeRestormerDescriptor(model)
         descriptor = self._spandrel.ModelLoader(
             device=self.device, registry=self._registry
         ).load_from_file(checkpoint)
@@ -791,6 +1020,7 @@ class BlurRestorerClient:
         image = image.to(device=self.device, dtype=torch.float32).div_(255.0)
         if self.device.type == "cuda":
             image = image.contiguous(memory_format=torch.channels_last)
+        autocast_used = self._autocast_fp16
         with torch.inference_mode():
             if self._autocast_fp16:
                 try:
@@ -801,23 +1031,20 @@ class BlurRestorerClient:
                         raise
                     self._disable_autocast()
                     prediction = self._descriptor(image)
-                if not bool(torch.isfinite(prediction).all().item()):
-                    self._disable_autocast()
-                    prediction = self._descriptor(image)
             else:
                 prediction = self._descriptor(image)
-        if not bool(torch.isfinite(prediction).all().item()):
+        # The required GPU-to-CPU copy already synchronizes the stream. Validate
+        # on the host after that copy rather than issuing one or two extra .item()
+        # synchronization points for every tile batch.
+        host_prediction = prediction.detach().to(device="cpu", dtype=torch.float32).permute(0, 2, 3, 1).numpy()
+        if not np.isfinite(host_prediction).all() and autocast_used and self._autocast_fp16:
+            self._disable_autocast()
+            with torch.inference_mode():
+                prediction = self._descriptor(image)
+            host_prediction = prediction.detach().to(device="cpu", dtype=torch.float32).permute(0, 2, 3, 1).numpy()
+        if not np.isfinite(host_prediction).all():
             raise ValueError("Restormer returned non-finite output")
-        result = (
-            prediction.detach()
-            .to(device="cpu", dtype=torch.float32)
-            .clamp(0.0, 1.0)
-            .mul(255.0)
-            .round()
-            .to(torch.uint8)
-            .permute(0, 2, 3, 1)
-            .numpy()
-        )
+        result = np.rint(np.clip(host_prediction, 0.0, 1.0) * 255.0).astype(np.uint8)
         if result.shape != (len(tiles_rgb), *expected_shape):
             raise ValueError(
                 f"Restormer returned batch shape {result.shape}; "

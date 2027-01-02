@@ -563,6 +563,9 @@ class LocalRuntime:
             roots.append(root / "upscale")
         for adopted in self.manifest.adopted_roots():
             roots.extend((adopted, adopted / "upscale"))
+        for root in tuple(roots):
+            if root.name.casefold() == "restoration":
+                roots.append(root.parent / "upscale")
         if autodiscovery_enabled(env) and not explicit_upscale:
             roots.append(self.models_root / "upscale")
         return [root for root in _unique_dirs(roots) if _is_dir(root)]
@@ -575,27 +578,42 @@ class LocalRuntime:
         roots: list[Path] = []
         for root in self.configured_weight_roots():
             roots.append(root / "lora")
+        for adopted in self.manifest.adopted_roots():
+            roots.extend((adopted / "lora", adopted / "restoration" / "lora"))
         if autodiscovery_enabled(self.env):
             roots.append(self.models_root / "lora")
         return [root for root in _unique_dirs(roots) if _is_dir(root)]
 
     def subtitle_model_root(self) -> Path | None:
-        configured = self.env.get("NIRMAL_SUBTITLE_MODEL_ROOT")
+        configured = _env_paths(self.env, "NIRMAL_SUBTITLE_MODEL_ROOT")
         if configured:
-            return Path(configured)
+            return configured[0]
+        candidates: list[Path] = list(configured)
         for root in self.configured_weight_roots():
-            sub_dir = root / "subtitles"
-            if _is_dir(sub_dir):
-                return sub_dir
-        return None
+            candidates.append(root / "subtitles")
+        for root in _env_paths(self.env, "NIRMAL_RESTORATION_MODEL_ROOT"):
+            candidates.append(root / "subtitles")
+        for root in self.manifest.adopted_roots():
+            candidates.extend((root / "subtitles", root / "restoration" / "subtitles"))
+        if autodiscovery_enabled(self.env):
+            candidates.append(self.models_root / "subtitles")
+        return next((root for root in _unique_dirs(candidates) if _is_dir(root)), None)
 
     def ltx_python(self) -> str | None:
         configured = self.env.get("NIRMAL_LTX_WORKER_PYTHON")
-        if configured:
-            return configured
+        if configured and Path(configured).expanduser().is_file():
+            return str(Path(configured).expanduser())
         adopted = self.manifest.ltx_worker_python()
         if adopted and Path(adopted).is_file():
             return adopted
+        local_app_data = self.env.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            managed = Path(local_app_data) / "Nirmal Studio" / "ltx-worker" / "Scripts" / "python.exe"
+            if managed.is_file():
+                return str(managed)
+        kukkiri = Path(r"F:\kukkiri\python.exe")
+        if kukkiri.is_file():
+            return str(kukkiri)
         return None
 
     def display_roots(self) -> list[Path]:

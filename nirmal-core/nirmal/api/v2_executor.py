@@ -123,7 +123,14 @@ def _call_with_supported_kwargs(function: Callable[..., Any], *args: Any, **kwar
     return function(*args, **supported)
 
 
-def _restoration_execution_kwargs(settings: Mapping[str, Any], performance_mode: str) -> dict[str, Any]:
+def _restoration_execution_kwargs(
+    settings: Mapping[str, Any],
+    performance_mode: str,
+    *,
+    model_id: str | None = None,
+    weights_root: str | Path | None = None,
+    local_runtime: Any = None,
+) -> dict[str, Any]:
     face_enabled = settings.get("face_enhancement_enabled", False) is True
     identity_enabled = settings.get("face_identity_lock_enabled", False) is True
     options = {
@@ -135,6 +142,9 @@ def _restoration_execution_kwargs(settings: Mapping[str, Any], performance_mode:
         "allow_non_commercial_identity_models": settings.get("allow_non_commercial_identity_models", False) is True,
         "reference_face_path": settings.get("reference_face_path"),
         "performance_mode": performance_mode if performance_mode in {"turbo_trt", "balanced", "cinema"} else "balanced",
+        "body_mosaic_model": model_id or str(settings.get("model_id", "kiyo-v4")),
+        "weights_root": weights_root,
+        "local_runtime": local_runtime,
     }
     optional_execution_fields = (
         "reference_frame_index",
@@ -167,8 +177,9 @@ def _requires_ltx_license_acceptance(
 
 
 def _restoration_status_model_id(model_id: str, performance_mode: str) -> str:
-    """Turbo probes the Kiyo v4 stack because it never uses the LTX worker."""
-    return "kiyo-v4" if performance_mode == "turbo_trt" else model_id
+    """Probe the model the user selected so readiness follows actual routing."""
+    del performance_mode
+    return model_id
 
 
 @dataclass(frozen=True)
@@ -544,6 +555,12 @@ def _restore_with_optional_specialist_adapter(
         gpu_memory_cap_percent=specialist_kwargs.get("gpu_memory_cap_percent", 90),
         ltx_strength=ltx_strength,
         blur_backend=blur_backend,
+        body_mosaic_model=str(specialist_kwargs.get("body_mosaic_model", "kiyo-v4")),
+        weights_root=(
+            Path(specialist_kwargs["weights_root"])
+            if specialist_kwargs.get("weights_root") is not None
+            else None
+        ),
     )
     identity_locker = None
     if face_identity_lock:
@@ -557,11 +574,29 @@ def _restore_with_optional_specialist_adapter(
                 ),
                 reference_frame_index=specialist_kwargs.get("reference_frame_index"),
                 face_fidelity=float(specialist_kwargs.get("face_fidelity", 0.7)),
+                model_dir=specialist_kwargs.get("weights_root"),
+                weights_roots=(
+                    tuple(
+                        Path(root)
+                        for root in (
+                            [specialist_kwargs["weights_root"]]
+                            + list(
+                                specialist_kwargs["local_runtime"].restoration_roots()
+                                if specialist_kwargs.get("local_runtime") is not None
+                                else ()
+                            )
+                        )
+                    )
+                    if specialist_kwargs.get("weights_root") is not None
+                    or specialist_kwargs.get("local_runtime") is not None
+                    else None
+                ),
             )
         )
     orchestrator = MultiSpecialistOrchestrator(
         config=specialist_config,
         face_identity_refiner=identity_locker,
+        local_runtime=specialist_kwargs.get("local_runtime"),
     )
     try:
         if small_frames is not None:
@@ -3019,7 +3054,13 @@ class ProductionV2Executor:
                 if "tail_reflect_pad_frames" in config_parameters:
                     active_config_options["tail_reflect_pad_frames"] = tail_reflect_pad_frames
                 active_config = replace(config, **active_config_options)
-                specialist_kwargs = _restoration_execution_kwargs(settings, performance_mode)
+                specialist_kwargs = _restoration_execution_kwargs(
+                    settings,
+                    performance_mode,
+                    model_id=model_id,
+                    weights_root=status.weights_root,
+                    local_runtime=self._runtime,
+                )
                 restore_kwargs: dict[str, Any] = {
                     "manifest": core_manifest,
                     "source_path": ctx.source,

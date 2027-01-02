@@ -534,17 +534,56 @@ def decode_yunet_outputs(
     return result
 
 
-def _model_root_candidates(model_dir: str | Path | None) -> list[Path]:
+def _model_root_candidates(
+    model_dir: str | Path | None,
+    weights_roots: Sequence[str | Path] | None = None,
+) -> list[Path]:
     result: list[Path] = []
     if model_dir is not None:
         result.append(Path(model_dir).expanduser())
+    for value in weights_roots or ():
+        root = Path(value).expanduser()
+        result.extend((root / "restoration" / "specialists", root / "specialists", root))
+    for value in os.environ.get("NIRMAL_WEIGHTS_ROOTS", "").split(os.pathsep):
+        if value.strip():
+            root = Path(value.strip()).expanduser()
+            result.extend((root / "restoration" / "specialists", root / "specialists", root))
+    for name in ("KUKKIRI_WEIGHTS_ROOT", "NIRMAL_RESTORATION_MODEL_ROOT"):
+        configured = os.environ.get(name, "").strip()
+        if configured:
+            root = Path(configured).expanduser()
+            result.extend((root / "restoration" / "specialists", root / "specialists", root))
     configured = os.environ.get("NIRMAL_RESTORATION_MODEL_DIR")
     if configured:
         result.append(Path(configured).expanduser())
     models_root = os.environ.get("NIRMAL_MODELS_ROOT")
     if models_root:
         root = Path(models_root).expanduser()
-        result.extend((root / "restoration" / "specialists", root))
+        result.extend((root / "restoration" / "specialists", root / "specialists", root))
+    try:
+        from nirmal.model_paths import default_models_root
+
+        root = default_models_root()
+        result.extend((root / "restoration" / "specialists", root / "specialists", root))
+    except (ImportError, OSError, TypeError, ValueError):
+        pass
+    try:
+        from nirmal.api.model_hub import MANIFEST_NAME, LocalModelManifest
+
+        data_dir = os.environ.get("NIRMAL_DATA_DIR", "").strip()
+        app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        manifest_value = os.environ.get("NIRMAL_MODEL_HUB_MANIFEST", "").strip()
+        manifest_path = (
+            Path(manifest_value)
+            if manifest_value
+            else (Path(data_dir) / MANIFEST_NAME if data_dir else (Path(app_data) / "Nirmal" / "core" / MANIFEST_NAME if app_data else None))
+        )
+        if manifest_path is not None and manifest_path.is_dir():
+            manifest_path = manifest_path / MANIFEST_NAME
+        for root in LocalModelManifest(manifest_path).adopted_roots():
+            result.extend((root / "restoration" / "specialists", root / "specialists", root))
+    except (ImportError, OSError, TypeError, ValueError):
+        pass
     checkout_root = Path(__file__).resolve().parents[3]
     result.extend(
         (
@@ -1523,6 +1562,7 @@ class FaceIdentityConfig:
     restoration_device: str = "cuda"
     reference_frame_index: int | None = None
     face_fidelity: float = 0.7
+    weights_roots: Sequence[str | Path] | None = None
 
     def __post_init__(self) -> None:
         if self.swapper_backend not in ("off", "hyperswap_1a_256", "ghost_2_256", "inswapper_128_fp16"):
@@ -1543,6 +1583,8 @@ class FaceIdentityConfig:
             raise ValueError("reference_frame_index must be a non-negative integer or None.")
         if not math.isfinite(self.face_fidelity) or not 0.0 <= self.face_fidelity <= 1.0:
             raise ValueError("face_fidelity must be finite and in [0, 1].")
+        if self.weights_roots is not None:
+            object.__setattr__(self, "weights_roots", tuple(Path(root).expanduser() for root in self.weights_roots))
 
 
 @dataclass
@@ -1793,7 +1835,7 @@ class FaceIdentityLocker:
         from nirmal.engines.face_restorer import FaceRestoreConfig, FaceRestorerClient
 
         checkpoint_dir: Path | None = None
-        for root in _model_root_candidates(self.config.model_dir):
+        for root in _model_root_candidates(self.config.model_dir, self.config.weights_roots):
             if any((root / name).is_file() for name in ("codeformer.pth", "GFPGANv1.4.pth")):
                 checkpoint_dir = root
                 break
@@ -1802,6 +1844,7 @@ class FaceIdentityLocker:
                 backend=self.config.restoration_backend,
                 device=self.config.restoration_device,
                 fidelity_weight=self.config.face_fidelity,
+                weights_roots=self.config.weights_roots,
             ),
             checkpoint_dir=checkpoint_dir,
         )

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import gc
 import inspect
+import json
+import logging
 import math
 import os
 from dataclasses import dataclass
@@ -20,6 +22,7 @@ import numpy as np
 
 
 BackendName = Literal["auto", "codeformer", "gfpgan"]
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,7 @@ class FaceRestoreConfig:
     device: str = "cuda"
     batch_size: int = 4
     use_fp16: bool = True
+    weights_roots: Sequence[Path] | None = None
 
     def __post_init__(self) -> None:
         if self.backend not in ("auto", "codeformer", "gfpgan"):
@@ -55,6 +59,12 @@ class FaceRestoreConfig:
             raise ValueError("batch_size must be a positive integer.")
         if not isinstance(self.use_fp16, bool):
             raise ValueError("use_fp16 must be a boolean.")
+        if self.weights_roots is not None:
+            object.__setattr__(
+                self,
+                "weights_roots",
+                tuple(Path(root).expanduser() for root in self.weights_roots),
+            )
 
 
 class FaceRestorerUnavailableError(RuntimeError):
@@ -112,15 +122,52 @@ class FaceRestorerClient:
         self.close()
 
     @classmethod
-    def _candidate_checkpoint_dirs(cls) -> list[Path]:
+    def _candidate_checkpoint_dirs(
+        cls, weights_roots: Sequence[Path] | None = None
+    ) -> list[Path]:
         candidates: list[Path] = []
+        for root in weights_roots or ():
+            candidates.extend((Path(root).expanduser() / "restoration" / "specialists", Path(root).expanduser() / "specialists", Path(root).expanduser()))
+        for value in os.environ.get("NIRMAL_WEIGHTS_ROOTS", "").split(os.pathsep):
+            if value.strip():
+                root = Path(value.strip()).expanduser()
+                candidates.extend((root / "restoration" / "specialists", root / "specialists", root))
+        for name in ("KUKKIRI_WEIGHTS_ROOT", "NIRMAL_RESTORATION_MODEL_ROOT"):
+            configured = os.environ.get(name, "").strip()
+            if configured:
+                root = Path(configured).expanduser()
+                candidates.extend((root / "restoration" / "specialists", root / "specialists", root))
         configured = os.environ.get("NIRMAL_RESTORATION_MODEL_DIR")
         if configured:
             candidates.append(Path(configured).expanduser())
 
         models_root = os.environ.get("NIRMAL_MODELS_ROOT")
         if models_root:
-            candidates.append(Path(models_root).expanduser() / "restoration" / "specialists")
+            root = Path(models_root).expanduser()
+            candidates.extend((root / "restoration" / "specialists", root / "specialists", root))
+        try:
+            from nirmal.model_paths import default_models_root
+
+            root = default_models_root()
+            candidates.extend((root / "restoration" / "specialists", root / "specialists", root))
+        except (ImportError, OSError, TypeError, ValueError):
+            pass
+        try:
+            from nirmal.api.model_hub import MANIFEST_NAME, LocalModelManifest
+
+            data_dir = os.environ.get("NIRMAL_DATA_DIR", "").strip()
+            app_data = os.environ.get("LOCALAPPDATA", "").strip()
+            manifest_value = os.environ.get("NIRMAL_MODEL_HUB_MANIFEST", "").strip()
+            manifest_path = (
+                Path(manifest_value)
+                if manifest_value
+                else (Path(data_dir) / MANIFEST_NAME if data_dir else (Path(app_data) / "Nirmal" / "core" / MANIFEST_NAME if app_data else None))
+            )
+            adopted_roots = LocalModelManifest(manifest_path).adopted_roots()
+            for root in adopted_roots:
+                candidates.extend((root / "restoration" / "specialists", root / "specialists", root))
+        except (ImportError, OSError, TypeError, ValueError):
+            pass
 
         checkout_root = Path(__file__).resolve().parents[3]
         candidates.extend(
@@ -142,7 +189,7 @@ class FaceRestorerClient:
 
     def _checkpoint_dirs(self) -> list[Path]:
         if self._checkpoint_dir is None:
-            return self._candidate_checkpoint_dirs()
+            return self._candidate_checkpoint_dirs(self.config.weights_roots)
         if self._checkpoint_dir.suffix.lower() in {".pth", ".onnx"}:
             return [self._checkpoint_dir.parent]
         return [self._checkpoint_dir]
@@ -197,6 +244,12 @@ class FaceRestorerClient:
                 )
                 self._backend = backend
                 self._checkpoint = checkpoint
+                if failures:
+                    logger.warning(
+                        "Face restoration selected %s after earlier local model failures: %s",
+                        backend,
+                        "; ".join(failures),
+                    )
                 return
             except Exception as exc:
                 failures.append(f"{backend}: {type(exc).__name__}: {exc}")
@@ -245,6 +298,10 @@ class FaceRestorerClient:
                     self._onnx_path = onnx_path
                     self._backend = "gpen_onnx"
                     self._checkpoint = onnx_path
+                    logger.warning(
+                        "Face restoration selected GPEN ONNX after local checkpoint failures: %s",
+                        "; ".join(failures) if failures else "no CodeFormer/GFPGAN checkpoint was found",
+                    )
                     return
                 except Exception as exc:
                     failures.append(f"gpen_onnx: {type(exc).__name__}: {exc}")
@@ -260,6 +317,11 @@ class FaceRestorerClient:
         self._onnx_input_name = None
         self._onnx_output_name = None
         self._onnx_path = None
+        logger.warning(
+            "Face restoration fell back to %s after local checkpoint loading failed: %s",
+            self._backend,
+            "; ".join(failures) if failures else "no local CodeFormer/GFPGAN/GPEN checkpoint was found",
+        )
         return
 
     @staticmethod
@@ -841,10 +903,14 @@ class FaceRestorerClient:
                 model_input.contiguous().detach().cpu().numpy().astype(np_dtype, copy=False)
             )
             output = session.run([self._onnx_output_name], {self._onnx_input_name: onnx_feed})[0]
-            result = torch.from_numpy(np.asarray(output, dtype=np.float32)).to(device=tensor.device)
+            output_array = np.asarray(output, dtype=np.float32)
+            if not np.isfinite(output_array).all():
+                raise ValueError("GPEN ONNX returned NaN or Inf values.")
+            signed_output = float(output_array.min()) < -0.05
+            result = torch.from_numpy(output_array).to(device=tensor.device)
             if result.ndim != 4 or result.shape[1] != 3:
                 raise ValueError(f"GPEN ONNX output has unsupported shape {tuple(result.shape)}")
-            if float(result.min()) < -0.05:
+            if signed_output:
                 result = (result.clamp(-1.0, 1.0) + 1.0) * 0.5
             else:
                 result = result.clamp(0.0, 1.0)
@@ -885,17 +951,13 @@ class FaceRestorerClient:
             return res
 
         output = _invoke(model_input, run_fp16)
-        if run_fp16 and not bool(torch.isfinite(output).all()):
-            output = output.detach().to(dtype=torch.float32).clone()
-            finite_per_item = torch.isfinite(output).reshape(batch_size, -1).all(dim=1)
-            for idx in range(batch_size):
-                if not bool(finite_per_item[idx]):
-                    retry = _invoke(model_input[idx : idx + 1], False)
-                    if not bool(torch.isfinite(retry).all()):
-                        raise ValueError("The face model returned NaN or Inf values.")
-                    output[idx : idx + 1] = retry.detach().to(dtype=torch.float32)
-        elif not bool(torch.isfinite(output).all()):
-            raise ValueError("The face model returned NaN or Inf values.")
+        if not bool(torch.isfinite(output).all()):
+            if run_fp16:
+                # Retry the batch in float32 as a unit. Per-item bool()/item()
+                # checks synchronize the CUDA stream once for every face crop.
+                output = _invoke(model_input, False)
+            if not bool(torch.isfinite(output).all()):
+                raise ValueError("The face model returned NaN or Inf values.")
 
         out_f32 = output.detach().to(dtype=torch.float32)
         if uses_signed_range:

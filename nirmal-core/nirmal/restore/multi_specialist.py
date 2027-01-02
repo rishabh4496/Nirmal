@@ -183,6 +183,7 @@ def specialist_output_mask(
 @dataclass(frozen=True, slots=True)
 class MultiSpecialistConfig:
     body_mosaic_model: Literal["kiyo-v4", "kiyo-ltx-v1.2"] = "kiyo-v4"
+    weights_root: Path | None = None
     face_backend: Literal["auto", "codeformer", "gfpgan", "off"] = "auto"
     blur_backend: Literal[
         "auto", "restormer_defocus", "restormer_motion", "off"
@@ -243,6 +244,8 @@ class MultiSpecialistConfig:
             raise ValueError("resident_model_limit must be a positive integer or None")
         if self.body_mosaic_model not in {"kiyo-v4", "kiyo-ltx-v1.2"}:
             raise ValueError("unsupported body_mosaic_model")
+        if self.weights_root is not None:
+            object.__setattr__(self, "weights_root", Path(self.weights_root).expanduser())
         if self.face_backend not in {"auto", "codeformer", "gfpgan", "off"}:
             raise ValueError("unsupported face_backend")
         if self.blur_backend not in {
@@ -406,6 +409,7 @@ class MultiSpecialistOrchestrator:
         blur_restorer: Any = None,
         face_identity_refiner: Any = None,
         ltx_restorer: Any = None,
+        local_runtime: Any = None,
         memory_cleanup_hook: Callable[[], Any] | None = None,
     ) -> None:
         self.config = config
@@ -420,6 +424,7 @@ class MultiSpecialistOrchestrator:
         self.blur_restorer = blur_restorer
         self.face_identity_refiner = face_identity_refiner
         self.ltx_restorer = ltx_restorer
+        self.local_runtime = local_runtime
         self._memory_cleanup_hook = memory_cleanup_hook or _release_gpu_memory
         self.vram_tier, detected_limit = self._detect_vram_budget()
         if config.resident_model_limit is not None:
@@ -1244,9 +1249,12 @@ class MultiSpecialistOrchestrator:
     def _resolve_body_restorer(self) -> Any:
         if self.body_restorer is not None:
             return self.body_restorer
-        return _load_default_body_restorer(
+        return _call_loader_with_context(
+            _load_default_body_restorer,
             self.config,
-            force_kiyo=self.config.performance_mode in {"turbo_trt", "balanced"},
+            runtime=self.local_runtime,
+            weights_root=self.config.weights_root,
+            force_kiyo=self.config.body_mosaic_model == "kiyo-v4",
         )
 
     def _resolve_ltx_restorer(self) -> Any:
@@ -1254,7 +1262,13 @@ class MultiSpecialistOrchestrator:
             return self.ltx_restorer
         if self.body_restorer is not None:
             return self.body_restorer
-        return _load_default_body_restorer(self.config, force_ltx=True)
+        return _call_loader_with_context(
+            _load_default_body_restorer,
+            self.config,
+            runtime=self.local_runtime,
+            weights_root=self.config.weights_root,
+            force_ltx=True,
+        )
 
     def _ltx_session(self, restorer: Any) -> Any:
         persistent_session = getattr(restorer, "persistent_session", None)
@@ -1267,7 +1281,9 @@ class MultiSpecialistOrchestrator:
             return self.face_restorer
         if self.config.face_backend == "off":
             return None
-        restorer = _load_default_face_restorer(self.config)
+        restorer = _load_default_face_restorer(
+            self.config, runtime=self.local_runtime, weights_root=self.config.weights_root
+        )
         self._default_face_uses_ltx = bool(
             getattr(restorer, "_nirmal_face_ltx_route", False)
         )
@@ -1281,14 +1297,18 @@ class MultiSpecialistOrchestrator:
             or self.face_restorer is not None
         ):
             return None
-        return _load_default_turbo_face_detail_restorer(self.config)
+        return _load_default_turbo_face_detail_restorer(
+            self.config, runtime=self.local_runtime, weights_root=self.config.weights_root
+        )
 
     def _resolve_blur_restorer(self) -> Any:
         if self.blur_restorer is not None:
             return self.blur_restorer
         if self.config.blur_backend == "off":
             return None
-        return _load_default_blur_restorer(self.config)
+        return _load_default_blur_restorer(
+            self.config, runtime=self.local_runtime, weights_root=self.config.weights_root
+        )
 
     def _run_specialist_stage(
         self,
@@ -1464,31 +1484,52 @@ class MultiSpecialistOrchestrator:
                     # Deep temporal restorers receive native 1:1 mosaic samples. The
                     # ROI is bounded by its context crop; it is never pre-smoothed or
                     # downscaled before Kiyo/LTX sees the block grid.
-                    scale_h, scale_w = crop_h, crop_w
+                    scale_h, scale_w = _clamped_aligned_dims(
+                        crop_h, crop_w, max_dim=self.config.ltx_max_crop_dim
+                    )
 
                     overlap_indices = [fi for fi in win_indices if fi in prev_restored_full]
                     src_crops = [
-                        np.ascontiguousarray(input_frames[fi][cy0:cy1, cx0:cx1])
+                        np.ascontiguousarray(
+                            _resize_lanczos(
+                                input_frames[fi][cy0:cy1, cx0:cx1], scale_h, scale_w
+                            )
+                        )
                         for fi in win_indices
                     ]
                     crop_stack = np.ascontiguousarray(np.stack(src_crops))
-                    roi_masks = np.ascontiguousarray(np.stack([
-                        _soft_union_mask_for_frame(
-                            np=np,
-                            width=width,
-                            height=height,
-                            frame_regions=regions[fi],
-                            feather_px=feather_px,
-                            expand_px=12,
-                        )[cy0:cy1, cx0:cx1]
-                        for fi in win_indices
-                    ]), dtype=np.float32)
+                    roi_masks = np.ascontiguousarray(
+                        np.stack(
+                            [
+                                _resize_float_mask(
+                                    _soft_union_mask_for_frame(
+                                        np=np,
+                                        width=width,
+                                        height=height,
+                                        frame_regions=regions[fi],
+                                        feather_px=feather_px,
+                                        expand_px=12,
+                                    )[cy0:cy1, cx0:cx1],
+                                    scale_h,
+                                    scale_w,
+                                )
+                                for fi in win_indices
+                            ]
+                        ),
+                        dtype=np.float32,
+                    )
                     call_strength = self.config.ltx_strength
 
                     lead_stack = None
                     if win_idx > 0 and overlap_indices:
                         lead_crops = [
-                            np.ascontiguousarray(prev_restored_full[fi][cy0:cy1, cx0:cx1])
+                            np.ascontiguousarray(
+                                _resize_lanczos(
+                                    prev_restored_full[fi][cy0:cy1, cx0:cx1],
+                                    scale_h,
+                                    scale_w,
+                                )
+                            )
                             for fi in overlap_indices
                         ]
                         lead_stack = np.ascontiguousarray(np.stack(lead_crops))
@@ -1508,10 +1549,12 @@ class MultiSpecialistOrchestrator:
                     raw_restored_full: dict[int, Any] = {}
                     for local_i, fi in enumerate(win_indices):
                         patch = np.asarray(restored_list[local_i])
-                        if patch.shape != (crop_h, crop_w, 3) or patch.dtype != np.uint8:
+                        if patch.shape != (scale_h, scale_w, 3) or patch.dtype != np.uint8:
                             raise ValueError(
-                                "deep temporal restorer must preserve native RGB crop geometry"
+                                "deep temporal restorer must preserve the clamped RGB crop geometry"
                             )
+                        if (scale_h, scale_w) != (crop_h, crop_w):
+                            patch = _resize_lanczos(patch, crop_h, crop_w)
                         full_restored = np.asarray(input_frames[fi]).copy()
                         full_restored[cy0:cy1, cx0:cx1] = patch
                         raw_restored_full[fi] = full_restored
@@ -2840,6 +2883,33 @@ def _resize_lanczos(image: Any, height: int, width: int) -> Any:
         return _resize_nearest(arr, height, width)
 
 
+def _resize_float_mask(mask: Any, height: int, width: int) -> Any:
+    """Resize a feather mask with the same geometry as its associated LTX crop."""
+    np = _require_numpy()
+    source = np.asarray(mask, dtype=np.float32)
+    if source.shape == (height, width):
+        return np.ascontiguousarray(source)
+    try:
+        from PIL import Image
+
+        resized = Image.fromarray(source, mode="F").resize(
+            (width, height), Image.Resampling.BILINEAR
+        )
+        return np.ascontiguousarray(np.asarray(resized, dtype=np.float32).clip(0.0, 1.0))
+    except Exception:
+        y = np.clip(
+            np.floor((np.arange(height, dtype=np.float32) + 0.5) * source.shape[0] / height).astype(np.intp),
+            0,
+            source.shape[0] - 1,
+        )
+        x = np.clip(
+            np.floor((np.arange(width, dtype=np.float32) + 0.5) * source.shape[1] / width).astype(np.intp),
+            0,
+            source.shape[1] - 1,
+        )
+        return np.ascontiguousarray(source[y[:, None], x[None, :]])
+
+
 def _soft_union_mask_for_frame(
     *,
     np: Any,
@@ -2944,21 +3014,31 @@ def _effective_union_mask_for_frame(
 
 
 def _load_default_body_restorer(
-    config: MultiSpecialistConfig, *, force_ltx: bool = False, force_kiyo: bool = False
+    config: MultiSpecialistConfig,
+    *,
+    runtime: Any = None,
+    weights_root: str | Path | None = None,
+    force_ltx: bool = False,
+    force_kiyo: bool = False,
 ) -> Any:
-    if force_kiyo or (
-        not force_ltx
-        and config.performance_mode != "cinema"
-        and config.body_mosaic_model == "kiyo-v4"
-    ):
+    model_hub = importlib.import_module("nirmal.api.model_hub")
+    rt = runtime or model_hub.LocalRuntime()
+    configured_root = weights_root or config.weights_root
+    roots = list(getattr(rt, "restoration_roots", lambda: [])())
+    selected_root = Path(configured_root).expanduser() if configured_root is not None else (roots[0] if roots else None)
+    resolved_roots: list[Path] = []
+    for root in ([selected_root] if selected_root is not None else []) + roots:
+        resolved = Path(root).expanduser()
+        if resolved not in resolved_roots:
+            resolved_roots.append(resolved)
+
+    if force_kiyo or (not force_ltx and config.body_mosaic_model == "kiyo-v4"):
         module = importlib.import_module("nirmal.engines.kiyo_v4_engine")
         factory = getattr(module, "KiyoV4WorkerClient")
-        model_hub = importlib.import_module("nirmal.api.model_hub")
-        weights_roots = model_hub.LocalRuntime().restoration_roots()
         client = _construct_with_supported_kwargs(
             factory,
             {
-                "weights_root": weights_roots,
+                "weights_root": [selected_root] if selected_root is not None else resolved_roots,
                 "device": config.device,
                 "keep_loaded": True,
             },
@@ -2968,17 +3048,18 @@ def _load_default_body_restorer(
             _KIYO_MAX_TEMPORAL_BATCH_FRAMES,
         )
         return client
-    model_hub = importlib.import_module("nirmal.api.model_hub")
-    rt = model_hub.LocalRuntime()
     py = rt.ltx_python()
-    roots = rt.restoration_roots()
-    if py and roots:
-        return rt.ltx_client(roots[0], py)
+    if py and selected_root is not None:
+        return rt.ltx_client(selected_root, py)
     ltx_module = importlib.import_module("nirmal.engines.ltx_worker")
     env_py = os.environ.get("NIRMAL_LTX_WORKER_PYTHON")
-    env_weights = os.environ.get("NIRMAL_WEIGHTS_ROOT")
-    py_candidate = Path(env_py) if env_py else Path(r"F:\kukkiri\python.exe")
-    weights_candidate = Path(env_weights) if env_weights else Path(r"F:\kukkiri\models")
+    env_weights = os.environ.get("NIRMAL_WEIGHTS_ROOTS", "")
+    py_candidate = Path(py) if py else (Path(env_py) if env_py else Path(r"F:\kukkiri\python.exe"))
+    env_roots = [Path(value.strip()).expanduser() for value in env_weights.split(os.pathsep) if value.strip()]
+    weights_candidate = selected_root or next(
+        (root for root in env_roots if root.is_dir()),
+        Path(r"F:\kukkiri\models"),
+    )
     if py_candidate.is_file() and weights_candidate.is_dir():
         cfg = ltx_module.LtxWorkerConfig(
             enabled=True,
@@ -2994,14 +3075,46 @@ def _load_default_body_restorer(
     return _construct_with_supported_kwargs(factory, {"device": config.device})
 
 
-def _load_default_face_restorer(config: MultiSpecialistConfig) -> Any:
+def _call_loader_with_context(
+    loader: Callable[..., Any], config: MultiSpecialistConfig, **kwargs: Any
+) -> Any:
+    """Keep small legacy/custom loader adapters compatible with added context."""
+    try:
+        signature = inspect.signature(loader)
+    except (TypeError, ValueError):
+        return loader(config, **kwargs)
+    if any(item.kind is inspect.Parameter.VAR_KEYWORD for item in signature.parameters.values()):
+        supported = kwargs
+    else:
+        supported = {name: value for name, value in kwargs.items() if name in signature.parameters}
+    return loader(config, **supported)
+
+
+def _load_default_face_restorer(
+    config: MultiSpecialistConfig,
+    *,
+    runtime: Any = None,
+    weights_root: str | Path | None = None,
+) -> Any:
     if config.face_backend == "off":
         return None
+    roots = _resolved_restoration_roots(runtime, weights_root or config.weights_root)
     if config.performance_mode == "turbo_trt":
-        adaptive_ltx = _load_default_turbo_ltx_face_restorer(config)
+        adaptive_ltx = _call_loader_with_context(
+            _load_default_turbo_ltx_face_restorer,
+            config,
+            runtime=runtime,
+            weights_root=weights_root or config.weights_root,
+        )
         if adaptive_ltx is not None:
             return adaptive_ltx
-        client = _load_default_body_restorer(config, force_kiyo=True)
+        client = _call_loader_with_context(
+            _load_default_body_restorer,
+            config,
+            runtime=runtime,
+            weights_root=weights_root or config.weights_root,
+            force_kiyo=True,
+        )
         client.batch_frames = min(
             config.face_temporal_batch_frames,
             _KIYO_MAX_TEMPORAL_BATCH_FRAMES,
@@ -3012,17 +3125,35 @@ def _load_default_face_restorer(config: MultiSpecialistConfig) -> Any:
         backend=config.face_backend,
         device=config.device,
         fidelity_weight=float(config.face_fidelity),
+        weights_roots=roots,
     )
     return module.FaceRestorerClient(cfg)
 
 
-def _load_default_turbo_ltx_face_restorer(config: MultiSpecialistConfig) -> Any:
-    ltx = _load_default_body_restorer(config, force_ltx=True)
+def _load_default_turbo_ltx_face_restorer(
+    config: MultiSpecialistConfig,
+    *,
+    runtime: Any = None,
+    weights_root: str | Path | None = None,
+) -> Any:
+    ltx = _call_loader_with_context(
+        _load_default_body_restorer,
+        config,
+        runtime=runtime,
+        weights_root=weights_root,
+        force_ltx=True,
+    )
     availability = ltx.check_availability(probe_runtime=True)
     if not availability.available:
         _release_component(ltx)
         return None
-    kiyo = _load_default_body_restorer(config, force_kiyo=True)
+    kiyo = _call_loader_with_context(
+        _load_default_body_restorer,
+        config,
+        runtime=runtime,
+        weights_root=weights_root,
+        force_kiyo=True,
+    )
     return _TurboAdaptiveFaceRestorer(
         ltx,
         kiyo,
@@ -3312,8 +3443,14 @@ class _TurboFaceDetailRestorer:
         _release_component(self.restorer)
 
 
-def _load_default_turbo_face_detail_restorer(config: MultiSpecialistConfig) -> Any:
+def _load_default_turbo_face_detail_restorer(
+    config: MultiSpecialistConfig,
+    *,
+    runtime: Any = None,
+    weights_root: str | Path | None = None,
+) -> Any:
     module = importlib.import_module("nirmal.engines.face_restorer")
+    roots = _resolved_restoration_roots(runtime, weights_root or config.weights_root)
     face_config = module.FaceRestoreConfig(
         backend=config.face_backend,
         fidelity_weight=0.95,
@@ -3322,6 +3459,7 @@ def _load_default_turbo_face_detail_restorer(config: MultiSpecialistConfig) -> A
         device=config.device,
         batch_size=4,
         use_fp16=True,
+        weights_roots=roots,
     )
     client = module.FaceRestorerClient(face_config)
     return _TurboFaceDetailRestorer(
@@ -3343,12 +3481,35 @@ def _load_censor_inpainter(config: MultiSpecialistConfig) -> Any:
     return inpainter if inpainter.available else None
 
 
-def _load_default_blur_restorer(config: MultiSpecialistConfig) -> Any:
+def _resolved_restoration_roots(runtime: Any, weights_root: str | Path | None) -> tuple[Path, ...]:
+    model_hub = importlib.import_module("nirmal.api.model_hub")
+    rt = runtime or model_hub.LocalRuntime()
+    roots = ([Path(weights_root).expanduser()] if weights_root is not None else []) + list(
+        getattr(rt, "restoration_roots", lambda: [])()
+    )
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        candidate = Path(root).expanduser()
+        key = os.path.normcase(str(candidate.resolve(strict=False)))
+        if key not in seen:
+            seen.add(key)
+            unique.append(candidate)
+    return tuple(unique)
+
+
+def _load_default_blur_restorer(
+    config: MultiSpecialistConfig,
+    *,
+    runtime: Any = None,
+    weights_root: str | Path | None = None,
+) -> Any:
     module = importlib.import_module("nirmal.engines.blur_restorer")
     cfg = module.BlurRestoreConfig(
         backend=config.blur_backend,
         device=config.device,
         passes=1 if config.performance_mode == "turbo_trt" else 2,
+        weights_roots=_resolved_restoration_roots(runtime, weights_root or config.weights_root),
     )
     return module.BlurRestorerClient(cfg)
 

@@ -25,6 +25,8 @@ from nirmal.core.models_v2 import ConvertSettings
 from nirmal.muxer.subtitles import subtitle_codecs_fit_container
 
 logger = logging.getLogger(__name__)
+_ENCODER_PROBE_CACHE: dict[tuple[str, object, object], set[str]] = {}
+_ENCODER_PROBE_LOCK = threading.Lock()
 
 
 class ConvertExecutionError(RuntimeError):
@@ -228,8 +230,20 @@ def _is_nvenc_unsupported_error(error: ConvertExecutionError) -> bool:
 
 
 def _available_encoders() -> set[str]:
-    result = _run_command([_tool("ffmpeg"), "-hide_banner", "-encoders"])
-    return {parts[1] for line in result.stdout.splitlines() if len(parts := line.split()) > 1 and len(parts[0]) == 6}
+    ffmpeg = _tool("ffmpeg")
+    key = (ffmpeg, _run_command, _tool)
+    with _ENCODER_PROBE_LOCK:
+        cached = _ENCODER_PROBE_CACHE.get(key)
+        if cached is not None:
+            return set(cached)
+        result = _run_command([ffmpeg, "-hide_banner", "-encoders"])
+        found = {
+            parts[1]
+            for line in result.stdout.splitlines()
+            if len(parts := line.split()) > 1 and len(parts[0]) == 6
+        }
+        _ENCODER_PROBE_CACHE[key] = found
+        return set(found)
 
 
 def _available_filters() -> set[str]:
@@ -337,6 +351,17 @@ def resolve_convert_plan(
     target_size_percent = settings.target_size_percent
     preferred_encoder: str | None = None
 
+    if preset in {"cinema_projector", "max_compress_5x"}:
+        codec = "av1"
+    elif preset == "universal_tv_mobile":
+        codec = "hevc"
+    cpu_encoders = {
+        "av1": ("libsvtav1",),
+        "hevc": ("libx265",),
+        "h264": ("libx264", "libopenh264", "h264_mf"),
+    }[codec]
+    nvenc_encoder = {"av1": "av1_nvenc", "hevc": "hevc_nvenc", "h264": "h264_nvenc"}[codec]
+
     if preset == "cinema_projector":
         codec, bit_depth, rate_mode, target_vmaf = "av1", 10, "target_vmaf", settings.target_vmaf
         preferred_encoder = "libsvtav1"
@@ -350,8 +375,8 @@ def resolve_convert_plan(
     elif preset == "rtx_turbo_gpu":
         bit_depth = 8 if codec == "h264" else 10
         profile = "main10" if codec == "hevc" else None
-        nvenc_name = {"av1": "av1_nvenc", "hevc": "hevc_nvenc", "h264": "h264_nvenc"}[codec]
-        cpu_name = {"av1": "libsvtav1", "hevc": "libx265", "h264": "libx264"}[codec]
+        nvenc_name = nvenc_encoder
+        cpu_name = cpu_encoders[0]
         if settings.encoder_preference == "cpu":
             preferred_encoder = cpu_name
         elif nvenc_name in available_encoders:
@@ -361,8 +386,8 @@ def resolve_convert_plan(
         else:
             preferred_encoder = cpu_name
     else:
-        nvenc_name = {"av1": "av1_nvenc", "hevc": "hevc_nvenc", "h264": "h264_nvenc"}[codec]
-        cpu_name = {"av1": "libsvtav1", "hevc": "libx265", "h264": "libx264"}[codec]
+        nvenc_name = nvenc_encoder
+        cpu_name = cpu_encoders[0]
         if settings.encoder_preference == "cpu":
             preferred_encoder = cpu_name
         elif settings.encoder_preference == "nvenc":
@@ -374,15 +399,19 @@ def resolve_convert_plan(
         profile = "main10" if codec == "hevc" and bit_depth == 10 else None
 
     if preferred_encoder not in available_encoders:
-        if preset in {"rtx_turbo_gpu", "custom"} and settings.encoder_preference != "nvenc":
-            fallback = {"av1": "libsvtav1", "hevc": "libx265", "h264": "libx264"}[codec]
-            if fallback in available_encoders:
-                preferred_encoder = fallback
-            else:
-                raise ValueError(f"No local encoder is available for {codec}.")
+        available_cpu = next((name for name in cpu_encoders if name in available_encoders), None)
+        if settings.encoder_preference == "cpu":
+            if available_cpu is None:
+                raise ValueError(f"No local software encoder is available for {codec}.")
+            preferred_encoder = available_cpu
+        elif settings.encoder_preference == "nvenc":
+            raise ValueError(f"The requested NVENC encoder {nvenc_encoder} is unavailable.")
+        elif available_cpu is not None:
+            preferred_encoder = available_cpu
+        elif nvenc_encoder in available_encoders:
+            preferred_encoder = nvenc_encoder
         else:
-            requested = "NVENC" if preferred_encoder and preferred_encoder.endswith("_nvenc") else preferred_encoder
-            raise ValueError(f"The requested video encoder {requested} is unavailable.")
+            raise ValueError(f"No local encoder is available for {codec}.")
 
     if codec == "h264":
         bit_depth = 8
@@ -442,6 +471,8 @@ def resolve_convert_plan(
             "-rc-lookahead",
             "32",
         ]
+    elif preferred_encoder in {"libopenh264", "h264_mf"}:
+        video_args = []
     else:
         video_args = ["-preset", "medium"]
     if profile:
@@ -574,6 +605,12 @@ def _probe(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> _Me
 def _quality_args(encoder: str, quality: int) -> list[str]:
     if encoder.endswith("_nvenc"):
         return ["-rc", "vbr", "-b:v", "0", "-cq", str(quality)]
+    if encoder in {"libopenh264", "h264_mf"}:
+        # LGPL OpenH264 and Windows Media Foundation expose bitrate control,
+        # not x264-style CRF. Map the quality slider to a predictable local
+        # bitrate while preserving monotonic search behavior.
+        bitrate = max(250_000, int(4_000_000 * (2.0 ** ((24 - int(quality)) / 6.0))))
+        return ["-b:v", str(bitrate)]
     return ["-crf", str(quality)]
 
 
@@ -1251,6 +1288,31 @@ def _frame_timestamps(source_path: Path) -> list[float]:
     return [float(item["best_effort_timestamp_time"]) for item in frames if item.get("best_effort_timestamp_time") not in {None, "N/A"}]
 
 
+def _preview_quality_estimate(
+    settings: ConvertSettings,
+    plan: ResolvedConvertPlan,
+    source: _MediaProbe,
+) -> int:
+    """Choose a quick preview quality without running the full conversion search."""
+    if settings.crf is not None:
+        return min(max(8, int(settings.crf)), _quality_parameter_max(plan))
+    base = {"h264": 24, "hevc": 26, "av1": 32}[plan.codec]
+    if plan.rate_mode == "target_vmaf":
+        target = float(plan.target_vmaf)
+        quality = round(49.0 - 0.30 * target)
+    elif plan.rate_mode == "target_size":
+        if plan.target_size_mb is not None:
+            target_bytes = max(1, math.ceil(plan.target_size_mb * 1024 * 1024))
+        else:
+            percent = float(plan.target_size_percent or 20.0)
+            target_bytes = max(1, math.ceil(source.size_bytes * percent / 100.0))
+        ratio = max(0.02, min(4.0, target_bytes / max(1, source.size_bytes)))
+        quality = round(base + 6.0 * math.log2(1.0 / ratio))
+    else:
+        quality = base
+    return min(max(8, int(quality)), _quality_parameter_max(plan))
+
+
 def preview_convert_frame(
     source_path: Path,
     frame_index: int,
@@ -1258,7 +1320,7 @@ def preview_convert_frame(
     *,
     workdir: Path,
 ) -> dict[str, Any]:
-    """Encode a local one-second GOP window and return the exact selected frame as PNG."""
+    """Encode a short GOP window and return the exact selected frame as PNG."""
     source_path, workdir = Path(source_path), Path(workdir)
     source = _probe(source_path)
     if not math.isfinite(source.duration) or source.duration <= 0:
@@ -1276,39 +1338,10 @@ def preview_convert_frame(
         sample = None
     else:
         sample = None
-        try:
-            sample = search_optimal_crf(
-                source_path, settings, container=container, workdir=workdir, plan_override=plan
-            )
-        except ConvertExecutionError as first_error:
-            error = first_error
-            if plan.encoder.endswith("_nvenc") and _is_nvenc_unsupported_error(error):
-                simplified = _without_nvenc_uhq_options(plan)
-                if simplified.video_args != plan.video_args:
-                    try:
-                        sample = search_optimal_crf(
-                            source_path, settings, container=container, workdir=workdir, plan_override=simplified
-                        )
-                        plan = simplified
-                        error = None
-                    except ConvertExecutionError as retry_error:
-                        error = retry_error
-                if sample is None and plan.encoder.endswith("_nvenc") and settings.encoder_preference == "auto" and error is not None and _is_nvenc_unsupported_error(error):
-                    cpu_settings = settings.model_copy(update={"encoder_preference": "cpu"})
-                    plan = resolve_convert_plan(
-                        cpu_settings, available_encoders=encoders, available_filters=filters, container=container
-                    )
-                    sample = search_optimal_crf(
-                        source_path, cpu_settings, container=container, workdir=workdir, plan_override=plan
-                    )
-                elif sample is None and plan.encoder.endswith("_nvenc"):
-                    raise error
-            else:
-                raise
-        chosen = sample.chosen_crf
+        chosen = _preview_quality_estimate(settings, plan, source)
     if chosen is None:
         raise ValueError("A preview quality value could not be resolved.")
-    radius = max(1, int(round(len(timestamps) / max(source.duration, 1.0) * 0.5)))
+    radius = max(1, int(round(len(timestamps) / max(source.duration, 1.0) * 0.25)))
     first = max(0, frame_index - radius)
     last = min(len(timestamps) - 1, frame_index + radius)
     with tempfile.TemporaryDirectory(prefix="nirmal-convert-preview-", dir=workdir) as temporary:
@@ -1343,7 +1376,7 @@ def preview_convert_frame(
                 [
                     _tool("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-i", str(reference),
                     "-vf", _pad_subsampled_odd_dimensions(candidate.filter_chain, candidate.pixel_format, source.width, source.height),
-                    "-an", "-fps_mode", "passthrough",
+                    "-an", "-fps_mode", "passthrough", "-g", str(max(1, last - first + 1)),
                     "-c:v", candidate.encoder, "-pix_fmt", candidate.pixel_format,
                     *candidate.video_args, *_quality_args(candidate.encoder, int(chosen)),
                     "-f", "matroska", str(encoded),
