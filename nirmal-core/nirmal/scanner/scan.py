@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 import time
 from typing import Any
@@ -40,13 +41,136 @@ class ScanResult:
     filtered_detection_count: int = 0
 
 
+def _frame_index_from_pts(frame: Any, stream: Any, rate: Fraction) -> int | None:
+    pts = getattr(frame, "pts", None)
+    time_base = getattr(stream, "time_base", None)
+    start_pts = getattr(stream, "start_time", None)
+    if pts is None or time_base is None or start_pts is None:
+        return None
+    position = Fraction(int(pts) - int(start_pts)) * Fraction(time_base) * rate
+    frame_index = round(position)
+    return frame_index if abs(position - frame_index) <= Fraction(1, 8) else None
+
+
+def _iter_selected_pyav_rgb_frames(
+    source: Path,
+    video_stream_index: int,
+    selected_indices: set[int] | frozenset[int],
+    *,
+    expected_frame_count: int | None,
+    seek_gap_frames: int = 120,
+) -> Iterator[tuple[int, object | None]]:
+    """Convert only selected frames and seek over large CFR gaps when indexed."""
+    import av
+
+    try:
+        with av.open(source) as container:
+            stream = next((item for item in container.streams if item.index == video_stream_index), None)
+            if stream is None or stream.type != "video":
+                raise MediaProbeError(f"PyAV could not reopen video stream {video_stream_index}")
+            targets = sorted(index for index in selected_indices if index >= 0)
+            raw_rate = stream.average_rate or stream.guessed_rate
+            raw_base_rate = getattr(stream, "base_rate", None)
+            rate = (
+                Fraction(int(raw_rate.numerator), int(raw_rate.denominator))
+                if raw_rate is not None and raw_rate.numerator > 0 and raw_rate.denominator > 0
+                else None
+            )
+            base_rate = (
+                Fraction(int(raw_base_rate.numerator), int(raw_base_rate.denominator))
+                if raw_base_rate is not None and raw_base_rate.numerator > 0 and raw_base_rate.denominator > 0
+                else rate
+            )
+            can_seek_by_index = (
+                expected_frame_count is not None
+                and rate is not None
+                and base_rate == rate
+                and stream.start_time is not None
+                and stream.time_base is not None
+            )
+            decoder = iter(container.decode(streams=stream.index))
+            next_index = 0
+            for target in targets:
+                if can_seek_by_index and target - next_index >= seek_gap_frames:
+                    offset = int(stream.start_time) + round(
+                        Fraction(target, 1) / rate / Fraction(stream.time_base)
+                    )
+                    found: Any | None = None
+                    seek_decoder: Any | None = None
+                    last_index: int | None = None
+                    seek_safe = True
+                    try:
+                        container.seek(offset, stream=stream, backward=True, any_frame=False)
+                        seek_decoder = iter(container.decode(streams=stream.index))
+                        while True:
+                            candidate = next(seek_decoder)
+                            candidate_index = _frame_index_from_pts(candidate, stream, rate)
+                            if (
+                                candidate_index is None
+                                or (last_index is not None and candidate_index != last_index + 1)
+                                or candidate_index > target
+                            ):
+                                seek_safe = False
+                                break
+                            last_index = candidate_index
+                            if candidate_index == target:
+                                found = candidate
+                                break
+                    except (StopIteration, av.error.FFmpegError, OSError, ValueError):
+                        seek_safe = False
+                    if seek_safe and found is not None and seek_decoder is not None:
+                        for skipped_index in range(next_index, target):
+                            yield skipped_index, None
+                        yield target, found.to_ndarray(format="rgb24")
+                        next_index = target + 1
+                        decoder = seek_decoder
+                        continue
+
+                    # The seek was unindexed or overshot. Re-open from frame zero,
+                    # discard already-accounted frames, and retain exact indices.
+                    container.seek(0, stream=stream, backward=True, any_frame=False)
+                    decoder = iter(container.decode(streams=stream.index))
+                    for _ in range(next_index):
+                        try:
+                            next(decoder)
+                        except StopIteration as exc:
+                            raise MediaProbeError("PyAV ended during safe fine-pass seek fallback") from exc
+
+                while next_index < target:
+                    try:
+                        next(decoder)
+                    except StopIteration as exc:
+                        raise MediaProbeError(f"PyAV ended before fine-pass sample frame {target}") from exc
+                    yield next_index, None
+                    next_index += 1
+                try:
+                    frame = next(decoder)
+                except StopIteration as exc:
+                    raise MediaProbeError(f"PyAV ended before fine-pass sample frame {target}") from exc
+                yield target, frame.to_ndarray(format="rgb24")
+                next_index = target + 1
+
+            if expected_frame_count is not None:
+                for skipped_index in range(next_index, expected_frame_count):
+                    yield skipped_index, None
+            else:
+                for frame_index, _frame in enumerate(decoder, start=next_index):
+                    yield frame_index, None
+    except MediaProbeError:
+        raise
+    except Exception as exc:
+        raise MediaProbeError(f"PyAV selected-frame decode failed ({type(exc).__name__})") from exc
+
+
 def iter_pyav_rgb_frames(
     path: str | Path,
     video_stream_index: int,
     *,
     require_cuda_decode: bool = False,
     cuda_device_index: int | None = None,
-) -> Iterator[tuple[int, object]]:
+    rgb_frame_indices: set[int] | frozenset[int] | None = None,
+    expected_frame_count: int | None = None,
+) -> Iterator[tuple[int, object | None]]:
     """Yield decoded RGB24 frames in presentation order with continuous indices.
 
     Turbo uses PyNvVideoCodec NVDEC surfaces and exposes them as zero-copy CUDA
@@ -101,6 +225,10 @@ def iter_pyav_rgb_frames(
             frame_index = 0
             while batch := decoder.get_batch_frames(1):
                 decoded = batch[0]
+                if rgb_frame_indices is not None and frame_index not in rgb_frame_indices:
+                    yield frame_index, None
+                    frame_index += 1
+                    continue
                 device_views = decoded.cuda()
                 if not device_views:
                     raise MediaProbeError("PyNvVideoCodec returned no CUDA RGB surface")
@@ -135,6 +263,14 @@ def iter_pyav_rgb_frames(
         import av
     except ImportError as exc:
         raise MediaProbeError("PyAV is required for continuous scanner frame decoding") from exc
+    if rgb_frame_indices is not None:
+        yield from _iter_selected_pyav_rgb_frames(
+            source,
+            video_stream_index,
+            rgb_frame_indices,
+            expected_frame_count=expected_frame_count,
+        )
+        return
     try:
         opened = av.open(source)
         with opened as container:
@@ -886,6 +1022,8 @@ def scan_video(
                 probe.video_stream_index,
                 require_cuda_decode=require_cuda_decode,
                 cuda_device_index=cuda_device_index,
+                rgb_frame_indices=fine_set - set(fine_done),
+                expected_frame_count=probe.frame_count,
             ):
                 seen_frames = frame_index + 1
                 last_decoded_frame = frame_index

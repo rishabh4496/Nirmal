@@ -19,6 +19,25 @@ class DecodeRangeError(RestoreContractError):
     code = "decode_range_error"
 
 
+def _frame_index_from_pts(frame: Any, stream: Any, rate: Fraction) -> int | None:
+    pts = getattr(frame, "pts", None)
+    time_base = getattr(stream, "time_base", None)
+    start_pts = getattr(stream, "start_time", None)
+    if pts is None or time_base is None or start_pts is None:
+        return None
+    position = Fraction(int(pts) - int(start_pts)) * Fraction(time_base) * rate
+    frame_index = round(position)
+    return frame_index if abs(position - frame_index) <= Fraction(1, 8) else None
+
+
+def _seek_offset_for_frame(stream: Any, frame_index: int, rate: Fraction) -> int | None:
+    time_base = getattr(stream, "time_base", None)
+    start_pts = getattr(stream, "start_time", None)
+    if time_base is None or start_pts is None:
+        return None
+    return int(start_pts) + round(Fraction(frame_index, 1) / rate / Fraction(time_base))
+
+
 @dataclass(frozen=True, slots=True)
 class VideoStreamInfo:
     """Minimal video stream metadata probed via PyAV."""
@@ -105,6 +124,7 @@ def iter_frame_range(
     expected_width: int | None = None,
     expected_height: int | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    seek_preroll: bool = True,
 ) -> Iterator[tuple[int, Any]]:
     """Yield exact 0-based presentation-order RGB24 uint8 frames in ``[start_frame, end_frame]``.
 
@@ -139,14 +159,74 @@ def iter_frame_range(
                 if stream is None:
                     raise DecodeRangeError(f"Video stream index {video_stream_index} not found in {source}")
 
-            for frame_index, frame in enumerate(container.decode(streams=stream.index)):
+            seek_active = False
+            seek_rate: Fraction | None = None
+            last_seek_index: int | None = None
+            if seek_preroll and start_frame > 0:
+                raw_rate = stream.average_rate or stream.guessed_rate
+                raw_base_rate = getattr(stream, "base_rate", None)
+                if raw_rate is not None and raw_rate.numerator > 0 and raw_rate.denominator > 0:
+                    candidate_rate = Fraction(int(raw_rate.numerator), int(raw_rate.denominator))
+                    base_rate = (
+                        Fraction(int(raw_base_rate.numerator), int(raw_base_rate.denominator))
+                        if raw_base_rate is not None and raw_base_rate.denominator
+                        else candidate_rate
+                    )
+                    offset = _seek_offset_for_frame(stream, start_frame, candidate_rate)
+                    if base_rate == candidate_rate and offset is not None:
+                        try:
+                            container.seek(offset, stream=stream, backward=True, any_frame=False)
+                            seek_active = True
+                            seek_rate = candidate_rate
+                        except (av.error.FFmpegError, OSError, ValueError):
+                            seek_active = False
+                            try:
+                                container.seek(0, stream=stream, backward=True, any_frame=False)
+                            except (av.error.FFmpegError, OSError, ValueError):
+                                pass
+
+            decoded_frames = iter(container.decode(streams=stream.index))
+
+            while True:
+                try:
+                    frame = next(decoded_frames)
+                except StopIteration:
+                    break
                 if cancel_check is not None and cancel_check():
                     raise RestoreCancelledError("frame decode cancelled at safe frame boundary")
-                decoded_count = frame_index + 1
+                if seek_active:
+                    mapped_index = _frame_index_from_pts(frame, stream, seek_rate) if seek_rate is not None else None
+                    first_seek_frame = last_seek_index is None
+                    if (
+                        mapped_index is None
+                        or (last_seek_index is not None and mapped_index != last_seek_index + 1)
+                        or (first_seek_frame and mapped_index > start_frame)
+                    ):
+                        try:
+                            container.seek(0, stream=stream, backward=True, any_frame=False)
+                            decoded_frames = iter(container.decode(streams=stream.index))
+                        except (av.error.FFmpegError, OSError, ValueError) as exc:
+                            raise DecodeRangeError("Could not safely fall back to sequential frame decode") from exc
+                        seek_active = False
+                        seek_rate = None
+                        last_seek_index = None
+                        decoded_count = 0
+                        continue
+                    frame_index = mapped_index
+                    last_seek_index = mapped_index
+                    if first_seek_frame:
+                        decoded_count = frame_index
+                else:
+                    frame_index = decoded_count
                 if frame_index < start_frame:
+                    decoded_count = frame_index + 1
                     continue
                 if frame_index > end_frame:
                     break
+                if frame_index != decoded_count:
+                    raise DecodeRangeError(
+                        f"Decoded frame index mismatch: expected {decoded_count}, got {frame_index}"
+                    )
                 rgb_frame = frame.reformat(format="rgb24")
                 arr = np.ascontiguousarray(rgb_frame.to_ndarray(), dtype=np.uint8)
                 if arr.ndim != 3 or arr.shape[2] != 3:
@@ -162,6 +242,11 @@ def iter_frame_range(
                         f"Decoded frame {frame_index} width {arr.shape[1]} != expected {expected_width}"
                     )
                 yielded_count += 1
+                decoded_count = frame_index + 1
+                if frame_index == start_frame:
+                    seek_active = False
+                    seek_rate = None
+                    last_seek_index = None
                 yield frame_index, arr
     except (DecodeRangeError, RestoreCancelledError, RestoreUnavailableError):
         raise

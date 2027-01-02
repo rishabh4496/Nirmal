@@ -20,6 +20,22 @@ class DetectorGateError(RuntimeError):
     """Raised when model identity, license, runtime, or checkpoint loading is unproven."""
 
 
+def _rgb_u8_numpy(frame_rgb: Any) -> Any:
+    """Materialize RGB uint8 tensors on CPU before NumPy/ONNX preprocessing."""
+    import numpy as np
+
+    if hasattr(frame_rgb, "detach") and hasattr(frame_rgb, "device"):
+        import torch
+
+        if frame_rgb.dtype != torch.uint8:
+            raise ValueError("frame_rgb must be an H x W x 3 uint8 RGB frame")
+        frame_rgb = frame_rgb.detach().to(device="cpu").numpy()
+    frame = np.asarray(frame_rgb)
+    if frame.ndim != 3 or frame.shape[-1] != 3 or frame.dtype != np.uint8:
+        raise ValueError("frame_rgb must be an H x W x 3 uint8 RGB frame")
+    return np.ascontiguousarray(frame)
+
+
 @dataclass(frozen=True, slots=True)
 class DetectorArtifact:
     weights_path: str
@@ -61,9 +77,10 @@ class _OnnxRfdetrRunner:
         import numpy as np
         import torch
 
-        frame = np.asarray(frame_rgb)
-        if frame.ndim != 3 or frame.shape[-1] != 3 or frame.dtype != np.uint8:
-            raise DetectorGateError("RF-DETR ONNX requires an H x W x 3 uint8 RGB frame")
+        try:
+            frame = _rgb_u8_numpy(frame_rgb)
+        except (TypeError, ValueError) as exc:
+            raise DetectorGateError("RF-DETR ONNX requires an H x W x 3 uint8 RGB frame") from exc
         if not math.isfinite(float(threshold)) or not 0.0 <= float(threshold) <= 1.0:
             raise ValueError("threshold must be finite and in [0, 1]")
         height, width = int(frame.shape[0]), int(frame.shape[1])
@@ -672,11 +689,7 @@ def detect_mosaic_regions_fast(
     with TensorRT/CUDA, the installed RF-DETR PyTorch API, then a persistent
     worker daemon. No unverified model or implicit CPU fallback is loaded.
     """
-    import numpy as np
-
-    frame = np.asarray(frame_rgb)
-    if frame.ndim != 3 or frame.shape[-1] != 3 or frame.dtype != np.uint8:
-        raise ValueError("frame_rgb must be an H x W x 3 uint8 RGB array")
+    frame = _rgb_u8_numpy(frame_rgb)
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
         raise ValueError("threshold must be a finite number in [0, 1]")
     if not math.isfinite(float(threshold)) or not 0.0 <= float(threshold) <= 1.0:
