@@ -10,7 +10,7 @@ import re
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 
@@ -68,7 +68,7 @@ def _has_reparse_point(path: Path) -> bool:
     try:
         metadata = os.lstat(path)
     except OSError:
-        return False
+        return True
     return stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & 0x400)
 
 
@@ -92,22 +92,40 @@ def evaluate_checkpoint(stored: Mapping[str, Any] | Any, expected_identity: Mapp
             expected_hash = stored["output_sha256"]
         if not isinstance(stored_identity, Mapping) or canonical_json(dict(stored_identity)) != canonical_json(dict(expected_identity)):
             return TrustDecision(False, "checkpoint_identity_mismatch")
-        if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", relative):
+        if not isinstance(relative, str) or not relative:
             return TrustDecision(False, "checkpoint_identity_mismatch")
-        if ".." in re.split(r"[\\/]", relative):
+        lexical_relative = Path(relative)
+        windows_relative = PureWindowsPath(relative)
+        relative_parts = re.split(r"[\\/]", relative)
+        if (
+            lexical_relative.is_absolute()
+            or lexical_relative.drive
+            or lexical_relative.root
+            or windows_relative.is_absolute()
+            or windows_relative.drive
+            or windows_relative.root
+            or not lexical_relative.parts
+            or any(part in {"", ".."} for part in relative_parts)
+        ):
             return TrustDecision(False, "checkpoint_identity_mismatch")
         root = Path(job_temp_root).resolve(strict=True)
-        candidate_lexical = root / relative
+        candidate_lexical = root / lexical_relative
+        try:
+            candidate_lexical.relative_to(root)
+        except ValueError:
+            return TrustDecision(False, "checkpoint_identity_mismatch")
+        cursor = candidate_lexical
+        while True:
+            if os.path.lexists(cursor) and _has_reparse_point(cursor):
+                return TrustDecision(False, "checkpoint_identity_mismatch")
+            if cursor == root or cursor.parent == cursor:
+                break
+            cursor = cursor.parent
         candidate = candidate_lexical.resolve(strict=True)
         try:
             candidate.relative_to(root)
         except ValueError:
             return TrustDecision(False, "checkpoint_identity_mismatch")
-        cursor = candidate_lexical
-        while cursor != root:
-            if _has_reparse_point(cursor):
-                return TrustDecision(False, "checkpoint_identity_mismatch")
-            cursor = cursor.parent
         if not candidate.is_file() or not isinstance(expected_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
             return TrustDecision(False, "checkpoint_identity_mismatch")
         if _sha256(candidate) != expected_hash:

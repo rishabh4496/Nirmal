@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -98,6 +99,8 @@ def _validate_runtime_mounts(
             )
 
         path = Path(source_text)
+        if _has_reparse_component(path):
+            raise ValidationFailure(f"mount.source cannot contain symlinks or reparse points: {source_text}")
         if mount.role in {NeMoMountRole.OUTPUT, NeMoMountRole.CHECKPOINTS}:
             if path.exists():
                 if not path.is_dir():
@@ -115,7 +118,10 @@ def _validate_runtime_mounts(
                 raise ValidationFailure(
                     f"read-only {mount.role.value} mount path does not exist: {source_text}"
                 )
-        resolved_sources.append((str(path.resolve(strict=False)), mount.readonly))
+        if _has_reparse_component(path):
+            raise ValidationFailure(f"mount.source cannot contain symlinks or reparse points: {source_text}")
+        resolved_text = validate_host_path(str(path.resolve(strict=False)), label="mount.source")
+        resolved_sources.append((resolved_text, mount.readonly))
 
     overlap = _readonly_writable_mount_overlap(resolved_sources)
     if overlap is not None:
@@ -153,24 +159,53 @@ def _inject_container_name(
 def _drain_stream(stream: Any, chunks: list[str]) -> None:
     if stream is None:
         return
-    try:
-        data = stream.read()
-    except (OSError, ValueError):
-        return
-    if data:
-        chunks.append(data[-_OUTPUT_TAIL_CHARS:])
+    tail = ""
+    while True:
+        try:
+            data = stream.read(4096)
+        except (OSError, ValueError):
+            break
+        if not data:
+            break
+        tail = (tail + data)[-_OUTPUT_TAIL_CHARS:]
+        chunks[:] = [tail]
 
 
 def _terminate_process(proc: ProcessHandle) -> None:
+    if os.name == "nt":
+        pid = getattr(proc, "pid", None)
+        terminated_tree = False
+        if isinstance(pid, int):
+            try:
+                result = subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                    shell=False,
+                )
+                terminated_tree = result.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if not terminated_tree:
+            try:
+                proc.kill()
+            except (OSError, ProcessLookupError, ValueError):
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        return
+
     try:
-        if os.name == "nt":
-            proc.terminate()
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int):
+            os.killpg(pid, signal.SIGTERM)
         else:
-            pid = getattr(proc, "pid", None)
-            if isinstance(pid, int):
-                os.killpg(pid, signal.SIGTERM)
-            else:
-                proc.terminate()
+            proc.terminate()
     except (OSError, ProcessLookupError, ValueError):
         pass
     try:
@@ -179,14 +214,11 @@ def _terminate_process(proc: ProcessHandle) -> None:
     except Exception:
         pass
     try:
-        if os.name == "nt":
-            proc.kill()
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int):
+            os.killpg(pid, signal.SIGKILL)
         else:
-            pid = getattr(proc, "pid", None)
-            if isinstance(pid, int):
-                os.killpg(pid, signal.SIGKILL)
-            else:
-                proc.kill()
+            proc.kill()
     except (OSError, ProcessLookupError, ValueError):
         pass
     try:
@@ -195,16 +227,52 @@ def _terminate_process(proc: ProcessHandle) -> None:
         pass
 
 
+def _has_reparse_component(path: Path) -> bool:
+    current = path
+    while True:
+        try:
+            if os.path.lexists(current):
+                metadata = os.lstat(current)
+                if stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & 0x400):
+                    return True
+        except OSError:
+            return True
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+
+
 def _stop_container_best_effort(
     *,
     docker_executable: str,
     container_name: str,
     control_runner: CommandRunner,
-) -> None:
+) -> bool:
     stop_argv = assert_safe_argv(
         [docker_executable, "stop", "--time", "5", container_name]
     )
-    control_runner(stop_argv, 10.0)
+    try:
+        result = control_runner(stop_argv, 10.0)
+        return result is not None and result.returncode == 0
+    except Exception:
+        return False
+
+
+def _remove_container_best_effort(
+    *,
+    docker_executable: str,
+    container_name: str,
+    control_runner: CommandRunner,
+) -> None:
+    remove_argv = assert_safe_argv([docker_executable, "rm", "-f", container_name])
+    for _attempt in range(2):
+        try:
+            result = control_runner(remove_argv, 10.0)
+        except Exception:
+            continue
+        if result is not None and result.returncode == 0:
+            return
 
 
 def run_nemo_rl_plan(
@@ -331,23 +399,35 @@ def run_nemo_rl_plan(
                     reason = f"Docker exited with nonzero status {polled}."
                 break
             if cancel_event is not None and cancel_event.is_set():
-                _stop_container_best_effort(
+                container_stopped = _stop_container_best_effort(
                     docker_executable=docker_executable,
                     container_name=resolved_name,
                     control_runner=ctl,
                 )
                 _terminate_process(proc)
+                if not container_stopped:
+                    _remove_container_best_effort(
+                        docker_executable=docker_executable,
+                        container_name=resolved_name,
+                        control_runner=ctl,
+                    )
                 status = NeMoExecutionStatus.CANCELLED
                 exit_code = proc.poll()
                 reason = "Cancelled by caller; container stop requested."
                 break
             if time.monotonic() - started >= timeout_seconds:
-                _stop_container_best_effort(
+                container_stopped = _stop_container_best_effort(
                     docker_executable=docker_executable,
                     container_name=resolved_name,
                     control_runner=ctl,
                 )
                 _terminate_process(proc)
+                if not container_stopped:
+                    _remove_container_best_effort(
+                        docker_executable=docker_executable,
+                        container_name=resolved_name,
+                        control_runner=ctl,
+                    )
                 status = NeMoExecutionStatus.TIMED_OUT
                 exit_code = proc.poll()
                 reason = f"Timed out after {timeout_seconds}s; container stop requested."

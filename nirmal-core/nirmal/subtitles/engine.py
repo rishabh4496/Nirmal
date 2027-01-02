@@ -20,7 +20,7 @@ import tempfile
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import Iterable, Literal
+from typing import Iterable, Literal, Sequence
 
 from nirmal.model_paths import default_models_root
 
@@ -409,9 +409,22 @@ def _regular_file(path: Path) -> bool:
 
 
 def _path_is_link_or_junction(path: Path) -> bool:
-    return path.is_symlink() or (
-        hasattr(os.path, "isjunction") and os.path.isjunction(path)
-    )
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return True
+    return stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & 0x400)
+
+
+def _has_reparse_component(path: Path) -> bool:
+    current = path
+    while True:
+        if os.path.lexists(current) and _path_is_link_or_junction(current):
+            return True
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
 
 
 def _validate_local_checkpoint(
@@ -427,7 +440,7 @@ def _validate_local_checkpoint(
     allowed_entries = frozenset(filename for filename, _ in pins) | frozenset(
         {"nirmal-revision.txt", ".gitattributes"}
     )
-    if not model_path.is_dir() or _path_is_link_or_junction(model_path):
+    if _path_is_link_or_junction(model_path) or not model_path.is_dir():
         return "model_missing", f"Pinned checkpoint directory is missing: {model_path}"
 
     try:
@@ -505,7 +518,7 @@ def _faster_whisper_source_revision() -> str | None:
 
 
 def engine_status(
-    model_root: str | os.PathLike[str] | None = None,
+    model_root: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | None = None,
     checkpoint: str = checkpoint,
     device: str = device,
     *,
@@ -534,12 +547,22 @@ def engine_status(
         )
 
     try:
-        roots = (
-            [Path(model_root).expanduser().resolve(strict=False)]
-            if model_root is not None
-            else [root.expanduser().resolve(strict=False) for root in _default_subtitles_roots()]
+        raw_roots: Sequence[str | os.PathLike[str]] = (
+            _default_subtitles_roots()
+            if model_root is None
+            else [model_root]
+            if isinstance(model_root, (str, os.PathLike))
+            else model_root
         )
-    except (OSError, TypeError, ValueError) as exc:
+        if not raw_roots:
+            raise ValueError("At least one subtitle model root is required")
+        roots = []
+        for raw_root in raw_roots:
+            raw_path = Path(raw_root).expanduser()
+            if _has_reparse_component(raw_path):
+                raise ValueError("Model root contains a symlink or reparse point")
+            roots.append(raw_path.resolve(strict=False))
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return _unavailable(
             "invalid_model_root",
             f"Local model root is invalid: {exc}",

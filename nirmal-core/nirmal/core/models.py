@@ -18,6 +18,8 @@ from pydantic import (
     model_validator,
 )
 
+from .paths import is_safe_local_path
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, validate_assignment=True)
@@ -156,11 +158,7 @@ _UTC_TIMESTAMP = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9
 
 
 def _valid_local_absolute_path(value: str) -> bool:
-    if not value or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", value):
-        return False
-    if value.startswith(("\\\\", "//")):
-        return False
-    return PureWindowsPath(value).is_absolute() or Path(value).is_absolute()
+    return is_safe_local_path(value)
 
 
 class JobSettings(StrictModel):

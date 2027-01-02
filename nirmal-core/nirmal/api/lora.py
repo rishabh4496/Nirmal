@@ -22,6 +22,7 @@ from nirmal.adapters.video import (
     load_and_verify_adapter_stack,
 )
 from nirmal.core.errors import ConflictError, NotFoundError, PrerequisiteUnavailableError, ValidationFailure
+from nirmal.core.paths import is_safe_local_path
 from nirmal.api.jobs import GpuWorkGate
 from nirmal.nemo_lora import (
     NEMO_ADAPTER_FAMILY,
@@ -59,11 +60,9 @@ def _json_body(model: type[BaseModel]) -> Any:
 
 
 def _resolved_local_directory(raw: str, *, field: str) -> Path:
-    if "\x00" in raw or raw.startswith(("\\\\", "//")):
+    if not is_safe_local_path(raw):
         raise ValidationFailure(f"{field} must be an absolute local directory", details={"field": field})
     candidate = Path(raw)
-    if not candidate.is_absolute():
-        raise ValidationFailure(f"{field} must be an absolute local directory", details={"field": field})
     try:
         resolved = candidate.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
@@ -80,11 +79,9 @@ def verify_video_adapter_manifest(
     """Verify a local manifest and all adapter weights read-only under one root."""
 
     root = _resolved_local_directory(allowed_root, field="allowed_root")
-    if "\x00" in manifest_path or manifest_path.startswith(("\\\\", "//")):
+    if not is_safe_local_path(manifest_path):
         raise ValidationFailure("manifest_path must be an absolute local file", details={"field": "manifest_path"})
     manifest = Path(manifest_path)
-    if not manifest.is_absolute():
-        raise ValidationFailure("manifest_path must be an absolute local file", details={"field": "manifest_path"})
     try:
         resolved_manifest = manifest.resolve(strict=True)
         common = os.path.commonpath((os.path.normcase(str(root)), os.path.normcase(str(resolved_manifest))))
