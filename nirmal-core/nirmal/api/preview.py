@@ -1013,15 +1013,67 @@ def _render_cache_key(
     return (*_source_fingerprint(path), manifest_fingerprint, tuple(root_fingerprint), normalized)
 
 
-def _safe_render_error(exc: Exception) -> str:
+def _classify_render_error(exc: Exception) -> tuple[str, str]:
+    """Map runtime exceptions to honest, safe diagnostic codes and actionable messages."""
     message = str(exc).strip()
+    lowered = message.casefold()
     if message.startswith("non_commercial_acceptance_required:"):
-        return message
-    if "weight" in message.casefold():
-        return "Required local model weights are unavailable."
+        return "non_commercial_acceptance_required", message
     if isinstance(exc, _PreviewFault):
-        return exc.message
-    return f"Preview render failed ({type(exc).__name__})."
+        return exc.code, exc.message
+    torch_mod = sys.modules.get("torch")
+    oom_type = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
+    if (oom_type is not None and isinstance(exc, oom_type)) or "out of memory" in lowered or "cuda oom" in lowered:
+        return (
+            "cuda_oom",
+            "GPU ran out of memory during preview render. Reduce the temporal window or close other GPU apps.",
+        )
+    if (
+        "ltx worker python" in lowered
+        or "worker python executable" in lowered
+        or "interpreter" in lowered and "ltx" in lowered
+    ):
+        return (
+            "ltx_python_missing",
+            "No LTX worker Python runtime is configured. Adopt a Kukkiri environment in Model Hub.",
+        )
+    if ("subtitle" in lowered or "whisper" in lowered) and (
+        "weight" in lowered
+        or "checkpoint" in lowered
+        or "missing" in lowered
+        or "not found" in lowered
+        or "unavailable" in lowered
+        or isinstance(exc, FileNotFoundError)
+    ):
+        return (
+            "subtitle_weights_missing",
+            "Subtitle Whisper model weights are missing. Download a Faster-Whisper checkpoint in Model Hub.",
+        )
+    if ("convert" in lowered or "conversion" in lowered) and (
+        "fail" in lowered or "error" in lowered or "preview" in lowered
+    ):
+        detail = message[:240] if message else type(exc).__name__
+        return "convert_preview_failed", f"Conversion preview failed: {detail}"
+    if "weight" in lowered or "checkpoint" in lowered or isinstance(exc, FileNotFoundError):
+        if "kiyo" in lowered or "v4" in lowered:
+            return (
+                "weights_missing",
+                "Kiyo v4 restoration weights are missing or unverified. Install or adopt them in Model Hub.",
+            )
+        if "ltx" in lowered:
+            return (
+                "weights_missing",
+                "kiyo-ltx-v1.2 weights are missing or unverified. Install or adopt them in Model Hub.",
+            )
+        return (
+            "weights_missing",
+            "Required local model weights are unavailable. Install or adopt them in Model Hub.",
+        )
+    return "preview_failed", f"Preview render failed ({type(exc).__name__})."
+
+
+def _safe_render_error(exc: Exception) -> str:
+    return _classify_render_error(exc)[1]
 
 
 def _png_bytes(pixels: Any) -> bytes:
@@ -1124,6 +1176,98 @@ def _upscale_roots(runtime: LocalRuntime | None = None) -> list[Path]:
     return [Path(root) for root in active_runtime.upscale_roots()]
 
 
+def _close_engine(engine: Any) -> None:
+    """Release an engine instance via close() or release(), swallowing teardown noise."""
+    if engine is None:
+        return
+    for method_name in ("close", "release"):
+        method = getattr(engine, method_name, None)
+        if callable(method):
+            try:
+                method()
+            except Exception:
+                logger.debug("Ignoring preview engine %s error", method_name, exc_info=True)
+            return
+
+
+def _is_missing_kiyo_v4_weights(detail: str) -> bool:
+    normalized = detail.casefold().replace(" ", "-").replace("_", "-")
+    return "kiyo-v4" in normalized and "weight" in normalized
+
+
+def _is_cuda_oom(exc: Exception) -> bool:
+    torch_mod = sys.modules.get("torch")
+    oom_type = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
+    if oom_type is not None and isinstance(exc, oom_type):
+        return True
+    lowered = str(exc).casefold()
+    return "out of memory" in lowered or "cuda oom" in lowered
+
+
+def _estimate_result_bytes(value: Any) -> int:
+    """Fast recursive byte estimate that avoids re-serializing multi-MB base64 strings."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return 8
+    if isinstance(value, (str, bytes, bytearray)):
+        return len(value)
+    if isinstance(value, dict):
+        return sum(_estimate_result_bytes(k) + _estimate_result_bytes(v) + 4 for k, v in value.items()) + 16
+    if isinstance(value, (list, tuple)):
+        return sum(_estimate_result_bytes(item) + 2 for item in value) + 16
+    return 64
+
+
+def _normalize_convert_settings_dict(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Fill safe defaults for partial Instant Frame convert_settings dicts."""
+    normalized: dict[str, Any] = dict(raw or {})
+    codec = normalized.get("codec")
+    if codec == "h264" and "bit_depth" not in normalized:
+        normalized["bit_depth"] = 8
+    rate_mode = normalized.get("rate_mode")
+    if rate_mode == "crf" and normalized.get("crf") is None:
+        normalized["crf"] = 28 if codec == "av1" else 22
+    if (
+        rate_mode == "target_size"
+        and normalized.get("target_size_mb") is None
+        and normalized.get("target_size_percent") is None
+    ):
+        normalized["target_size_percent"] = 50.0
+    for int_field in ("bit_depth", "crf", "film_grain"):
+        if int_field in normalized and normalized[int_field] is not None:
+            val = normalized[int_field]
+            if isinstance(val, float) and val.is_integer():
+                normalized[int_field] = int(val)
+    for float_field in ("target_vmaf", "target_size_mb", "target_size_percent", "min_vmaf_floor", "sharpen"):
+        if float_field in normalized and normalized[float_field] is not None:
+            val = normalized[float_field]
+            if isinstance(val, int) and not isinstance(val, bool):
+                normalized[float_field] = float(val)
+    if normalized.get("codec") != "av1" and normalized.get("film_grain") is None:
+        normalized.pop("film_grain", None)
+    return normalized
+
+
+_GPU_INFERENCE_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _acquire_gpu_lock(cancel_check: Callable[[], None] | None = None) -> Any:
+    """Serialize GPU inference while letting cancelled requests abort before waiting."""
+    if cancel_check is None:
+        with _GPU_INFERENCE_LOCK:
+            yield
+        return
+    while True:
+        cancel_check()
+        if _GPU_INFERENCE_LOCK.acquire(timeout=0.05):
+            break
+    try:
+        cancel_check()
+        yield
+    finally:
+        _GPU_INFERENCE_LOCK.release()
+
+
 class _PreviewCache:
     """One lock-protected resident Spandrel adapter, explicitly released by unload."""
 
@@ -1133,20 +1277,26 @@ class _PreviewCache:
 
     def adapter(self, model_id: str, root: Path, width: int, height: int, geometry: Any) -> Any:
         key = (model_id, str(root.resolve()), width, height)
-        if key not in self.adapters:
+        with self.lock:
+            existing = self.adapters.get(key)
+            if existing is not None:
+                return existing
             # Keep at most one GPU model resident for previews.
             self.adapters.clear()
-            _collect_cuda()
-            from nirmal.upscale.spandrel_adapter import create_spandrel_adapter
+        _collect_cuda()
+        from nirmal.upscale.spandrel_adapter import create_spandrel_adapter
 
-            self.adapters[key] = create_spandrel_adapter(model_id, root, geometry)
-        return self.adapters[key]
+        created = create_spandrel_adapter(model_id, root, geometry)
+        with self.lock:
+            self.adapters.clear()
+            self.adapters[key] = created
+            return created
 
     def unload(self) -> tuple[int, bool]:
         with self.lock:
             count = len(self.adapters)
             self.adapters.clear()
-            return count, _collect_cuda()
+        return count, _collect_cuda()
 
 
 def _collect_cuda() -> bool:
@@ -1188,14 +1338,37 @@ def _demosaic(
     if not availability.available:
         raise RuntimeError(availability.reason or "kiyo-v4 weights are unavailable or failed registry verification.")
     arrays = [np.ascontiguousarray(frame, dtype=np.uint8) for frame in frames]
-    client = KiyoV4WorkerClient(root, device="cuda" if torch.cuda.is_available() else "cpu")
-    with torch.no_grad():
-        result = client.restore(
-            np.stack(arrays),
-            input_color_order="RGB",
-            output_color_order="RGB",
-            strength=float(strength),
-        )
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    def _make_kiyo_client() -> Any:
+        init_kwargs: dict[str, Any] = {"device": device}
+        try:
+            params = inspect.signature(KiyoV4WorkerClient.__init__).parameters
+            if "keep_loaded" in params or any(
+                item.kind == inspect.Parameter.VAR_KEYWORD for item in params.values()
+            ):
+                init_kwargs["keep_loaded"] = True
+        except (TypeError, ValueError):
+            pass
+        return KiyoV4WorkerClient(root, **init_kwargs)
+
+    warm_session = globals().get("_WARM_SESSION")
+    if warm_session is not None and hasattr(warm_session, "kiyo_v4_client"):
+        client = warm_session.kiyo_v4_client(root, device, KiyoV4WorkerClient, _make_kiyo_client)
+    else:
+        client = _make_kiyo_client()
+    try:
+        with torch.no_grad():
+            result = client.restore(
+                np.stack(arrays),
+                input_color_order="RGB",
+                output_color_order="RGB",
+                strength=float(strength),
+            )
+    except Exception as exc:
+        if _is_cuda_oom(exc) and warm_session is not None and hasattr(warm_session, "evict_kiyo_v4"):
+            warm_session.evict_kiyo_v4()
+        raise
     restored = np.frombuffer(result.data, dtype=np.uint8).reshape(result.shape)
     if restored.ndim != 4 or restored.shape[0] != len(frames):
         raise RuntimeError("kiyo-v4 returned an unexpected preview context shape.")
@@ -1351,13 +1524,26 @@ def _demosaic_ltx(
                     raise RuntimeError("The configured LTX client cannot apply LoRA adapters.")
             except (TypeError, ValueError):
                 raise RuntimeError("The configured LTX client cannot apply LoRA adapters.")
+        warm_session = globals().get("_WARM_SESSION")
+        daemon: Any = None
+        if (
+            warm_session is not None
+            and hasattr(warm_session, "ltx_daemon")
+            and callable(getattr(client, "persistent_session", None))
+        ):
+            daemon = warm_session.ltx_daemon(root, python_executable, client)
         try:
-            result = client.restore(crops, **restore_kwargs)
+            target = daemon if daemon is not None else client
+            result = target.restore(crops, **restore_kwargs)
         except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():
                 raise _InstantFrameCancelled(2) from exc
             if getattr(exc, "code", None) == "CANCELLED":
                 raise _InstantFrameCancelled(2) from exc
+            if daemon is not None and warm_session is not None and hasattr(warm_session, "evict_ltx_daemon"):
+                code = str(getattr(exc, "code", "") or "")
+                if _is_cuda_oom(exc) or code in {"PROTOCOL_ERROR", "CLEANUP_FAILED", "WORKER_CRASHED"}:
+                    warm_session.evict_ltx_daemon()
             raise
         restored = np.frombuffer(result.data, dtype=np.uint8).reshape(result.shape)
         if restored.ndim != 4 or restored.shape[0] != len(arrays):
@@ -1419,32 +1605,289 @@ def _detect_preview_blur_boxes(
     return boxes
 
 
+def _boxes_overlap_or_near(
+    a: tuple[int, int, int, int], b: tuple[int, int, int, int], gap_px: int = 0
+) -> bool:
+    return not (
+        a[2] + gap_px < b[0]
+        or b[2] + gap_px < a[0]
+        or a[3] + gap_px < b[1]
+        or b[3] + gap_px < a[1]
+    )
+
+
+def _consolidate_boxes(
+    boxes: list[tuple[int, int, int, int]],
+    *,
+    gap_px: int = 0,
+    max_boxes: int = 16,
+) -> list[tuple[int, int, int, int]]:
+    """Merge overlapping (or within gap_px) boxes and return up to max_boxes largest."""
+    merged = list(boxes)
+    changed = True
+    while changed and len(merged) > 1:
+        changed = False
+        next_merged: list[tuple[int, int, int, int]] = []
+        used = [False] * len(merged)
+        for i in range(len(merged)):
+            if used[i]:
+                continue
+            x0, y0, x1, y1 = merged[i]
+            used[i] = True
+            for j in range(i + 1, len(merged)):
+                if used[j]:
+                    continue
+                if _boxes_overlap_or_near((x0, y0, x1, y1), merged[j], gap_px=gap_px):
+                    bx0, by0, bx1, by1 = merged[j]
+                    x0 = min(x0, bx0)
+                    y0 = min(y0, by0)
+                    x1 = max(x1, bx1)
+                    y1 = max(y1, by1)
+                    used[j] = True
+                    changed = True
+            next_merged.append((x0, y0, x1, y1))
+        merged = next_merged
+    merged.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+    return merged[:max_boxes]
+
+
+def _cluster_region_indices(
+    boxes: list[tuple[int, int, int, int]],
+    *,
+    gap_px: int = 48,
+    max_clusters: int = 16,
+) -> list[list[int]]:
+    """Group overlapping or nearby boxes into distinct restoration clusters."""
+    n = len(boxes)
+    if n == 0:
+        return []
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if _boxes_overlap_or_near(boxes[i], boxes[j], gap_px=gap_px):
+                union(i, j)
+
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    clusters = list(groups.values())
+    clusters.sort(
+        key=lambda idxs: sum((boxes[i][2] - boxes[i][0]) * (boxes[i][3] - boxes[i][1]) for i in idxs),
+        reverse=True,
+    )
+    return clusters[:max_clusters]
+
+
+def _resize_mask_to_crop(
+    mask: Any,
+    crop_rect: Any,
+    *,
+    frame_width: int,
+    frame_height: int,
+    np: Any,
+) -> Any | None:
+    """Slice or bilinear-upsample a region segmentation mask into crop space [0, 1]."""
+    if mask is None:
+        return None
+    arr = np.asarray(mask, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[..., 0]
+    if arr.ndim != 2 or arr.size == 0:
+        return None
+    crop_h, crop_w = int(crop_rect.height), int(crop_rect.width)
+    mh, mw = int(arr.shape[0]), int(arr.shape[1])
+    if mh == frame_height and mw == frame_width:
+        cropped = arr[crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1]
+        return np.clip(cropped, 0.0, 1.0)
+    if mh == crop_h and mw == crop_w:
+        return np.clip(arr, 0.0, 1.0)
+    try:
+        from PIL import Image
+
+        sx = mw / float(max(1, frame_width))
+        sy = mh / float(max(1, frame_height))
+        mx0 = max(0, min(mw - 1, int(math.floor(crop_rect.x0 * sx))))
+        my0 = max(0, min(mh - 1, int(math.floor(crop_rect.y0 * sy))))
+        mx1 = max(mx0 + 1, min(mw, int(math.ceil(crop_rect.x1 * sx))))
+        my1 = max(my0 + 1, min(mh, int(math.ceil(crop_rect.y1 * sy))))
+        sub = np.clip(arr[my0:my1, mx0:mx1], 0.0, 1.0)
+        pil_mask = Image.fromarray(sub, mode="F").resize((crop_w, crop_h), Image.BILINEAR)
+        return np.clip(np.asarray(pil_mask, dtype=np.float32), 0.0, 1.0)
+    except Exception:
+        return None
+
+
+def _normalize_fast_detector_output(
+    raw: Any, width: int, height: int
+) -> tuple[list[tuple[int, int, int, int]], list[Any | None]]:
+    """Normalize outputs from detect_mosaic_regions_fast into clamped boxes + optional masks."""
+    boxes: list[tuple[int, int, int, int]] = []
+    masks: list[Any | None] = []
+    if raw is None:
+        return boxes, masks
+
+    def _clamp_any(box_obj: Any) -> tuple[int, int, int, int] | None:
+        if box_obj is None:
+            return None
+        if hasattr(box_obj, "x0") and hasattr(box_obj, "y0") and hasattr(box_obj, "x1") and hasattr(box_obj, "y1"):
+            return _clamp_box_to_pixels(box_obj, width, height)
+        if isinstance(box_obj, (tuple, list)) and len(box_obj) == 4:
+            x0, y0, x1, y1 = (float(v) for v in box_obj)
+            cx0 = max(0, min(width - 1, int(math.floor(x0))))
+            cy0 = max(0, min(height - 1, int(math.floor(y0))))
+            cx1 = max(0, min(width, int(math.ceil(x1))))
+            cy1 = max(0, min(height, int(math.ceil(y1))))
+            return (cx0, cy0, cx1, cy1) if (cx1 - cx0 >= 8 and cy1 - cy0 >= 8) else None
+        return None
+
+    if isinstance(raw, dict) and "boxes" in raw:
+        raw_boxes = list(raw.get("boxes") or ())
+        raw_masks = list(raw.get("masks") or ())
+        for idx, b in enumerate(raw_boxes):
+            clamped = _clamp_any(b)
+            if clamped is not None:
+                boxes.append(clamped)
+                masks.append(raw_masks[idx] if idx < len(raw_masks) else None)
+        return boxes[:16], masks[:16]
+    if hasattr(raw, "boxes") and hasattr(raw, "masks"):
+        raw_boxes = list(getattr(raw, "boxes") or ())
+        raw_masks = list(getattr(raw, "masks") or ())
+        for idx, b in enumerate(raw_boxes):
+            clamped = _clamp_any(b)
+            if clamped is not None:
+                boxes.append(clamped)
+                masks.append(raw_masks[idx] if idx < len(raw_masks) else None)
+        return boxes[:16], masks[:16]
+    if isinstance(raw, tuple) and len(raw) == 2 and isinstance(raw[0], (list, tuple)):
+        raw_boxes, raw_masks = raw[0], raw[1]
+        if isinstance(raw_masks, (list, tuple)) and (len(raw_boxes) == 0 or len(raw_boxes) == len(raw_masks)):
+            if not raw_boxes or not isinstance(raw_boxes[0], (int, float)):
+                for idx, b in enumerate(raw_boxes):
+                    clamped = _clamp_any(b)
+                    if clamped is not None:
+                        boxes.append(clamped)
+                        masks.append(raw_masks[idx] if idx < len(raw_masks) else None)
+                return boxes[:16], masks[:16]
+
+    items = raw if isinstance(raw, (list, tuple)) else ()
+    for item in items:
+        box_obj: Any = None
+        mask_obj: Any = None
+        if isinstance(item, dict):
+            box_obj = item.get("box") or item.get("bbox")
+            mask_obj = item.get("mask")
+        elif isinstance(item, tuple) and len(item) == 2:
+            box_obj, mask_obj = item
+        elif hasattr(item, "box"):
+            box_obj = getattr(item, "box")
+            mask_obj = getattr(item, "mask", None)
+        else:
+            box_obj = item
+        clamped = _clamp_any(box_obj)
+        if clamped is not None:
+            boxes.append(clamped)
+            masks.append(mask_obj)
+    return boxes[:16], masks[:16]
+
+
+def _detect_preview_demosaic_regions(
+    pixels: Any,
+    *,
+    roi_box: list[float] | None = None,
+    sensitivity: Literal["low", "normal", "balanced", "high", "aggressive"] = "balanced",
+    runtime: LocalRuntime | None = None,
+    ltx_daemon: Any = None,
+) -> tuple[list[tuple[int, int, int, int]], list[Any | None], str]:
+    """Detect mosaic boxes and optional exact RF-DETR segmentation masks."""
+    h, w = pixels.shape[:2]
+    if roi_box is not None and len(roi_box) == 4:
+        return [_roi_box_to_pixels(roi_box, w, h)], [None], "roi_box"
+
+    # 1. Try fast GPU RF-DETR path (provided by FIX-1 when merged).
+    try:
+        from nirmal.scanner import detector as _detector_mod
+
+        fast_detect = getattr(_detector_mod, "detect_mosaic_regions_fast", None)
+    except Exception:
+        fast_detect = None
+    if callable(fast_detect):
+        try:
+            active_runtime = runtime or _local_model_runtime()
+            roots = [Path(r) for r in active_runtime.restoration_roots()]
+            call_kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(fast_detect)
+                params = sig.parameters
+                accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                candidate_kwargs = {
+                    "sensitivity": sensitivity,
+                    "roots": roots,
+                    "weights_roots": roots,
+                    "weights_root": roots[0] if roots else None,
+                    "runtime": active_runtime,
+                    "ltx_daemon": ltx_daemon,
+                    "daemon": ltx_daemon,
+                    "worker_daemon": ltx_daemon,
+                }
+                for key, value in candidate_kwargs.items():
+                    if value is None and key not in {"sensitivity"}:
+                        continue
+                    if key in params or accepts_kw:
+                        call_kwargs[key] = value
+            except (TypeError, ValueError):
+                pass
+            raw = fast_detect(pixels, **call_kwargs)
+            fast_boxes, fast_masks = _normalize_fast_detector_output(raw, w, h)
+            if fast_boxes:
+                return fast_boxes, fast_masks, "rfdetr_gpu"
+        except Exception:
+            logger.debug("Fast GPU RF-DETR preview detector failed; falling back to CPU scanner", exc_info=True)
+
+    # 2. CPU fallback: consolidate overlapping boxes and keep up to 16 candidates (never truncate at 4).
+    try:
+        from nirmal.scanner.frequency import assess_prior_demosaic
+        from nirmal.scanner.multi_pattern import detect_localized_blur, detect_mosaic_blocks
+    except Exception:
+        return [], [], "none"
+    raw_boxes: list[tuple[int, int, int, int]] = []
+    for candidate in detect_mosaic_blocks(pixels, min_area_percent=0.25, sensitivity=sensitivity):
+        clamped = _clamp_box_to_pixels(candidate.box, w, h)
+        if clamped is not None:
+            raw_boxes.append(clamped)
+    boxes = _consolidate_boxes(raw_boxes, gap_px=0, max_boxes=16) if raw_boxes else []
+    if not boxes:
+        blur_raw: list[tuple[int, int, int, int]] = []
+        for candidate in detect_localized_blur(pixels, min_area_percent=0.5, sensitivity=sensitivity):
+            if assess_prior_demosaic(pixels, candidate.box, sensitivity=sensitivity) is None:
+                continue
+            clamped = _clamp_box_to_pixels(candidate.box, w, h)
+            if clamped is not None:
+                blur_raw.append(clamped)
+        boxes = _consolidate_boxes(blur_raw, gap_px=0, max_boxes=16) if blur_raw else []
+    return boxes, [None] * len(boxes), ("cpu_mosaic_blocks" if boxes else "none")
+
+
 def _detect_preview_demosaic_boxes(
     pixels: Any,
     *,
     roi_box: list[float] | None = None,
     sensitivity: Literal["low", "normal", "balanced", "high", "aggressive"] = "balanced",
 ) -> list[tuple[int, int, int, int]]:
-    h, w = pixels.shape[:2]
-    if roi_box is not None and len(roi_box) == 4:
-        return [_roi_box_to_pixels(roi_box, w, h)]
-    try:
-        from nirmal.scanner.frequency import assess_prior_demosaic
-        from nirmal.scanner.multi_pattern import detect_localized_blur, detect_mosaic_blocks
-    except Exception:
-        return []
-    boxes: list[tuple[int, int, int, int]] = []
-    for candidate in detect_mosaic_blocks(pixels, min_area_percent=0.25, sensitivity=sensitivity)[:4]:
-        clamped = _clamp_box_to_pixels(candidate.box, w, h)
-        if clamped is not None:
-            boxes.append(clamped)
-    if not boxes:
-        for candidate in detect_localized_blur(pixels, min_area_percent=0.5, sensitivity=sensitivity)[:4]:
-            if assess_prior_demosaic(pixels, candidate.box, sensitivity=sensitivity) is None:
-                continue
-            clamped = _clamp_box_to_pixels(candidate.box, w, h)
-            if clamped is not None:
-                boxes.append(clamped)
+    boxes, _masks, _source = _detect_preview_demosaic_regions(
+        pixels, roi_box=roi_box, sensitivity=sensitivity
+    )
     return boxes
 
 
@@ -1609,16 +2052,40 @@ def _apply_localized_smudge_rescue(
     return composited, tag
 
 
+def _engine_root_init_kwargs(cls: Any, roots: list[Path], *, filenames: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Build restoration-root constructor kwargs supported by an engine client signature."""
+    if not roots:
+        return {}
+    try:
+        params = inspect.signature(cls.__init__).parameters
+    except (TypeError, ValueError):
+        return {}
+    for key in ("roots", "model_roots", "weights_roots"):
+        if key in params:
+            return {key: [Path(r) for r in roots]}
+    if "checkpoint_dir" in params and filenames:
+        for root in roots:
+            for candidate_dir in (root, root / "specialists", root / "restoration", root / "face", root / "blur"):
+                if any((candidate_dir / fname).is_file() for fname in filenames):
+                    return {"checkpoint_dir": candidate_dir}
+    return {}
+
+
 def _deblur_frame(
     pixels: Any,
     *,
     backend: Literal["auto", "restormer_defocus", "restormer_motion"] = "auto",
     roi_box: list[float] | None = None,
     sensitivity: Literal["low", "normal", "balanced", "high", "aggressive"] = "balanced",
+    runtime: LocalRuntime | None = None,
+    fallback_full_frame: bool = False,
 ) -> tuple[Any, str]:
     boxes = _detect_preview_blur_boxes(pixels, roi_box=roi_box, sensitivity=sensitivity)
     if not boxes:
-        return pixels.copy(), "blur:no_localized_region"
+        if not fallback_full_frame:
+            return pixels.copy(), "blur:no_localized_region"
+        h, w = int(pixels.shape[0]), int(pixels.shape[1])
+        boxes = [(0, 0, w, h)]
     try:
         import torch
     except ImportError as exc:
@@ -1626,18 +2093,41 @@ def _deblur_frame(
     from nirmal.engines.blur_restorer import BlurRestoreConfig, BlurRestorerClient
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    active_runtime = runtime or _local_model_runtime()
+    try:
+        roots = [Path(r) for r in active_runtime.restoration_roots()]
+    except Exception:
+        roots = []
     config = BlurRestoreConfig(backend=backend, passes=1, device=device)
-    client = BlurRestorerClient(config)
+
+    def _make_blur_client() -> Any:
+        extra = _engine_root_init_kwargs(
+            BlurRestorerClient,
+            roots,
+            filenames=("restormer_defocus.pth", "restormer_motion.pth", "single_image_defocus_deblurring.pth", "motion_deblurring.pth"),
+        )
+        return BlurRestorerClient(config, **extra)
+
+    warm_session = globals().get("_WARM_SESSION")
+    use_warm = warm_session is not None and hasattr(warm_session, "blur_client")
+    client = (
+        warm_session.blur_client(backend, device, roots, BlurRestorerClient, _make_blur_client)
+        if use_warm
+        else _make_blur_client()
+    )
     try:
         restored = pixels.copy()
         for box in boxes:
             restored = client.restore_blur_sequence([restored], [box])[0]
         used = getattr(client, "active_backend", None) or getattr(client, "backend", None) or f"restormer:{backend}"
         return restored, str(used)
+    except Exception as exc:
+        if _is_cuda_oom(exc) and use_warm and hasattr(warm_session, "evict_blur"):
+            warm_session.evict_blur()
+        raise
     finally:
-        close_fn = getattr(client, "close", None)
-        if callable(close_fn):
-            close_fn()
+        if not use_warm:
+            _close_engine(client)
 
 
 def _restore_faces_frame(
@@ -1648,6 +2138,7 @@ def _restore_faces_frame(
     fidelity_weight: float = 0.7,
     active_boxes: list[tuple[int, int, int, int]] | None = None,
     brush_mask: Any | None = None,
+    runtime: LocalRuntime | None = None,
 ) -> tuple[Any, str]:
     try:
         import torch
@@ -1678,13 +2169,34 @@ def _restore_faces_frame(
         return pixels.copy(), "face:no_candidate_regions"
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    active_runtime = runtime or _local_model_runtime()
+    try:
+        roots = [Path(r) for r in active_runtime.restoration_roots()]
+    except Exception:
+        roots = []
     config = FaceRestoreConfig(
         backend=backend,
         device=device,
         use_fp16=(device == "cuda"),
         fidelity_weight=float(fidelity_weight),
     )
-    with FaceRestorerClient(config) as client:
+
+    def _make_face_client() -> Any:
+        extra = _engine_root_init_kwargs(
+            FaceRestorerClient,
+            roots,
+            filenames=("codeformer.pth", "GFPGANv1.4.pth"),
+        )
+        return FaceRestorerClient(config, **extra)
+
+    warm_session = globals().get("_WARM_SESSION")
+    use_warm = warm_session is not None and hasattr(warm_session, "face_client")
+    client = (
+        warm_session.face_client(backend, device, float(fidelity_weight), roots, FaceRestorerClient, _make_face_client)
+        if use_warm
+        else _make_face_client()
+    )
+    try:
         out = pixels.copy()
         for x0, y0, x1, y1 in regions[:8]:
             x0 = max(0, min(w, int(x0)))
@@ -1720,6 +2232,13 @@ def _restore_faces_frame(
                 255,
             ).astype(np.uint8)
         return out, f"face:{client.backend}"
+    except Exception as exc:
+        if _is_cuda_oom(exc) and use_warm and hasattr(warm_session, "evict_face"):
+            warm_session.evict_face()
+        raise
+    finally:
+        if not use_warm:
+            _close_engine(client)
 
 
 def _detect_preview_face_boxes(pixels: Any) -> list[tuple[int, int, int, int]]:
@@ -2038,7 +2557,11 @@ def shutdown_preview_resources(timeout_seconds: float = 2.0) -> int:
                 continue
         warm_session = globals().get("_WARM_SESSION")
         if warm_session is not None:
-            warm_session.unload()
+            close_fn = getattr(warm_session, "close", None)
+            if callable(close_fn):
+                close_fn()
+            else:
+                warm_session.unload()
         return stopped
     finally:
         with _PROXY_PROCESS_LOCK:
@@ -2730,7 +3253,7 @@ def _render_frame(
     convert_settings: ConvertSettings | None = None
     if body.render_mode == "convert":
         try:
-            convert_settings = ConvertSettings.model_validate(body.convert_settings or {})
+            convert_settings = ConvertSettings.model_validate(_normalize_convert_settings_dict(body.convert_settings))
         except ValidationError as exc:
             raise _PreviewFault(422, "validation_error", "Invalid convert_settings.") from exc
 
@@ -2923,7 +3446,7 @@ def _render_frame(
                         prepared[1], roi_box=body.roi_box, sensitivity=body.sensitivity
                     )
                 if body.restoration_model_id == "kiyo-v4":
-                    with _CACHE.lock:
+                    with _acquire_gpu_lock(lambda: _CANCELLATIONS.check(body.request_id)):
                         rendered = _apply_localized_demosaic(
                             prepared,
                             boxes=mosaic_boxes,
@@ -2991,7 +3514,7 @@ def _render_frame(
                 stages_applied.append(rescue_tag)
             smudge_rescue_done = True
 
-        with _CACHE.lock:
+        with _acquire_gpu_lock(lambda: _CANCELLATIONS.check(body.request_id)):
             if needs_deblur and not smudge_rescue_done:
                 _CANCELLATIONS.check(body.request_id)
                 rendered, blur_tag = _deblur_frame(
@@ -2999,6 +3522,7 @@ def _render_frame(
                     backend=body.blur_backend,
                     roi_box=body.roi_box,
                     sensitivity=body.sensitivity,
+                    runtime=runtime,
                 )
                 stages_applied.append(blur_tag)
 
@@ -3011,6 +3535,7 @@ def _render_frame(
                     fidelity_weight=body.face_fidelity,
                     active_boxes=active_coverage_boxes,
                     brush_mask=brush_mask,
+                    runtime=runtime,
                 )
                 stages_applied.append(face_tag)
 
@@ -3125,7 +3650,7 @@ def _render_frame_request(
             cancel_event=request_event,
         )
         if result.get("render_available") is not False:
-            size = len(json.dumps(result, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+            size = _estimate_result_bytes(result)
             _RENDERED_FRAME_CACHE.put(key, dict(result), size)
         return result
     finally:
@@ -3249,6 +3774,14 @@ def decode_instant_frame_packet(packet: bytes) -> tuple[dict[str, Any], bytes]:
     return header, packet[4 + header_len :]
 
 
+try:
+    from PIL import features as _pil_features
+
+    _WEBP_AVAILABLE: bool = bool(_pil_features.check("webp"))
+except Exception:
+    _WEBP_AVAILABLE = False
+
+
 def _encode_instant_frame_image(
     pixels: Any,
     *,
@@ -3256,20 +3789,19 @@ def _encode_instant_frame_image(
     lossless: bool = False,
 ) -> tuple[bytes, Literal["image/webp", "image/png"]]:
     """Encode an RGB uint8 frame to WebP (fast Tier-1 lossy / bit-exact Tier-2 lossless) via Pillow."""
-    if prefer_webp:
+    if prefer_webp and _WEBP_AVAILABLE:
         try:
-            from PIL import Image, features
+            from PIL import Image
 
-            if features.check("webp"):
-                buf = io.BytesIO()
-                img = Image.fromarray(pixels, mode="RGB")
-                if lossless:
-                    # In lossless WebP, quality=0 + method=0 is 100% mathematically bit-exact
-                    # while running ~10-13x faster (~53-90ms vs ~480-1170ms at 1080p).
-                    img.save(buf, format="WEBP", lossless=True, quality=0, method=0)
-                else:
-                    img.save(buf, format="WEBP", quality=82, method=0)
-                return buf.getvalue(), "image/webp"
+            buf = io.BytesIO()
+            img = Image.fromarray(pixels, mode="RGB")
+            if lossless:
+                # In lossless WebP, quality=0 + method=0 is 100% mathematically bit-exact
+                # while running ~10-13x faster (~53-90ms vs ~480-1170ms at 1080p).
+                img.save(buf, format="WEBP", lossless=True, quality=0, method=0)
+            else:
+                img.save(buf, format="WEBP", quality=82, method=0)
+            return buf.getvalue(), "image/webp"
         except Exception:
             pass
     try:
@@ -3843,12 +4375,21 @@ class _NativeTemporalRingBuffer:
 
 
 class _WarmPreviewSession:
-    """Persistent warm VRAM preview state shared across Instant Frame WebSocket requests."""
+    """Persistent warm VRAM preview engines shared across Instant Frame requests."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self.ring_buffer = _NativeTemporalRingBuffer(max_frames=MAX_TEMPORAL_WINDOW_FRAMES)
         self._gpu_preflight: dict[str, Any] | None = None
+        self._kiyo_v4_key: tuple[str, str, int] | None = None
+        self._kiyo_v4_client: Any = None
+        self._ltx_key: tuple[str, str, int] | None = None
+        self._ltx_client: Any = None
+        self._ltx_daemon: Any = None
+        self._blur_key: tuple[str, str, tuple[str, ...], int] | None = None
+        self._blur_client: Any = None
+        self._face_key: tuple[str, str, float, tuple[str, ...], int] | None = None
+        self._face_client: Any = None
 
     def gpu_preflight(self, *, refresh: bool = False) -> dict[str, Any]:
         with self._lock:
@@ -3868,11 +4409,188 @@ class _WarmPreviewSession:
     def cuda_available(self) -> bool:
         return bool(self.gpu_preflight().get("cuda_available", False))
 
+    def kiyo_v4_client(self, root: Path, device: str, cls: Any, factory: Callable[[], Any]) -> Any:
+        key = (os.path.normcase(str(root.resolve(strict=False))), str(device), id(cls))
+        stale: Any = None
+        with self._lock:
+            if self._kiyo_v4_client is not None and self._kiyo_v4_key == key:
+                return self._kiyo_v4_client
+            stale = self._kiyo_v4_client
+            self._kiyo_v4_client = None
+            self._kiyo_v4_key = None
+        _close_engine(stale)
+        created = factory()
+        with self._lock:
+            if self._kiyo_v4_client is not None:
+                _close_engine(self._kiyo_v4_client)
+            self._kiyo_v4_key = key
+            self._kiyo_v4_client = created
+            return created
+
+    def evict_kiyo_v4(self) -> None:
+        with self._lock:
+            stale = self._kiyo_v4_client
+            self._kiyo_v4_client = None
+            self._kiyo_v4_key = None
+        _close_engine(stale)
+
+    def _daemon_is_alive(self, daemon: Any) -> bool:
+        if daemon is None:
+            return False
+        proc = getattr(daemon, "_process", None)
+        if proc is not None:
+            return proc.poll() is None
+        return True
+
+    def ltx_daemon(self, root: str | Path, python_executable: str, client: Any) -> Any:
+        key = (
+            os.path.normcase(str(Path(root).resolve(strict=False))),
+            os.path.normcase(str(python_executable)),
+            id(type(client)),
+        )
+        stale: Any = None
+        with self._lock:
+            if self._ltx_daemon is not None and self._ltx_key == key and self._daemon_is_alive(self._ltx_daemon):
+                return self._ltx_daemon
+            stale = self._ltx_daemon
+            self._ltx_daemon = None
+            self._ltx_client = None
+            self._ltx_key = None
+        if stale is not None:
+            self._close_ltx_daemon(stale)
+        daemon = client.persistent_session()
+        enter = getattr(daemon, "__enter__", None)
+        if callable(enter):
+            enter()
+        with self._lock:
+            if self._ltx_daemon is not None:
+                self._close_ltx_daemon(self._ltx_daemon)
+            self._ltx_key = key
+            self._ltx_client = client
+            self._ltx_daemon = daemon
+            return daemon
+
+    def active_ltx_daemon(self) -> Any | None:
+        with self._lock:
+            if self._ltx_daemon is not None and self._daemon_is_alive(self._ltx_daemon):
+                return self._ltx_daemon
+            return None
+
+    def evict_ltx_daemon(self) -> None:
+        with self._lock:
+            stale = self._ltx_daemon
+            self._ltx_daemon = None
+            self._ltx_client = None
+            self._ltx_key = None
+        if stale is not None:
+            self._close_ltx_daemon(stale)
+
+    @staticmethod
+    def _close_ltx_daemon(daemon: Any) -> None:
+        exit_fn = getattr(daemon, "__exit__", None)
+        if callable(exit_fn):
+            try:
+                exit_fn(None, None, None)
+                return
+            except Exception:
+                logger.debug("Ignoring LTX daemon __exit__ error", exc_info=True)
+        _close_engine(daemon)
+
+    def blur_client(self, backend: str, device: str, roots: list[Path], cls: Any, factory: Callable[[], Any]) -> Any:
+        root_keys = tuple(os.path.normcase(str(r.resolve(strict=False))) for r in roots)
+        key = (str(backend), str(device), root_keys, id(cls))
+        stale: Any = None
+        with self._lock:
+            if (
+                self._blur_client is not None
+                and self._blur_key == key
+                and not getattr(self._blur_client, "_closed", False)
+            ):
+                return self._blur_client
+            stale = self._blur_client
+            self._blur_client = None
+            self._blur_key = None
+        _close_engine(stale)
+        created = factory()
+        with self._lock:
+            if self._blur_client is not None:
+                _close_engine(self._blur_client)
+            self._blur_key = key
+            self._blur_client = created
+            return created
+
+    def evict_blur(self) -> None:
+        with self._lock:
+            stale = self._blur_client
+            self._blur_client = None
+            self._blur_key = None
+        _close_engine(stale)
+
+    def face_client(
+        self,
+        backend: str,
+        device: str,
+        fidelity_weight: float,
+        roots: list[Path],
+        cls: Any,
+        factory: Callable[[], Any],
+    ) -> Any:
+        root_keys = tuple(os.path.normcase(str(r.resolve(strict=False))) for r in roots)
+        key = (str(backend), str(device), round(float(fidelity_weight), 4), root_keys, id(cls))
+        stale: Any = None
+        with self._lock:
+            if (
+                self._face_client is not None
+                and self._face_key == key
+                and not getattr(self._face_client, "_closed", False)
+            ):
+                return self._face_client
+            stale = self._face_client
+            self._face_client = None
+            self._face_key = None
+        _close_engine(stale)
+        created = factory()
+        with self._lock:
+            if self._face_client is not None:
+                _close_engine(self._face_client)
+            self._face_key = key
+            self._face_client = created
+            return created
+
+    def evict_face(self) -> None:
+        with self._lock:
+            stale = self._face_client
+            self._face_client = None
+            self._face_key = None
+        _close_engine(stale)
+
     def unload(self) -> int:
         with self._lock:
             cleared = self.ring_buffer.clear()
             self._gpu_preflight = None
-            return cleared
+            kiyo = self._kiyo_v4_client
+            ltx = self._ltx_daemon
+            blur = self._blur_client
+            face = self._face_client
+            self._kiyo_v4_client = None
+            self._kiyo_v4_key = None
+            self._ltx_daemon = None
+            self._ltx_client = None
+            self._ltx_key = None
+            self._blur_client = None
+            self._blur_key = None
+            self._face_client = None
+            self._face_key = None
+        if ltx is not None:
+            self._close_ltx_daemon(ltx)
+        _close_engine(kiyo)
+        _close_engine(blur)
+        _close_engine(face)
+        _collect_cuda()
+        return cleared
+
+    def close(self) -> int:
+        return self.unload()
 
 
 _WARM_SESSION = _WarmPreviewSession()
@@ -3934,20 +4652,22 @@ class _WsPreviewSessionState:
             self._active_events.clear()
 
 
-def _resolve_ws_coverage(
+def _resolve_ws_coverage_with_masks(
     frame: Any,
     request: _InstantFrameWsRequest,
     selected_index: int,
     *,
     window_frames: list[Any] | None = None,
     window_indices: list[int] | None = None,
-) -> tuple[list[tuple[int, int, int, int]], Any | None]:
-    """Resolve active pixel ROI boxes and optional brush mask for ``coverage_mode``."""
+    runtime: LocalRuntime | None = None,
+    ltx_daemon: Any = None,
+) -> tuple[list[tuple[int, int, int, int]], list[Any | None], Any | None, str]:
+    """Resolve active pixel ROI boxes, optional RF-DETR masks, optional brush mask, and detector source."""
     import numpy as np
 
     h, w = int(frame.shape[0]), int(frame.shape[1])
     if request.coverage_mode == "full_frame":
-        return [(0, 0, w, h)], None
+        return [(0, 0, w, h)], [None], None, "full_frame"
 
     if request.coverage_mode == "manual_brush":
         if request.manual_strokes:
@@ -4028,21 +4748,48 @@ def _resolve_ws_coverage(
             ys, xs = np.nonzero(mask)
             if ys.size > 0:
                 box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
-                return [box], mask
-        return [], None
+                return [box], [None], mask, "manual_brush"
+        return [], [], None, "manual_brush"
 
     # coverage_mode == "auto_spans"
     if request.roi_box is not None:
-        return [_roi_box_to_pixels(request.roi_box, w, h)], None
+        return [_roi_box_to_pixels(request.roi_box, w, h)], [None], None, "roi_box"
     if request.render_mode in {"original", "convert", "subtitle", "upscale"}:
-        return [], None
+        return [], [], None, "none"
     sensitivity = request.sensitivity or "balanced"
     if request.render_mode == "deblur":
-        return _detect_preview_blur_boxes(frame, roi_box=None, sensitivity=sensitivity), None
-    boxes = _detect_preview_demosaic_boxes(frame, roi_box=None, sensitivity=sensitivity)
+        blur_boxes = _detect_preview_blur_boxes(frame, roi_box=None, sensitivity=sensitivity)
+        return blur_boxes, [None] * len(blur_boxes), None, ("cpu_blur_boxes" if blur_boxes else "none")
+    boxes, masks, source = _detect_preview_demosaic_regions(
+        frame,
+        roi_box=None,
+        sensitivity=sensitivity,
+        runtime=runtime,
+        ltx_daemon=ltx_daemon,
+    )
     if not boxes and request.render_mode in {"multi", "demosaic", "demosaic_and_upscale"}:
-        boxes = _detect_preview_blur_boxes(frame, roi_box=None, sensitivity=sensitivity)
-    return boxes, None
+        blur_boxes = _detect_preview_blur_boxes(frame, roi_box=None, sensitivity=sensitivity)
+        return blur_boxes, [None] * len(blur_boxes), None, ("cpu_blur_boxes" if blur_boxes else "none")
+    return boxes, masks, None, source
+
+
+def _resolve_ws_coverage(
+    frame: Any,
+    request: _InstantFrameWsRequest,
+    selected_index: int,
+    *,
+    window_frames: list[Any] | None = None,
+    window_indices: list[int] | None = None,
+) -> tuple[list[tuple[int, int, int, int]], Any | None]:
+    """Resolve active pixel ROI boxes and optional brush mask for ``coverage_mode``."""
+    boxes, _masks, brush_mask, _source = _resolve_ws_coverage_with_masks(
+        frame,
+        request,
+        selected_index,
+        window_frames=window_frames,
+        window_indices=window_indices,
+    )
+    return boxes, brush_mask
 
 
 def _composite_ws_roi_with_feather(
@@ -4052,9 +4799,11 @@ def _composite_ws_roi_with_feather(
     active_boxes: list[tuple[int, int, int, int]],
     *,
     brush_mask: Any | None = None,
+    region_masks: list[Any | None] | None = None,
     use_cuda: bool = False,
 ) -> Any:
-    """Blend ``restored_crop`` into ``source_rgb`` via 2D raised-cosine feathering from ``restore/roi.py``."""
+    """Blend ``restored_crop`` strictly into ``out[y0:y1, x0:x1]`` on CPU with optional RF-DETR masks."""
+    del use_cuda  # Full-frame CUDA upload/download is slower than direct CPU slice compositing.
     import numpy as np
     from nirmal.restore.roi import (
         _polygon_feather_alpha,
@@ -4065,62 +4814,6 @@ def _composite_ws_roi_with_feather(
 
     h, w = int(source_rgb.shape[0]), int(source_rgb.shape[1])
     crop_rects = tuple(CropRect(x0, y0, x1, y1) for (x0, y0, x1, y1) in active_boxes)
-    if brush_mask is not None:
-        local_brush = brush_mask[crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1]
-        brush_alpha = _polygon_feather_alpha(np, local_brush, feather_px=12)[..., None]
-        rect_alpha = build_feather_mask(
-            crop_rect,
-            crop_rects,
-            frame_width=w,
-            frame_height=h,
-            feather_px=16,
-            mode="raised_cosine",
-        )
-        alpha = np.minimum(brush_alpha, rect_alpha).astype(np.float32)
-        return composite_crop_into_frame(source_rgb, restored_crop, crop_rect, alpha)
-
-    if use_cuda:
-        try:
-            import torch
-            from nirmal.restore.roi import build_feather_mask_torch, composite_crop_into_frame_torch
-
-            if torch.cuda.is_available():
-                src_t = (
-                    torch.from_numpy(np.ascontiguousarray(source_rgb))
-                    .to(device="cuda", dtype=torch.float32)
-                    .permute(2, 0, 1)
-                    .unsqueeze(0)
-                    / 255.0
-                )
-                crop_t = (
-                    torch.from_numpy(np.ascontiguousarray(restored_crop))
-                    .to(device="cuda", dtype=torch.float32)
-                    .permute(2, 0, 1)
-                    .unsqueeze(0)
-                    / 255.0
-                )
-                alpha_t = build_feather_mask_torch(
-                    crop_rect,
-                    crop_rects,
-                    frame_width=w,
-                    frame_height=h,
-                    feather_px=16,
-                    mode="raised_cosine",
-                    device=src_t.device,
-                    dtype=src_t.dtype,
-                )
-                blended_t = composite_crop_into_frame_torch(src_t, crop_t, crop_rect, alpha_t)
-                blended_np = (
-                    (blended_t.squeeze(0).permute(1, 2, 0).clamp(0.0, 1.0) * 255.0)
-                    .round()
-                    .to(dtype=torch.uint8)
-                    .cpu()
-                    .numpy()
-                )
-                return np.ascontiguousarray(blended_np, dtype=np.uint8)
-        except Exception:
-            pass
-
     alpha = build_feather_mask(
         crop_rect,
         crop_rects,
@@ -4129,6 +4822,31 @@ def _composite_ws_roi_with_feather(
         feather_px=16,
         mode="raised_cosine",
     )
+    if brush_mask is not None:
+        local_brush = brush_mask[crop_rect.y0 : crop_rect.y1, crop_rect.x0 : crop_rect.x1]
+        brush_alpha = _polygon_feather_alpha(np, local_brush, feather_px=12)[..., None]
+        alpha = np.minimum(alpha, brush_alpha).astype(np.float32)
+
+    valid_masks = [m for m in (region_masks or ()) if m is not None]
+    if valid_masks:
+        seg_union: Any | None = None
+        for raw_mask in valid_masks:
+            resized = _resize_mask_to_crop(
+                raw_mask,
+                crop_rect,
+                frame_width=w,
+                frame_height=h,
+                np=np,
+            )
+            if resized is None:
+                continue
+            if seg_union is None:
+                seg_union = resized
+            else:
+                np.maximum(seg_union, resized, out=seg_union)
+        if seg_union is not None:
+            alpha = (alpha * seg_union[..., None]).astype(np.float32)
+
     return composite_crop_into_frame(source_rgb, restored_crop, crop_rect, alpha)
 
 
@@ -4271,9 +4989,12 @@ def _render_ws_subtitle_preview(
     source_path: Path,
     media_kind: Literal["video", "image"],
     runtime: LocalRuntime | None,
+    status_out: dict[str, Any] | None = None,
 ) -> Any:
     settings = request.subtitle_preview or {}
     if settings.get("enabled") is False:
+        if status_out is not None:
+            status_out["subtitle_status"] = "disabled"
         return pixels
 
     text_value = settings.get("text")
@@ -4308,10 +5029,31 @@ def _render_ws_subtitle_preview(
                 task=task,
                 model_root=active_runtime.subtitle_model_root(),
             )
-        except Exception:
-            # Preview remains usable when local subtitle weights or audio are absent.
+        except Exception as exc:
+            detail = str(exc).strip()
+            lowered = detail.casefold()
+            is_missing_model = isinstance(exc, FileNotFoundError) or any(
+                token in lowered
+                for token in ("weight", "checkpoint", "model_missing", "not found", "missing", "unavailable")
+            )
+            if request.render_mode == "subtitle" and is_missing_model:
+                raise _PreviewFault(
+                    503,
+                    "subtitle_weights_missing",
+                    f"Subtitle Whisper checkpoint ({checkpoint}) is missing. Download it in Model Hub.",
+                ) from exc
+            if status_out is not None:
+                status_out["subtitle_status"] = "weights_missing" if is_missing_model else "unavailable"
+                status_out["preview_note"] = (
+                    f"Subtitle checkpoint ({checkpoint}) is missing. Download it in Model Hub."
+                    if is_missing_model
+                    else f"Subtitle preview unavailable: {detail[:180] or type(exc).__name__}"
+                )
             return pixels
     if not subtitle_text:
+        if status_out is not None:
+            status_out["subtitle_status"] = "no_speech"
+            status_out["preview_note"] = "No speech detected around this timestamp."
         return pixels
 
     try:
@@ -4338,6 +5080,8 @@ def _render_ws_subtitle_preview(
             stroke_width=2,
             stroke_fill=(0, 0, 0),
         )
+        if status_out is not None:
+            status_out["subtitle_status"] = "ok"
         return np.ascontiguousarray(np.asarray(image), dtype=np.uint8)
     except Exception:
         return pixels
@@ -4358,6 +5102,8 @@ def _run_native_ws_specialist_pass(
     cancel_event: threading.Event,
     cancel_check: Callable[[], None],
     use_cuda: bool,
+    precomputed_coverage: tuple[list[tuple[int, int, int, int]], list[Any | None], Any | None, str] | None = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> tuple[Any, int]:
     """Execute Tier 1 or Tier 2 using native 1:1 frame and temporal context."""
     import numpy as np
@@ -4372,7 +5118,7 @@ def _run_native_ws_specialist_pass(
     rendered = center_frame.copy()
     if mode == "convert":
         try:
-            settings = ConvertSettings.model_validate(request.convert_settings or {})
+            settings = ConvertSettings.model_validate(_normalize_convert_settings_dict(request.convert_settings))
             encoder = importlib.import_module("nirmal.convert.encoder")
             with tempfile.TemporaryDirectory(prefix="nirmal-ws-convert-preview-") as workdir:
                 payload = encoder.preview_convert_frame(
@@ -4385,10 +5131,18 @@ def _run_native_ws_specialist_pass(
                 raise RuntimeError("Conversion preview returned empty PNG bytes.")
             with Image.open(io.BytesIO(png_bytes)) as image:
                 rendered = np.ascontiguousarray(image.convert("RGB"), dtype=np.uint8)
+            if meta_out is not None:
+                enc_name = payload.get("encoder") if isinstance(payload, dict) else None
+                if isinstance(enc_name, str) and enc_name:
+                    meta_out["engine_used"] = enc_name
         except _PreviewFault:
             raise
+        except ValidationError as exc:
+            first_msg = exc.errors()[0]["msg"] if exc.errors() else "Invalid convert_settings."
+            raise _PreviewFault(422, "convert_preview_failed", f"Invalid convert settings: {first_msg}") from exc
         except Exception as exc:
-            raise _PreviewFault(503, "convert_preview_failed", "The local conversion preview failed.") from exc
+            detail = str(exc).strip()[:240] or type(exc).__name__
+            raise _PreviewFault(503, "convert_preview_failed", f"Conversion preview failed: {detail}") from exc
 
     needs_demosaic = request.restore_general_enabled is not False and mode in {"demosaic", "demosaic_and_upscale", "multi"}
     needs_deblur = request.restore_general_enabled is not False and (
@@ -4417,13 +5171,28 @@ def _run_native_ws_specialist_pass(
             "Accept the LTX non-commercial license before using kiyo-ltx-v1.2 preview.",
         )
 
-    active_boxes, brush_mask = _resolve_ws_coverage(
-        center_frame,
-        request,
-        selected_index,
-        window_frames=window_frames,
-        window_indices=window_indices,
-    )
+    if precomputed_coverage is not None:
+        active_boxes, active_masks, brush_mask, detector_source = precomputed_coverage
+    else:
+        warm_session = globals().get("_WARM_SESSION")
+        ltx_daemon = (
+            warm_session.active_ltx_daemon()
+            if warm_session is not None and hasattr(warm_session, "active_ltx_daemon")
+            else None
+        )
+        active_boxes, active_masks, brush_mask, detector_source = _resolve_ws_coverage_with_masks(
+            center_frame,
+            request,
+            selected_index,
+            window_frames=window_frames,
+            window_indices=window_indices,
+            runtime=runtime,
+            ltx_daemon=ltx_daemon,
+        )
+    if meta_out is not None and active_boxes:
+        meta_out["detected_regions"] = len(active_boxes)
+        if detector_source and detector_source not in {"none", "full_frame"}:
+            meta_out.setdefault("detector_used", detector_source)
     cancel_check()
     h, w = int(center_frame.shape[0]), int(center_frame.shape[1])
     if mode == "convert":
@@ -4431,6 +5200,28 @@ def _run_native_ws_specialist_pass(
 
     performance_mode = request.performance_mode or "balanced"
     max_crop_dim = {"turbo_trt": 512, "balanced": 640, "cinema": 768}[performance_mode]
+
+    def _run_one_crop(
+        frames_batch: list[Any],
+        restore_fn: Callable[[list[Any]], Any],
+        crop_rect: Any,
+        *,
+        align_multiple: int,
+        crop_dim_limit: int | None,
+    ) -> Any:
+        cropped_batch = [
+            np.ascontiguousarray(frame[crop_rect.y0:crop_rect.y1, crop_rect.x0:crop_rect.x1], dtype=np.uint8)
+            for frame in frames_batch
+        ]
+        crop_h, crop_w = crop_rect.height, crop_rect.width
+        if crop_dim_limit is not None and max(crop_h, crop_w) > crop_dim_limit:
+            scale = crop_dim_limit / float(max(crop_h, crop_w))
+            work_w = max(align_multiple, int((crop_w * scale) // align_multiple) * align_multiple)
+            work_h = max(align_multiple, int((crop_h * scale) // align_multiple) * align_multiple)
+            work_frames = [_resize_lanczos(crop, work_w, work_h, _require_av(), np) for crop in cropped_batch]
+            restored_work = restore_fn(work_frames)
+            return _resize_lanczos(restored_work, crop_w, crop_h, _require_av(), np)
+        return restore_fn(cropped_batch)
 
     def apply_crop_or_full(
         frames_batch: list[Any],
@@ -4447,34 +5238,53 @@ def _run_native_ws_specialist_pass(
         full_frame = request.coverage_mode == "full_frame"
         if not full_frame and not active_boxes:
             return batch_center.copy()
-        crop_rects = (
-            tuple(CropRect(x0, y0, x1, y1) for (x0, y0, x1, y1) in active_boxes)
-            if not full_frame
-            else (CropRect(0, 0, w, h),)
-        )
-        crop_rect = compute_window_crop_rect(
-            [(crop_rects, ())], w, h, margin_px=0 if full_frame else 48, align_multiple=align_multiple
-        )
-        cropped_batch = [
-            np.ascontiguousarray(frame[crop_rect.y0:crop_rect.y1, crop_rect.x0:crop_rect.x1], dtype=np.uint8)
-            for frame in frames_batch
-        ]
-        crop_h, crop_w = crop_rect.height, crop_rect.width
-        if max_crop_dim is not None and max(crop_h, crop_w) > max_crop_dim:
-            scale = max_crop_dim / float(max(crop_h, crop_w))
-            work_w = max(align_multiple, int((crop_w * scale) // align_multiple) * align_multiple)
-            work_h = max(align_multiple, int((crop_h * scale) // align_multiple) * align_multiple)
-            work_frames = [_resize_lanczos(crop, work_w, work_h, _require_av(), np) for crop in cropped_batch]
-            restored_work = restore_fn(work_frames)
-            restored_crop = _resize_lanczos(restored_work, crop_w, crop_h, _require_av(), np)
-        else:
-            restored_crop = restore_fn(cropped_batch)
-        cancel_check()
         if full_frame:
+            crop_rect = compute_window_crop_rect(
+                [((CropRect(0, 0, w, h),), ())], w, h, margin_px=0, align_multiple=align_multiple
+            )
+            restored_crop = _run_one_crop(
+                frames_batch,
+                restore_fn,
+                crop_rect,
+                align_multiple=align_multiple,
+                crop_dim_limit=max_crop_dim,
+            )
+            cancel_check()
             return np.ascontiguousarray(restored_crop, dtype=np.uint8)
-        return _composite_ws_roi_with_feather(
-            batch_center, restored_crop, crop_rect, active_boxes, brush_mask=brush_mask, use_cuda=use_cuda
-        )
+
+        # Restore each distinct cluster separately on its own tight crop so distant
+        # regions never merge into a giant smudged strip downscaled to 512px.
+        clusters = _cluster_region_indices(active_boxes, gap_px=48, max_clusters=16)
+        out = batch_center.copy()
+        for cluster_indices in clusters:
+            cancel_check()
+            cluster_boxes = [active_boxes[idx] for idx in cluster_indices]
+            cluster_masks = [
+                active_masks[idx] if idx < len(active_masks) else None
+                for idx in cluster_indices
+            ]
+            cluster_rects = tuple(CropRect(x0, y0, x1, y1) for (x0, y0, x1, y1) in cluster_boxes)
+            crop_rect = compute_window_crop_rect(
+                [(cluster_rects, ())], w, h, margin_px=48, align_multiple=align_multiple
+            )
+            restored_crop = _run_one_crop(
+                frames_batch,
+                restore_fn,
+                crop_rect,
+                align_multiple=align_multiple,
+                crop_dim_limit=max_crop_dim,
+            )
+            cancel_check()
+            out = _composite_ws_roi_with_feather(
+                out,
+                restored_crop,
+                crop_rect,
+                cluster_boxes,
+                brush_mask=brush_mask,
+                region_masks=cluster_masks,
+                use_cuda=False,
+            )
+        return out
 
     temporal_used = 1
     if needs_demosaic:
@@ -4513,7 +5323,7 @@ def _run_native_ws_specialist_pass(
                     pass
                 return _demosaic(batch, **kwargs)
 
-            with _CACHE.lock:
+            with _acquire_gpu_lock(cancel_check):
                 try:
                     rendered = apply_crop_or_full(
                         kiyo_batch,
@@ -4523,22 +5333,16 @@ def _run_native_ws_specialist_pass(
                         max_crop_dim=max_crop_dim if request.coverage_mode != "full_frame" else None,
                     )
                 except Exception as exc:
-                    detail = str(exc).casefold()
-                    missing_v4_weights = "kiyo-v4" in detail and "weight" in detail
-                    if tier != 1 or not missing_v4_weights or request.restoration_model_id not in {"kiyo-v4", "kiyo-ltx-v1.2"}:
-                        raise
-                    rendered = apply_crop_or_full(
-                        kiyo_batch,
-                        lambda batch: _fast_ws_prior_demosaic_rescue(
-                            batch,
-                            center_index=kiyo_center,
-                            active_boxes=[],
-                            strength=request.restoration_strength,
-                        ),
-                        center_index_in_batch=kiyo_center,
-                        align_multiple=8,
-                        max_crop_dim=max_crop_dim if request.coverage_mode != "full_frame" else None,
-                    )
+                    if _is_missing_kiyo_v4_weights(str(exc)):
+                        raise _PreviewFault(
+                            503,
+                            "weights_missing",
+                            "Kiyo v4 restorer weights are missing or unverified. Install or adopt them in Model Hub.",
+                        ) from exc
+                    raise
+            if meta_out is not None:
+                meta_out["model_used"] = "kiyo-v4"
+                meta_out["engine_used"] = "kiyo-v4"
         else:
             temporal_stack = list(window_frames)
             ltx_center = center_pos
@@ -4571,38 +5375,61 @@ def _run_native_ws_specialist_pass(
                     pass
                 return _demosaic_ltx(batch, **ltx_kwargs)
 
-            rendered = apply_crop_or_full(
-                temporal_stack,
-                restore_ltx,
-                center_index_in_batch=ltx_center,
-                align_multiple=32,
-                max_crop_dim=min(_LTX_PREVIEW_MAX_CROP_DIM, max_crop_dim),
-            )
+            with _acquire_gpu_lock(cancel_check):
+                rendered = apply_crop_or_full(
+                    temporal_stack,
+                    restore_ltx,
+                    center_index_in_batch=ltx_center,
+                    align_multiple=32,
+                    max_crop_dim=min(_LTX_PREVIEW_MAX_CROP_DIM, max_crop_dim),
+                )
+            if meta_out is not None:
+                meta_out["model_used"] = "kiyo-ltx-v1.2"
+                meta_out["engine_used"] = "kiyo-ltx-v1.2"
 
     if needs_deblur and (mode == "deblur" or tier == 2 or not needs_demosaic):
         cancel_check()
         blur_backend = request.blur_backend if request.blur_backend in {"auto", "restormer_defocus", "restormer_motion"} else "auto"
+        deblur_fallback_full = False
         if request.coverage_mode == "full_frame":
             deblur_roi: list[float] | None = [0.0, 0.0, 1.0, 1.0]
         elif active_boxes:
             x0, y0 = min(b[0] for b in active_boxes), min(b[1] for b in active_boxes)
             x1, y1 = max(b[2] for b in active_boxes), max(b[3] for b in active_boxes)
             deblur_roi = [x0 / w, y0 / h, max(1.0 / w, (x1 - x0) / w), max(1.0 / h, (y1 - y0) / h)]
+        elif mode == "deblur" and request.coverage_mode == "auto_spans":
+            deblur_roi = [0.0, 0.0, 1.0, 1.0]
+            deblur_fallback_full = True
         else:
             deblur_roi = None
-        with _CACHE.lock:
-            deblurred, _tag = _deblur_frame(
+        with _acquire_gpu_lock(cancel_check):
+            deblurred, blur_tag = _deblur_frame(
                 rendered,
                 backend=blur_backend,
                 roi_box=deblur_roi,
                 sensitivity=request.sensitivity or "balanced",
+                runtime=runtime,
+                fallback_full_frame=deblur_fallback_full,
             )
         if active_boxes and request.coverage_mode != "full_frame":
             rects = tuple(CropRect(x0, y0, x1, y1) for x0, y0, x1, y1 in active_boxes)
             rect = compute_window_crop_rect([(rects, ())], w, h, margin_px=32, align_multiple=8)
-            rendered = _composite_ws_roi_with_feather(rendered, deblurred[rect.y0:rect.y1, rect.x0:rect.x1], rect, active_boxes, brush_mask=brush_mask, use_cuda=use_cuda)
+            rendered = _composite_ws_roi_with_feather(
+                rendered,
+                deblurred[rect.y0:rect.y1, rect.x0:rect.x1],
+                rect,
+                active_boxes,
+                brush_mask=brush_mask,
+                region_masks=active_masks,
+                use_cuda=False,
+            )
         else:
             rendered = deblurred
+        if meta_out is not None:
+            meta_out["engine_used"] = blur_tag
+            if deblur_fallback_full:
+                meta_out["fallback_used"] = True
+                meta_out["preview_note"] = "No localized blur region detected; applied full-frame deblur."
         if not needs_demosaic:
             temporal_used = 1
 
@@ -4611,15 +5438,18 @@ def _run_native_ws_specialist_pass(
         face_backend = face_cfg.face_backend if face_cfg is not None else "auto"
         face_roi = None if request.coverage_mode == "full_frame" else request.roi_box
         if mode == "face" or (face_cfg is not None and face_cfg.face_enhancement_enabled):
-            with _CACHE.lock:
-                rendered, _face_tag = _restore_faces_frame(
+            with _acquire_gpu_lock(cancel_check):
+                rendered, face_tag = _restore_faces_frame(
                     rendered,
                     backend=face_backend,
                     roi_box=face_roi,
                     fidelity_weight=float(face_cfg.fidelity) if face_cfg is not None else 0.7,
                     active_boxes=active_boxes,
                     brush_mask=brush_mask,
+                    runtime=runtime,
                 )
+            if meta_out is not None:
+                meta_out.setdefault("engine_used", face_tag)
         if face_cfg is not None and face_cfg.face_identity_lock_enabled:
             rendered = _identity_lock_ws_frame(
                 rendered,
@@ -4639,13 +5469,16 @@ def _run_native_ws_specialist_pass(
         except ImportError as exc:
             raise RuntimeError("PyTorch is not installed in this runtime.") from exc
         av = _require_av()
-        with _CACHE.lock:
+        with _acquire_gpu_lock(cancel_check):
             selected_upscale = _selected_upscale_model(request.upscale_model_id or "auto", runtime)
             target_factor = float(request.scale_factor) if request.scale_factor is not None else 2.0
             try:
                 rendered = _upscale(rendered, selected_upscale, av, np, torch, runtime=runtime)
                 if request.scale_factor is not None:
                     rendered = _resize_lanczos(rendered, round(w * target_factor), round(h * target_factor), av, np)
+                if meta_out is not None:
+                    meta_out["engine_used"] = selected_upscale
+                    meta_out["fallback_used"] = False
             except RuntimeError:
                 import torch.nn.functional as F
 
@@ -4658,10 +5491,15 @@ def _run_native_ws_specialist_pass(
                 blur = F.avg_pool2d(F.pad(up, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
                 sharp = (up + 0.38 * (up - blur)).clamp(0.0, 1.0)
                 rendered = (sharp.squeeze(0).permute(1, 2, 0).mul(255.0).round().to(torch.uint8).cpu().numpy())
+                if meta_out is not None:
+                    meta_out["engine_used"] = "bicubic_unsharp"
+                    meta_out["fallback_used"] = True
+                    meta_out["preview_note"] = "Upscaler weights unavailable; using bicubic sharpen fallback."
         if not needs_demosaic and not needs_deblur and not needs_face:
             temporal_used = 1
 
     if mode == "subtitle" or request.subtitle_preview is not None:
+        sub_status: dict[str, Any] = {}
         rendered = _render_ws_subtitle_preview(
             rendered,
             request=request,
@@ -4669,7 +5507,15 @@ def _run_native_ws_specialist_pass(
             source_path=Path(request.path),
             media_kind=media_kind or request.media_kind,
             runtime=runtime,
+            status_out=sub_status,
         )
+        if meta_out is not None:
+            if sub_status.get("subtitle_status") is not None:
+                meta_out["subtitle_status"] = sub_status["subtitle_status"]
+            if sub_status.get("preview_note") is not None:
+                meta_out["preview_note"] = sub_status["preview_note"]
+            if mode == "subtitle":
+                meta_out.setdefault("engine_used", f"subtitle:{sub_status.get('subtitle_status', 'unknown')}")
 
     cancel_check()
     return rendered, temporal_used
@@ -4690,6 +5536,12 @@ def _build_ws_header(
     cancelled: bool,
     asset_url: str | None = None,
     error: dict[str, Any] | None = None,
+    model_used: str | None = None,
+    engine_used: str | None = None,
+    detected_regions: int | None = None,
+    fallback_used: bool | None = None,
+    preview_note: str | None = None,
+    subtitle_status: str | None = None,
 ) -> dict[str, Any]:
     header: dict[str, Any] = {
         "type": packet_type,
@@ -4708,6 +5560,18 @@ def _build_ws_header(
         header["asset_url"] = asset_url
     if error is not None:
         header["error"] = error
+    if model_used is not None:
+        header["model_used"] = str(model_used)
+    if engine_used is not None:
+        header["engine_used"] = str(engine_used)
+    if detected_regions is not None:
+        header["detected_regions"] = max(0, int(detected_regions))
+    if fallback_used is not None:
+        header["fallback_used"] = bool(fallback_used)
+    if preview_note is not None:
+        header["preview_note"] = str(preview_note)
+    if subtitle_status is not None:
+        header["subtitle_status"] = str(subtitle_status)
     return header
 
 
@@ -4768,7 +5632,7 @@ def create_preview_router(
     @router.post("/probe")
     async def probe(body: _ProbeBody) -> Any:
         try:
-            path = _local_video_path(body.path)
+            path = await asyncio.to_thread(_local_video_path, body.path)
             return await _run_preview(_media_metadata, path)
         except _PreviewFault as exc:
             return _fault_response(exc)
@@ -4826,7 +5690,7 @@ def create_preview_router(
     @router.post("/sample-artifacts")
     async def sample_artifacts(body: _ArtifactSampleBody) -> Any:
         try:
-            path = _local_video_path(body.resolved_path)
+            path = await asyncio.to_thread(_local_video_path, body.resolved_path)
             from nirmal.scanner.artifact_sampler import sample_video_artifacts
 
             return await asyncio.to_thread(
@@ -4853,7 +5717,7 @@ def create_preview_router(
     @router.post("/identify-artifact")
     async def identify_artifact(body: _IdentifyArtifactBody) -> Any:
         try:
-            path = _local_video_path(body.resolved_path)
+            path = await asyncio.to_thread(_local_video_path, body.resolved_path)
             from nirmal.scanner.artifact_sampler import identify_artifact_at_point
 
             return await asyncio.to_thread(
@@ -4881,7 +5745,7 @@ def create_preview_router(
     @router.post("/media-ticket")
     async def media_ticket(body: _MediaTicketBody) -> Any:
         try:
-            path = _local_video_path(body.path)
+            path = await asyncio.to_thread(_local_video_path, body.path)
             entry = await _run_preview(_issue_media_ticket, path, body.retry)
             return {
                 "ticket": entry.ticket,
@@ -4974,7 +5838,7 @@ def create_preview_router(
         request_event: threading.Event | None = None
         try:
             request_event = _CANCELLATIONS.begin(body.request_id) if body.request_id is not None else None
-            path = _local_video_path(body.path)
+            path = await asyncio.to_thread(_local_video_path, body.path)
             return await _run_preview(_render_frame_request, body, path, manifest_path, request_event, active_runtime)
         except _PreviewFault as exc:
             if body.request_id is not None and request_event is not None:
@@ -5118,18 +5982,21 @@ def create_preview_router(
 
             try:
                 check_cancelled(None)
-                path = _local_video_path(req.path)
+                path = await asyncio.to_thread(_local_video_path, req.path)
                 effective_kind: Literal["video", "image"] = (
                     "image" if (req.media_kind == "image" or is_still_image_path(path)) else "video"
                 )
                 want_tier1 = 1 in req.tiers
                 want_tier2 = 2 in req.tiers
+                shared_coverage: tuple[list[tuple[int, int, int, int]], list[Any | None], Any | None, str] | None = None
+                cached_upscale_result: tuple[Any, int, int, dict[str, Any]] | None = None
 
                 if want_tier1:
                     current_tier = 1
                     t1_start = time.perf_counter()
 
-                    def compute_tier1() -> tuple[bytes, Literal["image/webp", "image/png"], int, int, int, int]:
+                    def compute_tier1() -> tuple[bytes, Literal["image/webp", "image/png"], int, int, int, int, dict[str, Any]]:
+                        nonlocal shared_coverage, cached_upscale_result
                         check_cancelled(1)
                         t1_win = 1 if effective_kind == "image" else min(3, req.temporal_window_frames)
                         center_rgb, win_frames, center_pos, sel_idx, _ts, _indices, _hit = (
@@ -5143,6 +6010,17 @@ def create_preview_router(
                             )
                         )
                         check_cancelled(1)
+                        if shared_coverage is None:
+                            shared_coverage = _resolve_ws_coverage_with_masks(
+                                center_rgb,
+                                req,
+                                sel_idx,
+                                window_frames=win_frames,
+                                window_indices=_indices,
+                                runtime=active_runtime,
+                                ltx_daemon=_WARM_SESSION.active_ltx_daemon(),
+                            )
+                        t1_meta: dict[str, Any] = {}
                         out_rgb, temp_used = _run_native_ws_specialist_pass(
                             tier=1,
                             center_frame=center_rgb,
@@ -5157,20 +6035,30 @@ def create_preview_router(
                             cancel_event=cancel_event,
                             cancel_check=lambda: check_cancelled(1),
                             use_cuda=use_cuda,
+                            precomputed_coverage=shared_coverage,
+                            meta_out=t1_meta,
                         )
+                        if req.render_mode == "upscale":
+                            cached_upscale_result = (out_rgb, sel_idx, temp_used, dict(t1_meta))
                         check_cancelled(1)
                         img_bytes, mime = _encode_instant_frame_image(out_rgb, prefer_webp=True, lossless=False)
                         check_cancelled(1)
                         oh, ow = int(out_rgb.shape[0]), int(out_rgb.shape[1])
-                        return img_bytes, mime, sel_idx, ow, oh, temp_used
+                        return img_bytes, mime, sel_idx, ow, oh, temp_used, t1_meta
 
                     try:
-                        img_bytes, mime, sel_idx, ow, oh, temp_used = await _run_preview(compute_tier1)
+                        img_bytes, mime, sel_idx, ow, oh, temp_used, t1_meta = await _run_preview(compute_tier1)
+                    except (_InstantFrameCancelled,):
+                        raise
                     except Exception as exc:
-                        v4_error = str(exc).casefold().replace(" ", "-")
-                        missing_v4 = "kiyo-v4" in v4_error and "weight" in v4_error
-                        if not (want_tier2 and req.restoration_model_id == "kiyo-ltx-v1.2" and missing_v4):
+                        if not want_tier2:
                             raise
+                        logger.warning(
+                            "Instant Frame Tier 1 failed; continuing to Tier 2 (seq=%s, model=%s): %s",
+                            req.request_seq,
+                            req.restoration_model_id,
+                            type(exc).__name__,
+                        )
                     else:
                         resolved_index = sel_idx
                         check_cancelled(1)
@@ -5186,6 +6074,12 @@ def create_preview_router(
                             gpu_rung=gpu_rung,
                             temporal_window_used=temp_used,
                             cancelled=False,
+                            model_used=t1_meta.get("model_used"),
+                            engine_used=t1_meta.get("engine_used"),
+                            detected_regions=t1_meta.get("detected_regions"),
+                            fallback_used=t1_meta.get("fallback_used"),
+                            preview_note=t1_meta.get("preview_note"),
+                            subtitle_status=t1_meta.get("subtitle_status"),
                         )
                         if not await send_binary_safe(encode_instant_frame_packet(t1_header, img_bytes)):
                             return
@@ -5195,8 +6089,15 @@ def create_preview_router(
                     t2_start = time.perf_counter()
                     check_cancelled(2)
 
-                    def compute_tier2() -> tuple[bytes, Literal["image/webp", "image/png"], int, int, int, int]:
+                    def compute_tier2() -> tuple[bytes, Literal["image/webp", "image/png"], int, int, int, int, dict[str, Any]]:
+                        nonlocal shared_coverage
                         check_cancelled(2)
+                        if req.render_mode == "upscale" and cached_upscale_result is not None:
+                            out_rgb, sel_idx, temp_used, t2_meta = cached_upscale_result
+                            img_bytes, mime = _encode_instant_frame_image(out_rgb, prefer_webp=True, lossless=True)
+                            check_cancelled(2)
+                            oh, ow = int(out_rgb.shape[0]), int(out_rgb.shape[1])
+                            return img_bytes, mime, sel_idx, ow, oh, temp_used, dict(t2_meta)
                         t2_win = 1 if effective_kind == "image" else req.temporal_window_frames
                         center_rgb, win_frames, center_pos, sel_idx, _ts, _indices, _hit = (
                             _WARM_SESSION.ring_buffer.decode_window(
@@ -5209,6 +6110,17 @@ def create_preview_router(
                             )
                         )
                         check_cancelled(2)
+                        if shared_coverage is None:
+                            shared_coverage = _resolve_ws_coverage_with_masks(
+                                center_rgb,
+                                req,
+                                sel_idx,
+                                window_frames=win_frames,
+                                window_indices=_indices,
+                                runtime=active_runtime,
+                                ltx_daemon=_WARM_SESSION.active_ltx_daemon(),
+                            )
+                        t2_meta: dict[str, Any] = {}
                         out_rgb, temp_used = _run_native_ws_specialist_pass(
                             tier=2,
                             center_frame=center_rgb,
@@ -5223,14 +6135,16 @@ def create_preview_router(
                             cancel_event=cancel_event,
                             cancel_check=lambda: check_cancelled(2),
                             use_cuda=use_cuda,
+                            precomputed_coverage=shared_coverage,
+                            meta_out=t2_meta,
                         )
                         check_cancelled(2)
                         img_bytes, mime = _encode_instant_frame_image(out_rgb, prefer_webp=True, lossless=True)
                         check_cancelled(2)
                         oh, ow = int(out_rgb.shape[0]), int(out_rgb.shape[1])
-                        return img_bytes, mime, sel_idx, ow, oh, temp_used
+                        return img_bytes, mime, sel_idx, ow, oh, temp_used, t2_meta
 
-                    img_bytes, mime, sel_idx, ow, oh, temp_used = await _run_preview(compute_tier2)
+                    img_bytes, mime, sel_idx, ow, oh, temp_used, t2_meta = await _run_preview(compute_tier2)
                     resolved_index = sel_idx
                     check_cancelled(2)
                     t2_header = _build_ws_header(
@@ -5245,6 +6159,12 @@ def create_preview_router(
                         gpu_rung=gpu_rung,
                         temporal_window_used=temp_used,
                         cancelled=False,
+                        model_used=t2_meta.get("model_used"),
+                        engine_used=t2_meta.get("engine_used"),
+                        detected_regions=t2_meta.get("detected_regions"),
+                        fallback_used=t2_meta.get("fallback_used"),
+                        preview_note=t2_meta.get("preview_note"),
+                        subtitle_status=t2_meta.get("subtitle_status"),
                     )
                     await send_binary_safe(encode_instant_frame_packet(t2_header, img_bytes))
             except _InstantFrameCancelled as exc:
@@ -5267,14 +6187,7 @@ def create_preview_router(
                     retryable=(exc.status == 503),
                 )
             except Exception as exc:
-                msg = _safe_render_error(exc)
-                err_code = (
-                    "non_commercial_acceptance_required"
-                    if msg.startswith("non_commercial_acceptance_required:")
-                    else "model_weights_missing"
-                    if "weight" in msg.casefold()
-                    else "preview_failed"
-                )
+                err_code, msg = _classify_render_error(exc)
                 await send_error(
                     req.request_seq,
                     tier=current_tier,
