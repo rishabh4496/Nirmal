@@ -203,7 +203,15 @@ export function Scene({
       graphics.renderer = null
     }
     graphicsRef.current = graphics
+    let appliedDpr = window.devicePixelRatio || 1 // W6-UI-11: follow DPR changes, same 1.5 cap as setup
+    const onDprChange = () => {
+      if ((window.devicePixelRatio || 1) === appliedDpr) return
+      appliedDpr = window.devicePixelRatio || 1
+      renderer?.setPixelRatio(Math.min(1.5, appliedDpr))
+    }
+    window.addEventListener('resize', onDprChange)
     return () => {
+      window.removeEventListener('resize', onDprChange)
       const activeCanvas = canvasRef.current
       canvasRef.current = null
       graphicsRef.current = null
@@ -259,8 +267,9 @@ export function Scene({
         gfx.renderer.render(gfx.scene, gfx.camera)
       } else if (!liteMode) {
         const dpr = Math.min(2, window.devicePixelRatio || 1)
-        canvas.width = Math.max(1, Math.round(w * dpr))
-        canvas.height = Math.max(1, Math.round(h * dpr))
+        const bufferW = Math.max(1, Math.round(w * dpr)), bufferH = Math.max(1, Math.round(h * dpr))
+        if (canvas.width !== bufferW) canvas.width = bufferW
+        if (canvas.height !== bufferH) canvas.height = bufferH
         draw2dFallback(canvas, params.bgHex, params.accentHex, params.hotHex, params.isLight, elapsedSec)
       }
     }

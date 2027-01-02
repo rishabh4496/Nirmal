@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import type { CoreConnection } from '../lib/coreClient'
 import { licenseAccepted, pushLicenseChoice, storeLicenseChoice } from '../lib/licenseAcceptance'
 import {
@@ -62,7 +62,14 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
   const [rootInput, setRootInput] = useState('')
   const modelsRef = useRef(models)
   modelsRef.current = models
+  const pendingRef = useRef(pending)
+  pendingRef.current = pending
   const dialogRef = useRef<HTMLElement>(null)
+  const notNowRef = useRef<HTMLButtonElement>(null)
+  const returnFocusRef = useRef<HTMLElement | null>(null)
+  const licenseBodyId = useId()
+  /** Monotonic: bumped by every refresh and action so an older in-flight poll or refresh never overwrites newer state (W6-UI-05). */
+  const generationRef = useRef(0)
   useRestoreFocus(open)
 
   const refresh = useCallback(async () => {
@@ -70,11 +77,14 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
       setStatus('Core runtime is not connected.')
       return
     }
+    const generation = ++generationRef.current
     try {
-      setModels(await fetchModelHub(connection))
+      const next = await fetchModelHub(connection)
+      if (generation !== generationRef.current) return
+      setModels(next)
       setStatus('')
     } catch (error) {
-      setStatus(messageOf(error))
+      if (generation === generationRef.current) setStatus(messageOf(error))
     }
   }, [connection])
 
@@ -88,12 +98,26 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-      else trapTabKey(event, dialogRef.current)
+      // Escape closes the license prompt first; the drawer stays open.
+      if (event.key === 'Escape') {
+        if (pendingRef.current) setPending(null)
+        else onClose()
+      } else trapTabKey(event, dialogRef.current)
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [open, onClose])
+
+  // Focus the license prompt's "Not now" when it opens; return focus to the Download trigger when it closes.
+  useEffect(() => {
+    if (pending) {
+      notNowRef.current?.focus()
+      return
+    }
+    const target = returnFocusRef.current
+    returnFocusRef.current = null
+    if (target?.isConnected) target.focus()
+  }, [pending])
 
   const hasActiveDownload = models.some(isModelDownloading)
   useEffect(() => {
@@ -103,11 +127,13 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
     const poll = async () => {
       if (inFlight) return
       inFlight = true
+      const generation = generationRef.current
       let finished = false
       for (const model of modelsRef.current.filter(isModelDownloading)) {
         try {
           const snapshot = await getModelDownloadSnapshot(connection, model.model_id, fetch, controller.signal)
           if (controller.signal.aborted) return
+          if (generation !== generationRef.current) break
           if (snapshot === null) continue
           setModels((current) => current.map((entry) => (
             entry.model_id === model.model_id ? normalizeHubItem({ model_id: entry.model_id, download_state: snapshot }, entry) : entry
@@ -115,11 +141,11 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
           const state = typeof snapshot === 'string' ? snapshot : snapshot.state
           if (state && state !== 'downloading' && state !== 'verifying') finished = true
         } catch (error) {
-          if (!controller.signal.aborted) setStatus(messageOf(error))
+          if (!controller.signal.aborted && generation === generationRef.current) setStatus(messageOf(error))
         }
       }
       inFlight = false
-      if (finished && !controller.signal.aborted) void refresh()
+      if (finished && !controller.signal.aborted && generation === generationRef.current) void refresh()
     }
     const timer = window.setInterval(() => { void poll() }, 1200)
     return () => { controller.abort(); window.clearInterval(timer) }
@@ -127,6 +153,7 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
 
   /** Runs one hub action with a single busy flag and error line. */
   const run = async (id: string, action: () => Promise<string | void>) => {
+    generationRef.current += 1
     setBusyId(id)
     setStatus('')
     try {
@@ -162,8 +189,11 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
   }
 
   const requestDownload = (model: HubModelEntry) => {
-    if (isNonCommercial(model) && !licenseAccepted()) setPending(model)
-    else void download(model)
+    if (isNonCommercial(model) && !licenseAccepted()) {
+      // The focused card button is the trigger; focus returns to it when the prompt closes.
+      if (!returnFocusRef.current && document.activeElement instanceof HTMLElement) returnFocusRef.current = document.activeElement
+      setPending(model)
+    } else void download(model)
   }
 
   const adopt = (model: HubModelEntry) => run(model.model_id, async () => {
@@ -173,11 +203,27 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
 
   const persistRoots = (next: string[]) => run('roots', async () => {
     await saveWeightRoots(next)
-    setRoots(await getWeightRoots())
-    setRootInput('')
+    // The save succeeded, so Core is restarting even if the readback below fails.
     onCoreRestart()
+    setRootInput('')
+    try {
+      setRoots(await getWeightRoots())
+    } catch {
+      // Core is restarting; the folder list reloads the next time the drawer opens.
+    }
     return 'Weight folders saved. Nirmal Core is restarting.'
   })
+
+  const addRoot = () => {
+    if (!roots || !rootInput.trim()) return
+    const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)
+    const key = (path: string) => (isWindows ? path.trim().toLowerCase() : path.trim())
+    if (roots.some((root) => key(root) === key(rootInput))) {
+      setStatus('That folder is already a weights folder. Nothing was changed.')
+      return
+    }
+    void persistRoots([...roots, rootInput.trim()])
+  }
 
   const submitToken = (event: FormEvent) => {
     event.preventDefault()
@@ -216,15 +262,15 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
         </form>
 
         {pending ? (
-          <div className="op-hub-license" role="alertdialog" aria-label="Non-commercial license">
+          <div className="op-hub-license" role="alertdialog" aria-label="Non-commercial license" aria-describedby={licenseBodyId}>
             <strong>{pending.display_name}: non-commercial license</strong>
-            <p className="op-hub-note">
+            <p className="op-hub-note" id={licenseBodyId}>
               This third-party model is licensed for non-commercial use only ({pending.license_id ?? pending.license_label}).
               Review the publisher's license at the source link before downloading.
             </p>
             <div className="op-hub-row">
               <button type="button" onClick={() => { if (pending) void acceptAndDownload(pending) }}>Accept and download</button>
-              <button type="button" onClick={() => setPending(null)}>Not now</button>
+              <button type="button" ref={notNowRef} onClick={() => setPending(null)}>Not now</button>
             </div>
           </div>
         ) : null}
@@ -254,7 +300,7 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
             <div className="op-hub-row">
               <input type="text" aria-label="New weights folder path" placeholder="F:\Models\weights" value={rootInput} onChange={(event) => setRootInput(event.target.value)} />
               <button type="button" onClick={() => { void pickUpscaleFolder('Choose a weights folder').then((result) => { if (result.status === 'selected') setRootInput(result.paths[0] ?? '') }) }}>Browse…</button>
-              <button type="button" disabled={!rootInput.trim() || busyId !== null} onClick={() => { void persistRoots([...roots, rootInput.trim()]) }}>Add folder</button>
+              <button type="button" disabled={!rootInput.trim() || busyId !== null} onClick={addRoot}>Add folder</button>
             </div>
             <p className="op-hub-note">Saving weight folders restarts Nirmal Core.</p>
           </>
