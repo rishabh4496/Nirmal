@@ -116,6 +116,30 @@ impl Default for BootstrapPaths {
 // one verified executable, then reuse it for every step of the installation.
 static UV_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
+fn resolve_archive_sha256(
+    url: &str,
+    default_url: &str,
+    default_sha256: &str,
+    override_sha256: Option<&str>,
+    env_sha256_name: &str,
+) -> Result<String, String> {
+    if let Some(raw) = override_sha256 {
+        let trimmed = raw.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(format!(
+            "{env_sha256_name} must be a valid 64-character SHA-256 hex digest."
+        ));
+    }
+    if url == default_url {
+        return Ok(default_sha256.to_owned());
+    }
+    Err(format!(
+        "{env_sha256_name} is required when overriding the archive URL."
+    ))
+}
+
 pub(crate) fn ensure_uv(
     paths: &BootstrapPaths,
     cancel: &AtomicBool,
@@ -124,6 +148,14 @@ pub(crate) fn ensure_uv(
     let _lock = UV_INSTALL_LOCK
         .lock()
         .map_err(|_| "uv installation lock failed.")?;
+    if is_symlink_or_reparse_point(&paths.uv_executable) {
+        return Err("Managed uv executable cannot be a symlink or reparse point.".into());
+    }
+    if let Some(uv_parent) = paths.uv_executable.parent() {
+        if is_symlink_or_reparse_point(uv_parent) {
+            return Err("Managed uv directory cannot be a symlink or reparse point.".into());
+        }
+    }
     if paths.uv_executable.is_file() {
         return Ok(paths.uv_executable.clone());
     }
@@ -133,12 +165,22 @@ pub(crate) fn ensure_uv(
     if cancel.load(Ordering::Acquire) {
         return Err("Installation cancelled by user.".into());
     }
-    let url = env::var("NIRMAL_UV_ARCHIVE_URL").unwrap_or_else(|_| UV_ARCHIVE_URL.into());
-    let hash = env::var("NIRMAL_UV_ARCHIVE_SHA256").ok();
+    let url = env::var("NIRMAL_UV_ARCHIVE_URL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| UV_ARCHIVE_URL.into());
+    let override_hash = env::var("NIRMAL_UV_ARCHIVE_SHA256").ok();
+    let expected_sha256 = resolve_archive_sha256(
+        &url,
+        UV_ARCHIVE_URL,
+        UV_ARCHIVE_SHA256,
+        override_hash.as_deref(),
+        "NIRMAL_UV_ARCHIVE_SHA256",
+    )?;
     download_and_extract_archive_with_cancel(
         &url,
-        hash.as_deref()
-            .or_else(|| (url == UV_ARCHIVE_URL).then_some(UV_ARCHIVE_SHA256)),
+        Some(&expected_sha256),
         paths
             .uv_executable
             .parent()
@@ -395,13 +437,22 @@ impl BootstrapManager {
             "download",
             "Downloading the FFmpeg essentials archive.",
         );
-        let url =
-            env::var("NIRMAL_FFMPEG_ARCHIVE_URL").unwrap_or_else(|_| FFMPEG_ARCHIVE_URL.into());
-        let hash = env::var("NIRMAL_FFMPEG_ARCHIVE_SHA256").ok();
+        let url = env::var("NIRMAL_FFMPEG_ARCHIVE_URL")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| FFMPEG_ARCHIVE_URL.into());
+        let override_hash = env::var("NIRMAL_FFMPEG_ARCHIVE_SHA256").ok();
+        let expected_sha256 = resolve_archive_sha256(
+            &url,
+            FFMPEG_ARCHIVE_URL,
+            FFMPEG_ARCHIVE_SHA256,
+            override_hash.as_deref(),
+            "NIRMAL_FFMPEG_ARCHIVE_SHA256",
+        )?;
         let extracted = download_and_extract_archive_with_cancel(
             &url,
-            hash.as_deref()
-                .or_else(|| (url == FFMPEG_ARCHIVE_URL).then_some(FFMPEG_ARCHIVE_SHA256)),
+            Some(&expected_sha256),
             &paths.ffmpeg_bin_dir,
             ArchiveSelection::FfmpegTools,
             &self.cancel,
@@ -1458,7 +1509,52 @@ pub fn runtime_config_with_bootstrap_python(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_download_url;
+    use super::{resolve_archive_sha256, validate_download_url};
+
+    #[test]
+    fn archive_url_override_requires_valid_sha256() {
+        let valid_hash = "a".repeat(64);
+        assert_eq!(
+            resolve_archive_sha256(
+                "https://default.example/a.zip",
+                "https://default.example/a.zip",
+                &valid_hash,
+                None,
+                "NIRMAL_UV_ARCHIVE_SHA256",
+            )
+            .unwrap(),
+            valid_hash
+        );
+        assert!(resolve_archive_sha256(
+            "https://override.example/a.zip",
+            "https://default.example/a.zip",
+            &valid_hash,
+            None,
+            "NIRMAL_UV_ARCHIVE_SHA256",
+        )
+        .unwrap_err()
+        .contains("NIRMAL_UV_ARCHIVE_SHA256"));
+        assert!(resolve_archive_sha256(
+            "https://override.example/a.zip",
+            "https://default.example/a.zip",
+            &valid_hash,
+            Some("not-a-hash"),
+            "NIRMAL_FFMPEG_ARCHIVE_SHA256",
+        )
+        .unwrap_err()
+        .contains("64-character"));
+        assert_eq!(
+            resolve_archive_sha256(
+                "https://override.example/a.zip",
+                "https://default.example/a.zip",
+                "b".repeat(64).as_str(),
+                Some(&valid_hash),
+                "NIRMAL_FFMPEG_ARCHIVE_SHA256",
+            )
+            .unwrap(),
+            valid_hash
+        );
+    }
 
     #[test]
     fn validate_download_url_rejects_userinfo_fragments_and_non_443_https_ports() {

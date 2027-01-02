@@ -173,10 +173,13 @@ namespace Nirmal.Bootstrapper.UI
                 {
                     string file = Path.Combine(folder, "models.path");
                     if (!File.Exists(file)) continue;
-                    using (var reader = new StreamReader(file, Encoding.UTF8))
+                    using (var reader = new StreamReader(file, Encoding.UTF8, true))
                     {
-                        string saved = reader.ReadLine();
-                        if (!String.IsNullOrWhiteSpace(saved)) return PathPolicy.Folder(saved);
+                        string saved;
+                        while ((saved = reader.ReadLine()) != null)
+                        {
+                            if (!String.IsNullOrWhiteSpace(saved)) return PathPolicy.Folder(saved);
+                        }
                     }
                 }
                 catch (IOException) { }

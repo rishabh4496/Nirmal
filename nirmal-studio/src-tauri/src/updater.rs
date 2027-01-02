@@ -51,6 +51,7 @@ pub struct UpdateState {
     pub snooze_until_ms: Option<u64>,
     pub last_checked_at_ms: Option<u64>,
     pub last_applied_version: Option<String>,
+    pub pending_applied_version: Option<String>,
     pub custom_manifest_url: Option<String>,
 }
 
@@ -62,6 +63,7 @@ impl Default for UpdateState {
             snooze_until_ms: None,
             last_checked_at_ms: None,
             last_applied_version: None,
+            pending_applied_version: None,
             custom_manifest_url: None,
         }
     }
@@ -178,8 +180,29 @@ pub struct ApplyUpdateResult {
     pub launched_installer: bool,
 }
 
+fn reconcile_pending_applied_version(ctx: &UpdaterContext, state: &mut UpdateState) -> bool {
+    let Some(pending) = state.pending_applied_version.clone() else {
+        return false;
+    };
+    let (Ok(current_ver), Ok(pending_ver)) =
+        (parse_version(&ctx.current_version), parse_version(&pending))
+    else {
+        return false;
+    };
+    if current_ver >= pending_ver {
+        state.last_applied_version = Some(pending);
+        state.pending_applied_version = None;
+        return true;
+    }
+    false
+}
+
 pub fn get_update_state(ctx: &UpdaterContext) -> UpdateState {
-    load_state(ctx)
+    let mut state = load_state(ctx);
+    if reconcile_pending_applied_version(ctx, &mut state) {
+        let _ = save_state(ctx, &state);
+    }
+    state
 }
 
 pub fn set_auto_update_check(
@@ -215,8 +238,22 @@ pub fn check_for_updates_with_manifest(
     manifest_url_override: Option<&str>,
 ) -> UpdateCheckResult {
     let mut state = load_state(ctx);
-    let url = select_manifest_url(ctx, &mut state, manifest_url_override);
-    if manifest_url_override.is_some() {
+    reconcile_pending_applied_version(ctx, &mut state);
+    let override_trimmed = manifest_url_override.map(str::trim);
+    let (url, pending_custom_url, clear_custom_url) = match override_trimmed {
+        Some("") => (ctx.manifest_url.clone(), None, true),
+        Some(custom) => (custom.to_owned(), Some(custom.to_owned()), false),
+        None => (
+            state
+                .custom_manifest_url
+                .clone()
+                .unwrap_or_else(|| ctx.manifest_url.clone()),
+            None,
+            false,
+        ),
+    };
+    if clear_custom_url {
+        state.custom_manifest_url = None;
         if let Err(error) = save_state(ctx, &state) {
             return UpdateCheckResult {
                 status: "error".to_owned(),
@@ -229,10 +266,25 @@ pub fn check_for_updates_with_manifest(
         }
     }
     let result: Result<UpdateCheckResult, UpdateError> = (|| {
+        validate_url(&url)?;
         let manifest = fetch_manifest(&url)?;
         validate_manifest(&manifest)?;
         let current = parse_version(&ctx.current_version)
             .map_err(|message| UpdateError::new("invalid_current_version", message))?;
+        let min_supported = parse_version(&manifest.min_supported_version)
+            .map_err(|message| UpdateError::new("invalid_version", message))?;
+        if current < min_supported {
+            return Err(UpdateError::new(
+                "unsupported_version",
+                format!(
+                    "Installed version {} is older than the minimum supported version {} for automatic updates.",
+                    ctx.current_version, manifest.min_supported_version
+                ),
+            ));
+        }
+        if let Some(custom) = pending_custom_url {
+            state.custom_manifest_url = Some(custom);
+        }
         let latest = parse_version(&manifest.version)
             .map_err(|message| UpdateError::new("invalid_version", message))?;
         let update_available = latest > current;
@@ -297,14 +349,44 @@ where
     F: FnMut(UpdateProgress),
 {
     let mut state = load_state(ctx);
-    let manifest_url = select_manifest_url(ctx, &mut state, manifest_url_override);
-    if manifest_url_override.is_some() {
+    reconcile_pending_applied_version(ctx, &mut state);
+    let override_trimmed = manifest_url_override.map(str::trim);
+    let (manifest_url, pending_custom_url, clear_custom_url) = match override_trimmed {
+        Some("") => (ctx.manifest_url.clone(), None, true),
+        Some(custom) => (custom.to_owned(), Some(custom.to_owned()), false),
+        None => (
+            state
+                .custom_manifest_url
+                .clone()
+                .unwrap_or_else(|| ctx.manifest_url.clone()),
+            None,
+            false,
+        ),
+    };
+    if clear_custom_url {
+        state.custom_manifest_url = None;
         save_state(ctx, &state)?;
     }
+    validate_url(&manifest_url)?;
     let manifest = fetch_manifest(&manifest_url)?;
     validate_manifest(&manifest)?;
     let current = parse_version(&ctx.current_version)
         .map_err(|message| UpdateError::new("invalid_current_version", message))?;
+    let min_supported = parse_version(&manifest.min_supported_version)
+        .map_err(|message| UpdateError::new("invalid_version", message))?;
+    if current < min_supported {
+        return Err(UpdateError::new(
+            "unsupported_version",
+            format!(
+                "Installed version {} is older than the minimum supported version {} for automatic updates.",
+                ctx.current_version, manifest.min_supported_version
+            ),
+        ));
+    }
+    if let Some(custom) = pending_custom_url {
+        state.custom_manifest_url = Some(custom);
+        save_state(ctx, &state)?;
+    }
     let latest = parse_version(&manifest.version)
         .map_err(|message| UpdateError::new("invalid_version", message))?;
     if latest <= current {
@@ -397,6 +479,7 @@ where
     Ok(staged)
 }
 
+#[cfg(test)]
 fn select_manifest_url(
     ctx: &UpdaterContext,
     state: &mut UpdateState,
@@ -437,22 +520,28 @@ pub fn load_staged_update(
     Ok(staged)
 }
 
-pub fn apply_staged_update(
+fn validate_staged_metadata_and_version(
     ctx: &UpdaterContext,
     staged: &StagedUpdate,
-    install_dir: &Path,
-    launch_after: bool,
-) -> Result<ApplyUpdateResult, UpdateError> {
-    verify_staged_update_payload(ctx, staged)?;
+) -> Result<PathBuf, UpdateError> {
     if staged.staged_id != staged.version {
         return Err(UpdateError::new(
             "invalid_staged_record",
             "Staged ID mismatch.",
         ));
     }
-    parse_version(&staged.version)
+    let current_ver = parse_version(&ctx.current_version)
+        .map_err(|message| UpdateError::new("invalid_current_version", message))?;
+    let staged_ver = parse_version(&staged.version)
         .map_err(|message| UpdateError::new("invalid_version", message))?;
+    if staged_ver <= current_ver {
+        return Err(UpdateError::new(
+            "downgrade_blocked",
+            "The staged update is not newer than the installed version.",
+        ));
+    }
     let staged_root = ctx.staging_dir.join(&staged.version);
+    reject_reparse_point_lineage(&staged.payload_path, &ctx.staging_dir)?;
     if !is_path_within(&staged.payload_path, &staged_root) {
         return Err(UpdateError::new(
             "invalid_staged_record",
@@ -460,6 +549,7 @@ pub fn apply_staged_update(
         ));
     }
     if let Some(extracted_dir) = staged.extracted_dir.as_deref() {
+        reject_reparse_point_lineage(extracted_dir, &ctx.staging_dir)?;
         if extracted_dir != staged_root.join("extracted") {
             return Err(UpdateError::new(
                 "invalid_staged_record",
@@ -467,6 +557,28 @@ pub fn apply_staged_update(
             ));
         }
     }
+    Ok(staged_root)
+}
+
+pub fn apply_staged_update(
+    ctx: &UpdaterContext,
+    staged: &StagedUpdate,
+    install_dir: &Path,
+    launch_after: bool,
+) -> Result<ApplyUpdateResult, UpdateError> {
+    verify_staged_update_payload(ctx, staged)?;
+    apply_staged_update_verified(ctx, staged, install_dir, launch_after)
+}
+
+/// Applies a staged update after the caller has already run `verify_staged_update_payload`.
+/// Re-checks version monotonicity and path/reparse boundaries without re-hashing an NSIS EXE.
+pub fn apply_staged_update_verified(
+    ctx: &UpdaterContext,
+    staged: &StagedUpdate,
+    install_dir: &Path,
+    launch_after: bool,
+) -> Result<ApplyUpdateResult, UpdateError> {
+    validate_staged_metadata_and_version(ctx, staged)?;
     match staged.kind {
         AssetKind::NsisExe => apply_nsis(ctx, staged, install_dir, launch_after),
         AssetKind::PortableZip => apply_portable(ctx, staged, install_dir),
@@ -477,21 +589,7 @@ pub fn verify_staged_update_payload(
     ctx: &UpdaterContext,
     staged: &StagedUpdate,
 ) -> Result<(), UpdateError> {
-    if staged.staged_id != staged.version {
-        return Err(UpdateError::new(
-            "invalid_staged_record",
-            "Staged ID mismatch.",
-        ));
-    }
-    parse_version(&staged.version)
-        .map_err(|message| UpdateError::new("invalid_version", message))?;
-    let staged_root = ctx.staging_dir.join(&staged.version);
-    if !is_path_within(&staged.payload_path, &staged_root) {
-        return Err(UpdateError::new(
-            "invalid_staged_record",
-            "Staged payload escapes the staging directory.",
-        ));
-    }
+    let staged_root = validate_staged_metadata_and_version(ctx, staged)?;
     verify_file_hash(&staged.payload_path, &staged.payload_sha256)?;
     match staged.kind {
         AssetKind::NsisExe => {
@@ -506,6 +604,7 @@ pub fn verify_staged_update_payload(
             let extracted_dir = staged.extracted_dir.as_deref().ok_or_else(|| {
                 UpdateError::new("invalid_staged_record", "Extracted payload is missing.")
             })?;
+            reject_reparse_point_lineage(extracted_dir, &ctx.staging_dir)?;
             if extracted_dir != staged_root.join("extracted") {
                 return Err(UpdateError::new(
                     "invalid_staged_record",
@@ -532,14 +631,60 @@ pub fn verify_staged_update_payload(
                 ));
             }
             for file in &staged.files {
-                verify_file_hash(
-                    &extracted_dir.join(safe_relative_path(&file.relative_path)?),
-                    &file.sha256,
-                )?;
+                let target = extracted_dir.join(safe_relative_path(&file.relative_path)?);
+                reject_reparse_point_lineage(&target, extracted_dir)?;
+                verify_file_hash(&target, &file.sha256)?;
             }
         }
     }
     Ok(())
+}
+
+fn ensure_install_dir_writable(install_dir: &Path) -> Result<(), UpdateError> {
+    let metadata = fs::symlink_metadata(install_dir).map_err(|error| {
+        UpdateError::new(
+            "install_dir_not_writable",
+            format!(
+                "Cannot access install directory {}: {error}",
+                install_dir.display()
+            ),
+        )
+    })?;
+    if !metadata.is_dir() || is_symlink_or_reparse_point(&metadata) {
+        return Err(UpdateError::new(
+            "install_dir_not_writable",
+            format!(
+                "Install directory is not a regular local directory: {}",
+                install_dir.display()
+            ),
+        ));
+    }
+    let probe = install_dir.join(format!(".nirmal-update-write-check-{}", Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|error| {
+            UpdateError::new(
+                "install_dir_not_writable",
+                format!(
+                    "Install directory is not writable ({}): {error}",
+                    install_dir.display()
+                ),
+            )
+        })?;
+    let write_res = file.write_all(b"1");
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    write_res.map_err(|error| {
+        UpdateError::new(
+            "install_dir_not_writable",
+            format!(
+                "Install directory is not writable ({}): {error}",
+                install_dir.display()
+            ),
+        )
+    })
 }
 
 fn apply_nsis(
@@ -554,7 +699,6 @@ fn apply_nsis(
             "The staged installer is not an EXE.",
         ));
     }
-    verify_file_hash(&staged.payload_path, &staged.payload_sha256)?;
     if !launch_after {
         return Ok(ApplyUpdateResult {
             applied: false,
@@ -564,6 +708,7 @@ fn apply_nsis(
             launched_installer: false,
         });
     }
+    ensure_install_dir_writable(install_dir)?;
     let mut command = Command::new(&staged.payload_path);
     command
         .arg("--in-place-update")
@@ -578,8 +723,9 @@ fn apply_nsis(
     command
         .spawn()
         .map_err(|error| UpdateError::new("installer_launch_failed", error.to_string()))?;
+    // Do not mark last_applied_version until the updated build launches and reconciles.
     let mut state = load_state(ctx);
-    state.last_applied_version = Some(staged.version.clone());
+    state.pending_applied_version = Some(staged.version.clone());
     state.snoozed_version = None;
     state.snooze_until_ms = None;
     save_state(ctx, &state)?;
@@ -1497,7 +1643,10 @@ fn resolve_update_redirect(current: &str, location: &str) -> Result<String, Upda
 }
 
 fn validate_url(url: &str) -> Result<(), UpdateError> {
-    if url.contains('\\') || url.chars().any(char::is_whitespace) {
+    if url.contains('\\')
+        || url.contains('#')
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return Err(UpdateError::new(
             "insecure_url",
             "The update URL is malformed.",
@@ -1516,33 +1665,139 @@ fn validate_url(url: &str) -> Result<(), UpdateError> {
             "The update URL authority is invalid.",
         ));
     }
-    if scheme.eq_ignore_ascii_case("https") {
+    let parsed = tauri::Url::parse(url)
+        .map_err(|_| UpdateError::new("insecure_url", "The update URL is malformed."))?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || parsed.host_str().is_none_or(str::is_empty)
+        || parsed.port() == Some(0)
+    {
+        return Err(UpdateError::new(
+            "insecure_url",
+            "The update URL authority is invalid.",
+        ));
+    }
+    if scheme.eq_ignore_ascii_case("https") && parsed.scheme() == "https" {
         return Ok(());
     }
-    if !scheme.eq_ignore_ascii_case("http") {
+    if !scheme.eq_ignore_ascii_case("http") || parsed.scheme() != "http" {
         return Err(UpdateError::new(
             "insecure_url",
             "Update URLs must use HTTPS or loopback HTTP.",
         ));
     }
-    let (host, port) = authority.rsplit_once(':').ok_or_else(|| {
-        UpdateError::new("insecure_url", "Loopback HTTP URLs must specify a port.")
-    })?;
+    let host = parsed.host_str().unwrap_or("");
     let loopback_host =
         host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
-    let valid_port = port.parse::<u16>().map(|value| value > 0).unwrap_or(false);
+    let valid_port = parsed.port().is_some_and(|value| value > 0);
     if loopback_host && valid_port {
         Ok(())
     } else {
         Err(UpdateError::new(
             "insecure_url",
-            "Plain HTTP is allowed only for localhost or 127.0.0.1 with an explicit port.",
+            "Plain HTTP is allowed only for localhost, 127.0.0.1, or [::1] with an explicit port.",
         ))
     }
 }
 
-fn parse_version(value: &str) -> Result<(u64, u64, u64), String> {
-    let base = value.split(['-', '+']).next().unwrap_or("");
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreReleaseId {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PreReleaseId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (PreReleaseId::Numeric(a), PreReleaseId::Numeric(b)) => a.cmp(b),
+            (PreReleaseId::Numeric(_), PreReleaseId::AlphaNumeric(_)) => Ordering::Less,
+            (PreReleaseId::AlphaNumeric(_), PreReleaseId::Numeric(_)) => Ordering::Greater,
+            (PreReleaseId::AlphaNumeric(a), PreReleaseId::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PreReleaseId>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
+            Ordering::Equal => match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.prerelease.cmp(&other.prerelease),
+            },
+            ord => ord,
+        }
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_version(value: &str) -> Result<SemVer, String> {
+    let without_build = match value.split_once('+') {
+        Some((before, build)) => {
+            if build.is_empty()
+                || !build
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+            {
+                return Err(format!("Invalid build suffix: {value}"));
+            }
+            before
+        }
+        None => value,
+    };
+    let (base, prerelease) = match without_build.split_once('-') {
+        Some((base, suffix)) => {
+            if suffix.is_empty() {
+                return Err(format!("Invalid version suffix: {value}"));
+            }
+            let mut ids = Vec::new();
+            for part in suffix.split('.') {
+                if part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                {
+                    return Err(format!("Invalid version suffix: {value}"));
+                }
+                if part.bytes().all(|byte| byte.is_ascii_digit()) {
+                    if part.len() > 1 && part.starts_with('0') {
+                        return Err(format!("Invalid prerelease identifier: {value}"));
+                    }
+                    let num = part
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid prerelease identifier: {value}"))?;
+                    ids.push(PreReleaseId::Numeric(num));
+                } else {
+                    ids.push(PreReleaseId::AlphaNumeric(part.to_owned()));
+                }
+            }
+            (base, ids)
+        }
+        None => (without_build, Vec::new()),
+    };
     let mut parts = base.split('.');
     let parse_part = |part: Option<&str>| -> Result<u64, String> {
         let Some(part) = part else {
@@ -1563,34 +1818,73 @@ fn parse_version(value: &str) -> Result<(u64, u64, u64), String> {
     if parts.next().is_some() {
         return Err(format!("Invalid strict version: {value}"));
     }
-    if let Some((_, suffix)) = value.split_once('-') {
-        let suffix = suffix.split('+').next().unwrap_or("");
-        if suffix.is_empty()
-            || !suffix
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
-        {
-            return Err(format!("Invalid version suffix: {value}"));
-        }
-    }
-    if let Some((_, suffix)) = value.split_once('+') {
-        if suffix.is_empty()
-            || !suffix
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
-        {
-            return Err(format!("Invalid build suffix: {value}"));
-        }
-    }
-    Ok((major, minor, patch))
+    Ok(SemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
 }
 
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn has_relative_components(path: &Path) -> bool {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return true;
+    }
+    let raw = path.to_string_lossy();
+    raw.split(['\\', '/'])
+        .any(|segment| segment == "." || segment == "..")
+}
+
 fn is_path_within(path: &Path, parent: &Path) -> bool {
-    path.starts_with(parent)
+    if has_relative_components(path) || has_relative_components(parent) {
+        return false;
+    }
+    let path_components: Vec<_> = path.components().collect();
+    let parent_components: Vec<_> = parent.components().collect();
+    if parent_components.is_empty() || path_components.len() < parent_components.len() {
+        return false;
+    }
+    path_components
+        .iter()
+        .zip(parent_components.iter())
+        .all(|(left, right)| left == right)
+}
+
+fn reject_reparse_point_lineage(path: &Path, boundary: &Path) -> Result<(), UpdateError> {
+    if !is_path_within(path, boundary) {
+        return Err(UpdateError::new(
+            "unsafe_path",
+            "Path escapes its allowed boundary or contains relative components.",
+        ));
+    }
+    let mut cursor = boundary.to_path_buf();
+    check_not_reparse_point(&cursor)?;
+    if let Ok(rel) = path.strip_prefix(boundary) {
+        for component in rel.components() {
+            cursor.push(component.as_os_str());
+            check_not_reparse_point(&cursor)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_not_reparse_point(path: &Path) -> Result<(), UpdateError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_symlink_or_reparse_point(&metadata) => Err(UpdateError::new(
+            "unsafe_path",
+            format!("Path traverses a symlink or reparse point: {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn load_state(ctx: &UpdaterContext) -> UpdateState {
@@ -1678,18 +1972,33 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_version, select_manifest_url, validate_url, UpdateState, UpdaterContext};
+    use super::{
+        apply_staged_update, check_for_updates_with_manifest, get_update_state, is_path_within,
+        parse_version, reconcile_pending_applied_version, select_manifest_url, validate_url,
+        AssetKind, StagedUpdate, UpdateState, UpdaterContext,
+    };
+    use std::path::Path;
 
     #[test]
-    fn strict_versions_compare_numeric_triplets_and_ignore_suffixes() {
+    fn strict_versions_compare_numeric_triplets_and_prerelease_precedence() {
         assert!(parse_version("1.4.0-rc.1+build.5").unwrap() > parse_version("1.3.99").unwrap());
-        assert_eq!(parse_version("1.4.0+build").unwrap(), (1, 4, 0));
+        assert!(parse_version("2.0.4").unwrap() > parse_version("2.0.4-rc.1").unwrap());
+        assert!(parse_version("2.0.4-rc.10").unwrap() > parse_version("2.0.4-rc.2").unwrap());
+        assert!(parse_version("2.0.4-beta").unwrap() > parse_version("2.0.4-alpha").unwrap());
+        assert!(parse_version("2.0.4-alpha").unwrap() > parse_version("2.0.4-1").unwrap());
+        assert!(parse_version("2.0.4-alpha.1").unwrap() > parse_version("2.0.4-alpha").unwrap());
+        assert_eq!(
+            parse_version("1.4.0+build.1").unwrap(),
+            parse_version("1.4.0+build.2").unwrap()
+        );
         assert!(parse_version("01.4.0").is_err());
         assert!(parse_version("1.4").is_err());
+        assert!(parse_version("2.0.4-01").is_err());
+        assert!(parse_version("2.0.4-").is_err());
     }
 
     #[test]
-    fn url_policy_only_allows_loopback_http() {
+    fn url_policy_only_allows_loopback_http_and_rejects_fragments_and_controls() {
         assert!(validate_url("https://example.com/update.json").is_ok());
         assert!(validate_url("http://127.0.0.1:3100/update.json").is_ok());
         assert!(validate_url("http://localhost:3100/update.json").is_ok());
@@ -1700,6 +2009,95 @@ mod tests {
         assert!(validate_url("http://localhost/update.json").is_err());
         assert!(validate_url("https://user:pass@example.com/update.json").is_err());
         assert!(validate_url("http://user:pass@localhost:3100/update.json").is_err());
+        assert!(validate_url("https://example.com/update.json#frag").is_err());
+        assert!(validate_url("https://example.com/update.json\n").is_err());
+        assert!(validate_url("https://example.com:0/update.json").is_err());
+    }
+
+    #[test]
+    fn path_within_rejects_parent_and_cur_dir_components() {
+        assert!(is_path_within(
+            Path::new(r"C:\staging\2.0.4\payload.exe"),
+            Path::new(r"C:\staging\2.0.4")
+        ));
+        assert!(!is_path_within(
+            Path::new(r"C:\staging\2.0.4\..\evil.exe"),
+            Path::new(r"C:\staging\2.0.4")
+        ));
+        assert!(!is_path_within(
+            Path::new(r"C:\staging\2.0.4\.\payload.exe"),
+            Path::new(r"C:\staging\2.0.4")
+        ));
+    }
+
+    #[test]
+    fn invalid_manifest_override_is_not_persisted() {
+        let root =
+            std::env::temp_dir().join(format!("nirmal-update-url-{}", uuid::Uuid::new_v4()));
+        let ctx = UpdaterContext {
+            state_path: root.join("update_state.json"),
+            staging_dir: root.join("staging"),
+            manifest_url: "https://default.example/update.json".into(),
+            current_version: "2.0.4".into(),
+        };
+        let res = check_for_updates_with_manifest(
+            &ctx,
+            true,
+            Some("http://evil.example/manifest.json"),
+        );
+        assert_eq!(res.status, "error");
+        assert_eq!(get_update_state(&ctx).custom_manifest_url, None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn apply_staged_update_blocks_downgrade_and_equal_version() {
+        let root =
+            std::env::temp_dir().join(format!("nirmal-update-down-{}", uuid::Uuid::new_v4()));
+        let ctx = UpdaterContext {
+            state_path: root.join("update_state.json"),
+            staging_dir: root.join("staging"),
+            manifest_url: "https://default.example/update.json".into(),
+            current_version: "2.0.4".into(),
+        };
+        let install_dir = root.join("install");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let staged_dir = ctx.staging_dir.join("2.0.3");
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        let payload = staged_dir.join("payload.exe");
+        std::fs::write(&payload, b"old").unwrap();
+        let staged = StagedUpdate {
+            staged_id: "2.0.3".into(),
+            version: "2.0.3".into(),
+            kind: AssetKind::NsisExe,
+            payload_path: payload,
+            extracted_dir: None,
+            payload_sha256: super::hash_file(&staged_dir.join("payload.exe")).unwrap(),
+            files: Vec::new(),
+        };
+        let err = apply_staged_update(&ctx, &staged, &install_dir, false).unwrap_err();
+        assert_eq!(err.code, "downgrade_blocked");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_applied_version_reconciles_on_matching_launch() {
+        let root =
+            std::env::temp_dir().join(format!("nirmal-update-pend-{}", uuid::Uuid::new_v4()));
+        let ctx = UpdaterContext {
+            state_path: root.join("update_state.json"),
+            staging_dir: root.join("staging"),
+            manifest_url: "https://default.example/update.json".into(),
+            current_version: "2.0.5".into(),
+        };
+        let mut state = UpdateState {
+            pending_applied_version: Some("2.0.5".into()),
+            ..UpdateState::default()
+        };
+        assert!(reconcile_pending_applied_version(&ctx, &mut state));
+        assert_eq!(state.last_applied_version.as_deref(), Some("2.0.5"));
+        assert_eq!(state.pending_applied_version, None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -73,15 +73,18 @@ namespace Nirmal.Bootstrapper
             }
 
             var roots = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (current.weightsRoots != null)
             {
                 foreach (string root in current.weightsRoots)
                 {
-                    if (!String.IsNullOrWhiteSpace(root) && !roots.Contains(root, StringComparer.OrdinalIgnoreCase))
+                    string key = NormalizeRootKey(root);
+                    if (key.Length > 0 && seen.Add(key))
                         roots.Add(root);
                 }
             }
-            if (!String.IsNullOrWhiteSpace(modelsDir) && !roots.Contains(modelsDir, StringComparer.OrdinalIgnoreCase))
+            string modelKey = NormalizeRootKey(modelsDir);
+            if (modelKey.Length > 0 && seen.Add(modelKey))
             {
                 roots.Add(modelsDir);
                 current.weightsRoots = roots.ToArray();
@@ -117,7 +120,7 @@ namespace Nirmal.Bootstrapper
             Python = await Probe(python, new[] { "-I", "-B", "-c",
                 "import sys,torch,onnxruntime as ort; sys.exit(0 if sys.version_info[:2]==(3,12) and torch.cuda.is_available() and 'CUDAExecutionProvider' in ort.get_available_providers() else 1)" }, log, token);
             string managed = UI.Preflight.LocalData("Nirmal Studio", "tools", "ffmpeg", "bin");
-            if (Directory.Exists(tools) && (!File.Exists(Path.Combine(managed, "ffmpeg.exe")) || !File.Exists(Path.Combine(managed, "ffprobe.exe"))))
+            if (Directory.Exists(tools))
             {
                 string exe = Directory.EnumerateFiles(tools, "ffmpeg.exe", SearchOption.AllDirectories).FirstOrDefault();
                 if (exe != null)
@@ -126,7 +129,12 @@ namespace Nirmal.Bootstrapper
                     {
                         token.ThrowIfCancellationRequested();
                         string dest = Path.Combine(managed, Path.GetFileName(file));
-                        Files.Atomic(dest, output => { using (var input = File.OpenRead(file)) input.CopyTo(output); }, null, token);
+                        if (NeedsBinaryRefresh(file, dest, token))
+                        {
+                            Files.CheckPath(file);
+                            Files.Atomic(dest, output => { using (var input = File.OpenRead(file)) input.CopyTo(output); }, null, token);
+                            log("Refreshed managed " + Path.GetFileName(file));
+                        }
                     }
                 }
             }
@@ -183,6 +191,21 @@ namespace Nirmal.Bootstrapper
                 ? String.Join(Path.PathSeparator.ToString(), deduped)
                 : String.Join(Path.PathSeparator.ToString(), deduped) + Path.PathSeparator + existingPath;
             return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { { "PATH", combined } };
+        }
+
+        private static string NormalizeRootKey(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return String.Empty;
+            string trimmed = path.Trim().Trim('"').Replace('/', '\\');
+            if (trimmed.Length <= 3) return trimmed;
+            return trimmed.TrimEnd('\\');
+        }
+
+        internal static bool NeedsBinaryRefresh(string source, string destination, CancellationToken token)
+        {
+            if (!File.Exists(destination)) return true;
+            if (new FileInfo(source).Length != new FileInfo(destination).Length) return true;
+            return !String.Equals(Files.Digest(source, token), Files.Digest(destination, token), StringComparison.OrdinalIgnoreCase);
         }
 
         static async Task<bool> Probe(string path, string[] args, Action<string> log, CancellationToken token)

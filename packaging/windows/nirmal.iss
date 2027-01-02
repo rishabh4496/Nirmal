@@ -102,15 +102,15 @@ Name: "{autodesktop}\Nirmal Studio"; Filename: "{app}\nirmal-studio.exe"; Workin
 
 [Run]
 #if IsPatch == "yes"
-Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=patch"; Flags: nowait; Check: not IsBootstrapMode
+Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=patch"; Flags: nowait; Check: not IsBootstrapMode and not IsInPlaceMode
 #else
 #if (IncludeRuntime == "yes") && (IncludeOfflineModels == "yes")
-Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=offline"; Flags: nowait; Check: not IsBootstrapMode and not WizardIsTaskSelected('offline') and not WizardIsTaskSelected('patch')
+Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=offline"; Flags: nowait; Check: not IsBootstrapMode and not IsInPlaceMode and not WizardIsTaskSelected('offline') and not WizardIsTaskSelected('patch')
 #else
-Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=auto"; Flags: nowait; Check: not IsBootstrapMode and not WizardIsTaskSelected('offline') and not WizardIsTaskSelected('patch')
+Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=auto"; Flags: nowait; Check: not IsBootstrapMode and not IsInPlaceMode and not WizardIsTaskSelected('offline') and not WizardIsTaskSelected('patch')
 #endif
-Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=offline --bundle=""{src}"""; Flags: nowait; Check: not IsBootstrapMode and WizardIsTaskSelected('offline')
-Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=patch"; Flags: nowait; Check: not IsBootstrapMode and WizardIsTaskSelected('patch') and not WizardIsTaskSelected('offline')
+Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=offline --bundle=""{src}"""; Flags: nowait; Check: not IsBootstrapMode and not IsInPlaceMode and WizardIsTaskSelected('offline')
+Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=patch"; Flags: nowait; Check: not IsBootstrapMode and not IsInPlaceMode and WizardIsTaskSelected('patch') and not WizardIsTaskSelected('offline')
 #endif
 
 [UninstallDelete]
@@ -126,6 +126,11 @@ var
 function IsBootstrapMode: Boolean;
 begin
   Result := ExpandConstant('{param:BOOTSTRAP|0}') = '1';
+end;
+
+function IsInPlaceMode: Boolean;
+begin
+  Result := ExpandConstant('{param:INPLACE|0}') = '1';
 end;
 
 function ValidFolder(const Value: String): Boolean;
@@ -155,7 +160,7 @@ var
   FoundPatch: Boolean;
 begin
   Result := True;
-  if IsBootstrapMode then
+  if IsBootstrapMode and not IsInPlaceMode then
   begin
     ModelDirArg := ExpandConstant('{param:MODELDIR|}');
     Result := ValidFolder(ModelDirArg);
@@ -247,7 +252,7 @@ function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   Result := False;
 #if IsPatch != "yes"
-  Result := IsBootstrapMode and ((PageID = ModelPage.ID) or (PageID = PackPage.ID));
+  Result := (IsBootstrapMode or IsInPlaceMode) and ((PageID = ModelPage.ID) or (PageID = PackPage.ID));
 #endif
 end;
 
@@ -260,6 +265,8 @@ begin
   if CompareText(RemoveBackslashUnlessRoot(WizardDirValue), RemoveBackslashUnlessRoot(PatchFolder)) <> 0 then
     Result := 'Patch location does not match the installed Studio folder.';
 #else
+  if IsInPlaceMode then
+    exit;
   if IsBootstrapMode then Folder := ExpandConstant('{param:MODELDIR|}')
   else Folder := Trim(ModelPage.Values[0]);
   if not ValidFolder(Folder) or not ForceDirectories(Folder) then
@@ -273,6 +280,7 @@ var
 begin
 #if IsPatch != "yes"
   if CurStep <> ssPostInstall then exit;
+  if IsInPlaceMode then exit;
   DataDir := ExpandConstant('{localappdata}\Nirmal\');
   ForceDirectories(DataDir);
   if IsBootstrapMode then Folder := ExpandConstant('{param:MODELDIR|}')
@@ -311,9 +319,36 @@ begin
   Result := True;
 end;
 
+function HasReparsePointInPath(const Target: String): Boolean;
+var
+  FindRec: TFindRec;
+  Norm, Parent: String;
+begin
+  Result := False;
+  Norm := RemoveBackslashUnlessRoot(Trim(Target));
+  while Length(Norm) > 3 do
+  begin
+    if FindFirst(Norm, FindRec) then
+    begin
+      try
+        if (FindRec.Attributes and $00000400) <> 0 then
+        begin
+          Result := True;
+          exit;
+        end;
+      finally
+        FindClose(FindRec);
+      end;
+    end;
+    Parent := RemoveBackslashUnlessRoot(ExtractFileDir(Norm));
+    if (Parent = '') or (CompareText(Parent, Norm) = 0) then break;
+    Norm := Parent;
+  end;
+end;
+
 procedure SafeDeleteDir(const Target: String);
 begin
-  if IsSafeCacheDeletePath(Target) and DirExists(Target) then
+  if IsSafeCacheDeletePath(Target) and DirExists(Target) and not HasReparsePointInPath(Target) then
     DelTree(Target, True, True, True);
 end;
 
