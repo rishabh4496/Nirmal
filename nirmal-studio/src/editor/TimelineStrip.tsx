@@ -152,7 +152,7 @@ export function TimelineStrip({ connection, isStillImage, activeDrawer, onSelect
             <button
               type="button"
               className="op-btn op-transport-icon op-transport-mute"
-              aria-label={muted ? 'Unmute' : 'Mute'}
+              aria-label="Mute audio"
               aria-pressed={muted}
               disabled={!media}
               onClick={() => timelineActions.toggleMuted()}
@@ -172,7 +172,8 @@ export function TimelineStrip({ connection, isStillImage, activeDrawer, onSelect
             <button type="button" className="op-btn" disabled={!media} onClick={() => setTrimAtPlayhead('out')}>Set Out</button>
             <span className="op-grow" />
             {selected && (
-              <button type="button" className="op-btn" aria-pressed={!selected.included} onClick={() => void toggle(selected)}>
+              // Action button: the visible verb flips with state, so it carries no aria-pressed (that would contradict the name).
+              <button type="button" className="op-btn" onClick={() => void toggle(selected)}>
                 {selected.included ? 'Exclude span' : 'Include span'}
               </button>
             )}

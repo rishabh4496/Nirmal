@@ -74,7 +74,7 @@ export function LoraSection({ connection }: { connection: CoreConnection }) {
     <Section id="lora" title="LoRA Modules" summary={`${enabled} enabled`} defaultOpen={modules.length > 0}>
       {status && (
         <Note>
-          nemo_lora QLoRA tooling: {status.nemoFrameworkQlora.reason}
+          nemo_lora QLoRA tooling: {status.nemoFrameworkQlora.reason}{' '}
           Adapter inference uses the local LTX worker with per-adapter strength (0.00–2.00).
         </Note>
       )}

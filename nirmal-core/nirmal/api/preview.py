@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import contextlib
 import gc
 import hashlib
@@ -54,7 +54,8 @@ SUPPORTED_STILL_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
 SUPPORTED_VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     {".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".mts", ".ts", ".webm", ".wmv"}
 )
-MAX_STAGED_UPLOAD_BYTES = 512 * 1024 * 1024
+STAGE_UPLOAD_MAX_BYTES = 512 * 1024 * 1024
+MAX_STAGED_UPLOAD_BYTES = STAGE_UPLOAD_MAX_BYTES
 MAX_STAGED_UPLOAD_FILES = 24
 MAX_STAGED_UPLOAD_CACHE_BYTES = 2 * 1024 * 1024 * 1024
 REFERENCE_FACE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -69,6 +70,10 @@ class _PreviewFault(Exception):
         self.status = status
         self.code = code
         self.message = message
+
+
+class StageUploadTooLarge(Exception):
+    """Raised by the security middleware when a streamed stage upload exceeds its cap."""
 
 
 class _PreviewBody(BaseModel):
@@ -1576,7 +1581,15 @@ def _preview_subtitle_at(
         raise RuntimeError("FFmpeg is not installed; cannot extract audio for subtitle preview.")
     subtitle_engine = importlib.import_module("nirmal.subtitles.engine")
     generate_subtitles = subtitle_engine.generate_subtitles
-    resolved_model_root = Path(model_root) if model_root is not None else subtitle_engine.local_model_root()
+    if model_root is not None:
+        resolved_model_root = Path(model_root)
+    else:
+        default_root = getattr(subtitle_engine, "_default_subtitles_root", None)
+        resolved_model_root = (
+            Path(default_root())
+            if callable(default_root)
+            else Path(subtitle_engine.local_model_root)
+        )
 
     start_sec = max(0.0, float(timestamp_seconds) - 3.5)
     duration_sec = 7.0
@@ -1724,13 +1737,25 @@ class _MediaTicket:
 _PROXY_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nirmal-proxy")
 _PROXY_PROCESS_LOCK = threading.RLock()
 _PROXY_PROCESSES: set[subprocess.Popen[Any]] = set()
+_PROXY_FUTURES: set[Future[Any]] = set()
+_PROXY_SHUTTING_DOWN = False
 _DEFAULT_SUBPROCESS_RUN = subprocess.run
 
 
-def shutdown_preview_resources(timeout_seconds: float = 2.0) -> int:
-    """Terminate currently running preview proxy FFmpeg processes."""
+def start_preview_resources() -> None:
+    """Allow proxy work after the Core preview lifespan starts."""
+    global _PROXY_SHUTTING_DOWN
     with _PROXY_PROCESS_LOCK:
+        _PROXY_SHUTTING_DOWN = False
+
+
+def shutdown_preview_resources(timeout_seconds: float = 2.0) -> int:
+    """Terminate preview proxy FFmpeg processes and release warm preview state."""
+    global _PROXY_SHUTTING_DOWN
+    with _PROXY_PROCESS_LOCK:
+        _PROXY_SHUTTING_DOWN = True
         processes = tuple(_PROXY_PROCESSES)
+        futures = tuple(_PROXY_FUTURES)
         for process in processes:
             if process.poll() is None:
                 try:
@@ -1754,6 +1779,14 @@ def shutdown_preview_resources(timeout_seconds: float = 2.0) -> int:
             stopped += 1
         with _PROXY_PROCESS_LOCK:
             _PROXY_PROCESSES.discard(process)
+    for future in futures:
+        try:
+            future.result(timeout=max(0.0, deadline - time.monotonic()))
+        except Exception:
+            continue
+    warm_session = globals().get("_WARM_SESSION")
+    if warm_session is not None:
+        warm_session.unload()
     return stopped
 
 
@@ -1962,6 +1995,8 @@ class _MediaTicketStore:
                         if sys.platform == "win32":
                             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
                         with _PROXY_PROCESS_LOCK:
+                            if _PROXY_SHUTTING_DOWN:
+                                return None
                             process = subprocess.Popen(command, **popen_kwargs)
                             _PROXY_PROCESSES.add(process)
                         try:
@@ -2055,7 +2090,19 @@ class _MediaTicketStore:
                     self._proxy_inflight.discard(key)
 
         try:
-            _PROXY_EXECUTOR.submit(build)
+            with _PROXY_PROCESS_LOCK:
+                if _PROXY_SHUTTING_DOWN:
+                    with self._lock:
+                        self._proxy_inflight.discard(key)
+                    return
+                future = _PROXY_EXECUTOR.submit(build)
+                _PROXY_FUTURES.add(future)
+
+                def forget_future(completed: Future[Any]) -> None:
+                    with _PROXY_PROCESS_LOCK:
+                        _PROXY_FUTURES.discard(completed)
+
+                future.add_done_callback(forget_future)
         except RuntimeError:
             with self._lock:
                 self._proxy_inflight.discard(key)
@@ -4208,6 +4255,8 @@ def create_preview_router(
                 temporary.unlink(missing_ok=True)
             await asyncio.to_thread(_prune_staged_uploads, stage_root, preserve=staged_path)
             return {"path": str(staged_path.resolve()), "name": safe_name, "size_bytes": size}
+        except StageUploadTooLarge:
+            return _fault_response(_PreviewFault(413, "payload_too_large", "Staged uploads are limited to 512 MiB."))
         except _PreviewFault as exc:
             return _fault_response(exc)
         except OSError as exc:
@@ -4384,8 +4433,8 @@ def create_preview_router(
         shutdown_preview_resources()
         _RENDERED_FRAME_CACHE.clear()
         _DECODED_FRAME_CACHE.clear()
-        _WARM_SESSION.unload()
         count, cuda_cache_cleared = _CACHE.unload()
+        start_preview_resources()
         return {"unloaded_models": count, "cuda_cache_cleared": cuda_cache_cleared}
 
     @v2_router.websocket("/ws")

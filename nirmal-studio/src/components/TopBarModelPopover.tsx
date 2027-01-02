@@ -76,6 +76,11 @@ function downloadLabel(state: string): string {
   return state && state !== 'idle' ? state : ''
 }
 
+function downloadTerminalNotice(name: string, reason: string | null): string {
+  if (name === 'failed') return reason ? `Model download failed: ${reason}` : 'A model download failed.'
+  return name === 'cancelled' ? 'Model download cancelled.' : 'A model download finished.'
+}
+
 export function TopBarModelPopover({
   connection,
   onOpenModelsTab,
@@ -91,6 +96,9 @@ export function TopBarModelPopover({
   const [hfToken, setHfToken] = useState('')
   const [statusMessage, setStatusMessage] = useState('')
   const wrapperRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  // Focus returns to the trigger only when it was inside the popover; outside pointer closes never steal focus.
+  const closePanel = useCallback(() => { setOpen(false); if (wrapperRef.current?.contains(document.activeElement)) triggerRef.current?.focus() }, [])
   const connected = connection.connected && connection.port !== null && Boolean(connection.sessionToken)
   const activeIds = useMemo(() => models.filter(isDownloading).map((model) => model.model_id), [models])
   const activeKey = activeIds.join('|')
@@ -129,7 +137,7 @@ export function TopBarModelPopover({
       if (event.target instanceof Node && !wrapperRef.current?.contains(event.target)) setOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false)
+      if (event.key === 'Escape') closePanel()
     }
     document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
@@ -137,7 +145,7 @@ export function TopBarModelPopover({
       document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
     }
-  }, [open])
+  }, [open, closePanel])
 
   useEffect(() => {
     if (!connected || !activeIds.length) return
@@ -152,12 +160,13 @@ export function TopBarModelPopover({
         state: await getModelDownloadSnapshot(connection, modelId, fetchImpl, controller.signal),
       })))
       if (!stopped) {
-        const terminalObserved = results.some((result) => {
-          if (result.status !== 'fulfilled' || !result.value.state) return false
-          const state = result.value.state
-          const name = typeof state === 'string' ? state : typeof state.state === 'string' ? state.state : null
-          return name !== null && name !== 'downloading' && name !== 'verifying'
-        })
+        const terminal = results.flatMap((result) => {
+          const state = result.status === 'fulfilled' ? result.value.state : null
+          const name = typeof state === 'string' ? state : typeof state?.state === 'string' ? state.state : ''
+          if (!state || !name || name === 'downloading' || name === 'verifying') return []
+          const reason = typeof state === 'object' && typeof state.reason === 'string' ? state.reason.trim() || null : null
+          return [{ name, reason }]
+        })[0]
         setModels((current) => current.map((model) => {
           const result = results.find((entry) => entry.status === 'fulfilled' && entry.value.modelId === model.model_id)
           if (!result || result.status !== 'fulfilled' || !result.value.state) return model
@@ -168,8 +177,8 @@ export function TopBarModelPopover({
           }, model)
           return next
         }))
-        if (terminalObserved) {
-          setStatusMessage('A model download finished. Refreshing model readiness…')
+        if (terminal) {
+          setStatusMessage(downloadTerminalNotice(terminal.name, terminal.reason))
           void refreshHub(false)
           onModelsChanged?.()
         }
@@ -248,22 +257,15 @@ export function TopBarModelPopover({
   return (
     <div className="nrm-model-widget" ref={wrapperRef}>
       <style>{MODEL_POPOVER_STYLES}</style>
-      <button
-        type="button"
-        className="nrm-model-trigger"
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        aria-label={`Model Hub status: ${pillLabel}`}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <IconLayers size={14} />
-        <span className="nrm-model-trigger-label">{pillLabel}</span>
+      <button type="button" ref={triggerRef} className="nrm-model-trigger" aria-expanded={open} aria-haspopup="dialog"
+        aria-label={`Model Hub status: ${pillLabel}`} onClick={() => setOpen((value) => !value)}>
+        <IconLayers size={14} /><span className="nrm-model-trigger-label">{pillLabel}</span>
       </button>
       {open ? (
         <section className="nrm-popover-panel nrm-model-panel" role="dialog" aria-label="Quick Model Hub controls">
           <div className="nrm-model-panel-head">
             <h2>Model status</h2>
-            <button type="button" className="nrm-model-close" aria-label="Close Model Hub status" onClick={() => setOpen(false)}>
+            <button type="button" className="nrm-model-close" aria-label="Close Model Hub status" onClick={closePanel}>
               <IconX size={16} />
             </button>
           </div>

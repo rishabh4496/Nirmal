@@ -70,7 +70,13 @@ from .capabilities import SUBTITLE_CHECKPOINTS, CapabilityCache
 from .jobs import GpuWorkGate, ScanJobDispatcher, _restore_worker
 from .lora import create_lora_router
 from .model_hub import LocalRuntime, ModelHub, ModelHubError, create_model_hub_router, detector_reason_for_root
-from .preview import create_preview_router
+from .preview import (
+    STAGE_UPLOAD_MAX_BYTES,
+    StageUploadTooLarge,
+    create_preview_router,
+    shutdown_preview_resources,
+    start_preview_resources,
+)
 from .registry import (
     BY_ID,
     REGISTRY,
@@ -366,6 +372,11 @@ class _SecurityMiddleware:
             return
 
         path = str(scope.get("path", ""))
+        is_stage_upload = (
+            scope.get("method", "").upper() == "POST"
+            and path == "/api/v1/preview/stage-upload"
+        )
+        body_limit = STAGE_UPLOAD_MAX_BYTES if is_stage_upload else self._max_body_bytes
         is_v1_path = path.startswith("/api/v1/")
         is_v2_path = path.startswith("/api/v2/")
         allowed_origin_header = origins[0] if (is_v1_path or is_v2_path) and origin_ok and len(origins) == 1 else None
@@ -457,12 +468,29 @@ class _SecurityMiddleware:
         for key, value in scope.get("headers", []):
             if key.lower() == b"content-length":
                 try:
-                    if int(value) > self._max_body_bytes:
-                        await _error_response(send_cors, 413, "request_too_large", "The request body is too large.")
+                    if int(value) > body_limit:
+                        code = "payload_too_large" if is_stage_upload else "request_too_large"
+                        message = "Staged uploads are limited to 512 MiB." if is_stage_upload else "The request body is too large."
+                        await _error_response(send_cors, 413, code, message)
                         return
                 except ValueError:
                     await _error_response(send_cors, 400, "validation_error", "The Content-Length header is malformed.")
                     return
+
+        if is_stage_upload:
+            byte_count = 0
+
+            async def counted_receive() -> dict[str, Any]:
+                nonlocal byte_count
+                message = await receive()
+                if message["type"] == "http.request":
+                    byte_count += len(message.get("body", b""))
+                    if byte_count > body_limit:
+                        raise StageUploadTooLarge()
+                return message
+
+            await self.app(scope, counted_receive, send_cors)
+            return
 
         chunks: list[bytes] = []
         byte_count = 0
@@ -1402,6 +1430,7 @@ def create_app(
     closing = False
 
     async def startup() -> None:
+        start_preview_resources()
         install_asyncio_exception_handler(asyncio.get_running_loop(), log_buffer)
         await asyncio.to_thread(store.initialize)
         await asyncio.to_thread(store.recover_interrupted)
@@ -1422,6 +1451,7 @@ def create_app(
     async def shutdown() -> None:
         nonlocal closing
         closing = True
+        await asyncio.to_thread(shutdown_preview_resources)
         import_stop.set()
         pending_imports = list(import_tasks)
         if pending_imports:

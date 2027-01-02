@@ -31,9 +31,10 @@ export async function openValidatedOutputInExplorer(
     await (invokeImpl ?? invoke)('open_output_in_explorer', { path })
     return { ok: true, message: 'Opened in Explorer.' }
   } catch (error) {
-    return {
-      ok: false,
-      message: error instanceof Error ? error.message : 'Could not open the output in Explorer.',
-    }
+    // Tauri `Result<String, String>` commands reject with a raw string, not an Error instance.
+    const message = error instanceof Error
+      ? error.message
+      : typeof error === 'string' && error.trim() ? error.trim() : 'Could not open the output in Explorer.'
+    return { ok: false, message }
   }
 }

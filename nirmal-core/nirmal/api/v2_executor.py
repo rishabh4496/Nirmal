@@ -47,6 +47,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from fractions import Fraction
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1782,6 +1783,7 @@ class ProductionV2Executor:
         self._progress_interval = progress_interval_seconds
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._stop_events: dict[str, threading.Event] = {}
+        self._worker_futures: dict[str, asyncio.Future[Any]] = {}
         self._performance_mode_metadata: dict[str, str] = {}
         self._metadata_lock = threading.Lock()
         self._video_slot: asyncio.Lock | None = None
@@ -1883,18 +1885,48 @@ class ProductionV2Executor:
             stop_event.set()
         if self._tasks:
             tasks = tuple(self._tasks.values())
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(*tasks, return_exceptions=True),
-                    timeout=5.0,
-                )
-            except TimeoutError:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                logger.warning("Timed out waiting for v2 executor tasks to close; cancelled remaining tasks.")
+            _done, pending = await asyncio.wait(tasks, timeout=5.0)
+            if pending:
+                for task in pending:
+                    task.cancel()
+                # Worker awaits are shielded and drained after cancellation. This
+                # can extend shutdown beyond the initial grace period, but keeps
+                # cleanup, store access, and GPU ownership valid until threads exit.
+                await asyncio.gather(*pending, return_exceptions=True)
+                logger.warning("V2 executor tasks exceeded the shutdown grace period and were drained after cancellation was requested.")
         with self._metadata_lock:
             self._performance_mode_metadata.clear()
+
+    async def _run_worker_thread(
+        self,
+        job_id: str,
+        stop_event: threading.Event,
+        function: Callable[..., Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Run blocking work without allowing task cancellation to outlive its resources."""
+        loop = asyncio.get_running_loop()
+        worker = loop.run_in_executor(None, partial(function, *args, **kwargs))
+        self._worker_futures[job_id] = worker
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            stop_event.set()
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except BaseException:
+                    break
+            if worker.done() and not worker.cancelled():
+                with contextlib.suppress(BaseException):
+                    worker.result()
+            raise
+        finally:
+            if self._worker_futures.get(job_id) is worker:
+                self._worker_futures.pop(job_id, None)
 
     async def _run(
         self,
@@ -1945,7 +1977,7 @@ class ProductionV2Executor:
             extra={"source": "job", "job_id": job_id, "stage": stage},
         )
         try:
-            started = await asyncio.to_thread(self._store.begin_v2_subtitle_execution, job_id)
+            started = await self._run_worker_thread(job_id, stop_event, self._store.begin_v2_subtitle_execution, job_id)
             if not started:
                 return
 
@@ -1969,7 +2001,9 @@ class ProductionV2Executor:
                     return
             model_root = self._runtime.subtitle_model_root()
             try:
-                result = await asyncio.to_thread(
+                result = await self._run_worker_thread(
+                    job_id,
+                    stop_event,
                     _call_with_supported_kwargs,
                     self._bindings.generate_subtitles,
                     source,
@@ -1998,7 +2032,9 @@ class ProductionV2Executor:
                 extra={"source": "job", "job_id": job_id, "stage": stage},
             )
             try:
-                mux_result = await asyncio.to_thread(
+                mux_result = await self._run_worker_thread(
+                    job_id,
+                    stop_event,
                     mux_generated_english_subtitles,
                     video_path=source,
                     subtitle_path=subtitle_path,
@@ -2019,7 +2055,9 @@ class ProductionV2Executor:
                     "source_subtitle_streams_preserved": mux_result.source_subtitle_streams_preserved,
                     "video_reencoded": mux_result.video_reencoded,
                 }
-                outcome = await asyncio.to_thread(
+                outcome = await self._run_worker_thread(
+                    job_id,
+                    stop_event,
                     self._store.commit_v2_subtitle_output,
                     job_id,
                     verification=verification,
@@ -2054,18 +2092,24 @@ class ProductionV2Executor:
                 exc_info=exc,
                 extra={"source": "job", "job_id": job_id, "stage": exc.stage or stage},
             )
-            await asyncio.to_thread(self._store.fail_v2_subtitle_execution, job_id, exc.code)
+            await self._run_worker_thread(job_id, stop_event, self._store.fail_v2_subtitle_execution, job_id, exc.code)
         except Exception as exc:  # noqa: BLE001 - persist a truthful failed job for unexpected stage errors
             logger.error(
                 "Subtitle-only v2 job failed unexpectedly.",
                 exc_info=exc,
                 extra={"source": "job", "job_id": job_id, "stage": stage},
             )
-            await asyncio.to_thread(self._store.fail_v2_subtitle_execution, job_id, "subtitle_execution_failed")
+            await self._run_worker_thread(
+                job_id,
+                stop_event,
+                self._store.fail_v2_subtitle_execution,
+                job_id,
+                "subtitle_execution_failed",
+            )
         finally:
             if gpu_held and self._gpu_gate is not None:
                 self._gpu_gate.release(gpu_owner)
-            await asyncio.to_thread(_release_cuda_memory)
+            await self._run_worker_thread(job_id, stop_event, _release_cuda_memory)
             with contextlib.suppress(OSError):
                 if candidate is not None:
                     candidate.unlink(missing_ok=True)
@@ -2075,17 +2119,17 @@ class ProductionV2Executor:
     async def _at_work_boundary(self, job_id: str, stop_event: threading.Event) -> bool:
         """Honor Stop and Pause only between subtitle inference and mux work units."""
         while True:
-            snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
+            snapshot = await self._run_worker_thread(job_id, stop_event, self._store.get_v2_job, job_id)
             if stop_event.is_set() or snapshot["state"] in _STOP_STATES:
                 return False
             if snapshot["state"] == "assembling" and snapshot.get("requested_action") == "pause":
-                await asyncio.to_thread(self._store.pause_v2_subtitle_execution, job_id)
+                await self._run_worker_thread(job_id, stop_event, self._store.pause_v2_subtitle_execution, job_id)
                 continue
             if snapshot["state"] == "paused":
                 await asyncio.sleep(0.05)
                 continue
             if snapshot["state"] == "queued":
-                await asyncio.to_thread(self._store.begin_v2_subtitle_execution, job_id)
+                await self._run_worker_thread(job_id, stop_event, self._store.begin_v2_subtitle_execution, job_id)
                 continue
             return snapshot["state"] == "assembling"
 
@@ -2133,7 +2177,7 @@ class ProductionV2Executor:
                 stages=V2_MODE_STAGES[mode],
             )
             self._verify_input_identity(ctx.source, request.get("input_identity"))
-            await asyncio.to_thread(self._execute_pipeline, ctx)
+            await self._run_worker_thread(job_id, stop_event, self._execute_pipeline, ctx)
             outcome = "completed"
             logger.info(
                 "v2 video job completed; output verification and publish passed.",
@@ -2152,7 +2196,9 @@ class ProductionV2Executor:
                     "stage": exc.stage or (ctx.control.current_stage if ctx else "start"),
                 },
             )
-            failed = await asyncio.to_thread(
+            failed = await self._run_worker_thread(
+                job_id,
+                stop_event,
                 self._store.fail_v2_execution,
                 job_id,
                 exc.code,
@@ -2173,7 +2219,9 @@ class ProductionV2Executor:
                     "stage": ctx.control.current_stage if ctx else "start",
                 },
             )
-            failed = await asyncio.to_thread(
+            failed = await self._run_worker_thread(
+                job_id,
+                stop_event,
                 self._store.fail_v2_execution,
                 job_id,
                 "v2_execution_failed",
@@ -2183,13 +2231,15 @@ class ProductionV2Executor:
             if failed.get("state") in _STOP_STATES or failed.get("requested_action") in {"stop", "cancel"}:
                 outcome = "stopped"
         finally:
-            if ctx is not None:
-                await asyncio.to_thread(self._cleanup, ctx, outcome, keep_parts)
-            if gpu_held and self._gpu_gate is not None:
-                self._gpu_gate.release(gpu_owner)
-            if slot_held and self._video_slot is not None:
-                self._video_slot.release()
-            await asyncio.to_thread(_release_cuda_memory)
+            try:
+                if ctx is not None:
+                    await self._run_worker_thread(job_id, stop_event, self._cleanup, ctx, outcome, keep_parts)
+            finally:
+                if gpu_held and self._gpu_gate is not None:
+                    self._gpu_gate.release(gpu_owner)
+                if slot_held and self._video_slot is not None:
+                    self._video_slot.release()
+                await self._run_worker_thread(job_id, stop_event, _release_cuda_memory)
 
     async def _acquire_slot(self, stop_event: threading.Event) -> bool:
         """Serialize video jobs while still honoring a Stop that arrives during the wait."""
@@ -2209,7 +2259,7 @@ class ProductionV2Executor:
         while not stop_event.is_set():
             if self._gpu_gate.try_acquire(owner):
                 return True
-            snapshot = await asyncio.to_thread(self._store.get_v2_job, job_id)
+            snapshot = await self._run_worker_thread(job_id, stop_event, self._store.get_v2_job, job_id)
             if snapshot["state"] in _STOP_STATES:
                 return False
             await asyncio.sleep(0.25)

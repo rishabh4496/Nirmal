@@ -13,6 +13,7 @@ import importlib.metadata
 import json
 import math
 import os
+import re
 import stat
 import threading
 import tempfile
@@ -362,6 +363,12 @@ def _regular_file(path: Path) -> bool:
         return False
 
 
+def _path_is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or (
+        hasattr(os.path, "isjunction") and os.path.isjunction(path)
+    )
+
+
 def _validate_local_checkpoint(
     model_path: Path,
     checkpoint_spec: SubtitleCheckpointSpec | None = None,
@@ -375,7 +382,7 @@ def _validate_local_checkpoint(
     allowed_entries = frozenset(filename for filename, _ in pins) | frozenset(
         {"nirmal-revision.txt", ".gitattributes"}
     )
-    if not model_path.is_dir() or model_path.is_symlink():
+    if not model_path.is_dir() or _path_is_link_or_junction(model_path):
         return "model_missing", f"Pinned checkpoint directory is missing: {model_path}"
 
     try:
@@ -389,11 +396,13 @@ def _validate_local_checkpoint(
             "Checkpoint contains unmanifested files or directories: " + ", ".join(unmanifested),
         )
     gitattributes = model_path / ".gitattributes"
-    if os.path.lexists(gitattributes) and not _regular_file(gitattributes):
+    if os.path.lexists(gitattributes) and (
+        _path_is_link_or_junction(gitattributes) or not _regular_file(gitattributes)
+    ):
         return "unmanifested_artifact", "Optional .gitattributes entry must be a regular file."
 
     marker = model_path / "nirmal-revision.txt"
-    if not _regular_file(marker):
+    if _path_is_link_or_junction(marker) or not _regular_file(marker):
         return (
             "revision_marker_missing",
             "Pinned checkpoint needs a regular nirmal-revision.txt containing "
@@ -412,7 +421,7 @@ def _validate_local_checkpoint(
 
     for filename, expected_hash in pins:
         artifact = model_path / filename
-        if not _regular_file(artifact):
+        if _path_is_link_or_junction(artifact) or not _regular_file(artifact):
             return "artifact_missing", f"Pinned checkpoint file is missing or not a regular file: {filename}"
         try:
             actual_hash = _cached_sha256(artifact) if use_cache else _sha256(artifact)
@@ -589,7 +598,7 @@ def engine_status(
 def list_subtitle_model_statuses(
     model_root: str | os.PathLike[str] | None = None,
     *,
-    use_cache: bool = True,
+    use_cache: bool = False,
 ) -> tuple[SubtitleEngineStatus, ...]:
     """Return local readiness for every reviewed subtitle checkpoint."""
     return tuple(
@@ -652,7 +661,11 @@ def format_srt(cues: Iterable[SubtitleCue]) -> str:
             raise ValueError("SRT cue timestamps must be numeric.") from exc
         if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end < start:
             raise ValueError("SRT cue timestamps must be finite, nonnegative, and ordered.")
-        text = str(cue.text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        text = re.sub(
+            r"\n{2,}",
+            "\n",
+            str(cue.text or "").replace("\r\n", "\n").replace("\r", "\n"),
+        ).strip()
         if not text:
             continue
         start_ms = math.floor(start * 1000 + 0.5)
@@ -665,13 +678,7 @@ def format_srt(cues: Iterable[SubtitleCue]) -> str:
 
 def _write_srt_sidecar(path: Path, content: str) -> None:
     """Write a UTF-8 SRT beside its output with an atomic same-directory replace."""
-    if path.suffix.casefold() != ".srt":
-        raise SubtitleEngineError("invalid_sidecar_path", "Subtitle sidecar path must end with .srt.")
-    if not path.parent.is_dir():
-        raise SubtitleEngineError(
-            "sidecar_directory_missing",
-            f"Subtitle sidecar directory does not exist: {path.parent}",
-        )
+    _validate_sidecar_srt_path(path)
 
     temporary_path: Path | None = None
     try:
@@ -701,6 +708,27 @@ def _write_srt_sidecar(path: Path, content: str) -> None:
                 temporary_path.unlink()
             except FileNotFoundError:
                 pass
+
+
+def _validate_sidecar_srt_path(path: Path) -> None:
+    if path.suffix.casefold() != ".srt":
+        raise SubtitleEngineError("invalid_sidecar_path", "Subtitle sidecar path must end with .srt.")
+    if not path.parent.is_dir():
+        raise SubtitleEngineError(
+            "sidecar_directory_missing",
+            f"Subtitle sidecar directory does not exist: {path.parent}",
+        )
+    for candidate in (path, *path.parents):
+        if _path_is_link_or_junction(candidate):
+            raise SubtitleEngineError(
+                "unsafe_sidecar_path",
+                f"Subtitle sidecar path must not pass through a symlink or junction: {candidate}",
+            )
+    if path.exists() and not path.is_file():
+        raise SubtitleEngineError(
+            "invalid_sidecar_path",
+            f"Subtitle sidecar destination is not a regular file: {path}",
+        )
 
 
 @cache
@@ -741,6 +769,8 @@ def generate_subtitles(
     if task not in ("auto", "transcribe", "translate"):
         raise ValueError("task must be 'auto', 'transcribe', or 'translate'.")
     sidecar_path = Path(sidecar_srt_path).expanduser() if sidecar_srt_path is not None else None
+    if sidecar_path is not None:
+        _validate_sidecar_srt_path(sidecar_path)
     try:
         source_path = Path(source).expanduser().resolve(strict=True)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:

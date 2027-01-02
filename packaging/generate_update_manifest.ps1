@@ -66,6 +66,195 @@ function Assert-NotReparsePoint {
     }
 }
 
+function Assert-NoReparseInLineage {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPath,
+        [string]$Label = 'path'
+    )
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
+        return
+    }
+    $rawTrimmed = $TargetPath.Trim()
+    $rawCandidate = if ([System.IO.Path]::IsPathRooted($rawTrimmed)) {
+        $rawTrimmed
+    } else {
+        Join-Path $root $rawTrimmed
+    }
+    $candidates = New-Object 'System.Collections.Generic.List[string]'
+    if ($rawCandidate -match '(?:^|[\\/])\.\.(?:[\\/]|$)') {
+        $rawRoot = [System.IO.Path]::GetPathRoot($rawCandidate)
+        if (-not [string]::IsNullOrEmpty($rawRoot)) {
+            $rawRest = $rawCandidate.Substring($rawRoot.Length).TrimStart('\', '/')
+            $acc = $rawRoot
+            foreach ($seg in ($rawRest -split '[\\/]+')) {
+                if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.') {
+                    continue
+                }
+                if ($seg -eq '..') {
+                    $parent = [System.IO.Path]::GetDirectoryName($acc.TrimEnd('\', '/'))
+                    if (-not [string]::IsNullOrEmpty($parent)) {
+                        $acc = $parent
+                    }
+                    continue
+                }
+                $acc = Join-Path $acc $seg
+                [void]$candidates.Add($acc)
+            }
+        }
+    }
+    $full = [System.IO.Path]::GetFullPath($rawCandidate)
+    [void]$candidates.Add($full)
+
+    $checked = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($candidate in $candidates) {
+        $pathRoot = [System.IO.Path]::GetPathRoot($candidate)
+        if ([string]::IsNullOrEmpty($pathRoot)) {
+            throw "Refusing to use unrooted path for ${Label}: $TargetPath"
+        }
+        $curr = $pathRoot
+        $rest = $candidate.Substring($pathRoot.Length).TrimStart('\', '/')
+        $steps = New-Object 'System.Collections.Generic.List[string]'
+        [void]$steps.Add($curr)
+        if (-not [string]::IsNullOrEmpty($rest)) {
+            foreach ($part in ($rest -split '[\\/]+')) {
+                if ([string]::IsNullOrEmpty($part) -or $part -eq '.') {
+                    continue
+                }
+                $curr = Join-Path $curr $part
+                [void]$steps.Add($curr)
+            }
+        }
+        foreach ($step in $steps) {
+            if (-not $checked.Add($step)) {
+                continue
+            }
+            if (-not (Test-Path -LiteralPath $step)) {
+                break
+            }
+            $item = Get-Item -LiteralPath $step -Force -ErrorAction Stop
+            $attrs = [System.IO.File]::GetAttributes($step)
+            if ((($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or
+                (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                throw "Security violation: refusing to use reparse point/symlink/junction in ${Label} lineage: $step (target: $TargetPath)"
+            }
+        }
+    }
+}
+
+function Resolve-PhysicalPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not ([System.Management.Automation.PSTypeName]'NirmalPackagingNativePath').Type) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class NirmalPackagingNativePath {
+    private const uint FILE_READ_ATTRIBUTES = 0x0080;
+    private const uint FILE_SHARE_READ = 0x00000001;
+    private const uint FILE_SHARE_WRITE = 0x00000002;
+    private const uint FILE_SHARE_DELETE = 0x00000004;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern uint GetFinalPathNameByHandleW(
+        SafeFileHandle hFile,
+        StringBuilder lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags
+    );
+
+    public static string GetFinalPath(string path) {
+        using (SafeFileHandle handle = CreateFileW(
+            path,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            IntPtr.Zero
+        )) {
+            if (handle.IsInvalid) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Unable to open handle for physical path resolution: " + path);
+            }
+            StringBuilder sb = new StringBuilder(512);
+            uint result = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
+            if (result == 0) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Unable to resolve final physical path: " + path);
+            }
+            if (result >= sb.Capacity) {
+                sb = new StringBuilder((int)result + 1);
+                result = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
+                if (result == 0 || result >= sb.Capacity) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Unable to resolve final physical path: " + path);
+                }
+            }
+            string finalPath = sb.ToString();
+            if (finalPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
+                return @"\\" + finalPath.Substring(8);
+            }
+            if (finalPath.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase)) {
+                return finalPath.Substring(4);
+            }
+            return finalPath;
+        }
+    }
+}
+'@
+    }
+    $normalizedInput = if ($Path -match '\A[A-Za-z]:\z') { $Path + '\' } else { $Path }
+    $full = [System.IO.Path]::GetFullPath($normalizedInput)
+    $existing = $full
+    $tail = New-Object 'System.Collections.Generic.List[string]'
+    while (-not (Test-Path -LiteralPath $existing)) {
+        $leaf = [System.IO.Path]::GetFileName($existing.TrimEnd('\', '/'))
+        $parent = [System.IO.Path]::GetDirectoryName($existing.TrimEnd('\', '/'))
+        if ([string]::IsNullOrEmpty($parent) -or [string]::Equals($parent, $existing, [System.StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        [void]$tail.Insert(0, $leaf)
+        $existing = $parent
+    }
+    if (-not (Test-Path -LiteralPath $existing)) {
+        return $full
+    }
+    $resolved = [NirmalPackagingNativePath]::GetFinalPath($existing)
+    foreach ($segment in $tail) {
+        $resolved = Join-Path $resolved $segment
+    }
+    return [System.IO.Path]::GetFullPath($resolved)
+}
+
+function Assert-OutsideAssetDirectories {
+    param(
+        [Parameter(Mandatory = $true)][string]$CandidateDir,
+        [Parameter(Mandatory = $true)][string[]]$AssetDirectories,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    $physicalCandidate = (Resolve-PhysicalPath -Path $CandidateDir).TrimEnd('\', '/')
+    foreach ($assetDir in $AssetDirectories) {
+        $physicalAssetDir = (Resolve-PhysicalPath -Path $assetDir).TrimEnd('\', '/')
+        if (($physicalCandidate -ieq $physicalAssetDir) -or
+            $physicalCandidate.StartsWith($physicalAssetDir + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "$Label must be outside the validated release asset folder: $assetDir (physical: $physicalAssetDir)"
+        }
+    }
+}
+
 function Assert-StrictSemver {
     param([string]$Value, [string]$Label)
     if ($Value -cnotmatch $strictSemverPattern) {
@@ -104,11 +293,12 @@ function New-AssetRecord {
         [Parameter(Mandatory = $true)][string]$ExpectedExtension,
         [Parameter(Mandatory = $true)][string]$Label
     )
+    Assert-NoReparseInLineage -TargetPath $Path -Label "$Label file"
     $full = Resolve-InputPath -Path $Path
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
         throw "$Label file not found: $full"
     }
-    Assert-NotReparsePoint -Path $full -Label "$Label file"
+    Assert-NoReparseInLineage -TargetPath $full -Label "$Label file"
     $item = Get-Item -LiteralPath $full -Force
     if ([System.IO.Path]::GetExtension($item.Name).ToLowerInvariant() -ne $ExpectedExtension) {
         throw "$Label file must have the $ExpectedExtension extension: $full"
@@ -130,9 +320,10 @@ function New-AssetRecord {
 
 function Read-BootstrapperAssets {
     param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Kind)
+    Assert-NoReparseInLineage -TargetPath $Path -Label 'bootstrapper asset manifest'
     $full = Resolve-InputPath -Path $Path
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "Bootstrapper asset manifest not found: $full" }
-    Assert-NotReparsePoint -Path $full -Label 'bootstrapper asset manifest'
+    Assert-NoReparseInLineage -TargetPath $full -Label 'bootstrapper asset manifest'
     try { $manifest = Get-Content -LiteralPath $full -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { throw "Bootstrapper asset manifest is invalid JSON: $full" }
     $topKeys = @($manifest.PSObject.Properties.Name | Sort-Object -CaseSensitive)
@@ -240,9 +431,19 @@ try {
     }
 
     $outFull = Resolve-InputPath -Path $OutputPath
+    Assert-NoReparseInLineage -TargetPath $OutputPath -Label 'output manifest'
+    Assert-NoReparseInLineage -TargetPath $outFull -Label 'output manifest'
     $bootstrapperOutFull = if ([string]::IsNullOrWhiteSpace($BootstrapperMetadataPath)) { $null } else { Resolve-InputPath -Path $BootstrapperMetadataPath }
-    if ($null -ne $bootstrapperOutFull -and [string]::Equals($bootstrapperOutFull, $outFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw 'BootstrapperMetadataPath must be different from OutputPath.'
+    if ($null -ne $bootstrapperOutFull) {
+        Assert-NoReparseInLineage -TargetPath $BootstrapperMetadataPath -Label 'bootstrapper metadata output'
+        Assert-NoReparseInLineage -TargetPath $bootstrapperOutFull -Label 'bootstrapper metadata output'
+    }
+    if ($null -ne $bootstrapperOutFull) {
+        $physicalOut = Resolve-PhysicalPath -Path $outFull
+        $physicalBoot = Resolve-PhysicalPath -Path $bootstrapperOutFull
+        if ([string]::Equals($physicalBoot, $physicalOut, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw 'BootstrapperMetadataPath must be different from OutputPath.'
+        }
     }
     if ([System.IO.Path]::GetExtension($outFull).ToLowerInvariant() -ne '.json') {
         throw "OutputPath must end in .json: $outFull"
@@ -250,32 +451,29 @@ try {
     if (Test-Path -LiteralPath $outFull -PathType Container) {
         throw "OutputPath is a directory: $outFull"
     }
-    Assert-NotReparsePoint -Path $outFull -Label 'output manifest'
-    $outDir = [System.IO.Path]::GetDirectoryName($outFull).TrimEnd('\')
+    $outDir = [System.IO.Path]::GetDirectoryName($outFull)
+    Assert-NoReparseInLineage -TargetPath $outDir -Label 'output directory'
+    $assetDirs = @()
     foreach ($assetPath in $assetFullPaths) {
-        $assetDir = [System.IO.Path]::GetDirectoryName($assetPath).TrimEnd('\')
-        if (($outDir -ieq $assetDir) -or $outDir.StartsWith($assetDir + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "OutputPath must be outside the validated release asset folder: $assetDir"
-        }
+        $assetDir = [System.IO.Path]::GetDirectoryName($assetPath)
+        Assert-NoReparseInLineage -TargetPath $assetDir -Label 'release asset directory'
+        $assetDirs += $assetDir
     }
+    Assert-OutsideAssetDirectories -CandidateDir $outDir -AssetDirectories $assetDirs -Label 'OutputPath'
     if ($null -ne $bootstrapperOutFull) {
         if ([System.IO.Path]::GetExtension($bootstrapperOutFull).ToLowerInvariant() -ne '.json') {
             throw 'BootstrapperMetadataPath must end in .json.'
         }
         if (Test-Path -LiteralPath $bootstrapperOutFull -PathType Container) { throw 'BootstrapperMetadataPath is a directory.' }
-        Assert-NotReparsePoint -Path $bootstrapperOutFull -Label 'bootstrapper metadata output'
-        $metadataDir = [System.IO.Path]::GetDirectoryName($bootstrapperOutFull).TrimEnd('\')
-        foreach ($assetPath in $assetFullPaths) {
-            $assetDir = [System.IO.Path]::GetDirectoryName($assetPath).TrimEnd('\')
-            if (($metadataDir -ieq $assetDir) -or $metadataDir.StartsWith($assetDir + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-                throw "BootstrapperMetadataPath must be outside the validated release asset folder: $assetDir"
-            }
-        }
+        $metadataDir = [System.IO.Path]::GetDirectoryName($bootstrapperOutFull)
+        Assert-NoReparseInLineage -TargetPath $metadataDir -Label 'bootstrapper metadata output directory'
+        Assert-OutsideAssetDirectories -CandidateDir $metadataDir -AssetDirectories $assetDirs -Label 'BootstrapperMetadataPath'
     }
     if (-not (Test-Path -LiteralPath $outDir -PathType Container)) {
         New-Item -ItemType Directory -Path $outDir -Force | Out-Null
     }
-    Assert-NotReparsePoint -Path $outDir -Label 'output directory'
+    Assert-NoReparseInLineage -TargetPath $outDir -Label 'output directory'
+    Assert-OutsideAssetDirectories -CandidateDir $outDir -AssetDirectories $assetDirs -Label 'OutputPath'
 
     $manifest = [ordered]@{
         schema_version = 1
@@ -293,7 +491,8 @@ try {
         if (-not (Test-Path -LiteralPath $bootstrapperOutDir -PathType Container)) {
             New-Item -ItemType Directory -Path $bootstrapperOutDir -Force | Out-Null
         }
-        Assert-NotReparsePoint -Path $bootstrapperOutDir -Label 'bootstrapper metadata output directory'
+        Assert-NoReparseInLineage -TargetPath $bootstrapperOutDir -Label 'bootstrapper metadata output directory'
+        Assert-OutsideAssetDirectories -CandidateDir $bootstrapperOutDir -AssetDirectories $assetDirs -Label 'BootstrapperMetadataPath'
         $reusableAssets = foreach ($asset in ($bootstrapperAssets | Sort-Object -Property id -CaseSensitive)) {
             [ordered]@{
                 id = [string]$asset.id

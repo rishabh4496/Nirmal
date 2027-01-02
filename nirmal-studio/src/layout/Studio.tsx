@@ -13,7 +13,7 @@ import type { BottomDrawerId } from '../contracts/opticalStudioContract'
 import type { TelemetryFrame } from '../lib/telemetry_types'
 import { createUpscaleApiV2Client } from '../lib/upscaleApiV2'
 import { Scene } from '../scene/Scene'
-import { scenePrefsActions, useScenePrefs } from '../scene/scenePrefsStore'
+import { applyLiteModeAttributes, scenePrefsActions, useScenePrefs } from '../scene/scenePrefsStore'
 import { getOpticalTheme } from '../scene/themes'
 import { OpticalStage } from '../stage/OpticalStage'
 import { queueStore, useQueueStore } from '../stores/queueStore'
@@ -168,7 +168,7 @@ export function Studio({
 
   useEffect(() => {
     document.documentElement.setAttribute('data-nirmal-theme', getOpticalTheme(theme).colorScheme === 'light' ? 'paper' : 'mineral')
-    document.documentElement.toggleAttribute('data-calm', liteMode)
+    applyLiteModeAttributes(liteMode)
   }, [theme, liteMode])
 
   useEffect(() => {

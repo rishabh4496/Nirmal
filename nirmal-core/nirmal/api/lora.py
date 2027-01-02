@@ -35,6 +35,8 @@ from nirmal.nemo_lora import (
 )
 from nirmal.nemo_lora.models import NeMoExecutionResult, NeMoPrerequisiteReport
 
+_DEFAULT_NEMO_PROBE = probe_nemo_prerequisites
+
 
 class _StrictBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -179,6 +181,7 @@ class NemoRunManager:
         *,
         has_active_video_work: Callable[[], bool] | None = None,
         gpu_gate: GpuWorkGate | None = None,
+        probe: Callable[..., NeMoPrerequisiteReport] = probe_nemo_prerequisites,
     ) -> None:
         self._lock = threading.RLock()
         self._runs: dict[str, _NemoRun] = {}
@@ -186,6 +189,9 @@ class NemoRunManager:
         self._closed = False
         self._has_active_video_work = has_active_video_work
         self._gpu_gate = gpu_gate or GpuWorkGate()
+        # Keep module-level monkeypatches used by existing callers and tests
+        # effective when they rely on the default argument.
+        self._probe = probe_nemo_prerequisites if probe is _DEFAULT_NEMO_PROBE else probe
 
     def submit(self, request: NeMoRunRequest) -> dict[str, Any]:
         if self._has_active_video_work is not None and self._has_active_video_work():
@@ -195,7 +201,7 @@ class NemoRunManager:
             raise ConflictError("The GPU is reserved by an active video or NeMo workload.")
         submitted = False
         try:
-            report = probe_nemo_prerequisites(container_image=request.container_image)
+            report = self._probe(container_image=request.container_image)
             blockers = list(report.blockers)
             if report.container_ready and not report.nemo_rl_image.available:
                 blockers.append(report.nemo_rl_image.reason or "NeMo RL image is not available locally.")
@@ -226,7 +232,11 @@ class NemoRunManager:
                 cancel_event = threading.Event()
                 record = _NemoRun(run_id, plan.plan_sha256, cancel_event)
                 self._runs[run_id] = record
-                self._executor.submit(self._execute, record, plan, report, reservation_owner)
+                try:
+                    self._executor.submit(self._execute, record, plan, report, reservation_owner)
+                except BaseException:
+                    self._runs.pop(run_id, None)
+                    raise
                 submitted = True
                 return record.to_dict()
         finally:
@@ -289,7 +299,11 @@ def create_lora_router(
     gpu_gate: GpuWorkGate | None = None,
 ) -> tuple[APIRouter, NemoRunManager]:
     router = APIRouter()
-    run_manager = manager or NemoRunManager(has_active_video_work=has_active_video_work, gpu_gate=gpu_gate)
+    run_manager = manager or NemoRunManager(
+        has_active_video_work=has_active_video_work,
+        gpu_gate=gpu_gate,
+        probe=probe,
+    )
 
     @router.get("/api/v1/lora/modules")
     async def lora_modules() -> dict[str, Any]:

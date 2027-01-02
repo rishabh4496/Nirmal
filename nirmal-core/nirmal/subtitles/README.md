@@ -54,11 +54,13 @@ The `faster-whisper` wheel accepts `device`, `compute_type`, and
 metadata. Generation first auto-detects the source language. It uses
 `task="transcribe"` for English speech and `task="translate"` for other
 detected languages, returning timed English SRT cues. Segments are lazy, so
-generation consumes them before returning. Every readiness check hashes the
-five pinned checkpoint files directly; metadata-only digest caching is not
-used because Windows can report unchanged metadata for an in-place rewrite
-with restored timestamps. Run the focused tests with both the test and runtime
-extras:
+generation consumes them before returning. Readiness checks hash the five
+pinned checkpoint files directly by default. Callers can opt in with
+`use_cache=True`; the digest cache is keyed by normalized path, file size,
+`mtime_ns`, device, and inode. Windows can report unchanged metadata for an
+in-place rewrite with restored timestamps, so the opt-in cache may not detect
+that rewrite. Leave caching disabled when readiness must verify current bytes.
+Run the focused tests with both the test and runtime extras:
 
 ```powershell
 uv run --project nirmal-core --extra test --extra subtitle pytest nirmal-core/tests/test_subtitles_engine.py -q

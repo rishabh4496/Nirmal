@@ -303,12 +303,17 @@ def _pad_subsampled_odd_dimensions(
     width: int,
     height: int,
 ) -> str:
-    if (
-        pixel_format.casefold() in {"yuv420p", "yuv420p10le", "yuv422p", "nv12", "p010le", "yuvj420p"}
-        and (width % 2 or height % 2)
-    ):
+    if _needs_even_dimension_padding(pixel_format, width, height):
         return "pad=ceil(iw/2)*2:ceil(ih/2)*2," + filter_chain
     return filter_chain
+
+
+def _needs_even_dimension_padding(pixel_format: str, width: int, height: int) -> bool:
+    return (
+        pixel_format.casefold()
+        in {"yuv420p", "yuv420p10le", "yuv422p", "nv12", "p010le", "yuvj420p"}
+        and (width % 2 or height % 2)
+    )
 
 
 def resolve_convert_plan(
@@ -539,7 +544,12 @@ def _probe(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> _Me
         item.get("codec_name") if isinstance(item.get("codec_name"), str) else None
         for item in subtitles
     )
-    audio_bitrate = sum(int(item.get("bit_rate") or 0) for item in audio)
+    audio_bitrate = 0
+    for item in audio:
+        try:
+            audio_bitrate += int(item.get("bit_rate") or 0)
+        except (TypeError, ValueError):
+            continue
     color = {key: video.get(key) for key in ("color_primaries", "color_transfer", "color_space", "color_range")}
     return _MediaProbe(
         duration=duration,
@@ -691,8 +701,12 @@ def _measure_quality(
     available_filters: set[str],
     *,
     cancel_check: Callable[[], bool] | None = None,
+    pad_reference: bool = False,
 ) -> tuple[float | None, float | None]:
     metrics: list[float | None] = [None, None]
+    reference_filter = "setpts=PTS-STARTPTS"
+    if pad_reference:
+        reference_filter += ",pad=ceil(iw/2)*2:ceil(ih/2)*2"
     for index, (name, filter_name) in enumerate((("vmaf", "libvmaf"), ("xpsnr", "xpsnr"))):
         if filter_name not in available_filters:
             continue
@@ -710,7 +724,7 @@ def _measure_quality(
                     "-i",
                     str(reference_path),
                     "-filter_complex",
-                    f"[0:v:0]setpts=PTS-STARTPTS[d];[1:v:0]setpts=PTS-STARTPTS[r];[d][r]{filter_name}"
+                    f"[0:v:0]setpts=PTS-STARTPTS[d];[1:v:0]{reference_filter}[r];[d][r]{filter_name}"
                     + ("=n_threads=2" if filter_name == "libvmaf" else ""),
                     "-f",
                     "null",
@@ -782,8 +796,11 @@ def search_optimal_crf(
             references.append(reference)
 
         results: dict[int, tuple[int, float | None, float | None, str]] = {}
+        evaluation_scores: dict[int, float] = {}
 
         def evaluate(parameter: int) -> float:
+            if parameter in evaluation_scores:
+                return evaluation_scores[parameter]
             encoded: list[Path] = []
             vmaf_scores: list[float] = []
             xpsnr_scores: list[float] = []
@@ -794,7 +811,15 @@ def search_optimal_crf(
                     cancel_check=cancel_check, source_width=source.width, source_height=source.height,
                 )
                 encoded.append(probe)
-                vmaf, xpsnr = _measure_quality(probe, reference, filters, cancel_check=cancel_check)
+                vmaf, xpsnr = _measure_quality(
+                    probe,
+                    reference,
+                    filters,
+                    cancel_check=cancel_check,
+                    pad_reference=_needs_even_dimension_padding(
+                        plan.pixel_format, source.width, source.height
+                    ),
+                )
                 if vmaf is not None:
                     vmaf_scores.append(vmaf)
                 if xpsnr is not None:
@@ -807,12 +832,15 @@ def search_optimal_crf(
             metric = "vmaf" if estimated_vmaf is not None else "xpsnr"
             results[parameter] = (predicted, estimated_vmaf, estimated_xpsnr, metric)
             if plan.rate_mode == "target_size":
-                return float(predicted)
-            if estimated_vmaf is not None:
-                return estimated_vmaf
-            if estimated_xpsnr is not None:
-                return estimated_xpsnr
-            return -math.inf
+                score = float(predicted)
+            elif estimated_vmaf is not None:
+                score = estimated_vmaf
+            elif estimated_xpsnr is not None:
+                score = estimated_xpsnr
+            else:
+                score = -math.inf
+            evaluation_scores[parameter] = score
+            return score
 
         if plan.rate_mode == "target_size":
             target_bytes = (
@@ -823,7 +851,13 @@ def search_optimal_crf(
             chosen, _score = bisect_quality_parameter(8, _quality_parameter_max(plan), evaluate, float(target_bytes), tolerance=max(1024, target_bytes * 0.02), max_steps=6)
         else:
             target_bytes = None
-            target_score = plan.target_vmaf if "libvmaf" in filters else 35.0
+            evaluate(8)
+            measured_metric = results[8][3]
+            target_score = (
+                plan.target_vmaf
+                if measured_metric == "vmaf"
+                else (getattr(plan, "target_xpsnr", None) or 35.0)
+            )
             chosen, _score = bisect_quality_parameter(8, _quality_parameter_max(plan), evaluate, target_score, tolerance=0.4, max_steps=6)
         if chosen not in results:
             evaluate(chosen)
@@ -854,8 +888,13 @@ def _color_params_for_policy(source: _MediaProbe, color_policy: str) -> dict[str
         return dict(source.color)
     source_space = (source.color.get("color_space") or "").casefold()
     source_transfer = (source.color.get("color_transfer") or "").casefold()
-    if source_space in {"bt2020nc", "bt2020ncl", "bt2020c"} and source_transfer in {"smpte2084", "pq"}:
-        # No tonemapping/colorspace transform runs here, so retain HDR10 tags.
+    if source_space in {"bt2020nc", "bt2020ncl", "bt2020c"} and source_transfer in {
+        "smpte2084",
+        "pq",
+        "arib-std-b67",
+        "hlg",
+    }:
+        # No tonemapping/colorspace transform runs here, so retain source HDR tags.
         return dict(source.color)
     return {
         "color_primaries": "bt709",
@@ -882,10 +921,36 @@ def _without_nvenc_uhq_options(plan: ResolvedConvertPlan) -> ResolvedConvertPlan
 
 def _audio_args_for_container(plan: ResolvedConvertPlan, source: _MediaProbe, container: str) -> tuple[str, ...]:
     if container == "mp4" and plan.audio_args == ("-c:a", "copy"):
-        incompatible = {"flac", "opus", "vorbis", "dts", "truehd"}
-        if any(codec and (codec.casefold() in incompatible or codec.casefold().startswith("pcm_")) for codec in source.audio_codecs):
+        mp4_copy_codecs = {"aac", "mp3", "ac3", "eac3", "alac"}
+        codecs = tuple(codec.casefold() if codec else None for codec in source.audio_codecs)
+        if source.audio_streams and (
+            len(codecs) != source.audio_streams
+            or any(codec not in mp4_copy_codecs for codec in codecs)
+        ):
             return ("-c:a", "aac", "-b:a", "192k")
     return plan.audio_args
+
+
+def _run_binary_command(command: list[str], *, timeout_seconds: float) -> bytes:
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired as exc:
+        _terminate_process_tree(process)
+        process.communicate()
+        raise ConvertExecutionError("FFmpeg exceeded its binary command timeout.") from exc
+    if process.returncode:
+        detail = (stderr or b"").decode("utf-8", errors="replace").strip()
+        raise ConvertExecutionError(
+            f"FFmpeg exited with code {process.returncode}: {detail[-1600:]}"
+        )
+    return stdout or b""
 
 
 def _subtitle_map_args(source: _MediaProbe, container: str) -> list[str]:
@@ -1114,7 +1179,15 @@ def _execute_convert_encode(
         measured_vmaf = measured_xpsnr = None
         quality_metric = sample.quality_metric if sample else None
         if sample is not None:
-            measured_vmaf, measured_xpsnr = _measure_quality(output_path, source_path, filters, cancel_check=cancel_check)
+            measured_vmaf, measured_xpsnr = _measure_quality(
+                output_path,
+                source_path,
+                filters,
+                cancel_check=cancel_check,
+                pad_reference=_needs_even_dimension_padding(
+                    plan.pixel_format, source.width, source.height
+                ),
+            )
     except Exception:
         with contextlib.suppress(OSError):
             output_path.unlink(missing_ok=True)
@@ -1305,7 +1378,7 @@ def preview_convert_frame(
             else:
                 raise
         local_frame = frame_index - first
-        png = subprocess.run(
+        png = _run_binary_command(
             [
                 _tool("ffmpeg"),
                 "-hide_banner",
@@ -1325,13 +1398,16 @@ def preview_convert_frame(
                 "png",
                 "pipe:1",
             ],
-            check=True,
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            timeout=120,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ).stdout
-        measured_vmaf, measured_xpsnr = _measure_quality(encoded, reference, filters)
+            timeout_seconds=120,
+        )
+        measured_vmaf, measured_xpsnr = _measure_quality(
+            encoded,
+            reference,
+            filters,
+            pad_reference=_needs_even_dimension_padding(
+                active_plan.pixel_format, source.width, source.height
+            ),
+        )
         sampled_seconds = max(0.1, timestamps[last] - timestamps[first] + 1 / max(1.0, len(timestamps) / source.duration))
         estimated_bytes = sample.predicted_bytes if sample else _predict_size(source, [encoded], ((0.0, sampled_seconds),), settings)
         estimated_ratio = sample.predicted_ratio if sample else source.size_bytes / estimated_bytes
