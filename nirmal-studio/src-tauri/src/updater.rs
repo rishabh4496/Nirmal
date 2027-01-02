@@ -642,22 +642,25 @@ fn apply_portable(
             let source = extracted_dir.join(&relative);
             let target = install_dir.join(&relative);
             let backup_target = backup_dir.join(&relative);
-            if target.exists() {
-                let metadata = fs::symlink_metadata(&target)?;
-                if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
-                    return Err(UpdateError::new(
-                        "target_conflict",
-                        format!(
-                            "The update target is not a regular file: {}",
-                            target.display()
-                        ),
-                    ));
+            match fs::symlink_metadata(&target) {
+                Ok(metadata) => {
+                    if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
+                        return Err(UpdateError::new(
+                            "target_conflict",
+                            format!(
+                                "The update target is not a regular file: {}",
+                                target.display()
+                            ),
+                        ));
+                    }
+                    if let Some(parent) = backup_target.parent() {
+                        make_dirs_recorded(parent, &backup_dir, &mut created_dirs)?;
+                    }
+                    fs::rename(&target, &backup_target)?;
+                    backed_up.push(relative.clone());
                 }
-                if let Some(parent) = backup_target.parent() {
-                    make_dirs_recorded(parent, &backup_dir, &mut created_dirs)?;
-                }
-                fs::rename(&target, &backup_target)?;
-                backed_up.push(relative.clone());
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
             if let Some(parent) = target.parent() {
                 make_dirs_recorded(parent, install_dir, &mut created_dirs)?;
@@ -982,8 +985,9 @@ fn extract_portable_zip(payload: &Path, destination: &Path) -> Result<(), Update
             fs::create_dir_all(&target)?;
             continue;
         }
-        extracted_bytes = extracted_bytes.saturating_add(entry.size());
-        if extracted_bytes > MAX_EXTRACTED_BYTES {
+        let declared_size = entry.size();
+        let remaining = MAX_EXTRACTED_BYTES.saturating_sub(extracted_bytes);
+        if declared_size > remaining {
             return Err(UpdateError::new(
                 "archive_too_large",
                 "The expanded update exceeds the extraction limit.",
@@ -992,7 +996,7 @@ fn extract_portable_zip(payload: &Path, destination: &Path) -> Result<(), Update
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        if target.exists() {
+        if fs::symlink_metadata(&target).is_ok() {
             return Err(UpdateError::new(
                 "duplicate_zip_entry",
                 "The ZIP contains colliding file paths.",
@@ -1002,10 +1006,29 @@ fn extract_portable_zip(payload: &Path, destination: &Path) -> Result<(), Update
             .write(true)
             .create_new(true)
             .open(&target)?;
-        io::copy(&mut entry, &mut output)?;
+        let copy_limit = declared_size.min(remaining);
+        let copied = copy_zip_entry_bounded(&mut entry, &mut output, copy_limit)?;
+        if copied > remaining || copied > declared_size {
+            drop(output);
+            let _ = fs::remove_file(&target);
+            return Err(UpdateError::new(
+                "archive_too_large",
+                "The expanded update exceeds its declared size or extraction limit.",
+            ));
+        }
+        extracted_bytes = extracted_bytes.saturating_add(copied);
         output.sync_all()?;
     }
     Ok(())
+}
+
+fn copy_zip_entry_bounded<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    max_bytes: u64,
+) -> io::Result<u64> {
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    io::copy(&mut limited, writer)
 }
 
 pub(crate) fn reject_windows_reparse_entries(payload: &Path) -> Result<(), UpdateError> {
@@ -1671,6 +1694,16 @@ mod tests {
         assert!(validate_url("http://localhost/update.json").is_err());
         assert!(validate_url("https://user:pass@example.com/update.json").is_err());
         assert!(validate_url("http://user:pass@localhost:3100/update.json").is_err());
+    }
+
+    #[test]
+    fn bounded_zip_copy_stops_at_cap_plus_one() {
+        let payload = vec![b'x'; 1024];
+        let mut cursor = std::io::Cursor::new(&payload);
+        let mut out = Vec::new();
+        let copied = super::copy_zip_entry_bounded(&mut cursor, &mut out, 100).expect("copy");
+        assert_eq!(copied, 101);
+        assert_eq!(out.len(), 101);
     }
 
     #[test]

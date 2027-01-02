@@ -436,8 +436,28 @@ fn stop_core_runtime_for_update(runtime: &CoreRuntime) -> Result<(), updater::Up
     Ok(())
 }
 
+fn should_exit_on_splash_close(
+    label: &str,
+    is_close_requested: bool,
+    main_visible: Option<bool>,
+) -> bool {
+    label == "splash" && is_close_requested && main_visible != Some(true)
+}
+
 pub fn run() {
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            let is_close_requested = matches!(event, tauri::WindowEvent::CloseRequested { .. });
+            if window.label() == "splash" && is_close_requested {
+                let main_visible = window
+                    .app_handle()
+                    .get_webview_window("main")
+                    .and_then(|main| main.is_visible().ok());
+                if should_exit_on_splash_close(window.label(), is_close_requested, main_visible) {
+                    window.app_handle().exit(0);
+                }
+            }
+        })
         .setup(|app| {
             let resource_dir = app.path().resource_dir().ok();
             let app_data_dir = app.path().app_data_dir().ok();
@@ -492,7 +512,16 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{map_sleep_exit, sleep_command_spec};
+    use super::{map_sleep_exit, should_exit_on_splash_close, sleep_command_spec};
+
+    #[test]
+    fn splash_close_exits_only_when_main_window_is_not_visible() {
+        assert!(should_exit_on_splash_close("splash", true, None));
+        assert!(should_exit_on_splash_close("splash", true, Some(false)));
+        assert!(!should_exit_on_splash_close("splash", true, Some(true)));
+        assert!(!should_exit_on_splash_close("main", true, Some(false)));
+        assert!(!should_exit_on_splash_close("splash", false, Some(false)));
+    }
 
     #[test]
     fn sleep_command_spec_uses_expected_windows_suspend_args() {

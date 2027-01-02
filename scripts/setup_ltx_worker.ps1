@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter()]
-    [string]$VenvDir = (Join-Path $env:LOCALAPPDATA 'Nirmal\ltx-worker-venv')
+    [string]$VenvDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'nirmal-core\.ltx-venv')
 )
 
 $ErrorActionPreference = 'Stop'

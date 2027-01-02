@@ -37,6 +37,11 @@ impl JobObject {
         };
 
         if let Err(error) = resume_suspended_process(child.id()) {
+            // If the child exited concurrently before thread enumeration finished,
+            // return it so the caller observes its real exit status.
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return Ok((child, job));
+            }
             drop(job);
             let _ = child.kill();
             let _ = child.wait();
@@ -160,15 +165,20 @@ fn resume_suspended_process(pid: u32) -> io::Result<()> {
     // SAFETY: snapshot handle is owned by this scope and closed once.
     unsafe { CloseHandle(snapshot) };
 
-    if resumed == 0 {
-        return Err(first_error.unwrap_or_else(|| {
-            io::Error::other("could not find primary thread of suspended subprocess")
-        }));
+    evaluate_resume_outcome(resumed, first_error, false)
+}
+
+fn evaluate_resume_outcome(
+    resumed: usize,
+    first_error: Option<io::Error>,
+    process_exited: bool,
+) -> io::Result<()> {
+    if resumed > 0 || process_exited {
+        return Ok(());
     }
-    if let Some(error) = first_error {
-        return Err(error);
-    }
-    Ok(())
+    Err(first_error.unwrap_or_else(|| {
+        io::Error::other("could not find primary thread of suspended subprocess")
+    }))
 }
 
 #[cfg(windows)]
@@ -180,6 +190,30 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn resume_outcome_tolerates_concurrent_thread_or_process_exit() {
+        assert!(super::evaluate_resume_outcome(1, None, false).is_ok());
+        assert!(super::evaluate_resume_outcome(
+            1,
+            Some(std::io::Error::from_raw_os_error(87)),
+            false
+        )
+        .is_ok());
+        assert!(super::evaluate_resume_outcome(
+            0,
+            Some(std::io::Error::from_raw_os_error(87)),
+            true
+        )
+        .is_ok());
+        assert!(super::evaluate_resume_outcome(
+            0,
+            Some(std::io::Error::from_raw_os_error(5)),
+            false
+        )
+        .is_err());
+        assert!(super::evaluate_resume_outcome(0, None, false).is_err());
+    }
 
     #[cfg(windows)]
     #[test]

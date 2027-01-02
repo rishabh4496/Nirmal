@@ -559,6 +559,8 @@ struct CoreSession {
     child: Child,
     port: u16,
     token: String,
+    processing_workers_ready: Option<bool>,
+    active_gpu_rung: Option<String>,
     #[cfg(windows)]
     job: Option<WindowsJob>,
 }
@@ -785,7 +787,8 @@ impl CoreRuntime {
     }
 
     /// Swaps a finished build into place. The state update runs under the lock; any
-    /// superseded or replaced session is dropped only after the lock is released.
+    /// superseded or replaced session is dropped and terminal startup milestones are
+    /// emitted only after the lock is released.
     fn install_session(
         &self,
         generation: u64,
@@ -794,22 +797,39 @@ impl CoreRuntime {
     ) {
         let mut discarded: Option<CoreSession> = None;
         let mut replaced: Option<CoreSession> = None;
+        let mut terminal_milestone: Option<(
+            &'static str,
+            String,
+            bool,
+            Option<bool>,
+            Option<String>,
+        )> = None;
         {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
             if inner.generation != generation {
-                // A newer configuration superseded this build; never install it.
+                // A newer configuration superseded this build; never install it or emit ready.
                 discarded = result.ok().map(|(session, _)| session);
             } else {
                 match result {
                     Ok((session, location)) => {
+                        let processing_workers_ready = session.processing_workers_ready;
+                        let active_gpu_rung = session.active_gpu_rung.clone();
+                        let (phase, message) = ready_milestone_copy(processing_workers_ready);
                         replaced = inner.session.replace(session);
                         inner.active_python = Some(location.python);
                         inner.active_weights_roots = location.weights_roots;
                         inner.status_message = warning.unwrap_or_else(|| {
                             "Connected to the local Nirmal core runtime.".to_owned()
                         });
+                        terminal_milestone = Some((
+                            phase,
+                            message.to_owned(),
+                            true,
+                            processing_workers_ready,
+                            active_gpu_rung,
+                        ));
                     }
                     Err(message) => {
                         self.logs.push_system("error", &message, "");
@@ -818,19 +838,30 @@ impl CoreRuntime {
                         inner.active_weights_roots.clear();
                         inner.status_message = warning
                             .map_or(message.clone(), |warning| format!("{warning} {message}"));
-                        self.logs.set_startup_milestone(
+                        terminal_milestone = Some((
                             "degraded_ready",
-                            &inner.status_message,
+                            inner.status_message.clone(),
                             false,
                             None,
                             None,
-                        );
+                        ));
                     }
                 }
             }
         }
         drop(discarded);
         drop(replaced);
+        if let Some((phase, message, service_ready, processing_workers_ready, active_gpu_rung)) =
+            terminal_milestone
+        {
+            self.logs.set_startup_milestone(
+                phase,
+                &message,
+                service_ready,
+                processing_workers_ready,
+                active_gpu_rung,
+            );
+        }
     }
 
     pub fn get_log_tail(
@@ -1011,6 +1042,22 @@ impl CoreRuntime {
     pub fn startup_milestone(&self) -> StartupMilestone {
         self.logs.startup_milestone()
     }
+}
+
+fn ready_milestone_copy(processing_workers_ready: Option<bool>) -> (&'static str, &'static str) {
+    let phase = if processing_workers_ready == Some(false) {
+        "degraded_ready"
+    } else {
+        "ready"
+    };
+    let message = if processing_workers_ready == Some(false) {
+        "Core service is ready; processing workers still need setup or verified models."
+    } else if processing_workers_ready == Some(true) {
+        "Core service and processing workers are ready."
+    } else {
+        "Core service is ready; processing readiness is reported separately."
+    };
+    (phase, message)
 }
 
 fn disconnected(message: &str) -> CoreConnection {
@@ -1239,31 +1286,14 @@ fn start_session(
         ));
     }
     let (processing_workers_ready, active_gpu_rung) = startup_health_details(ready.port, &token);
-    let phase = if processing_workers_ready == Some(false) {
-        "degraded_ready"
-    } else {
-        "ready"
-    };
-    let message = if processing_workers_ready == Some(false) {
-        "Core service is ready; processing workers still need setup or verified models."
-    } else if processing_workers_ready == Some(true) {
-        "Core service and processing workers are ready."
-    } else {
-        "Core service is ready; processing readiness is reported separately."
-    };
-    log_sink.set_startup_milestone(
-        phase,
-        message,
-        true,
-        processing_workers_ready,
-        active_gpu_rung,
-    );
 
     Ok((
         CoreSession {
             child,
             port: ready.port,
             token,
+            processing_workers_ready,
+            active_gpu_rung,
             #[cfg(windows)]
             job: Some(job),
         },
@@ -1528,12 +1558,14 @@ fn runtime_location(
         .map(PathBuf::from)
         .map(Ok)
         .unwrap_or_else(|| python_executable(&project_root, &core_root))?;
+    let weights_roots =
+        resolve_weights_roots(&config.weights_roots, env::var_os("LOCALAPPDATA").as_deref());
     Ok(RuntimeLocation {
         python_path: config.python_executable.as_ref().map(|_| core_root.clone()),
         python,
         working_dir: core_root,
         packaged: false,
-        weights_roots: config.weights_roots.clone(),
+        weights_roots,
         ltx_worker_python: config.ltx_worker_python.as_ref().map(PathBuf::from),
     })
 }
@@ -1617,6 +1649,8 @@ fn packaged_runtime_location(
     }
     verify_packaged_payload(payload_dir, lock_hash, payload_hash)?;
 
+    let weights_roots =
+        resolve_weights_roots(&config.weights_roots, env::var_os("LOCALAPPDATA").as_deref());
     if let Some(python) = &config.python_executable {
         let python = PathBuf::from(python);
         return Ok(RuntimeLocation {
@@ -1624,7 +1658,7 @@ fn packaged_runtime_location(
             working_dir: core_root.clone(),
             packaged: true,
             python_path: Some(core_root),
-            weights_roots: config.weights_roots.clone(),
+            weights_roots,
             ltx_worker_python: config.ltx_worker_python.as_ref().map(PathBuf::from),
         });
     }
@@ -1661,7 +1695,7 @@ fn packaged_runtime_location(
         working_dir: runtime_root,
         packaged: true,
         python_path: None,
-        weights_roots: config.weights_roots.clone(),
+        weights_roots,
         ltx_worker_python: config.ltx_worker_python.as_ref().map(PathBuf::from),
     })
 }
@@ -2522,13 +2556,61 @@ fn standalone_ffmpeg_bin_dir() -> PathBuf {
         .join("bin")
 }
 
+fn weights_root_dedup_key(path: &str) -> String {
+    path.trim()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+fn read_local_models_path_fallback(local_app_data: Option<&OsStr>) -> Option<String> {
+    let base = local_app_data?;
+    if base.is_empty() {
+        return None;
+    }
+    let models_path_file = PathBuf::from(base).join("Nirmal").join("models.path");
+    let metadata = fs::symlink_metadata(&models_path_file).ok()?;
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        return None;
+    }
+    let raw = fs::read_to_string(&models_path_file).ok()?;
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
+    if trimmed.is_empty() || trimmed.contains(';') || trimmed.contains('\0') {
+        return None;
+    }
+    validate_local_path(
+        Path::new(trimmed),
+        LocalPathKind::Directory,
+        "Models fallback root",
+    )
+    .ok()?;
+    Some(trimmed.to_owned())
+}
+
+fn resolve_weights_roots(configured: &[String], local_app_data: Option<&OsStr>) -> Vec<String> {
+    let mut roots = configured.to_vec();
+    if let Some(fallback) = read_local_models_path_fallback(local_app_data) {
+        let fallback_key = weights_root_dedup_key(&fallback);
+        let already_present = roots
+            .iter()
+            .any(|existing| weights_root_dedup_key(existing) == fallback_key);
+        if !already_present {
+            roots.push(fallback);
+        }
+    }
+    roots
+}
+
 fn runtime_dll_path_candidates(runtime: &RuntimeLocation, ffmpeg_bin_dir: &Path) -> Vec<PathBuf> {
     let mut candidates = vec![ffmpeg_bin_dir.to_path_buf()];
     if let Some(scripts_dir) = runtime.python.parent() {
         candidates.push(scripts_dir.to_path_buf());
+        let mut python_roots = vec![scripts_dir.to_path_buf()];
         if let Some(venv_dir) = scripts_dir.parent() {
-            candidates.push(venv_dir.join("Library").join("bin"));
-            let site_packages = venv_dir.join("Lib").join("site-packages");
+            python_roots.push(venv_dir.to_path_buf());
+        }
+        for root in python_roots {
+            candidates.push(root.join("Library").join("bin"));
+            let site_packages = root.join("Lib").join("site-packages");
             for relative in [
                 "torch/lib",
                 "nvidia/cuda_runtime/bin",
@@ -2542,6 +2624,12 @@ fn runtime_dll_path_candidates(runtime: &RuntimeLocation, ffmpeg_bin_dir: &Path)
                 "nvidia/nvtx/bin",
                 "tensorrt_libs",
                 "tensorrt",
+                "tensorrt_rtx",
+                "tensorrt_rtx/lib",
+                "tensorrt_rtx/bin",
+                "tensorrt_rtx_libs",
+                "tensorrt_rtx_libs/lib",
+                "tensorrt_rtx_libs/bin",
                 "onnxruntime/capi",
             ] {
                 candidates.push(site_packages.join(relative));
@@ -2683,10 +2771,11 @@ mod tests {
         is_packaged_environment_denied, is_supported_python_version, load_runtime_config_file,
         packaged_core_payload_hash, packaged_core_payload_hash_for, parse_ready,
         prepend_runtime_dll_paths, project_root, read_lossy_line, redact_log_text, redact_secrets,
-        remove_runtime_config_file, resolve_core_directory, run_command_with_timeout,
-        sanitized_packaged_environment, sha256_file, validate_user_runtime_config,
-        verify_packaged_payload, write_runtime_config_file, CoreLogBuffer, CoreLogSink,
-        CoreRuntime, UserRuntimeConfig, PACKAGED_ENV_DENYLIST, PACKAGED_ENV_PREFIX_DENYLIST,
+        remove_runtime_config_file, resolve_core_directory, resolve_weights_roots,
+        run_command_with_timeout, runtime_dll_path_candidates, sanitized_packaged_environment,
+        sha256_file, validate_user_runtime_config, verify_packaged_payload,
+        write_runtime_config_file, CoreLogBuffer, CoreLogSink, CoreRuntime, CoreSession,
+        RuntimeLocation, UserRuntimeConfig, PACKAGED_ENV_DENYLIST, PACKAGED_ENV_PREFIX_DENYLIST,
         WINDOWS_CREATE_NO_WINDOW,
     };
     #[cfg(windows)]
@@ -3252,6 +3341,206 @@ mod tests {
             .expect("PATH should be set");
         let entries: Vec<_> = std::env::split_paths(path).collect();
         assert_eq!(entries, vec![ffmpeg, cuda, existing]);
+    }
+
+    #[test]
+    fn runtime_dll_candidates_support_venv_and_embeddable_python_with_tensorrt_rtx() {
+        let stage = TestStage::new();
+        let ffmpeg = stage.0.join("ffmpeg-bin");
+        fs::create_dir_all(&ffmpeg).expect("create ffmpeg bin");
+
+        // Standard venv layout: <root>/Scripts/python.exe
+        let venv_root = stage.0.join("venv");
+        let venv_scripts = venv_root.join("Scripts");
+        let venv_python = venv_scripts.join("python.exe");
+        let venv_torch_lib = venv_root.join("Lib/site-packages/torch/lib");
+        let venv_trt_rtx = venv_root.join("Lib/site-packages/tensorrt_rtx");
+        let venv_trt_rtx_lib = venv_trt_rtx.join("lib");
+        let venv_trt_rtx_libs_bin = venv_root.join("Lib/site-packages/tensorrt_rtx_libs/bin");
+        for dir in [
+            &venv_scripts,
+            &venv_torch_lib,
+            &venv_trt_rtx_lib,
+            &venv_trt_rtx_libs_bin,
+        ] {
+            fs::create_dir_all(dir).expect("create venv fixture directory");
+        }
+        fs::write(&venv_python, b"").expect("create venv python marker");
+        let venv_location = RuntimeLocation {
+            python: venv_python,
+            working_dir: stage.0.join("work-venv"),
+            packaged: false,
+            python_path: None,
+            weights_roots: Vec::new(),
+            ltx_worker_python: None,
+        };
+        let venv_candidates = runtime_dll_path_candidates(&venv_location, &ffmpeg);
+        assert!(venv_candidates.contains(&venv_torch_lib));
+        assert!(venv_candidates.contains(&venv_trt_rtx));
+        assert!(venv_candidates.contains(&venv_trt_rtx_lib));
+        assert!(venv_candidates.contains(&venv_trt_rtx_libs_bin));
+
+        // Embeddable Python layout: <root>/runtime/python312/python.exe
+        let embed_root = stage.0.join("runtime/python312");
+        let embed_python = embed_root.join("python.exe");
+        let embed_trt_libs = embed_root.join("Lib/site-packages/tensorrt_libs");
+        let embed_trt_rtx = embed_root.join("Lib/site-packages/tensorrt_rtx");
+        let embed_trt_rtx_bin = embed_trt_rtx.join("bin");
+        let embed_trt_rtx_libs = embed_root.join("Lib/site-packages/tensorrt_rtx_libs");
+        let embed_trt_rtx_libs_lib = embed_trt_rtx_libs.join("lib");
+        for dir in [
+            &embed_root,
+            &embed_trt_libs,
+            &embed_trt_rtx_bin,
+            &embed_trt_rtx_libs_lib,
+        ] {
+            fs::create_dir_all(dir).expect("create embeddable fixture directory");
+        }
+        fs::write(&embed_python, b"").expect("create embeddable python marker");
+        let embed_location = RuntimeLocation {
+            python: embed_python,
+            working_dir: stage.0.join("work-embed"),
+            packaged: true,
+            python_path: None,
+            weights_roots: Vec::new(),
+            ltx_worker_python: None,
+        };
+        let embed_candidates = runtime_dll_path_candidates(&embed_location, &ffmpeg);
+        assert!(embed_candidates.contains(&embed_root));
+        assert!(embed_candidates.contains(&embed_trt_libs));
+        assert!(embed_candidates.contains(&embed_trt_rtx));
+        assert!(embed_candidates.contains(&embed_trt_rtx_bin));
+        assert!(embed_candidates.contains(&embed_trt_rtx_libs));
+        assert!(embed_candidates.contains(&embed_trt_rtx_libs_lib));
+
+        let mut dedup_check = std::collections::HashSet::new();
+        for path in &embed_candidates {
+            assert!(
+                dedup_check.insert(path.to_string_lossy().to_ascii_lowercase()),
+                "duplicate DLL candidate: {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_weights_roots_includes_valid_models_path_fallback_and_rejects_invalid() {
+        let stage = TestStage::new();
+        let local_app_data = stage.0.join("local-app-data");
+        let nirmal_dir = local_app_data.join("Nirmal");
+        let fallback_dir = stage.0.join("fallback-models");
+        let existing_dir = stage.0.join("configured-models");
+        fs::create_dir_all(&nirmal_dir).expect("create Nirmal local data dir");
+        fs::create_dir_all(&fallback_dir).expect("create fallback models dir");
+        fs::create_dir_all(&existing_dir).expect("create configured models dir");
+
+        let models_path_file = nirmal_dir.join("models.path");
+        fs::write(
+            &models_path_file,
+            format!("\u{feff}{}\r\n", fallback_dir.display()),
+        )
+        .expect("write models.path");
+
+        let fallback_str = fallback_dir.to_string_lossy().into_owned();
+        let existing_str = existing_dir.to_string_lossy().into_owned();
+        let resolved = resolve_weights_roots(
+            std::slice::from_ref(&existing_str),
+            Some(local_app_data.as_os_str()),
+        );
+        assert_eq!(resolved, vec![existing_str.clone(), fallback_str.clone()]);
+
+        // Duplicate with trailing slash should not be appended twice.
+        let dup = format!("{fallback_str}\\");
+        let deduped = resolve_weights_roots(&[dup.clone()], Some(local_app_data.as_os_str()));
+        assert_eq!(deduped, vec![dup]);
+
+        // Reject relative, UNC, and missing directories.
+        for bad in [
+            r"relative\models",
+            r"\\server\share\models",
+            r"C:\nonexistent-nirmal-models-dir-xyz",
+        ] {
+            fs::write(&models_path_file, bad).expect("write invalid models.path");
+            let result = resolve_weights_roots(
+                std::slice::from_ref(&existing_str),
+                Some(local_app_data.as_os_str()),
+            );
+            assert_eq!(result, vec![existing_str.clone()], "must reject {bad}");
+        }
+    }
+
+    #[test]
+    fn install_session_emits_ready_only_for_winning_generation_after_commit() {
+        let runtime = CoreRuntime::new_pending(None, None, None);
+        let initial_phase = runtime.startup_milestone().phase;
+        assert_eq!(initial_phase, "checking_rtx_driver");
+
+        // Bump generation so generation 0 is stale.
+        {
+            let mut inner = runtime.inner.lock().expect("lock inner");
+            inner.generation = 1;
+        }
+        let dummy_child = {
+            let exe = std::env::current_exe().expect("test executable");
+            Command::new(exe)
+                .args(["--exact", "core_runtime::tests::timeout_child_process"])
+                .spawn()
+                .expect("spawn dummy child")
+        };
+        let stale_location = RuntimeLocation {
+            python: PathBuf::from("python.exe"),
+            working_dir: std::env::temp_dir(),
+            packaged: false,
+            python_path: None,
+            weights_roots: Vec::new(),
+            ltx_worker_python: None,
+        };
+        let stale_session = CoreSession {
+            child: dummy_child,
+            port: 12345,
+            token: "stale".to_owned(),
+            processing_workers_ready: Some(true),
+            active_gpu_rung: Some("RUNG_1".to_owned()),
+            #[cfg(windows)]
+            job: None,
+        };
+        runtime.install_session(0, Ok((stale_session, stale_location)), None);
+        assert_eq!(runtime.startup_milestone().phase, "checking_rtx_driver");
+        assert!(!runtime.connection().connected);
+
+        // Winning generation emits ready only after committing inner.session.
+        let winning_child = {
+            let exe = std::env::current_exe().expect("test executable");
+            Command::new(exe)
+                .args(["--exact", "core_runtime::tests::timeout_child_process"])
+                .env("NIRMAL_TIMEOUT_CHILD", "1")
+                .spawn()
+                .expect("spawn winning child")
+        };
+        let winning_location = RuntimeLocation {
+            python: PathBuf::from("python.exe"),
+            working_dir: std::env::temp_dir(),
+            packaged: false,
+            python_path: None,
+            weights_roots: Vec::new(),
+            ltx_worker_python: None,
+        };
+        let winning_session = CoreSession {
+            child: winning_child,
+            port: 12346,
+            token: "winner".to_owned(),
+            processing_workers_ready: Some(true),
+            active_gpu_rung: Some("RUNG_1".to_owned()),
+            #[cfg(windows)]
+            job: None,
+        };
+        runtime.install_session(1, Ok((winning_session, winning_location)), None);
+        let milestone = runtime.startup_milestone();
+        assert_eq!(milestone.phase, "ready");
+        assert!(milestone.service_ready);
+        assert_eq!(milestone.processing_workers_ready, Some(true));
+        assert!(runtime.connection().connected);
+        runtime.force_stop_session();
     }
 
     #[test]
