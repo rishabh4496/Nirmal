@@ -17,10 +17,10 @@ import {
 import { isViewportSpaceHeld } from '../stage/viewport.ts'
 import { useSpanManifest } from '../stage/useSpanManifest.ts'
 
-const DRAWERS: Array<[Exclude<BottomDrawerId, 'none'>, string]> = [
+/** Live Terminal lives in the TopBar workspace now, so the bottom dock keeps only the queue and problems. */
+const DRAWERS: Array<[Exclude<BottomDrawerId, 'none' | 'terminal'>, string]> = [
   ['queue', 'Queue'],
   ['problems', 'Problems'],
-  ['terminal', 'Terminal'],
 ]
 
 const countProblems = () => collectDiagnostics(

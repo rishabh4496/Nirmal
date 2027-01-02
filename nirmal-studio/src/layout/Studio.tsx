@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import type { BatchSummaryView } from '../components/upscale/types'
 import {
   ACTIVE_ITEM_STATES, applyApiV2EventToBatches, batchHasActiveWork, computeItemProgress, mergeBatchSnapshot,
@@ -10,7 +10,9 @@ import { ProblemFinderDrawer } from '../drawers/ProblemFinderDrawer'
 import { TimelineStrip } from '../editor/TimelineStrip'
 import type { CoreConnection } from '../lib/coreClient'
 import type { BottomDrawerId } from '../contracts/opticalStudioContract'
+import { useLiveTerminalLogs } from '../lib/logClient'
 import type { TelemetryFrame } from '../lib/telemetry_types'
+import { logStreamTarget } from '../lib/terminalView'
 import { createUpscaleApiV2Client } from '../lib/upscaleApiV2'
 import { Scene } from '../scene/Scene'
 import { applyLiteModeAttributes, scenePrefsActions, useScenePrefs } from '../scene/scenePrefsStore'
@@ -155,8 +157,14 @@ export function Studio({
   const overnightRemaining = useQueueStore((state) => state.overnightRemainingSeconds)
   const isInferring = useTelemetryStore((state) => state.isInferring)
   const isStillImage = useStageStore((state) => state.activeMedia?.mediaKind === 'image')
+  const terminalOpen = useThemeStore((state) => state.terminalOpen)
   const [viewportHeight, setViewportHeight] = useState(() => (typeof window === 'undefined' ? 900 : window.innerHeight))
+  const [topBarHeight, setTopBarHeight] = useState(0)
   const closeDrawer = () => queueStore.setState({ activeBottomDrawer: 'none' })
+  // The log stream runs for the whole session so the TopBar dot and error badge stay live while the overlay is shut.
+  const { connected, port, sessionToken } = connection
+  const terminalTarget = useMemo(() => logStreamTarget({ connected, port, sessionToken }), [connected, port, sessionToken])
+  const terminal = useLiveTerminalLogs(terminalTarget)
   useBatchUpdates(connection, onError)
 
   useEffect(() => {
@@ -164,6 +172,17 @@ export function Studio({
     const onResize = () => setViewportHeight(window.innerHeight)
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  // The terminal overlay covers the workspace below the TopBar, whose height changes as its controls wrap.
+  useEffect(() => {
+    const bar = rootRef.current?.querySelector<HTMLElement>('.op-topbar')
+    if (!bar || typeof ResizeObserver === 'undefined') return undefined
+    const measure = () => setTopBarHeight(bar.offsetHeight)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(bar)
+    return () => observer.disconnect()
   }, [])
 
   useEffect(() => {
@@ -183,12 +202,14 @@ export function Studio({
     '--op-left-bin-w': `${leftWidth}px`,
     '--op-right-deck-w': `${rightWidth}px`,
     '--op-bottom-drawer-h': `${drawerHeight}px`,
+    '--op-terminal-top': `${topBarHeight + 10}px`,
   } as CSSProperties
+  const terminalStatus = { connectionState: terminal.connectionState, errorCount: terminal.errorCount }
 
   return (
     <div ref={rootRef} className="op-studio-root" data-optical-theme={theme} data-workflow-mode={workflowMode} style={sizes}>
       <Scene theme={theme} workflowMode={workflowMode} isInferring={isInferring} style={{ zIndex: -1 }} />
-      <TopBar {...topBar} />
+      <TopBar {...topBar} terminal={terminalStatus} />
       <div className="op-studio-body">
         {leftBinOpen ? (
           <div className="op-studio-left op-floating-island">
@@ -240,6 +261,12 @@ export function Studio({
           </div>
         ) : null}
       </div>
+      <LiveTerminalDrawer
+        connection={connection}
+        open={terminalOpen}
+        onClose={() => themeStore.setState({ terminalOpen: false })}
+        terminalState={terminal}
+      />
       {notice ? (
         <div className="op-notice op-floating-island" role={notice.tone === 'error' ? 'alert' : 'status'} data-tone={notice.tone}>
           <span>{notice.message}</span>
@@ -273,7 +300,6 @@ export function Studio({
       <div className="op-bottom-dock op-floating-island" hidden={isBottomDockHidden(activeDrawer, overnightRemaining)}>
         <OvernightQueueDrawer connection={connection} open={activeDrawer === 'queue'} onClose={closeDrawer} onOpenOutputFile={onOpenOutputFile} />
         <ProblemFinderDrawer open={activeDrawer === 'problems'} onClose={closeDrawer} onJumpToFrame={jumpToFrame} />
-        <LiveTerminalDrawer connection={connection} open={activeDrawer === 'terminal'} onClose={closeDrawer} />
       </div>
     </div>
   )

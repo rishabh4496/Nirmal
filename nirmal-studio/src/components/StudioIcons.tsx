@@ -148,3 +148,7 @@ export function IconSettings(props: StudioIconProps) {
 export function IconLink(props: StudioIconProps) {
   return <IconBase {...props}><path d="M10 13.5 14 9.5" /><path d="M8 16H6a4 4 0 0 1 0-8h4m4 0h4a4 4 0 0 1 0 8h-4" /></IconBase>
 }
+
+export function IconTerminal(props: StudioIconProps) {
+  return <IconBase {...props}><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="m7.5 9.5 2.5 2.5-2.5 2.5M12.5 15h4" /></IconBase>
+}
