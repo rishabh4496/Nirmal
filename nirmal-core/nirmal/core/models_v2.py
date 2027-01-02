@@ -27,6 +27,7 @@ from .models import (
     TeaCache,
     VerificationSettings,
 )
+from .paths import is_safe_local_path
 from nirmal.scanner.artifact_sampler import ARTIFACT_TYPE_CATALOG
 
 
@@ -105,7 +106,7 @@ def _has_restoration_action(settings: RestorationSettings) -> bool:
 
 
 def _absolute_local_path(value: str, field: str) -> str:
-    if not value or "\x00" in value or value.startswith(("\\\\", "//")) or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):
+    if not is_safe_local_path(value):
         raise ValueError(f"{field} must be an absolute local path")
     segments = re.split(r"[\\/]", value)
     if ".." in segments:
@@ -392,9 +393,17 @@ class SubtitleSettings(StrictV2Model):
     ] = SUBTITLE_CHECKPOINT
     device: Literal["auto", "cuda", "cpu"] = "auto"
     vad_filter: bool = Field(default=False, exclude_if=lambda value: value is False)
-    source_language: str = Field(default="auto", exclude_if=lambda value: value == "auto")
+    source_language: str = Field(default="auto", min_length=2, max_length=4, exclude_if=lambda value: value == "auto")
     task: Literal["auto", "transcribe", "translate"] = Field(default="auto", exclude_if=lambda value: value == "auto")
     sidecar_srt: bool = Field(default=False, exclude_if=lambda value: value is False)
+
+    @field_validator("source_language")
+    @classmethod
+    def _source_language_code(cls, value: str) -> str:
+        normalized = value.casefold()
+        if normalized != "auto" and not re.fullmatch(r"[a-z]{2,3}", normalized):
+            raise ValueError("source_language must be 'auto' or a 2- or 3-letter ISO language code")
+        return normalized
 
 
 ConvertPreset = Literal[

@@ -29,13 +29,11 @@ import stat
 import struct
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -43,6 +41,8 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from nirmal.model_paths import default_models_root
+from nirmal.core.paths import is_safe_local_path
+from nirmal.models.downloader import _https_only_opener, _require_https
 
 logger = logging.getLogger(__name__)
 
@@ -156,37 +156,72 @@ def _is_dir(path: Path) -> bool:
 def _has_reparse_component(path: Path) -> bool:
     current = path
     while True:
-        try:
-            metadata = os.lstat(current)
-        except OSError:
-            metadata = None
-        if metadata is not None and (stat.S_ISLNK(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & _REPARSE_FLAG):
-            return True
+        if os.path.lexists(current):
+            try:
+                metadata = os.lstat(current)
+            except OSError:
+                return True
+            if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, "st_file_attributes", 0) & _REPARSE_FLAG:
+                return True
         parent = current.parent
         if parent == current:
             return False
         current = parent
 
 
+def _regular_file_size(path: Path) -> int | None:
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & _REPARSE_FLAG):
+        return None
+    return int(metadata.st_size)
+
+
 def _absolute_local(value: str) -> bool:
-    return (
-        bool(value)
-        and "\x00" not in value
-        and not value.startswith(("\\\\", "//"))
-        and not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value)
-        and (PureWindowsPath(value).is_absolute() or Path(value).is_absolute())
-        and ".." not in re.split(r"[\\/]", value)
-    )
+    return is_safe_local_path(value) and ".." not in re.split(r"[\\/]", value)
 
 
 def _sha256_file(path: Path, cancel_event: threading.Event | None = None) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(_TRANSFER_CHUNK), b""):
-            if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("hashing cancelled")
-            digest.update(block)
+    before = os.lstat(path)
+    if not stat.S_ISREG(before.st_mode) or bool(getattr(before, "st_file_attributes", 0) & _REPARSE_FLAG):
+        raise OSError(f"Not a regular local file: {path}")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or not _same_file_stamp(before, opened):
+            raise OSError(f"File changed while opening: {path}")
+        with os.fdopen(descriptor, "rb", closefd=True) as stream:
+            descriptor = -1
+            for block in iter(lambda: stream.read(_TRANSFER_CHUNK), b""):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("hashing cancelled")
+                digest.update(block)
+            after = os.fstat(stream.fileno())
+        path_after = os.lstat(path)
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or not stat.S_ISREG(path_after.st_mode)
+            or bool(getattr(path_after, "st_file_attributes", 0) & _REPARSE_FLAG)
+            or not _same_file_stamp(opened, after)
+            or not _same_file_stamp(after, path_after)
+        ):
+            raise OSError(f"File changed while hashing: {path}")
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
     return digest.hexdigest()
+
+
+def _same_file_stamp(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        left.st_dev == right.st_dev
+        and left.st_ino == right.st_ino
+        and left.st_size == right.st_size
+        and left.st_mtime_ns == right.st_mtime_ns
+    )
 
 
 def _catalog_artifacts(model: Any) -> tuple[Any, ...]:
@@ -260,7 +295,14 @@ def _remove_abandoned_staging(root: Path) -> None:
                     for entry in entries
                 ):
                     continue
-                if max(entry.stat().st_mtime for entry in (folder, *entries)) >= cutoff:
+                timestamps: list[float] = []
+                for entry in (folder, *entries):
+                    try:
+                        timestamps.append(entry.stat().st_mtime)
+                    except OSError:
+                        timestamps.clear()
+                        break
+                if not timestamps or max(timestamps) >= cutoff:
                     continue
                 # Windows refuses to rename a folder while a writer holds a file in it.
                 doomed = folder if folder.name.endswith(".remove") else folder.with_name(f"{folder.name}.remove")
@@ -599,6 +641,28 @@ class LocalRuntime:
             candidates.append(self.models_root / "subtitles")
         return next((root for root in _unique_dirs(candidates) if _is_dir(root)), None)
 
+    def subtitle_model_roots(self) -> list[Path]:
+        configured = _env_paths(self.env, "NIRMAL_SUBTITLE_MODEL_ROOT")
+        if configured:
+            return _unique_dirs(configured)
+        candidates: list[Path] = []
+        for root in self.configured_weight_roots():
+            candidates.extend((root / "subtitles", root / "restoration" / "subtitles"))
+        for root in _env_paths(self.env, "NIRMAL_RESTORATION_MODEL_ROOT"):
+            candidates.append(root / "subtitles")
+        for adopted in self.manifest.adopted_roots():
+            candidates.extend((adopted / "subtitles", adopted / "restoration" / "subtitles"))
+        if autodiscovery_enabled(self.env):
+            candidates.append(self.models_root / "subtitles")
+        return _unique_dirs(candidates)
+
+    def subtitle_download_root(self) -> Path:
+        configured = _env_paths(self.env, "NIRMAL_SUBTITLE_MODEL_ROOT")
+        return configured[0] if configured else self.models_root / "subtitles"
+
+    def explicit_subtitle_model_roots(self) -> list[Path]:
+        return _env_paths(self.env, "NIRMAL_SUBTITLE_MODEL_ROOT")
+
     def ltx_python(self) -> str | None:
         configured = self.env.get("NIRMAL_LTX_WORKER_PYTHON")
         if configured and Path(configured).expanduser().is_file():
@@ -780,19 +844,19 @@ class LocalRuntime:
     # -- subtitles ---------------------------------------------------------
 
     def subtitle_status(self, checkpoint: str = SUBTITLE_CHECKPOINT, device: str = "auto") -> SubtitleStatus:
-        root = self.subtitle_model_root()
-        key = ("subtitle", checkpoint, device, str(root) if root else None)
-        return self._cache.get(key, lambda: self._subtitle_status(checkpoint, device, root))
+        roots = _env_paths(self.env, "NIRMAL_SUBTITLE_MODEL_ROOT")
+        key = ("subtitle", checkpoint, device, tuple(str(root) for root in roots) if roots else None)
+        return self._cache.get(key, lambda: self._subtitle_status(checkpoint, device, roots or None))
 
     @staticmethod
-    def _subtitle_status(checkpoint: str, device: str, root: Path | None) -> SubtitleStatus:
+    def _subtitle_status(checkpoint: str, device: str, roots: Sequence[Path] | None) -> SubtitleStatus:
         try:
             engine = importlib.import_module("nirmal.subtitles.engine")
         except ImportError:
-            return SubtitleStatus(False, "engine_not_installed", str(root) if root else None)
+            return SubtitleStatus(False, "engine_not_installed", str(roots[0]) if roots else None)
         kwargs: dict[str, Any] = {"checkpoint": checkpoint, "device": device}
-        if root is not None:
-            kwargs["model_root"] = root
+        if roots:
+            kwargs["model_root"] = tuple(roots)
         try:
             if "use_cache" in inspect.signature(engine.engine_status).parameters:
                 kwargs["use_cache"] = True
@@ -801,8 +865,9 @@ class LocalRuntime:
         try:
             status = engine.engine_status(**kwargs)
         except Exception:  # noqa: BLE001
-            return SubtitleStatus(False, "subtitle_engine_unavailable", str(root) if root else None)
-        effective_root = str(root) if root is not None else str(getattr(engine, "local_model_root", ""))
+            return SubtitleStatus(False, "subtitle_engine_unavailable", str(roots[0]) if roots else None)
+        model_path = getattr(status, "model_path", None)
+        effective_root = str(Path(model_path).parent) if model_path is not None else (str(roots[0]) if roots else str(getattr(engine, "local_model_root", "")))
         if bool(getattr(status, "available", False)):
             return SubtitleStatus(True, None, effective_root)
         return SubtitleStatus(False, _safe_code(getattr(status, "reason_code", None), "subtitle_engine_unavailable"), effective_root)
@@ -842,16 +907,12 @@ def detector_reason_for_root(root: str | Path) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        if urlsplit(newurl).scheme != "https":
-            raise urllib.error.URLError("refusing a non-HTTPS redirect")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
 def _default_opener(url: str, timeout: float) -> Any:
-    opener = urllib.request.build_opener(_HttpsOnlyRedirects())
+    _require_https(url, allow_redirects=False)
+    import urllib.request
+
     request = urllib.request.Request(url, headers={"User-Agent": "nirmal-model-hub/1"})
+    opener = _https_only_opener()
     return opener.open(request, timeout=timeout)
 
 
@@ -920,22 +981,37 @@ def download_pinned_file(
     Returns ``"installed"`` or ``"already_installed"`` (when ``destination``
     already holds the exact pinned bytes). Never overwrites a different file.
     """
-    if urlsplit(url).scheme != "https":
-        raise _DownloadFailed("insecure_url", "Only HTTPS model URLs are allowed.")
+    try:
+        _require_https(url, allow_redirects=False)
+    except OSError as exc:
+        raise _DownloadFailed("insecure_url", str(exc)) from exc
     if type(expected_bytes) is not int or expected_bytes <= 0 or not _SHA256.fullmatch(sha256 or ""):
         raise _DownloadFailed("pin_incomplete", "The artifact has no complete size and SHA-256 pin.")
     expected_digest = sha256.lower()
-    if destination.exists():
-        if destination.is_file() and destination.stat().st_size == expected_bytes and _sha256_file(destination, cancel_event) == expected_digest:
+    if _has_reparse_component(destination):
+        raise _DownloadFailed("reparse_point", "The destination path contains a symlink or reparse point.")
+    if os.path.lexists(destination):
+        if _regular_file_size(destination) == expected_bytes and _sha256_file(destination, cancel_event) == expected_digest:
             return "already_installed"
         raise _DownloadFailed("destination_exists", "A different file already exists at the destination.")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        free_bytes = shutil.disk_usage(destination.parent).free
+    except OSError as exc:
+        raise _DownloadFailed("disk_space_unavailable", f"Could not check free space for the model root: {exc}") from exc
+    if free_bytes < expected_bytes:
+        raise _DownloadFailed(
+            "insufficient_disk_space",
+            f"The model download needs {expected_bytes} bytes, but the selected root has {free_bytes} bytes free.",
+        )
     staging = destination.with_name(f".{destination.name}.download-{uuid.uuid4().hex}")
     response = (opener or _default_opener)(url, timeout_seconds)
     try:
         final_url = getattr(response, "geturl", lambda: url)()
-        if urlsplit(str(final_url)).scheme != "https":
-            raise _DownloadFailed("insecure_redirect", "The download was redirected away from HTTPS.")
+        try:
+            _require_https(str(final_url), allow_redirects=True)
+        except OSError as exc:
+            raise _DownloadFailed("insecure_redirect", str(exc)) from exc
         digest = hashlib.sha256()
         done = 0
         with staging.open("xb") as stream:
@@ -1102,9 +1178,38 @@ class ModelDownloadManager:
             self._records[model_id] = record
             thread = threading.Thread(target=self._execute, args=(record, target), name=f"nirmal-model-download-{model_id}", daemon=True)
             record.thread = thread
-            # Under the lock so cancel/close never see an unstarted thread.
-            self._remember(model_id, True)
-            thread.start()
+        self._remember(model_id, True)
+        with self._lock:
+            if self._records.get(model_id) is not record:
+                clear_pending = True
+                closed_before_start = False
+            elif record.cancelled_by_user:
+                record.state = "cancelled"
+                record.reason_code = "cancelled"
+                record.reason = "The download was cancelled."
+                record.finished_at = _now()
+                clear_pending = True
+                closed_before_start = False
+            elif self._closed:
+                clear_pending = False
+                closed_before_start = True
+            else:
+                try:
+                    thread.start()
+                except RuntimeError as exc:
+                    record.state = "failed"
+                    record.reason_code = "download_failed"
+                    record.reason = f"The download worker could not start ({type(exc).__name__})."
+                    record.finished_at = _now()
+                    clear_pending = True
+                    closed_before_start = False
+                else:
+                    clear_pending = False
+                    closed_before_start = False
+        if clear_pending:
+            self._remember(model_id, False)
+        if closed_before_start:
+            raise ModelHubError(503, "service_shutting_down", "The service is shutting down.", retryable=True)
         return {"model_id": model_id, "download_state": record.snapshot()}
 
     def resume_pending(self) -> None:
@@ -1128,9 +1233,9 @@ class ModelDownloadManager:
                 raise ModelHubError(404, "not_found", "No download exists for this model.", details={"model_id": model_id})
             record.cancel_event.set()
             record.cancelled_by_user = True
-            self._remember(model_id, False)
             thread = record.thread
-        if thread is not None:
+        self._remember(model_id, False)
+        if thread is not None and thread.ident is not None:
             thread.join(timeout=5.0)
         return {"model_id": model_id, "download_state": self.state(model_id)}
 
@@ -1142,7 +1247,7 @@ class ModelDownloadManager:
             record.cancel_event.keep_partial = True  # shutdown, not a user cancel: resume later
             record.cancel_event.set()
         for record in records:
-            if record.thread is not None:
+            if record.thread is not None and record.thread.ident is not None:
                 record.thread.join(timeout=2.0)
 
     def _execute(self, record: _DownloadRecord, target: DownloadTarget) -> None:
@@ -1201,8 +1306,9 @@ class ModelDownloadManager:
                 record.finished_at = _now()
                 interrupted = self._closed and record.state != "completed" and not record.cancelled_by_user
                 # A retry may already own the marker; leave it alone then.
-                if not interrupted and self._records.get(record.model_id) is record:
-                    self._remember(record.model_id, False)
+                clear_pending = not interrupted and self._records.get(record.model_id) is record
+            if clear_pending:
+                self._remember(record.model_id, False)
             self._runtime.invalidate()
 
     def _progress(self, record: _DownloadRecord, done: int, total: int | None, *, verifying: bool = False) -> None:
@@ -1233,7 +1339,7 @@ class ModelDownloadManager:
         from nirmal.subtitles import engine
         from nirmal.subtitles.download import download_checkpoint
 
-        root = self._runtime.subtitle_model_root() or engine.local_model_root
+        root = self._runtime.subtitle_download_root()
         # Seed from the pins so the bar covers the whole checkpoint from the first file.
         totals: dict[str, int] = dict(engine._CHECKPOINT_BY_ID[record.model_id].file_sizes)
         finished: dict[str, int] = {}
@@ -1303,8 +1409,7 @@ class ModelDownloadManager:
             expected_bytes = int(spec.expected_bytes)
             expected_sha = str(spec.sha256).lower()
             if (
-                not artifact_path.is_file()
-                or artifact_path.stat().st_size != expected_bytes
+                _regular_file_size(artifact_path) != expected_bytes
                 or _sha256_file(artifact_path, record.cancel_event) != expected_sha
             ):
                 raise _DownloadFailed("verification_failed", "The downloaded artifact did not match the pinned byte size and SHA-256.")
@@ -1370,9 +1475,7 @@ class ModelDownloadManager:
         """Hash a complete copy already on disk (e.g. an adopted tree) instead of downloading it."""
         for root in self._runtime.restoration_roots():
             paths = [(root / artifact.relative_path, artifact) for artifact in model.artifacts]
-            if not paths or not all(
-                path.is_file() and path.stat().st_size == artifact.expected_bytes for path, artifact in paths
-            ):
+            if not paths or not all(_regular_file_size(path) == artifact.expected_bytes for path, artifact in paths):
                 continue
             total = sum(artifact.expected_bytes for _, artifact in paths)
             done = 0
@@ -1436,7 +1539,10 @@ def _safetensors_header(path: Path) -> dict[str, Any]:
         raw_header = stream.read(length)
         if len(raw_header) != length:
             raise ValueError("safetensors header is truncated")
-        header = json.loads(raw_header.decode("utf-8"))
+        try:
+            header = json.loads(raw_header.decode("utf-8"))
+        except RecursionError as exc:
+            raise ValueError("safetensors header nesting is too deep") from exc
     if not isinstance(header, dict):
         raise ValueError("safetensors header is not an object")
     return header
@@ -1484,13 +1590,17 @@ class ModelHub:
         opener: Callable[[str, float], Any] | None = None,
         hf_token_provider: Callable[[], str | None] | None = None,
         models_root: Path = DEFAULT_MODELS_ROOT,
+        resume_pending: bool = True,
     ) -> ModelHub:
         manifest = LocalModelManifest(directory / MANIFEST_NAME if directory is not None else None)
         runtime = LocalRuntime(manifest, environ=environ, models_root=models_root)
         for root in (runtime.models_root, runtime.restoration_download_root()):
             _remove_abandoned_staging(root)
         downloads = ModelDownloadManager(runtime, opener=opener, hf_token_provider=hf_token_provider)
-        downloads.resume_pending()
+        # Keep the factory's historical default for library callers. FastAPI
+        # opts out and resumes only after its startup lifecycle is ready.
+        if resume_pending:
+            downloads.resume_pending()
         return cls(runtime, downloads)
 
     @property
@@ -1512,7 +1622,7 @@ class ModelHub:
             "name": (name or path.stem)[:128],
             "path": str(path.resolve(strict=True)),
             "sha256": digest,
-            "size_bytes": path.stat().st_size,
+            "size_bytes": _regular_file_size(path),
             "tensor_count": len(tensors),
             "registered_at": _now(),
         }
@@ -1528,12 +1638,15 @@ class ModelHub:
                 for candidate in sorted(root.glob("*.safetensors")):
                     if os.path.normcase(str(candidate.resolve(strict=False))) in known or _has_reparse_component(candidate):
                         continue
+                    size_bytes = _regular_file_size(candidate)
+                    if size_bytes is None:
+                        continue
                     views.append({
                         "lora_id": None,
                         "name": candidate.stem,
                         "path": str(candidate),
                         "sha256": None,
-                        "size_bytes": candidate.stat().st_size,
+                        "size_bytes": size_bytes,
                         "tensor_count": None,
                         "registered": False,
                         "present": True,
@@ -1582,8 +1695,14 @@ class ModelHub:
         raw = root_path if root_path is not None else str(DOCUMENTED_KUKKIRI_MODELS_ROOT)
         if not _absolute_local(raw):
             raise ModelHubError(400, "validation_error", "root_path must be an absolute local directory.", details={"field": "root_path"})
+        raw_root = Path(raw).expanduser()
+        if _has_reparse_component(raw_root):
+            raise ModelHubError(400, "validation_error", "root_path must not contain symlinks or reparse points.", details={"field": "root_path"})
         try:
-            root = Path(raw).resolve(strict=True)
+            root_metadata = os.lstat(raw_root)
+            if not stat.S_ISDIR(root_metadata.st_mode) or bool(getattr(root_metadata, "st_file_attributes", 0) & _REPARSE_FLAG):
+                raise ModelHubError(400, "validation_error", "root_path must be a regular local directory.", details={"field": "root_path"})
+            root = raw_root.resolve(strict=True)
         except (OSError, RuntimeError):
             raise ModelHubError(404, "kukkiri_root_not_found", "The Kukkiri models directory does not exist.", details={"field": "root_path"}) from None
         if not root.is_dir() or str(root).startswith(("\\\\", "//")):
@@ -1651,8 +1770,18 @@ class ModelHub:
         )
         interpreter = None
         for candidate in (root.parent / "python.exe", root.parent / "python", root.parent / ".venv" / "Scripts" / "python.exe"):
-            if candidate.is_file():
-                interpreter = candidate
+            if _has_reparse_component(candidate):
+                continue
+            try:
+                metadata = os.lstat(candidate)
+                if not stat.S_ISREG(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & _REPARSE_FLAG):
+                    continue
+                resolved_candidate = candidate.resolve(strict=True)
+                opened_metadata = os.stat(resolved_candidate)
+            except (OSError, RuntimeError):
+                continue
+            if stat.S_ISREG(opened_metadata.st_mode) and _same_file_stamp(metadata, opened_metadata):
+                interpreter = resolved_candidate
                 break
         self.manifest.adopt(root, interpreter)
         self.runtime.invalidate()
@@ -1788,24 +1917,24 @@ class ModelHub:
             category = "detector" if model.model_id in DETECTOR_IDS else "restoration"
             artifacts = _catalog_artifacts(model)
             model_roots = restoration_roots if model.model_id in _PINNED_CATALOG_IDS else roots
-            complete = [
-                root for root in model_roots
-                if artifacts and all((root / artifact.relative_path).is_file() for artifact in artifacts)
-            ]
-            full_size = [
-                root for root in complete
-                if all(
-                    artifact.expected_bytes is None or (root / artifact.relative_path).stat().st_size == artifact.expected_bytes
-                    for artifact in artifacts
-                )
-            ]
+            complete: list[Path] = []
+            full_size: list[Path] = []
+            sizes_by_root: dict[Path, list[int]] = {}
+            for root in model_roots:
+                sizes = [_regular_file_size(root / artifact.relative_path) for artifact in artifacts]
+                if artifacts and all(size is not None for size in sizes):
+                    complete.append(root)
+                    concrete_sizes = [int(size) for size in sizes if size is not None]
+                    sizes_by_root[root] = concrete_sizes
+                    if all(artifact.expected_bytes is None or size == artifact.expected_bytes for artifact, size in zip(artifacts, concrete_sizes, strict=True)):
+                        full_size.append(root)
             # A verified copy beats a damaged one that merely comes first.
             found_root: Path | None = next(
                 (r for r in full_size if all(self.manifest.is_verified(r / a.relative_path, a.sha256) for a in artifacts)),
                 next(iter(full_size or complete), None),
             )
             sizes_match = found_root in full_size
-            size = 0 if found_root is None else sum((found_root / a.relative_path).stat().st_size for a in artifacts)
+            size = 0 if found_root is None else sum(sizes_by_root.get(found_root, ()))
             verified_paths = {
                 str(record.get("artifact_path", "")).replace("\\", "/").casefold()
                 for record in stored_artifacts
@@ -1937,7 +2066,7 @@ class ModelHub:
                 "ready": status.available,
                 "requires_hf_token": False,
                 "local_path": str(local) if local is not None else None,
-                "size_bytes": local.stat().st_size if local is not None else None,
+                "size_bytes": _regular_file_size(local) if local is not None else None,
                 "download_supported": bool(target and target.supported),
                 "download_state": self.downloads.state(spec.model_id),
                 "reason": None if status.available else (
@@ -1976,11 +2105,11 @@ class ModelHub:
             else:
                 status = SubtitleStatus(False, "unknown_checkpoint", None)
             local = Path(status.model_root) / checkpoint if status.model_root else None
-            installed = bool(local and (local / "model.bin").is_file())
+            installed = bool(local and _regular_file_size(local / "model.bin") is not None)
             size = None
             if installed and local is not None:
-                with contextlib.suppress(OSError):
-                    size = sum(path.stat().st_size for path in local.iterdir() if path.is_file())
+                sizes = [_regular_file_size(path) for path in local.iterdir()]
+                size = sum(value for value in sizes if value is not None)
             items.append({
                 "model_id": checkpoint,
                 "display_name": display_names[checkpoint],

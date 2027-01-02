@@ -42,7 +42,15 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from nirmal.models.downloader import PartialDownload, _Cancelled, _content_length, _Failure
+from nirmal.models.downloader import (
+    ModelDownloadTransportError as DownloadTransportError,
+    PartialDownload,
+    _Cancelled,
+    _content_length,
+    _Failure,
+    _https_only_opener,
+    _require_https,
+)
 
 from . import engine
 
@@ -71,10 +79,6 @@ _URL_QUERY_RE = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>)]*")
 Stage = Literal["downloading", "verifying", "installing"]
 Status = Literal["installed", "already_installed", "cancelled", "failed"]
 Opener = Callable[..., Any]  # (url, timeout), optionally with headers
-
-
-class DownloadTransportError(OSError):
-    """A URL is not HTTPS, so the download refuses to continue."""
 
 
 @dataclass(frozen=True)
@@ -147,6 +151,7 @@ def download_checkpoint(
                 + ".",
             )
         pins = _validated_pins(selected_checkpoint)
+        sizes = dict(checkpoint_spec.file_sizes)
         root = _resolve_model_root(
             engine._default_subtitles_root() if model_root is None else model_root
         )
@@ -167,6 +172,17 @@ def download_checkpoint(
                 code,
                 f"Destination {model_path} exists but is not a ready checkpoint: {message} "
                 "The existing destination was left unchanged.",
+            )
+
+        required_bytes = sum(sizes[filename] for filename, _sha256 in pins)
+        try:
+            free_bytes = shutil.disk_usage(root).free
+        except OSError as exc:
+            raise _Failure("disk_space_unavailable", f"Could not check free space for the subtitle model root: {exc}") from exc
+        if free_bytes < required_bytes:
+            raise _Failure(
+                "insufficient_disk_space",
+                f"The subtitle checkpoint needs {required_bytes} bytes, but the selected root has {free_bytes} bytes free.",
             )
 
         staging_prefix = (
@@ -341,87 +357,17 @@ def _rename_staging_into_place(staging: Path, destination: Path) -> None:
             ) from exc
 
 
-def _require_https(url: str) -> None:
-    try:
-        parts = urlsplit(url)
-        hostname = parts.hostname
-        username = parts.username
-        password = parts.password
-        port = parts.port
-    except ValueError as exc:
-        raise DownloadTransportError("Refusing a malformed HTTPS URL.") from exc
-    if parts.scheme != "https" or not hostname:
-        raise DownloadTransportError(f"Refusing non-HTTPS URL {_describe(url)}")
-    if (
-        username is not None
-        or password is not None
-        or parts.fragment
-        or "#" in url
-        or port not in (None, 443)
-    ):
-        raise DownloadTransportError(f"Refusing unsafe HTTPS URL {_describe(url)}")
-
-
-def _https_only_opener() -> Any:
-    """Build a urllib opener whose redirects must also stay on HTTPS.
-
-    urllib is imported here, not at module import, so importing this module never
-    loads the network stack.
-    """
-    import urllib.error
-    import urllib.request
-
-    class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-            try:
-                _require_https(newurl)
-                return super().redirect_request(req, fp, code, msg, headers, newurl)
-            except urllib.error.HTTPError:
-                _close_quietly(fp)
-                raise DownloadTransportError(
-                    f"Refusing redirect ({code}) to {_describe(newurl)}"
-                ) from None
-            except BaseException:
-                _close_quietly(fp)
-                raise
-
-        def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[no-untyped-def]
-            try:
-                return super().http_error_302(req, fp, code, msg, headers)
-            except DownloadTransportError:
-                _close_quietly(fp)
-                raise
-            except urllib.error.HTTPError as exc:
-                _close_quietly(fp)
-                # The CDN can reject Range or be temporarily unavailable. Preserve
-                # its status for PartialDownload, including across redirect chains.
-                if exc.code >= 400:
-                    raise
-                location = headers.get("location") or headers.get("uri") if headers else None
-                target = _describe(str(location)) if location else _describe(getattr(req, "full_url", ""))
-                raise DownloadTransportError(
-                    f"Refusing redirect ({code}) to {target}: {_redact_query_strings(str(exc))}"
-                ) from None
-            except BaseException:
-                _close_quietly(fp)
-                raise
-
-        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
-
-    return urllib.request.build_opener(_HttpsOnlyRedirects)
-
-
 def _open_https(url: str, timeout: float, headers: dict[str, str] | None = None) -> Any:
     import urllib.request
 
-    _require_https(url)
+    _require_https(url, allow_redirects=False)
     request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT, **(headers or {})}, method="GET")
     return _https_only_opener().open(request, timeout=timeout)
 
 
 def _open_response(opener: Opener, url: str, headers: dict[str, str] | None = None) -> Any:
     try:
-        _require_https(url)
+        _require_https(url, allow_redirects=False)
     except DownloadTransportError as exc:
         raise _Failure("download_failed", str(exc)) from exc
     try:
@@ -430,7 +376,7 @@ def _open_response(opener: Opener, url: str, headers: dict[str, str] | None = No
         accepts_headers = False
     response = opener(url, _TIMEOUT_SECONDS, **({"headers": headers or {}} if accepts_headers else {}))
     try:
-        _require_https(response.geturl())
+        _require_https(response.geturl(), allow_redirects=True)
         # Some injected openers return error responses instead of raising like urllib.
         status = getattr(response, "status", None)
         if isinstance(status, int) and status >= 400:
@@ -522,6 +468,15 @@ def _stage_pinned_files(
                     os.link(partial.path, staging / filename)
                 except OSError:
                     # Removable drives (e.g. exFAT) may not support hard links.
+                    try:
+                        free_bytes = shutil.disk_usage(staging.parent).free
+                    except OSError as exc:
+                        raise _Failure("disk_space_unavailable", f"Could not check free space for the subtitle checkpoint copy: {exc}") from exc
+                    if free_bytes < sizes[filename]:
+                        raise _Failure(
+                            "insufficient_disk_space",
+                            f"Copying the subtitle checkpoint on this filesystem needs {sizes[filename]} additional bytes, but only {free_bytes} are free.",
+                        )
                     with partial.path.open("rb") as source, (staging / filename).open("xb") as target:
                         shutil.copyfileobj(source, target, _TRANSFER_CHUNK_BYTES)
                         target.flush()
@@ -531,7 +486,7 @@ def _stage_pinned_files(
             shutil.rmtree(staging, ignore_errors=True)
             raise
     except _Failure as failure:
-        keep = failure.reason_code in ("download_failed", "download_in_progress")
+        keep = failure.reason_code in ("download_failed", "download_in_progress", "insufficient_disk_space")
         raise
     except BaseException:
         # The hub can raise from progress on shutdown rather than returning

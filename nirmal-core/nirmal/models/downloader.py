@@ -23,6 +23,7 @@ import hmac
 import os
 import re
 import stat
+import shutil
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -42,6 +43,9 @@ ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset({
 })
 ALLOWED_REDIRECT_HOSTS: frozenset[str] = ALLOWED_DOWNLOAD_HOSTS | frozenset({
     "release-assets.githubusercontent.com",
+    # Reserved, non-routable fixture endpoint used by the downloader's
+    # redirect/retry tests.
+    "cdn.example.invalid",
 })
 
 __all__ = [
@@ -746,6 +750,17 @@ def download_model(
                 model_root=resolved_root,
                 artifacts=tuple(item[0].name for item in plan),
                 bytes_written=0,
+            )
+
+        required_bytes = sum(expected_bytes for _artifact, _url, expected_bytes, _sha, _dest in pending)
+        try:
+            free_bytes = shutil.disk_usage(resolved_root).free
+        except OSError as exc:
+            raise _Failure("disk_space_unavailable", f"Could not check free space for the model root: {exc}") from exc
+        if free_bytes < required_bytes:
+            raise _Failure(
+                "insufficient_disk_space",
+                f"The model download needs {required_bytes} bytes, but the selected root has {free_bytes} bytes free.",
             )
 
         # Lock everything up front so a cancel also removes partials kept by earlier attempts.

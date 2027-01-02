@@ -202,6 +202,27 @@ class RingBufferLogHandler(logging.Handler):
             self.handleError(record)
 
 
+class _StderrScrubFilter(logging.Filter):
+    def __init__(self, buffer: LogRingBuffer) -> None:
+        super().__init__()
+        self.buffer = buffer
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = self.buffer.scrub(record.getMessage())
+        record.args = ()
+        if record.exc_info:
+            try:
+                exception_text = logging.Formatter().formatException(record.exc_info)
+            except Exception:
+                exception_text = str(record.exc_info[1])
+            record.exc_text = self.buffer.scrub(exception_text)
+        elif record.exc_text:
+            record.exc_text = self.buffer.scrub(record.exc_text)
+        if record.stack_info:
+            record.stack_info = self.buffer.scrub(record.stack_info)
+        return True
+
+
 class _TeeTextIO:
     def __init__(self, original: Any, buffer: LogRingBuffer, stream_name: str) -> None:
         self.original, self._log_buffer, self.stream_name = original, buffer, stream_name
@@ -268,11 +289,17 @@ def install_process_logging(buffer: LogRingBuffer, secrets: tuple[str, ...] | li
             handler = RingBufferLogHandler(buffer)
             handler.setFormatter(logging.Formatter("%(message)s"))
             root.addHandler(handler)
-        if sys.__stderr__ is not None and not any(getattr(h, "_nirmal_stderr", False) for h in root.handlers):
-            stream = logging.StreamHandler(sys.__stderr__)
-            stream._nirmal_stderr = True  # type: ignore[attr-defined]
-            stream.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
-            root.addHandler(stream)
+        if sys.__stderr__ is not None:
+            stream = next((h for h in root.handlers if getattr(h, "_nirmal_stderr", False)), None)
+            if stream is None:
+                stream = logging.StreamHandler(sys.__stderr__)
+                stream._nirmal_stderr = True  # type: ignore[attr-defined]
+                stream.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+                root.addHandler(stream)
+            for existing_filter in list(stream.filters):
+                if isinstance(existing_filter, _StderrScrubFilter):
+                    stream.removeFilter(existing_filter)
+            stream.addFilter(_StderrScrubFilter(buffer))
         if not isinstance(sys.stdout, _TeeTextIO):
             sys.stdout = _TeeTextIO(sys.__stdout__, buffer, "stdout")  # type: ignore[assignment]
         else:
@@ -288,7 +315,7 @@ def install_process_logging(buffer: LogRingBuffer, secrets: tuple[str, ...] | li
 
 def _record_uncaught(buffer: LogRingBuffer, exc: BaseException, tb: TracebackType | None, source: str) -> None:
     detail = format_exception_detail(exc)
-    detail["traceback"] = "".join(traceback.format_exception(type(exc), exc, tb))
+    detail["traceback"] = buffer.scrub("".join(traceback.format_exception(type(exc), exc, tb)))
     buffer.append(f"Uncaught exception in {source}: {exc}", level="CRITICAL", source=source, exception=detail)
     if sys.__stderr__ is not None:
         try:

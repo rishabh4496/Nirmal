@@ -10,6 +10,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Sequence
 
 from nirmal.core.errors import ValidationFailure
+from nirmal.core.paths import is_safe_local_path
 
 from .constants import (
     ALLOWED_BACKEND_OVERRIDE_KEYS,
@@ -217,6 +218,8 @@ def validate_host_path(path: str, *, label: str = "host_path") -> str:
     """Validate an absolute local host directory path (Windows or POSIX) for bind mounting."""
 
     _reject_control_chars(path, label)
+    if not is_safe_local_path(path):
+        raise ValidationFailure(f"{label} must be an absolute local filesystem path")
     if path.startswith("-") or _URL_SCHEME_RE.match(path):
         raise ValidationFailure(f"{label} must be an absolute local filesystem path")
     if path.startswith(("\\\\", "//")):

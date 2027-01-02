@@ -48,6 +48,7 @@ from nirmal.core import (
     ValidationFailure,
 )
 from nirmal.core.gpu_preflight import probe_gpu_preflight
+from nirmal.core.paths import is_safe_local_path
 from nirmal.core.models_v2 import (
     CONVERT_MODES,
     RESTORATION_MODES,
@@ -118,7 +119,7 @@ class StillImageRestoreRequest(BaseModel):
     allow_non_commercial_identity_models: bool = False
     output_format: Literal["lossless", "match_input"] = "lossless"
     face_fidelity: float = Field(default=0.7, ge=0.0, le=1.0)
-    reference_face_path: str | None = None
+    reference_face_path: str | None = Field(default=None, min_length=1, max_length=4096)
     detect_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
     restoration_model_id: str | None = None
     blur_rescue_enabled: bool = True
@@ -132,6 +133,8 @@ class StillImageRestoreRequest(BaseModel):
 
 def _validate_reference_face_file(value: str) -> str:
     """Resolve a bounded local image and reject reparse-point traversal."""
+    if len(value) > 4096 or not is_safe_local_path(value):
+        raise ValueError("reference_face_path must be an absolute local path no longer than 4096 characters")
     path = Path(value)
     if path.suffix.casefold() not in REFERENCE_FACE_EXTENSIONS:
         raise ValueError("reference_face_path must point to a PNG, JPEG, or WebP image")
@@ -156,10 +159,8 @@ def _validate_still_image_paths(input_value: str, output_value: str) -> tuple[st
     from nirmal.restore.image_restorer import SUPPORTED_IMAGE_EXTENSIONS
 
     for label, value in (("input_path", input_value), ("output_path", output_value)):
-        if not value or not value.strip() or "\x00" in value or "://" in value:
+        if not value or not value.strip() or not is_safe_local_path(value):
             raise ValueError(f"{label} must be a local filesystem path")
-        if value.startswith(("\\\\", "//")):
-            raise ValueError(f"{label} must not use a network or device path")
 
     source_candidate = Path(input_value).expanduser()
     destination_candidate = Path(output_value).expanduser()
@@ -990,15 +991,15 @@ def _subtitle_engine_status(settings: SubtitleSettings | None) -> Any | None:
         engine = importlib.import_module("nirmal.subtitles.engine")
     except ImportError:
         return None
-    # Same root precedence as LocalRuntime.subtitle_model_root(): NIRMAL_SUBTITLE_MODEL_ROOT,
-    # then <NIRMAL_WEIGHTS_ROOTS>/subtitles and <KUKKIRI_WEIGHTS_ROOT>/subtitles.
-    model_root = _root_runtime().subtitle_model_root()
+    # An explicit subtitle root is authoritative; otherwise let the engine
+    # inspect every configured and adopted root in its normal search order.
+    model_roots = _root_runtime().explicit_subtitle_model_roots()
     kwargs: dict[str, Any] = {
         "checkpoint": settings.checkpoint if settings is not None else engine.CHECKPOINT,
         "device": settings.device if settings is not None else "auto",
     }
-    if model_root is not None:
-        kwargs["model_root"] = model_root
+    if model_roots:
+        kwargs["model_root"] = tuple(model_roots)
     try:
         if "use_cache" in inspect.signature(engine.engine_status).parameters:
             kwargs["use_cache"] = True
@@ -1105,7 +1106,7 @@ def _is_reparse_or_symlink(path: Path, metadata: os.stat_result | None = None) -
     try:
         metadata = metadata or os.lstat(path)
     except OSError:
-        return False
+        return True
     return stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & 0x400)
 
 
@@ -1113,7 +1114,7 @@ def _has_reparse_component(path: Path) -> bool:
     """Return True when the path or any existing parent component is a symlink/reparse point."""
     current = path
     while True:
-        if _is_reparse_or_symlink(current):
+        if os.path.lexists(current) and _is_reparse_or_symlink(current):
             return True
         parent = current.parent
         if parent == current:
@@ -1401,6 +1402,7 @@ def create_app(
     model_hub = ModelHub.for_store_dir(
         store.db_path.parent,
         hf_token_provider=lambda: credentials["huggingface"],
+        resume_pending=False,
     )
     runtime = model_hub.runtime
     global _ROOT_RUNTIME
@@ -1460,6 +1462,7 @@ def create_app(
         install_asyncio_exception_handler(asyncio.get_running_loop(), log_buffer)
         await asyncio.to_thread(store.initialize)
         await asyncio.to_thread(store.recover_interrupted)
+        await asyncio.to_thread(model_hub.downloads.resume_pending)
         await v2_dispatcher.startup()
         for configured in _weight_root_candidates():
             try:
@@ -1866,14 +1869,20 @@ def create_app(
                 if identity_locker is not None:
                     identity_locker.close()
 
+        reservation_owner = f"still-image:{uuid.uuid4()}"
+        if not gpu_work_gate.try_acquire(reservation_owner):
+            raise _ApiFault(409, "conflict", "The GPU is reserved by an active video or NeMo workload.", retryable=True)
         try:
-            result = await asyncio.to_thread(_run_image_restore)
-        except FileExistsError as exc:
-            raise _ApiFault(409, "output_exists", str(exc)) from None
-        except ValueError as exc:
-            raise _ApiFault(422, "validation_error", str(exc)) from None
-        except OSError as exc:
-            raise _ApiFault(422, "validation_error", str(exc)) from None
+            try:
+                result = await asyncio.to_thread(_run_image_restore)
+            except FileExistsError as exc:
+                raise _ApiFault(409, "output_exists", str(exc)) from None
+            except ValueError as exc:
+                raise _ApiFault(422, "validation_error", str(exc)) from None
+            except OSError as exc:
+                raise _ApiFault(422, "validation_error", str(exc)) from None
+        finally:
+            gpu_work_gate.release(reservation_owner)
         return JSONResponse(content=jsonable_encoder(result))
 
     @app.get("/api/v2/capabilities")
@@ -2054,14 +2063,22 @@ def create_app(
         candidates: list[tuple[str, Path]] = []
         for artifact_id in body.artifact_ids:
             part = parts_by_id[artifact_id]
-            relpath = Path(part["output_relpath"])
-            if relpath.is_absolute() or ".." in relpath.parts:
+            relative_text = part["output_relpath"]
+            relpath = Path(relative_text)
+            relative_parts = re.split(r"[\\/]", relative_text) if isinstance(relative_text, str) else []
+            if not relative_parts or any(part in {"", ".."} for part in relative_parts) or relpath.drive or relpath.root or relpath.is_absolute():
                 raise _ApiFault(409, "conflict", "The part path is outside the configured job root.")
             lexical = root / relpath
+            try:
+                lexical.relative_to(root)
+            except ValueError:
+                raise _ApiFault(409, "conflict", "The part path is outside the configured job root.") from None
             cursor = lexical
-            while cursor != root:
-                if cursor.exists() and _is_reparse_or_symlink(cursor):
+            while True:
+                if os.path.lexists(cursor) and _is_reparse_or_symlink(cursor):
                     raise _ApiFault(409, "conflict", "A reparse point cannot be discarded as a part artifact.")
+                if cursor == root or cursor.parent == cursor:
+                    break
                 cursor = cursor.parent
             candidate = lexical.resolve(strict=False)
             try:
@@ -2074,23 +2091,49 @@ def create_app(
             candidates.append((artifact_id, candidate))
 
         discarded: list[str] = []
+        staged_paths: list[tuple[Path, Path]] = []
 
-        def unlink_selected_parts() -> None:
-            for artifact_id, candidate in candidates:
-                try:
-                    candidate.unlink(missing_ok=True)
-                except OSError:
-                    raise _ApiFault(409, "conflict", "The selected part artifact could not be discarded.") from None
-                discarded.append(artifact_id)
+        def restore_staged_paths() -> None:
+            for original, staged in reversed(staged_paths):
+                if os.path.lexists(staged) and not os.path.lexists(original):
+                    try:
+                        os.rename(staged, original)
+                    except OSError:
+                        logger.exception("Could not restore a staged part artifact after discard rollback.")
+
+        def stage_selected_parts() -> None:
+            try:
+                for artifact_id, candidate in candidates:
+                    if os.path.lexists(candidate):
+                        if _has_reparse_component(candidate):
+                            raise _ApiFault(409, "conflict", "A reparse point cannot be discarded as a part artifact.")
+                        staged = candidate.with_name(f".{candidate.name}.discard-{uuid.uuid4().hex}")
+                        if os.path.lexists(staged):
+                            raise _ApiFault(409, "conflict", "The selected part artifact could not be staged for discard.")
+                        os.rename(candidate, staged)
+                        staged_paths.append((candidate, staged))
+                    discarded.append(artifact_id)
+            except BaseException:
+                restore_staged_paths()
+                raise
 
         # The store rechecks job and part state inside the same transaction that
         # removes their records, and runs this callback only after validation.
-        await asyncio.to_thread(
-            store.discard_job_parts,
-            job_id,
-            body.artifact_ids,
-            before_delete=unlink_selected_parts,
-        )
+        try:
+            await asyncio.to_thread(
+                store.discard_job_parts,
+                job_id,
+                body.artifact_ids,
+                before_delete=stage_selected_parts,
+            )
+        except BaseException:
+            restore_staged_paths()
+            raise
+        for _original, staged in staged_paths:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("A discarded part artifact remains in its staging name: %s", staged.name)
         return {"job_id": job_id, "discarded_artifact_ids": discarded}
 
     @app.get("/api/v1/health")
@@ -2364,14 +2407,17 @@ def create_app(
         cursors: dict[str, int] = {}
 
         async def drain(batch_id: str) -> None:
-            cursor = cursors.get(batch_id, 0)
-            rows = await asyncio.to_thread(store.v2_events_after, batch_id, cursor, 500)
-            for event in rows:
-                try:
-                    await websocket.send_json(_redact_reference_face_paths(event))
-                except (RuntimeError, WebSocketDisconnect):
+            while True:
+                cursor = cursors.get(batch_id, 0)
+                rows = await asyncio.to_thread(store.v2_events_after, batch_id, cursor, 500)
+                for event in rows:
+                    try:
+                        await websocket.send_json(_redact_reference_face_paths(event))
+                    except (RuntimeError, WebSocketDisconnect):
+                        return
+                    cursors[batch_id] = int(event["batch_seq"])
+                if len(rows) < 500:
                     return
-                cursors[batch_id] = int(event["batch_seq"])
 
         try:
             await websocket.send_json({"type": "auth.ok", "session_id": session_id})
@@ -2418,17 +2464,21 @@ def create_app(
                         status = _core_error_status(exc)
                         await websocket.send_json(_websocket_error_content(2, _core_error_code(exc, status), "The subscription could not be completed."))
                         continue
+                try:
+                    highwaters = {
+                        batch_id: await asyncio.to_thread(store.v2_event_cursor, batch_id)
+                        for batch_id in selected_batches
+                    }
+                except NirmalError as exc:
+                    status = _core_error_status(exc)
+                    await websocket.send_json(_websocket_error_content(2, _core_error_code(exc, status), "The subscription could not be completed."))
+                    continue
+                if any(after_seq > highwater for highwater in highwaters.values()):
+                    await websocket.close(code=1008)
+                    return
                 for batch_id in selected_batches:
-                    try:
-                        highwater = await asyncio.to_thread(store.v2_event_cursor, batch_id)
-                    except NirmalError as exc:
-                        status = _core_error_status(exc)
-                        await websocket.send_json(_websocket_error_content(2, _core_error_code(exc, status), "The subscription could not be completed."))
-                        continue
-                    if after_seq > highwater:
-                        await websocket.close(code=1008)
-                        return
                     cursors[batch_id] = max(cursors.get(batch_id, after_seq), after_seq)
+                for batch_id in selected_batches:
                     await drain(batch_id)
         except WebSocketDisconnect:
             # The peer dropped while an auth.ok or event frame was being sent.

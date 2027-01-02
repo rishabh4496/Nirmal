@@ -10,22 +10,40 @@ import shutil
 import string
 import tempfile
 from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING
 
 from .errors import PrerequisiteUnavailableError, ValidationFailure
-from .models import JobCreateRequest
+
+if TYPE_CHECKING:
+    from .models import JobCreateRequest
 
 logger = logging.getLogger(__name__)
 
 TEMP_ROOT_ENV = "NIRMAL_TEMP_ROOT"
+_UNSAFE_WINDOWS_LOCAL_PREFIXES = ("\\/", "/\\", "\\\\?\\", "\\\\.\\", "\\\\", "//")
+
+
+def is_safe_local_path(value: str) -> bool:
+    """Return whether ``value`` is absolute and cannot name a Windows share/device path.
+
+    Check the raw text before callers construct, resolve, or stat a ``Path``.
+    ``PureWindowsPath`` recognizes mixed slash UNC forms even on POSIX hosts.
+    """
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return False
+    windows = PureWindowsPath(value)
+    if value.startswith(_UNSAFE_WINDOWS_LOCAL_PREFIXES) or windows.drive.startswith("\\"):
+        return False
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value):
+        return False
+    # POSIX-rooted paths are used for container mount metadata even when the
+    # host application itself runs on Windows. A single leading slash is a
+    # local rooted path; the double-slash UNC form was rejected above.
+    return windows.is_absolute() or value.startswith("/") or Path(value).is_absolute()
 
 
 def _local_absolute(value: str) -> bool:
-    return (
-        bool(value)
-        and not value.startswith(("\\\\", "//"))
-        and not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value)
-        and (PureWindowsPath(value).is_absolute() or Path(value).is_absolute())
-    )
+    return is_safe_local_path(value)
 
 
 def _fail(field: str, message: str) -> None:
