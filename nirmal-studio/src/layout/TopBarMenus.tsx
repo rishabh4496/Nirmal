@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { trapTabKey } from '../drawers/PreferencesModal'
 import { flushSync } from 'react-dom'
 import {
   IconBolt,
@@ -72,6 +73,11 @@ export function PopoverMenu({ icon, label, hint, wide = false, children }: Popov
       setOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Tab') {
+        // Tab cycles through the trigger and the open panel instead of leaking focus into the page behind.
+        trapTabKey(event, rootRef.current)
+        return
+      }
       if (event.key !== 'Escape') return
       setOpen(false)
       buttonRef.current?.focus()

@@ -1,10 +1,60 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { PERFORMANCE_MODES, type PerformanceMode } from '../components/upscale/types'
 import { validateManifestUrl } from '../lib/updaterClient'
-import { SCENE_EFFECTS, scenePrefsActions, useScenePrefs, type SceneEffectId } from '../scene/scenePrefsStore'
+import { SCENE_EFFECTS, scenePrefsActions, scenePrefsStore, useScenePrefs, type SceneEffectId } from '../scene/scenePrefsStore'
 import { OPTICAL_THEMES, isOpticalThemeId } from '../scene/themes'
 import { queueStore, useQueueStore } from '../stores/queueStore'
 import { themeStore, useThemeStore } from '../stores/themeStore'
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]', 'button:not([disabled])', 'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])', 'textarea:not([disabled])', '[tabindex]:not([tabindex="-1"])',
+].join(', ')
+
+/** Controls inside `root` that can take focus, in document order. */
+export function focusableWithin(root: HTMLElement | null): HTMLElement[] {
+  return root ? Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)) : []
+}
+
+/** Keeps Tab and Shift+Tab inside `root`, wrapping at either end, for modal dialogs and menus. */
+export function trapTabKey(event: KeyboardEvent, root: HTMLElement | null): void {
+  if (event.key !== 'Tab' || !root) return
+  const items = focusableWithin(root)
+  const first = items[0]
+  const last = items[items.length - 1]
+  if (!first || !last) {
+    event.preventDefault()
+    return
+  }
+  const active = document.activeElement
+  const inside = active instanceof HTMLElement && root.contains(active)
+  if (event.shiftKey) {
+    if (!inside || active === first) {
+      event.preventDefault()
+      last.focus()
+    }
+  } else if (!inside || active === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+/** Returns focus to the element that had it before a dialog opened. */
+export function useRestoreFocus(open: boolean): void {
+  useEffect(() => {
+    if (!open) return undefined
+    const previous = typeof document !== 'undefined' ? document.activeElement : null
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus()
+    }
+  }, [open])
+}
+
+/** Applies a 3D backdrop choice. A backdrop only shows when the scene is on, so Lite mode turns off with it. */
+export function chooseSceneBackdrop(effect: SceneEffectId): void {
+  scenePrefsActions.setEffect(effect)
+  if (scenePrefsStore.getState().liteMode) scenePrefsActions.setLiteMode(false)
+}
 
 export interface PreferencesModalProps {
   open: boolean
@@ -50,6 +100,7 @@ export function PreferencesModal({
   const liteMode = useScenePrefs((state) => state.liteMode)
   const [draft, setDraft] = useState(manifestUrl)
   const [urlError, setUrlError] = useState<string | null>(null)
+  const dialogRef = useRef<HTMLElement>(null)
 
   useEffect(() => {
     setDraft(manifestUrl)
@@ -58,10 +109,14 @@ export function PreferencesModal({
 
   useEffect(() => {
     if (!open) return
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+      else trapTabKey(event, dialogRef.current)
+    }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [open, onClose])
+  useRestoreFocus(open)
 
   if (!open) return null
 
@@ -75,7 +130,7 @@ export function PreferencesModal({
   return (
     <div className="op-prefs-backdrop" onPointerDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
       <style>{PREFS_STYLES}</style>
-      <section className="op-prefs" role="dialog" aria-modal="true" aria-label="Preferences">
+      <section ref={dialogRef} className="op-prefs" role="dialog" aria-modal="true" aria-label="Preferences">
         <div className="op-prefs-row" style={{ justifyContent: 'space-between' }}>
           <h2>Preferences</h2>
           <button type="button" autoFocus onClick={onClose}>Close</button>
@@ -94,7 +149,7 @@ export function PreferencesModal({
             <select
               value={sceneEffect}
               onChange={(event) => {
-                scenePrefsActions.setEffect(event.target.value as SceneEffectId)
+                chooseSceneBackdrop(event.target.value as SceneEffectId)
                 if (theme === 'reference-obsidian') themeStore.setState({ theme: 'prism-caustics' })
               }}
             >

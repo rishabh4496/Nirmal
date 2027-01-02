@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 export const MAX_TERMINAL_LOGS = 2500
+/** Lines held while the Tauri log tail loads; the oldest are dropped first beyond this. */
+export const MAX_BUFFERED_TAURI_EVENTS = 2000
 const DEDUPE_WINDOW_MS = 1500
 const POLL_INTERVAL_MS = 2500
 const INITIAL_SSE_BACKOFF_MS = 1000
@@ -128,6 +130,12 @@ const CARET_LINE_PATTERN = /^\s*[\^~]+\s*$/
 const SYNTAX_ERROR_LINE_PATTERN = /^\s*(SyntaxError|IndentationError|TabError)(?::\s*(.*))?$/
 const GENERIC_EXCEPTION_LINE_PATTERN = /^\s*([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception))(?::\s*(.*))?$/
 const INLINE_SYNTAX_LOCATION_PATTERN = /\(([^,()]+),\s*line\s+(\d+)\)\s*$/
+
+/** Holds one early Tauri log line without letting a stalled tail grow memory without bound. */
+export function bufferEarlyLogEvent(buffer: CoreLogEntry[], entry: CoreLogEntry, cap: number = MAX_BUFFERED_TAURI_EVENTS): void {
+  buffer.push(entry)
+  if (buffer.length > cap) buffer.splice(0, buffer.length - cap)
+}
 
 export function redactSensitiveText(value: string, sessionToken?: string | null): string {
   let result = value.replace(BEARER_PATTERN, '$1[REDACTED]').replace(HF_TOKEN_PATTERN, '[REDACTED]')
@@ -793,7 +801,7 @@ export function useLiveTerminalLogs(
         unlisten = await listen<CoreLogEntry>('core-log', (event) => {
           if (!active || !event.payload) return
           if (!tailLoaded) {
-            bufferedEvents.push(event.payload)
+            bufferEarlyLogEvent(bufferedEvents, event.payload)
             return
           }
           processTauriBatch([event.payload])
@@ -819,7 +827,13 @@ export function useLiveTerminalLogs(
           processTauriBatch(combined)
         }
       } catch {
-        if (active) setTauriActive(false)
+        // Without a tail the live stream must still flow: stop buffering and replay what was held back.
+        tailLoaded = true
+        const held = bufferedEvents.splice(0, bufferedEvents.length)
+        if (active) {
+          if (held.length > 0) processTauriBatch(held)
+          setTauriActive(false)
+        }
       }
     }
 

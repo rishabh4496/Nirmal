@@ -78,6 +78,22 @@ export function openableOutput(item: BatchItemView): { path: string; root: strin
   return check.valid ? { path, root } : null
 }
 
+/**
+ * Feeds the overnight observer and the canonical job state from the queue. The job state is projected
+ * on every change, including an empty queue, so a finished or cleared queue reads IDLE rather than stale.
+ */
+export function syncQueueToOvernightAndTelemetry(batches: readonly BatchSummaryView[]): void {
+  queueActions.observeQueueForOvernight(batches)
+  telemetryActions.setJobState(canonicalJobStateFromBatches(batches))
+}
+
+/** A typed countdown while editing: null for an empty or non-numeric draft, which is never committed. */
+export function parseCountdownDraft(draft: string): number | null {
+  if (draft.trim() === '') return null
+  const seconds = Number(draft)
+  return Number.isFinite(seconds) ? seconds : null
+}
+
 /** Invokes the Windows sleep command when armed Overnight Mode finishes its countdown. */
 export async function requestSystemSleep(invokeImpl?: (command: string) => Promise<unknown>): Promise<string | null> {
   const run = invokeImpl ?? (isTauri() ? invoke : null)
@@ -102,6 +118,8 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
   const remaining = useQueueStore((s) => s.overnightRemainingSeconds)
   const [message, setMessage] = useState<string | null>(null)
   const [confirmCancel, setConfirmCancel] = useState<string | null>(null)
+  // Typing is local until blur or Enter, so "1" on the way to "120" is never clamped to 5.
+  const [countdownDraft, setCountdownDraft] = useState(String(overnight.countdownSeconds))
   const { connected, port, sessionToken } = connection
   const client = connected && port !== null && sessionToken
     ? createUpscaleApiV2Client({ baseUrl: `http://127.0.0.1:${port}`, token: sessionToken })
@@ -142,15 +160,22 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
   useEffect(() => queueActions.onOvernightElapsed((action) => void finishOvernight(action)), [onOpenOutputFile])
 
   useEffect(() => {
-    const sync = (next: readonly BatchSummaryView[]) => {
-      queueActions.observeQueueForOvernight(next)
-      if (next.length > 0) telemetryActions.setJobState(canonicalJobStateFromBatches(next))
-    }
-    sync(queueStore.getState().batches)
+    syncQueueToOvernightAndTelemetry(queueStore.getState().batches)
     return queueStore.subscribe((state, previous) => {
-      if (state.batches !== previous.batches) sync(state.batches)
+      if (state.batches !== previous.batches) syncQueueToOvernightAndTelemetry(state.batches)
     })
   }, [])
+
+  // Follow the committed value (including clamping) whenever it changes from outside this field.
+  useEffect(() => {
+    setCountdownDraft(String(overnight.countdownSeconds))
+  }, [overnight.countdownSeconds])
+
+  const commitCountdown = () => {
+    const seconds = parseCountdownDraft(countdownDraft)
+    if (seconds !== null) queueActions.setOvernight({ countdownSeconds: seconds })
+    setCountdownDraft(String(queueStore.getState().overnight.countdownSeconds))
+  }
 
   useEffect(() => {
     if (!client || !polling) return undefined
@@ -224,9 +249,16 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
             type="number"
             min={5}
             max={600}
-            value={overnight.countdownSeconds}
+            value={countdownDraft}
             disabled={!overnight.enabled}
-            onChange={(event) => queueActions.setOvernight({ countdownSeconds: Number(event.currentTarget.value) })}
+            onChange={(event) => setCountdownDraft(event.currentTarget.value)}
+            onBlur={commitCountdown}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                commitCountdown()
+              }
+            }}
           />
         </label>
         <button type="button" className="op-button" onClick={onClose}>Close</button>

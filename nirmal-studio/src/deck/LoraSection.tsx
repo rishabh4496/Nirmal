@@ -8,6 +8,7 @@ import {
 } from '../lib/loraClient.ts'
 import { pickUpscaleFiles, pickUpscaleFolder } from '../lib/upscalePicker.ts'
 import { queueActions, useQueueStore } from '../stores/queueStore.ts'
+import { pickerFailureMessage } from './deckModel.tsx'
 import { Note, Section, SliderField, Toggle } from './controls.tsx'
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : 'LoRA request failed.')
@@ -34,7 +35,7 @@ export function LoraSection({ connection }: { connection: CoreConnection }) {
   const browseInto = async (pick: typeof pickUpscaleFiles, title: string, set: (path: string) => void) => {
     const result = await pick(title)
     if (result.status === 'selected' && result.paths[0]) set(result.paths[0])
-    else if (result.status !== 'cancelled') setMessage(result.message ?? 'The picker is unavailable.')
+    else if (result.status !== 'cancelled') setMessage(pickerFailureMessage(result))
   }
 
   const addWeights = (path: string) => {
@@ -53,6 +54,12 @@ export function LoraSection({ connection }: { connection: CoreConnection }) {
     setMessage(null)
     try {
       const { descriptor } = await verifyVideoAdapterManifest(connection, { manifestPath, allowedRoot })
+      // The local LTX worker loads one adapter. A manifest that enables several is rejected whole, not half-applied.
+      const enabledAdapters = descriptor.adapters.filter((adapter) => adapter.enabled).length
+      if (enabledAdapters > 1) {
+        setMessage(`This manifest enables ${enabledAdapters} adapters, but the local worker loads one. Enable a single adapter and verify again.`)
+        return
+      }
       for (const adapter of descriptor.adapters) {
         queueActions.addLoraModule({
           module_id: adapter.adapterId,

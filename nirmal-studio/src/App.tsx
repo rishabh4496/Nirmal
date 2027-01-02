@@ -15,7 +15,7 @@ import {
 } from './lib/updaterClient'
 import { isOpticalThemeId } from './scene/themes'
 import { queueStore } from './stores/queueStore'
-import { telemetryStore, useTelemetryStore } from './stores/telemetryStore'
+import { telemetryActions, telemetryStore, useTelemetryStore } from './stores/telemetryStore'
 import { themeStore, useThemeStore } from './stores/themeStore'
 
 export const THEME_STORAGE_KEY = 'nirmal.theme-workspace.v1'
@@ -31,9 +31,14 @@ interface CoreRuntime {
 }
 
 const NO_RUNTIME: CoreRuntime = { health: null, capabilities: null }
+/** How often a disconnected UI asks for nirmal-core again (desktop startup or a browser-bridged core). */
+const CORE_RECONNECT_MS = 3000
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const sameConnection = (a: CoreConnection, b: CoreConnection) =>
   a.connected === b.connected && a.port === b.port && a.sessionToken === b.sessionToken && a.statusMessage === b.statusMessage
+/** Tauri, or a browser served from an http(s) origin (the Vite dev bridge can report a live core). */
+const canReachCore = () => isTauri()
+  || (typeof window !== 'undefined' && typeof window.location?.origin === 'string' && window.location.origin.startsWith('http'))
 
 function readStored(key: string): Record<string, unknown> {
   try {
@@ -66,6 +71,8 @@ export function restoreShellPreferences() {
   }))
   const performanceMode = PERFORMANCE_MODES.find((mode) => mode === readStored(SHELL_PREFS_KEY).performanceMode)
   if (performanceMode) queueStore.setState({ performanceMode })
+  // The diagnostic CPU flag lives only in telemetryStore; the shell prefs file just remembers it.
+  telemetryStore.setState({ allowDiagnosticCpuFallback: readStored(SHELL_PREFS_KEY).allowCpuFallback === true })
 }
 
 function usePersistedPreferences() {
@@ -79,7 +86,13 @@ function usePersistedPreferences() {
         writeStored(SHELL_PREFS_KEY, { ...readStored(SHELL_PREFS_KEY), performanceMode: next.performanceMode })
       }
     })
-    return () => { saveLayout(); saveMode() }
+    // Every writer (Preferences, ProblemFinder remedies) goes through telemetryStore, so persisting here keeps them in step.
+    const saveCpuFallback = telemetryStore.subscribe((next, previous) => {
+      if (next.allowDiagnosticCpuFallback !== previous.allowDiagnosticCpuFallback) {
+        writeStored(SHELL_PREFS_KEY, { ...readStored(SHELL_PREFS_KEY), allowCpuFallback: next.allowDiagnosticCpuFallback })
+      }
+    })
+    return () => { saveLayout(); saveMode(); saveCpuFallback() }
   }, [])
 }
 
@@ -87,27 +100,27 @@ function useCoreConnection() {
   const [connection, setConnection] = useState<CoreConnection>(disconnectedCore)
   const [reloadKey, setReloadKey] = useState(0)
   const adopt = useCallback((next: CoreConnection) => setConnection((previous) => (sameConnection(previous, next) ? previous : next)), [])
+  const connected = connection.connected
 
-  // The desktop core starts asynchronously, so keep asking until it answers.
+  // The core starts asynchronously and can restart on a new port, so keep asking while disconnected.
+  // Re-running on `connected` starts polling as soon as a live core drops, and stops it once one answers.
   useEffect(() => {
     let active = true
     let timer: number | undefined
-    let delay = 1000
+    const pollable = canReachCore()
     const connect = async () => {
       const next = await loadCoreConnection()
       if (!active) return
       adopt(next)
-      if (!isTauri()) return
       if (next.connected) {
-        void invoke('complete_splash_transition').catch(() => undefined)
+        if (isTauri()) void invoke('complete_splash_transition').catch(() => undefined)
         return
       }
-      timer = window.setTimeout(() => { void connect() }, delay)
-      delay = Math.min(5000, delay * 2)
+      if (pollable) timer = window.setTimeout(() => { void connect() }, CORE_RECONNECT_MS)
     }
     void connect()
     return () => { active = false; window.clearTimeout(timer) }
-  }, [reloadKey, adopt])
+  }, [reloadKey, connected, adopt])
 
   useEffect(() => {
     if (!connection.connected || connection.port === null) return
@@ -143,13 +156,13 @@ function useCoreRuntime(connection: CoreConnection, allowCpu: boolean, adopt: (n
         const next = { health, capabilities }
         setRuntime((previous) => (JSON.stringify(previous) === JSON.stringify(next) ? previous : next))
         const preflight = (health?.gpu_preflight ?? capabilities?.gpu_preflight ?? null) as GpuPreflightStatus | null
+        // Read-only with respect to the CPU flag: the store owns it, so a poll never writes a stale copy back.
         const current = telemetryStore.getState()
-        if (JSON.stringify(current.gpuPreflight) !== JSON.stringify(preflight) || current.allowDiagnosticCpuFallback !== allowCpu) {
+        if (JSON.stringify(current.gpuPreflight) !== JSON.stringify(preflight)) {
           telemetryStore.setState({
             gpuPreflight: preflight,
             activeRung: preflight?.active_rung ?? null,
             vramTier: preflight?.vram_tier ?? null,
-            allowDiagnosticCpuFallback: allowCpu,
           })
         }
       } catch {
@@ -236,7 +249,7 @@ function useUpdater() {
 
 export default function App({ onOpenOutputFile }: AppProps = {}) {
   usePersistedPreferences()
-  const [allowCpu, setAllowCpu] = useState(() => readStored(SHELL_PREFS_KEY).allowCpuFallback === true)
+  const allowCpu = useTelemetryStore((state) => state.allowDiagnosticCpuFallback)
   const [notice, setNotice] = useState<StudioNotice | null>(null)
   const { connection, adopt, reload } = useCoreConnection()
   const runtime = useCoreRuntime(connection, allowCpu, adopt)
@@ -258,11 +271,8 @@ export default function App({ onOpenOutputFile }: AppProps = {}) {
     queueStore.setState({ activeBottomDrawer: 'queue' })
   }, [connection])
 
-  const changeAllowCpu = (allow: boolean) => {
-    setAllowCpu(allow)
-    writeStored(SHELL_PREFS_KEY, { ...readStored(SHELL_PREFS_KEY), allowCpuFallback: allow })
-    telemetryStore.setState({ allowDiagnosticCpuFallback: allow })
-  }
+  // Persistence happens in usePersistedPreferences, so this is the only write path.
+  const changeAllowCpu = (allow: boolean) => telemetryActions.setDiagnosticCpuFallback(allow)
 
   const openOutput = async (path: string) => {
     const result = await onOpenOutputFile?.(path)

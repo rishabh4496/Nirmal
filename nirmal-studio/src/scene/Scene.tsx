@@ -32,6 +32,25 @@ const MODE_SECONDARY_HEX: Readonly<Record<WorkflowMode, string>> = {
   convert_subtitles: '#22d3ee',
 }
 
+/** Three.js objects for one backdrop effect. They live as long as the effect and Lite mode stay unchanged. */
+interface SceneGraphics {
+  renderer: THREE.WebGLRenderer | null
+  scene: THREE.Scene | null
+  camera: THREE.PerspectiveCamera | null
+  effect: ThreeEffectHandle | null
+}
+
+/** Values the frame loop reads each tick; changing them updates uniforms without rebuilding the renderer. */
+interface ScenePaintParams {
+  speed: number
+  hasMedia: boolean
+  accentHex: string
+  hotHex: string
+  bgHex: string
+  isLight: boolean
+  quietStrength: number
+}
+
 function draw2dFallback(
   canvas: HTMLCanvasElement,
   bgHex: string,
@@ -67,6 +86,9 @@ export function Scene({
 }: SceneProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const pointerRef = useRef({ x: 0, y: 0, sx: 0, sy: 0 })
+  const graphicsRef = useRef<SceneGraphics | null>(null)
+  const paramsRef = useRef<ScenePaintParams | null>(null)
+  const repaintRef = useRef<(() => void) | null>(null)
   const resolvedTheme = getOpticalTheme(theme)
   const accent = getWorkflowModeAccent(workflowMode)
   const hotHex = MODE_SECONDARY_HEX[accent.mode]
@@ -76,6 +98,8 @@ export function Scene({
   const liteMode = useScenePrefs((s) => s.liteMode)
   const hasMedia = useStageStore((s) => s.activeMedia !== null)
   const activeEffect = effectOverride ?? prefsEffect
+  const isLight = resolvedTheme.colorScheme === 'light'
+  const quietStrength = resolvedTheme.id === 'reference-obsidian' ? strength * 0.42 : strength
 
   const [documentHidden, setDocumentHidden] = useState(() =>
     typeof document !== 'undefined' ? document.hidden : false,
@@ -96,6 +120,14 @@ export function Scene({
     documentHidden,
     prefersReducedMotion,
     theme: resolvedTheme.id,
+  })
+
+  // Runs on every render, before the effects below, so the frame loop always sees the latest sliders and theme.
+  useEffect(() => {
+    paramsRef.current = {
+      speed, hasMedia, isLight, quietStrength,
+      accentHex: accent.hex, hotHex, bgHex: resolvedTheme.surfaceBg,
+    }
   })
 
   useEffect(() => {
@@ -130,88 +162,92 @@ export function Scene({
     return () => window.removeEventListener('pointermove', onMove)
   }, [shouldPause])
 
+  // The WebGL context is built once per backdrop effect and Lite mode. Speed, strength, theme and media
+  // only change uniforms through paramsRef, so dragging a slider never recreates the renderer.
   useEffect(() => {
     const canvas = canvasRef.current
-    if (!canvas) return
+    if (!canvas) return undefined
+    const graphics: SceneGraphics = { renderer: null, scene: null, camera: null, effect: null }
+    let renderer: THREE.WebGLRenderer | null = null
+    try {
+      renderer = new THREE.WebGLRenderer({
+        canvas,
+        antialias: false,
+        alpha: true,
+        powerPreference: 'low-power',
+      })
+      renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio || 1))
+      const scene = new THREE.Scene()
+      const camera = new THREE.PerspectiveCamera(40, 16 / 9, 0.5, 140)
+      camera.position.set(0, 0, 30)
+      const effect = createThreeSceneEffect(activeEffect)
+      scene.add(effect.group)
+      Object.assign(graphics, { renderer, scene, camera, effect })
+    } catch {
+      // No usable WebGL: release any half-built context; the loop paints the 2D fallback on the same canvas.
+      renderer?.forceContextLoss()
+      renderer?.dispose()
+      graphics.renderer = null
+    }
+    graphicsRef.current = graphics
+    return () => {
+      graphicsRef.current = null
+      graphics.effect?.dispose()
+      graphics.renderer?.forceContextLoss()
+      graphics.renderer?.dispose()
+    }
+  }, [activeEffect, liteMode])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return undefined
     let rafId: number | null = null
     let disposed = false
-    const isLight = resolvedTheme.colorScheme === 'light'
-    const quietStrength = resolvedTheme.id === 'reference-obsidian' ? strength * 0.42 : strength
-
-    const stopLoop = () => {
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId)
-        rafId = null
-      }
-    }
-
-    let renderer: THREE.WebGLRenderer | null = null
-    let scene: THREE.Scene | null = null
-    let camera: THREE.PerspectiveCamera | null = null
-    let effectHandle: ThreeEffectHandle | null = null
-
-    try {
-      if (!liteMode) {
-        renderer = new THREE.WebGLRenderer({
-          canvas,
-          antialias: false,
-          alpha: true,
-          powerPreference: 'low-power',
-        })
-        renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio || 1))
-        scene = new THREE.Scene()
-        camera = new THREE.PerspectiveCamera(40, 16 / 9, 0.5, 140)
-        camera.position.set(0, 0, 30)
-        effectHandle = createThreeSceneEffect(activeEffect)
-        scene.add(effectHandle.group)
-      }
-    } catch {
-      renderer = null
-    }
-
-    const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now()
     let lastPaintMs = 0
+    const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now()
 
-    const syncSizeAndPaint = (elapsedSec: number) => {
+    const paint = (elapsedSec: number) => {
+      const params = paramsRef.current
+      if (!params) return
       const rect = canvas.getBoundingClientRect()
       const w = Math.max(1, Math.round(rect.width || window.innerWidth || 1))
       const h = Math.max(1, Math.round(rect.height || window.innerHeight || 1))
-      if (renderer && scene && camera && effectHandle) {
-        renderer.setSize(w, h, false)
-        camera.aspect = w / h
-        camera.updateProjectionMatrix()
-        renderer.setClearColor(resolvedTheme.surfaceBg, 0)
+      const gfx = graphicsRef.current
+      if (gfx?.renderer && gfx.scene && gfx.camera && gfx.effect) {
+        gfx.renderer.setSize(w, h, false)
+        gfx.camera.aspect = w / h
+        gfx.camera.updateProjectionMatrix()
+        gfx.renderer.setClearColor(params.bgHex, 0)
         const p = pointerRef.current
         p.sx += (p.x - p.sx) * 0.08
         p.sy += (p.y - p.sy) * 0.08
-        effectHandle.update({
-          time: elapsedSec * speed,
+        gfx.effect.update({
+          time: elapsedSec * params.speed,
           pointerX: shouldPause ? 0.16 : p.sx,
           pointerY: shouldPause ? -0.1 : p.sy,
-          accentHex: accent.hex,
-          hotHex,
-          bgHex: resolvedTheme.surfaceBg,
-          isLight,
-          strength: quietStrength,
-          isQuiet: hasMedia,
+          accentHex: params.accentHex,
+          hotHex: params.hotHex,
+          bgHex: params.bgHex,
+          isLight: params.isLight,
+          strength: params.quietStrength,
+          isQuiet: params.hasMedia,
         })
-        renderer.render(scene, camera)
-      } else {
+        gfx.renderer.render(gfx.scene, gfx.camera)
+      } else if (!liteMode) {
         const dpr = Math.min(2, window.devicePixelRatio || 1)
         canvas.width = Math.max(1, Math.round(w * dpr))
         canvas.height = Math.max(1, Math.round(h * dpr))
-        if (!liteMode) {
-          draw2dFallback(canvas, resolvedTheme.surfaceBg, accent.hex, hotHex, isLight, elapsedSec)
-        }
+        draw2dFallback(canvas, params.bgHex, params.accentHex, params.hotHex, params.isLight, elapsedSec)
       }
     }
+    repaintRef.current = () => paint(2.4)
 
     // Paint an immediate sculpted frame (t=2.4s gives rich crystal/ribbon silhouette even when paused).
-    syncSizeAndPaint(shouldPause ? 2.4 : 0)
+    paint(shouldPause ? 2.4 : 0)
 
     const onResize = () => {
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
-      syncSizeAndPaint(shouldPause ? 2.4 : (now - startMs) * 0.001)
+      paint(shouldPause ? 2.4 : (now - startMs) * 0.001)
     }
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : null
     ro?.observe(canvas)
@@ -219,12 +255,12 @@ export function Scene({
 
     if (!shouldPause) {
       // Cap background redraws at ~30 fps idle / 22 fps with media open (matching ReCast SlowFrames).
-      const minIntervalMs = hasMedia ? 45 : 33
       const tick = (nowMs: number) => {
         if (disposed) return
+        const minIntervalMs = paramsRef.current?.hasMedia ? 45 : 33
         if (nowMs - lastPaintMs >= minIntervalMs) {
           lastPaintMs = nowMs
-          syncSizeAndPaint((nowMs - startMs) * 0.001)
+          paint((nowMs - startMs) * 0.001)
         }
         rafId = requestAnimationFrame(tick)
       }
@@ -233,13 +269,20 @@ export function Scene({
 
     return () => {
       disposed = true
-      stopLoop()
+      repaintRef.current = null
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
       ro?.disconnect()
       window.removeEventListener('resize', onResize)
-      effectHandle?.dispose()
-      renderer?.dispose()
     }
-  }, [accent.hex, activeEffect, hasMedia, hotHex, liteMode, resolvedTheme.colorScheme, resolvedTheme.id, resolvedTheme.surfaceBg, shouldPause, speed, strength])
+  }, [activeEffect, liteMode, shouldPause])
+
+  // A paused scene does not loop, so a slider or theme change repaints once to show the new value.
+  useEffect(() => {
+    if (shouldPause) repaintRef.current?.()
+  }, [shouldPause, speed, strength, accent.hex, hotHex, resolvedTheme.id, hasMedia])
 
   const bgGradient = resolvedTheme.colorScheme === 'light'
     ? `radial-gradient(110% 90% at 75% 0%, rgba(34,211,238,0.12) 0%, ${resolvedTheme.surfaceBg} 55%, ${resolvedTheme.surfaceAlt} 100%)`

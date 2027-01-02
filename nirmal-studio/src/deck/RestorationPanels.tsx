@@ -1,4 +1,4 @@
-/** Quick presets, coverage mode, and splice/verification controls. */
+/** Quick presets, coverage mode, splice/verification controls, and the fine-tuning knobs for restoration and upscale. */
 import {
   matchQuickPreset,
   QUICK_PRESETS,
@@ -6,7 +6,11 @@ import {
   useQueueStore,
 } from '../stores/queueStore.ts'
 import { stageActions, useStageStore } from '../stores/stageStore.ts'
-import { Note, Section, Segmented, Toggle } from './controls.tsx'
+import type { BlurBackend, QualityPreset, RestorationSettingsSubset } from '../lib/upscaleApiV2.ts'
+import { Note, Section, Segmented, SliderField, Toggle, type SegmentOption } from './controls.tsx'
+
+/** Tile overlap paired with each tile size; Core needs both or neither. */
+export const UPSCALE_TILE_OVERLAP = 32
 
 export function PresetBar() {
   const active = useQueueStore(matchQuickPreset)
@@ -87,6 +91,117 @@ export function CoverageSection() {
         </>
       )}
       {coverageMode === 'full_frame' && <Note>Every frame is restored in full; detection and ROI cropping are skipped.</Note>}
+    </Section>
+  )
+}
+
+const RESCUE_MODES: readonly SegmentOption<RestorationSettingsSubset['rescue_mode']>[] = [
+  { value: 'auto_guided', label: 'Auto guided' },
+  { value: 'direct_diffusion', label: 'Direct diffusion' },
+  { value: 'two_stage', label: 'Two stage' },
+]
+
+const WINDOW_FRAME_OPTIONS: readonly SegmentOption<string>[] = [
+  { value: 'default', label: 'Default' },
+  { value: '9', label: '9' },
+  { value: '13', label: '13' },
+  { value: '17', label: '17' },
+]
+
+const BLUR_BACKEND_OPTIONS: readonly SegmentOption<BlurBackend>[] = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'restormer_defocus', label: 'Defocus' },
+  { value: 'restormer_motion', label: 'Motion' },
+]
+
+/** De-Mosaic and Deblur fine tuning: LTX strength and window, rescue mode, and the deblur backend. */
+export function RestorationTuningSection() {
+  const restoration = useQueueStore((s) => s.restoration)
+  const deblur = useQueueStore((s) => s.workflowMode === 'deblur')
+
+  return (
+    <Section id="tuning" title="Fine tuning" defaultOpen={false}>
+      <SliderField
+        label="LTX strength"
+        min={0.5}
+        max={1.4}
+        step={0.05}
+        value={restoration.ltx_strength ?? 1}
+        onChange={(ltx_strength) => queueActions.updateRestoration({ ltx_strength })}
+      />
+      <Segmented
+        label="LTX window frames"
+        value={restoration.ltx_window_frames == null ? 'default' : String(restoration.ltx_window_frames)}
+        options={WINDOW_FRAME_OPTIONS}
+        onChange={(value) => queueActions.updateRestoration({ ltx_window_frames: value === 'default' ? null : Number(value) })}
+      />
+      <Segmented
+        label="Rescue mode"
+        value={restoration.rescue_mode}
+        options={RESCUE_MODES}
+        onChange={(rescue_mode) => queueActions.updateRestoration({ rescue_mode })}
+      />
+      {deblur && (
+        <Segmented
+          label="Blur backend"
+          value={restoration.blur_backend ?? 'auto'}
+          options={BLUR_BACKEND_OPTIONS}
+          onChange={(blur_backend) => queueActions.updateRestoration({ blur_backend })}
+        />
+      )}
+    </Section>
+  )
+}
+
+const SCALE_OPTIONS: readonly SegmentOption<string>[] = [
+  { value: '1.5', label: '1.5×' },
+  { value: '2', label: '2×' },
+  { value: '4', label: '4×' },
+]
+
+const QUALITY_OPTIONS: readonly SegmentOption<QualityPreset>[] = [
+  { value: 'fast', label: 'Fast' },
+  { value: 'balanced', label: 'Balanced' },
+  // The wire value is `detail`; the deck calls it Quality.
+  { value: 'detail', label: 'Quality' },
+]
+
+const TILE_OPTIONS: readonly SegmentOption<string>[] = [
+  { value: 'auto', label: 'Auto' },
+  { value: '256', label: '256' },
+  { value: '512', label: '512' },
+  { value: '768', label: '768' },
+]
+
+/** Upscale factor, quality and tiling. Shown in Upscale mode and when upscaling is chained after restoration. */
+export function UpscaleTuningSection() {
+  const upscale = useQueueStore((s) => s.upscale)
+  const scaleValue = upscale.scale.kind === 'factor' ? String(upscale.scale.value) : 'target'
+
+  return (
+    <Section id="upscale-tuning" title="Upscale settings">
+      <Segmented
+        label="Upscale factor"
+        value={scaleValue}
+        options={SCALE_OPTIONS}
+        onChange={(value) => queueActions.updateUpscale({ scale: { kind: 'factor', value: Number(value) as 1.5 | 2 | 4 } })}
+      />
+      <Segmented
+        label="Quality preset"
+        value={upscale.quality_preset}
+        options={QUALITY_OPTIONS}
+        onChange={(quality_preset) => queueActions.updateUpscale({ quality_preset })}
+      />
+      <Segmented
+        label="Tile size"
+        value={upscale.tile_size == null ? 'auto' : String(upscale.tile_size)}
+        options={TILE_OPTIONS}
+        onChange={(value) => {
+          const tile = value === 'auto' ? null : Number(value)
+          queueActions.updateUpscale({ tile_size: tile, tile_overlap: tile === null ? null : UPSCALE_TILE_OVERLAP })
+        }}
+      />
+      <Note>Tiling trades speed for VRAM; models without tile support reject a fixed tile size.</Note>
     </Section>
   )
 }

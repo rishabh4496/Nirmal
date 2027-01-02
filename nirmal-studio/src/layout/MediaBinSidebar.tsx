@@ -14,6 +14,7 @@ import {
   type SourcePathInspection,
 } from '../lib/upscalePicker.ts'
 import { loadInteractiveStageDemo } from '../stage/demoShowcase.ts'
+import { queueActions, queueStore } from '../stores/queueStore.ts'
 import { stageStore, useStageStore } from '../stores/stageStore.ts'
 import { timelineStore } from '../stores/timelineStore.ts'
 
@@ -139,15 +140,29 @@ export function activateMedia(item: MediaBinItem | null) {
     zoom: 1, zoomPreset: 'fit', panX: 0, panY: 0,
   })
   timelineStore.setState({ currentFrame: 0, currentTimeSeconds: 0, isPlaying: false, isScrubbing: false, spans: [], selectedSpanId: null, ...timelineFor(item) })
+  // A frame locked on the previous clip points at the wrong footage now; the reference must be chosen again.
+  if (queueStore.getState().faceIdentity.reference_frame_index != null) {
+    queueActions.updateFaceIdentity({ reference_frame_index: null })
+  }
 }
 
-function applyProbe(id: string, patch: Partial<MediaBinItem>) {
+export function applyProbe(id: string, patch: Partial<MediaBinItem>) {
   const { mediaBin, activeMedia } = stageStore.getState()
   if (!mediaBin.some((item) => item.id === id)) return
   const nextBin = mediaBin.map((item) => (item.id === id ? { ...item, ...patch } : item))
   const active = activeMedia?.id === id ? nextBin.find((item) => item.id === id) ?? null : activeMedia
   stageStore.setState({ mediaBin: nextBin, activeMedia: active })
-  if (activeMedia?.id === id) timelineStore.setState(timelineFor(active))
+  if (activeMedia?.id !== id) return
+  const previous = timelineStore.getState()
+  const next = timelineFor(active)
+  // A measurement that lands after the user trimmed keeps their in/out points, clamped to the measured length.
+  const userTrimmed = previous.totalFrames > 0 && (previous.trimInFrame > 0 || previous.trimOutFrame < previous.totalFrames - 1)
+  if (userTrimmed && next.totalFrames > 0) {
+    const last = next.totalFrames - 1
+    next.trimInFrame = Math.min(Math.max(0, previous.trimInFrame), last)
+    next.trimOutFrame = Math.min(Math.max(next.trimInFrame, previous.trimOutFrame), last)
+  }
+  timelineStore.setState(next)
 }
 
 const BIN_STYLES = `
