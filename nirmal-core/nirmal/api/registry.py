@@ -805,14 +805,15 @@ SPECIALIST_BY_ID = {model.model_id: model for model in SPECIALIST_MODELS}
 
 
 def specialist_artifact_candidates(root: str | Path, relative_path: str) -> tuple[Path, ...]:
-    """Return candidate artifact paths under ``root`` without doubling ``restoration/``."""
+    """Resolve registry paths when a caller supplies either a models or restoration root."""
     base = Path(root)
-    candidates = [base / relative_path]
-    if base.name.casefold() == "restoration" and relative_path.startswith("restoration/"):
-        stripped = relative_path.removeprefix("restoration/")
+    normalized = relative_path.replace("\\", "/").lstrip("/")
+    candidates = [base / Path(normalized)]
+    if base.name.casefold() == "restoration" and normalized.casefold().startswith("restoration/"):
+        stripped = normalized[len("restoration/"):]
         if stripped:
-            candidates.append(base / stripped)
-    return tuple(candidates)
+            candidates.append(base / Path(stripped))
+    return tuple(dict.fromkeys(candidates))
 
 
 def verify_specialist_artifact(specialist_id: str, root: str | Path) -> bool:
