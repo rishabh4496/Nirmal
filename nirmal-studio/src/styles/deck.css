@@ -449,6 +449,29 @@
     font-size: 0.8rem;
   }
 
+  /* Long .safetensors names wrap inside the 344px deck; Remove stays on the first row, the strength slider drops below. */
+  .op-lora-item {
+    flex-wrap: wrap;
+  }
+
+  .op-lora-item > .op-slider-field {
+    flex: 1 1 100%;
+  }
+
+  .op-lora-item .op-toggle > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  /* Reference face path (Windows paths have no break opportunities) wraps inside FaceIdentitySection. */
+  .op-reference {
+    margin: 0;
+    overflow-wrap: anywhere;
+    font-family: var(--op-font-mono);
+    font-size: 0.72rem;
+    color: var(--op-ink-muted);
+  }
+
   .op-field {
     display: flex;
     flex-direction: column;

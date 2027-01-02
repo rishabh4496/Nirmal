@@ -114,8 +114,9 @@
     font-variant-numeric: var(--op-numeric);
   }
 
+  /* Ink accent keeps focus at or above 3:1 on the light frosted-silica surface; dark themes use the raw accent. */
   :focus-visible {
-    outline: 2px solid var(--op-accent);
+    outline: 2px solid var(--op-accent-ink);
     outline-offset: 2px;
   }
 
@@ -347,6 +348,10 @@
   .op-splitter:is(:hover, :focus-visible, [data-dragging='true']) .op-splitter-pill {
     background: var(--op-accent);
     opacity: 1;
+  }
+
+  .op-splitter:focus-visible .op-splitter-pill {
+    background: var(--op-accent-ink);
   }
 
   .op-splitter-x:is(:hover, :focus-visible, [data-dragging='true']) .op-splitter-pill {

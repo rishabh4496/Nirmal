@@ -633,7 +633,14 @@ async function loraRequest(
       throw new LoraClientError('offline', 'Could not reach the local core API. Verify nirmal-core is running.')
     }
 
-    const payload = await response.json().catch(() => undefined) as unknown
+    const payload = await response.json().catch(() => {
+      // The body read shares the request timeout; a timeout here means the core stalled, not that it sent bad JSON.
+      if (externalSignal?.aborted) throw new LoraClientError('aborted', 'Request cancelled.')
+      if (controller.signal.aborted) {
+        throw new LoraClientError('offline', 'Core API did not respond in time (API may be offline).')
+      }
+      return undefined
+    }) as unknown
     if (!response.ok) {
       const { code, message } = extractApiError(payload, response.status)
       if (response.status === 404 || response.status === 405 || response.status === 501) {

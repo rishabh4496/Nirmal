@@ -78,7 +78,13 @@ export function CropFrame() {
     if (!current) return
     drag.current = null
     // A press without movement is not an edit, so the stored box and its listeners stay as they are.
-    if (!sameBox(current.next, current.origin)) stageStore.setState({ cropBox: current.next })
+    if (!sameBox(current.next, current.origin)) {
+      stageStore.setState({ cropBox: current.next })
+    } else if (boxRef.current) {
+      // Returning to the exact origin within one frame leaves the store unchanged, so React will not rewrite
+      // the style; reset the node here so no intermediate rAF style survives the release.
+      Object.assign(boxRef.current.style, boxStyle(current.origin))
+    }
   }
   const onKeyDown = (event: KeyboardEvent) => {
     const step = event.shiftKey ? 0.05 : 0.005
@@ -94,7 +100,7 @@ export function CropFrame() {
   }
 
   return (
-    <div ref={rootRef} className="op-layer" data-testid="crop-frame" style={{ pointerEvents: 'none', overflow: 'hidden' }}>
+    <div ref={rootRef} className="op-layer" data-testid="crop-frame" style={{ pointerEvents: 'none', overflow: 'clip', overflowClipMargin: '8px' }}>
       <div
         ref={boxRef}
         className="op-crop-box"
