@@ -1,11 +1,11 @@
 /** Floating Instant Frame HUD and the viewer toolbar. */
 import { useEffect, useRef, useSyncExternalStore } from 'react'
-import type { CompareMode, CompareSlot } from '../lib/compareRuns'
-import { stageStore, useStageStore, useTelemetryStore } from '../stores'
-import type { InstantFrameHudPhase, ZoomPreset } from '../contracts/opticalStudioContract'
-import type { ViewportController } from './viewport'
-import { previewMetaStore } from './useInstantFrameBridge'
-import { stageNoticeStore } from './diagnostics'
+import type { CompareMode, CompareSlot } from '../lib/compareRuns.ts'
+import { stageStore, useStageStore, useTelemetryStore } from '../stores/index.ts'
+import type { InstantFrameHudPhase, ZoomPreset } from '../contracts/opticalStudioContract.ts'
+import type { ViewportController } from './viewport.ts'
+import { previewMetaStore } from './useInstantFrameBridge.ts'
+import { stageNoticeStore } from './diagnostics.ts'
 
 const PHASES: Array<[InstantFrameHudPhase, string]> = [
   ['source', 'Source'],
@@ -29,6 +29,7 @@ export function InstantFrameHud({ onPin }: { onPin: (slot: CompareSlot) => void 
   const inferring = useTelemetryStore((s) => s.isInferring)
   const meta = useSyncExternalStore(previewMetaStore.subscribe, previewMetaStore.getState)
   const error = useSyncExternalStore(stageNoticeStore.subscribe, () => stageNoticeStore.getState().previewError)
+  const hint = useSyncExternalStore(stageNoticeStore.subscribe, () => stageNoticeStore.getState().previewHint ?? null)
   const cpu = meta.gpuRung === 'RUNG_4_DIAGNOSTIC_CPU'
   // After a failed Tier 2 pass the Tier 1 result is still what is on screen.
   const shown = phase === 'error' && ready ? (tier === 2 ? 'tier2_temporal' : 'tier1_fast') : phase
@@ -39,6 +40,7 @@ export function InstantFrameHud({ onPin }: { onPin: (slot: CompareSlot) => void 
         <span key={id} className="op-step" data-status={shown === id ? 'active' : undefined}>{label}</span>
       ))}
       {inferring && <span className="op-muted">Rendering…</span>}
+      {hint && !inferring && <span className="op-muted" role="note">{hint}</span>}
       {ready && meta.httpFallback && <span className="op-warn">HTTP fallback: coverage mode and brush mask not applied</span>}
       {meta.excluded && <span className="op-warn">Span excluded</span>}
       {ready && meta.gpuRung && <span className={cpu ? 'op-warn' : 'op-muted'}>{RUNG_LABELS[meta.gpuRung]}</span>}

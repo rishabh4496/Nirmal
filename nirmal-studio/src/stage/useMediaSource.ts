@@ -1,10 +1,10 @@
 /** Resolves a displayable source URL for the active video or still image. */
 import { useCallback, useEffect, useState } from 'react'
 import { convertFileSrc, isTauri } from '@tauri-apps/api/core'
-import type { CoreConnection } from '../lib/coreClient'
-import { renderPreviewFrame, requestPlayableMediaStream } from '../lib/previewClient'
-import type { MediaBinItem } from '../contracts/opticalStudioContract'
-import { stageNoticeStore } from './diagnostics'
+import type { CoreConnection } from '../lib/coreClient.ts'
+import { renderPreviewFrame, requestPlayableMediaStream } from '../lib/previewClient.ts'
+import type { MediaBinItem } from '../contracts/opticalStudioContract.ts'
+import { stageNoticeStore } from './diagnostics.ts'
 
 const PREPARE_POLL_MS = 1500
 const MAX_PREPARE_POLLS = 400
@@ -19,13 +19,14 @@ export interface MediaSource {
 export function useMediaSource(connection: CoreConnection, media: MediaBinItem | null): MediaSource {
   const [resolved, setResolved] = useState<{ id: string | null; url: string } | null>(null)
   const [loading, setLoading] = useState(false)
-  const [attempt, setAttempt] = useState(0)
+  // The retry count belongs to one media item. Storing the item id with it means a new item always
+  // starts at zero, even in the render before any reset effect could run.
+  const [attemptState, setAttemptState] = useState<{ id: string | null; count: number }>({ id: null, count: 0 })
   const id = media?.id ?? null
   const path = media?.path ?? null
   const kind = media?.mediaKind ?? null
+  const attempt = attemptState.id === id ? attemptState.count : 0
   const { connected, port, sessionToken } = connection
-
-  useEffect(() => setAttempt(0), [id])
 
   useEffect(() => {
     setResolved(null)
@@ -38,6 +39,8 @@ export function useMediaSource(connection: CoreConnection, media: MediaBinItem |
       if (controller.signal.aborted) return
       setResolved(next ? { id, url: next } : null)
       setLoading(false)
+      // A usable URL means the source can be shown, so an earlier failure no longer applies.
+      if (next) stageNoticeStore.setState({ mediaError: null })
       if (error) stageNoticeStore.setState({ mediaError: error })
     }
     setLoading(true)
@@ -72,8 +75,10 @@ export function useMediaSource(connection: CoreConnection, media: MediaBinItem |
       })
       if (controller.signal.aborted) return
       if (!result.ok) {
-        // The desktop shell can still play common containers straight from disk.
-        return done(isTauri() && attempt === 0 ? convertFileSrc(path) : null, result.message)
+        // The desktop shell can still play common containers straight from disk. That fallback is a
+        // working source, so the core's error is not shown once it succeeds.
+        if (isTauri() && attempt === 0) return done(convertFileSrc(path))
+        return done(null, result.message)
       }
       const stream = result.value
       if (stream.status === 'preparing' || stream.mode === 'preparing') {
@@ -100,9 +105,9 @@ export function useMediaSource(connection: CoreConnection, media: MediaBinItem |
   }, [id, path, kind, connected, port, sessionToken, attempt])
 
   const onElementError = useCallback(() => {
-    if (attempt === 0) setAttempt(1)
+    if (attempt === 0) setAttemptState({ id, count: 1 })
     else stageNoticeStore.setState({ mediaError: 'This file cannot be decoded for display.' })
-  }, [attempt])
+  }, [attempt, id])
 
   // Never hand the previous item's URL to the new item's element during the switching render.
   const url = resolved && resolved.id === id ? resolved.url : null

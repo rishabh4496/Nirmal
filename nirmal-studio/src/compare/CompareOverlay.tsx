@@ -4,9 +4,9 @@
  * Must be mounted directly inside the `.op-viewport` element.
  */
 import { useEffect, useRef, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import type { ComparePairProjection } from '../lib/compareRuns'
-import { stageStore, useStageStore } from '../stores'
-import type { ViewportController } from '../stage/viewport'
+import type { ComparePairProjection } from '../lib/compareRuns.ts'
+import { stageStore, useStageStore } from '../stores/index.ts'
+import { loupeMagnification, type ViewportController } from '../stage/viewport.ts'
 import { ensureStageStyles } from '../stage/baseStyles'
 
 const LENS_PX = 170
@@ -25,13 +25,19 @@ const clamp01 = (value: number) => Math.min(1, Math.max(0, value))
 function useImage(url: string | null) {
   const ref = useRef<HTMLImageElement | null>(null)
   useEffect(() => {
-    if (!url) {
-      ref.current = null
-      return
-    }
+    // A new URL drops the previous image at once, so the loupe never reads a stale bitmap.
+    ref.current = null
+    if (!url) return
+    let current = true
     const image = new Image()
-    image.onload = () => { ref.current = image }
+    image.onload = () => { if (current) ref.current = image }
+    image.onerror = () => { if (current) ref.current = null }
     image.src = url
+    return () => {
+      current = false
+      image.onload = null
+      image.onerror = null
+    }
   }, [url])
   return ref
 }
@@ -88,6 +94,8 @@ export function CompareOverlay({
     let inside = false
     let x = 0
     let y = 0
+    // What the lens last drew. Unchanged inputs skip the canvas work entirely.
+    let last: { key: string; left: unknown; right: unknown } | null = null
 
     const draw = (canvas: HTMLCanvasElement | null, image: CanvasImageSource | null, u: number, v: number) => {
       const context = canvas?.getContext('2d')
@@ -102,7 +110,8 @@ export function CompareOverlay({
       const imageH = element.videoHeight || element.naturalHeight
       const view = viewport.get()
       if (!imageW || !imageH || !view.mediaW) return
-      const magnification = Math.max(1, view.zoom) * stageStore.getState().loupeZoom
+      // The lens shows `loupeZoom` times the displayed image, whatever the view zoom is.
+      const magnification = loupeMagnification(view.zoom, stageStore.getState().loupeZoom)
       const patchW = (size / magnification) * (imageW / view.mediaW)
       const patchH = (size / magnification) * (imageH / view.mediaH)
       context.imageSmoothingEnabled = false
@@ -116,6 +125,20 @@ export function CompareOverlay({
       }
       const view = viewport.get()
       const scale = view.zoom / (window.devicePixelRatio || 1)
+      const source = getSource?.() ?? null
+      const leftSource = urls.current.leftUrl ? leftImage.current : source
+      const rightSource = urls.current.rightUrl ? rightImage.current : source
+      // A video source changes with its playhead, so its time is part of the key.
+      const time = source instanceof HTMLVideoElement ? source.currentTime : 0
+      const key = [
+        x, y, view.zoom, view.panX, view.panY, view.mediaW, view.mediaH,
+        stageStore.getState().loupeZoom, host.clientWidth, host.clientHeight, time,
+      ].join('|')
+      if (last && last.key === key && last.left === leftSource && last.right === rightSource) {
+        raf = requestAnimationFrame(render)
+        return
+      }
+      last = { key, left: leftSource, right: rightSource }
       const width = lens.offsetWidth
       const height = lens.offsetHeight
       const left = x + LENS_GAP + width > host.clientWidth ? x - LENS_GAP - width : x + LENS_GAP
@@ -125,9 +148,8 @@ export function CompareOverlay({
       lens.style.opacity = '1'
       const u = (x - view.panX) / (scale * view.mediaW)
       const v = (y - view.panY) / (scale * view.mediaH)
-      const source = getSource?.() ?? null
-      draw(leftCanvas.current, urls.current.leftUrl ? leftImage.current : source, u, v)
-      draw(rightCanvas.current, urls.current.rightUrl ? rightImage.current : source, u, v)
+      draw(leftCanvas.current, leftSource, u, v)
+      draw(rightCanvas.current, rightSource, u, v)
       raf = requestAnimationFrame(render)
     }
     const onMove = (event: PointerEvent) => {
@@ -139,6 +161,7 @@ export function CompareOverlay({
     }
     const onLeave = () => {
       inside = false
+      last = null
       lens.style.opacity = '0'
       if (host.clientWidth && host.clientHeight) {
         stageStore.setState({ loupeX: clamp01(x / host.clientWidth), loupeY: clamp01(y / host.clientHeight) })

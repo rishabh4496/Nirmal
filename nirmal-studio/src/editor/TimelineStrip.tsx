@@ -1,13 +1,21 @@
 /** Bottom dock: transport and span heatmap for video, compact status for still images. */
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore, type KeyboardEvent } from 'react'
-import type { BottomDrawerId, SpanHeatmapEntry, TimelineStripProps } from '../contracts/opticalStudioContract'
-import { queueStore, telemetryStore, timelineStore, useStageStore, useTimelineStore } from '../stores'
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
+import type { BottomDrawerId, SpanHeatmapEntry, TimelineStripProps } from '../contracts/opticalStudioContract.ts'
+import { queueStore, telemetryStore, timelineActions, timelineStore, useStageStore, useTimelineStore } from '../stores/index.ts'
 import { StageSteps } from '../jobs/StageSteps'
 import { ensureStageStyles } from '../stage/baseStyles'
-import { collectDiagnostics, stageNoticeStore } from '../stage/diagnostics'
-import { SpanTrack } from '../stage/SpanTrack'
-import { formatTimecode, seekToFrame, stepFrame, togglePlay } from '../stage/transport'
-import { useSpanManifest } from '../stage/useSpanManifest'
+import { collectDiagnostics, stageNoticeStore } from '../stage/diagnostics.ts'
+import { SpanTrack } from '../stage/SpanTrack.tsx'
+import {
+  applyTransportAction,
+  formatTimecode,
+  resolveTransportShortcut,
+  setTrimAtPlayhead,
+  stepFrame,
+  togglePlay,
+} from '../stage/transport.ts'
+import { isViewportSpaceHeld } from '../stage/viewport.ts'
+import { useSpanManifest } from '../stage/useSpanManifest.ts'
 
 const DRAWERS: Array<[Exclude<BottomDrawerId, 'none'>, string]> = [
   ['queue', 'Queue'],
@@ -29,6 +37,14 @@ function useProblemCount(): number {
   return useSyncExternalStore(subscribe, countProblems)
 }
 
+/** Text fields and rich-text regions keep their own keys, so transport shortcuts stay out of them. */
+const isEditableTarget = (target: EventTarget | null): boolean =>
+  target instanceof HTMLElement
+  && (target.isContentEditable || target.matches('input,select,textarea,[contenteditable]'))
+
+const isButtonTarget = (target: EventTarget | null): boolean =>
+  target instanceof HTMLElement && target.matches('button')
+
 export function TimelineStrip({ connection, isStillImage, activeDrawer, onSelectDrawer, className }: TimelineStripProps) {
   ensureStageStyles()
   const media = useStageStore((s) => s.activeMedia)
@@ -37,10 +53,14 @@ export function TimelineStrip({ connection, isStillImage, activeDrawer, onSelect
   const totalFrames = useTimelineStore((s) => s.totalFrames)
   const selectedId = useTimelineStore((s) => s.selectedSpanId)
   const playing = useTimelineStore((s) => s.isPlaying)
+  const volume = useTimelineStore((s) => s.volume)
+  const muted = useTimelineStore((s) => s.muted)
+  const playbackRate = useTimelineStore((s) => s.playbackRate)
   const { toggle, notice } = useSpanManifest(connection, media?.path ?? null)
   const problemCount = useProblemCount()
   const readout = useRef<HTMLSpanElement>(null)
   const selected = spans.find((s) => s.spanId === selectedId) ?? null
+  const hasMedia = media !== null && !isStillImage
 
   const shownSpans = useMemo<SpanHeatmapEntry[]>(() => [
     ...spans,
@@ -66,27 +86,27 @@ export function TimelineStrip({ connection, isStillImage, activeDrawer, onSelect
     return timelineStore.subscribe(draw)
   }, [isStillImage])
 
-  const setTrim = (edge: 'in' | 'out') => {
-    const { currentFrame, trimInFrame, trimOutFrame } = timelineStore.getState()
-    timelineStore.setState(edge === 'in'
-      ? { trimInFrame: Math.min(currentFrame, trimOutFrame) }
-      : { trimOutFrame: Math.max(currentFrame, trimInFrame) })
-  }
-
-  const onKeyDown = (event: KeyboardEvent) => {
-    if (isStillImage || !(event.target instanceof HTMLElement) || event.target.matches('input,select,textarea')) return
-    const step = event.shiftKey ? 10 : 1
-    const onButton = event.target.matches('button')
-    if (event.key === 'ArrowLeft') stepFrame(-step)
-    else if (event.key === 'ArrowRight') stepFrame(step)
-    else if (event.key === 'Home') seekToFrame(timelineStore.getState().trimInFrame)
-    else if (event.key === 'End') seekToFrame(timelineStore.getState().trimOutFrame)
-    else if (event.key === 'i') setTrim('in')
-    else if (event.key === 'o') setTrim('out')
-    else if (event.key === 'k' || (event.key === ' ' && !onButton)) togglePlay()
-    else return
-    event.preventDefault()
-  }
+  // Transport keys listen on the window, so they work wherever focus is, except inside text fields.
+  useEffect(() => {
+    if (!hasMedia) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      const action = resolveTransportShortcut({
+        key: event.key,
+        shift: event.shiftKey,
+        ctrlOrMeta: event.ctrlKey || event.metaKey,
+        alt: event.altKey,
+        repeat: event.repeat,
+        editable: isEditableTarget(event.target),
+        onButton: isButtonTarget(event.target),
+        spaceHeld: isViewportSpaceHeld(),
+      })
+      if (!action) return
+      event.preventDefault()
+      applyTransportAction(action)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [hasMedia])
 
   const tabs = (
     <nav className="op-row" aria-label="Bottom drawers">
@@ -110,7 +130,6 @@ export function TimelineStrip({ connection, isStillImage, activeDrawer, onSelect
       className={`op-timeline-strip${className ? ` ${className}` : ''}`}
       data-testid="timeline-strip"
       data-still={isStillImage || undefined}
-      onKeyDown={onKeyDown}
     >
       {!isStillImage && (
         <>
@@ -128,9 +147,27 @@ export function TimelineStrip({ connection, isStillImage, activeDrawer, onSelect
                 <polygon points="3.5,3.5 10,8 3.5,12.5" fill="currentColor" />
               </svg>
             </button>
+            <button
+              type="button"
+              className="op-btn op-transport-icon op-transport-mute"
+              aria-label={muted ? 'Unmute' : 'Mute'}
+              aria-pressed={muted}
+              disabled={!media}
+              onClick={() => timelineActions.toggleMuted()}
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <polygon points="2.5,6 5.5,6 9,3 9,13 5.5,10 2.5,10" fill="currentColor" />
+                {muted
+                  ? <path d="M11.5 6 L14.5 10 M14.5 6 L11.5 10" />
+                  : <path d="M11.5 5.5 a3.5 3.5 0 0 1 0 5 M13.3 3.8 a6 6 0 0 1 0 8.4" />}
+              </svg>
+            </button>
+            <span className="op-transport-meter op-muted" data-testid="transport-meter">
+              {muted ? 'Muted' : `Vol ${Math.round(volume * 100)}%`} · {playbackRate}×
+            </span>
             <span ref={readout} className="op-timecode-pill" style={{ minWidth: '24ch' }} />
-            <button type="button" className="op-btn" disabled={!media} onClick={() => setTrim('in')}>Set In</button>
-            <button type="button" className="op-btn" disabled={!media} onClick={() => setTrim('out')}>Set Out</button>
+            <button type="button" className="op-btn" disabled={!media} onClick={() => setTrimAtPlayhead('in')}>Set In</button>
+            <button type="button" className="op-btn" disabled={!media} onClick={() => setTrimAtPlayhead('out')}>Set Out</button>
             <span className="op-grow" />
             {selected && (
               <button type="button" className="op-btn" aria-pressed={!selected.included} onClick={() => void toggle(selected)}>

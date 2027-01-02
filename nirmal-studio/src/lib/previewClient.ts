@@ -61,6 +61,8 @@ export const PREVIEW_UNLOAD_PATH = '/api/v1/preview/unload'
 export const PREVIEW_MEDIA_TICKET_PATH = '/api/v1/preview/media-ticket'
 export const PREVIEW_CANCEL_PATH = '/api/v1/preview/cancel'
 export const PREVIEW_WS_PATH = '/api/v2/preview/ws'
+/** Raw-byte upload of a browser-picked File. A 404 means this core build cannot stage files. */
+export const PREVIEW_STAGE_UPLOAD_PATH = '/api/v1/preview/stage-upload'
 
 export const STILL_IMAGE_EXTENSIONS = [
   '.png',
@@ -101,7 +103,11 @@ const TIMEOUT_MS = {
   unload: 10_000,
   mediaTicket: 30_000,
   cancel: 5_000,
+  // Browser-picked files are copied to the core as raw bytes; large video can take minutes.
+  stageUpload: 600_000,
 } as const
+/** Minimum pause before the session tries to return from HTTP fallback to the binary WebSocket. */
+export const WS_RECONNECT_COOLDOWN_MS = 3_000
 const MAX_MESSAGE_LENGTH = 300
 const DATA_URL_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/
 const NOT_READY_CODES = new Set(['model_not_ready', 'gpu_not_ready', 'not_ready'])
@@ -359,6 +365,60 @@ export async function requestPlayableMediaStream(
       ...(jobId !== null ? { jobId } : {}),
       ...(message !== null ? { message } : {}),
     },
+  }
+}
+
+/**
+ * Copies a browser-picked File into the core's staging area as raw bytes, so the core can probe
+ * and render it with real GPU Instant Frame. Fails closed without a connected core. Callers keep
+ * playing from the blob: URL whenever this returns a failure.
+ */
+export async function uploadBrowserMediaToCore(
+  connection: CoreConnection,
+  file: Blob & { readonly name: string },
+  options: PreviewRequestOptions = {},
+): Promise<PreviewResult<{ path: string }>> {
+  const target = resolveTarget(connection)
+  if (!target) {
+    return failure('disconnected', 'The desktop core is not connected.', false)
+  }
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch
+  if (typeof fetchImpl !== 'function') {
+    return failure('unreachable', 'This environment cannot reach the Nirmal core preview service.', false)
+  }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? TIMEOUT_MS.stageUpload)
+  const forwardAbort = () => controller.abort()
+  if (options.signal?.aborted) controller.abort()
+  options.signal?.addEventListener('abort', forwardAbort, { once: true })
+
+  try {
+    const response = await fetchImpl(`${target.baseUrl}${PREVIEW_STAGE_UPLOAD_PATH}`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        [PREVIEW_TOKEN_HEADER]: `Bearer ${target.token}`,
+        'X-Nirmal-Filename': encodeURIComponent(file.name),
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+      signal: controller.signal,
+    })
+    const payload = await readJson(response)
+    if (!response.ok) return mapHttpFailure(response.status, payload, target.token)
+    if (!isRecord(payload) || typeof payload.path !== 'string' || payload.path.trim().length === 0) {
+      return invalidResponse()
+    }
+    return { ok: true, value: { path: payload.path } }
+  } catch {
+    if (options.signal?.aborted) {
+      return failure('cancelled', 'Upload was cancelled.', true)
+    }
+    return failure('unreachable', 'Could not copy the file to the Nirmal core.', true)
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', forwardAbort)
   }
 }
 
@@ -935,6 +995,8 @@ export interface InstantFrameSessionOptions {
   fetchImpl?: typeof fetch
   urlImpl?: ObjectUrlManagerLike
   enableHttpFallback?: boolean
+  /** Cooldown between background WebSocket reconnect attempts while in HTTP fallback. */
+  wsReconnectCooldownMs?: number
 }
 
 const WS_OPEN_READY_STATE = 1
@@ -1037,12 +1099,15 @@ export class InstantFrameSessionClient {
   private activeWsRequest: { wire: InstantFrameWsRequest; fallback?: PreviewFrameRequest } | null = null
   private fallbackAbort: AbortController | null = null
   private activeTierUrls: Partial<Record<InstantFrameTier, string>> = {}
+  private readonly wsReconnectCooldownMs: number
+  private nextReconnectAt = 0
 
   constructor(options: InstantFrameSessionOptions) {
     this.connection = options.connection
     this.options = options
     this.urlManager = options.urlImpl ?? defaultUrlManager()
     this.enableHttpFallback = options.enableHttpFallback !== false
+    this.wsReconnectCooldownMs = Math.max(0, options.wsReconnectCooldownMs ?? WS_RECONNECT_COOLDOWN_MS)
   }
 
   getState(): InstantFrameSessionState {
@@ -1216,6 +1281,22 @@ export class InstantFrameSessionClient {
       return seq
     }
 
+    // A transient socket drop must not trap the session in HTTP fallback. One reconnect attempt per
+    // cooldown keeps a dead core from turning every scrub tick into a reconnect storm.
+    if (
+      this.state === 'fallback_http'
+      && this.enableHttpFallback
+      && this.socket === null
+      && Date.now() >= this.nextReconnectAt
+    ) {
+      this.nextReconnectAt = Date.now() + this.wsReconnectCooldownMs
+      this.pendingWsRequest = { wire, fallback: httpFallbackRequest }
+      // On success the queued request is sent when auth.ok arrives. On failure connect() has already
+      // moved the state back to fallback_http, so this request falls through to HTTP below.
+      if (this.connect() && this.socket !== null) return seq
+      this.pendingWsRequest = null
+    }
+
     if (this.state === 'fallback_http') {
       if (this.enableHttpFallback) {
         void this.runHttpFallback(wire, httpFallbackRequest)
@@ -1288,6 +1369,8 @@ export class InstantFrameSessionClient {
 
   private setState(next: InstantFrameSessionState): void {
     if (this.state === next) return
+    // The reconnect cooldown starts when the socket is lost, so the first retry is never immediate.
+    if (next === 'fallback_http') this.nextReconnectAt = Date.now() + this.wsReconnectCooldownMs
     this.state = next
     this.options.onStateChange?.(next)
   }
