@@ -176,6 +176,31 @@ class _SpandrelFrameAdapter:
             raise last_error
         raise RuntimeError("Spandrel OOM tile step-down did not run.")
 
+    def restore_tensor_batch(self, images: object) -> object:
+        """Restore a CUDA float RGB batch in [0, 1] without a host round-trip.
+
+        This internal path lets GPU-aware orchestrators chain image specialists
+        while the public FrameOutput API remains HWC uint8.
+        """
+        torch = self._torch
+        if not isinstance(images, torch.Tensor) or images.ndim != 4 or images.shape[1] != 3:
+            raise ValueError("images must be a BCHW RGB tensor")
+        if not images.is_floating_point() or not bool(torch.isfinite(images).all()):
+            raise ValueError("images must contain finite floating-point RGB values")
+        if images.device != self._device:
+            raise ValueError(f"images must already be on the adapter device {self._device}")
+        if bool((images < 0.0).any()) or bool((images > 1.0).any()):
+            raise ValueError("images must be normalized to [0, 1]")
+        autocast_fp16 = bool(getattr(self, "_autocast_fp16", False))
+        model_dtype = self._torch.float32 if autocast_fp16 else getattr(
+            self, "_model_dtype", getattr(self, "_dtype", self._torch.float32)
+        )
+        value = images.to(dtype=model_dtype).contiguous()
+        if self._device.type == "cuda":
+            value = value.contiguous(memory_format=self._torch.channels_last)
+        result = self._run_with_oom_tiles(value)
+        return result.clamp(0.0, 1.0)
+
     def capabilities(self) -> AdapterCapabilities:
         """Return runtime facts from the loaded descriptor and registry record."""
         return AdapterCapabilities(
@@ -242,7 +267,7 @@ class _SpandrelFrameAdapter:
             image = image.div(255.0)
             if self._device.type == "cuda":
                 image = image.contiguous(memory_format=self._torch.channels_last)
-            result = self._run_with_oom_tiles(image)
+            result = self.restore_tensor_batch(image)
             result_array = (
                 result[0]
                 .detach()

@@ -220,14 +220,25 @@ class SharedFrameRing:
         self.slot_capacity = slot_capacity
         self._stride = self._HEADER_BYTES + slot_capacity
         self._owner = name is None
-        if self._owner:
-            self._memory = multiprocessing.shared_memory.SharedMemory(create=True, size=self._stride * slot_count)
-            self._memory.buf[:] = b"\0" * len(self._memory.buf)
-        else:
-            self._memory = multiprocessing.shared_memory.SharedMemory(name=name, create=False)
-            if self._memory.size < self._stride * slot_count:
-                self._memory.close()
+        self._memory = multiprocessing.shared_memory.SharedMemory(
+            create=self._owner,
+            size=self._stride * slot_count if self._owner else 0,
+            name=name,
+        )
+        try:
+            if self._owner:
+                for slot in range(slot_count):
+                    self._HEADER.pack_into(self._memory.buf, slot * self._stride, 0)
+            elif self._memory.size < self._stride * slot_count:
                 raise ValueError("attached shared-memory ring is smaller than its layout")
+        except BaseException:
+            if self._owner:
+                try:
+                    self._memory.unlink()
+                except FileNotFoundError:
+                    pass
+            self._memory.close()
+            raise
         self.name = self._memory.name
         self._generations = [0] * slot_count
         self._closed = False
@@ -303,13 +314,20 @@ class SharedFrameRing:
         if not self._owner:
             raise LtxWorkerError("only the ring owner can unlink shared memory", code=LtxWorkerErrorCode.INVALID_REQUEST)
         if not self._unlinked:
-            self._memory.unlink()
+            try:
+                self._memory.unlink()
+            except FileNotFoundError:
+                # A killed child may have caused a platform resource tracker to
+                # remove the name already. The mapping still needs close().
+                pass
             self._unlinked = True
 
     def cleanup(self) -> None:
-        if self._owner:
-            self.unlink()
-        self.close()
+        try:
+            if self._owner:
+                self.unlink()
+        finally:
+            self.close()
 
     def __enter__(self) -> "SharedFrameRing":
         if self._closed:
@@ -326,6 +344,12 @@ class LtxWorkerRequest(StrictModel):
     weights_root: str
     weights_version: str = "ltx-v1.2"
     adapter_path: str | None = None
+    # ``strength`` is retained as the v1 compatibility spelling. New callers
+    # should use lora_strength and/or lora_modules, whose range matches the v2
+    # persisted settings contract.
+    lora_strength: Annotated[float, Field(strict=True, ge=0.0, le=2.0, allow_inf_nan=False)] | None = None
+    lora_modules: list[tuple[str, float]] = Field(default_factory=list, max_length=32)
+    gpu_memory_cap_percent: Annotated[int, Field(strict=True, ge=1, le=90)] | None = None
     device: str = "cuda"
     compile: bool = False
     strength: Annotated[float, Field(strict=True, ge=0.50, le=1.40, allow_inf_nan=False)] = 1.05
@@ -373,6 +397,17 @@ class LtxWorkerRequest(StrictModel):
 
     @model_validator(mode="after")
     def valid_request_contract(self) -> "LtxWorkerRequest":
+        if self.lora_modules:
+            seen: set[str] = set()
+            for index, (path, strength) in enumerate(self.lora_modules):
+                if not path or not Path(path).is_absolute():
+                    raise ValueError(f"lora_modules[{index}] path must be an absolute local path")
+                if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not math.isfinite(float(strength)) or not 0.0 <= float(strength) <= 2.0:
+                    raise ValueError(f"lora_modules[{index}] strength must be finite and in [0, 2]")
+                key = os.path.normcase(os.path.normpath(path))
+                if key in seen:
+                    raise ValueError("lora_modules must not contain duplicate adapter paths")
+                seen.add(key)
         if self.crops.dtype != "uint8":
             raise ValueError("crops tensor must use dtype 'uint8'")
         if self.lead is not None:

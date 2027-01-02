@@ -11,6 +11,7 @@ import contextlib
 import gc
 import hashlib
 import json
+import math
 import multiprocessing
 import multiprocessing.shared_memory
 import os
@@ -330,7 +331,15 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
                 y = y + self.bias
             return y.reshape(*x.shape[:-1], self.out_features)
 
-    def load_transformer(path: Path, device: Any, resident_blocks: int | None, adapter: Path | None, strength: float) -> Any:
+    def load_transformer(
+        path: Path,
+        device: Any,
+        resident_blocks: int | None,
+        adapter: Path | None,
+        strength: float,
+        lora_modules: list[tuple[Path, float]] | None = None,
+        use_default_adapter: bool = True,
+    ) -> Any:
         from safetensors import safe_open
 
         with safe_open(str(path), framework="pt", device="cpu") as handle:
@@ -346,7 +355,14 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
             model = LTXVideoOnlyModelConfigurator.from_metadata({"config": config})
         # On Windows, even a small unmodified tensor can keep the entire
         # copy-on-write file mapping committed alongside the merged LoRA weights.
-        backend = "pread" if os.name == "nt" and adapter is not None else "mmap"
+        adapters = list(lora_modules or ())
+        if not adapters and adapter is not None:
+            adapters.append((adapter, float(strength)))
+        if not adapters and use_default_adapter:
+            default_adapter = _StandaloneLtxWeights.lora_path(path.parent.parent, "ltx-v1.2")
+            if default_adapter.is_file():
+                adapters.append((default_adapter, float(strength)))
+        backend = "pread" if os.name == "nt" and adapters else "mmap"
         state = {
             key.removeprefix("model.diffusion_model."): value
             for key, value in load_file(str(path), device="cpu", backend=backend).items()
@@ -362,21 +378,40 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
             parent = model.get_submodule(parent_name) if parent_name else model
             setattr(parent, child_name, replacement)
 
-        if adapter is not None:
-            if not adapter.is_file():
-                raise _WorkerFailure("weights_unavailable", f"Configured LTX adapter file does not exist: {adapter}", 4)
-            adapter_state = load_file(str(adapter), device="cpu")
+        if adapters:
+            deltas: dict[str, Any] = {}
             applied = 0
-            for a_key, a in adapter_state.items():
-                if not a_key.endswith(".lora_A.weight"):
+            effective = 0
+            for adapter_path, adapter_strength in adapters:
+                if not adapter_path.is_file():
+                    raise _WorkerFailure("weights_unavailable", f"Configured LTX adapter file does not exist: {adapter_path}", 4)
+                if adapter_strength == 0.0:
                     continue
-                layer_name = a_key.removeprefix("diffusion_model.").removesuffix(".lora_A.weight")
-                b_key = a_key.replace("lora_A", "lora_B")
+                effective += 1
+                adapter_state = load_file(str(adapter_path), device="cpu", backend="pread" if os.name == "nt" else "mmap")
+                module_applied = 0
+                for a_key, a in adapter_state.items():
+                    if not a_key.endswith(".lora_A.weight"):
+                        continue
+                    layer_name = a_key.removeprefix("model.").removeprefix("diffusion_model.").removesuffix(".lora_A.weight")
+                    b_key = a_key.replace("lora_A", "lora_B")
+                    weight_key = f"{layer_name}.weight"
+                    if b_key not in adapter_state or weight_key not in state:
+                        raise _WorkerFailure("weights_unavailable", f"LTX adapter does not fit this model ({layer_name})", 4)
+                    delta = adapter_state[b_key].float() @ a.float() * float(adapter_strength)
+                    if layer_name in deltas:
+                        deltas[layer_name].add_(delta)
+                    else:
+                        deltas[layer_name] = delta
+                    module_applied += 1
+                del adapter_state
+                if not module_applied:
+                    raise _WorkerFailure("weights_unavailable", f"The configured LTX adapter has no compatible LoRA tensors: {adapter_path}", 4)
+                applied += module_applied
+
+            for layer_name, delta in deltas.items():
                 weight_key = f"{layer_name}.weight"
                 scale_key = f"{layer_name}.weight_scale"
-                if b_key not in adapter_state or weight_key not in state:
-                    raise _WorkerFailure("weights_unavailable", f"LTX adapter does not fit this model ({layer_name})", 4)
-                delta = adapter_state[b_key].float() @ a.float() * float(strength)
                 if scale_key in state:
                     full = state[weight_key].float() * state[scale_key][:, None] + delta
                     row_scale = full.abs().amax(1).clamp_min(1e-12) / 127.0
@@ -384,10 +419,8 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
                     state[scale_key] = row_scale
                 else:
                     state[weight_key] = (state[weight_key].float() + delta).to(state[weight_key].dtype)
-                applied += 1
-            del adapter_state
-            if not applied:
-                raise _WorkerFailure("weights_unavailable", "The configured LTX adapter has no compatible LoRA tensors", 4)
+            if effective and not applied:
+                raise _WorkerFailure("weights_unavailable", "The configured LTX adapters have no compatible LoRA tensors", 4)
 
         try:
             model.load_state_dict(state, strict=True, assign=True)
@@ -440,6 +473,8 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
             resident_blocks: int | None = None,
             strength: float = 1.0,
             adapter: Path | None = None,
+            lora_modules: list[tuple[Path, float]] | None = None,
+            use_default_adapter: bool = True,
             map_blocks: bool = False,
             version: str | None = None,
             low_memory: bool = False,
@@ -455,13 +490,22 @@ def _standalone_runtime(np: Any, kukkiri_error: ImportError) -> tuple[Any, Any, 
             older = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] < 8
             self.vae_dtype = torch.float16 if older else self.dtype
             self.context = load_file(str(prompt_path), device="cpu")["video_encoding"].to(self.device, self.dtype)
-            resolved_adapter = adapter or _StandaloneLtxWeights.lora_path(weights_dir, version)
+            resolved_adapter = adapter
+            resolved_modules = list(lora_modules or ())
+            if not resolved_modules and resolved_adapter is None and use_default_adapter:
+                default_adapter = _StandaloneLtxWeights.lora_path(weights_dir, version)
+                if default_adapter.is_file():
+                    resolved_modules.append((default_adapter, float(strength)))
+            elif not resolved_modules and resolved_adapter is not None:
+                resolved_modules.append((resolved_adapter, float(strength)))
             self.model = load_transformer(
                 transformer_path,
                 self.device,
                 resident_blocks,
-                resolved_adapter if resolved_adapter.is_file() else None,
+                None,
                 strength,
+                lora_modules=resolved_modules,
+                use_default_adapter=use_default_adapter,
             )
             self.encoder = ImageConditioner(str(vae_path), self.vae_dtype, self.device)._encoder_builder.build(
                 device=self.device, dtype=self.vae_dtype
@@ -560,6 +604,7 @@ def _check_weights_read_only(
     weights_dir: Path,
     version: str,
     adapter_path: Path | None,
+    lora_modules: list[tuple[Path, float]] | None = None,
 ) -> None:
     if not weights_dir.is_dir():
         raise _WorkerFailure(
@@ -568,7 +613,9 @@ def _check_weights_read_only(
             exit_code=4,
         )
     required = list(kukkiri_weights.ltx_paths(weights_dir, version))
-    if kukkiri_weights.has_adapter(version):
+    if lora_modules:
+        required.extend(path for path, _ in lora_modules)
+    elif kukkiri_weights.has_adapter(version):
         required.append(adapter_path if adapter_path is not None else kukkiri_weights.lora_path(weights_dir, version))
     missing = [str(p) for p in required if not Path(p).is_file()]
     if missing:
@@ -656,6 +703,44 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
                 exit_code=4,
             )
 
+        raw_modules = req.get("lora_modules", [])
+        if not isinstance(raw_modules, list) or len(raw_modules) > 32:
+            raise _WorkerFailure("invalid_request", "lora_modules must be a list of at most 32 entries")
+        lora_modules: list[tuple[Path, float]] = []
+        seen_modules: set[str] = set()
+        for index, item in enumerate(raw_modules):
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise _WorkerFailure("invalid_request", f"lora_modules[{index}] must be a (path, strength) pair")
+            raw_path, raw_strength = item
+            if not isinstance(raw_path, str) or not raw_path:
+                raise _WorkerFailure("invalid_request", f"lora_modules[{index}] path must be a non-empty string")
+            if isinstance(raw_strength, bool) or not isinstance(raw_strength, (int, float)) or not math.isfinite(float(raw_strength)) or not 0.0 <= float(raw_strength) <= 2.0:
+                raise _WorkerFailure("invalid_request", f"lora_modules[{index}] strength must be finite and in [0, 2]")
+            module_path = Path(raw_path)
+            normalized = os.path.normcase(os.path.normpath(str(module_path)))
+            if not module_path.is_absolute() or normalized in seen_modules:
+                raise _WorkerFailure("invalid_request", f"lora_modules[{index}] path must be absolute and unique")
+            if not module_path.is_file():
+                raise _WorkerFailure("weights_unavailable", f"Configured LoRA module file does not exist: {module_path}", 4)
+            seen_modules.add(normalized)
+            lora_modules.append((module_path, float(raw_strength)))
+
+        # Legacy callers provide adapter_path + strength. Prefer the new global
+        # lora_strength spelling when present, without changing v1 defaults.
+        requested_lora_strength = req.get("lora_strength")
+        if requested_lora_strength is not None and (
+            isinstance(requested_lora_strength, bool)
+            or not isinstance(requested_lora_strength, (int, float))
+            or not math.isfinite(float(requested_lora_strength))
+            or not 0.0 <= float(requested_lora_strength) <= 2.0
+        ):
+            raise _WorkerFailure("invalid_request", "lora_strength must be finite and in [0, 2]")
+        if (lora_modules or requested_lora_strength is not None) and adapter_path is not None and not any(
+            os.path.normcase(os.path.normpath(str(path))) == os.path.normcase(os.path.normpath(str(adapter_path)))
+            for path, _ in lora_modules
+        ):
+            lora_modules.append((adapter_path, float(requested_lora_strength if requested_lora_strength is not None else req.get("strength", 1.05))))
+
         crops_desc = _validate_descriptor(req.get("crops"), field="crops", max_tensor_bytes=max_tensor_bytes)
         lead_raw_desc = req.get("lead")
         lead_desc = (
@@ -673,7 +758,12 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
 
         device = str(req.get("device", "cuda"))
         compile_enabled = bool(req.get("compile", False))
-        strength = float(req.get("strength", 1.05))
+        strength = float(requested_lora_strength if requested_lora_strength is not None else req.get("strength", 1.05))
+        gpu_memory_cap_percent = req.get("gpu_memory_cap_percent")
+        if gpu_memory_cap_percent is not None and (
+            type(gpu_memory_cap_percent) is not int or not 1 <= gpu_memory_cap_percent <= 90
+        ):
+            raise _WorkerFailure("invalid_request", "gpu_memory_cap_percent must be an integer in [1, 90]")
         resident_blocks = req.get("resident_blocks")
         map_blocks = bool(req.get("map_blocks", False))
         low_memory = bool(req.get("low_memory", False))
@@ -709,7 +799,17 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
         if LtxRestorer.__name__ == "StandaloneLtxRestorer":
             runtime["runtime_backend"] = "standalone-ltx-core"
 
-        _check_weights_read_only(kukkiri_weights, weights_dir, weights_version, adapter_path)
+        _check_weights_read_only(kukkiri_weights, weights_dir, weights_version, adapter_path, lora_modules)
+
+        if (lora_modules or requested_lora_strength is not None) and LtxRestorer.__name__ != "StandaloneLtxRestorer":
+            # The public KukKiri API accepts a single adapter. Use the local
+            # standalone implementation when explicit per-adapter strengths
+            # are requested so the host protocol can preserve every LoRA.
+            np, LtxRestorer, kukkiri_weights, kukkiri_version = _standalone_runtime(
+                np,
+                ImportError("explicit lora_modules require the standalone multi-LoRA loader"),
+            )
+            runtime["runtime_backend"] = "standalone-ltx-core"
 
         # Explicit conversion to BGR because kukkiri.ltx.LtxRestorer.restore_canvas
         # calls .flip(-1) on crops and lead before VAE encoding and on output afterward.
@@ -731,6 +831,23 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
                     free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
                     total_vram_gb = total_bytes / float(1024**3)
                     free_vram_gb = free_bytes / float(1024**3)
+                    if gpu_memory_cap_percent is not None:
+                        setter = getattr(torch.cuda, "set_per_process_memory_fraction", None)
+                        if not callable(setter):
+                            raise _WorkerFailure(
+                                "runtime_unavailable",
+                                "This PyTorch runtime cannot enforce gpu_memory_cap_percent.",
+                                exit_code=3,
+                            )
+                        try:
+                            setter(float(gpu_memory_cap_percent) / 100.0, device_index)
+                        except Exception as exc:
+                            raise _WorkerFailure(
+                                "runtime_unavailable",
+                                f"Failed to enforce gpu_memory_cap_percent={gpu_memory_cap_percent}: {exc}",
+                                exit_code=3,
+                            ) from exc
+                        runtime["vram_cap_gb"] = round(total_vram_gb * gpu_memory_cap_percent / 100.0, 2)
                     if (
                         daemon_state is not None
                         and daemon_state.get("restorer") is not None
@@ -778,6 +895,8 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
             str(weights_dir),
             weights_version,
             str(adapter_path) if adapter_path is not None else None,
+            tuple((str(path), module_strength) for path, module_strength in lora_modules),
+            gpu_memory_cap_percent,
             device,
             compile_enabled,
             resident_blocks,
@@ -813,16 +932,22 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
                 restorer = daemon_state["restorer"]
             else:
                 load_started = time.monotonic()
+                restorer_kwargs = {
+                    "weights_dir": weights_dir,
+                    "device": device,
+                    "compile": compile_enabled,
+                    "resident_blocks": resident_blocks,
+                    "strength": strength,
+                    "adapter": adapter_path,
+                    "map_blocks": map_blocks,
+                    "version": weights_version,
+                    "low_memory": low_memory,
+                }
+                if LtxRestorer.__name__ == "StandaloneLtxRestorer":
+                    restorer_kwargs["lora_modules"] = lora_modules
+                    restorer_kwargs["use_default_adapter"] = not bool(lora_modules)
                 restorer = LtxRestorer(
-                    weights_dir=weights_dir,
-                    device=device,
-                    compile=compile_enabled,
-                    resident_blocks=resident_blocks,
-                    strength=strength,
-                    adapter=adapter_path,
-                    map_blocks=map_blocks,
-                    version=weights_version,
-                    low_memory=low_memory,
+                    **restorer_kwargs,
                 )
                 model_load_seconds = time.monotonic() - load_started
                 if daemon_state is not None:

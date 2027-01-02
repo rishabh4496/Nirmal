@@ -47,6 +47,7 @@ from .ltx_protocol import (
     LtxWorkerResult,
     LtxWorkerUnavailableError,
     SharedFrameRing,
+    TensorDescriptor,
     extract_buffer_info,
     read_and_validate_tensor_file,
     validate_frame_buffer,
@@ -359,9 +360,13 @@ class LtxWorkerClient:
         self,
         *,
         adapter_path: str | Path | None = None,
+        lora_modules: list[tuple[str | Path, float]] | tuple[tuple[str | Path, float], ...] | None = None,
         probe_runtime: bool = True,
     ) -> LtxAvailability:
-        availability = self._check_configuration_availability(adapter_path=adapter_path)
+        availability = self._check_configuration_availability(
+            adapter_path=adapter_path,
+            lora_modules=lora_modules,
+        )
         if not availability.available or not probe_runtime:
             return availability
 
@@ -380,6 +385,7 @@ class LtxWorkerClient:
         self,
         *,
         adapter_path: str | Path | None = None,
+        lora_modules: list[tuple[str | Path, float]] | tuple[tuple[str | Path, float], ...] | None = None,
     ) -> LtxAvailability:
         """Check local configuration and read-only weight presence without importing runtime code."""
         cfg = self.config
@@ -423,10 +429,15 @@ class LtxWorkerClient:
             )
 
         weights_dir = resolve_kukkiri_weights_dir(weights_root, cfg.weights_version)
+        module_paths = [Path(item[0]) for item in (lora_modules or ())]
+        selected_adapter = adapter_path or (module_paths[0] if module_paths else None)
         present, missing = check_ltx_weights_present(
-            weights_dir, cfg.weights_version, adapter_path=adapter_path
+            weights_dir, cfg.weights_version, adapter_path=selected_adapter
         )
-        if not present:
+        missing = [*missing, *(str(path) for path in module_paths if not path.is_file())]
+        if adapter_path is not None and Path(adapter_path) not in module_paths and not Path(adapter_path).is_file():
+            missing.append(str(adapter_path))
+        if not present or missing:
             return LtxAvailability(
                 available=False,
                 code=LtxWorkerErrorCode.WEIGHTS_UNAVAILABLE.value,
@@ -632,6 +643,9 @@ class LtxWorkerClient:
         output_color_order: ColorOrder = "RGB",
         strength: float = 1.05,
         adapter_path: str | Path | None = None,
+        lora_strength: float | None = None,
+        lora_modules: list[tuple[str | Path, float]] | tuple[tuple[str | Path, float], ...] | None = None,
+        gpu_memory_cap_percent: int | None = None,
         resident_blocks: int | None = None,
         map_blocks: bool = False,
         low_memory: bool = False,
@@ -642,7 +656,11 @@ class LtxWorkerClient:
         cfg = self.config
         # The actual request process performs its own runtime import. Keep this
         # preflight cheap so direct callers still exercise that real process path.
-        availability = self.check_availability(adapter_path=adapter_path, probe_runtime=False)
+        availability = self.check_availability(
+            adapter_path=adapter_path,
+            lora_modules=lora_modules,
+            probe_runtime=False,
+        )
         if not availability.available:
             if availability.code == LtxWorkerErrorCode.CACHE_PATH_FORBIDDEN.value:
                 raise LtxWorkerError(
@@ -656,6 +674,22 @@ class LtxWorkerClient:
                     "weights_dir": availability.weights_dir,
                     "missing_weights": list(availability.missing_weights),
                 },
+            )
+
+        if lora_strength is not None and (
+            not _finite_number(lora_strength) or not 0.0 <= float(lora_strength) <= 2.0
+        ):
+            raise LtxWorkerError(
+                "lora_strength must be finite and in [0, 2]",
+                code=LtxWorkerErrorCode.INVALID_REQUEST,
+            )
+
+        if gpu_memory_cap_percent is not None and (
+            type(gpu_memory_cap_percent) is not int or not 1 <= gpu_memory_cap_percent <= 90
+        ):
+            raise LtxWorkerError(
+                "gpu_memory_cap_percent must be an integer in [1, 90]",
+                code=LtxWorkerErrorCode.INVALID_REQUEST,
             )
 
         effective_timeout = cfg.timeout_seconds if timeout_seconds is None else timeout_seconds
@@ -680,6 +714,45 @@ class LtxWorkerClient:
                     code=LtxWorkerErrorCode.WEIGHTS_UNAVAILABLE,
                 )
             resolved_adapter = str(adapter.resolve())
+
+        resolved_lora_modules: list[tuple[str, float]] = []
+        for index, module in enumerate(lora_modules or ()):
+            if not isinstance(module, (tuple, list)) or len(module) != 2:
+                raise LtxWorkerError(
+                    f"lora_modules[{index}] must be a (path, strength) pair",
+                    code=LtxWorkerErrorCode.INVALID_REQUEST,
+                )
+            raw_path, raw_strength = module
+            if not isinstance(raw_path, (str, Path)):
+                raise LtxWorkerError(
+                    f"lora_modules[{index}] path must be a string or Path",
+                    code=LtxWorkerErrorCode.INVALID_REQUEST,
+                )
+            module_path = Path(raw_path).expanduser()
+            if not module_path.is_absolute() or not module_path.is_file():
+                raise LtxWorkerUnavailableError(
+                    f"Configured LoRA module file does not exist: {module_path}",
+                    code=LtxWorkerErrorCode.WEIGHTS_UNAVAILABLE,
+                )
+            if not _finite_number(raw_strength) or not 0.0 <= float(raw_strength) <= 2.0:
+                raise LtxWorkerError(
+                    f"lora_modules[{index}] strength must be finite and in [0, 2]",
+                    code=LtxWorkerErrorCode.INVALID_REQUEST,
+                )
+            normalized_path = str(module_path.resolve())
+            if any(os.path.normcase(existing) == os.path.normcase(normalized_path) for existing, _ in resolved_lora_modules):
+                raise LtxWorkerError(
+                    "lora_modules must not contain duplicate adapter paths",
+                    code=LtxWorkerErrorCode.INVALID_REQUEST,
+                )
+            resolved_lora_modules.append((normalized_path, float(raw_strength)))
+        if resolved_adapter is not None and (lora_modules or lora_strength is not None) and all(
+            os.path.normcase(path) != os.path.normcase(resolved_adapter)
+            for path, _ in resolved_lora_modules
+        ):
+            resolved_lora_modules.append(
+                (resolved_adapter, float(strength if lora_strength is None else lora_strength))
+            )
 
         crops_bytes, resolved_crops_shape, resolved_crops_dtype = extract_buffer_info(
             crops, shape=crops_shape, dtype=crops_dtype
@@ -751,54 +824,88 @@ class LtxWorkerClient:
                 extra_env=cfg.extra_env,
             )
 
-            crops_desc = write_tensor_file(
-                work_dir,
-                "crops.bin",
-                crops_bytes,
-                shape=resolved_crops_shape,
-                dtype="uint8",
-                color_order=input_color_order,
-                bounds=cfg.bounds,
-            )
-            lead_desc = None
-            if lead_bytes is not None and resolved_lead_shape is not None:
-                lead_desc = write_tensor_file(
-                    work_dir,
-                    "lead.bin",
-                    lead_bytes,
-                    shape=resolved_lead_shape,
-                    dtype="uint8",
-                    color_order=effective_lead_order,
-                    bounds=cfg.bounds,
-                )
-
             crops_shared_dict: dict[str, object] | None = None
             lead_shared_dict: dict[str, object] | None = None
-            try:
-                slot_capacity = max(len(crops_bytes), len(lead_bytes) if lead_bytes is not None else 1)
-                shared_ring = SharedFrameRing(slot_count=2, slot_capacity=slot_capacity)
-                crops_shared_dict = shared_ring.publish(
-                    0,
+            # The built-in entry understands shared descriptors. User supplied
+            # legacy scripts keep their established file transport contract.
+            use_shared_memory = Path(cfg.entry_script).resolve(strict=False) == DEFAULT_ENTRY_SCRIPT.resolve()
+            if use_shared_memory:
+                try:
+                    slot_capacity = max(len(crops_bytes), len(lead_bytes) if lead_bytes is not None else 1)
+                    shared_ring = SharedFrameRing(slot_count=2, slot_capacity=slot_capacity)
+                    crops_shared_dict = shared_ring.publish(
+                        0,
+                        crops_bytes,
+                        shape=resolved_crops_shape,
+                        dtype="uint8",
+                    ).to_dict()
+                    if lead_bytes is not None and resolved_lead_shape is not None:
+                        lead_shared_dict = shared_ring.publish(
+                            1,
+                            lead_bytes,
+                            shape=resolved_lead_shape,
+                            dtype="uint8",
+                        ).to_dict()
+                except Exception as allocation_error:
+                    if shared_ring is not None:
+                        try:
+                            shared_ring.cleanup()
+                        except Exception as cleanup_error:
+                            raise LtxWorkerError(
+                                "Shared-memory allocation failed and its segment could not be cleaned up.",
+                                code=LtxWorkerErrorCode.CLEANUP_FAILED,
+                                details={"allocation_error": str(allocation_error), "cleanup_error": str(cleanup_error)},
+                            ) from cleanup_error
+                        shared_ring = None
+                    crops_shared_dict = None
+                    lead_shared_dict = None
+
+            # Allocate input artifacts only when SHM is unavailable. A descriptor
+            # still carries the layout and digest for the worker's SHM validation.
+            if crops_shared_dict is None:
+                crops_desc = write_tensor_file(
+                    work_dir,
+                    "crops.bin",
                     crops_bytes,
                     shape=resolved_crops_shape,
                     dtype="uint8",
-                ).to_dict()
-                if lead_bytes is not None and resolved_lead_shape is not None:
-                    lead_shared_dict = shared_ring.publish(
-                        1,
+                    color_order=input_color_order,
+                    bounds=cfg.bounds,
+                )
+                lead_desc = (
+                    write_tensor_file(
+                        work_dir,
+                        "lead.bin",
                         lead_bytes,
                         shape=resolved_lead_shape,
                         dtype="uint8",
-                    ).to_dict()
-            except Exception:
-                if shared_ring is not None:
-                    try:
-                        shared_ring.cleanup()
-                    except Exception:
-                        pass
-                    shared_ring = None
-                crops_shared_dict = None
-                lead_shared_dict = None
+                        color_order=effective_lead_order,
+                        bounds=cfg.bounds,
+                    )
+                    if lead_bytes is not None and resolved_lead_shape is not None
+                    else None
+                )
+            else:
+                crops_desc = TensorDescriptor(
+                    file="crops.bin",
+                    shape=resolved_crops_shape,
+                    dtype="uint8",
+                    color_order=input_color_order,
+                    byte_length=len(crops_bytes),
+                    sha256=hashlib.sha256(crops_bytes).hexdigest(),
+                )
+                lead_desc = (
+                    TensorDescriptor(
+                        file="lead.bin",
+                        shape=resolved_lead_shape,
+                        dtype="uint8",
+                        color_order=effective_lead_order,
+                        byte_length=len(lead_bytes),
+                        sha256=hashlib.sha256(lead_bytes).hexdigest(),
+                    )
+                    if lead_bytes is not None and resolved_lead_shape is not None
+                    else None
+                )
 
             try:
                 request = LtxWorkerRequest(
@@ -806,6 +913,9 @@ class LtxWorkerClient:
                     weights_root=str(weights_root),
                     weights_version=cfg.weights_version,
                     adapter_path=resolved_adapter,
+                    lora_strength=lora_strength,
+                    lora_modules=resolved_lora_modules,
+                    gpu_memory_cap_percent=gpu_memory_cap_percent,
                     device=cfg.device,
                     compile=cfg.compile,
                     strength=strength,
@@ -1010,12 +1120,19 @@ class LtxWorkerClient:
                 runtime=parsed_result.runtime,
             )
         finally:
+            shm_cleanup_error: Exception | None = None
             if shared_ring is not None:
                 try:
                     shared_ring.cleanup()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    shm_cleanup_error = exc
             cleanup_error = _cleanup_work_dir(work_dir)
+            if shm_cleanup_error is not None:
+                raise LtxWorkerError(
+                    "LTX shared-memory input could not be unlinked and closed.",
+                    code=LtxWorkerErrorCode.CLEANUP_FAILED,
+                    details={"request_id": req_id, "cleanup_error": str(shm_cleanup_error)},
+                ) from shm_cleanup_error
             if cleanup_error is not None:
                 raise LtxWorkerError(
                     "LTX worker request files could not be removed from temporary storage.",

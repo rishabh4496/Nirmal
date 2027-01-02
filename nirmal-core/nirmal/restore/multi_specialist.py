@@ -196,6 +196,9 @@ class MultiSpecialistConfig:
     ltx_crop_margin_px: int = 64
     ltx_feather_px: int = 24
     ltx_strength: float = 1.05
+    lora_strength: float | None = None
+    lora_modules: tuple[tuple[str | Path, float], ...] = ()
+    gpu_memory_cap_percent: int | None = None
     ltx_max_crop_dim: int = 832
     enable_face_identity_lock: bool = False
     performance_mode: Literal["turbo_trt", "balanced", "cinema"] = "cinema"
@@ -276,6 +279,38 @@ class MultiSpecialistConfig:
             raise TypeError("ltx_strength must be a finite number in [0.50, 1.40]")
         if not math.isfinite(float(self.ltx_strength)) or not 0.50 <= float(self.ltx_strength) <= 1.40:
             raise ValueError("ltx_strength must be finite and in [0.50, 1.40]")
+        if self.lora_strength is not None and (
+            isinstance(self.lora_strength, bool)
+            or not isinstance(self.lora_strength, (int, float))
+            or not math.isfinite(float(self.lora_strength))
+            or not 0.0 <= float(self.lora_strength) <= 2.0
+        ):
+            raise ValueError("lora_strength must be finite and in [0, 2]")
+        if not isinstance(self.lora_modules, (list, tuple)) or len(self.lora_modules) > 32:
+            raise ValueError("lora_modules must contain at most 32 (path, strength) pairs")
+        seen_lora_paths: set[str] = set()
+        normalized_lora: list[tuple[str | Path, float]] = []
+        for index, item in enumerate(self.lora_modules):
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError(f"lora_modules[{index}] must be a (path, strength) pair")
+            path, strength = item
+            if not isinstance(path, (str, Path)) or not str(path):
+                raise ValueError(f"lora_modules[{index}] path must be a non-empty path")
+            module_path = Path(path).expanduser()
+            if not module_path.is_absolute():
+                raise ValueError(f"lora_modules[{index}] path must be absolute")
+            if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not math.isfinite(float(strength)) or not 0.0 <= float(strength) <= 2.0:
+                raise ValueError(f"lora_modules[{index}] strength must be finite and in [0, 2]")
+            key = os.path.normcase(os.path.normpath(str(module_path)))
+            if key in seen_lora_paths:
+                raise ValueError("lora_modules must not contain duplicate paths")
+            seen_lora_paths.add(key)
+            normalized_lora.append((path, float(strength)))
+        object.__setattr__(self, "lora_modules", tuple(normalized_lora))
+        if self.gpu_memory_cap_percent is not None and (
+            type(self.gpu_memory_cap_percent) is not int or not 1 <= self.gpu_memory_cap_percent <= 90
+        ):
+            raise ValueError("gpu_memory_cap_percent must be an integer in [1, 90]")
         if type(self.ltx_max_crop_dim) is not int or self.ltx_max_crop_dim < 256 or self.ltx_max_crop_dim % 32 != 0:
             raise ValueError("ltx_max_crop_dim must be a multiple of 32 >= 256")
 
@@ -1419,7 +1454,7 @@ class MultiSpecialistOrchestrator:
                         )[cy0:cy1, cx0:cx1]
                         for fi in win_indices
                     ]), dtype=np.float32)
-                    call_strength = self.config.ltx_strength
+                    call_strength = self.config.ltx_strength if self.config.lora_strength is None else float(self.config.lora_strength)
 
                     lead_stack = None
                     if win_idx > 0 and overlap_indices:
@@ -1436,6 +1471,9 @@ class MultiSpecialistOrchestrator:
                         roi_masks=roi_masks,
                         strength=call_strength,
                         adapter_path=self.config.adapter_path,
+                        lora_strength=self.config.lora_strength,
+                        lora_modules=self.config.lora_modules,
+                        gpu_memory_cap_percent=self.config.gpu_memory_cap_percent,
                     )
 
                     raw_restored_full: dict[int, Any] = {}
@@ -2131,6 +2169,32 @@ def _restore_batch(
     kind: PositiveSpanKind,
     cancel_check: Callable[[], bool] | None,
 ) -> list[Any]:
+    tensor_method = getattr(restorer, "restore_tensor_batch", None)
+    if callable(tensor_method):
+        torch = importlib.import_module("torch")
+        if isinstance(frames, torch.Tensor):
+            if frames.ndim != 4:
+                raise ValueError("tensor specialist input must be BCHW")
+            tensor_batch = frames
+            tensor_count = int(frames.shape[0])
+        elif isinstance(frames, (list, tuple)) and frames and all(
+            isinstance(frame, torch.Tensor) and frame.ndim == 3 for frame in frames
+        ):
+            tensor_batch = torch.stack(list(frames), dim=0)
+            tensor_count = len(frames)
+        else:
+            tensor_batch = None
+            tensor_count = 0
+        if tensor_batch is not None:
+            result = _invoke_supported(
+                tensor_method,
+                (tensor_batch,),
+                {"regions": regions, "kind": kind, "cancel_check": cancel_check},
+            )
+            if not isinstance(result, torch.Tensor) or result.ndim != 4 or int(result.shape[0]) != tensor_count:
+                raise ValueError("tensor specialist output must preserve BCHW batch layout")
+            return list(result.unbind(0))
+
     method = (
         getattr(restorer, "restore_batch", None)
         or getattr(restorer, "process_batch", None)
@@ -2490,6 +2554,9 @@ def _restore_ltx_window_with_oom_tiles(
     roi_masks: Any,
     strength: float,
     adapter_path: str | Path | None,
+    lora_strength: float | None = None,
+    lora_modules: Sequence[tuple[str | Path, float]] = (),
+    gpu_memory_cap_percent: int | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """Retry CUDA OOM windows as native-resolution overlapping spatial tiles."""
     np = _require_numpy()
@@ -2508,6 +2575,9 @@ def _restore_ltx_window_with_oom_tiles(
                 "lead_color_order": "RGB" if lead is not None else None,
                 "output_color_order": "RGB",
                 "strength": strength,
+                "lora_strength": lora_strength,
+                "lora_modules": list(lora_modules),
+                "gpu_memory_cap_percent": gpu_memory_cap_percent,
                 "roi_masks": masks,
                 "adapter_path": adapter_path,
             },
