@@ -615,12 +615,17 @@ function countsFromItems(items: BatchItemView[], countsObj?: Record<string, numb
     const rejected = asSafeNonNegativeInt(countsObj.rejected);
     const queued = asSafeNonNegativeInt(countsObj.queued) ?? 0;
     const active = asSafeNonNegativeInt(countsObj.active) ?? 0;
+    const paused = asSafeNonNegativeInt(countsObj.paused) ?? 0;
+    const stopping = asSafeNonNegativeInt(countsObj.stopping) ?? 0;
+    const stopped = asSafeNonNegativeInt(countsObj.stopped) ?? 0;
+    const cancelling = asSafeNonNegativeInt(countsObj.cancelling) ?? 0;
     const completed = asSafeNonNegativeInt(countsObj.completed) ?? 0;
     const failed = asSafeNonNegativeInt(countsObj.failed) ?? 0;
     const cancelled = asSafeNonNegativeInt(countsObj.cancelled) ?? 0;
+    const skipped = asSafeNonNegativeInt(countsObj.skipped) ?? 0;
     if (rejected !== null) {
       return {
-        accepted: queued + active + completed + failed + cancelled,
+        accepted: queued + active + paused + stopping + stopped + cancelling + completed + failed + cancelled + skipped,
         rejected,
       };
     }

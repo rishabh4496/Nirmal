@@ -30,7 +30,7 @@ export const ITEM_STATE_DISPLAY: Record<BatchItemState, { label: string; icon: s
   paused: { label: 'Paused', icon: '⏸️' },
   stopping: { label: 'Stopping', icon: '⏹️' },
   stopped: { label: 'Stopped', icon: '🛑' },
-  cancelling: { label: 'Stopping', icon: '⏹️' },
+  cancelling: { label: 'Cancelling', icon: '⏹️' },
   completed: { label: 'Completed', icon: '✅' },
   failed: { label: 'Failed', icon: '❌' },
   cancelled: { label: 'Cancelled', icon: '🚫' },

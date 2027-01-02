@@ -78,7 +78,8 @@ export function deriveDefaultOutputPath(inputPath: string): string {
   const base = extractBaseName(trimmed)
   const dot = base.lastIndexOf('.')
   const stem = dot > 0 ? base.slice(0, dot) : base
-  const outName = `${stem}-restored.mkv`
+  const ext = isLikelyImagePath(trimmed) && dot > 0 ? base.slice(dot) : '.mkv'
+  const outName = `${stem}-restored${ext}`
   return dir ? `${dir}${sep}${outName}` : outName
 }
 
@@ -411,9 +412,13 @@ export function MediaDropzone({
     setDragging(true)
   }, [])
 
-  const handleDragLeave = useCallback((event: DragEvent<HTMLDivElement>) => {
+  const handleDragLeave = useCallback((event: DragEvent<HTMLElement>) => {
     event.preventDefault()
     event.stopPropagation()
+    const related = event.relatedTarget
+    if (related instanceof Node && event.currentTarget.contains(related)) {
+      return
+    }
     setDragging(false)
   }, [])
 
@@ -443,7 +448,7 @@ export function MediaDropzone({
       event.preventDefault()
       const trimmed = manualPath.trim()
       if (!trimmed) return
-      const looksLikeFile = trimmed.includes('.') && !trimmed.endsWith('\\') && !trimmed.endsWith('/')
+      const looksLikeFile = !trimmed.endsWith('\\') && !trimmed.endsWith('/') && isLikelyMediaPath(trimmed)
       onAddPaths([trimmed], looksLikeFile ? 'file' : 'directory')
       setManualPath('')
       setDropNotice(`Added ${extractBaseName(trimmed) || trimmed}.`)

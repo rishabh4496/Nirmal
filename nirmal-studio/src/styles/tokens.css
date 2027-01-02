@@ -72,6 +72,7 @@
   --op-ink-muted: #9aa6b8;
   --op-ink-faint: #6b7688;
   --op-on-accent: #05070a;
+  --op-compare-stroke: #f8fafc;
   --op-success: #34d399;
   --op-warning: #fbbf24;
   --op-danger: #f87171;
@@ -103,6 +104,8 @@ html[data-nirmal-theme='paper'] {
   --op-ink: #0b1220;
   --op-ink-muted: #3d4a5c;
   --op-ink-faint: #5b6779;
+  --op-on-accent: #05070a;
+  --op-compare-stroke: #0b1220;
   --op-success: #047857;
   --op-warning: #92500a;
   --op-danger: #b42318;

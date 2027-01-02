@@ -111,7 +111,7 @@ export function ExecutionPlanPanel({ mode, upscale, subtitle, output, sourceCoun
       <div className="nirmal-execution-plan-body">
         <div className="nirmal-execution-summary-grid">
           <div><span>Inputs</span><strong>{sourceCount} selected</strong><small>{recursive ? 'Folder expansion requested' : 'Folders are not expanded recursively'}</small></div>
-          <div><span>Workflow</span><strong>{mode.replaceAll('_', ' ')}</strong><small>Profile: {upscale.model_id === 'auto' ? 'automatic selection requested' : upscale.model_id}</small></div>
+          <div><span>Workflow</span><strong>{mode.replaceAll('_', ' ')}</strong><small>{modeNeedsUpscale(mode) ? `Profile: ${upscale.model_id === 'auto' ? 'automatic selection requested' : upscale.model_id}` : modeNeedsRestoration(mode) ? 'Restoration profile' : 'No upscale model requested'}</small></div>
           <div><span>Upscale</span><strong>{modeNeedsUpscale(mode) ? formatScale(upscale) : 'Not requested'}</strong><small>{modeNeedsUpscale(mode) ? `${upscale.quality_preset} · ${upscale.family} engine family` : 'No upscale stage in this mode'}</small></div>
           <div><span>Output</span><strong>{output.container.toUpperCase()} · {output.codec.toUpperCase()}</strong><small>{output.quality.replaceAll('_', ' ')}</small></div>
         </div>
@@ -140,6 +140,9 @@ export function ExecutionPlanPanel({ mode, upscale, subtitle, output, sourceCoun
               ? 'One continuous output part requested.'
               : `Target part duration: ${upscale.segmentation.target_part_duration_seconds}s; boundary may snap to a hard cut within ${upscale.segmentation.hard_cut_snap_tolerance_seconds}s.`}
           </span>
+          {output.splice_mode && (
+            <small>Splice mode: {output.splice_mode.replaceAll('_', ' ')}</small>
+          )}
           <small>Actual part count and cut positions require source probing and are not known for this draft.</small>
         </div>
 

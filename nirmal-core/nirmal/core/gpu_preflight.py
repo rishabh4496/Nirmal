@@ -81,6 +81,7 @@ class _Probe:
     compute_capability: tuple[int, int] | None = None
     wddm_mode: str | None = None
     tensorrt_available: bool = False
+    trt_rtx_available: bool | None = None
     ort_cuda_available: bool = False
     torch_compile_available: bool = False
     torch_sdpa_available: bool = False
@@ -177,9 +178,10 @@ def _probe() -> _Probe:
     except Exception:
         pass
 
-    tensorrt_available = any(
+    trt_rtx_available = _available_module("tensorrt_rtx")
+    tensorrt_available = trt_rtx_available or any(
         _available_module(name)
-        for name in ("tensorrt_rtx", "tensorrt", "torch_tensorrt")
+        for name in ("tensorrt", "torch_tensorrt")
     )
     if not tensorrt_available:
         try:
@@ -199,6 +201,7 @@ def _probe() -> _Probe:
         compute_capability=compute_capability,
         wddm_mode=wddm_mode,
         tensorrt_available=tensorrt_available,
+        trt_rtx_available=trt_rtx_available,
         ort_cuda_available=ort_cuda,
         torch_compile_available=torch_compile_available,
         torch_sdpa_available=torch_sdpa_available,
@@ -230,6 +233,9 @@ def probe_gpu_preflight(*, allow_diagnostic_cpu_fallback: bool | None = None) ->
     allowed = diagnostic_cpu_fallback_allowed(allow_diagnostic_cpu_fallback)
     gpu_present = probe.nvidia_gpu_detected or probe.cuda_available
     trt_ready = probe.cuda_available and probe.tensorrt_available
+    trt_rtx_ready = probe.cuda_available and (
+        probe.tensorrt_available if probe.trt_rtx_available is None else probe.trt_rtx_available
+    )
     ort_ready = probe.cuda_available and probe.ort_cuda_available and probe.torch_sdpa_available
     compile_ready = probe.cuda_available and probe.torch_compile_available
 
@@ -268,7 +274,7 @@ def probe_gpu_preflight(*, allow_diagnostic_cpu_fallback: bool | None = None) ->
         vram_free_mb=probe.vram_free_mb,
         vram_tier=vram_tier_for(probe.vram_total_mb, probe.device_name),
         wddm_mode=probe.wddm_mode,
-        trt_rtx_available=trt_ready,
+        trt_rtx_available=trt_rtx_ready,
         ort_cuda_available=ort_ready,
         pynv_codec_available=probe.pynv_codec_available,
         degraded_reason=degraded_reason,

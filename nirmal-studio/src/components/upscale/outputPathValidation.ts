@@ -24,6 +24,17 @@ const ALLOWED_MEDIA_EXTENSIONS = new Set([
   '.ts',
   '.m2ts',
   '.wmv',
+  '.mpg',
+  '.mpeg',
+  '.vob',
+  '.flv',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.bmp',
+  '.tif',
+  '.tiff',
 ]);
 
 export type OutputPathValidationResult =
@@ -199,7 +210,7 @@ export function validateLocalOutputFilePath(
     if (issue) return { valid: false, reason: `Output path ${issue}` };
   }
   if (!hasAllowedMediaExtension(path)) {
-    return { valid: false, reason: 'Output path does not have a supported video file extension.' };
+    return { valid: false, reason: 'Output path does not have a supported media file extension.' };
   }
   if (options.sourceInputPath && comparablePathKey(path) === comparablePathKey(options.sourceInputPath)) {
     return { valid: false, reason: 'Output path matches the source input path and cannot be opened as an output.' };

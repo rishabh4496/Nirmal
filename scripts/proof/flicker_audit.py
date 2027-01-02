@@ -616,8 +616,11 @@ def run(args: argparse.Namespace) -> int:
                 f"original is {ref['width']}x{ref['height']}"
             )
     fps = ref["fps"]
-    if abs(infos["mos"]["fps"] - fps) > 1e-6 or abs(infos["rest"]["fps"] - fps) > 1e-6:
-        raise AuditError("frame rates differ between original, mosaic and restored")
+    if any(
+        name in infos and abs(infos[name]["fps"] - fps) > 1e-6
+        for name in ("mos", "rest", "before")
+    ):
+        raise AuditError("frame rates differ between inputs (original, mosaic, restored, before)")
     height = ref["height"]
     split_row = int(math.ceil(height * SPLIT_FRACTION))  # rows y < H*0.48 are the upper region
     timestamps = _parse_timestamps(args.timestamps)

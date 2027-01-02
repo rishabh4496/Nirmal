@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
+  CURRENT_APP_VERSION,
   applyStagedUpdate,
   downloadAndStageUpdate,
   shouldShowUpdateNotification,
@@ -91,7 +92,7 @@ export function UpdateNotificationBanner({
   const [hiddenVersion, setHiddenVersion] = useState<string | null>(null)
 
   const targetVersion = checkResult?.target_version ?? null
-  const currentVersion = checkResult?.current_version ?? '1.4.0'
+  const currentVersion = checkResult?.current_version ?? CURRENT_APP_VERSION
 
   useEffect(() => {
     if (targetVersion && hiddenVersion && hiddenVersion !== targetVersion) {
@@ -270,7 +271,7 @@ export function UpdateNotificationBanner({
           >
             <div
               className={`nrm-update-progress-fill${progressPercent === null ? ' nrm-update-progress-fill-indeterminate' : ''}`}
-              style={progressPercent !== null ? { width: `${progressPercent}%` } : undefined}
+              style={progressPercent !== null ? { transform: `scaleX(${progressPercent / 100})` } : undefined}
             />
           </div>
         </div>

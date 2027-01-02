@@ -44,7 +44,7 @@
   }
 
   .op-brush-ring[data-erase='true'] {
-    border-color: #f8fafc;
+    border-color: var(--op-compare-stroke);
     border-style: dashed;
     background: transparent;
   }

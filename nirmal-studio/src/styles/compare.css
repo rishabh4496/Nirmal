@@ -19,7 +19,7 @@
     z-index: 2;
     width: 30px;
     height: 30px;
-    border: 2px solid #f8fafc;
+    border: 2px solid var(--op-compare-stroke);
     border-radius: 50%;
     background: var(--op-glass-3);
     box-shadow:
@@ -29,7 +29,7 @@
     content: '↔';
     display: grid;
     place-items: center;
-    color: #f8fafc;
+    color: var(--op-compare-stroke);
     font-size: 12px;
     font-weight: 700;
     transform: translate3d(-50%, -50%, 0);
@@ -80,7 +80,7 @@
     bottom: 0;
     left: -1px;
     width: 2px;
-    background: #f8fafc;
+    background: var(--op-compare-stroke);
     box-shadow:
       0 0 0 1px rgba(0, 0, 0, 0.45),
       0 0 12px var(--op-accent-glow);
@@ -96,7 +96,7 @@
     height: 32px;
     place-items: center;
     padding: 0;
-    border: 2px solid #f8fafc;
+    border: 2px solid var(--op-compare-stroke);
     border-radius: 50%;
     background: var(--op-hud-bg);
     box-shadow:
@@ -161,7 +161,7 @@
     width: var(--op-loupe-size, 180px);
     height: var(--op-loupe-size, 180px);
     overflow: hidden;
-    border: 2px solid #f8fafc;
+    border: 2px solid var(--op-compare-stroke);
     border-radius: 50%;
     background: var(--op-bg-matte);
     box-shadow:

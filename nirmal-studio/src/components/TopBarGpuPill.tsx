@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { CoreConnection } from '../lib/coreClient'
 import { unloadPreviewModels } from '../lib/previewClient'
 import type { GpuAccelerationRung, GpuPreflightStatus } from '../lib/telemetry_types'
@@ -150,8 +150,8 @@ export function getTopBarGpuLabel(input: {
   if (label !== 'Core offline' && live && live.usedBytes !== null && live.totalBytes !== null) {
     const prefix = workersReady === false ? 'Setup needed · ' : ''
     label = `${prefix}${formatGpuName(live.name)} · ${vram(live.usedBytes)} / ${vram(live.totalBytes)} GB`
-  } else if (label === 'Core ready' && workersReady === true && gpu && gpu.usedBytes !== null && gpu.freeBytes !== null) {
-    label = `${formatGpuName(gpu.name)} · ${vram(gpu.usedBytes)} / ${vram(gpu.freeBytes)} GB`
+  } else if (label === 'Core ready' && workersReady === true && gpu && gpu.usedBytes !== null && gpu.totalBytes !== null) {
+    label = `${formatGpuName(gpu.name)} · ${vram(gpu.usedBytes)} / ${vram(gpu.totalBytes)} GB`
   }
 
   const rung = getGpuRungBadge(preflight)
@@ -183,7 +183,12 @@ export function TopBarGpuPill({
   const [polled, setPolled] = useState<{ health: Record<string, unknown> | null; capabilities: Record<string, unknown> | null } | null>(null)
   const [feedback, setFeedback] = useState('')
   const [unloading, setUnloading] = useState(false)
+  const panelId = useId()
   const wrapperRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
+  const wasOpenRef = useRef(false)
+  const restoreFocusRef = useRef(false)
   const healthSnapshot = connection.connected ? (selfPoll && polled ? polled.health : health ?? null) : null
   const capabilitiesSnapshot = connection.connected ? (selfPoll && polled ? polled.capabilities : capabilities ?? null) : null
   const ladder = preflight ?? ((healthSnapshot?.gpu_preflight ?? capabilitiesSnapshot?.gpu_preflight ?? null) as GpuPreflightStatus | null)
@@ -212,11 +217,29 @@ export function TopBarGpuPill({
   }, [connection.connected, connection.port, connection.sessionToken, fetchImpl, selfPoll])
 
   useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      closeButtonRef.current?.focus()
+    } else if (!open && wasOpenRef.current && restoreFocusRef.current) {
+      triggerRef.current?.focus()
+      restoreFocusRef.current = false
+    }
+    wasOpenRef.current = open
+  }, [open])
+
+  useEffect(() => {
     if (!open) return
     const onPointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && !wrapperRef.current?.contains(event.target)) setOpen(false)
+      if (event.target instanceof Node && !wrapperRef.current?.contains(event.target)) {
+        restoreFocusRef.current = false
+        setOpen(false)
+      }
     }
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpen(false) }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        restoreFocusRef.current = true
+        setOpen(false)
+      }
+    }
     document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
     return () => {
@@ -252,17 +275,17 @@ export function TopBarGpuPill({
   return (
     <div className="nrm-gpu-widget" ref={wrapperRef}>
       <style>{GPU_PILL_STYLES}</style>
-      <button type="button" className="nrm-gpu-trigger" aria-expanded={open} aria-haspopup="dialog" aria-label={`GPU and core status: ${label}`} title={rung?.detail ?? undefined} onClick={() => setOpen((value) => !value)}>
+      <button ref={triggerRef} type="button" className="nrm-gpu-trigger" aria-expanded={open} aria-controls={panelId} aria-haspopup="dialog" aria-label={`GPU and core status: ${label}`} title={rung?.detail ?? undefined} onClick={() => { restoreFocusRef.current = false; setOpen((value) => !value) }}>
         <span className={`nrm-gpu-dot ${dotTone}`} aria-hidden="true" />
         <IconGpu size={14} />
         <span className="nrm-gpu-label">{visibleLabel}</span>
         {rung ? <span className={`nrm-gpu-rung${rung.tone === 'warning' ? ' nrm-gpu-rung-warning' : ''}`} data-rung={ladder?.active_rung}>{rung.label}</span> : null}
       </button>
       {open ? (
-        <section className="nrm-gpu-panel" role="dialog" aria-label="GPU and core status">
+        <section id={panelId} className="nrm-gpu-panel" role="dialog" aria-label="GPU and core status">
           <div className="nrm-gpu-panel-head">
             <h2>Core and GPU status</h2>
-            <button type="button" className="nrm-gpu-close" aria-label="Close GPU status" onClick={() => setOpen(false)}><IconX size={16} /></button>
+            <button ref={closeButtonRef} type="button" className="nrm-gpu-close" aria-label="Close GPU status" onClick={() => { restoreFocusRef.current = true; setOpen(false) }}><IconX size={16} /></button>
           </div>
           <div className="nrm-gpu-readiness">
             <span>Core HTTP service</span><span>{readinessText(healthSnapshot?.http_ready, 'Ready', 'Not ready')}</span>

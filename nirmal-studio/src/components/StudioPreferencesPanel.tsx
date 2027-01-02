@@ -462,6 +462,8 @@ export function StudioPreferencesPanel({
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const closeButtonRef = useRef<HTMLButtonElement | null>(null)
   const wasOpenRef = useRef(defaultOpen)
+  const preferencesRef = useRef(preferences)
+  preferencesRef.current = preferences
 
   const baseId = useId()
   const panelId = `${baseId}-panel`
@@ -701,7 +703,7 @@ export function StudioPreferencesPanel({
       window.removeEventListener('nirmal:set-theme', onExternalThemeToggle)
       window.removeEventListener('nirmal:open-style-settings', onOpenStyleSettings)
     }
-  }, [])
+  }, [variant])
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
@@ -717,8 +719,20 @@ export function StudioPreferencesPanel({
       updater: (current: StudioPreferences) => StudioPreferences,
       message?: string | ((next: StudioPreferences) => string),
     ) => {
-      const next = sanitizeStudioPreferences(updater(preferences))
-      setPreferences(next)
+      const next = sanitizeStudioPreferences(updater(preferencesRef.current))
+      preferencesRef.current = next
+      setPreferences((current) => {
+        if (
+          current.theme === next.theme
+          && current.fontScale === next.fontScale
+          && current.density === next.density
+          && current.liteMode === next.liteMode
+          && current.animation === next.animation
+        ) {
+          return current
+        }
+        return next
+      })
       const saved = saveStudioPreferences(next)
       if (!saved) {
         setStatusNote('Applied for this session. Local storage is unavailable; preference was not persisted.')
@@ -726,7 +740,7 @@ export function StudioPreferencesPanel({
         setStatusNote(typeof message === 'function' ? message(next) : (message ?? 'Saved locally.'))
       }
     },
-    [preferences],
+    [],
   )
 
   const closePanel = useCallback(() => {
