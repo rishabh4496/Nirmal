@@ -110,7 +110,8 @@ html[data-nirmal-theme='paper'] {
   --op-warning: #92500a;
   --op-danger: #b42318;
 
-  --op-accent-ink-mix: 52%;
+  /* 46% keeps accent text above 4.5:1 contrast on the light surfaces (WCAG AA). */
+  --op-accent-ink-mix: 46%;
 }
 
 /* ---- Workflow mode spectral accents ---------------------------------------------------- */

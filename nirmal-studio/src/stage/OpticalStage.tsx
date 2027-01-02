@@ -19,12 +19,12 @@ import type { CoreConnection } from '../lib/coreClient.ts'
 import { CompareOverlay } from '../compare/CompareOverlay'
 import { activateMedia, isSupportedImagePath } from '../layout/MediaBinSidebar'
 import { pickUpscaleFiles } from '../lib/upscalePicker.ts'
-import { uploadBrowserMediaToCore } from '../lib/previewClient.ts'
 import { CropFrame } from '../paint/CropFrame'
 import { PaintBar } from '../paint/PaintBar'
 import { PaintSurface } from '../paint/PaintSurface'
 import { getWorkflowModeAccent } from '../scene/themes.ts'
-import { stageActions, stageStore, timelineActions, timelineStore, trackBlobUrl, pruneBlobUrls, useStageStore } from '../stores/index.ts'
+import { stageActions, stageStore, timelineActions, timelineStore, pruneBlobUrls, useStageStore } from '../stores/index.ts'
+import { stageBrowserFiles } from './browserStaging.ts'
 import { ensureStageStyles } from './baseStyles'
 import { loadInteractiveStageDemo } from './demoShowcase.ts'
 import { stageNoticeStore } from './diagnostics.ts'
@@ -74,56 +74,11 @@ function usePreviewVisible(mediaId: string | null): boolean {
   })
 }
 
-/** Whether the core is reachable, so a browser-picked file can be copied to it. */
-function canStageOnCore(connection: CoreConnection): boolean {
-  return connection.connected && connection.port !== null && Boolean(connection.sessionToken)
-}
-
-/**
- * Adds browser-picked files to the bin. They play at once from their blob: URL. When the core is
- * connected, each file is also copied there, so it can be probed and rendered on the GPU. A failed
- * copy leaves playback untouched.
- */
+/** Stages browser picks or drops, then makes the first new file the active clip. */
 function addBrowserFilesToStage(fileList: FileList | null, connection: CoreConnection): void {
   if (!fileList || fileList.length === 0) return
-  const added: MediaBinItem[] = []
-  const copies: Array<{ id: string; file: File }> = []
-  for (const file of Array.from(fileList)) {
-    const isImg = file.type.startsWith('image/') || isSupportedImagePath(file.name)
-    const isVid = file.type.startsWith('video/')
-    if (!isImg && !isVid) continue
-    const blobUrl = URL.createObjectURL(file)
-    trackBlobUrl(blobUrl)
-    const id = crypto.randomUUID()
-    added.push({
-      id,
-      path: blobUrl,
-      name: file.name,
-      mediaKind: isImg ? 'image' : 'video',
-      width: 0,
-      height: 0,
-      // Unknown until the element reports them; onLoadedMetadata fills in the real values.
-      fps: null,
-      frameCount: isImg ? 1 : 0,
-      durationSeconds: null,
-      codec: file.type.split('/')[1]?.toUpperCase() ?? null,
-      // The blob URL is also the playable fallback while the core path is pending.
-      thumbnailUrl: blobUrl,
-      sizeBytes: file.size,
-    })
-    copies.push({ id, file })
-  }
-  if (added.length === 0) return
-  const current = stageStore.getState().mediaBin
-  stageStore.setState({ mediaBin: [...added, ...current] })
-  activateMedia(added[0]!)
-  if (!canStageOnCore(connection)) return
-  for (const { id, file } of copies) {
-    void uploadBrowserMediaToCore(connection, file).then((result) => {
-      // Only a real staged path changes the item. On failure the blob keeps playing.
-      if (result.ok) stageActions.patchMedia(id, { path: result.value.path })
-    })
-  }
+  const added = stageBrowserFiles(Array.from(fileList), connection)
+  if (added[0]) activateMedia(added[0])
 }
 
 export function OpticalStage({ connection, workflowMode, className }: OpticalStageProps) {
@@ -275,7 +230,7 @@ export function OpticalStage({ connection, workflowMode, className }: OpticalSta
         ref={fileInputRef}
         type="file"
         className="visually-hidden"
-        accept="video/*,image/*,.mkv,.mov,.avi,.webm,.bmp,.tif,.tiff"
+        accept="video/*,image/*,.mp4,.mkv,.mov,.avi,.webm,.ts,.m4v,.mpg,.mpeg,.vob,.flv,.bmp,.tif,.tiff"
         multiple
         tabIndex={-1}
         onChange={onBrowserFilePick}

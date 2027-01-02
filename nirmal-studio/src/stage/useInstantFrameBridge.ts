@@ -107,6 +107,10 @@ export function buildInstantFrameRequest(mode: WorkflowMode, tiers: InstantFrame
     ...(faceActive ? { face_identity: faceIdentity } : {}),
     lora_modules: queue.loraModules.filter((m) => m.enabled && m.path),
     non_commercial_accepted: licenseAccepted(),
+    // Same detector, general-restoration and performance choices as the batch request, so the preview matches a run.
+    sensitivity: queue.sensitivity,
+    restore_general_enabled: restoration.restore_general_enabled ?? null,
+    performance_mode: queue.performanceMode,
     ...(mode === 'upscale' || chained ? { upscale_model_id: upscale.model_id, scale_factor: factor } : {}),
   }
 }

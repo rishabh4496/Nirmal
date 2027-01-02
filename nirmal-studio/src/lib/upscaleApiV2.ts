@@ -3902,6 +3902,17 @@ export interface StillImageRestoreRequestV2 {
   face_identity_lock_enabled: boolean
   allow_non_commercial_identity_models: boolean
   output_format: 'lossless' | 'match_input'
+  // Optional fields mirror Core's StillImageRestoreRequest. Core rejects unknown keys, so send only what is set.
+  restoration_model_id?: string | null
+  blur_rescue_enabled?: boolean
+  blur_backend?: 'auto' | 'restormer_defocus' | 'restormer_motion' | 'off'
+  upscale_enabled?: boolean
+  upscale_model_id?: string | null
+  scale_factor?: number
+  roi_box?: [number, number, number, number] | null
+  lora_modules?: Array<Record<string, unknown>>
+  reference_face_path?: string | null
+  face_fidelity?: number
 }
 
 export async function restoreStillImageV2(
@@ -3915,6 +3926,9 @@ export async function restoreStillImageV2(
     if (!isValidLocalAbsolutePath(value)) {
       return localValidationFailure([validationError(field, `${field} must be an absolute local path.`)])
     }
+  }
+  if (body.roi_box != null && !isNormalizedRoiBox(body.roi_box)) {
+    return localValidationFailure([validationError('roi_box', 'roi_box must be [x, y, width, height] with finite values in 0..1 that stay inside the frame.')])
   }
   try {
     const response = await (config.fetchImpl ?? fetch)(`${baseUrl}/api/v2/restore/image`, {

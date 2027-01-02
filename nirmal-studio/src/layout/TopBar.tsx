@@ -47,13 +47,14 @@ export function TopBar({ gpu, update }: TopBarProps) {
   const pendingJobs = useQueueStore((state) => countQueueWork(state.batches).pending)
   const liteMode = useScenePrefs((state) => state.liteMode)
   const isProcessing = gpu.isProcessing === true
+  // Inference only pauses the emblem loop (`paused`); its WebGL context survives the job. Only Lite tears it down.
   const emblemPaused = shouldPauseOpticalScene({ isInferring: isProcessing, paused: liteMode, theme })
 
   return (
     <header className="op-topbar">
       <div className="op-topbar-group op-topbar-brand">
         <Suspense fallback={<span className="emblem-fallback" aria-hidden="true" />}>
-          <StudioEmblem paused={emblemPaused} suspendWebgl={isProcessing || liteMode} />
+          <StudioEmblem paused={emblemPaused} suspendWebgl={liteMode} />
         </Suspense>
         <div className="op-brand-lockup">
           <strong className="op-topbar-title">Nirmal Studio</strong>

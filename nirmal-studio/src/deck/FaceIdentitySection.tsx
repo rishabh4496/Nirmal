@@ -76,6 +76,9 @@ export function FaceIdentitySection() {
             : 'No reference selected'}
       </p>
       {pickerMessage && <Note tone="warning">{pickerMessage}</Note>}
+      {face.face_identity_lock_enabled && !face.reference_face_path && face.reference_frame_index == null && (
+        <Note tone="warning">Identity lock needs a reference: choose an image above, or lock the playhead frame.</Note>
+      )}
       <SliderField
         label="Fidelity"
         min={0}

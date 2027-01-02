@@ -32,7 +32,7 @@ export const MEDIA_FILE_EXTENSIONS = new Set([
 ])
 
 export const MEDIA_ACCEPT =
-  'video/*,.mkv,.mp4,.mov,.avi,.ts,.m2ts,.mts,.webm,.wmv,.flv,.m4v,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp'
+  'video/*,.mkv,.mp4,.mov,.avi,.ts,.m2ts,.mts,.webm,.wmv,.flv,.m4v,.mpg,.mpeg,.vob,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp'
 
 export function extractBaseName(path: string): string {
   const trimmed = path.trim().replace(/[\\/]+$/, '')
@@ -301,6 +301,8 @@ export interface MediaDropzoneProps {
   onBrowseFiles: () => void
   onBrowseFolder: () => void
   onAddPaths: (paths: string[], kind: 'file' | 'directory') => void
+  /** Browser picks and drops carry bytes, not disk paths. When wired, these Files are staged instead of named. */
+  onPickBrowserFiles?: (files: File[]) => void
   onRemoveSource?: (id: string) => void
   onClearSources?: () => void
   onSubmitSingle?: () => void
@@ -318,6 +320,7 @@ export function MediaDropzone({
   onBrowseFiles,
   onBrowseFolder,
   onAddPaths,
+  onPickBrowserFiles,
   onRemoveSource,
   onClearSources,
   onSubmitSingle,
@@ -391,6 +394,12 @@ export function MediaDropzone({
     (event: ChangeEvent<HTMLInputElement>) => {
       const files = Array.from(event.currentTarget.files ?? [])
       if (files.length === 0) return
+      if (onPickBrowserFiles) {
+        onPickBrowserFiles(files)
+        setDropNotice(`Selected ${files.length} file(s) from the browser.`)
+        event.currentTarget.value = ''
+        return
+      }
       const resolvedPaths = files.map((file) => {
         const maybePath = (file as File & { path?: string }).path
         return maybePath && maybePath.trim().length > 0 ? maybePath : file.name
@@ -403,7 +412,7 @@ export function MediaDropzone({
       )
       event.currentTarget.value = ''
     },
-    [desktopShell, onAddPaths],
+    [desktopShell, onAddPaths, onPickBrowserFiles],
   )
 
   const handleDragOver = useCallback((event: DragEvent<HTMLDivElement>) => {
@@ -433,6 +442,11 @@ export function MediaDropzone({
       }
       const files = Array.from(event.dataTransfer?.files ?? [])
       if (files.length === 0) return
+      if (onPickBrowserFiles) {
+        onPickBrowserFiles(files)
+        setDropNotice(`Dropped ${files.length} file(s) from the browser.`)
+        return
+      }
       const paths = files.map((file) => {
         const maybePath = (file as File & { path?: string }).path
         return maybePath && maybePath.trim().length > 0 ? maybePath : file.name
@@ -440,7 +454,7 @@ export function MediaDropzone({
       onAddPaths(paths, 'file')
       setDropNotice(`Added ${paths.length} dropped file(s).`)
     },
-    [desktopShell, onAddPaths],
+    [desktopShell, onAddPaths, onPickBrowserFiles],
   )
 
   const handleManualSubmit = useCallback(
