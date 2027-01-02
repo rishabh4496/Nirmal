@@ -20,8 +20,8 @@
  *
  * Matrix:
  *   - 3 viewports x 5 Optical Prism themes = 15 Studio combos. Each combo runs DOM checks,
- *     a workflow-mode sweep, Model Hub / bottom-dock drawer toggles, a Scene RAF check and one
- *     PNG screenshot named <viewport>-<themeId>.png.
+ *     a workflow-mode sweep, Model Hub / bottom-dock drawer / TopBar Terminal tab / InfoTip toggles,
+ *     a Scene RAF check and one PNG screenshot named <viewport>-<themeId>.png.
  *   - 1 first-boot splash continuity check at 520x320 (<url>/splash/index.html), one PNG
  *     named splash-optical-prism.png.
  *
@@ -55,7 +55,7 @@ const THEMES = [
   { id: 'frosted-silica', expectedDocTheme: 'paper', animated: true },
 ]
 const WORKFLOW_MODES = ['demosaic', 'deblur', 'upscale', 'convert_subtitles']
-const BOTTOM_DRAWERS = ['Queue', 'Problems', 'Terminal']
+const BOTTOM_DRAWERS = ['Queue', 'Problems']
 const SPLASH_VIEWPORT = { width: 520, height: 320, label: '520x320' }
 const SPLASH_THEME_COLOR = '#090A0D'
 const READY_TIMEOUT_MS = 20000
@@ -290,6 +290,7 @@ async function createPlaywrightDriver(pw, browserPath) {
         goto: (url) => page.goto(url, { waitUntil: 'load', timeout: 30000 }),
         evaluate: (expression) => page.evaluate(expression),
         screenshot: (file) => page.screenshot({ path: file, type: 'png' }),
+        pressKey: (key) => page.keyboard.press(key),
         setReducedMotion: (value) => page.emulateMedia({ reducedMotion: value }),
         close: () => context.close(),
       }
@@ -497,6 +498,14 @@ async function createCdpDriver(browserPath) {
         async screenshot(file) {
           const { data } = await conn.send('Page.captureScreenshot', { format: 'png' }, sessionId)
           await writeFile(file, Buffer.from(data, 'base64'))
+        },
+        async pressKey(key) {
+          const keys = {
+            Escape: { code: 'Escape', key: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 },
+          }
+          const spec = keys[key] ?? { key }
+          await conn.send('Input.dispatchKeyEvent', { type: 'keyDown', ...spec }, sessionId)
+          await conn.send('Input.dispatchKeyEvent', { type: 'keyUp', ...spec }, sessionId)
         },
         setReducedMotion: (value) => conn.send('Emulation.setEmulatedMedia', {
           features: [{ name: 'prefers-reduced-motion', value }],
@@ -723,6 +732,95 @@ function readDock() {
   }
 }
 
+function terminalSettled(open) {
+  const tab = document.querySelector('.op-topbar .op-terminal-tab')
+  const drawer = document.querySelector('[data-testid="live-terminal-drawer"]')
+  if (!tab) return false
+  const pressed = tab.getAttribute('aria-pressed') === 'true'
+  return pressed === open && Boolean(drawer) === open
+}
+
+function readTerminalLayout() {
+  const topbar = document.querySelector('.op-topbar')
+  const drawer = document.querySelector('[data-testid="live-terminal-drawer"]')
+  if (!topbar || !drawer) {
+    return {
+      mounted: Boolean(drawer),
+      topbarMounted: Boolean(topbar),
+      visible: false,
+      belowTopbar: false,
+      top: null,
+      topbarBottom: null,
+      right: null,
+      bottom: null,
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      scrollWidth: document.documentElement.scrollWidth,
+    }
+  }
+  const topbarRect = topbar.getBoundingClientRect()
+  const rect = drawer.getBoundingClientRect()
+  const style = getComputedStyle(drawer)
+  const visible = rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden'
+  return {
+    mounted: true,
+    topbarMounted: true,
+    visible,
+    belowTopbar: rect.top >= topbarRect.bottom,
+    top: Math.round(rect.top * 10) / 10,
+    topbarBottom: Math.round(topbarRect.bottom * 10) / 10,
+    right: Math.round(rect.right * 10) / 10,
+    bottom: Math.round(rect.bottom * 10) / 10,
+    innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+    scrollWidth: document.documentElement.scrollWidth,
+  }
+}
+
+function infoTipSettled(open) {
+  const trigger = document.querySelector('.op-infotip-trigger')
+  if (!trigger) return false
+  const expanded = trigger.getAttribute('aria-expanded') === 'true'
+  const popover = document.querySelector('.op-infotip-pop')
+  if (!open) return !expanded && !popover
+  return expanded && Boolean(popover) && getComputedStyle(popover).visibility !== 'hidden'
+}
+
+function focusControl(selector) {
+  const el = document.querySelector(selector)
+  if (!el) return false
+  el.focus()
+  return document.activeElement === el
+}
+
+function readInfoTipLayout() {
+  const popover = document.querySelector('.op-infotip-pop')
+  if (!popover) {
+    return {
+      mounted: false,
+      visible: false,
+      inViewport: false,
+      theme: null,
+      rect: null,
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }
+  }
+  const rect = popover.getBoundingClientRect()
+  const style = getComputedStyle(popover)
+  const visible = rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden'
+  const inViewport = rect.left >= -1 && rect.top >= -1 && rect.right <= window.innerWidth + 1 && rect.bottom <= window.innerHeight + 1
+  return {
+    mounted: true,
+    visible,
+    inViewport,
+    theme: popover.getAttribute('data-optical-theme'),
+    rect: `${Math.round(rect.left)},${Math.round(rect.top)} ${Math.round(rect.width)}x${Math.round(rect.height)}`,
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }
+}
+
 function splashMounted() {
   return Boolean(
     document.querySelector('.emblem') &&
@@ -884,11 +982,59 @@ async function runCombo(driver, viewport, theme, url, outDir) {
         drawerLog.push(`${label.toLowerCase()}:${ok ? 'ok' : 'FAIL'}`)
       }
       const dockAfter = await page.evaluate(inPage(readDock))
+      const termOpen = await page.evaluate(inPage(clickControl, '.op-topbar .op-terminal-tab', null))
+      const termOpened = termOpen.found && termOpen.hit &&
+        await waitUntil(page, inPage(terminalSettled, true), ACTION_TIMEOUT_MS)
+      let termLayout = null
+      let termClosed = false
+      if (termOpened) {
+        await sleep(SETTLE_MS)
+        termLayout = await page.evaluate(inPage(readTerminalLayout))
+        await page.pressKey('Escape')
+        termClosed = await waitUntil(page, inPage(terminalSettled, false), ACTION_TIMEOUT_MS)
+      }
+      const termNoOverflow = Boolean(termLayout) &&
+        termLayout.scrollWidth <= termLayout.innerWidth + 1 &&
+        termLayout.right !== null && termLayout.right <= termLayout.innerWidth + 1 &&
+        termLayout.bottom !== null && termLayout.bottom <= termLayout.innerHeight + 1
+      const termOk = termOpened &&
+        Boolean(termLayout) &&
+        termLayout.visible &&
+        termLayout.belowTopbar &&
+        termNoOverflow &&
+        termClosed
+      drawersOk = drawersOk && termOk
+      drawerLog.push(`topbarTerminal[open:found=${termOpen.found},hit=${termOpen.hit},opened=${termOpened};top=${termLayout?.top ?? 'null'},topbarBottom=${termLayout?.topbarBottom ?? 'null'},belowTopbar=${termLayout?.belowTopbar ?? false},noOverflow=${termNoOverflow};escClosed=${termClosed}]:${termOk ? 'ok' : 'FAIL'}`)
+
       const drawerOverflow = await page.evaluate(inPage(readOverflow))
       const drawerOverflowOk = drawerOverflow.scrollWidth <= drawerOverflow.innerWidth + 1
       const dockOk = dockAfter.mounted && dockAfter.hidden === true
       check('drawers-and-modals', drawersOk && dockOk && drawerOverflowOk,
         `${drawerLog.join(' ')} dockHiddenAfterClose=${dockOk} scrollWidth=${drawerOverflow.scrollWidth} innerWidth=${drawerOverflow.innerWidth}`)
+
+      // Real pointer/keyboard interaction focuses the trigger before clicking it.
+      await page.evaluate(inPage(focusControl, '.op-infotip-trigger'))
+      const tipOpen = await page.evaluate(inPage(clickControl, '.op-infotip-trigger', null))
+      const tipOpened = tipOpen.found && tipOpen.hit &&
+        await waitUntil(page, inPage(infoTipSettled, true), ACTION_TIMEOUT_MS)
+      let tipLayout = null
+      let tipClosed = false
+      if (tipOpened) {
+        tipLayout = await page.evaluate(inPage(readInfoTipLayout))
+        await page.pressKey('Escape')
+        tipClosed = await waitUntil(page, inPage(infoTipSettled, false), ACTION_TIMEOUT_MS)
+      }
+      const tipThemeOk = Boolean(tipLayout) && tipLayout.theme === theme.id
+      const tipOverflowOk = Boolean(tipLayout) && tipLayout.scrollWidth <= tipLayout.innerWidth + 1
+      const tipOk = tipOpened &&
+        Boolean(tipLayout) &&
+        tipLayout.visible &&
+        tipLayout.inViewport &&
+        tipThemeOk &&
+        tipOverflowOk &&
+        tipClosed
+      check('infotip-popover', tipOk,
+        `open:found=${tipOpen.found},hit=${tipOpen.hit},opened=${tipOpened} theme=${tipLayout?.theme ?? 'null'} rect=${tipLayout?.rect ?? 'null'} inViewport=${tipLayout?.inViewport ?? false} overflowOk=${tipOverflowOk} escClosed=${tipClosed}`)
 
       if (theme.id === 'reference-obsidian') {
         const backdropIdle = await page.evaluate(inPage(readBackdrop))
