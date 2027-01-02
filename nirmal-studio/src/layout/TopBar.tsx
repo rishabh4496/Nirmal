@@ -22,7 +22,8 @@ import {
   shouldPauseOpticalScene,
   type WorkflowMode,
 } from '../scene/themes.ts'
-import { countQueueWork, queueStore, useQueueStore } from '../stores/queueStore.ts'
+import { countQueueWork, getActiveStages, queueActions, useQueueStore } from '../stores/queueStore.ts'
+import { shallowEqual } from '../stores/stageStore.ts'
 import { useTelemetryStore } from '../stores/telemetryStore.ts'
 import { themeActions, themeStore, useThemeStore } from '../stores/themeStore.ts'
 import { LayoutPopoverMenu, SceneEffectsPopoverMenu, ThemeCardsPopoverMenu } from './TopBarMenus.tsx'
@@ -58,6 +59,7 @@ export function TopBar({ gpu, update, terminal = OFFLINE_TERMINAL }: TopBarProps
   const terminalOpen = useThemeStore((state) => state.terminalOpen)
   const inferring = useTelemetryStore((state) => state.isInferring)
   const workflowMode = useQueueStore((state) => state.workflowMode)
+  const activeStages = useQueueStore((state) => getActiveStages(state), shallowEqual)
   const pendingJobs = useQueueStore((state) => countQueueWork(state.batches).pending)
   const liteMode = useScenePrefs((state) => state.liteMode)
   const isProcessing = gpu.isProcessing === true
@@ -89,23 +91,49 @@ export function TopBar({ gpu, update, terminal = OFFLINE_TERMINAL }: TopBarProps
       <nav className="op-topbar-group op-mode-pills" aria-label="Workflow mode">
         {WORKFLOW_MODES.map((mode) => {
           const active = workflowMode === mode
+          const chained = activeStages.includes(mode)
+          const label = WORKFLOW_MODE_ACCENTS[mode].label
           return (
-            <button
-              key={mode}
-              type="button"
-              className="op-mode-pill"
-              data-mode={mode}
-              aria-pressed={active}
-              onClick={() => queueStore.setState({ workflowMode: mode })}
-            >
-              {MODE_ICONS[mode]}
-              <span>{WORKFLOW_MODE_ACCENTS[mode].label}</span>
-              {active && pendingJobs > 0 && (
-                <b className="op-mode-count" aria-label={`${pendingJobs} active in queue`}>{pendingJobs}</b>
-              )}
-            </button>
+            <span key={mode} className="op-mode-pill-wrap">
+              <button
+                type="button"
+                className="op-mode-pill"
+                data-mode={mode}
+                data-chained={chained && activeStages.length > 1 ? 'true' : undefined}
+                aria-pressed={active}
+                title="Focus this stage. Shift or Ctrl+click adds it to the pipeline."
+                onClick={(event) => {
+                  if (event.shiftKey || event.ctrlKey || event.metaKey) queueActions.toggleStageChain(mode)
+                  else queueActions.focusStage(mode)
+                }}
+              >
+                {MODE_ICONS[mode]}
+                <span>{label}</span>
+                {active && pendingJobs > 0 && (
+                  <b className="op-mode-count" aria-label={`${pendingJobs} active in queue`}>{pendingJobs}</b>
+                )}
+              </button>
+              <button
+                type="button"
+                className="op-mode-chain-toggle"
+                aria-pressed={chained}
+                aria-label={`Include ${label} in multi-stage pipeline`}
+                title={`Combine ${label} with active pipeline (+ / Ctrl+Click)`}
+                onClick={() => queueActions.toggleStageChain(mode)}
+              >
+                {chained ? '✓' : '+'}
+              </button>
+            </span>
           )
         })}
+        {activeStages.length > 1 && (
+          <span
+            className="op-pipeline-chain"
+            title={`Multi-stage pipeline: ${activeStages.map((stage) => WORKFLOW_MODE_ACCENTS[stage].label).join(' → ')}`}
+          >
+            {activeStages.length} stages
+          </span>
+        )}
       </nav>
 
       <div className="op-topbar-group op-topbar-actions">

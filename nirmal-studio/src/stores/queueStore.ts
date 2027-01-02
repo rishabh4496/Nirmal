@@ -34,6 +34,9 @@ import type { TimelineStoreState } from './timelineStore.ts'
 
 /** Contract state plus the chaining toggles and countdown the deck and drawer need. */
 export interface QueueStoreState extends QueueWorkspaceState {
+  /** Secondary pipeline stages chained beside the focused `workflowMode`. */
+  chainDemosaic: boolean
+  chainDeblur: boolean
   chainUpscale: boolean
   chainSubtitles: boolean
   convertEnabled: boolean
@@ -79,6 +82,8 @@ export const INITIAL_QUEUE_STATE: QueueStoreState = {
   batches: [],
   overnight: { enabled: false, postQueueAction: 'none', countdownSeconds: 30 },
   activeBottomDrawer: 'none',
+  chainDemosaic: false,
+  chainDeblur: false,
   chainUpscale: false,
   chainSubtitles: false,
   convertEnabled: true,
@@ -158,13 +163,40 @@ export function frameScopeOf(timeline: TimelineTrimInput | null | undefined): {
   }
 }
 
+/** Pipeline stages in execution order. The focused `workflowMode` and the chain flags both count. */
+export const PIPELINE_STAGES: readonly WorkflowMode[] = ['demosaic', 'deblur', 'upscale', 'convert_subtitles']
+
+type StageChainKey = 'chainDemosaic' | 'chainDeblur' | 'chainUpscale' | 'chainSubtitles'
+const STAGE_CHAIN_KEY: Readonly<Record<WorkflowMode, StageChainKey>> = {
+  demosaic: 'chainDemosaic',
+  deblur: 'chainDeblur',
+  upscale: 'chainUpscale',
+  convert_subtitles: 'chainSubtitles',
+}
+
+/** True when `mode` is the focused stage or chained beside it. Convert & Subtitles counts as Subtitles. */
+export function isStageEnabled(state: QueueStoreState, mode: WorkflowMode): boolean {
+  return state.workflowMode === mode || state[STAGE_CHAIN_KEY[mode]]
+}
+
+/** Every enabled stage, in pipeline order. */
+export function getActiveStages(state: QueueStoreState): WorkflowMode[] {
+  return PIPELINE_STAGES.filter((mode) => isStageEnabled(state, mode))
+}
+
 export function resolveUpscaleMode(state: QueueStoreState): UpscaleMode | null {
+  const restoring = state.chainDemosaic || state.chainDeblur
   if (state.workflowMode === 'convert_subtitles') {
+    // A chained restoration or upscale replaces the convert route; the API has no combined convert mode.
+    if (restoring || state.chainUpscale) {
+      const chained = restoring ? (state.chainUpscale ? 'restore_then_upscale' : 'restore_only') : 'upscale_only'
+      return state.subtitlesEnabled || state.chainSubtitles ? `${chained}_and_subtitle` : chained
+    }
     if (state.convertEnabled) return state.subtitlesEnabled ? 'convert_and_subtitle' : 'convert_only'
     return state.subtitlesEnabled ? 'subtitle_only' : null
   }
   const base = state.workflowMode === 'upscale'
-    ? 'upscale_only'
+    ? (restoring ? 'restore_then_upscale' : 'upscale_only')
     : state.chainUpscale ? 'restore_then_upscale' : 'restore_only'
   return state.chainSubtitles ? `${base}_and_subtitle` : base
 }
@@ -192,7 +224,8 @@ export function buildRestorationSettings(state: QueueStoreState, context: V2Buil
       end_frame: span ? span[1] : null,
     }
   })
-  const deblur = workflowMode === 'deblur'
+  const demosaicOn = workflowMode === 'demosaic' || state.chainDemosaic
+  const deblurOn = workflowMode === 'deblur' || state.chainDeblur
   const detector = sensitivity === 'aggressive' ? 'high' : 'normal'
   const cropBox = context.cropBox ?? null
   return {
@@ -201,11 +234,13 @@ export function buildRestorationSettings(state: QueueStoreState, context: V2Buil
     prior_demosaic_sensitivity: detector,
     minimum_area_percent: MINIMUM_AREA_PERCENT[sensitivity],
     // Manual/full-frame spans are mosaic-kind in the executor; a blur filter would drop them all.
+    // De-mosaic and deblur together process every span kind, so the artifact filter stays open.
     selected_artifact_types: coverageMode !== 'auto_spans'
       ? null
-      : deblur ? [...DEBLUR_ARTIFACT_TYPES] : restoration.selected_artifact_types ?? null,
-    // Only the deblur route runs a blur backend; a blur choice left over from deblur must not reach de-mosaic jobs.
-    blur_backend: deblur ? (restoration.blur_backend === 'off' || restoration.blur_backend === undefined ? 'auto' : restoration.blur_backend) : 'off',
+      : demosaicOn && deblurOn ? null
+      : deblurOn ? [...DEBLUR_ARTIFACT_TYPES] : restoration.selected_artifact_types ?? null,
+    // Only a deblur pass runs a blur backend; a blur choice left over from deblur must not reach de-mosaic-only jobs.
+    blur_backend: deblurOn ? (restoration.blur_backend === 'off' || restoration.blur_backend === undefined ? 'auto' : restoration.blur_backend) : 'off',
     ...(cropBox ? { roi_box: cropBox } : {}),
     ...frameScopeFields(context.timeline),
     coverage_mode: coverageMode,
@@ -332,8 +367,31 @@ export const queueActions = {
   setStrictAutoRevert(strictAutoRevert: boolean): void {
     patch({ strictAutoRevert })
   },
-  setChain(chain: Partial<Pick<QueueStoreState, 'chainUpscale' | 'chainSubtitles' | 'convertEnabled' | 'subtitlesEnabled'>>): void {
+  setChain(chain: Partial<Pick<QueueStoreState, StageChainKey | 'convertEnabled' | 'subtitlesEnabled'>>): void {
     patch(chain)
+  },
+  /** A plain pill click focuses that stage. Its chain flag clears, so the active set keeps the same stages. */
+  focusStage(mode: WorkflowMode): void {
+    const chain: Partial<Pick<QueueStoreState, StageChainKey>> = {}
+    chain[STAGE_CHAIN_KEY[mode]] = false
+    patch({ workflowMode: mode, ...chain })
+  },
+  /**
+   * Shift/Ctrl+click and the chain chips. A secondary stage flips its flag. Turning off the focused stage hands
+   * focus to the next active stage, and the last remaining stage cannot be turned off.
+   */
+  toggleStageChain(mode: WorkflowMode): void {
+    const current = state()
+    const key = STAGE_CHAIN_KEY[mode]
+    if (current.workflowMode !== mode) {
+      patch({ [key]: !current[key] })
+      return
+    }
+    const next = getActiveStages(current).find((stage) => stage !== mode)
+    if (!next) return
+    const chain: Partial<Pick<QueueStoreState, StageChainKey>> = { [key]: false }
+    chain[STAGE_CHAIN_KEY[next]] = false
+    patch({ workflowMode: next, ...chain })
   },
   updateRestoration(update: Partial<RestorationSettingsSubset>): void {
     patch({ restoration: { ...state().restoration, ...update } })

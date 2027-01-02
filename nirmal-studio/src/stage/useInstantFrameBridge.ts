@@ -8,6 +8,7 @@ import { licenseAccepted } from '../lib/licenseAcceptance.ts'
 import { InstantFrameSessionClient, type InstantFrameDelivered, type InstantFrameRequestInput } from '../lib/previewClient.ts'
 import type { GpuAccelerationRung, InstantFrameTier } from '../lib/telemetry_types.ts'
 import { queueStore, stageStore, telemetryActions, telemetryStore, timelineStore } from '../stores/index.ts'
+import { getActiveStages, isStageEnabled } from '../stores/queueStore.ts'
 import { createTransientStore } from '../stores/stageStore.ts'
 import type { WorkflowMode } from '../contracts/opticalStudioContract.ts'
 import { BROWSER_PREVIEW_HINT, stageNoticeStore } from './diagnostics.ts'
@@ -145,7 +146,8 @@ export function previewModelId(mode: WorkflowMode, request: InstantFrameRequestI
     const codec = request.convert_settings?.codec
     return `convert:${typeof codec === 'string' ? codec : 'unknown'}`
   }
-  if (request.render_mode === 'subtitle' || request.render_mode === 'subtitles' || request.subtitle_preview) {
+  // A subtitle riding beside a restoration render keeps the restoration label; only the subtitle-only render names itself.
+  if (request.render_mode === 'subtitle' || request.render_mode === 'subtitles') {
     const checkpoint = request.subtitle_preview?.checkpoint
     return `subtitle:${typeof checkpoint === 'string' ? checkpoint : 'unknown'}`
   }
@@ -153,8 +155,18 @@ export function previewModelId(mode: WorkflowMode, request: InstantFrameRequestI
 }
 
 /**
+ * The render the batch run's chain resolves to: both restoration passes, or deblur with upscale, is `multi`;
+ * de-mosaic with upscale is `demosaic_and_upscale`; a lone upscale is `upscale`.
+ */
+function chainedRenderMode(restores: readonly WorkflowMode[], upscaling: boolean): string {
+  if (restores.length === 2 || (restores.includes('deblur') && upscaling)) return 'multi'
+  if (restores.includes('demosaic') && upscaling) return 'demosaic_and_upscale'
+  return restores[0] ?? 'upscale'
+}
+
+/**
  * Builds the Instant Frame request for the active media from every store that changes the result:
- * the workflow, restoration and face settings, chained upscale, brush strokes, and the crop box.
+ * the workflow, restoration and face settings, chained stages, brush strokes, and the crop box.
  * Returns null when there is nothing to render: no media, or convert/subtitle work with both switched off.
  */
 export function buildInstantFrameRequest(mode: WorkflowMode, tiers: InstantFrameTier[]): InstantFrameRequestInput | null {
@@ -168,15 +180,19 @@ export function buildInstantFrameRequest(mode: WorkflowMode, tiers: InstantFrame
   const image = media.mediaKind === 'image'
   const factor = upscale.scale.kind === 'factor' ? upscale.scale.value : null
   const window = restoration.ltx_window_frames
-  const chained = queue.chainUpscale && (mode === 'demosaic' || mode === 'deblur')
+  // The requested mode is the focus, so it counts even when the store names another workflow.
+  const focused = { ...queue, workflowMode: mode }
+  const restores = getActiveStages(focused).filter((item) => item === 'demosaic' || item === 'deblur')
+  const upscaling = isStageEnabled(focused, 'upscale')
+  // Convert & Subtitles keeps its own preview unless a restoration or upscale chain takes over, as the batch run does.
+  const convertOnly = mode === 'convert_subtitles' && restores.length === 0 && !upscaling
 
-  let renderMode: string = mode
-  if (chained) renderMode = mode === 'demosaic' ? 'demosaic_and_upscale' : 'multi'
+  let renderMode: string = convertOnly ? mode : chainedRenderMode(restores, upscaling)
   // With general restoration off and a face feature on, only the face pass runs.
   if (restoration.restore_general_enabled === false && faceActive) renderMode = 'face'
   // Convert and subtitle previews carry their own settings; convert wins when both are on, as in the batch run.
   let convertFields: Partial<Pick<InstantFrameRequestInput, 'convert_settings' | 'subtitle_preview'>> = {}
-  if (mode === 'convert_subtitles') {
+  if (convertOnly) {
     if (queue.convertEnabled) {
       renderMode = 'convert'
       convertFields = { convert_settings: queue.convert as unknown as Record<string, unknown> }
@@ -188,10 +204,13 @@ export function buildInstantFrameRequest(mode: WorkflowMode, tiers: InstantFrame
     } else {
       return null
     }
+  } else if (queue.chainSubtitles || (mode === 'convert_subtitles' && queue.subtitlesEnabled)) {
+    // Subtitles ride alongside the restoration or upscale render, as the combined batch mode does.
+    convertFields = { subtitle_preview: { enabled: true, checkpoint: queue.subtitle.checkpoint, task: queue.subtitle.task ?? 'transcribe' } }
   }
 
   const configuredBlur = restoration.blur_backend ?? 'auto'
-  const blurBackend = mode === 'deblur' ? (configuredBlur === 'off' ? 'auto' : configuredBlur) : 'off'
+  const blurBackend = restores.includes('deblur') ? (configuredBlur === 'off' ? 'auto' : configuredBlur) : 'off'
   const strength = restoration.ltx_strength != null ? clampStrength(restoration.ltx_strength) : DEFAULT_STRENGTH
 
   // A stroke painted without propagation follows the global setting, over the trim range.
@@ -224,7 +243,7 @@ export function buildInstantFrameRequest(mode: WorkflowMode, tiers: InstantFrame
     sensitivity: queue.sensitivity,
     restore_general_enabled: restoration.restore_general_enabled ?? null,
     performance_mode: queue.performanceMode,
-    ...(mode === 'upscale' || chained ? { upscale_model_id: upscale.model_id, scale_factor: factor } : {}),
+    ...(upscaling ? { upscale_model_id: upscale.model_id, scale_factor: factor } : {}),
     ...convertFields,
   }
 }
@@ -497,6 +516,8 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
           || state.faceIdentity !== prev.faceIdentity || state.loraModules !== prev.loraModules
           || state.upscale !== prev.upscale || state.sensitivity !== prev.sensitivity
           || state.performanceMode !== prev.performanceMode || state.chainUpscale !== prev.chainUpscale
+          || state.chainDemosaic !== prev.chainDemosaic || state.chainDeblur !== prev.chainDeblur
+          || state.chainSubtitles !== prev.chainSubtitles
         ) schedule()
       }),
       onInstantFrameRequest((tiers) => schedule(tiers)),

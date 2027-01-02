@@ -10,7 +10,7 @@ import {
   type UpscaleSource,
 } from '../lib/upscaleApiV2.ts'
 import { isBrowserOnlyPath } from '../stage/browserStaging.ts'
-import { queueActions, queueStore, type QueueStoreState } from '../stores/queueStore.ts'
+import { isStageEnabled, queueActions, queueStore, type QueueStoreState } from '../stores/queueStore.ts'
 import { stageStore } from '../stores/stageStore.ts'
 import { telemetryActions } from '../stores/telemetryStore.ts'
 import { LTX_MODEL_ID, cropCornersToRoiBox, readBuildContext, stillOutputPath } from './deckModel.tsx'
@@ -51,14 +51,14 @@ export function queueSources(): UpscaleSource[] {
 export function stillImageSettings(queue: QueueStoreState): Partial<StillImageRestoreRequestV2> {
   const { faceIdentity, restoration, upscale } = queue
   const faceActive = faceIdentity.face_enhancement_enabled || faceIdentity.face_identity_lock_enabled
-  const deblur = queue.workflowMode === 'deblur'
+  const deblur = isStageEnabled(queue, 'deblur')
   const configuredBlur = restoration.blur_backend ?? 'auto'
   return {
     restoration_model_id: restoration.model_id,
-    // Blur rescue is the deblur workflow's job; other workflows send the backend off, as the batch builder does.
+    // Blur rescue is the deblur workflow's job (focused or chained); other workflows send the backend off, as the batch builder does.
     blur_rescue_enabled: deblur,
     blur_backend: deblur ? (configuredBlur === 'off' ? 'auto' : configuredBlur) : 'off',
-    upscale_enabled: queue.chainUpscale || queue.workflowMode === 'upscale',
+    upscale_enabled: isStageEnabled(queue, 'upscale'),
     upscale_model_id: upscale.model_id,
     scale_factor: upscale.scale.kind === 'factor' ? upscale.scale.value : undefined,
     reference_face_path: faceActive ? faceIdentity.reference_face_path ?? null : null,
