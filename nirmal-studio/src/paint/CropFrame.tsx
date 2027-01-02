@@ -3,7 +3,8 @@
  * Dragging writes styles in requestAnimationFrame and commits on release.
  */
 import { useEffect, useRef, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
-import { stageStore, useStageStore } from '../stores'
+import { stageStore, useStageStore } from '../stores/index.ts'
+import { sameBox } from '../stage/paintStrokes.ts'
 import { ensureStageStyles } from '../stage/baseStyles'
 
 type Box = [number, number, number, number]
@@ -76,7 +77,8 @@ export function CropFrame() {
     const current = drag.current
     if (!current) return
     drag.current = null
-    stageStore.setState({ cropBox: current.next })
+    // A press without movement is not an edit, so the stored box and its listeners stay as they are.
+    if (!sameBox(current.next, current.origin)) stageStore.setState({ cropBox: current.next })
   }
   const onKeyDown = (event: KeyboardEvent) => {
     const step = event.shiftKey ? 0.05 : 0.005
@@ -84,8 +86,10 @@ export function CropFrame() {
       ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step],
     }
     if (event.key === 'Escape') stageStore.setState({ cropBox: null })
-    else if (delta[event.key]) stageStore.setState({ cropBox: moveBox(crop, 'move', ...delta[event.key]) })
-    else return
+    else if (delta[event.key]) {
+      const next = moveBox(crop, 'move', ...delta[event.key])
+      if (!sameBox(next, crop)) stageStore.setState({ cropBox: next })
+    } else return
     event.preventDefault()
   }
 

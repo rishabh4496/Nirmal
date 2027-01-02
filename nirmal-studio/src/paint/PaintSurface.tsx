@@ -5,8 +5,8 @@
  * The brush is magnetic: its rim sticks to frame and region-box edges unless Alt is held.
  */
 import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react'
-import { stageStore, timelineStore, useStageStore } from '../stores'
-import { commitStroke, strokeCoversFrame } from '../stage/paintStrokes'
+import { stageStore, timelineStore, useStageStore } from '../stores/index.ts'
+import { commitStroke, nearestMagnet, strokeCoversFrame } from '../stage/paintStrokes.ts'
 import { ensureStageStyles } from '../stage/baseStyles'
 
 const MAX_CANVAS_EDGE = 4096
@@ -17,16 +17,6 @@ const SAMPLE_SPACING = 0.15
 const MAGNET_REACH = 0.25
 
 type Points = Array<[number, number]>
-
-/** Snaps a brush centre (source px) so its rim meets a nearby edge. */
-function magnet(value: number, edges: number[], radius: number, size: number): number {
-  for (const edge of edges) {
-    for (const target of [edge - radius, edge + radius]) {
-      if (target >= 0 && target <= size && Math.abs(value - target) <= radius * MAGNET_REACH) return target
-    }
-  }
-  return value
-}
 
 export interface PaintSurfaceProps {
   mediaWidth?: number
@@ -113,15 +103,24 @@ export function PaintSurface({ mediaWidth = 0, mediaHeight = 0 }: PaintSurfacePr
     const { brushRadiusPx: radius, cropBox } = stageStore.getState()
     if (!event.altKey && mediaWidth && mediaHeight) {
       const [x0, y0, x1, y1] = cropBox ?? [0, 0, 1, 1]
-      x = magnet(x * mediaWidth, [0, x0 * mediaWidth, x1 * mediaWidth, mediaWidth], radius, mediaWidth) / mediaWidth
-      y = magnet(y * mediaHeight, [0, y0 * mediaHeight, y1 * mediaHeight, mediaHeight], radius, mediaHeight) / mediaHeight
+      x = nearestMagnet(x * mediaWidth, [0, x0 * mediaWidth, x1 * mediaWidth, mediaWidth], radius, mediaWidth, MAGNET_REACH) / mediaWidth
+      y = nearestMagnet(y * mediaHeight, [0, y0 * mediaHeight, y1 * mediaHeight, mediaHeight], radius, mediaHeight, MAGNET_REACH) / mediaHeight
     }
     return { x, y }
   }
-  const finish = () => {
+  /**
+   * Ends the stroke. The pointer-up location is appended even when it fell between two sampled
+   * points, so the stroke finishes where the user let go.
+   */
+  const finish = (event?: ReactPointerEvent) => {
     const points = drawing.current
     if (!points) return
     drawing.current = null
+    if (event) {
+      const end = locate(event)
+      const tail = points[points.length - 1]
+      if (!tail || tail[0] !== end.x || tail[1] !== end.y) points.push([end.x, end.y])
+    }
     commitStroke(points)
     schedule()
   }
@@ -154,8 +153,8 @@ export function PaintSurface({ mediaWidth = 0, mediaHeight = 0 }: PaintSurfacePr
           }
           schedule()
         }}
-        onPointerUp={finish}
-        onLostPointerCapture={finish}
+        onPointerUp={(event) => finish(event)}
+        onLostPointerCapture={() => finish()}
         onPointerLeave={() => {
           pointer.current = null
           schedule()

@@ -2,17 +2,21 @@
  * Plain-English diagnostics for the Problem Finder. Every item is derived from real store
  * state or from notices the stage itself observed; nothing is synthesised.
  */
-import { createTransientStore } from '../stores/stageStore'
-import { telemetryStore, themeStore } from '../stores'
+import { createTransientStore } from '../stores/stageStore.ts'
+import { telemetryStore, themeStore } from '../stores/index.ts'
 import type {
   LiveTelemetryState,
   ProblemDiagnosticItem,
   QueueWorkspaceState,
   SpanHeatmapEntry,
-} from '../contracts/opticalStudioContract'
-import { requestInstantFrame } from './transport'
+} from '../contracts/opticalStudioContract.ts'
+import { requestInstantFrame } from './transport.ts'
 
 export const LOW_CONFIDENCE = 0.6
+
+/** Shown while a browser-picked file has not reached the core, so live GPU rendering is unavailable. */
+export const BROWSER_PREVIEW_HINT =
+  'Browser preview: start nirmal-core to enable live GPU Instant Frame rendering on local files'
 
 export interface StageNotices {
   /** Last Instant Frame failure for the active media, if any. */
@@ -20,19 +24,26 @@ export interface StageNotices {
   /** Set when the core could not direct-play the file and built or streamed a proxy. */
   transcodeNotice: string | null
   mediaError: string | null
+  /** Plain-language reason Instant Frame is idle for the active media. Not an error. */
+  previewHint?: string | null
 }
 
 export const stageNoticeStore = createTransientStore<StageNotices>({
   previewError: null,
   transcodeNotice: null,
   mediaError: null,
+  previewHint: null,
 })
 
 export interface Diagnostic extends ProblemDiagnosticItem {
   run?: () => void
 }
 
-const OOM_PATTERN = /out of memory|\boom\b|tile|step.?down/i
+/**
+ * Only explicit memory failures and tile step-downs count. A bare "tile" or "step down" also
+ * matches unrelated text (a tiled layout, a step-down converter), so those words alone do not.
+ */
+const OOM_PATTERN = /out of memory|\boom\b|\btile[- ]size\b|\btiles? (?:were |was )?(?:stepped|step)[- ]?down\b/i
 const MODEL_ERRORS = new Set(['model_weights_missing', 'model_not_ready', 'non_commercial_acceptance_required'])
 
 const openModelHub = () => themeStore.setState({ modelHubOpen: true })
@@ -133,6 +144,8 @@ export function collectDiagnostics(
     })
   }
   for (const span of spans) {
+    // An excluded span is a decision the user already made, not a problem to review.
+    if (!span.included) continue
     if (!span.reviewBadge && span.confidence >= LOW_CONFIDENCE) continue
     add({
       id: `span-${span.spanId}`, severity: 'warning', stage: 'verify', frameIndex: span.startFrame,

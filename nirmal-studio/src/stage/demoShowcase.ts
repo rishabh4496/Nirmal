@@ -5,11 +5,11 @@
  *  - Restored (Tier 2): crisp reconstructed geometry, radial Siemens star, and colour chart, with
  *    100% identical non-ROI background pixels.
  */
-import type { MediaBinItem, SpanHeatmapEntry } from '../contracts/opticalStudioContract'
-import { stageStore, timelineStore } from '../stores'
-import { themeStore } from '../stores/themeStore'
-import { initializeMediaState } from './transport'
-import { previewMetaStore, type PinnableResult } from './useInstantFrameBridge'
+import type { MediaBinItem, SpanHeatmapEntry } from '../contracts/opticalStudioContract.ts'
+import { stageStore, timelineStore } from '../stores/index.ts'
+import { themeStore } from '../stores/themeStore.ts'
+import { initializeMediaState } from './transport.ts'
+import { previewMetaStore, type PinnableResult } from './useInstantFrameBridge.ts'
 
 export const DEMO_MEDIA_ID = 'optical-prism-interactive-demo'
 const DEMO_W = 1280

@@ -1,6 +1,7 @@
 /** Timeline transport helpers shared by the stage, timeline strip and drawers. */
-import { stageStore, timelineStore } from '../stores'
-import type { MediaBinItem, SpanHeatmapEntry } from '../contracts/opticalStudioContract'
+import { stageStore, timelineStore } from '../stores/index.ts'
+import type { MediaBinItem, SpanHeatmapEntry } from '../contracts/opticalStudioContract.ts'
+import { nextPlaybackRate } from '../stores/timelineStore.ts'
 
 const previewListeners = new Set<() => void>()
 let initializedMediaId: string | null = null
@@ -36,10 +37,48 @@ export function stepFrame(delta: number): void {
   seekToFrame(timelineStore.getState().currentFrame + delta)
 }
 
+/**
+ * Starts or stops playback. Starting inside the trim range from outside it (past the out point,
+ * or before the in point) first moves the playhead to the in point, so playback honours the trim.
+ */
 export function togglePlay(): void {
   const { isPlaying, currentFrame, trimInFrame, trimOutFrame } = timelineStore.getState()
-  if (!isPlaying && trimOutFrame > trimInFrame && currentFrame >= trimOutFrame) seekToFrame(trimInFrame)
-  timelineStore.setState({ isPlaying: !isPlaying })
+  if (isPlaying) {
+    timelineStore.setState({ isPlaying: false })
+    return
+  }
+  const trimmed = trimOutFrame > trimInFrame
+  if (trimmed && (currentFrame >= trimOutFrame || currentFrame < trimInFrame)) seekToFrame(trimInFrame)
+  timelineStore.setState({ isPlaying: true })
+}
+
+/** J while paused steps back one frame; J while playing steps the shuttle speed down. */
+export function shuttleSlower(): void {
+  const { isPlaying, playbackRate } = timelineStore.getState()
+  if (!isPlaying) {
+    stepFrame(-1)
+    return
+  }
+  timelineStore.setState({ playbackRate: nextPlaybackRate(playbackRate, -1) })
+}
+
+/** L while paused starts forward playback at 1×; L while playing steps the shuttle speed up. */
+export function shuttleFaster(): void {
+  const { isPlaying, playbackRate } = timelineStore.getState()
+  if (!isPlaying) {
+    timelineStore.setState({ playbackRate: 1 })
+    togglePlay()
+    return
+  }
+  timelineStore.setState({ playbackRate: nextPlaybackRate(playbackRate, 1) })
+}
+
+/** Sets the in or out point to the playhead, keeping the trim range ordered. */
+export function setTrimAtPlayhead(edge: 'in' | 'out'): void {
+  const { currentFrame, trimInFrame, trimOutFrame } = timelineStore.getState()
+  timelineStore.setState(edge === 'in'
+    ? { trimInFrame: Math.min(currentFrame, trimOutFrame) }
+    : { trimOutFrame: Math.max(currentFrame, trimInFrame) })
 }
 
 export function jumpToSpan(span: SpanHeatmapEntry): void {
@@ -63,6 +102,67 @@ export function formatTimecode(frame: number, fps: number): string {
 
 export function samePath(a: string, b: string): boolean {
   return a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase()
+}
+
+/** One transport command, resolved from a key press before anything is applied. */
+export type TransportAction =
+  | { kind: 'playPause' }
+  | { kind: 'slower' }
+  | { kind: 'faster' }
+  | { kind: 'step'; frames: number }
+  | { kind: 'jumpIn' }
+  | { kind: 'jumpOut' }
+  | { kind: 'trim'; edge: 'in' | 'out' }
+
+export interface TransportKeyInput {
+  key: string
+  shift: boolean
+  /** Ctrl or Meta. Browser and OS shortcuts keep these combinations. */
+  ctrlOrMeta: boolean
+  alt: boolean
+  repeat: boolean
+  /** The target is a text field, select, or contenteditable region. */
+  editable: boolean
+  /** The target is a button. Space there already activates the button natively. */
+  onButton: boolean
+  /** The pointer is holding Space to pan the viewport. */
+  spaceHeld: boolean
+}
+
+/**
+ * Maps a key press to a transport command. Letters are case-insensitive. Returns null when the
+ * key belongs to something else: a text field, a browser shortcut, or a held Space-to-pan.
+ */
+export function resolveTransportShortcut(input: TransportKeyInput): TransportAction | null {
+  if (input.editable || input.ctrlOrMeta || input.alt) return null
+  if (input.key === ' ' || input.key === 'Spacebar') {
+    if (input.repeat || input.onButton || input.spaceHeld) return null
+    return { kind: 'playPause' }
+  }
+  switch (input.key.toLowerCase()) {
+    case 'k': return { kind: 'playPause' }
+    case 'j': return { kind: 'slower' }
+    case 'l': return { kind: 'faster' }
+    case 'arrowleft': return { kind: 'step', frames: input.shift ? -10 : -1 }
+    case 'arrowright': return { kind: 'step', frames: input.shift ? 10 : 1 }
+    case 'home': return { kind: 'jumpIn' }
+    case 'end': return { kind: 'jumpOut' }
+    case 'i': return { kind: 'trim', edge: 'in' }
+    case 'o': return { kind: 'trim', edge: 'out' }
+    default: return null
+  }
+}
+
+export function applyTransportAction(action: TransportAction): void {
+  switch (action.kind) {
+    case 'playPause': togglePlay(); return
+    case 'slower': shuttleSlower(); return
+    case 'faster': shuttleFaster(); return
+    case 'step': stepFrame(action.frames); return
+    case 'jumpIn': seekToFrame(timelineStore.getState().trimInFrame); return
+    case 'jumpOut': seekToFrame(timelineStore.getState().trimOutFrame); return
+    case 'trim': setTrimAtPlayhead(action.edge)
+  }
 }
 
 /**

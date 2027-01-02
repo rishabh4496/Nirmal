@@ -50,10 +50,14 @@ export function shallowEqual<T>(a: T, b: T): boolean {
   return keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && Object.is(a[key], b[key]))
 }
 
+/**
+ * Selectors that build a fresh object or array per call compare one level deep by default, so
+ * a re-render without a real change returns the cached value instead of looping.
+ */
 export function useTransientSelector<T extends object, U>(
   store: ExternalStore<T>,
   selector: (state: T) => U,
-  isEqual: EqualityFn<U> = Object.is,
+  isEqual: EqualityFn<U> = shallowEqual,
 ): U {
   const cache = useRef<{ state: T; selector: (state: T) => U; value: U } | null>(null)
   const getSnapshot = () => {
@@ -172,6 +176,29 @@ const clamp = (value: number, min: number, max: number): number =>
 const clamp01 = (value: number): number => clamp(value, 0, 1)
 const mediaKey = (path: string): string => path.replace(/\\/g, '/').toLowerCase()
 
+/** Object URLs created for browser-picked files. Revoked once no bin item still references them. */
+const trackedBlobUrls = new Set<string>()
+
+export function trackBlobUrl(url: string): void {
+  if (url.startsWith('blob:')) trackedBlobUrls.add(url)
+}
+
+/** Revokes tracked blob: URLs that no media bin item, or the active item, still references. */
+export function pruneBlobUrls(): void {
+  if (trackedBlobUrls.size === 0) return
+  const live = new Set<string>()
+  const { mediaBin, activeMedia } = stageStore.getState()
+  for (const item of activeMedia ? [...mediaBin, activeMedia] : mediaBin) {
+    live.add(item.path)
+    if (item.thumbnailUrl) live.add(item.thumbnailUrl)
+  }
+  for (const url of [...trackedBlobUrls]) {
+    if (live.has(url)) continue
+    trackedBlobUrls.delete(url)
+    URL.revokeObjectURL(url)
+  }
+}
+
 /** Per-media viewport data; none of it is meaningful for a different source. */
 const mediaBoundReset = (): Partial<StageViewportState> => ({
   zoom: 1,
@@ -231,20 +258,39 @@ export const stageActions = {
     const remaining = mediaBin.filter((item) => item.id !== id)
     if (activeMedia?.id !== id) {
       stageStore.setState({ mediaBin: remaining })
-      return
+    } else {
+      openStrokeId = null
+      redoStack = []
+      stageStore.setState({
+        ...mediaBoundReset(),
+        mediaBin: remaining,
+        activeMedia: remaining[Math.min(index, remaining.length - 1)] ?? null,
+      })
     }
-    openStrokeId = null
-    redoStack = []
-    stageStore.setState({
-      ...mediaBoundReset(),
-      mediaBin: remaining,
-      activeMedia: remaining[Math.min(index, remaining.length - 1)] ?? null,
-    })
+    pruneBlobUrls()
   },
   clearMedia(): void {
     openStrokeId = null
     redoStack = []
     stageStore.setState({ ...mediaBoundReset(), mediaBin: [], activeMedia: null })
+    pruneBlobUrls()
+  },
+  /**
+   * Merges metadata learned after import (probed size, duration, or a staged core path) into one
+   * bin item and into the active item when they are the same. Ignores ids that are not in the bin.
+   */
+  patchMedia(id: string, patch: Partial<MediaBinItem>): MediaBinItem | null {
+    const { mediaBin, activeMedia } = stageStore.getState()
+    const index = mediaBin.findIndex((item) => item.id === id)
+    if (index < 0) return null
+    const next: MediaBinItem = { ...mediaBin[index]!, ...patch }
+    const nextBin = mediaBin.slice()
+    nextBin[index] = next
+    stageStore.setState({
+      mediaBin: nextBin,
+      activeMedia: activeMedia?.id === id ? next : activeMedia,
+    })
+    return next
   },
 
   /** `fit` leaves the scale to the stage; numeric presets are absolute source scales. */

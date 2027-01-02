@@ -3,9 +3,9 @@
  * handles move by transform writes; React renders only when the spans themselves change.
  */
 import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react'
-import { timelineStore } from '../stores'
-import type { SpanHeatmapEntry } from '../contracts/opticalStudioContract'
-import { jumpToSpan, lastFrameOf, seekToFrame } from './transport'
+import { timelineStore } from '../stores/index.ts'
+import type { SpanHeatmapEntry } from '../contracts/opticalStudioContract.ts'
+import { jumpToSpan, lastFrameOf, seekToFrame } from './transport.ts'
 
 const MAGNET_PX = 6
 
@@ -30,6 +30,14 @@ export function SpanTrack({ spans, totalFrames, selectedSpanId, onToggle }: Span
   const frameRequest = useRef(0)
   const last = lastFrameOf(totalFrames)
   const ratio = (frame: number) => (last > 0 ? Math.min(1, Math.max(0, frame / last)) : 0)
+
+  // Unmounting mid-scrub (the strip hides, or the media changes) must not leave the timeline "scrubbing".
+  useEffect(() => () => {
+    cancelAnimationFrame(frameRequest.current)
+    frameRequest.current = 0
+    drag.current = null
+    if (timelineStore.getState().isScrubbing) timelineStore.setState({ isScrubbing: false })
+  }, [])
 
   useEffect(() => {
     let raf = 0

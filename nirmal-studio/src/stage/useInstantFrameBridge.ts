@@ -3,24 +3,27 @@
  * Scrubbing requests Tier 1 only; pause and edits request Tier 1 then Tier 2.
  */
 import { useEffect, useRef } from 'react'
-import type { CoreConnection } from '../lib/coreClient'
-import { licenseAccepted } from '../lib/licenseAcceptance'
-import { InstantFrameSessionClient, type InstantFrameDelivered, type InstantFrameRequestInput } from '../lib/previewClient'
-import type { GpuAccelerationRung, InstantFrameTier } from '../lib/telemetry_types'
-import { queueStore, stageStore, telemetryStore, timelineStore } from '../stores'
-import { createTransientStore } from '../stores/stageStore'
-import type { WorkflowMode } from '../contracts/opticalStudioContract'
-import { stageNoticeStore } from './diagnostics'
-import { getSyntheticPinnable } from './demoShowcase'
-import { onInstantFrameRequest, spanAt } from './transport'
+import type { CoreConnection } from '../lib/coreClient.ts'
+import { licenseAccepted } from '../lib/licenseAcceptance.ts'
+import { InstantFrameSessionClient, type InstantFrameDelivered, type InstantFrameRequestInput } from '../lib/previewClient.ts'
+import type { GpuAccelerationRung, InstantFrameTier } from '../lib/telemetry_types.ts'
+import { queueStore, stageStore, telemetryActions, telemetryStore, timelineStore } from '../stores/index.ts'
+import { createTransientStore } from '../stores/stageStore.ts'
+import type { WorkflowMode } from '../contracts/opticalStudioContract.ts'
+import { BROWSER_PREVIEW_HINT, stageNoticeStore } from './diagnostics.ts'
+import { DEMO_MEDIA_ID, getSyntheticPinnable } from './demoShowcase.ts'
+import { onInstantFrameRequest, spanAt } from './transport.ts'
 
+/** `data:` and `blob:` sources exist only in this browser session; the core cannot open them. */
 const isSyntheticMediaPath = (path: string | null | undefined): boolean =>
   Boolean(path && (path.startsWith('data:') || path.startsWith('blob:')))
+const isDemoMedia = (media: { id: string } | null | undefined): boolean => media?.id === DEMO_MEDIA_ID
 
 const SETTLE_MS = 90
 const SCRUB_INTERVAL_MS = 80
 /** Lets a scrub request finish before superseding it, so slow drags still show results. */
 const SCRUB_PATIENCE_MS = 260
+const DEFAULT_STRENGTH = 1.05
 
 export interface PreviewMeta {
   mediaId: string | null
@@ -49,32 +52,62 @@ export interface PinnableResult {
   strength: number
 }
 
-function buildRequest(mode: WorkflowMode, tiers: InstantFrameTier[]): InstantFrameRequestInput | null {
-  const media = stageStore.getState().activeMedia
+const clampStrength = (value: number): number => Math.min(1.5, Math.max(0.2, value))
+
+/**
+ * Builds the Instant Frame request for the active media from every store that changes the result:
+ * the workflow, restoration and face settings, chained upscale, brush strokes, and the crop box.
+ * Returns null when there is nothing to render (no media, or subtitles-only work).
+ */
+export function buildInstantFrameRequest(mode: WorkflowMode, tiers: InstantFrameTier[]): InstantFrameRequestInput | null {
+  const stage = stageStore.getState()
+  const media = stage.activeMedia
   if (!media || mode === 'convert_subtitles') return null
   const queue = queueStore.getState()
-  const { manualStrokes, cropBox } = stageStore.getState()
-  const image = media.mediaKind === 'image'
+  const timeline = timelineStore.getState()
   const { restoration, faceIdentity, upscale } = queue
+  const faceActive = faceIdentity.face_enhancement_enabled || faceIdentity.face_identity_lock_enabled
+  const image = media.mediaKind === 'image'
   const factor = upscale.scale.kind === 'factor' ? upscale.scale.value : null
   const window = restoration.ltx_window_frames
+  const chained = queue.chainUpscale && (mode === 'demosaic' || mode === 'deblur')
+
+  let renderMode: string = mode
+  if (chained) renderMode = mode === 'demosaic' ? 'demosaic_and_upscale' : 'multi'
+  // With general restoration off and a face feature on, only the face pass runs.
+  if (restoration.restore_general_enabled === false && faceActive) renderMode = 'face'
+
+  const configuredBlur = restoration.blur_backend ?? 'auto'
+  const blurBackend = mode === 'deblur' ? (configuredBlur === 'off' ? 'auto' : configuredBlur) : 'off'
+  const strength = restoration.ltx_strength != null ? clampStrength(restoration.ltx_strength) : DEFAULT_STRENGTH
+
+  // A stroke painted without propagation follows the global setting, over the trim range.
+  const strokes = stage.manualStrokes.map((stroke) => (
+    stage.propagateMode !== 'none' && (stroke.propagate_mode ?? 'none') === 'none'
+      ? { ...stroke, propagate_mode: stage.propagateMode, start_frame: timeline.trimInFrame, end_frame: timeline.trimOutFrame }
+      : stroke
+  ))
+  const cropBox = stage.cropBox
+
   return {
     path: media.path,
     media_kind: media.mediaKind,
-    frame_index: image ? 0 : timelineStore.getState().currentFrame,
-    render_mode: mode,
+    frame_index: image ? 0 : timeline.currentFrame,
+    render_mode: renderMode,
     coverage_mode: queue.coverageMode,
     tiers,
     ...(window ? { temporal_window_frames: Math.min(17, Math.max(9, window)) } : {}),
     // Store boxes are corner pairs; the core expects [x, y, width, height].
     ...(cropBox ? { roi_box: [cropBox[0], cropBox[1], cropBox[2] - cropBox[0], cropBox[3] - cropBox[1]] } : {}),
-    ...(queue.coverageMode === 'manual_brush' ? { manual_strokes: manualStrokes } : {}),
+    ...(queue.coverageMode === 'manual_brush' ? { manual_strokes: strokes } : {}),
     restoration_model_id: restoration.model_id,
-    restoration_strength: Math.min(1.5, Math.max(0.2, restoration.ltx_strength ?? 1.05)),
-    ...(faceIdentity.face_enhancement_enabled ? { face_identity: faceIdentity } : {}),
+    restoration_strength: strength,
+    blur_backend: blurBackend,
+    // Face identity is sent only when a face feature is on, including the identity lock.
+    ...(faceActive ? { face_identity: faceIdentity } : {}),
     lora_modules: queue.loraModules.filter((m) => m.enabled && m.path),
     non_commercial_accepted: licenseAccepted(),
-    ...(mode === 'upscale' ? { upscale_model_id: upscale.model_id, scale_factor: factor } : {}),
+    ...(mode === 'upscale' || chained ? { upscale_model_id: upscale.model_id, scale_factor: factor } : {}),
   }
 }
 
@@ -101,7 +134,7 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
     const setInferring = (value: boolean) => {
       if (!value && !ownsInference) return
       ownsInference = value
-      if (telemetryStore.getState().isInferring !== value) telemetryStore.setState({ isInferring: value })
+      telemetryActions.setPreviewInferring(value)
     }
     const settle = () => {
       sent = null
@@ -173,9 +206,14 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
       })
     }
 
-    const abandon = () => {
+    /** Cancels the request in flight, if any, without touching what is on screen. */
+    const cancelInFlight = () => {
       if (sent) client?.cancel(sent.seq)
       settle()
+    }
+
+    const abandon = () => {
+      cancelInFlight()
       // A late reply to a cancelled request can revoke the displayed URL, so stop showing it.
       dropPreview()
     }
@@ -187,23 +225,36 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
       const { isPlaying, currentFrame, spans } = timelineStore.getState()
       if (!media || isPlaying) return
       if (isSyntheticMediaPath(media.path)) {
-        latest.current = getSyntheticPinnable(media.id, currentFrame)
-        if (previewMetaStore.getState().mediaId === media.id) {
-          previewMetaStore.setState({ frameIndex: currentFrame })
+        if (isDemoMedia(media)) {
+          cancelInFlight()
+          latest.current = getSyntheticPinnable(media.id, currentFrame)
+          stageNoticeStore.setState({ previewHint: null })
+          if (previewMetaStore.getState().mediaId === media.id) {
+            previewMetaStore.setState({ frameIndex: currentFrame })
+          }
+          return
         }
+        // A browser file that has not reached the core. Say why nothing renders, rather than going quiet.
+        cancelInFlight()
+        latest.current = null
+        stageNoticeStore.setState({ previewHint: BROWSER_PREVIEW_HINT })
         return
       }
+      stageNoticeStore.setState({ previewHint: null })
       if (!client) return
       const frame = media.mediaKind === 'image' ? 0 : currentFrame
       const excluded = queueStore.getState().coverageMode === 'auto_spans'
         && spanAt(spans, frame)?.included === false
-      const request = excluded ? null : buildRequest(modeRef.current, tiers)
+      const request = excluded ? null : buildInstantFrameRequest(modeRef.current, tiers)
       if (!request) {
         abandon()
         previewMetaStore.setState({ excluded })
         stageStore.setState({ instantPhase: 'source' })
         return
       }
+      // Latest wins: the superseded frame is cancelled so the GPU stops working on it.
+      if (sent) client.cancel(sent.seq)
+      sent = null
       setInferring(true)
       sentAt = performance.now()
       sent = { seq: client.getLatestRequestSeq() + 1, frame, mediaId: media.id, request, mode: modeRef.current }
@@ -253,21 +304,34 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
         // A refreshed span list only matters when it changes whether this frame is processed.
         const inclusionChanged = state.spans !== prev.spans
           && spanAt(state.spans, state.currentFrame)?.included !== spanAt(prev.spans, state.currentFrame)?.included
-        if (state.currentFrame !== prev.currentFrame || prev.isPlaying || scrubEnded || inclusionChanged) {
+        // Trim bounds only change the result for propagated brush strokes.
+        const trimChanged = (state.trimInFrame !== prev.trimInFrame || state.trimOutFrame !== prev.trimOutFrame)
+          && queueStore.getState().coverageMode === 'manual_brush'
+        if (state.currentFrame !== prev.currentFrame || prev.isPlaying || scrubEnded || inclusionChanged || trimChanged) {
           schedule()
         }
       }),
       stageStore.subscribe((state, prev) => {
-        if (state.activeMedia?.id !== prev.activeMedia?.id) {
-          if (isSyntheticMediaPath(state.activeMedia?.path)) {
-            latest.current = getSyntheticPinnable(state.activeMedia?.id ?? null, timelineStore.getState().currentFrame)
-            stageNoticeStore.setState({ previewError: null })
+        const media = state.activeMedia
+        if (media?.id !== prev.activeMedia?.id) {
+          if (isDemoMedia(media)) {
+            // The demo sets its own preview state in the same update as the media. Dropping that state
+            // here would blank the demo, so only the in-flight request is cancelled.
+            cancelInFlight()
+            latest.current = getSyntheticPinnable(DEMO_MEDIA_ID, timelineStore.getState().currentFrame)
+            stageNoticeStore.setState({ previewError: null, previewHint: null })
             return
           }
+          // First: the previous item's result and any in-flight work must not outlive the switch.
           abandon()
-          stageNoticeStore.setState({ previewError: null })
+          stageNoticeStore.setState({ previewError: null, previewHint: null })
           schedule()
-        } else if (!isSyntheticMediaPath(state.activeMedia?.path) && (state.manualStrokes !== prev.manualStrokes || state.cropBox !== prev.cropBox)) {
+          return
+        }
+        if (media && !isDemoMedia(media) && media.path !== prev.activeMedia?.path) {
+          // Same item, new source: a browser file has reached the core and can render live now.
+          schedule()
+        } else if (!isSyntheticMediaPath(media?.path) && (state.manualStrokes !== prev.manualStrokes || state.cropBox !== prev.cropBox || state.propagateMode !== prev.propagateMode)) {
           schedule()
         }
       }),
@@ -275,7 +339,8 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
         if (
           state.coverageMode !== prev.coverageMode || state.restoration !== prev.restoration
           || state.faceIdentity !== prev.faceIdentity || state.loraModules !== prev.loraModules
-          || state.upscale !== prev.upscale
+          || state.upscale !== prev.upscale || state.sensitivity !== prev.sensitivity
+          || state.performanceMode !== prev.performanceMode || state.chainUpscale !== prev.chainUpscale
         ) schedule()
       }),
       onInstantFrameRequest(schedule),

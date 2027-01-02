@@ -49,6 +49,14 @@
     color: var(--op-ink);
   }
 
+  /* Volume and shuttle speed readout beside the mute toggle. */
+  .op-timeline-strip .op-transport-meter {
+    min-width: 12ch;
+    font-family: var(--op-font-mono);
+    font-size: 0.78rem;
+    white-space: nowrap;
+  }
+
   .op-timecode-pill {
     display: inline-flex;
     align-items: center;
