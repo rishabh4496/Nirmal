@@ -2,7 +2,7 @@
  * Right-hand inspector for all four workflow modes, organized as a ReCast-inspired
  * 3D turning tab deck (`rotateY` perspective switch) + tactile 3D launch island.
  */
-import { useEffect, useState, type CSSProperties } from 'react'
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import { IconFolder, IconRefresh } from '../components/StudioIcons.tsx'
 import { ExecutionPlanPanel } from '../components/upscale/ExecutionPlanPanel.tsx'
 import { OutputPreflightPanel } from '../components/upscale/OutputPreflightPanel.tsx'
@@ -15,12 +15,12 @@ import { shallowEqual, useStageStore } from '../stores/stageStore.ts'
 import { useTimelineStore } from '../stores/timelineStore.ts'
 import { Note, Section, Segmented, Toggle } from './controls.tsx'
 import { ConvertSubtitlesSection, SubtitleSection } from './ConvertSubtitlesSection.tsx'
-import { buildDeckChecks, readBuildContext } from './deckModel.tsx'
+import { buildDeckChecks, pickerFailureMessage, readBuildContext, tabStepTarget } from './deckModel.tsx'
 import { queueSources, submitDeck, type SubmitKind } from './deckSubmit.tsx'
 import { FaceIdentitySection } from './FaceIdentitySection.tsx'
 import { LoraSection } from './LoraSection.tsx'
 import { ModelCards } from './ModelCards.tsx'
-import { CoverageSection, PresetBar, SpliceSection } from './RestorationPanels.tsx'
+import { CoverageSection, PresetBar, RestorationTuningSection, SpliceSection, UpscaleTuningSection } from './RestorationPanels.tsx'
 import { useDeckRuntime } from './useDeckRuntime.tsx'
 
 const TITLES: Record<WorkflowMode, string> = {
@@ -58,6 +58,9 @@ function tabsForMode(mode: WorkflowMode): readonly DeckTabDef[] {
   ]
 }
 
+/** Each tab's panel and tab share ids so assistive tech can pair them. */
+const panelAttrs = (id: DeckTabId) => ({ id: `deck-panel-${id}`, role: 'tabpanel', 'aria-labelledby': `deck-tab-${id}` })
+
 export function SpecialistDeck({
   connection, workflowMode, onStartRestoreNow, onAddToQueue, onOpenModelHub, className,
 }: SpecialistDeckProps) {
@@ -71,7 +74,8 @@ export function SpecialistDeck({
   }), shallowEqual)
   const media = useStageStore((s) => s.activeMedia)
   const binCount = useStageStore((s) => s.mediaBin.length)
-  useStageStore((s) => s.manualStrokes.length)
+  // Subscribing to the array reference (not its length) re-renders the checks after every brush edit.
+  useStageStore((s) => s.manualStrokes)
   useStageStore((s) => s.propagateMode)
   const timelineEdited = useTimelineStore((s) => s.spans.some((span) => !span.included)
     || (s.totalFrames > 0 && (s.trimInFrame > 0 || s.trimOutFrame < s.totalFrames - 1)))
@@ -81,6 +85,7 @@ export function SpecialistDeck({
   const [tab, setTab] = useState<DeckTabId>('models')
   const [turnDir, setTurnDir] = useState<1 | -1>(1)
   const [turnTick, setTurnTick] = useState(0)
+  const tablistRef = useRef<HTMLDivElement>(null)
 
   const tabs = tabsForMode(workflowMode)
   const activeTabIndex = Math.max(0, tabs.findIndex((t) => t.id === tab))
@@ -104,6 +109,14 @@ export function SpecialistDeck({
     setTurnTick((n) => n + 1)
   }
 
+  const onTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const target = tabStepTarget(event.key, index, tabs.length)
+    if (target === null) return
+    event.preventDefault()
+    selectTab(tabs[target]!.id)
+    tablistRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[target]?.focus()
+  }
+
   const licenseOk = licenseAccepted()
   const queue = { ...queueStore.getState(), ...config, workflowMode }
   const mode = resolveUpscaleMode(queue)
@@ -122,7 +135,7 @@ export function SpecialistDeck({
     const result = await pickOutputDirectory(key === 'output_root' ? 'Choose output folder' : 'Choose temp folder')
     const path = result.paths[0]
     if (result.status === 'selected' && path) queueActions.setOutput({ ...queueStore.getState().output, [key]: path })
-    else if (result.status !== 'cancelled') setMessage({ ok: false, text: result.message ?? 'The picker is unavailable.' })
+    else if (result.status !== 'cancelled') setMessage({ ok: false, text: pickerFailureMessage(result) })
   }
 
   const submit = async (kind: SubmitKind) => {
@@ -154,7 +167,8 @@ export function SpecialistDeck({
             className="op-deck-reset"
             title="Reset inspector settings to defaults"
             onClick={() => {
-              queueActions.reset()
+              // Keeps queued work, Overnight Mode and the chosen folders; only inspector settings reset.
+              queueActions.resetSettings()
               queueActions.setWorkflowMode(workflowMode)
             }}
           >
@@ -164,20 +178,25 @@ export function SpecialistDeck({
         </div>
         {!converting && <PresetBar />}
         <div
+          ref={tablistRef}
           className="op-deck-tabs"
           role="tablist"
           aria-label="Inspector sections"
           style={{ '--op-tab-count': tabs.length, '--op-tab-idx': activeTabIndex } as CSSProperties}
         >
           <span className="op-deck-tab-ind" aria-hidden="true" />
-          {tabs.map((item) => (
+          {tabs.map((item, index) => (
             <button
               key={item.id}
+              id={`deck-tab-${item.id}`}
               type="button"
               role="tab"
               aria-selected={resolvedTab === item.id}
+              aria-controls={`deck-panel-${item.id}`}
+              tabIndex={resolvedTab === item.id ? 0 : -1}
               className="op-deck-tab"
               onClick={() => selectTab(item.id)}
+              onKeyDown={(event) => onTabKeyDown(event, index)}
             >
               {item.label}
             </button>
@@ -190,7 +209,7 @@ export function SpecialistDeck({
         data-turn-key={turnTick}
         style={{ '--op-turn-dir': turnDir } as CSSProperties}
       >
-        <div className="op-deck-pane" data-pane-active={resolvedTab === 'models'}>
+        <div className="op-deck-pane" data-pane-active={resolvedTab === 'models'} {...panelAttrs('models')}>
           {converting ? (
             <ConvertSubtitlesSection checks={checks} availableEncoders={encoders} />
           ) : (
@@ -202,10 +221,14 @@ export function SpecialistDeck({
                     <ModelCards slot="blur" statuses={statuses} licenseOk={licenseOk} onOpenModelHub={onOpenModelHub} />
                   )}
                   <ModelCards slot="restoration" statuses={statuses} licenseOk={licenseOk} onOpenModelHub={onOpenModelHub} />
+                  <RestorationTuningSection />
                 </>
               )}
               {(workflowMode === 'upscale' || config.chainUpscale) && (
-                <ModelCards slot="upscale" statuses={statuses} licenseOk={licenseOk} onOpenModelHub={onOpenModelHub} />
+                <>
+                  <ModelCards slot="upscale" statuses={statuses} licenseOk={licenseOk} onOpenModelHub={onOpenModelHub} />
+                  <UpscaleTuningSection />
+                </>
               )}
               <Section id="chain" title="Also run">
                 {restoring && (
@@ -227,19 +250,19 @@ export function SpecialistDeck({
         </div>
 
         {restoring && (
-          <div className="op-deck-pane" data-pane-active={resolvedTab === 'identity'}>
+          <div className="op-deck-pane" data-pane-active={resolvedTab === 'identity'} {...panelAttrs('identity')}>
             <FaceIdentitySection />
             <LoraSection connection={connection} />
           </div>
         )}
 
         {restoring && (
-          <div className="op-deck-pane" data-pane-active={resolvedTab === 'splice'}>
+          <div className="op-deck-pane" data-pane-active={resolvedTab === 'splice'} {...panelAttrs('splice')}>
             <SpliceSection />
           </div>
         )}
 
-        <div className="op-deck-pane" data-pane-active={resolvedTab === 'output'}>
+        <div className="op-deck-pane" data-pane-active={resolvedTab === 'output'} {...panelAttrs('output')}>
           <div className="op-quick-output-card">
             <div className="op-quick-output-head">
               <strong>Export destination</strong>

@@ -291,6 +291,11 @@ export interface RestorationSettingsSubset {
   reference_face_path?: string | null
   selected_artifact_types?: string[] | null
   blur_backend?: BlurBackend
+  /**
+   * Normalized `[x, y, width, height]` region of interest. Optional and sent only when a crop is set.
+   * nirmal-core must accept this field before a crop can run a job; until then the request is rejected.
+   */
+  roi_box?: [number, number, number, number] | null
   /** Revamp v2 fields; omitted by older clients, defaulted by nirmal-core models_v2. */
   coverage_mode?: CoverageMode
   manual_strokes?: ManualBrushStroke[]
@@ -1398,6 +1403,7 @@ export function serializeRestorationSettings(settings: RestorationSettingsSubset
       ? {}
       : { selected_artifact_types: [...settings.selected_artifact_types] }),
     ...(settings.blur_backend == null ? {} : { blur_backend: settings.blur_backend }),
+    ...(settings.roi_box == null ? {} : { roi_box: [...settings.roi_box] as [number, number, number, number] }),
     ...(settings.coverage_mode == null ? {} : { coverage_mode: settings.coverage_mode }),
     ...(settings.manual_strokes == null
       ? {}
@@ -2668,6 +2674,14 @@ function validateSubtitleSettings(settings: SubtitleSettings | null, required: b
   return errors
 }
 
+/** True for `[x, y, width, height]` in normalized frame units with a non-empty box inside the frame. */
+export function isNormalizedRoiBox(value: unknown): value is [number, number, number, number] {
+  if (!Array.isArray(value) || value.length !== 4) return false
+  if (!value.every((entry) => typeof entry === 'number' && Number.isFinite(entry) && entry >= 0 && entry <= 1)) return false
+  const [x, y, width, height] = value as [number, number, number, number]
+  return width > 0 && height > 0 && x + width <= 1 + 1e-9 && y + height <= 1 + 1e-9
+}
+
 function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2Error[] {
   if (!isRecord(settings)) return [validationError('restoration_settings', 'restoration_settings must be an object.')]
   const errors = validateDevicePolicy(settings.device_policy, settings.device_ids, 'restoration_settings')
@@ -2681,7 +2695,7 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
     'face_enhancement_enabled', 'face_backend', 'face_identity_lock_enabled',
     'allow_non_commercial_identity_models', 'reference_face_path',
     'selected_artifact_types', 'blur_backend', 'coverage_mode', 'manual_strokes', 'face_fidelity',
-    'reference_frame_index', 'lora_modules', 'strict_auto_revert',
+    'reference_frame_index', 'lora_modules', 'strict_auto_revert', 'roi_box',
   ])
   for (const key of Object.keys(settings)) {
     if (!allowedKeys.has(key)) errors.push(validationError(`restoration_settings.${key}`, 'field is not accepted by API v2 RestorationSettings.'))
@@ -2762,6 +2776,12 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
     errors.push(validationError(
       'restoration_settings.blur_backend',
       'blur_backend must be auto, restormer_defocus, restormer_motion, or off.',
+    ))
+  }
+  if (settings.roi_box !== undefined && settings.roi_box !== null && !isNormalizedRoiBox(settings.roi_box)) {
+    errors.push(validationError(
+      'restoration_settings.roi_box',
+      'roi_box must be [x, y, width, height] with finite values in 0..1 that stay inside the frame.',
     ))
   }
   const restoreGeneralEnabled = settings.restore_general_enabled ?? true

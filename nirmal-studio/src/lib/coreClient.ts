@@ -35,8 +35,48 @@ export const disconnectedCore: CoreConnection = {
   statusMessage: 'The desktop core runtime is not connected.',
 }
 
+/** Dev-server route that reports a locally running nirmal-core (see vite.config.ts). */
+export const DEV_CORE_BRIDGE_PATH = '/__nirmal_dev_core'
+const DEV_CORE_BRIDGE_TIMEOUT_MS = 800
+
+/**
+ * Asks the Vite dev server whether nirmal-core is running. Any failure (no dev server, a production
+ * build, a timeout, a malformed body) means "not bridged", so the caller keeps the preview state.
+ */
+async function readDevCoreBridge(): Promise<CoreConnection | null> {
+  if (typeof window === 'undefined' || typeof window.location?.origin !== 'string' || !window.location.origin.startsWith('http')) {
+    return null
+  }
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), DEV_CORE_BRIDGE_TIMEOUT_MS)
+  try {
+    const response = await fetch(`${window.location.origin}${DEV_CORE_BRIDGE_PATH}`, {
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+    if (!response.ok) return null
+    const payload: unknown = await response.json()
+    if (!isRecord(payload) || payload.connected !== true) return null
+    if (typeof payload.port !== 'number' || !Number.isInteger(payload.port) || payload.port <= 0) return null
+    if (typeof payload.sessionToken !== 'string' || payload.sessionToken.length === 0) return null
+    return {
+      connected: true,
+      port: payload.port,
+      sessionToken: payload.sessionToken,
+      statusMessage: typeof payload.statusMessage === 'string' ? payload.statusMessage : 'Connected to nirmal-core through the dev bridge.',
+    }
+  } catch {
+    return null
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
 export async function loadCoreConnection(): Promise<CoreConnection> {
   if (!isTauri()) {
+    const bridged = await readDevCoreBridge()
+    if (bridged) return bridged
     return {
       ...disconnectedCore,
       statusMessage: 'Browser preview only. Launch the Nirmal Studio desktop app to connect to nirmal-core.',
@@ -109,6 +149,9 @@ export interface ScanSubscription {
   close: () => void
 }
 
+/** Consecutive failed reconnects before the scan stream gives up; a successful auth resets the count. */
+export const SCAN_RECONNECT_ATTEMPT_LIMIT = 8
+
 export function subscribeToScanJob(
   connection: CoreConnection,
   jobId: string,
@@ -121,6 +164,7 @@ export function subscribeToScanJob(
   let socket: WebSocket | null = null
   let reconnectTimer: number | null = null
   let retryDelay = 500
+  let reconnectAttempts = 0
   let lastSequence = Math.max(0, afterSequence)
   let closed = false
   let authenticated = false
@@ -164,6 +208,7 @@ export function subscribeToScanJob(
       if (frame.type === 'auth.ok') {
         authenticated = true
         retryDelay = 500
+        reconnectAttempts = 0
         currentSocket.send(JSON.stringify({ type: 'subscribe', job_ids: [jobId], after_seq: lastSequence }))
         if (!scanStageComplete && !terminal) {
           publishStatus('running', 'Connected to live scan telemetry.')
@@ -295,6 +340,17 @@ export function subscribeToScanJob(
         publishStatus('failed', 'Core rejected the session or job subscription.')
         return
       }
+      if (reconnectAttempts >= SCAN_RECONNECT_ATTEMPT_LIMIT) {
+        // Stop retrying forever against a core that is gone; the job itself keeps running on the core.
+        terminal = true
+        scanStageComplete = false
+        publishStatus(
+          'failed',
+          'Live telemetry stopped after repeated reconnect attempts. The job keeps running in nirmal-core; reopen it to resume telemetry.',
+        )
+        return
+      }
+      reconnectAttempts += 1
       publishStatus(
         scanStageComplete ? 'stage-complete' : 'running',
         scanStageComplete

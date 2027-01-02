@@ -2,7 +2,8 @@
 import type { PreflightCheck } from '../components/upscale/types.ts'
 import { validateLocalOutputFilePath } from '../components/upscale/outputPathValidation.ts'
 import type { CoreConnection } from '../lib/coreClient.ts'
-import { validateCreateJobRequest } from '../lib/upscaleApiV2.ts'
+import { isNormalizedRoiBox, validateCreateJobRequest } from '../lib/upscaleApiV2.ts'
+import type { PickerResult } from '../lib/upscalePicker.ts'
 import type { MediaBinItem } from '../contracts/opticalStudioContract.ts'
 import { buildJobRequestFrom, resolveUpscaleMode, type QueueStoreState, type V2BuildContext } from '../stores/queueStore.ts'
 import { stageStore } from '../stores/stageStore.ts'
@@ -50,9 +51,45 @@ export function parseHubStatuses(payload: unknown): Record<string, InstallState>
   return result
 }
 
-const joinPath = (root: string, name: string): string => {
-  const separator = root.startsWith('/') ? '/' : '\\'
-  return `${root.replace(/[\\/]+$/, '')}${separator}${name}`
+/**
+ * Joins a folder and a file name with one separator. Folders may mix `/` and `\` (a pasted path, or one
+ * typed by hand); the result uses `\` for Windows drive paths and `/` for POSIX roots. A leading UNC
+ * prefix is kept intact so the validator still rejects it rather than reading it as a local path.
+ */
+export const joinPath = (root: string, name: string): string => {
+  const isWindows = /^[a-z]:/i.test(root) || root.includes('\\')
+  const separator = isWindows ? '\\' : '/'
+  const uncPrefix = root.match(/^\\\\/)?.[0] ?? ''
+  const body = root.slice(uncPrefix.length).replace(/[\\/]+/g, separator).replace(/[\\/]+$/, '')
+  return `${uncPrefix}${body}${separator}${name}`
+}
+
+/** Roving-focus target for a tab-list key press (arrows wrap, Home/End jump), or null for keys it ignores. */
+export function tabStepTarget(key: string, index: number, count: number): number | null {
+  if (count <= 0) return null
+  if (key === 'ArrowRight') return (index + 1) % count
+  if (key === 'ArrowLeft') return (index - 1 + count) % count
+  if (key === 'Home') return 0
+  if (key === 'End') return count - 1
+  return null
+}
+
+/** Names the reason a folder or file picker returned no usable path. */
+export function pickerFailureMessage(result: Pick<PickerResult, 'status' | 'message'>): string {
+  if (result.message) return result.message
+  return result.status === 'selected' ? 'The picker did not return a path.' : 'The picker is unavailable.'
+}
+
+/** Converts the stage crop frame's normalized corners `[x0, y0, x1, y1]` to the `[x, y, width, height]` wire form. */
+export function cropCornersToRoiBox(corners: readonly [number, number, number, number] | null): [number, number, number, number] | null {
+  if (!corners) return null
+  const clamp = (value: number) => Math.min(1, Math.max(0, value))
+  const x = clamp(Math.min(corners[0], corners[2]))
+  const y = clamp(Math.min(corners[1], corners[3]))
+  const width = clamp(Math.max(corners[0], corners[2])) - x
+  const height = clamp(Math.max(corners[1], corners[3])) - y
+  const box: [number, number, number, number] = [x, y, width, height]
+  return isNormalizedRoiBox(box) ? box : null
 }
 
 /** Returns a reason when the output folder cannot be used, otherwise null. */
@@ -78,7 +115,9 @@ export function readBuildContext(licenseAccepted: boolean): V2BuildContext {
   const spanFrames: [number, number] | null = totalFrames <= 0
     ? null
     : selected ? [selected.startFrame, Math.min(selected.endFrame, totalFrames - 1)] : [trimInFrame, trimOutFrame]
-  return { manualStrokes, propagateMode, spanFrames, licenseAccepted }
+  // Crop is not sent to nirmal-core yet: RestorationSettings is extra="forbid" and has no roi_box field,
+  // so forwarding it would reject every job with a crop box. Re-enable once Core accepts roi_box.
+  return { manualStrokes, propagateMode, spanFrames, licenseAccepted, cropBox: null }
 }
 
 export interface DeckCheckInput {
@@ -115,6 +154,9 @@ export function buildDeckChecks({ connection, queue, activeMedia, context, timel
       add('still-coverage', 'Still image', 'blocked', 'The still-image route supports Auto Spans coverage only.')
     } else {
       add('still-route', 'Still image', 'warning', 'Specialist model, LoRA and reference selections are not sent for images.')
+    }
+    if (queue.faceIdentity.face_identity_lock_enabled && !queue.faceIdentity.reference_face_path) {
+      add('still-identity-reference', 'Face identity', 'blocked', 'Identity lock on an image needs a reference face image.')
     }
   }
 

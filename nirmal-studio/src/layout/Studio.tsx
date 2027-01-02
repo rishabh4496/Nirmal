@@ -1,12 +1,16 @@
-import { useEffect, useRef, type CSSProperties } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { BatchSummaryView } from '../components/upscale/types'
-import { applyApiV2EventToBatches, batchHasActiveWork, mergeBatchSnapshot } from '../components/upscale/v2QueueState'
+import {
+  ACTIVE_ITEM_STATES, applyApiV2EventToBatches, batchHasActiveWork, computeItemProgress, mergeBatchSnapshot,
+} from '../components/upscale/v2QueueState'
 import { SpecialistDeck } from '../deck/SpecialistDeck'
 import { LiveTerminalDrawer } from '../drawers/LiveTerminalDrawer'
-import { OvernightQueueDrawer } from '../drawers/OvernightQueueDrawer'
+import { OvernightQueueDrawer, syncQueueToOvernightAndTelemetry } from '../drawers/OvernightQueueDrawer'
 import { ProblemFinderDrawer } from '../drawers/ProblemFinderDrawer'
 import { TimelineStrip } from '../editor/TimelineStrip'
 import type { CoreConnection } from '../lib/coreClient'
+import type { BottomDrawerId } from '../contracts/opticalStudioContract'
+import type { TelemetryFrame } from '../lib/telemetry_types'
 import { createUpscaleApiV2Client } from '../lib/upscaleApiV2'
 import { Scene } from '../scene/Scene'
 import { scenePrefsActions, useScenePrefs } from '../scene/scenePrefsStore'
@@ -20,6 +24,9 @@ import { timelineStore } from '../stores/timelineStore'
 import { MediaBinSidebar } from './MediaBinSidebar'
 import { Splitter } from './Splitter'
 import { TopBar, type TopBarProps } from './TopBar'
+
+/** API v2 events that move progress; each one refreshes the live telemetry projection. */
+const PROGRESS_EVENT_TYPES: ReadonlySet<string> = new Set(['upscale.progress', 'part.progress', 'batch.item'])
 
 export interface StudioNotice {
   tone: 'info' | 'error'
@@ -47,6 +54,50 @@ export function jumpToFrame(frameIndex: number) {
   const { totalFrames, fps } = timelineStore.getState()
   const frame = Math.max(0, Math.min(Math.round(frameIndex), Math.max(0, totalFrames - 1)))
   timelineStore.setState({ currentFrame: frame, currentTimeSeconds: frame / (fps || 24), isPlaying: false })
+}
+
+/**
+ * The bottom dock stays mounted while a countdown runs, so the abortable sleep timer is visible even
+ * with every drawer closed. Otherwise a closed dock is hidden.
+ */
+export function isBottomDockHidden(activeDrawer: BottomDrawerId, overnightRemaining: number | null): boolean {
+  return activeDrawer === 'none' && overnightRemaining === null
+}
+
+/**
+ * Projects the active v2 item onto the frozen TelemetryFrame shape: live FPS from observed throughput,
+ * stage, stage and overall progress, and ETA. Null when nothing is running, so the FPS readout clears.
+ */
+export function telemetryFrameFromBatches(batches: readonly BatchSummaryView[]): TelemetryFrame | null {
+  const items = batches.flatMap((batch) => batch.items)
+  const active = items.find((item) => ACTIVE_ITEM_STATES.has(item.state))
+  if (!active) return null
+  const measurement = computeItemProgress(active)
+  const ratio = measurement.ratio
+  const countable = items.filter((item) => item.state !== 'rejected' && item.state !== 'skipped')
+  const completed = countable.filter((item) => item.state === 'completed').length
+  const overall = countable.length > 0 ? ((completed + (ratio ?? 0)) / countable.length) * 100 : null
+  const throughput = active.observed_throughput
+  return {
+    fps_current: throughput?.unit === 'frames/s' && Number.isFinite(throughput.value) ? throughput.value : null,
+    fps_avg: null,
+    vram_used_mb: null,
+    vram_total_mb: null,
+    stage_name: active.stage ?? null,
+    stage_pct: ratio === null ? null : Math.round(ratio * 100),
+    overall_pct: overall === null ? null : Math.round(overall),
+    eta_sec: active.observed_eta?.seconds ?? null,
+    skipped_frames: 0,
+    reconstructed_frames: 0,
+    bottleneck_stage: null,
+    worker_pid: null,
+  }
+}
+
+/** Mirrors the queue into the job state and the live frame so StageSteps and the GPU pill track v2 work. */
+export function syncTelemetryFromBatches(batches: readonly BatchSummaryView[]): void {
+  syncQueueToOvernightAndTelemetry(batches)
+  telemetryStore.setState({ telemetryFrame: telemetryFrameFromBatches(batches) })
 }
 
 /** Keeps accepted batches live: one HTTP snapshot per batch, then the v2 event stream. */
@@ -78,7 +129,10 @@ function useBatchUpdates(connection: CoreConnection, onError: (message: string) 
     const subscription = client.subscribeEvents({
       batchIds: ids,
       afterSeqByBatch: Object.fromEntries(queueStore.getState().batches.map((batch) => [batch.batch_id, batch.event_cursor ?? 0])),
-      onEvent: (event) => update((byId) => applyApiV2EventToBatches(byId, event)),
+      onEvent: (event) => {
+        update((byId) => applyApiV2EventToBatches(byId, event))
+        if (PROGRESS_EVENT_TYPES.has(event.type)) syncTelemetryFromBatches(queueStore.getState().batches)
+      },
       onError: (error) => onError(error.message.split(token).join('[redacted]')),
     })
     return () => { active = false; subscription.close() }
@@ -99,10 +153,19 @@ export function Studio({
   const liteMode = useScenePrefs((state) => state.liteMode)
   const workflowMode = useQueueStore((state) => state.workflowMode)
   const activeDrawer = useQueueStore((state) => state.activeBottomDrawer)
+  const overnightRemaining = useQueueStore((state) => state.overnightRemainingSeconds)
   const isInferring = useTelemetryStore((state) => state.isInferring)
   const isStillImage = useStageStore((state) => state.activeMedia?.mediaKind === 'image')
+  const [viewportHeight, setViewportHeight] = useState(() => (typeof window === 'undefined' ? 900 : window.innerHeight))
   const closeDrawer = () => queueStore.setState({ activeBottomDrawer: 'none' })
   useBatchUpdates(connection, onError)
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const onResize = () => setViewportHeight(window.innerHeight)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
 
   useEffect(() => {
     document.documentElement.setAttribute('data-nirmal-theme', getOpticalTheme(theme).colorScheme === 'light' ? 'paper' : 'mineral')
@@ -114,12 +177,14 @@ export function Studio({
     return () => document.documentElement.removeAttribute('data-rendering')
   }, [isInferring])
 
+  // Half the live viewport, so a window resized smaller keeps the drawer on screen; the saved height is kept.
+  const bottomMax = Math.min(PANEL_LIMITS.bottom.max, Math.round(viewportHeight * 0.5))
+  const drawerHeight = Math.max(PANEL_LIMITS.bottom.min, Math.min(bottomHeight, bottomMax))
   const sizes = {
     '--op-left-bin-w': `${leftWidth}px`,
     '--op-right-deck-w': `${rightWidth}px`,
-    '--op-bottom-drawer-h': `${bottomHeight}px`,
+    '--op-bottom-drawer-h': `${drawerHeight}px`,
   } as CSSProperties
-  const bottomMax = Math.min(PANEL_LIMITS.bottom.max, Math.round((typeof window === 'undefined' ? 900 : window.innerHeight) * 0.5))
 
   return (
     <div ref={rootRef} className="op-studio-root" data-optical-theme={theme} data-workflow-mode={workflowMode} style={sizes}>
@@ -206,7 +271,7 @@ export function Studio({
           onCommit={(px) => themeStore.setState({ bottomDrawerHeightPx: px })}
         />
       ) : null}
-      <div className="op-bottom-dock op-floating-island" hidden={activeDrawer === 'none'}>
+      <div className="op-bottom-dock op-floating-island" hidden={isBottomDockHidden(activeDrawer, overnightRemaining)}>
         <OvernightQueueDrawer connection={connection} open={activeDrawer === 'queue'} onClose={closeDrawer} onOpenOutputFile={onOpenOutputFile} />
         <ProblemFinderDrawer open={activeDrawer === 'problems'} onClose={closeDrawer} onJumpToFrame={jumpToFrame} />
         <LiveTerminalDrawer connection={connection} open={activeDrawer === 'terminal'} onClose={closeDrawer} />

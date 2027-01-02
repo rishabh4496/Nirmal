@@ -118,13 +118,12 @@ let previewInferring = false
 const inferringFor = (jobState: CanonicalJobState): boolean => previewInferring || INFERRING_STATES.has(jobState)
 
 export const telemetryActions = {
+  /** Reports the probe only. The CPU fallback flag is owned by `allowDiagnosticCpuFallback`, never by a probe. */
   setGpuPreflight(gpuPreflight: GpuPreflightStatus | null): void {
     telemetryStore.setState({
       gpuPreflight,
       activeRung: gpuPreflight?.active_rung ?? null,
       vramTier: gpuPreflight?.vram_tier ?? null,
-      allowDiagnosticCpuFallback: gpuPreflight?.diagnostic_cpu_fallback_allowed
-        ?? telemetryStore.getState().allowDiagnosticCpuFallback,
     })
     telemetryActions.refreshProblems()
   },

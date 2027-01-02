@@ -8,6 +8,7 @@ import {
 } from '../lib/modelHubClient'
 import { pickUpscaleFolder } from '../lib/upscalePicker'
 import { ModelHubCardList, isNonCommercial } from './ModelHubCardList'
+import { trapTabKey, useRestoreFocus } from './PreferencesModal'
 
 export interface ModelHubDrawerProps {
   connection: CoreConnection
@@ -61,6 +62,8 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
   const [rootInput, setRootInput] = useState('')
   const modelsRef = useRef(models)
   modelsRef.current = models
+  const dialogRef = useRef<HTMLElement>(null)
+  useRestoreFocus(open)
 
   const refresh = useCallback(async () => {
     if (!connection.connected) {
@@ -84,7 +87,10 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
 
   useEffect(() => {
     if (!open) return
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+      else trapTabKey(event, dialogRef.current)
+    }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [open, onClose])
@@ -134,16 +140,26 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
     }
   }
 
-  const recordChoice = async (next: boolean) => {
+  /** Resolves true only when Core has the choice, so a download is never started on a choice Core does not hold. */
+  const recordChoice = async (next: boolean): Promise<boolean> => {
     storeLicenseChoice(next)
     setAccepted(next)
-    if (connection.connected && connection.port !== null) {
-      const recorded = await pushLicenseChoice(`http://127.0.0.1:${connection.port}`, { Authorization: `Bearer ${connection.sessionToken}` })
-      if (!recorded) setStatus('Nirmal Core did not record the license choice; it is saved on this device.')
+    if (!connection.connected || connection.port === null) {
+      setStatus('Nirmal Core is not connected, so the license choice is saved on this device only.')
+      return false
     }
+    const recorded = await pushLicenseChoice(`http://127.0.0.1:${connection.port}`, { Authorization: `Bearer ${connection.sessionToken}` })
+    if (!recorded) setStatus('Nirmal Core did not record the license choice; it is saved on this device.')
+    return recorded
   }
 
   const download = (model: HubModelEntry) => run(model.model_id, () => startModelDownload(connection, model.model_id))
+
+  const acceptAndDownload = async (model: HubModelEntry) => {
+    if (!(await recordChoice(true))) return
+    setPending(null)
+    await download(model)
+  }
 
   const requestDownload = (model: HubModelEntry) => {
     if (isNonCommercial(model) && !licenseAccepted()) setPending(model)
@@ -179,7 +195,7 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
   return (
     <div className="op-hub-backdrop" onPointerDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
       <style>{HUB_STYLES}</style>
-      <section className="op-hub-drawer" role="dialog" aria-modal="true" aria-label="Model Hub">
+      <section ref={dialogRef} className="op-hub-drawer" role="dialog" aria-modal="true" aria-label="Model Hub">
         <div className="op-hub-row" style={{ justifyContent: 'space-between' }}>
           <h2>Model Hub</h2>
           <div className="op-hub-row">
@@ -207,7 +223,7 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
               Review the publisher's license at the source link before downloading.
             </p>
             <div className="op-hub-row">
-              <button type="button" onClick={() => { const model = pending; setPending(null); void recordChoice(true).then(() => download(model)) }}>Accept and download</button>
+              <button type="button" onClick={() => { if (pending) void acceptAndDownload(pending) }}>Accept and download</button>
               <button type="button" onClick={() => setPending(null)}>Not now</button>
             </div>
           </div>

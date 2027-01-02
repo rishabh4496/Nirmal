@@ -118,6 +118,8 @@ export interface V2BuildContext {
   /** Inclusive frame range bbox-tracked strokes propagate across. */
   spanFrames: [number, number] | null
   licenseAccepted: boolean
+  /** Normalized `[x, y, width, height]` region of interest from the stage crop frame, or null for the full frame. */
+  cropBox?: [number, number, number, number] | null
 }
 
 export function resolveUpscaleMode(state: QueueStoreState): UpscaleMode | null {
@@ -147,6 +149,7 @@ export function buildRestorationSettings(state: QueueStoreState, context: V2Buil
   })
   const deblur = workflowMode === 'deblur'
   const detector = sensitivity === 'aggressive' ? 'high' : 'normal'
+  const cropBox = context.cropBox ?? null
   return {
     ...restoration,
     sensitivity: detector,
@@ -156,7 +159,9 @@ export function buildRestorationSettings(state: QueueStoreState, context: V2Buil
     selected_artifact_types: coverageMode !== 'auto_spans'
       ? null
       : deblur ? [...DEBLUR_ARTIFACT_TYPES] : restoration.selected_artifact_types ?? null,
-    blur_backend: deblur && restoration.blur_backend === 'off' ? 'auto' : restoration.blur_backend,
+    // Only the deblur route runs a blur backend; a blur choice left over from deblur must not reach de-mosaic jobs.
+    blur_backend: deblur ? (restoration.blur_backend === 'off' || restoration.blur_backend === undefined ? 'auto' : restoration.blur_backend) : 'off',
+    ...(cropBox ? { roi_box: cropBox } : {}),
     coverage_mode: coverageMode,
     full_frame: coverageMode === 'full_frame',
     manual_strokes: strokes,
@@ -391,5 +396,24 @@ export const queueActions = {
     clearCountdownTimer()
     armedBaseline = null
     queueStore.setState(INITIAL_QUEUE_STATE)
+  },
+  /**
+   * The deck's Reset: every inspector setting returns to its default, but queued work, Overnight Mode,
+   * any running countdown, the open drawer and the chosen output/temp folders are kept.
+   */
+  resetSettings(): void {
+    const current = state()
+    queueStore.setState({
+      ...INITIAL_QUEUE_STATE,
+      batches: current.batches,
+      overnight: current.overnight,
+      overnightRemainingSeconds: current.overnightRemainingSeconds,
+      activeBottomDrawer: current.activeBottomDrawer,
+      output: {
+        ...INITIAL_QUEUE_STATE.output,
+        output_root: current.output.output_root,
+        temp_root: current.output.temp_root,
+      },
+    })
   },
 }

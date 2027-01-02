@@ -8,10 +8,10 @@ import {
   restoreStillImageV2,
   type UpscaleSource,
 } from '../lib/upscaleApiV2.ts'
-import { queueActions, queueStore } from '../stores/queueStore.ts'
+import { queueActions, queueStore, type QueueStoreState } from '../stores/queueStore.ts'
 import { stageStore } from '../stores/stageStore.ts'
 import { telemetryActions } from '../stores/telemetryStore.ts'
-import { readBuildContext, stillOutputPath } from './deckModel.tsx'
+import { LTX_MODEL_ID, readBuildContext, stillOutputPath } from './deckModel.tsx'
 
 export type SubmitKind = 'now' | 'queue'
 export interface SubmitResult {
@@ -19,15 +19,24 @@ export interface SubmitResult {
   message: string
 }
 
+/** The LTX de-mosaic model and identity lock are the non-commercial paths the license gate covers. */
+function requiresNonCommercialLicense(queue: QueueStoreState): boolean {
+  return queue.restoration.model_id === LTX_MODEL_ID || queue.faceIdentity.face_identity_lock_enabled
+}
+
 export function coreBaseUrl(connection: CoreConnection): string | null {
   return connection.connected && connection.port !== null ? `http://127.0.0.1:${connection.port}` : null
 }
 
-/** Brush strokes and reference frames belong to one file, so those runs never fan out. */
+/**
+ * Brush strokes and an active face reference belong to one file, so those runs never fan out.
+ * A frame reference only binds while face work is on; a leftover frame index must not pin the queue.
+ */
 export function queueSources(): UpscaleSource[] {
   const { mediaBin, activeMedia } = stageStore.getState()
   const { coverageMode, faceIdentity } = queueStore.getState()
-  const mediaBound = coverageMode === 'manual_brush' || faceIdentity.reference_frame_index != null
+  const faceActive = faceIdentity.face_enhancement_enabled || faceIdentity.face_identity_lock_enabled
+  const mediaBound = coverageMode === 'manual_brush' || (faceActive && faceIdentity.reference_frame_index != null)
   const videos = mediaBound ? [activeMedia] : mediaBin
   return videos.flatMap((item) => (item && item.mediaKind === 'video' ? [{ kind: 'file' as const, path: item.path }] : []))
 }
@@ -49,11 +58,21 @@ export async function submitDeck(
 
   const config = { baseUrl, token: connection.sessionToken, ...(fetchImpl ? { fetchImpl } : {}) }
   const accepted = licenseAccepted()
-  await pushLicenseChoice(baseUrl, { Authorization: `Bearer ${connection.sessionToken}` }, fetchImpl ?? fetch)
   const queue = queueStore.getState()
+  const face = queue.faceIdentity
+
+  // A still image has no reference frame, so identity lock there needs a reference image file.
+  if (media.mediaKind === 'image' && face.face_identity_lock_enabled && !face.reference_face_path) {
+    return { ok: false, message: 'Identity lock on an image needs a reference face image. Choose one in Face & LoRA.' }
+  }
+
+  const recorded = await pushLicenseChoice(baseUrl, { Authorization: `Bearer ${connection.sessionToken}` }, fetchImpl ?? fetch)
+  // Core must hold the license choice before it runs a non-commercial model; otherwise the run could be refused or mis-recorded.
+  if (!recorded && requiresNonCommercialLicense(queue)) {
+    return { ok: false, message: 'Nirmal Core did not record the non-commercial license choice, so nothing was started. Check the connection and try again.' }
+  }
 
   if (media.mediaKind === 'image') {
-    const face = queue.faceIdentity
     const result = await restoreStillImageV2(config, {
       input_path: media.path,
       output_path: stillOutputPath(queue.output.output_root, media.name),
