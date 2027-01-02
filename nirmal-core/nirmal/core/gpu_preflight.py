@@ -86,6 +86,8 @@ class _Probe:
     torch_compile_available: bool = False
     torch_sdpa_available: bool = False
     pynv_codec_available: bool = False
+    tensorrt_installed: bool = False
+    trt_rtx_installed: bool = False
 
 
 def diagnostic_cpu_fallback_allowed(value: bool | None = None) -> bool:
@@ -132,6 +134,35 @@ def _available_module(module_name: str) -> bool:
         return PathFinder.find_spec(module_name) is not None
     except (ImportError, ValueError, AttributeError):
         return False
+
+
+def _probe_trt_rtx_runtime() -> tuple[bool, bool]:
+    """Return TensorRT-RTX install presence separately from a usable runtime probe."""
+    installed = _available_module("tensorrt_rtx")
+    if not installed:
+        return False, False
+    try:
+        runtime = importlib.import_module("tensorrt_rtx")
+        logger_type = getattr(runtime, "Logger", None)
+        runtime_type = getattr(runtime, "Runtime", None)
+        builder_type = getattr(runtime, "Builder", None)
+        if callable(runtime_type):
+            if callable(logger_type):
+                logger = logger_type(getattr(logger_type, "ERROR", 0))
+                runtime_type(logger)
+            else:
+                runtime_type()
+        elif callable(builder_type):
+            if callable(logger_type):
+                logger = logger_type(getattr(logger_type, "ERROR", 0))
+                builder_type(logger)
+            else:
+                builder_type()
+        else:
+            return True, False
+    except Exception:  # noqa: BLE001 - a load/init failure is not runtime capability
+        return True, False
+    return True, True
 
 
 def _probe() -> _Probe:
@@ -194,11 +225,12 @@ def _probe() -> _Probe:
     except Exception:
         pass
 
-    trt_rtx_available = _available_module("tensorrt_rtx")
-    tensorrt_available = trt_rtx_available or any(
+    trt_rtx_installed, trt_rtx_available = _probe_trt_rtx_runtime()
+    tensorrt_installed = trt_rtx_installed or any(
         _available_module(name)
         for name in ("tensorrt", "torch_tensorrt")
     )
+    tensorrt_available = tensorrt_installed or trt_rtx_available
     if not tensorrt_available:
         try:
             if _available_module("onnxruntime"):
@@ -218,6 +250,8 @@ def _probe() -> _Probe:
         wddm_mode=wddm_mode,
         tensorrt_available=tensorrt_available,
         trt_rtx_available=trt_rtx_available,
+        tensorrt_installed=tensorrt_installed,
+        trt_rtx_installed=trt_rtx_installed,
         ort_cuda_available=ort_cuda,
         torch_compile_available=torch_compile_available,
         torch_sdpa_available=torch_sdpa_available,
@@ -248,14 +282,13 @@ def probe_gpu_preflight(*, allow_diagnostic_cpu_fallback: bool | None = None) ->
     probe = _probe()
     allowed = diagnostic_cpu_fallback_allowed(allow_diagnostic_cpu_fallback)
     gpu_present = probe.nvidia_gpu_detected or probe.cuda_available
-    trt_ready = probe.cuda_available and probe.tensorrt_available
     trt_rtx_ready = probe.cuda_available and (
         probe.tensorrt_available if probe.trt_rtx_available is None else probe.trt_rtx_available
     )
     ort_ready = probe.cuda_available and probe.ort_cuda_available and probe.torch_sdpa_available
     compile_ready = probe.cuda_available and probe.torch_compile_available
 
-    if trt_ready:
+    if trt_rtx_ready:
         rung = RUNG_1
     elif ort_ready or compile_ready:
         rung = RUNG_2
