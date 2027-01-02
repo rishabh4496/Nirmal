@@ -3775,6 +3775,7 @@ class _InstantFrameWsRequest(BaseModel):
     restoration_strength: float = Field(default=1.05, ge=0.2, le=1.5)
     sensitivity: Literal["low", "normal", "balanced", "high", "aggressive"] | None = "balanced"
     restore_general_enabled: bool | None = True
+    demosaic_enabled: bool | None = None
     performance_mode: Literal["turbo_trt", "balanced", "cinema"] | None = "balanced"
     blur_backend: str = "auto"
     face_identity: _FaceIdentityBody | None = None
@@ -5187,7 +5188,11 @@ def _run_native_ws_specialist_pass(
             detail = str(exc).strip()[:240] or type(exc).__name__
             raise _PreviewFault(503, "convert_preview_failed", f"Conversion preview failed: {detail}") from exc
 
-    needs_demosaic = request.restore_general_enabled is not False and mode in {"demosaic", "demosaic_and_upscale", "multi"}
+    needs_demosaic = (
+        request.restore_general_enabled is not False
+        and request.demosaic_enabled is not False
+        and mode in {"demosaic", "demosaic_and_upscale", "multi"}
+    )
     needs_deblur = request.restore_general_enabled is not False and (
         mode == "deblur" or (mode == "multi" and request.blur_backend != "off")
     )

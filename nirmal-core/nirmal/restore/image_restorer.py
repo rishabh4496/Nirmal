@@ -21,6 +21,7 @@ Run from the command line::
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import math
@@ -144,6 +145,8 @@ class ImageRestoreConfig:
             raise TypeError("restoration_model_id must be a string or None")
         if self.upscale_model_id is not None and not isinstance(self.upscale_model_id, str):
             raise TypeError("upscale_model_id must be a string or None")
+        if self.upscale_enabled and not (self.upscale_model_id and self.upscale_model_id.strip()):
+            raise ValueError("upscale_enabled requires a non-empty upscale_model_id")
         if isinstance(self.face_fidelity, bool) or not isinstance(self.face_fidelity, (int, float)):
             raise TypeError("face_fidelity must be a number")
         if not math.isfinite(float(self.face_fidelity)) or not 0.0 <= float(self.face_fidelity) <= 1.0:
@@ -229,6 +232,16 @@ def restore_image(
         width=width,
         height=height,
     )
+    if not cfg.restore_general_enabled:
+        # Keep only blur-specialist regions when the general mosaic pass is off.
+        # MultiSpecialistOrchestrator uses restore_general_enabled to remove
+        # general regions, so it receives this already-filtered set with the
+        # matching image config below.
+        regions = tuple(
+            region
+            for region in regions
+            if cfg.blur_rescue_enabled and region.kind == "localized_blur"
+        )
     if cfg.roi_box is not None and regions:
         rx, ry, rw, rh = cfg.roi_box
         roi_x0 = max(0, min(width, math.floor(float(rx) * width)))
@@ -259,6 +272,17 @@ def restore_image(
         restored[~mask] = rgb[~mask]
         timings["restore"] = time.perf_counter() - stage_started
 
+    if cfg.upscale_enabled:
+        stage_started = time.perf_counter()
+        restored, decoded_alpha = _upscale_image(
+            restored,
+            decoded.alpha,
+            model_id=str(cfg.upscale_model_id),
+            scale_factor=float(cfg.scale_factor),
+        )
+        decoded = _Decoded(restored, decoded_alpha, decoded.icc_profile)
+        timings["upscale"] = time.perf_counter() - stage_started
+
     stage_started = time.perf_counter()
     suffix = destination.suffix.lower()
     lossless = suffix not in _JPEG_SUFFIXES
@@ -278,14 +302,22 @@ def restore_image(
         measured: int | None = None
         exact = False
         if cfg.verify_outside_mask:
-            measured = _verify_written(
-                temp_path,
-                source_rgb=rgb,
-                source_alpha=decoded.alpha,
-                mask=mask,
-                lossless=lossless,
-            )
-            exact = measured == 0
+            if cfg.upscale_enabled:
+                _verify_upscaled_written(
+                    temp_path,
+                    expected_rgb=restored,
+                    expected_alpha=decoded.alpha,
+                    lossless=lossless,
+                )
+            else:
+                measured = _verify_written(
+                    temp_path,
+                    source_rgb=rgb,
+                    source_alpha=decoded.alpha,
+                    mask=mask,
+                    lossless=lossless,
+                )
+                exact = measured == 0
         timings["verify"] = time.perf_counter() - stage_started
         os.replace(temp_path, destination)
     except BaseException:
@@ -295,8 +327,8 @@ def restore_image(
     return ImageRestoreResult(
         input_path=str(source),
         output_path=str(destination),
-        width=width,
-        height=height,
+        width=int(restored.shape[1]),
+        height=int(restored.shape[0]),
         regions=regions,
         clean_passthrough=clean_passthrough,
         outside_mask_exact_verified=exact,
@@ -386,10 +418,112 @@ def _detect_regions(
     detections = scanner.detect(0, rgb, threshold=threshold)
     regions: list[RegionPlan] = []
     for detection in detections or ():
+        if float(detection.score) < threshold:
+            continue
         plan = _region_from_detection(detection, width=width, height=height)
         if plan is not None:
             regions.append(plan)
     return tuple(regions)
+
+
+def _upscale_image(
+    rgb: np.ndarray,
+    alpha: np.ndarray | None,
+    *,
+    model_id: str,
+    scale_factor: float,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Run the verified local Spandrel model, then fit its native output to target scale."""
+    from nirmal.api.model_hub import LocalRuntime
+    from nirmal.upscale.contract import FrameIdentity, StreamGeometry, WindowSpec
+    from nirmal.upscale.spandrel_adapter import create_spandrel_adapter
+
+    source_height, source_width = int(rgb.shape[0]), int(rgb.shape[1])
+    status = LocalRuntime().upscale_status(model_id)
+    if not status.available or not status.weights_root:
+        raise RuntimeError(
+            f"The selected upscale model {model_id!r} is not verified and available locally."
+        )
+    geometry = StreamGeometry(
+        width=source_width,
+        height=source_height,
+        pix_fmt="rgb24",
+        color_primaries=None,
+        color_transfer=None,
+        color_space=None,
+        color_range=None,
+        fps_num=1,
+        fps_den=1,
+        frame_count=1,
+        time_base_num=1,
+        time_base_den=1,
+    )
+    adapter: Any = None
+    try:
+        adapter = create_spandrel_adapter(
+            model_id,
+            status.weights_root,
+            geometry,
+            device_policy="auto",
+        )
+        capabilities = adapter.capabilities()
+        native_scale = max((float(value) for value in capabilities.scale_factors), default=0.0)
+        if native_scale < scale_factor:
+            raise ValueError(
+                f"The selected upscale model supports up to {native_scale:g}x; "
+                f"the requested target is {scale_factor:g}x."
+            )
+        identity = FrameIdentity(0, 0, 1, 1)
+        outputs = adapter.process_window(
+            [np.ascontiguousarray(rgb, dtype=np.uint8)],
+            WindowSpec(0, 1, 0, 0),
+            [identity],
+        )
+        if len(outputs) != 1 or outputs[0].identity != identity:
+            raise RuntimeError("The selected upscaler changed still-image identity or count.")
+        upscaled = np.asarray(outputs[0].pixels)
+        expected_native = (source_height * int(native_scale), source_width * int(native_scale), 3)
+        if upscaled.dtype != np.uint8 or upscaled.shape != expected_native:
+            raise RuntimeError("The selected upscaler returned invalid still-image geometry.")
+
+        target_width = max(1, round(source_width * scale_factor))
+        target_height = max(1, round(source_height * scale_factor))
+        if (target_width, target_height) != (upscaled.shape[1], upscaled.shape[0]):
+            upscaled = np.asarray(
+                Image.fromarray(np.ascontiguousarray(upscaled)).resize(
+                    (target_width, target_height), Image.Resampling.LANCZOS
+                ),
+                dtype=np.uint8,
+            )
+        upscaled_alpha = (
+            None
+            if alpha is None
+            else np.asarray(
+                Image.fromarray(np.ascontiguousarray(alpha)).resize(
+                    (target_width, target_height), Image.Resampling.LANCZOS
+                ),
+                dtype=np.uint8,
+            )
+        )
+        return np.ascontiguousarray(upscaled), upscaled_alpha
+    finally:
+        adapter = None
+        _release_image_upscale_memory()
+
+
+def _release_image_upscale_memory() -> None:
+    """Drop model references and clear cached CUDA blocks after still-image inference."""
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return
+    try:
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+    except Exception:  # noqa: BLE001 - cleanup must not mask the inference result
+        logger.debug("Still-image upscaler CUDA cleanup did not complete.", exc_info=True)
 
 
 def _region_from_detection(detection: Any, *, width: int, height: int) -> RegionPlan | None:
@@ -490,6 +624,25 @@ def _verify_written(
     return max_diff
 
 
+def _verify_upscaled_written(
+    path: Path,
+    *,
+    expected_rgb: np.ndarray,
+    expected_alpha: np.ndarray | None,
+    lossless: bool,
+) -> None:
+    """Check output geometry and lossless encoding after resolution has changed."""
+    written_rgb, written_alpha = _read_pixels(path)
+    if written_rgb.shape != expected_rgb.shape:
+        raise RuntimeError("written upscaled image geometry does not match the target")
+    if lossless and not np.array_equal(written_rgb, expected_rgb):
+        raise RuntimeError("upscaled RGB pixels changed during lossless output encoding")
+    if lossless and expected_alpha is not None and (
+        written_alpha is None or not np.array_equal(written_alpha, expected_alpha)
+    ):
+        raise RuntimeError("alpha channel was not preserved exactly in upscaled lossless output")
+
+
 def _default_scanner() -> Any:
     from ..scanner.multi_pattern import MultiPatternScanner
 
@@ -513,7 +666,9 @@ def _multi_specialist_config(cfg: ImageRestoreConfig) -> MultiSpecialistConfig:
     return MultiSpecialistConfig(
         body_mosaic_model=body_model,  # type: ignore[arg-type]
         performance_mode=cfg.performance_mode,
-        restore_general_enabled=cfg.restore_general_enabled,
+        # restore_image filters to localized-blur detections before this config
+        # reaches the orchestrator when the general mosaic pass is disabled.
+        restore_general_enabled=cfg.restore_general_enabled or cfg.blur_rescue_enabled,
         face_backend=cfg.face_backend if cfg.face_enhancement_enabled else "off",
         blur_backend=cfg.blur_backend if cfg.blur_rescue_enabled else "off",
         face_fidelity=float(cfg.face_fidelity),

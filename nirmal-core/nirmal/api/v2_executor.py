@@ -1301,6 +1301,24 @@ def _media_info(
     )
 
 
+def _upscale_color_matrix(source_info: _MediaInfo, *, preserve_source: bool) -> Any:
+    """Select the matrix used for RGB decode/encode from the source color metadata."""
+    from av.video.reformatter import Colorspace
+
+    if not preserve_source:
+        return Colorspace.ITU709
+    source_space = str(source_info.color.get("color_space") or "").casefold()
+    if source_space in {"bt470bg", "bt470m", "smpte170m", "itu601", "bt601"}:
+        return Colorspace.ITU601
+    if source_space in {"bt2020nc", "bt2020_ncl", "bt2020c", "bt2020_cl", "bt2020"}:
+        return Colorspace.BT2020
+    if source_space in {"fcc"}:
+        return Colorspace.FCC
+    if source_space in {"smpte240m"}:
+        return Colorspace.SMPTE240M
+    return Colorspace.ITU709
+
+
 def _audio_packet_digests(path: Path) -> list[tuple[int, str, float | None, float | None, float]]:
     """Per audio stream payload digest and measured packet timeline in stream order."""
     import av
@@ -1531,13 +1549,24 @@ class _FrameUpscaler:
 class _PartEncoder:
     """High-quality yuv444p H.264 part writer that preserves source PTS and time base."""
 
-    def __init__(self, path: Path, width: int, height: int, fps: Fraction, time_base: Fraction, color_tags: tuple[int, int, int, int]) -> None:
+    def __init__(
+        self,
+        path: Path,
+        width: int,
+        height: int,
+        fps: Fraction,
+        time_base: Fraction,
+        color_tags: tuple[int, int, int, int],
+        color_matrix: Any = None,
+    ) -> None:
         import av
+        from av.video.reformatter import Colorspace
 
         if "libx264" not in av.codecs_available:
             raise _ExecutionError("encoder_missing", "PyAV has no libx264 encoder for verified upscale parts.", stage="upscale")
         self.path = path
         self._time_base = time_base
+        self._color_matrix = Colorspace.ITU709 if color_matrix is None else color_matrix
         options = {"video_track_timescale": str(time_base.denominator)} if time_base.numerator == 1 else {}
         self._container = av.open(str(path), mode="w", format="mp4", options=options)
         stream = self._container.add_stream("libx264", rate=fps)
@@ -1552,9 +1581,10 @@ class _PartEncoder:
 
     def encode(self, pixels: Any, pts: int) -> None:
         import av
-        from av.video.reformatter import Colorspace
 
-        frame = av.VideoFrame.from_ndarray(pixels, format="rgb24").reformat(format="yuv444p", dst_colorspace=Colorspace.ITU709)
+        frame = av.VideoFrame.from_ndarray(pixels, format="rgb24").reformat(
+            format="yuv444p", dst_colorspace=self._color_matrix
+        )
         frame.pts = pts
         frame.time_base = self._time_base
         for packet in self._stream.encode(frame):
@@ -2453,7 +2483,13 @@ class ProductionV2Executor:
         )
         subtitle_mode = ctx.mode in SUBTITLE_MODES
         convert_settings_data = ctx.request.get("convert")
-        needs_conversion = isinstance(convert_settings_data, dict)
+        needs_conversion = convert_settings_data is not None
+        if needs_conversion and not isinstance(convert_settings_data, Mapping):
+            raise _ExecutionError(
+                "convert_settings_invalid",
+                "The frozen conversion settings are not an object.",
+                stage="assemble",
+            )
         final_candidate = ctx.output.with_name(f".{ctx.output.stem}.nirmal-{uuid.uuid4().hex}.candidate{ctx.output.suffix}")
         ctx.output.parent.mkdir(parents=True, exist_ok=True)
         ctx.candidates.append(final_candidate)
@@ -2480,7 +2516,7 @@ class ProductionV2Executor:
             conversion_source = ctx.source if ctx.mode in CONVERT_MODES else video_destination
             conversion_destination = ctx.workdir / f"converted{ctx.output.suffix}" if subtitle_mode else final_candidate
             output_settings = ctx.request.get("output") or {}
-            convert_settings = ConvertSettings.model_validate(convert_settings_data)
+            convert_settings = ConvertSettings.model_validate(dict(convert_settings_data))
 
             def conversion_progress(progress: dict[str, Any]) -> None:
                 done = progress.get("frames_done")
@@ -2506,7 +2542,7 @@ class ProductionV2Executor:
                 if ctx.control.stop_requested():
                     raise _StopRequested() from None
                 raise _ExecutionError("convert_cancelled", "The conversion process ended unexpectedly.", stage="assemble") from None
-            input_bytes = ctx.source.stat().st_size if ctx.source.is_file() else None
+            input_bytes = conversion_source.stat().st_size if conversion_source.is_file() else None
             actual_ratio = (
                 round(input_bytes / max(1, convert_outcome.output_bytes), 4)
                 if input_bytes is not None
@@ -3559,7 +3595,6 @@ class ProductionV2Executor:
         source_sha256: str | None = None,
     ) -> _UpscaleOutcome:
         import av
-        from av.video.reformatter import Colorspace
 
         from nirmal.core.checkpoints import identity_fingerprint
         from nirmal.upscale.contract import FrameIdentity, StreamGeometry
@@ -3583,6 +3618,9 @@ class ProductionV2Executor:
         )
         if info.frame_count != source_info.frame_count:
             raise _ExecutionError("frame_count_mismatch", "The upscale input does not match the source frame count.", stage="upscale")
+        output_settings = ctx.request.get("output") or {}
+        preserve_source_color = output_settings.get("color_policy") == "preserve_source"
+        color_matrix = _upscale_color_matrix(source_info, preserve_source=preserve_source_color)
         geometry = StreamGeometry(
             width=info.width,
             height=info.height,
@@ -3667,11 +3705,23 @@ class ProductionV2Executor:
                             ctx.control.boundary("upscale")
                             current_part = self._start_part(ctx, part_index, start, end, info, prepared)
                             temp_path = parts_dir / f".part-{part_index:04d}.{uuid.uuid4().hex}.tmp.mp4"
-                            encoder = _PartEncoder(temp_path, plan.output_width, plan.output_height, info.fps, info.time_base, source_info.color_tags)
+                            encoder = _PartEncoder(
+                                temp_path,
+                                plan.output_width,
+                                plan.output_height,
+                                info.fps,
+                                info.time_base,
+                                source_info.color_tags,
+                                color_matrix,
+                            )
                         if restore_replacements is not None and frame_index in restore_replacements:
                             rgb = restore_replacements.get(frame_index)
                         else:
-                            rgb = frame.reformat(format="rgb24", src_colorspace=Colorspace.ITU709, dst_colorspace=Colorspace.ITU709).to_ndarray()
+                            rgb = frame.reformat(
+                                format="rgb24",
+                                src_colorspace=color_matrix,
+                                dst_colorspace=color_matrix,
+                            ).to_ndarray()
                         native = upscaler.upscale(rgb, FrameIdentity(frame_index, int(frame.pts), info.time_base.numerator, info.time_base.denominator))
                         encoder.encode(_apply_scale_plan(native, plan), int(frame.pts))
                         done += 1
