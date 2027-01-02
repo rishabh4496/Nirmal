@@ -52,6 +52,7 @@ pub struct UpdateState {
     pub last_checked_at_ms: Option<u64>,
     pub last_applied_version: Option<String>,
     pub pending_applied_version: Option<String>,
+    pub last_error: Option<UpdateError>,
     pub custom_manifest_url: Option<String>,
 }
 
@@ -64,6 +65,7 @@ impl Default for UpdateState {
             last_checked_at_ms: None,
             last_applied_version: None,
             pending_applied_version: None,
+            last_error: None,
             custom_manifest_url: None,
         }
     }
@@ -181,20 +183,138 @@ pub struct ApplyUpdateResult {
 }
 
 fn reconcile_pending_applied_version(ctx: &UpdaterContext, state: &mut UpdateState) -> bool {
-    let Some(pending) = state.pending_applied_version.clone() else {
-        return false;
-    };
-    let (Ok(current_ver), Ok(pending_ver)) =
-        (parse_version(&ctx.current_version), parse_version(&pending))
-    else {
-        return false;
-    };
-    if current_ver >= pending_ver {
-        state.last_applied_version = Some(pending);
-        state.pending_applied_version = None;
-        return true;
+    let mut changed = false;
+    if let Some(pending) = state.pending_applied_version.clone() {
+        if let (Ok(current_ver), Ok(pending_ver)) =
+            (parse_version(&ctx.current_version), parse_version(&pending))
+        {
+            if current_ver >= pending_ver {
+                state.last_applied_version = Some(pending);
+                state.pending_applied_version = None;
+                state.last_error = None;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        prune_superseded_staging_dirs(ctx, &ctx.current_version);
+    }
+    changed
+}
+
+fn dir_contains_reparse_point(dir: &Path) -> bool {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                return true;
+            };
+            if is_symlink_or_reparse_point(&metadata) {
+                return true;
+            }
+            if metadata.is_dir() {
+                pending.push(path);
+            }
+        }
     }
     false
+}
+
+/// Safely removes `staging_dir/<ver>` directories whose strict SemVer is `<= up_to_version`.
+fn prune_superseded_staging_dirs(ctx: &UpdaterContext, up_to_version: &str) {
+    let Ok(threshold) = parse_version(up_to_version) else {
+        return;
+    };
+    if !ctx.staging_dir.is_dir() || check_not_reparse_point(&ctx.staging_dir).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&ctx.staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() || is_symlink_or_reparse_point(&metadata) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(ver) = parse_version(name) else {
+            continue;
+        };
+        if ver > threshold {
+            continue;
+        }
+        if !is_path_within(&path, &ctx.staging_dir) {
+            continue;
+        }
+        if reject_reparse_point_lineage(&path, &ctx.staging_dir).is_err() {
+            continue;
+        }
+        if dir_contains_reparse_point(&path) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&path);
+    }
+}
+
+pub fn handle_update_failed_arg(
+    ctx: &UpdaterContext,
+    failed_version: &str,
+) -> Result<bool, UpdateError> {
+    let cleaned = failed_version.trim();
+    if cleaned.is_empty() {
+        return Ok(false);
+    }
+    let safe_version = if cleaned.eq_ignore_ascii_case("unknown") || parse_version(cleaned).is_ok()
+    {
+        cleaned.to_owned()
+    } else {
+        "unknown".to_owned()
+    };
+    let mut state = load_state(ctx);
+    let matches_pending = state
+        .pending_applied_version
+        .as_deref()
+        .is_some_and(|pending| safe_version == "unknown" || pending == safe_version);
+    if matches_pending {
+        state.pending_applied_version = None;
+    }
+    let message = if safe_version == "unknown" {
+        "The previous in-place update failed and the existing version was restored. See setup.log for details.".to_owned()
+    } else {
+        format!(
+            "In-place update to {safe_version} failed and the existing version was restored. See setup.log for details."
+        )
+    };
+    state.last_error = Some(UpdateError::new("in_place_update_failed", message));
+    save_state(ctx, &state)?;
+    Ok(true)
+}
+
+pub fn record_launch_update_status_from_args(
+    ctx: &UpdaterContext,
+    args: impl IntoIterator<Item = String>,
+) {
+    let failed_arg = args.into_iter().find_map(|arg| {
+        arg.strip_prefix("--update-failed=")
+            .map(str::to_owned)
+    });
+    if let Some(failed_ver) = failed_arg {
+        let _ = handle_update_failed_arg(ctx, &failed_ver);
+    } else {
+        let _ = get_update_state(ctx);
+    }
 }
 
 pub fn get_update_state(ctx: &UpdaterContext) -> UpdateState {
@@ -395,16 +515,7 @@ where
             "The release is not newer than the installed version.",
         ));
     }
-    let (kind, asset) = if let Some(asset) = manifest.assets.portable_zip.as_ref() {
-        (AssetKind::PortableZip, asset)
-    } else if let Some(asset) = manifest.assets.nsis_exe.as_ref() {
-        (AssetKind::NsisExe, asset)
-    } else {
-        return Err(UpdateError::new(
-            "missing_asset",
-            "The manifest has no usable asset.",
-        ));
-    };
+    let (kind, asset) = select_update_asset(&manifest.assets)?;
     validate_asset(asset)?;
 
     let version_dir = ctx.staging_dir.join(&manifest.version);
@@ -640,7 +751,7 @@ pub fn verify_staged_update_payload(
     Ok(())
 }
 
-fn ensure_install_dir_writable(install_dir: &Path) -> Result<(), UpdateError> {
+pub fn ensure_install_dir_writable(install_dir: &Path) -> Result<(), UpdateError> {
     let metadata = fs::symlink_metadata(install_dir).map_err(|error| {
         UpdateError::new(
             "install_dir_not_writable",
@@ -714,6 +825,7 @@ fn apply_nsis(
         .arg("--in-place-update")
         .arg(format!("--install-dir={}", install_dir.display()))
         .arg(format!("--wait-pid={}", std::process::id()))
+        .arg(format!("--update-version={}", staged.version))
         .arg("--relaunch");
     #[cfg(windows)]
     {
@@ -736,6 +848,51 @@ fn apply_nsis(
         requires_restart: true,
         launched_installer: true,
     })
+}
+
+fn select_update_asset(assets: &UpdateAssets) -> Result<(AssetKind, &UpdateAsset), UpdateError> {
+    #[cfg(windows)]
+    let choice = assets
+        .nsis_exe
+        .as_ref()
+        .map(|asset| (AssetKind::NsisExe, asset))
+        .or_else(|| {
+            assets
+                .portable_zip
+                .as_ref()
+                .map(|asset| (AssetKind::PortableZip, asset))
+        });
+    #[cfg(not(windows))]
+    let choice = assets
+        .portable_zip
+        .as_ref()
+        .map(|asset| (AssetKind::PortableZip, asset))
+        .or_else(|| {
+            assets
+                .nsis_exe
+                .as_ref()
+                .map(|asset| (AssetKind::NsisExe, asset))
+        });
+    choice.ok_or_else(|| UpdateError::new("missing_asset", "The manifest has no usable asset."))
+}
+
+fn validate_portable_payload_layout(files: &[StagedFile]) -> Result<(), UpdateError> {
+    let has_studio_exe = files
+        .iter()
+        .any(|file| file.relative_path.eq_ignore_ascii_case("nirmal-studio.exe"));
+    let all_under_core_runtime = !files.is_empty()
+        && files.iter().all(|file| {
+            file.relative_path
+                .to_ascii_lowercase()
+                .starts_with("nirmal-core-runtime/")
+        });
+    if !has_studio_exe && !all_under_core_runtime {
+        return Err(UpdateError::new(
+            "incompatible_portable_payload",
+            "Portable update archive lacks nirmal-studio.exe and contains files outside nirmal-core-runtime/.",
+        ));
+    }
+    Ok(())
 }
 
 fn apply_portable(
@@ -770,6 +927,7 @@ fn apply_portable(
             "The extracted update file list changed after verification.",
         ));
     }
+    validate_portable_payload_layout(&staged.files)?;
     for file in &staged.files {
         verify_file_hash(
             &extracted_dir.join(safe_relative_path(&file.relative_path)?),
@@ -823,6 +981,8 @@ fn apply_portable(
         }
         let mut state = load_state(ctx);
         state.last_applied_version = Some(staged.version.clone());
+        state.pending_applied_version = None;
+        state.last_error = None;
         state.snoozed_version = None;
         state.snooze_until_ms = None;
         save_state(ctx, &state)?;
@@ -851,6 +1011,7 @@ fn apply_portable(
         };
     }
     remove_backup_dir(&backup_dir);
+    prune_superseded_staging_dirs(ctx, &staged.version);
     Ok(ApplyUpdateResult {
         applied: true,
         previous_version: ctx.current_version.clone(),
@@ -966,7 +1127,10 @@ fn is_user_data_path(path: &Path) -> bool {
 }
 
 fn fetch_manifest(url: &str) -> Result<UpdateManifest, UpdateError> {
-    let response = get_following_redirects(url)?;
+    let response = get_following_redirects_with_headers(
+        url,
+        &[("Cache-Control", "no-cache"), ("Pragma", "no-cache")],
+    )?;
     let mut bytes = Vec::new();
     response
         .into_reader()
@@ -1550,11 +1714,22 @@ fn http_agent() -> ureq::Agent {
 const MAX_UPDATE_REDIRECTS: usize = 5;
 
 fn get_following_redirects(initial_url: &str) -> Result<ureq::Response, UpdateError> {
+    get_following_redirects_with_headers(initial_url, &[])
+}
+
+fn get_following_redirects_with_headers(
+    initial_url: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<ureq::Response, UpdateError> {
     let agent = http_agent();
     let mut current_url = initial_url.to_owned();
     for redirects_followed in 0..=MAX_UPDATE_REDIRECTS {
         validate_url(&current_url)?;
-        let response = match agent.get(&current_url).call() {
+        let mut request = agent.get(&current_url);
+        for (name, value) in extra_headers {
+            request = request.set(name, value);
+        }
+        let response = match request.call() {
             Ok(response) if matches!(response.status(), 301 | 302 | 303 | 307 | 308) => response,
             Ok(response) => return Ok(response),
             Err(ureq::Error::Status(status, response))
@@ -2129,6 +2304,124 @@ mod tests {
         assert_eq!(selected, ctx.manifest_url);
         assert_eq!(state.custom_manifest_url, None);
         assert_eq!(super::load_state(&ctx).custom_manifest_url, None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn select_update_asset_prefers_nsis_on_windows() {
+        let assets = super::UpdateAssets {
+            portable_zip: Some(super::UpdateAsset {
+                url: "https://example.com/app.zip".into(),
+                sha256: "a".repeat(64),
+                size_bytes: 100,
+            }),
+            nsis_exe: Some(super::UpdateAsset {
+                url: "https://example.com/setup.exe".into(),
+                sha256: "b".repeat(64),
+                size_bytes: 200,
+            }),
+        };
+        let (kind, selected) = super::select_update_asset(&assets).expect("asset selected");
+        if cfg!(windows) {
+            assert!(matches!(kind, AssetKind::NsisExe));
+            assert_eq!(selected.url, "https://example.com/setup.exe");
+        } else {
+            assert!(matches!(kind, AssetKind::PortableZip));
+            assert_eq!(selected.url, "https://example.com/app.zip");
+        }
+    }
+
+    #[test]
+    fn portable_layout_rejects_core_only_archive_polluting_root() {
+        let bad = vec![
+            super::StagedFile {
+                relative_path: "stage-manifest.json".into(),
+                sha256: "a".repeat(64),
+            },
+            super::StagedFile {
+                relative_path: "nirmal-core/uv.lock".into(),
+                sha256: "b".repeat(64),
+            },
+        ];
+        let err = super::validate_portable_payload_layout(&bad).expect_err("should reject");
+        assert_eq!(err.code, "incompatible_portable_payload");
+
+        let core_runtime_only = vec![super::StagedFile {
+            relative_path: "nirmal-core-runtime/nirmal-core/uv.lock".into(),
+            sha256: "c".repeat(64),
+        }];
+        assert!(super::validate_portable_payload_layout(&core_runtime_only).is_ok());
+
+        let full_bundle = vec![
+            super::StagedFile {
+                relative_path: "nirmal-studio.exe".into(),
+                sha256: "d".repeat(64),
+            },
+            super::StagedFile {
+                relative_path: "nirmal-core-runtime/nirmal-core/uv.lock".into(),
+                sha256: "e".repeat(64),
+            },
+        ];
+        assert!(super::validate_portable_payload_layout(&full_bundle).is_ok());
+    }
+
+    #[test]
+    fn prune_superseded_staging_dirs_keeps_newer_and_non_version_entries() {
+        let root =
+            std::env::temp_dir().join(format!("nirmal-update-prune-{}", uuid::Uuid::new_v4()));
+        let staging = root.join("staging");
+        std::fs::create_dir_all(staging.join("2.0.3")).unwrap();
+        std::fs::create_dir_all(staging.join("2.0.5")).unwrap();
+        std::fs::create_dir_all(staging.join("2.0.6")).unwrap();
+        std::fs::create_dir_all(staging.join("not-a-version")).unwrap();
+        std::fs::write(staging.join("2.0.3/payload.exe"), b"old").unwrap();
+        std::fs::write(staging.join("2.0.5/payload.exe"), b"cur").unwrap();
+        std::fs::write(staging.join("2.0.6/payload.exe"), b"new").unwrap();
+        std::fs::write(staging.join("not-a-version/keep.txt"), b"keep").unwrap();
+        let ctx = UpdaterContext {
+            state_path: root.join("update_state.json"),
+            staging_dir: staging.clone(),
+            manifest_url: "https://default.example/update.json".into(),
+            current_version: "2.0.5".into(),
+        };
+        let mut state = UpdateState {
+            pending_applied_version: Some("2.0.5".into()),
+            last_error: Some(super::UpdateError::new("in_place_update_failed", "old err")),
+            ..UpdateState::default()
+        };
+        assert!(reconcile_pending_applied_version(&ctx, &mut state));
+        assert_eq!(state.last_error, None);
+        assert!(!staging.join("2.0.3").exists());
+        assert!(!staging.join("2.0.5").exists());
+        assert!(staging.join("2.0.6").exists());
+        assert!(staging.join("not-a-version").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn handle_update_failed_arg_clears_pending_and_records_last_error() {
+        let root =
+            std::env::temp_dir().join(format!("nirmal-update-fail-{}", uuid::Uuid::new_v4()));
+        let ctx = UpdaterContext {
+            state_path: root.join("update_state.json"),
+            staging_dir: root.join("staging"),
+            manifest_url: "https://default.example/update.json".into(),
+            current_version: "2.0.5".into(),
+        };
+        let initial = UpdateState {
+            pending_applied_version: Some("2.0.6".into()),
+            ..UpdateState::default()
+        };
+        super::save_state(&ctx, &initial).expect("save initial state");
+        super::record_launch_update_status_from_args(
+            &ctx,
+            vec!["--update-failed=2.0.6".to_owned()],
+        );
+        let updated = super::load_state(&ctx);
+        assert_eq!(updated.pending_applied_version, None);
+        let err = updated.last_error.expect("last_error should be recorded");
+        assert_eq!(err.code, "in_place_update_failed");
+        assert!(err.message.contains("2.0.6"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

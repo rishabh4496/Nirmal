@@ -390,6 +390,7 @@ async fn apply_staged_update(
                 message: "The application executable has no parent directory.".to_owned(),
             })?;
         updater::verify_staged_update_payload(&ctx, &staged)?;
+        updater::ensure_install_dir_writable(&install_dir)?;
         if let Err(error) = stop_core_runtime_for_update(&runtime_for_apply) {
             if !runtime_for_apply.connection().connected {
                 runtime_for_apply.spawn_startup();
@@ -426,19 +427,24 @@ async fn apply_staged_update(
 }
 
 fn stop_core_runtime_for_update(runtime: &CoreRuntime) -> Result<(), updater::UpdateError> {
+    stop_core_runtime_with_timeout(runtime, std::time::Duration::from_secs(8));
+    Ok(())
+}
+
+fn stop_core_runtime_with_timeout(runtime: &CoreRuntime, max_wait: std::time::Duration) {
     let connection = runtime.connection();
     if !connection.connected {
-        return Ok(());
+        return;
     }
     let (Some(port), Some(token)) = (connection.port, connection.session_token) else {
         runtime.force_stop_session();
-        return Ok(());
+        return;
     };
+    let deadline = std::time::Instant::now() + max_wait;
+    let request_timeout = max_wait.min(std::time::Duration::from_secs(2));
     let shutdown_requested = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout_connect(std::time::Duration::from_secs(2))
-        .timeout_read(std::time::Duration::from_secs(2))
-        .timeout_write(std::time::Duration::from_secs(2))
+        .timeout(request_timeout)
         .build()
         .post(&format!("http://127.0.0.1:{port}/api/v1/shutdown"))
         .set("Authorization", &format!("Bearer {token}"))
@@ -446,17 +452,28 @@ fn stop_core_runtime_for_update(runtime: &CoreRuntime) -> Result<(), updater::Up
         .is_ok_and(|response| response.status() == 202);
     if !shutdown_requested {
         runtime.force_stop_session();
-        return Ok(());
+        return;
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while std::time::Instant::now() < deadline {
         if !runtime.connection().connected {
-            return Ok(());
+            return;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     runtime.force_stop_session();
-    Ok(())
+}
+
+struct ShutdownGuard(std::sync::atomic::AtomicBool);
+
+fn run_graceful_shutdown_once(app: &tauri::AppHandle) {
+    if let Some(guard) = app.try_state::<ShutdownGuard>() {
+        if guard.0.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+    }
+    if let Some(runtime) = app.try_state::<std::sync::Arc<CoreRuntime>>() {
+        stop_core_runtime_with_timeout(runtime.inner(), std::time::Duration::from_secs(3));
+    }
 }
 
 fn should_exit_on_splash_close(
@@ -471,17 +488,25 @@ pub fn run() {
     tauri::Builder::default()
         .on_window_event(|window, event| {
             let is_close_requested = matches!(event, tauri::WindowEvent::CloseRequested { .. });
-            if window.label() == "splash" && is_close_requested {
+            if window.label() == "main" && is_close_requested {
+                run_graceful_shutdown_once(window.app_handle());
+            } else if window.label() == "splash" && is_close_requested {
                 let main_visible = window
                     .app_handle()
                     .get_webview_window("main")
                     .and_then(|main| main.is_visible().ok());
                 if should_exit_on_splash_close(window.label(), is_close_requested, main_visible) {
+                    run_graceful_shutdown_once(window.app_handle());
                     window.app_handle().exit(0);
                 }
             }
         })
         .setup(|app| {
+            app.manage(ShutdownGuard(std::sync::atomic::AtomicBool::new(false)));
+            updater::record_launch_update_status_from_args(
+                &updater::UpdaterContext::default(),
+                std::env::args().skip(1),
+            );
             let resource_dir = app.path().resource_dir().ok();
             let app_data_dir = app.path().app_data_dir().ok();
             let app_handle = app.handle().clone();
@@ -529,8 +554,16 @@ pub fn run() {
             open_output_in_explorer,
             request_system_sleep
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Nirmal Studio");
+        .build(tauri::generate_context!())
+        .expect("error while building Nirmal Studio")
+        .run(|app_handle, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                run_graceful_shutdown_once(app_handle);
+            }
+        });
 }
 
 #[cfg(test)]

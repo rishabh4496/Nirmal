@@ -40,6 +40,7 @@ struct LoopbackServer {
     base_url: String,
     routes: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     redirects: Arc<Mutex<HashMap<String, String>>>,
+    captured_headers: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -55,12 +56,16 @@ impl LoopbackServer {
         let worker_routes = Arc::clone(&routes);
         let redirects = Arc::new(Mutex::new(HashMap::new()));
         let worker_redirects = Arc::clone(&redirects);
+        let captured_headers = Arc::new(Mutex::new(HashMap::new()));
+        let worker_headers = Arc::clone(&captured_headers);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let thread = thread::spawn(move || {
             while !worker_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve_one(stream, &worker_routes, &worker_redirects),
+                    Ok((stream, _)) => {
+                        serve_one(stream, &worker_routes, &worker_redirects, &worker_headers)
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(3));
                     }
@@ -72,9 +77,19 @@ impl LoopbackServer {
             base_url: format!("http://127.0.0.1:{}", address.port()),
             routes,
             redirects,
+            captured_headers,
             stop,
             thread: Some(thread),
         }
+    }
+
+    fn header(&self, path: &str, name: &str) -> Option<String> {
+        self.captured_headers
+            .lock()
+            .unwrap()
+            .get(path)
+            .and_then(|map| map.get(&name.to_ascii_lowercase()))
+            .cloned()
     }
 
     fn set(&self, path: &str, body: Vec<u8>) {
@@ -107,6 +122,7 @@ fn serve_one(
     mut stream: TcpStream,
     routes: &Arc<Mutex<HashMap<String, Vec<u8>>>>,
     redirects: &Arc<Mutex<HashMap<String, String>>>,
+    captured_headers: &Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
 ) {
     // Windows hands accepted sockets the listener's non-blocking mode; block until the request arrives.
     let _ = stream.set_nonblocking(false);
@@ -124,12 +140,20 @@ fn serve_one(
             }
         }
     }
-    let first_line = String::from_utf8_lossy(&request)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_owned();
+    let request_text = String::from_utf8_lossy(&request).into_owned();
+    let mut lines = request_text.lines();
+    let first_line = lines.next().unwrap_or_default().to_owned();
     let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let mut headers_map = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    captured_headers
+        .lock()
+        .unwrap()
+        .insert(path.to_owned(), headers_map);
     if let Some(location) = redirects.lock().unwrap().get(path).cloned() {
         let header = format!(
             "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -268,6 +292,14 @@ fn semver_update_available_equal_and_downgrade_blocked() {
     let ctx = context(&temp, "1.3.1");
 
     let available = check_for_updates_with_manifest(&ctx, false, Some(&server.url("/new.json")));
+    assert_eq!(
+        server.header("/new.json", "cache-control").as_deref(),
+        Some("no-cache")
+    );
+    assert_eq!(
+        server.header("/new.json", "pragma").as_deref(),
+        Some("no-cache")
+    );
     let equal = check_for_updates_with_manifest(&ctx, false, Some(&server.url("/same.json")));
     let downgrade = check_for_updates_with_manifest(&ctx, false, Some(&server.url("/old.json")));
     assert_eq!(available.status, "update_available");

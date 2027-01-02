@@ -125,17 +125,7 @@ namespace Nirmal.Bootstrapper
                 string exe = Directory.EnumerateFiles(tools, "ffmpeg.exe", SearchOption.AllDirectories).FirstOrDefault();
                 if (exe != null)
                 {
-                    foreach (string file in Directory.EnumerateFiles(Path.GetDirectoryName(exe)))
-                    {
-                        token.ThrowIfCancellationRequested();
-                        string dest = Path.Combine(managed, Path.GetFileName(file));
-                        if (NeedsBinaryRefresh(file, dest, token))
-                        {
-                            Files.CheckPath(file);
-                            Files.Atomic(dest, output => { using (var input = File.OpenRead(file)) input.CopyTo(output); }, null, token);
-                            log("Refreshed managed " + Path.GetFileName(file));
-                        }
-                    }
+                    SyncManagedFfmpegBin(Path.GetDirectoryName(exe), managed, log, token);
                 }
             }
             Media = Directory.Exists(managed);
@@ -199,6 +189,55 @@ namespace Nirmal.Bootstrapper
             string trimmed = path.Trim().Trim('"').Replace('/', '\\');
             if (trimmed.Length <= 3) return trimmed;
             return trimmed.TrimEnd('\\');
+        }
+
+        internal static int SyncManagedFfmpegBin(string sourceBinDir, string managedBinDir, Action<string> log, CancellationToken token)
+        {
+            Action<string> emit = log ?? delegate { };
+            var expectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string file in Directory.EnumerateFiles(sourceBinDir))
+            {
+                token.ThrowIfCancellationRequested();
+                string name = Path.GetFileName(file);
+                expectedNames.Add(name);
+                string dest = Path.Combine(managedBinDir, name);
+                if (NeedsBinaryRefresh(file, dest, token))
+                {
+                    Files.CheckPath(file);
+                    Files.Atomic(dest, output => { using (var input = File.OpenRead(file)) input.CopyTo(output); }, null, token);
+                    emit("Refreshed managed " + name);
+                }
+            }
+            int removed = 0;
+            if (Directory.Exists(managedBinDir))
+            {
+                foreach (string existing in Directory.EnumerateFiles(managedBinDir))
+                {
+                    token.ThrowIfCancellationRequested();
+                    string name = Path.GetFileName(existing);
+                    if (expectedNames.Contains(name)) continue;
+                    string ext = Path.GetExtension(name);
+                    if (!String.Equals(ext, ".dll", StringComparison.OrdinalIgnoreCase)
+                        && !String.Equals(ext, ".exe", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    try
+                    {
+                        if ((File.GetAttributes(existing) & FileAttributes.ReparsePoint) != 0) continue;
+                        File.Delete(existing);
+                        removed++;
+                        emit("Removed stale managed " + name);
+                    }
+                    catch (IOException)
+                    {
+                        emit("Warning: could not remove stale managed " + name);
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        emit("Warning: could not remove stale managed " + name);
+                    }
+                }
+            }
+            return removed;
         }
 
         internal static bool NeedsBinaryRefresh(string source, string destination, CancellationToken token)

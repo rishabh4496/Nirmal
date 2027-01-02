@@ -142,18 +142,144 @@ begin
     (Pos(#10, Value) = 0) and (Pos(#13, Value) = 0);
 end;
 
+function DecodeTextFileContent(const Raw: AnsiString): String;
+var
+  I, RawLen, CodeUnit: Integer;
+  Decoded: String;
+  Utf8: AnsiString;
+begin
+  RawLen := Length(Raw);
+  if (RawLen >= 2) and (Ord(Raw[1]) = $FF) and (Ord(Raw[2]) = $FE) then
+  begin
+    Decoded := '';
+    I := 3;
+    while I + 1 <= RawLen do
+    begin
+      CodeUnit := (Ord(Raw[I]) and $FF) or ((Ord(Raw[I + 1]) and $FF) shl 8);
+      if CodeUnit <> 0 then
+        Decoded := Decoded + Chr(CodeUnit);
+      I := I + 2;
+    end;
+    Result := Decoded;
+    exit;
+  end;
+  if (RawLen >= 2) and (Ord(Raw[1]) = $FE) and (Ord(Raw[2]) = $FF) then
+  begin
+    Decoded := '';
+    I := 3;
+    while I + 1 <= RawLen do
+    begin
+      CodeUnit := ((Ord(Raw[I]) and $FF) shl 8) or (Ord(Raw[I + 1]) and $FF);
+      if CodeUnit <> 0 then
+        Decoded := Decoded + Chr(CodeUnit);
+      I := I + 2;
+    end;
+    Result := Decoded;
+    exit;
+  end;
+  Utf8 := Raw;
+  if (RawLen >= 3) and (Ord(Utf8[1]) = $EF) and (Ord(Utf8[2]) = $BB) and (Ord(Utf8[3]) = $BF) then
+    Delete(Utf8, 1, 3);
+  Result := Utf8Decode(Utf8);
+end;
+
+function NormalizeLineEndings(const Value: String): String;
+begin
+  Result := Value;
+  StringChangeEx(Result, #13#10, #10, True);
+  StringChangeEx(Result, #13, #10, True);
+end;
+
 function ReadModelPath: String;
 var
   Raw: AnsiString;
-  Folder: String;
+  Rest, Line: String;
+  NewLinePos: Integer;
 begin
   Result := ExpandConstant('{localappdata}\Nirmal\models');
   if LoadStringFromFile(ExpandConstant('{localappdata}\Nirmal\models.path'), Raw) then
   begin
-    if (Length(Raw) >= 3) and (Ord(Raw[1]) = $EF) and (Ord(Raw[2]) = $BB) and (Ord(Raw[3]) = $BF) then
-      Delete(Raw, 1, 3);
-    Folder := Trim(Utf8Decode(Raw));
-    if ValidFolder(Folder) then Result := Folder;
+    Rest := NormalizeLineEndings(DecodeTextFileContent(Raw));
+    while Rest <> '' do
+    begin
+      NewLinePos := Pos(#10, Rest);
+      if NewLinePos > 0 then
+      begin
+        Line := Trim(Copy(Rest, 1, NewLinePos - 1));
+        Delete(Rest, 1, NewLinePos);
+      end
+      else
+      begin
+        Line := Trim(Rest);
+        Rest := '';
+      end;
+      if (Line <> '') and ValidFolder(Line) then
+      begin
+        Result := Line;
+        exit;
+      end;
+    end;
+  end;
+end;
+
+function BuildUpdatedModelsPathContent(const ExistingPath, NewFolder: String): String;
+var
+  Raw: AnsiString;
+  Rest, RawLine, Trimmed, Prefix, Tail: String;
+  NewLinePos: Integer;
+  Replaced: Boolean;
+begin
+  if not LoadStringFromFile(ExistingPath, Raw) then
+  begin
+    Result := NewFolder + #13#10;
+    exit;
+  end;
+  Rest := NormalizeLineEndings(DecodeTextFileContent(Raw));
+  Prefix := '';
+  Tail := '';
+  Replaced := False;
+  while Rest <> '' do
+  begin
+    NewLinePos := Pos(#10, Rest);
+    if NewLinePos > 0 then
+    begin
+      RawLine := Copy(Rest, 1, NewLinePos - 1);
+      Delete(Rest, 1, NewLinePos);
+    end
+    else
+    begin
+      RawLine := Rest;
+      Rest := '';
+    end;
+    Trimmed := Trim(RawLine);
+    if (not Replaced) and (Trimmed <> '') and ValidFolder(Trimmed) then
+    begin
+      Prefix := Prefix + NewFolder + #13#10;
+      Tail := Rest;
+      Replaced := True;
+      break;
+    end
+    else
+    begin
+      Prefix := Prefix + RawLine + #13#10;
+    end;
+  end;
+  if Replaced then
+  begin
+    if Tail <> '' then
+    begin
+      StringChangeEx(Tail, #10, #13#10, True);
+      Result := Prefix + Tail;
+    end
+    else
+      Result := Prefix;
+  end
+  else
+  begin
+    if Trim(Prefix) <> '' then
+      Result := NewFolder + #13#10 + Prefix
+    else
+      Result := NewFolder + #13#10;
   end;
 end;
 
@@ -288,7 +414,7 @@ begin
   ForceDirectories(DataDir);
   if IsBootstrapMode then Folder := ExpandConstant('{param:MODELDIR|}')
   else Folder := Trim(ModelPage.Values[0]);
-  if not SaveStringToFile(DataDir + 'models.path', Utf8Encode(Folder + #13#10), False) then
+  if not SaveStringToFile(DataDir + 'models.path', Utf8Encode(BuildUpdatedModelsPathContent(DataDir + 'models.path', Folder)), False) then
     RaiseException('Could not save the model destination.');
   if IsBootstrapMode then exit;
   Picks := 'kiyo-v4'#13#10'rfdetr-seg-medium'#13#10'fast.span'#13#10;
@@ -301,24 +427,39 @@ begin
 #endif
 end;
 
+function IsSameOrAncestorPath(const Candidate, ProtectedPath: String): Boolean;
+var
+  CandNorm, ProtNorm, CandPrefix: String;
+begin
+  Result := False;
+  CandNorm := RemoveBackslashUnlessRoot(Trim(Candidate));
+  ProtNorm := RemoveBackslashUnlessRoot(Trim(ProtectedPath));
+  if (CandNorm = '') or (ProtNorm = '') then exit;
+  if CompareText(CandNorm, ProtNorm) = 0 then
+  begin
+    Result := True;
+    exit;
+  end;
+  CandPrefix := AddBackslash(CandNorm);
+  if (Length(ProtNorm) > Length(CandPrefix)) and
+     (CompareText(Copy(ProtNorm, 1, Length(CandPrefix)), CandPrefix) = 0) then
+    Result := True;
+end;
+
 function IsSafeCacheDeletePath(const Target: String): Boolean;
 var
-  Norm, AppDir, AppParent, LocalData: String;
+  Norm: String;
 begin
   Result := False;
   Norm := RemoveBackslashUnlessRoot(Trim(Target));
   if not ValidFolder(Norm) then exit;
   if Length(Norm) <= 3 then exit;
-  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
-  AppParent := RemoveBackslashUnlessRoot(ExtractFileDir(AppDir));
-  LocalData := RemoveBackslashUnlessRoot(ExpandConstant('{localappdata}'));
-  if CompareText(Norm, AppDir) = 0 then exit;
-  if CompareText(Norm, AppParent) = 0 then exit;
-  if CompareText(Norm, LocalData) = 0 then exit;
-  if CompareText(Norm, RemoveBackslashUnlessRoot(ExpandConstant('{userappdata}'))) = 0 then exit;
-  if CompareText(Norm, RemoveBackslashUnlessRoot(ExpandConstant('{userprofile}'))) = 0 then exit;
-  if CompareText(Norm, RemoveBackslashUnlessRoot(ExpandConstant('{win}'))) = 0 then exit;
-  if CompareText(Norm, RemoveBackslashUnlessRoot(ExpandConstant('{sys}'))) = 0 then exit;
+  if IsSameOrAncestorPath(Norm, ExpandConstant('{app}')) then exit;
+  if IsSameOrAncestorPath(Norm, ExpandConstant('{localappdata}')) then exit;
+  if IsSameOrAncestorPath(Norm, ExpandConstant('{userappdata}')) then exit;
+  if IsSameOrAncestorPath(Norm, ExpandConstant('{userprofile}')) then exit;
+  if IsSameOrAncestorPath(Norm, ExpandConstant('{win}')) then exit;
+  if IsSameOrAncestorPath(Norm, ExpandConstant('{sys}')) then exit;
   Result := True;
 end;
 
