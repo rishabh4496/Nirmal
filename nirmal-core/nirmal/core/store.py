@@ -1856,7 +1856,7 @@ class JobStore:
             raise ValidationFailure("part_id must be a lowercase UUIDv4 string", details={"field": "part_id"})
         at = _now()
         with self._tx() as (connection, _emitted):
-            v2_job = connection.execute("SELECT state FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
+            v2_job = connection.execute("SELECT state,request_json FROM v2_jobs WHERE job_id=?", (job_id,)).fetchone()
             if v2_job is None and connection.execute("SELECT 1 FROM jobs WHERE job_id=?", (job_id,)).fetchone() is None:
                 raise NotFoundError("Job not found")
             if v2_job is not None:
@@ -1892,6 +1892,11 @@ class JobStore:
                     if part_id is not None and part_id != existing["part_id"]:
                         raise ConflictError("An interrupted part must be retried with its existing part_id")
                     selected_id = str(existing["part_id"])
+                    self._remove_stale_interrupted_part_artifact(
+                        job_id,
+                        json.loads(v2_job["request_json"]),
+                        existing,
+                    )
                     connection.execute(
                         "UPDATE job_parts SET state='queued',sha256=NULL,frame_count=NULL,verification_result_json=NULL,"
                         "failure_details_json=NULL,updated_at=? WHERE part_id=?",
@@ -1905,6 +1910,46 @@ class JobStore:
                  engine_context_start, engine_context_end, output_relpath, "queued", at, at),
             )
         return self.get_job_part(selected_id)
+
+    @staticmethod
+    def _remove_stale_interrupted_part_artifact(
+        job_id: str,
+        request: dict[str, Any],
+        part: sqlite3.Row,
+    ) -> None:
+        """Remove only an uncommitted retry artifact inside this job's managed part directory."""
+        output_settings = request.get("output") or {}
+        root_text = output_settings.get("temp_root") or output_settings.get("output_root")
+        relative = Path(str(part["output_relpath"]))
+        managed_prefix = Path(".nirmal-parts") / job_id
+        if (
+            not isinstance(root_text, str)
+            or not root_text
+            or relative.is_absolute()
+            or ".." in relative.parts
+            or relative.parts[: len(managed_prefix.parts)] != managed_prefix.parts
+        ):
+            return
+
+        root = Path(root_text).resolve(strict=False)
+        current = root
+        destination: Path | None = None
+        for index, component in enumerate(relative.parts):
+            current = current / component
+            if index == len(relative.parts) - 1:
+                destination = current
+            try:
+                metadata = os.lstat(current)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ValidationFailure("The interrupted part artifact path could not be checked safely") from exc
+            if stat.S_ISLNK(metadata.st_mode) or bool(getattr(metadata, "st_file_attributes", 0) & 0x400):
+                raise ValidationFailure("Interrupted part artifacts cannot be symlinks or reparse points")
+            if current == destination and not stat.S_ISREG(metadata.st_mode):
+                raise ConflictError("The interrupted part artifact path is not a regular file")
+        if destination is not None and destination.exists():
+            destination.unlink()
 
     def get_job_part(self, part_id: str) -> dict[str, Any]:
         self._v2_job_id(part_id)
@@ -2133,14 +2178,20 @@ class JobStore:
                 "cancelling",
             }:
                 raise ConflictError("Parts cannot be discarded while the job is active")
+            discarded: list[sqlite3.Row] = []
             for part_id in part_ids:
-                row = connection.execute("SELECT state FROM job_parts WHERE job_id=? AND part_id=?", (job_id, part_id)).fetchone()
+                row = connection.execute("SELECT part_index,state FROM job_parts WHERE job_id=? AND part_id=?", (job_id, part_id)).fetchone()
                 if row is None:
                     raise NotFoundError("Part not found")
                 if row["state"] in {"queued", "processing", "finalizing"}:
                     raise ConflictError("An active part cannot be discarded")
+                discarded.append(row)
             if before_delete is not None:
                 before_delete()
+            connection.executemany(
+                "DELETE FROM upscale_checkpoints WHERE job_id=? AND window_index=?",
+                [(job_id, int(row["part_index"])) for row in discarded],
+            )
             connection.executemany("DELETE FROM job_parts WHERE job_id=? AND part_id=?", [(job_id, part_id) for part_id in part_ids])
 
     def request_v2_stop(self, job_id: str) -> dict[str, Any]:
@@ -2321,7 +2372,13 @@ class JobStore:
                 raise NotFoundError("Job not found")
             connection.execute(
                 "INSERT INTO upscale_checkpoints(job_id,attempt,window_index,window_start,window_end,pts,time_base_num,time_base_den,identity_json,identity_fingerprint,output_relpath,output_sha256,rng_state_json,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(job_id,attempt,window_index) DO UPDATE SET "
+                "window_start=excluded.window_start,window_end=excluded.window_end,pts=excluded.pts,"
+                "time_base_num=excluded.time_base_num,time_base_den=excluded.time_base_den,"
+                "identity_json=excluded.identity_json,identity_fingerprint=excluded.identity_fingerprint,"
+                "output_relpath=excluded.output_relpath,output_sha256=excluded.output_sha256,"
+                "rng_state_json=excluded.rng_state_json,created_at=excluded.created_at",
                 (job_id, attempt, window_index, window_start, window_end, pts, time_base_num, time_base_den, identity_json,
                  identity_fingerprint(identity), output_relpath, output_sha256, rng_json, created_at),
             )
