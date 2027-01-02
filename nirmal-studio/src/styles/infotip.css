@@ -56,6 +56,9 @@
   z-index: 960;
   box-sizing: border-box;
   width: min(304px, calc(100vw - 24px));
+  /* A tall entry scrolls inside the popover instead of running off the bottom of the viewport. */
+  max-height: calc(100vh - 24px);
+  overflow: auto;
   padding: 12px 14px;
   border: 1px solid var(--op-infotip-rule);
   border-radius: 12px;

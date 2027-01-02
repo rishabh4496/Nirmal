@@ -1185,6 +1185,30 @@
     border-color: transparent;
   }
 
+  /* The dot stays 18px; a pseudo-element widens the click and touch area without growing the TopBar layout. */
+  .op-mode-chain-toggle {
+    position: relative;
+  }
+
+  .op-mode-chain-toggle::after {
+    content: '';
+    position: absolute;
+    inset: -4px;
+  }
+
+  /* The only active stage cannot be removed from the pipeline, so its chain toggle reads as unavailable. */
+  .op-mode-chain-toggle:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .op-mode-chain-toggle:disabled:hover,
+  .op-mode-chain-toggle:disabled:active {
+    transform: none;
+    color: var(--op-ink-muted);
+    border-color: var(--op-border-strong);
+  }
+
   /* A chained stage that is not the focused tab still reads as running in the pipeline. */
   .op-mode-pill[data-chained='true'][aria-pressed='false'] {
     color: var(--op-ink);

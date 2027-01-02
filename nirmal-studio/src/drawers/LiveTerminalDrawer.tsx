@@ -57,17 +57,25 @@ interface FrozenView {
   snapshot: TerminalLogEntry[]
 }
 
+/**
+ * Closes on Escape. The latest `onClose` is read through a ref, so an inline callback from a parent that
+ * re-renders on every log flush does not re-subscribe the window listener each time.
+ */
 function useEscapeToClose(open: boolean, onClose: () => void): void {
+  const closeRef = useRef(onClose)
+  useLayoutEffect(() => {
+    closeRef.current = onClose
+  })
   useEffect(() => {
     if (!open) return undefined
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return
       event.preventDefault()
-      onClose()
+      closeRef.current()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+  }, [open])
 }
 
 /** Saves text as a file through a transient object URL; the revoke is deferred so the download can start. */
@@ -143,7 +151,8 @@ function TerminalWorkspace({ connection, onClose, log }: WorkspaceProps) {
   const search = useDeferredValue(query)
   const [frozen, setFrozen] = useState<FrozenView | null>(null)
   const [limit, setLimit] = useState(ROW_PAGE_SIZE)
-  const [active, setActive] = useState<number | null>(null)
+  /** The active match is kept by entry id: a numeric index would drift onto another line when the cap evicts rows. */
+  const [activeId, setActiveId] = useState<string | null>(null)
   const [detail, setDetail] = useState<ReadonlySet<string>>(() => new Set())
   const [status, setStatus] = useState<string | null>(null)
   const body = useRef<HTMLDivElement>(null)
@@ -158,7 +167,8 @@ function TerminalWorkspace({ connection, onClose, log }: WorkspaceProps) {
   )
   const rowStart = Math.max(0, matching.length - limit)
   const rows = matching.slice(rowStart)
-  const current = active !== null && active < matching.length ? active : null
+  const activeIndex = activeId === null ? -1 : matching.findIndex((entry) => entry.id === activeId)
+  const current = activeIndex >= 0 ? activeIndex : null
   const warnings = useMemo(() => countWarningsAndErrors(entries).warnings, [entries])
   const newCount = frozen ? countEntriesSince(entries, frozen.anchorId) : 0
   const lastId = entries.length > 0 ? entries[entries.length - 1].id : null
@@ -170,15 +180,16 @@ function TerminalWorkspace({ connection, onClose, log }: WorkspaceProps) {
   }, [matching])
 
   useEffect(() => {
-    if (current === null) return
+    if (activeId === null) return
     body.current?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'center' })
-  }, [current])
+  }, [activeId])
 
   const step = (direction: 1 | -1) => {
     const next = nextMatchIndex(current, matching.length, direction)
-    if (next === null) return
+    const target = next === null ? undefined : matching[next]
+    if (next === null || target === undefined) return
     follow.current = false
-    setActive(next)
+    setActiveId(target.id)
     setLimit((value) => limitToReveal(next, matching.length, value))
   }
 
@@ -232,7 +243,7 @@ function TerminalWorkspace({ connection, onClose, log }: WorkspaceProps) {
   const clear = async () => {
     await clearAllLogs()
     setFrozen(null)
-    setActive(null)
+    setActiveId(null)
     setLimit(ROW_PAGE_SIZE)
     setDetail(new Set())
   }
@@ -266,13 +277,12 @@ function TerminalWorkspace({ connection, onClose, log }: WorkspaceProps) {
         <div className="op-term-search">
           <input
             type="search"
-            className="op-field"
             aria-label="Search logs"
             placeholder="Search logs"
             value={query}
             onChange={(event) => {
               setQuery(event.target.value)
-              setActive(null)
+              setActiveId(null)
             }}
             onKeyDown={onSearchKey}
           />
@@ -313,7 +323,7 @@ function TerminalWorkspace({ connection, onClose, log }: WorkspaceProps) {
       >
         {rowStart > 0 && (
           <div className="op-term-older">
-            <span>Showing the newest {rows.length} of {matching.length} lines. Copy and export include all.</span>
+            <span>Showing the newest {rows.length} of {matching.length} lines. Copy & export include all matching lines.</span>
             <button type="button" className="op-term-chip" onClick={() => setLimit((value) => value + ROW_PAGE_SIZE)}>
               Show older
             </button>
@@ -322,12 +332,12 @@ function TerminalWorkspace({ connection, onClose, log }: WorkspaceProps) {
         {rows.length === 0 && (
           <p className="op-term-empty">{entries.length === 0 ? 'No log lines yet.' : 'No log lines match these filters.'}</p>
         )}
-        {rows.map((entry, index) => (
+        {rows.map((entry) => (
           <LogRow
             key={entry.id}
             entry={entry}
             search={search}
-            active={rowStart + index === current}
+            active={entry.id === activeId}
             traceOpen={detail.has(`${entry.id}:trace`)}
             jsonOpen={detail.has(`${entry.id}:json`)}
             onToggle={toggleDetail}

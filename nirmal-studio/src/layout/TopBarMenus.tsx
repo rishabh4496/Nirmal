@@ -74,6 +74,8 @@ export function PopoverMenu({ icon, label, hint, wide = false, info, children }:
     if (!open) return
     const onPointerDown = (event: PointerEvent) => {
       if (rootRef.current?.contains(event.target as Node)) return
+      // A pinned InfoTip portals to <body>, so it is outside this menu; interacting with it must not close the menu.
+      if ((event.target as Element | null)?.closest?.('.op-infotip-pop')) return
       setOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {

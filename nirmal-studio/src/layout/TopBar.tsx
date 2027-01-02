@@ -117,6 +117,7 @@ export function TopBar({ gpu, update, terminal = OFFLINE_TERMINAL }: TopBarProps
                 type="button"
                 className="op-mode-chain-toggle"
                 aria-pressed={chained}
+                disabled={chained && activeStages.length === 1}
                 aria-label={`Include ${label} in multi-stage pipeline`}
                 title={`Combine ${label} with active pipeline (+ / Ctrl+Click)`}
                 onClick={() => queueActions.toggleStageChain(mode)}

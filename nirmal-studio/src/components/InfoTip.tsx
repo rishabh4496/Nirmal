@@ -34,6 +34,11 @@ export function InfoTip({ info, className }: InfoTipProps) {
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const closeTimer = useRef(0)
+  /**
+   * Escape hands focus back to the trigger. That focus must not reopen the popover it just closed, or the
+   * keyboard user is trapped in a loop of Escape and refocus.
+   */
+  const suppressFocusOpenRef = useRef(false)
   /** Hover or keyboard focus shows the guidance; a click pins it open until dismissed. */
   const [engaged, setEngaged] = useState(false)
   const [pinned, setPinned] = useState(false)
@@ -54,7 +59,12 @@ export function InfoTip({ info, className }: InfoTipProps) {
     cancelClose()
     setPinned(false)
     setEngaged(false)
-    if (returnFocus) triggerRef.current?.focus()
+    if (returnFocus) {
+      suppressFocusOpenRef.current = true
+      triggerRef.current?.focus()
+      // A trigger that already had focus fires no focus event, so clear the flag in case none consumed it.
+      suppressFocusOpenRef.current = false
+    }
   }
 
   useEffect(() => () => cancelClose(), [])
@@ -73,7 +83,12 @@ export function InfoTip({ info, className }: InfoTipProps) {
         viewport: { width: window.innerWidth, height: window.innerHeight },
       })
       setPlace((previous) => (sameRect(previous, next) ? previous : next))
-      setTheme(trigger.closest('[data-optical-theme]')?.getAttribute('data-optical-theme') ?? null)
+      // Modal InfoTips (Preferences, Model Hub) portal outside .op-studio-root, so the studio's theme is the fallback.
+      setTheme(
+        trigger.closest('[data-optical-theme]')?.getAttribute('data-optical-theme')
+        ?? document.querySelector('.op-studio-root')?.getAttribute('data-optical-theme')
+        ?? null,
+      )
     }
     update()
     window.addEventListener('resize', update)
@@ -82,7 +97,7 @@ export function InfoTip({ info, className }: InfoTipProps) {
       window.removeEventListener('resize', update)
       window.removeEventListener('scroll', update, true)
     }
-  }, [open])
+  }, [open, info])
 
   useEffect(() => {
     if (!open) return undefined
@@ -134,6 +149,8 @@ export function InfoTip({ info, className }: InfoTipProps) {
         : { left: 0, top: 0, visibility: 'hidden' }}
       onPointerEnter={cancelClose}
       onPointerLeave={() => { if (!pinned) scheduleClose() }}
+      /* The portal still bubbles through React to the card it sits beside (ModelCards' 3D tilt), so stop it here. */
+      onPointerMove={(event) => event.stopPropagation()}
     >
       <header className="op-infotip-head">
         <strong className="op-infotip-title">{guide.title}</strong>
@@ -177,7 +194,13 @@ export function InfoTip({ info, className }: InfoTipProps) {
         onPointerLeave={(event) => {
           if (event.pointerType === 'mouse' && !pinned) scheduleClose()
         }}
-        onFocus={() => setEngaged(true)}
+        onFocus={() => {
+          if (suppressFocusOpenRef.current) {
+            suppressFocusOpenRef.current = false
+            return
+          }
+          setEngaged(true)
+        }}
         onBlur={(event) => {
           const next = event.relatedTarget
           if (next instanceof Node && popoverRef.current?.contains(next)) return

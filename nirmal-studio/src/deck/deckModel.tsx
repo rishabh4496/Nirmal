@@ -7,6 +7,7 @@ import { LICENSE_CHANGE_EVENT, licenseAccepted } from '../lib/licenseAcceptance.
 import { isNormalizedRoiBox, validateCreateJobRequest } from '../lib/upscaleApiV2.ts'
 import type { PickerResult } from '../lib/upscalePicker.ts'
 import type { MediaBinItem } from '../contracts/opticalStudioContract.ts'
+import type { WorkflowMode } from '../scene/themes.ts'
 import { isBrowserOnlyPath } from '../stage/browserStaging.ts'
 import { buildJobRequestFrom, frameScopeOf, resolveUpscaleMode, type QueueStoreState, type V2BuildContext } from '../stores/queueStore.ts'
 import { stageStore } from '../stores/stageStore.ts'
@@ -94,6 +95,18 @@ export function cropCornersToRoiBox(corners: readonly [number, number, number, n
   const height = clamp(Math.max(corners[1], corners[3])) - y
   const box: [number, number, number, number] = [x, y, width, height]
   return isNormalizedRoiBox(box) ? box : null
+}
+
+/**
+ * The primary button's verb. It follows the route the run resolves to, so a chained restore or upscale that
+ * replaces Convert is named for what runs. Plain Convert and Subtitles keep the focused stage's label.
+ */
+export function ctaLabel(workflowMode: WorkflowMode, mode: ReturnType<typeof resolveUpscaleMode>): string {
+  const fallback = workflowMode === 'convert_subtitles' ? 'Convert Now' : workflowMode === 'upscale' ? 'Upscale Now' : 'Restore Now'
+  if (mode === null || mode.startsWith('convert') || mode === 'subtitle_only') return fallback
+  if (mode.startsWith('restore')) return mode.includes('upscale') ? 'Restore & Upscale Now' : 'Restore Now'
+  if (mode.startsWith('upscale')) return 'Upscale Now'
+  return fallback
 }
 
 /** Returns a reason when the output folder cannot be used, otherwise null. */
@@ -195,6 +208,11 @@ export function buildDeckChecks({
   add('output-root', 'Output folder', rootProblem ? 'blocked' : 'ready', rootProblem ?? queue.output.output_root)
 
   if (!mode) add('mode', 'Workflow', 'blocked', 'Enable format conversion or subtitles.')
+  // Convert has no combined route: a chained restoration or upscale replaces it, so the conversion does not run.
+  if (queue.workflowMode === 'convert_subtitles' && queue.convertEnabled
+    && (queue.chainDemosaic || queue.chainDeblur || queue.chainUpscale)) {
+    add('convert-chain', 'Convert', 'warning', 'Convert will not run alongside a chained stage: the chain runs instead. Unchain the other stages to convert alone.')
+  }
 
   if (still) {
     if (mode !== 'restore_only') {

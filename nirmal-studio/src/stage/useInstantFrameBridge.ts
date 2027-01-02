@@ -132,8 +132,30 @@ export function hasTierForCurrentFrame(tier: InstantFrameTier): boolean {
  */
 export function selectPreviewView(view: PreviewView): void {
   previewMetaStore.setState({ selectedView: view })
-  if (view === 'tier1' && !hasTierForCurrentFrame(1)) requestInstantFrame([1])
-  if (view === 'tier2' && !hasTierForCurrentFrame(2)) requestInstantFrame([2])
+  if (view !== 'tier1' && view !== 'tier2') return
+  const tier: InstantFrameTier = view === 'tier1' ? 1 : 2
+  if (hasTierForCurrentFrame(tier)) return
+  const blocker = liveTierBlocker()
+  if (blocker) {
+    // The click is not silent: the stage says why the live tier cannot render yet.
+    stageNoticeStore.setState({ previewHint: blocker })
+    return
+  }
+  requestInstantFrame([tier])
+}
+
+/** Whether Nirmal Core is connected, as the bridge last saw it. Read when a live tier is requested. */
+let coreOnline = false
+
+/** Why a live tier cannot render right now, or null when it can: playing, Core offline, or an excluded span. */
+export function liveTierBlocker(): string | null {
+  const { isPlaying, currentFrame, spans } = timelineStore.getState()
+  if (isPlaying) return 'Pause to render Tier 1 or Tier 2. Live tiers render on a paused frame.'
+  if (!coreOnline) return 'Nirmal Core is offline, so Tier 1 and Tier 2 cannot render. Source playback still works.'
+  const frame = stageStore.getState().activeMedia?.mediaKind === 'image' ? 0 : currentFrame
+  const excluded = queueStore.getState().coverageMode === 'auto_spans' && spanAt(spans, frame)?.included === false
+  if (excluded) return 'This frame sits in an excluded span, so there is nothing to restore. Include the span to preview it.'
+  return null
 }
 
 /**
@@ -256,6 +278,7 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
   const { connected, port, sessionToken } = connection
 
   useEffect(() => {
+    coreOnline = connected
     let timer = 0
     let ownsInference = false
     let sentAt = 0
@@ -518,6 +541,9 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
           || state.performanceMode !== prev.performanceMode || state.chainUpscale !== prev.chainUpscale
           || state.chainDemosaic !== prev.chainDemosaic || state.chainDeblur !== prev.chainDeblur
           || state.chainSubtitles !== prev.chainSubtitles
+          // Convert and subtitle settings (CRF, codec, checkpoint) shape the Instant Frame, so a change refreshes it.
+          || state.convert !== prev.convert || state.convertEnabled !== prev.convertEnabled
+          || state.subtitle !== prev.subtitle || state.subtitlesEnabled !== prev.subtitlesEnabled
         ) schedule()
       }),
       onInstantFrameRequest((tiers) => schedule(tiers)),
@@ -528,6 +554,7 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
       scheduleRef.current = null
       window.clearTimeout(timer)
       for (const unsubscribe of unsubscribers) unsubscribe()
+      coreOnline = false
       settle()
       latest.current = null
       // Disposal revokes the object URLs, so drop every reference to them first.
