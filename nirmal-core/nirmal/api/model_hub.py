@@ -543,7 +543,8 @@ class LocalRuntime:
         for root in configured:
             roots.append(root)
             roots.append(root / "restoration")
-        roots.extend(self.manifest.adopted_roots())
+        for adopted in self.manifest.adopted_roots():
+            roots.extend((adopted, adopted / "restoration"))
         roots.extend(_env_paths(self.env, "NIRMAL_RESTORATION_MODEL_ROOT"))
         if autodiscovery_enabled(self.env):
             roots.append(self.models_root / "restoration")
@@ -560,7 +561,8 @@ class LocalRuntime:
         for root in self.configured_weight_roots():
             roots.append(root)
             roots.append(root / "upscale")
-        roots.extend(self.manifest.adopted_roots())
+        for adopted in self.manifest.adopted_roots():
+            roots.extend((adopted, adopted / "upscale"))
         if autodiscovery_enabled(env) and not explicit_upscale:
             roots.append(self.models_root / "upscale")
         return [root for root in _unique_dirs(roots) if _is_dir(root)]
@@ -1813,8 +1815,18 @@ class ModelHub:
                 ready = verified and detector_reason is None and found_root is not None and os.path.normcase(str(found_root)) in executable_roots
                 reason = detector_reason or (None if ready else "root_not_adopted")
             elif model.model_id == RESTORATION_MODEL_ID:
-                ready = restoration.ready and sizes_match
-                reason = restoration.reason_code
+                ltx_root_matches = bool(
+                    found_root is not None
+                    and restoration.weights_root is not None
+                    and os.path.normcase(str(found_root)) == os.path.normcase(str(restoration.weights_root))
+                )
+                ready = bool(verified and sizes_match and restoration.ready and ltx_root_matches)
+                reason = None if ready else (
+                    "artifact_hash_mismatch"
+                    if found_root is not None and sizes_match and not verified
+                    else restoration.reason_code
+                    or ("weights_root_unconfigured" if not ltx_root_matches else "weights_unavailable")
+                )
             elif model.model_id == KIYO_V4_MODEL_ID:
                 v4_status = self.runtime.restoration_status({"model_id": KIYO_V4_MODEL_ID})
                 ready = bool(

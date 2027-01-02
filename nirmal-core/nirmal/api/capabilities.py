@@ -220,7 +220,7 @@ def _onnx_cuda_ep() -> dict[str, Any]:
 
 
 def _specialist_readiness(runtime: Any | None) -> tuple[dict[str, Any], dict[str, Any]]:
-    from .registry import SPECIALIST_MODELS, verify_specialist_artifact
+    from .registry import SPECIALIST_MODELS, specialist_artifact_candidates, verify_specialist_artifact
 
     try:
         roots = list(runtime.restoration_roots()) if runtime is not None else []
@@ -237,7 +237,8 @@ def _specialist_readiness(runtime: Any | None) -> tuple[dict[str, Any], dict[str
     artifacts: dict[str, dict[str, Any]] = {}
     for model in SPECIALIST_MODELS:
         installed = any(
-            len(model.artifacts) == 1 and (root / model.artifacts[0].relative_path).is_file()
+            len(model.artifacts) == 1
+            and any(candidate.is_file() for candidate in specialist_artifact_candidates(root, model.artifacts[0].relative_path))
             for root in roots
         )
         verified = any(verify_specialist_artifact(model.model_id, root) for root in roots)
