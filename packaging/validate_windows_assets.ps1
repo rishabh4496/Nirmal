@@ -169,8 +169,9 @@ function Invoke-SourcePackagingValidation {
     $runtime = Read-OfflineAssetManifest -Path $runtimeManifest -Kind 'runtime'
     $models = Read-OfflineAssetManifest -Path $modelManifest -Kind 'model'
     [xml]$projectXml = Get-Content -LiteralPath $project -Raw -Encoding UTF8
-    if ($projectXml.Project.PropertyGroup.TargetFramework -notcontains 'net8.0-windows' -or $projectXml.Project.PropertyGroup.UseWindowsForms -notcontains 'true') {
-        throw 'Bootstrapper project must target .NET 8 Windows Forms.'
+    $hasDesktopUi = ($projectXml.Project.PropertyGroup.UseWPF -contains 'true') -or ($projectXml.Project.PropertyGroup.UseWindowsForms -contains 'true')
+    if ($projectXml.Project.PropertyGroup.TargetFramework -notcontains 'net8.0-windows' -or -not $hasDesktopUi) {
+        throw 'Bootstrapper project must target .NET 8 Windows (WPF or Windows Forms).'
     }
     foreach ($name in @('Program.cs', 'PreflightChecker.cs', 'AssetManifest.cs', 'BootstrapInstaller.cs', 'OpticalPrismForm.cs')) {
         if (-not (Test-Path -LiteralPath (Join-Path $bootstrapperDir $name) -PathType Leaf)) { throw "Bootstrapper source file is missing: $name" }

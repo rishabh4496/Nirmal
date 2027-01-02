@@ -30,10 +30,11 @@ and at <https://www.gnu.org/licenses/gpl-3.0.html>.
 ------------------------------------------------------------------------------
 2. IMPORTANT: MODELS THAT FORBID OR RESTRICT COMMERCIAL USE
 ------------------------------------------------------------------------------
-Model weights are NOT bundled in this installer; Nirmal Studio downloads them
-on demand from upstream sources. Several optional models prohibit or restrict
-commercial use. Do NOT use these models commercially unless you have separate
-written permission or a commercial license from the upstream rights holder:
+Model weights are downloaded on demand from upstream sources in the standard
+online installer; dedicated offline installer bundles may stage selected model
+weights locally. Several optional models prohibit or restrict commercial use.
+Do NOT use these models commercially unless you have separate written permission
+or a commercial license from the upstream rights holder:
 
 [STRICTLY NON-COMMERCIAL / RESEARCH-ONLY - COMMERCIAL USE FORBIDDEN]
   * CodeFormer Face (codeformer-face)
@@ -100,17 +101,22 @@ attribution, notice preservation, or GPL copyleft obligations):
 ------------------------------------------------------------------------------
 4. RUNTIME COMPONENTS INSTALLED BY NIRMAL SETUP
 ------------------------------------------------------------------------------
-Nirmal Studio's optional runtime setup downloads these tools on your machine:
+Nirmal Studio's optional runtime setup downloads these tools on your machine
+(or installs them from a staged offline bundle):
 
   * LTX-2 Code (ltx-core, ltx-pipelines) - Apache-2.0 (code only; does NOT
     grant rights in LTX-2.x model weights).
   * uv (Astral Python package manager) - Apache-2.0 OR MIT.
-  * FFmpeg (Gyan.dev release-essentials Windows build) - GPL-3.0 (static
-    GPLv3 build of FFmpeg, invoked as an external subprocess).
+  * FFmpeg (FFmpeg-Builds win64 LGPL shared build) - LGPL-2.1+ / LGPL-3.0
+    (shared LGPL build of FFmpeg, invoked as an external subprocess).
+  * NVIDIA TensorRT-RTX (tensorrt_rtx_cu13_libs, tensorrt_rtx_cu13_bindings,
+    torch_tensorrt_rtx) - NVIDIA TensorRT-RTX proprietary license
+    (<https://developer.nvidia.com/tensorrt-rtx>).
   * PyTorch (torch, torchvision, torchaudio) - BSD-3-Clause / BSD-2-Clause
     (CUDA 13.0 wheels also include NVIDIA CUDA runtime libraries governed by
     the NVIDIA CUDA Toolkit EULA).
-  * faster-whisper (Python runtime) - MIT.
+  * Optional post-install extras (not in the baseline runtime catalog):
+    faster-whisper (Python runtime) - MIT; PyNvVideoCodec - NVIDIA license.
 
 ------------------------------------------------------------------------------
 5. FULL VERBATIM LICENSE TEXTS

@@ -120,7 +120,7 @@ namespace Nirmal.Bootstrapper.UI
         async Task Demo(InstallOptions options, IProgress<SetupStatus> output, CancellationToken token)
         {
             var items = Plan(options).OrderBy(i => i.Kind == "runtime" ? 0 : 1).ThenByDescending(i => i.TotalBytes).ToList();
-            long total = items.Sum(i => i.TotalBytes);
+            long total = items.GroupBy(i => i.Sha256 ?? i.Id, StringComparer.OrdinalIgnoreCase).Sum(g => g.First().TotalBytes);
             int cursor = 0;
             for (int percent = 0; percent <= 100; percent++)
             {

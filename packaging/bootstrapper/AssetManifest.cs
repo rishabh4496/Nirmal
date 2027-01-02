@@ -60,8 +60,23 @@ namespace Nirmal.Bootstrapper
 
         public ItemProgress Row()
         {
-            return new ItemProgress { Id = Id, Kind = Kind, TotalBytes = Bytes,
-                DisplayName = Model == null ? Id.Replace("wheel-", "") : Path.GetFileName(Target) };
+            string display;
+            if (Model == null)
+            {
+                display = Id.Replace("wheel-", "");
+            }
+            else
+            {
+                string file = Path.GetFileName(Target);
+                string[] parts = Target.Replace('\\', '/').Split('/');
+                string parent = parts.Length >= 2 ? parts[parts.Length - 2] : "";
+                if (parts.Length >= 3 && !String.Equals(parent, "upscale", StringComparison.OrdinalIgnoreCase) &&
+                    !String.Equals(parent, "specialists", StringComparison.OrdinalIgnoreCase))
+                    display = Model + " \u00B7 " + file;
+                else
+                    display = file;
+            }
+            return new ItemProgress { Id = Id, Kind = Kind, TotalBytes = Bytes, Sha256 = Sha256, DisplayName = display };
         }
     }
 
@@ -161,7 +176,7 @@ namespace Nirmal.Bootstrapper
             new ModelTile("fast.realplksr", "RealPLKSR", "Upscale", "6 GB · Apache", 1),
             new ModelTile("codeformer-face", "CodeFormer", "Face restore", "6 GB · Non-commercial", 2),
             new ModelTile("gfpgan-v1.4", "GFPGAN", "Face restore", "6 GB · Non-commercial", 2),
-            new ModelTile("faster-whisper-small", "Faster-Whisper", "Subtitles", "CPU / 6 GB · MIT", 2),
+            new ModelTile("faster-whisper-small", "Faster-Whisper", "Subtitles (weights · runtime extra)", "CPU / 6 GB · MIT", 2),
             new ModelTile("fast.realesrgan-x4plus", "RealESRGAN x4plus", "Upscale", "6 GB · BSD", 2)
         };
 

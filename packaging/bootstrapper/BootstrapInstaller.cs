@@ -34,12 +34,39 @@ namespace Nirmal.Bootstrapper
         readonly CancellationToken token;
         readonly string ledger, cache;
         readonly HashSet<string> counted = new HashSet<string>();
+        readonly HashSet<string> countedBytes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> localPins = new HashSet<string>();
         readonly Dictionary<string, string> sources = new Dictionary<string, string>();
         readonly List<string> temporary = new List<string>();
         BootstrapState state = new BootstrapState();
         long total, completed;
         string stage = "shell";
+
+        internal static long UniqueBytes(IEnumerable<Asset> assets)
+        {
+            return assets.GroupBy(a => a.Sha256, StringComparer.OrdinalIgnoreCase).Sum(g => g.First().Bytes);
+        }
+
+        internal static string QuarantineCorrupt(string path)
+        {
+            if (!File.Exists(path)) return null;
+            string quarantined = path + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
+            try
+            {
+                File.Move(path, quarantined);
+                return quarantined;
+            }
+            catch (IOException)
+            {
+                try { File.Delete(path); } catch { }
+                return null;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                try { File.Delete(path); } catch { }
+                return null;
+            }
+        }
 
         internal BootstrapInstaller(Catalog catalog, InstallOptions options, IProgress<SetupStatus> progress, CancellationToken token)
         {
@@ -60,7 +87,7 @@ namespace Nirmal.Bootstrapper
         {
             var plan = catalog.Select(options.ModelKeys);
             Catalog.RequireConsent(options, plan);
-            total = plan.Sum(a => a.Bytes);
+            total = UniqueBytes(plan);
             Send(1, "Preparing Nirmal Studio");
             if (File.Exists(ledger))
             {
@@ -72,7 +99,7 @@ namespace Nirmal.Bootstrapper
             var local = LocalWeights.Scan(options.AdoptDir, plan, token);
             foreach (var pair in local.ByHash) { sources.Add(pair.Key, pair.Value); localPins.Add(pair.Key); }
             var imports = local.Imports.ToArray();
-            total += imports.Sum(a => a.Bytes);
+            total = UniqueBytes(plan.Concat(imports));
             options.Control.Wait(0, token);
             if (!options.Maintenance) await InstallShell();
             if (!File.Exists(Path.Combine(options.AppDir, "nirmal-studio.exe"))) throw new IOException("Missing Nirmal Studio app shell.");
@@ -158,13 +185,20 @@ namespace Nirmal.Bootstrapper
                     if (source == null)
                     {
                         if (Offline(options)) throw new InvalidDataException("Missing or unverified offline payload: " + a.FileName);
-                        if (File.Exists(saved)) throw new InvalidDataException("Move the mismatched cache file before retrying: " + saved);
+                        if (File.Exists(saved))
+                        {
+                            string moved = QuarantineCorrupt(saved);
+                            Send(Percent(0), moved != null
+                                ? "Warning: quarantined mismatched cache file " + a.FileName + "; re-downloading"
+                                : "Warning: removed mismatched cache file " + a.FileName + "; re-downloading");
+                        }
+                        bool countCurrent = !countedBytes.Contains(a.Sha256);
                         row.State = ItemState.Downloading;
                         Send(Percent(0), "Downloading " + a.FileName, row);
                         await Transfer.Fetch(client, a, saved, options, (bytes, speed) => {
                             row.ReceivedBytes = bytes;
                             row.BytesPerSecond = speed;
-                            Send(Percent(bytes), "Downloading " + a.FileName, row, false);
+                            Send(Percent(countCurrent ? bytes : 0), "Downloading " + a.FileName, row, false);
                         }, token);
                         temporary.Add(saved);
                         source = saved;
@@ -189,7 +223,7 @@ namespace Nirmal.Bootstrapper
                 sources[a.Sha256] = dest;
                 if (adopted && counted.Add(a.Sha256)) options.Report.Adopted++;
             }
-            completed += a.Bytes;
+            if (countedBytes.Add(a.Sha256)) completed += a.Bytes;
             row.State = skipped ? ItemState.Skipped : ItemState.Done;
             row.ReceivedBytes = a.Bytes;
             Send(Percent(0), "Verified " + a.FileName + (skipped ? " · Skipped (already here)" : ""), row);
@@ -238,9 +272,12 @@ namespace Nirmal.Bootstrapper
         internal static void SaveBundle(string root, Asset[] plan, CancellationToken token)
         {
             string payloads = Path.Combine(root, "payloads");
-            var filenames = new HashSet<string>(plan.Select(a => a.FileName), StringComparer.OrdinalIgnoreCase);
-            if (Directory.EnumerateFiles(payloads).Any(file => !filenames.Contains(Path.GetFileName(file))))
-                throw new IOException("The selected cache contains another pack. Choose a different download cache.");
+            foreach (var asset in plan)
+            {
+                string path = Path.Combine(payloads, asset.FileName);
+                if (!Files.Pinned(path, asset, token))
+                    throw new InvalidDataException("Missing or mismatched bundle payload: " + asset.FileName);
+            }
             var sums = new List<string>();
             foreach (string kind in new[] { "runtime", "model" })
             {
@@ -251,19 +288,26 @@ namespace Nirmal.Bootstrapper
                 Files.Text(path, Json.Write(manifest));
                 sums.Add(Files.Digest(path, token) + "  " + file);
             }
-            sums.AddRange(plan.Select(a => a.Sha256 + "  payloads/" + a.FileName));
+            sums.AddRange(plan.Select(a => a.Sha256 + "  payloads/" + a.FileName)
+                .Distinct(StringComparer.Ordinal));
             Files.Text(Path.Combine(root, "SHA256SUMS"), String.Join("\n", sums.OrderBy(line => line.Substring(66), StringComparer.Ordinal)) + "\n");
         }
 
-        int Percent(long current) { return 3 + (int)((completed + current) * 90 / total); }
+        int Percent(long current)
+        {
+            if (total <= 0) return 3;
+            long clamped = Math.Min(total, completed + Math.Max(0, current));
+            return Math.Min(93, 3 + (int)(clamped * 90 / total));
+        }
 
         void Send(int percent, string text, ItemProgress row = null, bool log = true)
         {
-            long done = completed + (row != null && row.State == ItemState.Downloading ? row.ReceivedBytes : 0);
+            long extra = row != null && row.State == ItemState.Downloading && !countedBytes.Contains(row.Sha256 ?? "") ? row.ReceivedBytes : 0;
+            long done = Math.Min(total, completed + extra);
             double speed = row == null ? 0 : row.BytesPerSecond;
             progress.Report(new SetupStatus { Percent = percent, Message = text, StageId = stage,
                 Item = row == null ? null : row.Snapshot(), BytesPerSecond = speed, DownloadedBytes = done, DownloadTotalBytes = total,
-                EtaSeconds = speed > 0 ? (long)((total - done) / speed) : -1, LogLine = log ? text : null });
+                EtaSeconds = speed > 0 ? Math.Max(0L, (long)((total - done) / speed)) : -1, LogLine = log ? text : null });
         }
     }
 }

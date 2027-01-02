@@ -1,6 +1,6 @@
 # Windows Runtime Bootstrap & Packaging
 
-Updated: 2026-12-29 (NIR-007 packaged-core bootstrap implementation)
+Updated: 2027-01-02 (v1.7.1 Wave 4 bootstrapper & installer polish)
 
 ## Packaging policy
 
@@ -47,19 +47,21 @@ First stage the core with `stage_core_bundle.ps1` and build the Tauri release bi
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\bootstrapper\build.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\bootstrapper\build.ps1 -IsPatch yes -PatchFromVersion 1.7.0
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\bootstrapper\build.ps1 -IsPatch yes -PatchFromVersion 1.7.1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\bootstrapper\build.ps1 -IncludeRuntime yes -IncludeOfflineModels yes -PayloadDirectory D:\NirmalBundle\payloads
 ```
 
 #### Installation and offline reuse
 
 - Use the **Mode** button or `--mode=auto|online|offline|patch`. Auto detects adjacent offline bundles. Offline never sends an HTTP request. Patch checks installed file hashes before reuse. The installer uses embedded HTTPS URLs and pins, including when loading a staged selection.
-- **Starter Fast** includes Kiyo v4, RF-DETR and SPAN. **Pro Studio** adds LTX, Restormer and RealPLKSR. **Full Cinema & Identity** adds CodeFormer, GFPGAN, Faster-Whisper Small and RealESRGAN. **Custom Selection** shows individual models. YuNet is always included. Kiyo brings in RF-DETR. VRAM badges describe the target profile.
-- **Read terms** opens the license summary and selected upstream links. Required runtime consent and applicable model restrictions are separate. For unattended maintenance, `--silent` requires `--accept-licenses` and, for restricted selections, `--accept-restricted`. It exits nonzero on incomplete verification.
+- **Starter Fast** includes Kiyo v4, RF-DETR and SPAN. **Pro Studio** adds LTX, Restormer and RealPLKSR. **Full Cinema & Identity** adds CodeFormer, GFPGAN, Faster-Whisper Small weights (Python runtime wheel is an optional post-install extra) and RealESRGAN. **Custom Selection** shows individual models and live model size. YuNet is always included. Kiyo brings in RF-DETR. VRAM badges describe the target profile.
+- **Read terms** opens the license summary and selected upstream links (Escape to close). Required runtime consent and applicable model restrictions are separate. For unattended maintenance, `--silent` requires `--accept-licenses` and, for restricted selections, `--accept-restricted`. It writes any failure reason to stderr and `%LOCALAPPDATA%\Nirmal\data\logs\setup.log` before exiting nonzero.
 - Choose **Adopt existing weights folder**, pass `--adopt=D:\Weights`, or set `NIRMAL_ADOPT_WEIGHTS`. A populated saved model destination is scanned automatically. Size and SHA-256 decide reuse even for renamed files. Known but invalid filenames are reported. Matching GPEN files are imported locally, independently of the selected face backends. If another checkpoint occupies a destination, choose another model folder. Setup leaves the original untouched.
 - The HTTPS mirror field accepts a credential-free base URL serving each catalog `file_name` directly. An HTTPS reverse proxy can serve the same layout. Query strings, credentials and HTTP redirects are rejected. Pause stops stream consumption. Cancel retains resumable parts. The speed limit is in decimal MB/s.
 - **Keep offline installer cache for air-gapped PCs** writes a selection-specific directory under the download cache with both manifests, payloads and SHA256SUMS. Copy it and the matching full installer separately. Run `NirmalBootstrapper.exe --mode=offline --bundle=D:\NirmalBundle` on the destination. The cache holds the selected assets only. For a bundle of the entire catalog, use the offline stager below.
-- Setup saves UTF-8 `models.path`, `initial-model-picks.txt` and the verified asset ledger under `%LOCALAPPDATA%\Nirmal`. It checks WDDM and WebView2, probes the installed Python 3.12 CUDA runtime and core imports, runs FFmpeg and FFprobe, and rechecks model pins. Existing Studio interpreter settings are preserved. Review warnings in the setup log if they differ. These checks do not establish that an inference worker ran or that optional LTX and subtitle environments are ready.
+- Setup saves UTF-8 `models.path`, `initial-model-picks.txt` and the verified asset ledger under `%LOCALAPPDATA%\Nirmal`. It checks WDDM and WebView2, probes the installed Python 3.12 CUDA runtime (including `tensorrt_rtx` and `tensorrt_rtx_libs` DLL paths) and core imports, runs FFmpeg and FFprobe, and rechecks model pins. Existing Studio `runtime_config.json` interpreter fields (`pythonExecutable`, `ltxWorkerPython`) are preserved while merging the installed/adopted `modelsDir` into `weightsRoots`. Review warnings in the setup log if they differ. These checks do not establish that an inference worker ran or that optional LTX and subtitle environments are ready.
+- Single-instance mutex (`Local\NirmalOnlineSetup`) prevents concurrent real setup runs while allowing parallel `--ui-shots`, `--ui-demo`, and `--help` invocations.
+- Uninstalling interactively reads `%LOCALAPPDATA%\Nirmal\models.path`, lists the resolved custom/default folders, and deletes them safely (never drive roots or `{app}` parent) only when the user declines cache retention.
 
 ```powershell
 # Confirm all offline source archives match the two catalogs without writing an output bundle.

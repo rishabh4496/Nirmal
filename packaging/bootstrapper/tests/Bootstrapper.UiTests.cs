@@ -59,6 +59,25 @@ internal static partial class BootstrapperTests
         Check(setup.Current == SetupWindow.Screen.Welcome && ((TextBlock)part("WelcomeGpu")).Text.Contains("Starter"), "welcome GPU");
         click("QuickInstall");
         Check(setup.Current == SetupWindow.Screen.Options && !((Button)part("Install")).IsEnabled, "options consent");
+        Check(((TextBlock)part("StarterSize")).Text.EndsWith(" models") && ((TextBlock)part("ProSize")).Text.EndsWith(" models") &&
+            ((TextBlock)part("FullSize")).Text.EndsWith(" models") && ((TextBlock)part("CustomSize")).Text.EndsWith(" models"), "pack model badges");
+        // Verify nested theme parsing does not overwrite Panel with backgroundVoid
+        var themeDict = new ResourceDictionary();
+        themeDict["Panel"] = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(0xC0, 0x11, 0x17, 0x24));
+        string themeFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bootstrapper-theme.json");
+        string priorTheme = File.Exists(themeFile) ? File.ReadAllText(themeFile) : null;
+        try
+        {
+            File.WriteAllText(themeFile, "{\"backgroundVoid\":\"#090A0D\",\"accents\":{\"demosaic\":\"#22D3EE\"}}");
+            OpticalPrismForm.Apply(themeDict);
+            var panelBrush = (System.Windows.Media.SolidColorBrush)themeDict["Panel"];
+            Check(panelBrush.Color.A == 0xC0, "Panel glass brush preserved");
+        }
+        finally
+        {
+            if (priorTheme == null) { if (File.Exists(themeFile)) File.Delete(themeFile); }
+            else File.WriteAllText(themeFile, priorTheme);
+        }
         foreach (string mode in new[] { "Online", "Offline", "Patch", "Auto" })
         {
             click("Mode");

@@ -141,7 +141,8 @@ namespace Nirmal.Bootstrapper.UI
                 };
             }
             for (int i = 0; i < 3; i++)
-                Label(packs[i] + "Size").Text = Units.Size(catalog.Select(Catalog.Pack(i)).Where(a => a.Model != null).Sum(a => a.Bytes));
+                Label(packs[i] + "Size").Text = Units.Size(catalog.Select(Catalog.Pack(i)).Where(a => a.Model != null)
+                    .GroupBy(a => a.Sha256, StringComparer.OrdinalIgnoreCase).Sum(g => g.First().Bytes)) + " models";
             foreach (string id in new[] { "Accept", "Restricted", "KeepCache" })
             {
                 Get<CheckBox>(id).Checked += delegate { RefreshOptions(); };
@@ -256,7 +257,11 @@ namespace Nirmal.Bootstrapper.UI
                 + "   ·   " + Units.Size(bytes) + "   ·   " + selected.Count(a => a.Model != null) + " model files";
             if (chosen != null)
                 Get<CheckBox>("KeepCache").ToolTip = Preflight.Staging(chosen);
-            Label("CustomSize").Text = Tier == 3 ? Units.Size(selected.Where(a => a.Model != null).Sum(a => a.Bytes)) : "";
+            Label("CustomSize").Text = Units.Size(extras.Where(pair => pair.Value.IsChecked == true)
+                .SelectMany(pair => catalog.All.Where(a => a.Model == pair.Key))
+                .Concat(catalog.All.Where(a => a.Model != null && a.Required))
+                .GroupBy(a => a.Sha256, StringComparer.OrdinalIgnoreCase)
+                .Sum(g => g.First().Bytes)) + " models";
             driveRequest++;
             driveDelay.Stop(); driveDelay.Start();
         }

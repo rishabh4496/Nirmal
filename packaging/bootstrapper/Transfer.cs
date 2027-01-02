@@ -66,6 +66,14 @@ namespace Nirmal.Bootstrapper
 
     internal static class Transfer
     {
+        internal static double SmoothSpeed(double previous, double instant, double dtSeconds)
+        {
+            if (instant <= 0) return previous > 0 ? previous * Math.Exp(-Math.Max(0, dtSeconds) / 2.0) : 0;
+            if (previous <= 0) return instant;
+            double alpha = 1.0 - Math.Exp(-Math.Max(0.01, dtSeconds) / 2.0);
+            return previous + alpha * (instant - previous);
+        }
+
         internal static Uri Mirror(string text)
         {
             if (String.IsNullOrWhiteSpace(text)) return null;
@@ -132,6 +140,7 @@ namespace Nirmal.Bootstrapper
                     {
                         byte[] buffer = new byte[TransferControl.Chunk];
                         long received = offset, sample = offset;
+                        double ewmaSpeed = 0;
                         var clock = Stopwatch.StartNew();
                         while (received < asset.Bytes)
                         {
@@ -164,7 +173,10 @@ namespace Nirmal.Bootstrapper
                             received += count;
                             if (clock.ElapsedMilliseconds >= 100 || received == asset.Bytes)
                             {
-                                update(received, (received - sample) / Math.Max(0.05, clock.Elapsed.TotalSeconds));
+                                double dt = Math.Max(0.05, clock.Elapsed.TotalSeconds);
+                                double instant = (received - sample) / dt;
+                                ewmaSpeed = SmoothSpeed(ewmaSpeed, instant, dt);
+                                update(received, ewmaSpeed);
                                 sample = received;
                                 clock.Restart();
                             }
