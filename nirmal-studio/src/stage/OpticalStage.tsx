@@ -98,8 +98,10 @@ export function OpticalStage({ connection, workflowMode, className }: OpticalSta
   const mediaId = media?.id ?? null
   const isImage = media?.mediaKind === 'image'
   const fallback = natural && natural.id === mediaId ? natural : null
-  const width = media?.width || fallback?.w || 0
-  const height = media?.height || fallback?.h || 0
+  // A still's decoded size is the truth: the probe reads EXIF-unrotated dimensions, which can swap width and height.
+  const decoded = isImage && fallback && fallback.w > 1 && fallback.h > 1 ? fallback : null
+  const width = decoded?.w ?? (media?.width || fallback?.w || 0)
+  const height = decoded?.h ?? (media?.height || fallback?.h || 0)
 
   useEffect(() => {
     if (initializeMediaState(stageStore.getState().activeMedia)) clearStrokes()
@@ -136,6 +138,15 @@ export function OpticalStage({ connection, workflowMode, className }: OpticalSta
   const getSource = useCallback(() => sourceRef.current, [])
   const remember = (w: number, h: number) => {
     if (mediaId) setNatural({ id: mediaId, w, h })
+  }
+
+  /** Reports a decoded still's true size, and writes it back to the bin when the probe disagreed. */
+  const onImageLoad = (event: SyntheticEvent<HTMLImageElement>) => {
+    const { naturalWidth: w, naturalHeight: h } = event.currentTarget
+    remember(w, h)
+    if (mediaId && media && w > 1 && h > 1 && (media.width !== w || media.height !== h)) {
+      stageActions.patchMedia(mediaId, { width: w, height: h })
+    }
   }
 
   /** Reports the element's real size and duration, so a new file shows its true frame count. */
@@ -246,7 +257,7 @@ export function OpticalStage({ connection, workflowMode, className }: OpticalSta
                 src={url}
                 alt={media.name}
                 draggable={false}
-                onLoad={(event) => remember(event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)}
+                onLoad={onImageLoad}
                 onError={onElementError}
               />
             ) : (

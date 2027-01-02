@@ -7,7 +7,13 @@ import type { BatchSummaryView } from '../components/upscale/types.ts'
 import type { CanonicalJobState, GpuPreflightStatus, TelemetryFrame } from '../lib/telemetry_types.ts'
 import { createTransientStore, useTransientSelector, type EqualityFn } from './stageStore.ts'
 
-export const INITIAL_TELEMETRY_STATE: LiveTelemetryState = {
+/** The shared live state plus the v2 queue's own inference flag, kept apart from the job-state projection. */
+export type TelemetryStoreState = LiveTelemetryState & {
+  /** True while a v2 batch item has active work. Set by the queue subscription in Studio. */
+  batchInferring: boolean
+}
+
+export const INITIAL_TELEMETRY_STATE: TelemetryStoreState = {
   gpuPreflight: null,
   activeRung: null,
   vramTier: null,
@@ -16,12 +22,13 @@ export const INITIAL_TELEMETRY_STATE: LiveTelemetryState = {
   isInferring: false,
   allowDiagnosticCpuFallback: false,
   problems: [],
+  batchInferring: false,
 }
 
-export const telemetryStore = createTransientStore<LiveTelemetryState>(INITIAL_TELEMETRY_STATE)
+export const telemetryStore = createTransientStore<TelemetryStoreState>(INITIAL_TELEMETRY_STATE)
 
-export function useTelemetryStore<U = LiveTelemetryState>(
-  selector: (state: LiveTelemetryState) => U = (s) => s as unknown as U,
+export function useTelemetryStore<U = TelemetryStoreState>(
+  selector: (state: TelemetryStoreState) => U = (s) => s as unknown as U,
   isEqual?: EqualityFn<U>,
 ): U {
   return useTransientSelector(telemetryStore, selector, isEqual)
@@ -115,7 +122,9 @@ export function canonicalJobStateFromBatches(batches: readonly BatchSummaryView[
 }
 
 let previewInferring = false
-const inferringFor = (jobState: CanonicalJobState): boolean => previewInferring || INFERRING_STATES.has(jobState)
+/** Any one source of inference keeps the scene and the rendering cue active. */
+const inferringFor = (jobState: CanonicalJobState, batchInferring: boolean): boolean =>
+  batchInferring || previewInferring || INFERRING_STATES.has(jobState)
 
 export const telemetryActions = {
   /** Reports the probe only. The CPU fallback flag is owned by `allowDiagnosticCpuFallback`, never by a probe. */
@@ -137,13 +146,20 @@ export const telemetryActions = {
   },
   setJobState(jobState: CanonicalJobState): void {
     const changed = telemetryStore.getState().jobState !== jobState
-    telemetryStore.setState({ jobState, isInferring: inferringFor(jobState) })
+    telemetryStore.setState({ jobState, isInferring: inferringFor(jobState, telemetryStore.getState().batchInferring) })
     if (changed) telemetryActions.refreshProblems()
+  },
+  /** Reports whether any v2 batch item is doing active work. Idempotent, so queue updates can call it freely. */
+  setBatchInferring(active: boolean): void {
+    const { batchInferring, jobState } = telemetryStore.getState()
+    if (batchInferring === active) return
+    telemetryStore.setState({ batchInferring: active, isInferring: inferringFor(jobState, active) })
   },
   /** Instant Frame work also counts as inference (it pauses the ambient scene). */
   setPreviewInferring(active: boolean): void {
     previewInferring = active
-    telemetryStore.setState({ isInferring: inferringFor(telemetryStore.getState().jobState) })
+    const { jobState, batchInferring } = telemetryStore.getState()
+    telemetryStore.setState({ isInferring: inferringFor(jobState, batchInferring) })
   },
   setDiagnosticCpuFallback(allowDiagnosticCpuFallback: boolean): void {
     telemetryStore.setState({ allowDiagnosticCpuFallback })

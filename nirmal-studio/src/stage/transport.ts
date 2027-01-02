@@ -22,6 +22,21 @@ export function lastFrameOf(totalFrames: number): number {
   return Math.max(0, totalFrames - 1)
 }
 
+/**
+ * Trim-in frame that stays at least one frame before the out point on a clip with more than one frame,
+ * so dragging the handle cannot collapse the range. Single-frame and unknown-length clips keep the plain bound.
+ */
+export function clampTrimIn(frame: number, trimOutFrame: number, totalFrames: number): number {
+  return totalFrames > 1 ? Math.min(frame, Math.max(0, trimOutFrame - 1)) : Math.min(frame, trimOutFrame)
+}
+
+/** Trim-out frame that stays at least one frame after the in point and never past the last frame. */
+export function clampTrimOut(frame: number, trimInFrame: number, totalFrames: number): number {
+  return totalFrames > 1
+    ? Math.min(lastFrameOf(totalFrames), Math.max(frame, trimInFrame + 1))
+    : Math.max(frame, trimInFrame)
+}
+
 export function seekToFrame(frame: number): void {
   const state = timelineStore.getState()
   const limit = state.totalFrames > 0 ? lastFrameOf(state.totalFrames) : Number.MAX_SAFE_INTEGER

@@ -23,46 +23,6 @@
     background: rgba(226, 232, 240, 0.58);
   }
 
-  .op-stage-canvas-wrap {
-    position: absolute;
-    inset: 0;
-    transform: translate3d(var(--op-pan-x, 0px), var(--op-pan-y, 0px), 0) scale(var(--op-zoom, 1));
-    transform-origin: 0 0;
-    cursor: grab;
-  }
-
-  .op-stage-canvas-wrap[data-panning='true'] {
-    cursor: grabbing;
-  }
-
-  .op-stage-canvas-wrap[data-animate='true'] {
-    transition: transform var(--op-dur-med) var(--op-ease-spring);
-  }
-
-  .op-stage-canvas-wrap > :is(canvas, video, img),
-  .op-stage-canvas,
-  .op-stage-layer {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-  }
-
-  .op-stage-canvas-wrap:is([data-zoom='2'], [data-zoom='4']) :is(canvas, video, img) {
-    image-rendering: pixelated;
-  }
-
-  .op-stage-layer--preview {
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity var(--op-dur-med) var(--op-ease-spring);
-  }
-
-  .op-stage-layer--preview[data-visible='true'] {
-    opacity: 1;
-  }
-
   /* ---- Floating Frosted-Glass Stage Bars (ReCast .stage-bar architecture) -------------- */
   .op-hud.op-float,
   .op-toolbar.op-float,
@@ -314,10 +274,5 @@
   .op-stage-cta-primary:active,
   .op-stage-cta-demo:hover {
     transform: none;
-  }
-
-  .op-stage-canvas-wrap[data-animate='true'],
-  .op-stage-layer--preview {
-    transition: none;
   }
 }

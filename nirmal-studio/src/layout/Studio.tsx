@@ -18,7 +18,7 @@ import { getOpticalTheme } from '../scene/themes'
 import { OpticalStage } from '../stage/OpticalStage'
 import { queueStore, useQueueStore } from '../stores/queueStore'
 import { useStageStore } from '../stores/stageStore'
-import { telemetryStore, useTelemetryStore } from '../stores/telemetryStore'
+import { telemetryActions, telemetryStore, useTelemetryStore } from '../stores/telemetryStore'
 import { themeStore, useThemeStore } from '../stores/themeStore'
 import { timelineStore } from '../stores/timelineStore'
 import { MediaBinSidebar } from './MediaBinSidebar'
@@ -106,8 +106,7 @@ function useBatchUpdates(connection: CoreConnection, onError: (message: string) 
 
   useEffect(() => queueStore.subscribe((next, previous) => {
     if (next.batches === previous.batches) return
-    const isInferring = next.batches.some(batchHasActiveWork)
-    if (telemetryStore.getState().isInferring !== isInferring) telemetryStore.setState({ isInferring })
+    telemetryActions.setBatchInferring(next.batches.some(batchHasActiveWork))
   }), [])
 
   useEffect(() => {
@@ -177,8 +176,8 @@ export function Studio({
     return () => document.documentElement.removeAttribute('data-rendering')
   }, [isInferring])
 
-  // Half the live viewport, so a window resized smaller keeps the drawer on screen; the saved height is kept.
-  const bottomMax = Math.min(PANEL_LIMITS.bottom.max, Math.round(viewportHeight * 0.5))
+  // Leaves 360px for the stage and chrome (a usable stage at 960x640), so the drawer never eats the viewer. The saved height is kept.
+  const bottomMax = Math.max(PANEL_LIMITS.bottom.min, Math.min(PANEL_LIMITS.bottom.max, viewportHeight - 360))
   const drawerHeight = Math.max(PANEL_LIMITS.bottom.min, Math.min(bottomHeight, bottomMax))
   const sizes = {
     '--op-left-bin-w': `${leftWidth}px`,
@@ -264,7 +263,7 @@ export function Studio({
           axis="y"
           direction={-1}
           label="Resize bottom drawer"
-          valuePx={bottomHeight}
+          valuePx={drawerHeight}
           defaultPx={240}
           minPx={PANEL_LIMITS.bottom.min}
           maxPx={bottomMax}

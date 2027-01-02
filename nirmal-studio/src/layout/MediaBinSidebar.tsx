@@ -166,34 +166,6 @@ export function applyProbe(id: string, patch: Partial<MediaBinItem>) {
   timelineStore.setState(next)
 }
 
-const BIN_STYLES = `
-.op-media-bin { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow: auto; padding: 12px; color: var(--op-ink); font-size: 0.78rem; perspective: 800px; }
-.op-media-bin-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.op-media-bin-head strong { font-size: 0.84rem; font-weight: 700; letter-spacing: -0.01em; }
-.op-media-bin-count { padding: 2px 8px; border-radius: 999px; background: var(--op-well); border: 1px solid var(--op-border-subtle); color: var(--op-ink-muted); font-family: var(--op-font-mono); font-size: 0.68rem; }
-.op-media-bin .m3-dropzone-shell { padding: 12px; border: 1.5px dashed var(--op-border-strong); border-radius: 14px; background: var(--op-well); transition: border-color var(--op-dur-fast) var(--op-ease-spring), transform var(--op-dur-fast) var(--op-ease-spring); }
-.op-media-bin .m3-dropzone-shell:hover { border-color: var(--op-accent); }
-.op-media-bin .m3-dropzone-main { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
-.op-media-bin .m3-dropzone-copy h3, .op-media-bin .m3-dropzone-copy strong { font-size: 0.78rem; font-weight: 600; color: var(--op-ink); margin: 0; }
-.op-media-bin .m3-dropzone-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.op-media-bin .m3-dropzone-actions button { flex: 1 1 auto; min-height: 30px; padding: 0 10px; border: 1px solid var(--op-border-subtle); border-radius: 9px; background: var(--op-glass-2); color: var(--op-ink); font-size: 0.74rem; font-weight: 600; transition: transform var(--op-dur-fast) var(--op-ease-spring); }
-.op-media-bin .m3-dropzone-actions button:hover { border-color: var(--op-accent); transform: translate3d(0, -1px, 0); }
-.op-media-bin .m3-dropzone-chips-area, .op-media-bin .m3-dropzone-copy p, .op-media-bin .m3-dropzone-icon-wrap { display: none; }
-.op-media-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
-.op-media-item { display: flex; align-items: stretch; border: 1.5px solid var(--op-border-subtle); border-radius: 13px; background: var(--op-well); transform: perspective(700px) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)); transition: transform var(--op-dur-fast) var(--op-ease-spring), border-color var(--op-dur-fast) var(--op-ease-spring); }
-.op-media-item:hover { border-color: var(--op-border-strong); }
-.op-media-item[data-active="true"] { border-color: var(--op-accent); background: color-mix(in srgb, var(--op-accent) 10%, var(--op-well)); box-shadow: 0 8px 22px var(--op-accent-soft); }
-.op-media-select { display: grid; flex: 1; min-width: 0; gap: 5px; padding: 9px 10px; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
-.op-media-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
-.op-media-badges { display: flex; flex-wrap: wrap; gap: 4px; }
-.op-media-badges span { padding: 2px 6px; border: 1px solid var(--op-border-subtle); border-radius: 6px; background: rgba(255, 255, 255, 0.03); color: var(--op-ink-muted); font-family: var(--op-font-mono); font-size: 0.65rem; }
-.op-media-remove { width: 30px; border: 0; border-radius: 0 12px 12px 0; color: var(--op-ink-muted); background: transparent; font-size: 15px; cursor: pointer; }
-.op-media-remove:hover { color: var(--op-danger); background: rgba(248, 113, 113, 0.1); }
-.op-media-note { margin: 0; color: var(--op-ink-muted); font-size: 0.74rem; line-height: 1.4; }
-.op-media-empty-demo { min-height: 32px; padding: 0 12px; border: 1px solid var(--op-border-strong); border-radius: 10px; background: var(--op-well); color: var(--op-ink-muted); font-size: 0.74rem; font-weight: 600; transition: border-color var(--op-dur-fast) var(--op-ease-spring), color var(--op-dur-fast) var(--op-ease-spring); }
-.op-media-empty-demo:hover { border-color: var(--op-accent); color: var(--op-ink); }
-`
-
 function tiltClipCard(event: PointerEvent<HTMLLIElement>): void {
   const rect = event.currentTarget.getBoundingClientRect()
   if (!rect.width || !rect.height) return
@@ -214,6 +186,17 @@ export function mediaBadges(item: MediaBinItem): string[] {
   if (item.codec) badges.push(item.codec.toUpperCase())
   if (item.mediaKind === 'video' && item.fps) badges.push(`${Number(item.fps.toFixed(2))} fps`)
   return badges
+}
+
+/**
+ * The still the bin row can show directly: a blob or data image. Files still on disk are not loaded here,
+ * and a video with no poster gets the play badge instead.
+ */
+export function binThumbSrc(item: MediaBinItem): string | null {
+  const url = item.thumbnailUrl ?? null
+  if (!url) return null
+  if (url.startsWith('data:image/')) return url
+  return item.mediaKind === 'image' && url.startsWith('blob:') ? url : null
 }
 
 /** Errors and probes are keyed by id and path, so a patched path is probed afresh. */
@@ -304,7 +287,6 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
 
   return (
     <aside className="op-media-bin" aria-label="Media Bin">
-      <style>{BIN_STYLES}</style>
       <div className="op-media-bin-head">
         <strong>Media Bin</strong>
         <span className="op-media-bin-count">{mediaBin.length} {mediaBin.length === 1 ? 'clip' : 'clips'}</span>
@@ -334,9 +316,14 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
             onPointerLeave={resetClipCard}
           >
             <button type="button" className="op-media-select" aria-pressed={item.id === activeId} onClick={() => { if (item.id !== activeId) activateMedia(item) }}>
-              <span className="op-media-name">{item.name}</span>
-              <span className="op-media-badges">{mediaBadges(item).map((badge) => <span key={badge}>{badge}</span>)}</span>
-              {errors[probeKey(item)] ? <span className="op-media-note">Probe failed: {errors[probeKey(item)]}</span> : null}
+              <span className="op-media-thumb" data-kind={item.mediaKind} aria-hidden="true">
+                {binThumbSrc(item) ? <img src={binThumbSrc(item)!} alt="" draggable={false} /> : item.mediaKind === 'video' ? '▶' : null}
+              </span>
+              <span className="op-media-meta">
+                <span className="op-media-name">{item.name}</span>
+                <span className="op-media-badges">{mediaBadges(item).map((badge) => <span key={badge}>{badge}</span>)}</span>
+                {errors[probeKey(item)] ? <span className="op-media-note">Probe failed: {errors[probeKey(item)]}</span> : null}
+              </span>
             </button>
             <button type="button" className="op-media-remove" aria-label={`Remove ${item.name}`} onClick={() => remove(item.id)}>×</button>
           </li>

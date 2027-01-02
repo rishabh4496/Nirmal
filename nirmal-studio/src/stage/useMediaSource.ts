@@ -49,10 +49,6 @@ export function useMediaSource(connection: CoreConnection, media: MediaBinItem |
       done(path)
       return () => controller.abort()
     }
-    if (media?.thumbnailUrl && (media.thumbnailUrl.startsWith('data:') || media.thumbnailUrl.startsWith('blob:'))) {
-      done(media.thumbnailUrl)
-      return () => controller.abort()
-    }
 
     const loadImage = async () => {
       if (attempt === 0 && isTauri()) return done(convertFileSrc(path))

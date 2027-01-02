@@ -13,9 +13,15 @@ export function resolveFrameBound(totalFrames: number, duration: number, fps: nu
   return null
 }
 
+/**
+ * Microsecond tolerance that matches `timelineStore.seekTime`. A time that lands a hair under a frame
+ * boundary (for example 23.999999 at 24 fps) belongs to that frame, not the one before it.
+ */
+const FRAME_EPSILON = 1e-6
+
 /** Frame index shown at `seconds`, clamped to the bound when one is known. */
 export function frameAtTime(seconds: number, fps: number, bound: number | null): number {
-  const raw = Math.max(0, Math.floor(seconds * fps))
+  const raw = Math.max(0, Math.floor(seconds * fps + FRAME_EPSILON))
   return bound === null ? raw : Math.min(bound - 1, raw)
 }
 
@@ -86,7 +92,7 @@ export function useVideoSync(video: HTMLVideoElement | null): void {
       if (!state.isPlaying) return
       const { fps, trimInFrame, trimOutFrame, totalFrames } = state
       const trimmed = trimOutFrame > trimInFrame
-      const exact = video.currentTime * fps
+      const exact = video.currentTime * fps + FRAME_EPSILON
       // Playback that drifted before the in point (for example after a scrub) is pulled back into range.
       if (trimmed && exact < trimInFrame) {
         seek(trimInFrame)

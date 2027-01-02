@@ -1,7 +1,7 @@
 /* Optical Prism Darkroom — A/B split curtain, magnifier loupe, run-vs-run bar.
- * Stores write --op-split-x / --op-loupe-x / --op-loupe-y as PERCENTAGES (normalised value * 100)
- * on .op-compare-overlay or an ancestor. The divider and loupe anchor are full-size layers, so a
- * percentage translate resolves against the stage and moves on the compositor. */
+ * CompareOverlay writes --op-split-x as a percentage on .op-compare-overlay, and --op-loupe-x / --op-loupe-y
+ * as px values on the loupe itself. The loupe's inline transform carries the cursor position, so nothing
+ * in this file may animate `transform` on it (that would replace the inline value). */
 
 @layer components {
   .op-compare-overlay {
@@ -52,39 +52,18 @@
     font-weight: 600;
   }
 
-  .op-compare-layer {
+  /* Split-mode right side while no restored frame has been delivered for the current playhead. */
+  .op-compare-pending {
     position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-  }
-
-  /* A (left of the curtain) sits above B and is clipped to the split position. */
-  .op-compare-layer--a {
-    z-index: 1;
-    clip-path: inset(0 calc(100% - var(--op-split-x, 50%)) 0 0);
-  }
-
-  .op-split-divider {
-    position: absolute;
-    inset: 0;
-    z-index: 2;
-    transform: translate3d(var(--op-split-x, 50%), 0, 0);
+    top: 12px;
+    right: 12px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: var(--op-glass-2);
+    color: var(--op-ink-muted);
+    font-family: var(--op-font-mono);
+    font-size: 0.68rem;
     pointer-events: none;
-  }
-
-  .op-split-divider::before {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: -1px;
-    width: 2px;
-    background: var(--op-compare-stroke);
-    box-shadow:
-      0 0 0 1px rgba(0, 0, 0, 0.45),
-      0 0 12px var(--op-accent-glow);
-    content: '';
   }
 
   .op-split-handle {
@@ -114,138 +93,59 @@
     transform: translate3d(-50%, -50%, 0) scale(1.1);
   }
 
-  /* Opt-in easing for keyboard / preset jumps; never set while dragging. */
-  .op-compare-overlay[data-animate='true'] .op-compare-layer--a {
-    transition: clip-path var(--op-dur-med) var(--op-ease-spring);
-  }
-
-  .op-compare-overlay[data-animate='true'] .op-split-divider {
-    transition: transform var(--op-dur-med) var(--op-ease-spring);
-  }
-
-  .op-compare-label {
-    position: absolute;
-    bottom: 12px;
-    z-index: 3;
-    padding: 2px 10px;
-    border: 1px solid var(--op-border-subtle);
-    border-radius: var(--op-radius-pill);
-    background: var(--op-hud-bg);
-    color: var(--op-ink);
-    font-family: var(--op-font-mono);
-    font-size: 0.6875rem;
-    font-variant-numeric: var(--op-numeric);
-  }
-
-  .op-compare-label--a {
-    left: 12px;
-  }
-
-  .op-compare-label--b {
-    right: 12px;
-  }
-
   /* ---- Magnifier loupe ----------------------------------------------------------------- */
-  .op-loupe-anchor {
-    position: absolute;
-    inset: 0;
-    z-index: 4;
-    transform: translate3d(var(--op-loupe-x, 50%), var(--op-loupe-y, 50%), 0);
-    pointer-events: none;
-  }
-
+  /* Sized by its two side-by-side cells (Source / Restored), each a fixed square from CompareOverlay. */
   .op-loupe {
     position: absolute;
     top: 0;
     left: 0;
-    width: var(--op-loupe-size, 180px);
-    height: var(--op-loupe-size, 180px);
+    z-index: 4;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    width: auto;
+    height: auto;
+    padding: 8px;
     overflow: hidden;
     border: 2px solid var(--op-compare-stroke);
-    border-radius: 50%;
+    border-radius: 14px;
     background: var(--op-bg-matte);
     box-shadow:
       0 0 0 1px rgba(0, 0, 0, 0.5),
       0 0 22px var(--op-accent-glow),
       var(--op-shadow-pop);
-    transform: translate3d(-50%, -50%, 0);
     animation: op-loupe-in var(--op-dur-fast) var(--op-ease-spring);
   }
 
-  .op-loupe > :is(canvas, img) {
-    width: 100%;
-    height: 100%;
+  .op-loupe figure {
+    display: grid;
+    gap: 4px;
+    justify-items: center;
+    margin: 0;
+  }
+
+  .op-loupe canvas {
+    display: block;
+    border-radius: 10px;
     image-rendering: pixelated;
   }
 
-  .op-loupe__readout {
-    position: absolute;
-    bottom: 10px;
-    left: 50%;
-    padding: 1px 8px;
-    border-radius: var(--op-radius-pill);
-    background: var(--op-hud-bg);
-    color: var(--op-ink);
-    font-family: var(--op-font-mono);
-    font-size: 0.6875rem;
-    font-variant-numeric: var(--op-numeric);
-    transform: translate3d(-50%, 0, 0);
-    white-space: nowrap;
-  }
-
-  /* ---- Snapshot A/B run-vs-run bar ----------------------------------------------------- */
-  .op-compare-bar {
-    position: absolute;
-    bottom: 12px;
-    left: 50%;
-    z-index: var(--op-z-hud);
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    max-width: calc(100% - 24px);
-    padding: 4px;
-    border: 1px solid var(--op-border-subtle);
-    border-radius: var(--op-radius-pill);
-    background: var(--op-hud-bg);
-    box-shadow:
-      inset 0 1px 0 var(--op-rim-specular),
-      var(--op-shadow-pop);
-    color: var(--op-ink);
-    font-size: 0.75rem;
-    pointer-events: auto;
-    transform: translate3d(-50%, 0, 0);
-    white-space: nowrap;
-  }
-
-  .op-snapshot-pill {
-    min-height: 24px;
-    padding: 2px 12px;
-    overflow: hidden;
-    border: 1px solid transparent;
-    border-radius: var(--op-radius-pill);
-    background: transparent;
+  .op-loupe figcaption {
     color: var(--op-ink-muted);
     font-family: var(--op-font-mono);
-    font-variant-numeric: var(--op-numeric);
-    text-overflow: ellipsis;
-  }
-
-  .op-snapshot-pill:hover {
-    background: var(--op-hover);
-    color: var(--op-ink);
-  }
-
-  .op-snapshot-pill:is([aria-pressed='true'], [data-active='true']) {
-    border-color: var(--op-accent-glow);
-    background: var(--op-accent-soft);
-    color: var(--op-accent-ink);
+    font-size: 0.625rem;
+    white-space: nowrap;
   }
 }
 
+/* Opacity only: the loupe's cursor position lives in its inline transform, which this must not replace. */
 @keyframes op-loupe-in {
   from {
     opacity: 0;
-    transform: translate3d(-50%, -50%, 0) scale(0.86);
+  }
+
+  to {
+    opacity: 1;
   }
 }
 
@@ -254,8 +154,7 @@
     animation: none;
   }
 
-  .op-split-handle,
-  .op-compare-overlay[data-animate='true'] :is(.op-compare-layer--a, .op-split-divider) {
+  .op-split-handle {
     transition: none;
   }
 }

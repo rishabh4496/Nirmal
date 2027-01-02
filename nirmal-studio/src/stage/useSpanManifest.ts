@@ -86,15 +86,25 @@ export function useSpanManifest(connection: CoreConnection, mediaPath: string | 
     generation.current += 1
   }, [jobId])
 
+  // Only a new clip clears the manifest. A job-state change refetches it in place, so a toggle in flight keeps its revision.
   useEffect(() => {
     manifest.current = null
     setNotice(null)
+  }, [jobId])
+
+  useEffect(() => {
     if (!jobId || !connection.connected) return
     let active = true
     fetchJobSpans(connection, jobId).then(
       (next) => { if (active) adopt(next) },
       (error: unknown) => {
-        if (active) setNotice(error instanceof Error ? error.message : 'The span manifest is unavailable.')
+        if (!active) return
+        // A job with no span manifest yet (for example a v2 batch item before its spans exist) has no spans, not a fault.
+        if (error instanceof SpanClientError && error.status === 404) {
+          adopt({ jobId, revision: 0, spans: [] })
+          return
+        }
+        setNotice(error instanceof Error ? error.message : 'The span manifest is unavailable.')
       },
     )
     return () => { active = false }
