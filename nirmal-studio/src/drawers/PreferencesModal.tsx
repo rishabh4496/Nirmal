@@ -94,7 +94,7 @@ const PREFS_STYLES = `
 .op-prefs { display: grid; gap: 14px; width: min(520px, 100%); max-height: 90vh; overflow: auto; padding: 20px; border: 1px solid var(--op-border-strong); border-radius: 22px; color: var(--op-ink); background: var(--op-glass-3); -webkit-backdrop-filter: blur(28px) saturate(1.4); backdrop-filter: blur(28px) saturate(1.4); box-shadow: var(--op-shadow-pop), inset 0 1px 0 var(--op-rim-specular); font-size: 0.8125rem; animation: op-prefs-pop 0.3s var(--op-ease-spring) both; }
 .op-prefs h2 { margin: 0; font-size: 1.02rem; font-weight: 700; letter-spacing: -0.015em; }
 .op-prefs label.op-prefs-field { display: grid; gap: 5px; font-weight: 600; }
-.op-prefs button, .op-prefs select, .op-prefs input[type="text"] { min-height: 34px; padding: 0 12px; border: 1px solid var(--op-border-subtle); border-radius: 10px; color: inherit; background: var(--op-well); font: inherit; font-weight: 600; transition: transform var(--op-dur-fast) var(--op-ease-spring), border-color var(--op-dur-fast) var(--op-ease-spring); }
+.op-prefs button, .op-prefs select, .op-prefs input[type="text"] { min-height: 34px; padding: 0 12px; border: 1px solid var(--op-border-control); border-radius: 10px; color: inherit; background: var(--op-well); font: inherit; font-weight: 600; transition: transform var(--op-dur-fast) var(--op-ease-spring), border-color var(--op-dur-fast) var(--op-ease-spring); }
 .op-prefs button:hover { border-color: var(--op-border-strong); transform: translate3d(0, -1px, 0); }
 .op-prefs-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .op-prefs-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
@@ -144,8 +144,11 @@ export function PreferencesModal({
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-      else trapTabKey(event, dialogRef.current)
+      // Claimed on document, so LiveTerminalDrawer (which skips defaultPrevented Escapes) stays open underneath.
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onClose()
+      } else trapTabKey(event, dialogRef.current)
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)

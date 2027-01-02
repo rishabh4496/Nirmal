@@ -63,6 +63,8 @@
   --op-rim-specular: rgba(255, 255, 255, 0.09);
   --op-border-subtle: rgba(148, 163, 184, 0.14);
   --op-border-strong: rgba(148, 163, 184, 0.32);
+  /* Form control edges. Dark themes keep the existing subtle edge; Frosted Silica overrides it for WCAG 1.4.11. */
+  --op-border-control: var(--op-border-subtle);
   --op-hover: rgba(255, 255, 255, 0.06);
   --op-scrim: rgba(3, 4, 6, 0.66);
   --op-hud-bg: rgba(12, 14, 19, 0.88);
@@ -96,6 +98,8 @@ html[data-nirmal-theme='paper'] {
   --op-rim-specular: rgba(255, 255, 255, 0.72);
   --op-border-subtle: rgba(15, 23, 42, 0.14);
   --op-border-strong: rgba(15, 23, 42, 0.38);
+  /* 0.52 gives a control edge of 3.6:1 on white and 3.5:1 on the light surface (WCAG 1.4.11 needs 3:1). */
+  --op-border-control: rgba(15, 23, 42, 0.52);
   --op-hover: rgba(15, 23, 42, 0.05);
   --op-scrim: rgba(30, 41, 59, 0.34);
   --op-hud-bg: rgba(248, 250, 252, 0.94);

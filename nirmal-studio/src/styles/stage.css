@@ -298,7 +298,7 @@
 }
 
 .op-optical-stage .op-step-btn:focus-visible {
-  outline: 2px solid var(--op-accent);
+  outline: 2px solid var(--op-accent-ink);
   outline-offset: 2px;
 }
 

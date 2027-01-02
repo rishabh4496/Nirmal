@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { VersionHistoryPanel } from './VersionHistoryPanel'
 import {
   CURRENT_APP_VERSION,
@@ -15,6 +15,21 @@ import {
 
 export type UpdateInstallFlowState = 'idle' | 'staging' | 'applying' | 'applied' | 'error'
 
+/** The install flow. App holds one copy and passes it to every banner, so TopBar and Preferences show the same state. */
+export interface UpdateBannerFlow {
+  flowState: UpdateInstallFlowState
+  applyResult: ApplyUpdateResult | null
+  errorMessage: string | null
+  hiddenVersion: string | null
+}
+
+export const INITIAL_UPDATE_BANNER_FLOW: UpdateBannerFlow = {
+  flowState: 'idle',
+  applyResult: null,
+  errorMessage: null,
+  hiddenVersion: null,
+}
+
 export interface UpdateNotificationBannerProps {
   checkResult: UpdateCheckResult | null
   updateState?: Pick<UpdateState, 'snoozed_version' | 'snoozed_until'> | null
@@ -25,6 +40,9 @@ export interface UpdateNotificationBannerProps {
   onDismissed?: () => void
   /** When true, opens point-wise release notes and version history immediately. */
   defaultExpanded?: boolean
+  /** Controlled install flow. Supply it with onFlowChange to share one flow; omit both for standalone local state. */
+  flow?: UpdateBannerFlow
+  onFlowChange?: (next: UpdateBannerFlow) => void
   /** Optional dependency overrides for tests. */
   downloadAndStage?: (manifestUrl?: string) => Promise<StagedUpdateResult>
   applyStaged?: (stagedId?: string, launchAfter?: boolean) => Promise<ApplyUpdateResult>
@@ -84,25 +102,37 @@ export function UpdateNotificationBanner({
   onApplied,
   onDismissed,
   defaultExpanded = false,
+  flow,
+  onFlowChange,
   downloadAndStage = downloadAndStageUpdate,
   applyStaged = applyStagedUpdate,
   snooze = snoozeUpdate,
 }: UpdateNotificationBannerProps) {
   const [notesExpanded, setNotesExpanded] = useState(defaultExpanded)
-  const [flowState, setFlowState] = useState<UpdateInstallFlowState>('idle')
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [applyResult, setApplyResult] = useState<ApplyUpdateResult | null>(null)
+  const [localFlow, setLocalFlow] = useState<UpdateBannerFlow>(INITIAL_UPDATE_BANNER_FLOW)
+  // A snooze failure is not an install failure, so it gets its own line and leaves "Download & Update Now" intact.
+  const [snoozeError, setSnoozeError] = useState<string | null>(null)
   const [snoozing, setSnoozing] = useState(false)
-  const [hiddenVersion, setHiddenVersion] = useState<string | null>(null)
+  const current = flow ?? localFlow
+  const { flowState, applyResult, errorMessage, hiddenVersion } = current
+  // Handlers read the newest flow through this ref, so two patches in one tick both land.
+  const flowRef = useRef(current)
+  flowRef.current = current
+  const patchFlow = useCallback((patch: Partial<UpdateBannerFlow>) => {
+    const next = { ...flowRef.current, ...patch }
+    flowRef.current = next
+    if (flow === undefined) setLocalFlow(next)
+    onFlowChange?.(next)
+  }, [flow, onFlowChange])
 
   const targetVersion = checkResult?.target_version ?? null
   const currentVersion = checkResult?.current_version ?? CURRENT_APP_VERSION
 
   useEffect(() => {
     if (targetVersion && hiddenVersion && hiddenVersion !== targetVersion) {
-      setHiddenVersion(null)
+      patchFlow({ hiddenVersion: null })
     }
-  }, [hiddenVersion, targetVersion])
+  }, [hiddenVersion, patchFlow, targetVersion])
 
   const shouldShowFromCheck = shouldShowUpdateNotification(checkResult, updateState)
   const isBusyOrTerminal = flowState === 'staging'
@@ -115,49 +145,41 @@ export function UpdateNotificationBanner({
 
   const handleUpdateNow = useCallback(async () => {
     if (!targetVersion || flowState === 'staging' || flowState === 'applying') return
-    setErrorMessage(null)
-    setApplyResult(null)
-    setFlowState('staging')
+    setSnoozeError(null)
+    patchFlow({ errorMessage: null, applyResult: null, flowState: 'staging' })
 
     try {
       const staged = await downloadAndStage(manifestUrl)
       if (!staged.ok) {
-        setFlowState('error')
-        setErrorMessage(staged.error || staged.message || 'Update download or verification failed.')
+        patchFlow({ flowState: 'error', errorMessage: staged.error || staged.message || 'Update download or verification failed.' })
         return
       }
 
-      setFlowState('applying')
+      patchFlow({ flowState: 'applying' })
       const applied = await applyStaged(staged.staged_id ?? undefined, true)
       if (!applied.ok || !applied.applied) {
-        setFlowState('error')
-        setErrorMessage(applied.error || applied.message || 'Could not apply staged update.')
+        patchFlow({ flowState: 'error', errorMessage: applied.error || applied.message || 'Could not apply staged update.' })
         return
       }
 
-      setApplyResult(applied)
-      setFlowState('applied')
+      patchFlow({ applyResult: applied, flowState: 'applied' })
       onApplied?.(applied)
     } catch (error) {
-      setFlowState('error')
-      setErrorMessage(error instanceof Error ? error.message : 'Update failed unexpectedly.')
+      patchFlow({ flowState: 'error', errorMessage: error instanceof Error ? error.message : 'Update failed unexpectedly.' })
     }
-  }, [applyStaged, downloadAndStage, flowState, manifestUrl, onApplied, targetVersion])
+  }, [applyStaged, downloadAndStage, flowState, manifestUrl, onApplied, patchFlow, targetVersion])
 
   const handleLater = useCallback(async () => {
     if (!targetVersion || snoozing || flowState === 'staging' || flowState === 'applying') return
     setSnoozing(true)
-    setErrorMessage(null)
+    setSnoozeError(null)
     try {
       const nextState = await snooze(targetVersion, 24)
-      setHiddenVersion(targetVersion)
-      setFlowState('idle')
-      setErrorMessage(null)
+      patchFlow({ hiddenVersion: targetVersion, flowState: 'idle', errorMessage: null })
       onSnoozed?.(nextState, targetVersion)
       onDismissed?.()
     } catch (error) {
-      setFlowState('error')
-      setErrorMessage(
+      setSnoozeError(
         error instanceof Error && error.message.trim().length > 0
           ? error.message.trim()
           : 'Could not snooze update notification.',
@@ -165,7 +187,7 @@ export function UpdateNotificationBanner({
     } finally {
       setSnoozing(false)
     }
-  }, [flowState, onDismissed, onSnoozed, snooze, snoozing, targetVersion])
+  }, [flowState, onDismissed, onSnoozed, patchFlow, snooze, snoozing, targetVersion])
 
   if (!visible || !targetVersion) {
     return null
@@ -219,7 +241,7 @@ export function UpdateNotificationBanner({
               type="button"
               className="nrm-update-btn-secondary"
               onClick={() => {
-                setHiddenVersion(targetVersion)
+                patchFlow({ hiddenVersion: targetVersion })
                 onDismissed?.()
               }}
             >
@@ -282,6 +304,12 @@ export function UpdateNotificationBanner({
       {flowState === 'error' && errorMessage && (
         <div className="nrm-update-error" role="alert">
           <strong>Update failed:</strong> {errorMessage}
+        </div>
+      )}
+
+      {snoozeError && (
+        <div className="nrm-update-error" role="alert">
+          <strong>Could not snooze:</strong> {snoozeError}
         </div>
       )}
 

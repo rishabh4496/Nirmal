@@ -110,7 +110,12 @@ export function InfoTip({ info, className }: InfoTipProps) {
       if (event.key !== 'Escape') return
       // Stopped in the capture phase, so an enclosing dialog does not also close on this Escape.
       event.stopPropagation()
-      dismiss(true)
+      // Focus goes back to the trigger only when it was already in this InfoTip. A hover-opened popover must not
+      // pull focus out of the input the user is editing.
+      const active = document.activeElement
+      const focusInside = active instanceof Node
+        && (Boolean(popoverRef.current?.contains(active)) || Boolean(triggerRef.current?.contains(active)))
+      dismiss(focusInside)
     }
     document.addEventListener('pointerdown', onPointerDown)
     window.addEventListener('keydown', onKeyDown, true)
@@ -152,25 +157,28 @@ export function InfoTip({ info, className }: InfoTipProps) {
       /* The portal still bubbles through React to the card it sits beside (ModelCards' 3D tilt), so stop it here. */
       onPointerMove={(event) => event.stopPropagation()}
     >
-      <header className="op-infotip-head">
-        <strong className="op-infotip-title">{guide.title}</strong>
-        {guide.badge ? <span className="op-infotip-badge">{guide.badge}</span> : null}
-      </header>
-      <section className="op-infotip-sec">
-        <h3>What it does</h3>
-        <p>{guide.whatItDoes}</p>
-      </section>
-      <section className="op-infotip-sec">
-        <h3>What it will do to your clip</h3>
-        <p>{guide.clipEffect}</p>
-      </section>
-      <section className="op-infotip-sec">
-        <h3>Recommendation</h3>
-        <p>{guide.recommendation}</p>
-      </section>
-      {guide.speedVram ? (
-        <p className="op-infotip-chip"><span>Speed &amp; VRAM</span>{guide.speedVram}</p>
-      ) : null}
+      {/* The body, not the popover, scrolls, so the arrow outside the box is never clipped. */}
+      <div className="op-infotip-body">
+        <header className="op-infotip-head">
+          <strong className="op-infotip-title">{guide.title}</strong>
+          {guide.badge ? <span className="op-infotip-badge">{guide.badge}</span> : null}
+        </header>
+        <section className="op-infotip-sec">
+          <h3>What it does</h3>
+          <p>{guide.whatItDoes}</p>
+        </section>
+        <section className="op-infotip-sec">
+          <h3>What it will do to your clip</h3>
+          <p>{guide.clipEffect}</p>
+        </section>
+        <section className="op-infotip-sec">
+          <h3>Recommendation</h3>
+          <p>{guide.recommendation}</p>
+        </section>
+        {guide.speedVram ? (
+          <p className="op-infotip-chip"><span>Speed &amp; VRAM</span>{guide.speedVram}</p>
+        ) : null}
+      </div>
     </div>,
     document.body,
   ) : null

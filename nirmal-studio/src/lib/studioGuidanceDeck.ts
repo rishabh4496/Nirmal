@@ -255,6 +255,19 @@ export const DECK_GUIDANCE = {
     recommendation: 'Start at 1.00 and adjust by eye.',
     speedVram: 'No extra cost per value',
   },
+  'lora.manifest': {
+    title: 'Adapter manifest',
+    whatItDoes: 'The manifest file that lists adapters, their weight files and their strengths. Verify & add reads it.',
+    clipEffect: 'Every adapter the manifest lists is added to the module list at the strength it records. Your clip is untouched.',
+    recommendation: 'Use a manifest from a source you trust, and set the allowed root folder first.',
+    speedVram: 'Each adapter adds load time and VRAM',
+  },
+  'lora.allowedRoot': {
+    title: 'Allowed root folder',
+    whatItDoes: 'The folder the manifest and every adapter file must sit inside. Core checks each path against it.',
+    clipEffect: 'Any adapter file outside this folder is rejected, so nothing is loaded from elsewhere on disk.',
+    recommendation: 'Pick the one folder that holds your adapter files, and keep it as narrow as you can.',
+  },
 
   // ---- Fine tuning and upscale settings ---------------------------------------------------------
   'tune.section': {

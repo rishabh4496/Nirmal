@@ -9,6 +9,7 @@ import { disconnectedCore, loadCoreConnection, type CoreConnection } from './lib
 import { pushLicenseChoice } from './lib/licenseAcceptance'
 import { unloadPreviewModels } from './lib/previewClient'
 import { retryPendingBrowserUploads } from './stage/browserStaging'
+import { INITIAL_UPDATE_BANNER_FLOW, type UpdateBannerFlow } from './components/UpdateNotificationBanner'
 import type { GpuPreflightStatus } from './lib/telemetry_types'
 import {
   checkForUpdates, getUpdateState, listenUpdateProgress, loadCustomManifestUrl, saveCustomManifestUrl, setAutoUpdateCheck,
@@ -291,12 +292,17 @@ export default function App({ onOpenOutputFile }: AppProps = {}) {
     if (result && !result.ok) showError(result.message)
   }
 
+  // One install flow for every banner: the TopBar strip and the Preferences copy show the same progress, error and snooze.
+  const [bannerFlow, setBannerFlow] = useState<UpdateBannerFlow>(INITIAL_UPDATE_BANNER_FLOW)
   const updateBannerProps = {
     checkResult: updater.checkResult,
     updateState: updater.updateState,
-    manifestUrl: updater.manifestUrl || undefined,
+    // An empty custom feed is passed through as "", so Rust clears the stored custom URL rather than reusing it.
+    manifestUrl: updater.manifestUrl,
     progress: updater.progress,
     onSnoozed: (state: UpdateState) => updater.setUpdateState(state),
+    flow: bannerFlow,
+    onFlowChange: setBannerFlow,
   }
 
   return (

@@ -1,4 +1,5 @@
 /** Quick presets, coverage mode, splice/verification controls, and the fine-tuning knobs for restoration and upscale. */
+import type { CSSProperties } from 'react'
 import {
   matchQuickPreset,
   QUICK_PRESETS,
@@ -9,27 +10,34 @@ import { stageActions, useStageStore } from '../stores/stageStore.ts'
 // Clears through the paint module so coverage returns to its previous mode once no strokes remain.
 import { clearStrokes } from '../stage/paintStrokes.ts'
 import type { BlurBackend, QualityPreset, RestorationSettingsSubset } from '../lib/upscaleApiV2.ts'
+import type { StudioGuideKey } from '../lib/studioGuidance.ts'
 import { InfoTip, Note, Section, Segmented, SliderField, Toggle, type SegmentOption } from './controls.tsx'
 
 /** Tile overlap paired with each tile size; Core needs both or neither. */
 export const UPSCALE_TILE_OVERLAP = 32
+
+/** A preset button with its (i) beside it. The button keeps the preset's flex share, so the bar still wraps the same way. */
+const PRESET_CELL: CSSProperties = { display: 'flex', alignItems: 'stretch', gap: 2, flex: '1 1 92px', minWidth: 0 }
 
 export function PresetBar() {
   const active = useQueueStore(matchQuickPreset)
   return (
     <div className="op-preset-bar" role="group" aria-label="Quick presets">
       {QUICK_PRESETS.map((preset) => (
-        <button
-          key={preset.id}
-          type="button"
-          className="op-preset"
-          data-preset={preset.id}
-          aria-pressed={active === preset.id}
-          onClick={() => queueActions.applyQuickPreset(preset.id)}
-        >
-          <strong>{preset.label}</strong>
-          <small>{preset.detail}</small>
-        </button>
+        // The (i) sits beside the button, not inside it: a button cannot contain another interactive control.
+        <div key={preset.id} style={PRESET_CELL}>
+          <button
+            type="button"
+            className="op-preset"
+            data-preset={preset.id}
+            aria-pressed={active === preset.id}
+            onClick={() => queueActions.applyQuickPreset(preset.id)}
+          >
+            <strong>{preset.label}</strong>
+            <small>{preset.detail}</small>
+          </button>
+          <InfoTip info={`preset.${preset.id}` as StudioGuideKey} />
+        </div>
       ))}
       <div className="op-info-row"><InfoTip info="deck.presets" /></div>
     </div>

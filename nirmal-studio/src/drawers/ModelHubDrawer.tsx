@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { isTauri } from '@tauri-apps/api/core'
 import type { CoreConnection } from '../lib/coreClient'
 import { licenseAccepted, pushLicenseChoice, storeLicenseChoice } from '../lib/licenseAcceptance'
 import {
@@ -29,7 +30,7 @@ const HUB_STYLES = `
 .op-hub-drawer h2, .op-hub-drawer h3 { margin: 0; font-size: 0.96rem; font-weight: 700; letter-spacing: -0.015em; }
 .op-hub-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .op-hub-row input[type="text"], .op-hub-row input[type="password"] { flex: 1; min-width: 160px; }
-.op-hub-drawer button, .op-hub-drawer input:not([type="checkbox"]) { min-height: 32px; padding: 0 12px; border: 1px solid var(--op-border-subtle); border-radius: 10px; color: inherit; background: var(--op-well); font: inherit; font-weight: 600; transition: transform var(--op-dur-fast) var(--op-ease-spring), border-color var(--op-dur-fast) var(--op-ease-spring); }
+.op-hub-drawer button, .op-hub-drawer input:not([type="checkbox"]) { min-height: 32px; padding: 0 12px; border: 1px solid var(--op-border-control); border-radius: 10px; color: inherit; background: var(--op-well); font: inherit; font-weight: 600; transition: transform var(--op-dur-fast) var(--op-ease-spring), border-color var(--op-dur-fast) var(--op-ease-spring); }
 .op-hub-drawer button:hover:not(:disabled) { border-color: var(--op-border-strong); transform: translate3d(0, -1px, 0); }
 .op-hub-drawer button:disabled { opacity: .48; cursor: not-allowed; }
 .op-hub-drawer button[aria-pressed="true"] { border-color: var(--op-accent); background: color-mix(in srgb, var(--op-accent) 18%, var(--op-glass-2)); color: var(--op-ink); }
@@ -51,6 +52,12 @@ const HUB_STYLES = `
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
+/** Weight-folder note while the list is not loaded. Inside the desktop app the real load error is shown, never the browser note. */
+const rootsMessage = (error: string | null): string => {
+  if (!isTauri()) return 'Weight folders are configured in the Nirmal Studio desktop app.'
+  return error ? `Could not load weight folders: ${error}` : 'Loading weight folders…'
+}
+
 export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: ModelHubDrawerProps) {
   const [models, setModels] = useState<HubModelEntry[]>([])
   const [category, setCategory] = useState<ModelCategory>('all')
@@ -60,6 +67,7 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
   const [accepted, setAccepted] = useState(() => licenseAccepted())
   const [pending, setPending] = useState<HubModelEntry | null>(null)
   const [roots, setRoots] = useState<string[] | null>(null)
+  const [rootsError, setRootsError] = useState<string | null>(null)
   const [rootInput, setRootInput] = useState('')
   const modelsRef = useRef(models)
   modelsRef.current = models
@@ -93,8 +101,18 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
     if (!open) return
     void refresh()
     setAccepted(licenseAccepted())
-    getWeightRoots().then(setRoots).catch(() => setRoots(null))
+    getWeightRoots()
+      .then((next) => { setRoots(next); setRootsError(null) })
+      .catch((error: unknown) => { setRoots(null); setRootsError(messageOf(error)) })
   }, [open, refresh])
+
+  // Closing the drawer discards a typed token and any open license prompt, so neither survives a reopen.
+  useEffect(() => {
+    if (!open) {
+      setToken('')
+      setPending(null)
+    }
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -103,6 +121,8 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
       if (event.key === 'Escape') {
         if (pendingRef.current) setPending(null)
         else onClose()
+        // Consumed here, so LiveTerminalDrawer underneath does not also close.
+        event.preventDefault()
       } else trapTabKey(event, dialogRef.current)
     }
     document.addEventListener('keydown', onKeyDown)
@@ -291,7 +311,7 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
         />
 
         <div className="op-info-host"><h3>Weight folders</h3><InfoTip info="hub.weightRoots" /></div>
-        {roots === null ? <p className="op-hub-note">Weight folders are configured in the Nirmal Studio desktop app.</p> : (
+        {roots === null ? <p className="op-hub-note" role={rootsError ? 'alert' : undefined}>{rootsMessage(rootsError)}</p> : (
           <>
             {roots.map((root) => (
               <div className="op-hub-row" key={root}>

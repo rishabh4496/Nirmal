@@ -642,7 +642,8 @@ export async function downloadAndStageUpdate(manifestUrl?: string): Promise<Stag
         error: message,
       }
     }
-    normalizedUrl = validation.normalized.length > 0 ? validation.normalized : undefined
+    // Verbatim, so an explicit "" reaches Rust, which clears custom_manifest_url. Dropping it to undefined would not.
+    normalizedUrl = validation.normalized
   }
   try {
     const raw = await invoke<unknown>('download_and_stage_update', {

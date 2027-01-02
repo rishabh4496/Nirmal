@@ -275,7 +275,7 @@
   }
 
   .op-term-pill[data-source] {
-    color: var(--op-accent);
+    color: var(--op-accent-ink);
   }
 
   .op-term-chip {
@@ -312,7 +312,7 @@
 
   .op-term-chip:focus-visible,
   .op-term-search input:focus-visible {
-    outline: 2px solid var(--op-accent);
+    outline: 2px solid var(--op-accent-ink);
     outline-offset: 2px;
   }
 

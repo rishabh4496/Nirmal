@@ -100,10 +100,12 @@ describe('W8-UI-11 / W8-UI-12 / W8-UI-13 InfoTip popover placement, theme and po
   const src = readSource('src/components/InfoTip.tsx')
   const css = readSource('src/styles/infotip.css')
 
-  it('caps the popover at the viewport and scrolls inside it', () => {
-    const rule = ruleBody(css, '.op-infotip-pop {')
-    assert.match(rule, /max-height: calc\(100vh - 24px\);/)
-    assert.match(rule, /overflow: auto;/)
+  it('caps the popover at the viewport and scrolls inside its body (W9-UI-13: the popover itself stays visible so the arrow is not clipped)', () => {
+    // The cap and the scroll moved from .op-infotip-pop to .op-infotip-body in Wave 9; the invariant is unchanged.
+    const body = ruleBody(css, '.op-infotip-body {')
+    assert.match(body, /max-height: calc\(100vh - 50px\);/)
+    assert.match(body, /overflow: auto;/)
+    assert.match(ruleBody(css, '.op-infotip-pop {'), /overflow: visible;/)
   })
 
   it('re-places the popover when the guidance key changes, so a new entry is measured again', () => {
