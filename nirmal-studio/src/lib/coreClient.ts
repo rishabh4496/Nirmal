@@ -44,6 +44,9 @@ const DEV_CORE_BRIDGE_TIMEOUT_MS = 800
  * build, a timeout, a malformed body) means "not bridged", so the caller keeps the preview state.
  */
 async function readDevCoreBridge(): Promise<CoreConnection | null> {
+  if ((import.meta as { env?: { PROD?: boolean } }).env?.PROD === true) {
+    return null
+  }
   if (typeof window === 'undefined' || typeof window.location?.origin !== 'string' || !window.location.origin.startsWith('http')) {
     return null
   }

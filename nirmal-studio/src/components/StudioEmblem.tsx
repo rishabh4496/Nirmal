@@ -31,16 +31,19 @@ function isMotionBlockedByRoot(): boolean {
 }
 
 export default function StudioEmblem({ paused = false, suspendWebgl = false }: StudioEmblemProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const hostRef = useRef<HTMLDivElement>(null)
   const pausedRef = useRef(paused || suspendWebgl)
   const loopRef = useRef<{ start: () => void; stop: () => void; draw: () => void } | null>(null)
   const [unavailable, setUnavailable] = useState(false)
   pausedRef.current = paused || suspendWebgl
 
   useEffect(() => {
-    if (suspendWebgl) return
-    const canvas = canvasRef.current
-    if (!canvas) return
+    if (suspendWebgl || typeof document === 'undefined') return
+    const host = hostRef.current
+    if (!host) return
+    const canvas = document.createElement('canvas')
+    canvas.style.cssText = 'display:block;width:100%;height:100%'
+    host.appendChild(canvas)
 
     let renderer: WebGLRenderer | null = null
     let resizeObserver: ResizeObserver | null = null
@@ -185,6 +188,7 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
         // Release the context explicitly before dispose, so the browser frees it without waiting for GC.
         renderer?.forceContextLoss()
         renderer?.dispose()
+        canvas.remove()
         loopRef.current = null
       }
     } catch {
@@ -200,6 +204,7 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
       for (const material of materials) material.dispose()
       renderer?.forceContextLoss()
       renderer?.dispose()
+      canvas.remove()
       loopRef.current = null
     }
   }, [suspendWebgl])
@@ -219,5 +224,5 @@ export default function StudioEmblem({ paused = false, suspendWebgl = false }: S
     return <div className="emblem-fallback" aria-hidden="true" />
   }
 
-  return <canvas className="studio-emblem" ref={canvasRef} aria-hidden="true" />
+  return <div className="studio-emblem" ref={hostRef} aria-hidden="true" />
 }

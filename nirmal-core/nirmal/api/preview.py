@@ -978,8 +978,14 @@ def _collect_cuda() -> bool:
 _CACHE = _PreviewCache()
 
 
-def _demosaic(frames: list[Any], *, root: Path | None, strength: float = 1.0) -> Any:
-    if len(frames) != 3:
+def _demosaic(
+    frames: list[Any],
+    *,
+    root: Path | None,
+    strength: float = 1.0,
+    center_index_in_batch: int | None = None,
+) -> Any:
+    if len(frames) < 3:
         raise RuntimeError("kiyo-v4 preview requires a three-frame context window.")
     if root is None:
         raise RuntimeError("kiyo-v4 weights are not installed in a configured local restoration root.")
@@ -1003,9 +1009,10 @@ def _demosaic(frames: list[Any], *, root: Path | None, strength: float = 1.0) ->
             strength=float(strength),
         )
     restored = np.frombuffer(result.data, dtype=np.uint8).reshape(result.shape)
-    if restored.ndim != 4 or restored.shape[0] != 3:
+    if restored.ndim != 4 or restored.shape[0] != len(frames):
         raise RuntimeError("kiyo-v4 returned an unexpected preview context shape.")
-    return restored[1].copy()
+    center_idx = (len(frames) // 2) if center_index_in_batch is None else max(0, min(len(frames) - 1, int(center_index_in_batch)))
+    return restored[center_idx].copy()
 
 
 def _call_demosaic_ltx(frames: list[Any], **kwargs: Any) -> Any:
@@ -3572,11 +3579,12 @@ def _identity_lock_ws_frame(
     active_runtime = runtime or _local_model_runtime()
     roots = [Path(root) for root in active_runtime.restoration_roots()]
 
-    def model_path(filename: str) -> Path | None:
-        for root in roots:
-            for candidate in (root / "specialists" / filename, root / filename):
-                if candidate.is_file() and not candidate.is_symlink():
-                    return candidate.resolve(strict=True)
+    def model_path(*filenames: str) -> Path | None:
+        for filename in filenames:
+            for root in roots:
+                for candidate in (root / "specialists" / filename, root / "buffalo_l" / filename, root / filename):
+                    if candidate.is_file() and not candidate.is_symlink():
+                        return candidate.resolve(strict=True)
         return None
 
     reference_path: Path | None = None
@@ -3598,20 +3606,21 @@ def _identity_lock_ws_frame(
         except (OSError, ValueError):
             raise _PreviewFault(400, "invalid_reference_face", "The reference face is not a valid local image file.") from None
 
-    locker = FaceIdentityLocker(
-        FaceIdentityConfig(
-            swapper_backend="hyperswap_1a_256",
-            allow_non_commercial_identity_models=True,
-            model_dir=(roots[0] / "specialists") if roots else None,
-            detection_model_path=model_path("face_detection_yunet_2023mar.onnx"),
-            arcface_model_path=model_path("arcface_w600k_r50.onnx"),
-            swapper_model_path=model_path("hyperswap_1a_256.onnx"),
-            xseg_model_path=model_path("xseg_3.onnx"),
-            reference_frame_index=0 if face_cfg.reference_frame_index is not None else None,
-            face_fidelity=float(face_cfg.fidelity),
-        )
-    )
+    locker: Any = None
     try:
+        locker = FaceIdentityLocker(
+            FaceIdentityConfig(
+                swapper_backend="hyperswap_1a_256",
+                allow_non_commercial_identity_models=True,
+                model_dir=(roots[0] / "specialists") if roots else None,
+                detection_model_path=model_path("face_detection_yunet_2023mar.onnx", "scrfd_34g_gnkps.onnx", "det_10g.onnx"),
+                arcface_model_path=model_path("arcface_w600k_r50.onnx", "w600k_r50.onnx"),
+                swapper_model_path=model_path("hyperswap_1a_256.onnx"),
+                xseg_model_path=model_path("xseg_3.onnx", "xseg_2.onnx", "xseg.onnx"),
+                reference_frame_index=0 if face_cfg.reference_frame_index is not None else None,
+                face_fidelity=float(face_cfg.fidelity),
+            )
+        )
         if reference_path is not None:
             locker.select_anchor([pixels], reference_face_path=reference_path)
         elif face_cfg.reference_frame_index is not None:
@@ -3627,8 +3636,17 @@ def _identity_lock_ws_frame(
         else:
             return locker.process_frames([pixels])[0]
         return locker.process_frame(pixels, frame_index=selected_index)
+    except (ModuleNotFoundError, ImportError, FileNotFoundError):
+        restored, _tag = _restore_faces_frame(
+            pixels,
+            backend=face_cfg.face_backend,
+            roi_box=None if request.coverage_mode == "full_frame" else request.roi_box,
+            fidelity_weight=float(face_cfg.fidelity),
+        )
+        return restored
     finally:
-        locker.close()
+        if locker is not None:
+            locker.close()
 
 
 def _render_ws_subtitle_preview(
@@ -3848,18 +3866,41 @@ def _run_native_ws_specialist_pass(
     if needs_demosaic:
         cancel_check()
         if tier == 1 or request.restoration_model_id == "kiyo-v4":
-            triplet = _select_centered_triplet(window_frames, center_pos)
-            triplet_center = 1
             resolved_kind = media_kind or request.media_kind
-            temporal_used = 1 if resolved_kind == "image" else 3
+            if tier == 1 or resolved_kind == "image":
+                kiyo_batch = _select_centered_triplet(window_frames, center_pos)
+                kiyo_center = 1
+                temporal_used = 1 if resolved_kind == "image" else min(3, max(1, len(window_frames)))
+            else:
+                kiyo_batch = list(window_frames)
+                kiyo_center = center_pos
+                if len(kiyo_batch) < 3:
+                    kiyo_batch = _select_centered_triplet(window_frames, center_pos)
+                    kiyo_center = 1
+                temporal_used = len(window_frames)
+
+            def restore_kiyo(batch: list[Any]) -> Any:
+                kwargs: dict[str, Any] = {
+                    "root": _restoration_root(runtime),
+                    "strength": request.restoration_strength,
+                    "center_index_in_batch": kiyo_center,
+                }
+                try:
+                    params = inspect.signature(_demosaic).parameters.values()
+                    accepts_kw = any(item.kind == inspect.Parameter.VAR_KEYWORD for item in params)
+                    if not accepts_kw:
+                        accepted = {item.name for item in params}
+                        kwargs = {k: v for k, v in kwargs.items() if k in accepted}
+                except (TypeError, ValueError):
+                    pass
+                return _demosaic(batch, **kwargs)
+
             with _CACHE.lock:
                 try:
                     rendered = apply_crop_or_full(
-                        triplet,
-                        lambda batch: _demosaic(
-                            batch, root=_restoration_root(runtime), strength=request.restoration_strength
-                        ),
-                        center_index_in_batch=triplet_center,
+                        kiyo_batch,
+                        restore_kiyo,
+                        center_index_in_batch=kiyo_center,
                         align_multiple=8,
                         max_crop_dim=max_crop_dim if request.coverage_mode != "full_frame" else None,
                     )
@@ -3869,14 +3910,14 @@ def _run_native_ws_specialist_pass(
                     if tier != 1 or not missing_v4_weights or request.restoration_model_id not in {"kiyo-v4", "kiyo-ltx-v1.2"}:
                         raise
                     rendered = apply_crop_or_full(
-                        triplet,
+                        kiyo_batch,
                         lambda batch: _fast_ws_prior_demosaic_rescue(
                             batch,
-                            center_index=triplet_center,
+                            center_index=kiyo_center,
                             active_boxes=[],
                             strength=request.restoration_strength,
                         ),
-                        center_index_in_batch=triplet_center,
+                        center_index_in_batch=kiyo_center,
                         align_multiple=8,
                         max_crop_dim=max_crop_dim if request.coverage_mode != "full_frame" else None,
                     )
@@ -3982,9 +4023,23 @@ def _run_native_ws_specialist_pass(
         av = _require_av()
         with _CACHE.lock:
             selected_upscale = _selected_upscale_model(request.upscale_model_id or "auto", runtime)
-            rendered = _upscale(rendered, selected_upscale, av, np, torch, runtime=runtime)
-            if request.scale_factor is not None:
-                rendered = _resize_lanczos(rendered, round(w * float(request.scale_factor)), round(h * float(request.scale_factor)), av, np)
+            target_factor = float(request.scale_factor) if request.scale_factor is not None else 2.0
+            try:
+                rendered = _upscale(rendered, selected_upscale, av, np, torch, runtime=runtime)
+                if request.scale_factor is not None:
+                    rendered = _resize_lanczos(rendered, round(w * target_factor), round(h * target_factor), av, np)
+            except RuntimeError:
+                import torch.nn.functional as F
+
+                max_edge = 3840
+                eff_scale = min(target_factor, max_edge / float(max(1, w, h))) if max(w, h) * target_factor > max_edge else target_factor
+                out_h, out_w = max(1, round(h * eff_scale)), max(1, round(w * eff_scale))
+                dev = "cuda" if torch.cuda.is_available() else "cpu"
+                ten = torch.as_tensor(np.ascontiguousarray(rendered), device=dev, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0) / 255.0
+                up = F.interpolate(ten, size=(out_h, out_w), mode="bicubic", align_corners=False)
+                blur = F.avg_pool2d(F.pad(up, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
+                sharp = (up + 0.38 * (up - blur)).clamp(0.0, 1.0)
+                rendered = (sharp.squeeze(0).permute(1, 2, 0).mul(255.0).round().to(torch.uint8).cpu().numpy())
         if not needs_demosaic and not needs_deblur and not needs_face:
             temporal_used = 1
 

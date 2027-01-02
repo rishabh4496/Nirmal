@@ -3,7 +3,7 @@
   "spec_path": "docs/MASTER_REVAMP_SPEC.md",
   "gate_thresholds_path": "docs/GATE_THRESHOLDS.json",
   "started_at": "2027-01-02T02:06:36+05:30",
-  "updated_at": "2027-01-02T04:50:00+05:30",
+  "updated_at": "2027-01-02T08:42:00+05:30",
   "base_commit": "893735f",
   "stage0_lock_commit": "0dc1aef",
   "stage1_gate_commit": "7bbb65e",
@@ -27,10 +27,13 @@
     "ffmpeg_path": "D:\\ffmpeg\\bin\\ffmpeg.exe",
     "ffprobe_path": "D:\\ffmpeg\\bin\\ffprobe.exe",
     "signtool_path": "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.19041.0\\x64\\signtool.exe",
-    "iscc_available": false,
+    "iscc_available": true,
+    "iscc_path": "C:\\Users\\rishr\\AppData\\Local\\Programs\\Antigravity IDE\\resources\\app\\node_modules\\innosetup\\bin\\ISCC.exe",
+    "csc_framework_wpf_compiler": "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe",
     "dotnet_sdk_available": false,
     "local_weights_status": {
-      "nirmal_core_models": "missing",
+      "nirmal_core_models": "adopted via NIRMAL_WEIGHTS_ROOTS",
+      "external_kukkiri_models_dir": "F:\\kukkiri\\models (read-only: Kiyo v4 7/7, Kiyo LTX v1.2 11/11, RF-DETR seg medium 3/3 verified)",
       "external_offline_models_dir": "F:\\models for offine (read-only reference: scrfd, buffalo_l, GPEN-BFR, hyperswap, xseg, transnetv2)",
       "missing_weights_policy_active": "SYNTHETIC_TENSOR_CONTRACT_PASS_AND_FLAG",
       "missing_host_installer_compiler_policy_active": "VALIDATE_SCRIPTS_MANIFESTS_AND_FLAG"
@@ -196,6 +199,10 @@
           "status": "completed"
         }
       }
+    },
+    "STAGE_6": {
+      "status": "completed",
+      "gate_summary": "3-wave multi-provider deep audit & implementation sweep (~288 concrete bugs audited & fixed across 14 isolated worktrees merged with 0 conflicts) + ReCast-grade 3D WebGL Optical Prism Studio overhaul + ReCast-grade frameless Win11 DWM WPF Windows Installer (NirmalBootstrapper.exe 358,400 B, 77/77 C# assertions, 30 multi-DPI PNG renders, ISCC.exe 6.4.1 default/offline/patch exit 0) + live RTX 4070 nirmal-core GPU daemon wired to http://localhost:1420/ (12/12 live streaming & all-model 2-tier Instant Frame WS checks green, 555/555 Studio tests green, 148/148 Visual QA checks green, 64/64 Rust tests green, 277 passed / 4 skipped backend pytest green)."
     }
   },
   "open_adjustments": [

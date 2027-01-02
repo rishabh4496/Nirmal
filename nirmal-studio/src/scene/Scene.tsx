@@ -84,6 +84,7 @@ export function Scene({
   className,
   style,
 }: SceneProps) {
+  const hostRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const pointerRef = useRef({ x: 0, y: 0, sx: 0, sy: 0 })
   const graphicsRef = useRef<SceneGraphics | null>(null)
@@ -165,8 +166,16 @@ export function Scene({
   // The WebGL context is built once per backdrop effect and Lite mode. Speed, strength, theme and media
   // only change uniforms through paramsRef, so dragging a slider never recreates the renderer.
   useEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas) return undefined
+    const host = hostRef.current
+    if (!host || liteMode || typeof document === 'undefined') {
+      canvasRef.current = null
+      graphicsRef.current = null
+      return undefined
+    }
+    const canvas = document.createElement('canvas')
+    canvas.style.cssText = 'display:block;width:100%;height:100%'
+    host.appendChild(canvas)
+    canvasRef.current = canvas
     const graphics: SceneGraphics = { renderer: null, scene: null, camera: null, effect: null }
     let renderer: THREE.WebGLRenderer | null = null
     try {
@@ -184,17 +193,24 @@ export function Scene({
       scene.add(effect.group)
       Object.assign(graphics, { renderer, scene, camera, effect })
     } catch {
-      // No usable WebGL: release any half-built context; the loop paints the 2D fallback on the same canvas.
       renderer?.forceContextLoss()
       renderer?.dispose()
+      canvas.remove()
+      const fallback = document.createElement('canvas')
+      fallback.style.cssText = 'display:block;width:100%;height:100%'
+      host.appendChild(fallback)
+      canvasRef.current = fallback
       graphics.renderer = null
     }
     graphicsRef.current = graphics
     return () => {
+      const activeCanvas = canvasRef.current
+      canvasRef.current = null
       graphicsRef.current = null
       graphics.effect?.dispose()
       graphics.renderer?.forceContextLoss()
       graphics.renderer?.dispose()
+      activeCanvas?.remove()
     }
   }, [activeEffect, liteMode])
 
@@ -298,6 +314,8 @@ export function Scene({
 
   return (
     <div
+      key={`${activeEffect}-${liteMode ? 'lite' : 'gl'}`}
+      ref={hostRef}
       aria-hidden="true"
       className={className}
       data-optical-theme={resolvedTheme.id}
@@ -314,16 +332,7 @@ export function Scene({
         backgroundImage: bgGradient,
         ...style,
       }}
-    >
-      {/* A new key mounts a fresh canvas per effect: a context lost by forceContextLoss() can never be reused. */}
-      {!liteMode && (
-        <canvas
-          key={`${activeEffect}-${liteMode ? 'lite' : 'gl'}`}
-          ref={canvasRef}
-          style={{ display: 'block', width: '100%', height: '100%' }}
-        />
-      )}
-    </div>
+    />
   )
 }
 
