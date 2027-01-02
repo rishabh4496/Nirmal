@@ -163,6 +163,8 @@ export interface ThemeWorkspaceState {
   bottomDrawerHeightPx: number
   modelHubOpen: boolean
   preferencesOpen: boolean
+  /** Full-canvas Terminal workspace. Session-only: never written to storage. */
+  terminalOpen: boolean
 }
 
 export interface OpticalStageProps {

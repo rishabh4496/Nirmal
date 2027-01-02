@@ -12,6 +12,7 @@ export const INITIAL_THEME_STATE: ThemeWorkspaceState = {
   bottomDrawerHeightPx: 240,
   modelHubOpen: false,
   preferencesOpen: false,
+  terminalOpen: false,
 }
 
 export const PANEL_LIMITS = {
@@ -105,9 +106,16 @@ export const themeActions = {
   setPreferencesOpen(preferencesOpen: boolean): void {
     themeStore.setState({ preferencesOpen })
   },
-  /** Restores layout defaults. Open overlays (Model Hub, Preferences) stay as they are: closing them is not a layout choice. */
+  /** Session-only overlay state: it is not part of the saved workspace, so it never calls `persist`. */
+  setTerminalOpen(terminalOpen: boolean): void {
+    themeStore.setState({ terminalOpen })
+  },
+  /**
+   * Restores layout defaults. Open overlays (Model Hub, Preferences, Terminal) stay as they are:
+   * closing them is not a layout choice.
+   */
   reset(): void {
-    const { modelHubOpen, preferencesOpen } = themeStore.getState()
-    persist({ ...INITIAL_THEME_STATE, modelHubOpen, preferencesOpen })
+    const { modelHubOpen, preferencesOpen, terminalOpen } = themeStore.getState()
+    persist({ ...INITIAL_THEME_STATE, modelHubOpen, preferencesOpen, terminalOpen })
   },
 }

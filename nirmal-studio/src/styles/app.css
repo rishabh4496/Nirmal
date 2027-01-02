@@ -272,6 +272,9 @@
   }
 
   .op-notice {
+    position: relative;
+    /* Above the Terminal workspace overlay (z 25) so error notices stay readable while it is open. */
+    z-index: 26;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -574,6 +577,54 @@
     font-family: var(--op-font-mono);
     font-size: 0.68rem;
     line-height: 1;
+  }
+
+  /* ---- TopBar Terminal tab: connection dot and error badge ----------------------------- */
+  .op-terminal-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--op-ink-muted);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--op-ink-muted) 18%, transparent);
+  }
+
+  .op-terminal-dot[data-tone='live'] {
+    background: var(--op-success);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--op-success) 22%, transparent);
+  }
+
+  .op-terminal-dot[data-tone='degraded'] {
+    background: var(--op-warning);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--op-warning) 22%, transparent);
+  }
+
+  .op-terminal-dot[data-pulse='true'] {
+    animation: op-terminal-pulse 1.4s ease-in-out infinite;
+  }
+
+  .op-terminal-err-badge {
+    background: var(--op-danger);
+    color: #fff;
+  }
+
+  @keyframes op-terminal-pulse {
+    0%,
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    50% {
+      opacity: 0.5;
+      transform: scale(1.35);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .op-terminal-dot[data-pulse='true'] {
+      animation: none;
+    }
   }
 
   /* ---- 3D Dealing Popover Menus (Layout / 3D Scene / Theme Swatch Cards) --------------- */

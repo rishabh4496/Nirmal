@@ -7,10 +7,13 @@ import {
   IconSettings,
   IconSpark,
   IconSubtitles,
+  IconTerminal,
   IconWand,
 } from '../components/StudioIcons.tsx'
 import { TopBarGpuPill, type TopBarGpuPillProps } from '../components/TopBarGpuPill.tsx'
 import { UpdateNotificationBanner, type UpdateNotificationBannerProps } from '../components/UpdateNotificationBanner.tsx'
+import type { LogConnectionState } from '../lib/logClient.ts'
+import { CONNECTION_LABELS, connectionTone, formatErrorBadge } from '../lib/terminalView.ts'
 import { scenePrefsActions, useScenePrefs } from '../scene/scenePrefsStore.ts'
 import {
   OPTICAL_THEMES,
@@ -20,7 +23,8 @@ import {
   type WorkflowMode,
 } from '../scene/themes.ts'
 import { countQueueWork, queueStore, useQueueStore } from '../stores/queueStore.ts'
-import { themeStore, useThemeStore } from '../stores/themeStore.ts'
+import { useTelemetryStore } from '../stores/telemetryStore.ts'
+import { themeActions, themeStore, useThemeStore } from '../stores/themeStore.ts'
 import { LayoutPopoverMenu, SceneEffectsPopoverMenu, ThemeCardsPopoverMenu } from './TopBarMenus.tsx'
 
 const StudioEmblem = lazy(() => import('../components/StudioEmblem'))
@@ -39,10 +43,20 @@ export interface TopBarProps {
   update: UpdateNotificationBannerProps
 }
 
-export function TopBar({ gpu, update }: TopBarProps) {
+/** Live log state lifted by Studio: only the status dot and the error badge read it. */
+export interface TopBarTerminalStatus {
+  connectionState: LogConnectionState
+  errorCount: number
+}
+
+const OFFLINE_TERMINAL: TopBarTerminalStatus = { connectionState: 'offline', errorCount: 0 }
+
+export function TopBar({ gpu, update, terminal = OFFLINE_TERMINAL }: TopBarProps & { terminal?: TopBarTerminalStatus }) {
   const theme = useThemeStore((state) => state.theme)
   const leftBinOpen = useThemeStore((state) => state.leftBinOpen)
   const modelHubOpen = useThemeStore((state) => state.modelHubOpen)
+  const terminalOpen = useThemeStore((state) => state.terminalOpen)
+  const inferring = useTelemetryStore((state) => state.isInferring)
   const workflowMode = useQueueStore((state) => state.workflowMode)
   const pendingJobs = useQueueStore((state) => countQueueWork(state.batches).pending)
   const liteMode = useScenePrefs((state) => state.liteMode)
@@ -132,6 +146,25 @@ export function TopBar({ gpu, update }: TopBarProps) {
         >
           <IconDownload size={15} />
           <span>Model Hub</span>
+        </button>
+        <button
+          type="button"
+          className="op-topbar-button op-terminal-tab"
+          aria-pressed={terminalOpen}
+          title={`Terminal · ${CONNECTION_LABELS[terminal.connectionState]}${terminal.errorCount > 0 ? ` · ${terminal.errorCount} errors` : ''}`}
+          onClick={() => themeActions.setTerminalOpen(!terminalOpen)}
+        >
+          <IconTerminal size={15} />
+          <span className="op-menu-label">Terminal</span>
+          <span
+            className="op-terminal-dot"
+            data-tone={connectionTone(terminal.connectionState)}
+            data-pulse={inferring}
+            aria-hidden="true"
+          />
+          {terminal.errorCount > 0 && (
+            <b className="op-mode-count op-terminal-err-badge">{formatErrorBadge(terminal.errorCount)}</b>
+          )}
         </button>
         <button
           type="button"
