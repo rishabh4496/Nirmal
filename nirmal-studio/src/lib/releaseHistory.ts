@@ -25,6 +25,26 @@ export interface ResolvedReleaseEntry extends ReleaseHistoryEntry {
 
 export const RELEASE_HISTORY: readonly ReleaseHistoryEntry[] = [
   {
+    version: '2.0.6',
+    date: '2027-01-02',
+    title: 'Multi-Stage Post-Convert Chaining, Real Still-Image Upscaling, 13.8× Less Video Seek Decode, API/Store Hardening & 5-Theme A11y Polish',
+    summary: 'Delivers real multi-stage post-conversion and Spandrel still-image upscaling, eliminates O(N²) prefix video decoding and fine-pass RGB waste, hardens Windows path/UNC security, graceful shutdown, and bootstrapper upgrades, and resolves 80+ verified Wave 9 bugs.',
+    improvements: [
+      'Real post-assembly FFmpeg conversion chaining (De-Mosaic/Deblur/Upscale + Convert) preserving audio and subtitle streams end-to-end.',
+      'Real Spandrel neural upscaling for still images (PNG/JPEG/WebP) with exact target-size factor resolution instead of silent 2× fallback.',
+      '13.8× fewer decoded frames on multi-part upscale and multi-span restoration via keyframe seek preroll (180 -> 13 frames, bit-exact) and 60× fewer RGB conversions on scanner fine passes (180 -> 3 frames).',
+      'Graceful bounded /api/v1/shutdown on main window exit, Win32 single-instance mutex guarding in-place updates, stale-file pruning on runtime/FFmpeg upgrades, and resettable splash bootstrap watchdog.',
+      'Per-preset (i) InfoTips on Quick Presets, Convert Presets, and LoRA inputs, shared update-banner flow state across TopBar and Preferences, and WCAG AA contrast fixes across all 5 themes.',
+    ],
+    bugFixes: [
+      'Fixed critical discard_v2_job Windows root/drive-relative infinite loop & dangling-symlink bypass, mixed-slash UNC (\\/, /\\) escapes across validators, missing gpu_work_gate on /api/v2/restore/image, and has_active_video_work ignoring v2_jobs.',
+      'Fixed subtitle downloads writing into adopted read-only Kukkiri roots, NeMo RL Windows process-tree cleanup & mount reparse checks, SQLite _tx locking during full-file _verify_partial_media, atomic publish_job_part, stderr token scrubbing, and pre-flight disk-space checks.',
+      'Fixed multi-clip batches leaking clip 1 trim/excluded spans onto clips 2..N, Convert+Subtitles preview omitting subtitles, Tier 1 failures misreporting as Tier 2, Pin Snapshot B creating A, and TopBar pill badges counting all batches.',
+      'Fixed Escape closing the Live Terminal behind Preferences/Model Hub/menus, Frosted Silica terminal pill/focus/border contrast, dark-theme error badge contrast, clipped InfoTip arrows, and Convert Target MB backspace clearing.',
+      'Fixed Windows updater preferring portable_zip over nsis_exe, Inno Setup multi-line/UTF-16 models.path truncation and ancestor cache-delete protection, ONNX CUDA tensor scan crash, 10-bit HDR truncation guard, and 4:2:2 odd-height muxing.',
+    ],
+  },
+  {
     version: '2.0.5',
     date: '2027-01-02',
     title: 'Full-Clip RF-DETR Worker, Faster GPU Hot Paths, In-Place Self-Updater Hardening & 5-Theme UI Polish',

@@ -4,6 +4,23 @@ All notable releases, improvements, and bug fixes for Nirmal Studio from `v1.0.0
 
 ---
 
+## v2.0.6 (2027-01-02) — Multi-Stage Post-Convert Chaining, Real Still-Image Upscaling, 13.8× Less Seek Decode, API/Store Hardening & 5-Theme A11y Polish
+**Improvements & New Features**
+- **Real post-assembly FFmpeg conversion chaining:** Chaining Convert with De-Mosaic, Deblur, or Upscale now runs the real converter after assembly while retaining audio and subtitle streams and recording `metrics.convert`.
+- **Real Spandrel still-image upscaling:** Still-image runs with Upscale enabled now run real Spandrel neural upscaling and resolve target sizes accurately instead of falling back to source resolution or `2×`.
+- **13.8× fewer decoded frames & 60× fewer fine-pass RGB conversions:** Keyframe seek preroll reduces multi-part upscale and multi-span restore prefix decoding from `180` → `13` frames (bit-exact), and scanner fine passes convert RGB only for the `3/180` selected frames.
+- **Graceful shutdown, Win32 single-instance & upgrade hygiene:** Closing the main window issues a bounded graceful `/api/v1/shutdown` before teardown; `Local\NirmalStudioInstance` mutex coordinates in-place updates; bootstrapper prunes superseded files and blocks Windows reparse ZIP entries; splash resets its bootstrap watchdog on live progress events.
+- **Complete `(i)` InfoTips & WCAG AA 5-theme polish:** Added per-item `(i)` InfoTips on Quick presets, Convert presets, and LoRA inputs, shared update-banner flow state across TopBar & Preferences, and fixed 4 WCAG AA contrast defects across Frosted Silica & dark themes.
+
+**Bugs Found & Fixed**
+- Fixed critical `discard_v2_job` Windows root/drive-relative infinite loop & dangling-symlink bypass, mixed-slash UNC (`\/`, `/\`) escapes across validators, missing `gpu_work_gate` on `/api/v2/restore/image`, and `has_active_video_work` ignoring `v2_jobs`.
+- Fixed subtitle downloads writing into adopted read-only Kukkiri roots, NeMo RL Windows `taskkill /T /F` tree termination & mount reparse checks, SQLite `_tx` stall during `_verify_partial_media`, atomic `publish_job_part`, stderr token scrubbing, and pre-flight disk-space checks.
+- Fixed multi-clip batches leaking clip 1's trim and excluded spans onto clips 2..N, Convert+Subtitles preview omitting subtitles, failed Tier 1 misreporting as Tier 2, Pin Snapshot B silently creating A, and stage pill badges counting unrelated batches.
+- Fixed Escape closing the Live Terminal behind open modals/menus, Frosted Silica terminal pill/focus/border contrast, dark-theme error badge contrast, clipped InfoTip arrows, hover InfoTip Escape focus theft, and Convert Target MB clearing.
+- Fixed Windows updater preferring `portable_zip` over `nsis_exe`, `Cache-Control: no-cache` on manifest fetches, staging directory pruning, Inno Setup UTF-16/multi-line `models.path` preservation & ancestor delete guard, ONNX CUDA tensor scan crash, 10-bit HDR truncation guard, and 4:2:2 odd-height muxing.
+
+---
+
 ## v2.0.5 (2027-01-02) — Full-Clip RF-DETR Worker, Faster GPU Hot Paths, In-Place Self-Updater Hardening & 5-Theme UI Polish
 **Improvements & New Features**
 - **1.43× faster SPAN 4× GPU upscale (`132 ms` → `92 ms` on RTX 4070):** Quantizes to `uint8` on CUDA before D2H (`177 MB` → `44 MB`), removes redundant channels-last roundtrips, and caches warm preview models across resolutions.

@@ -1,5 +1,5 @@
 #define AppName "Nirmal Studio"
-#define AppVersion "2.0.5"
+#define AppVersion "2.0.6"
 #define AppPublisher "Nirmal Contributors"
 
 #ifndef IncludeRuntime
