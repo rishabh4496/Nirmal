@@ -1,85 +1,85 @@
-# Nirmal — Local GPU Video Restoration, 4× Upscaling & Temporal Reconstruction Suite
+# Nirmal Studio (`v2.0.6`) — Local GPU Video & Image Restoration Workstation
 
-**Nirmal** is a self-hosted, 100% offline-capable Windows 11 desktop workstation combining **Nirmal Studio** (Tauri v2 Rust + React 19 + TypeScript + Three.js + Framer Motion, styled with **Material Design 3 Expressive** Light & Dark themes) and **Nirmal Core** (FastAPI + WebSocket + SQLite durable job engine + PyTorch CUDA 13 / TensorRT / Spandrel / Faster-Whisper).
+**Nirmal Studio** is a 100% local, offline-capable Windows 11 desktop workstation for **De-Mosaic**, **Deblur**, **Face Identity**, **4× AI Upscaling** (video & still images), **Perceptual Video Conversion**, and **Local Subtitles**.
 
-> See [INSTALL.md](INSTALL.md) for the complete Windows 11 installer, portable, and CUDA 13 bootstrap walkthrough.
+Built with **Tauri v2 (Rust)** + **React 19 / TypeScript / Three.js** (**Optical Prism Darkroom** 5-theme UI) and **Nirmal Core** (Python 3.12 FastAPI/WebSocket + SQLite crash-resumable job engine + PyTorch CUDA 13 / TensorRT-RTX / Spandrel / Faster-Whisper / LGPL FFmpeg 9.1).
 
----
-
-## Key Capabilities
-
-### 1. Four-Stage Deterministic, Crash-Resumable Video Pipeline
-- **Stage 1 — Continuous Mosaic & Prior-Demosaic Span Finder:** `ffprobe` + PyAV lossless timestamp indexing (safe for `.ts` MPEG-TS streams reporting `0 frames` and VFR), `RF-DETR Seg Medium` CUDA/TensorRT block-mosaic detection, zero-training Laplacian/FFT high-frequency collapse detection for already-demosaiced blurry regions, shot-boundary clamping, continuous gap-bridging (`18` frames default), and Kalman/EMA ROI smoothing persisted to SQLite.
-- **Stage 2 — Multi-Model Generative Reconstruction, Rescue & 4× Upscaling:**
-  - **Zero-AI Clean Skip:** `CLEAN_PASSTHROUGH` spans bypass AI inference completely (`0%` compute).
-  - **Generative LTX-2.5 Restoration (`kiyo-ltx-v1.2`, `open-jasna-ltx`, `ltx-2.5-ic-loras`):** Overlapping temporal windows with cosine-feathered blending, **8-frame tail reflect-padding & trimming**, feathered seam compositing, custom `.safetensors` LoRA stacking, RTX 4070 12 GB FP8 + TeaCache, and RTX 3060 6 GB INT8 block-streaming + tiled VAE profiles.
-  - **Photorealistic Prior-Demosaic Rescue:** Three selectable modes (`Auto-Guided Re-Anchor + LTX`, `Direct Diffusion Refine` via `SeedVR2-3B` / IC-LoRAs, and `Max-Photorealism 2-Stage`).
-  - **Verified 4× GPU Upscaling (Spandrel CUDA):** `Real-ESRGAN x4plus`, `4xNomosUni SPAN`, and `4x WebPhoto RealPLKSR` (all cryptographically pinned `.safetensors`), plus `FlashVSR+` (Windows PyTorch SDPA generic profile, mod-128 tiles).
-  - **Local Multilingual Subtitles (`faster-whisper-small`):** Automatic language detection, English transcription/translation, skip-if-embedded-subtitles-exist, and lossless subtitle muxing without video re-encoding.
-- **Stage 3 — Calibrated Verification Gate & Auto-Escalation Loop:** Residual RF-DETR block check, anti-repeat sharpness gain ratio (Laplacian/Sobel), temporal seam continuity check, and bounded automatic retry escalation (`max_retries=2`).
-- **Stage 4 — Lossless GOP Stream-Copy & Resilient Muxing:** Exact PTS verification, bit-exact audio/chapter preservation, automatic `.ts`/VFR safe assembly fallback, and atomic candidate publication.
-
-### 2. All 7 Unified API v2 Processing Modes
-1. `restore_only`
-2. `upscale_only`
-3. `subtitle_only`
-4. `restore_only_and_subtitle`
-5. `upscale_only_and_subtitle`
-6. `restore_then_upscale`
-7. `restore_then_upscale_and_subtitle`
-
-### 3. Material Design 3 Expressive 2027 3D Desktop Workstation (`Nirmal Studio`)
-- **Material 3 Navigation Rail + Expressive Animations:** Floating glassmorphic rail with spring-morphed active pill (`layoutId`), Framer Motion tab transitions, Android expanding-ripple buttons (`MaterialRippleButton`), and cursor-tracking 3D depth-tilt cards with specular spotlight & neon border sheen (`FxSurface3D`).
-- **Instant `☀ Light` / `🌙 Dark` Mode + 4 Accessibility Themes:** Material You Daylight (`paper`), Material 3 Obsidian Dark (`mineral`), Stealth Slate (`slate`), and High Contrast (`high-contrast`) with 85%–135% display scaling.
-- **Zero-GPU Overhead Controls (`3D Hover FX`, `Lite Mode`, & `Auto GPU Saver`):** One-click **Lite Mode** strips all WebGL, glass blur, and animations into a crisp flat basic UI. **Auto GPU Saver** automatically disposes Three.js WebGL contexts (including the 3D Pipeline Visualizer's 54 energy particles and dual emissive rings) the instant CUDA processing begins.
-- **Pro NLE Tools:** Quick Processing Deck, 4-mode Before/After Preview (`Split Wipe`, `Side-by-Side`, `Original Only`, `Restored Only`) with manual ROI box painting, Continuous Span Heatmap Timeline, Dual-Sync Start/End/Duration Time Picker + 5-second preview, 6-Category Advanced Settings Studio, and searchable 11-Model Hub with 1-click read-only Kukkiri import and Custom LoRA Stacker.
-- **First-Run Model Setup:** After the managed runtime is installed, choose model weights to download from pinned official sources or import from an existing Kukkiri folder. The installer shows per-model and overall progress bars, active/queued counts, bytes, observed transfer rate, and ETA when calculable. Downloads support cancellation/resume and verify file size and SHA-256 before activation. Catalog entries without complete pins remain disabled and link to their upstream page.
-- **Zero-PowerShell Native Rust Shell:** Uses native `rfd` file/folder dialogs, native Rust staged-core bootstrap via `uv` directly, and a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for guaranteed child-tree cleanup and VRAM release on exit.
+> **New to Nirmal Studio?** Read the **[User Guide](USER_GUIDE.md)** for installation, multi-stage chaining, Instant Frame, and troubleshooting.
+> See **[CHANGELOG.md](CHANGELOG.md)** for complete point-wise release notes (`v1.0.0` → `v2.0.6`) and **[INSTALL.md](INSTALL.md)** for developer/offline setup details.
 
 ---
 
-## Integrated Open-Weight Models (All Free for Local Non-Commercial Use)
+## Download (Windows 11 x64)
 
-| Model ID | Category | License | Status / Notes |
+- **Latest Installer (`v2.0.6`):** [Download `Nirmal-Studio_2.0.6_x64-setup.exe`](https://github.com/rishabh4496/Nirmal-releases/releases/download/v2.0.6/Nirmal-Studio_2.0.6_x64-setup.exe)
+- **All Releases & Checksums:** [GitHub Releases](https://github.com/rishabh4496/Nirmal/releases/latest)
+- **In-App 1-Click Auto-Update:** Already installed? Go to **Preferences → Software Updates → Check for Updates → Download & Update Now** for a SHA-256 verified silent in-place upgrade with automatic relaunch.
+
+---
+
+## Highlights in `v2.0.6`
+
+### 1. Multi-Stage GPU Restoration, Upscaling, Convert & Subtitles
+- **Multi-Select Pipeline Stage Chaining:** Combine **De-Mosaic**, **Deblur**, **Upscale**, **Convert**, and **Subtitles** in one run via `+` / `Ctrl+Click` on TopBar pills or the Deck's Active Pipeline bar — including post-assembly FFmpeg conversion chaining preserving audio & subtitle streams.
+- **GPU RF-DETR Mosaic Detection (`32.1 ms` warm):** Persistent shared-memory GPU worker detects mosaic regions with exact `(96×96)` segmentation masks and zero background smudging, while clean frames bypass AI inference via lossless `skip_bypass`.
+- **Multiple Restoration Specialists:**
+  - **De-Mosaic:** `Kiyo v4` (fast classic temporal) and `Kiyo LTX v1.2` (generative temporal with multi-LoRA `.safetensors` stacking).
+  - **Deblur:** Real CUDA **Restormer** (`restormer_defocus` & `restormer_motion`) with GPU cosine-feathered tile accumulation.
+  - **Face Identity:** `GFPGAN` / `GPEN` / `YuNet` / `SCRFD` with optional reference-face guidance.
+  - **4× Neural Upscaling (Video & Still Images):** `4xNomosUni SPAN`, `4x WebPhoto RealPLKSR`, and `Real-ESRGAN x4plus` via Spandrel CUDA (`uint8` GPU quantization before D2H).
+  - **Perceptual Convert:** Hardware NVENC (`H.264`/`HEVC`/`AV1`) and LGPL CPU (`libopenh264`, `libkvazaar`, `libsvtav1`) with VMAF/XPSNR floors, Target Size, or Manual CRF.
+  - **Offline Subtitles:** `faster-whisper-small` multilingual transcription/translation with lossless MKV muxing.
+- **Lossless Smart GOP Splice & Crash-Resumable Queue:** Preserves untouched GOPs, exact PTS/color/audio metadata, graceful non-destructive **Stop** (`STOPPING`), and SQLite checkpoint resume.
+
+### 2. Optical Prism Darkroom Desktop UI (`Nirmal Studio`)
+- **Interactive 2-Tier Instant Frame & Compare:** Clickable **`Source`** / **`Tier 1 Fast`** / **`Tier 2 Temporal`** controls, A/B split wipe, **Pin Snapshot A / B** run-vs-run comparison, Loupe magnifier, and manual Brush ROI painting.
+- **Built-In `(i)` InfoTips Everywhere:** Clear **What It Does / What It Does To Your Clip / Recommended** guidance on every tier, preset, model card, layout, theme, and tuning control.
+- **Dedicated TopBar `Terminal` Tab:** Full-canvas live structured log workspace with pulsing inference status, error badge, category/level filters, search stepping, expandable tracebacks/JSON, Copy All, and redacted `.log` export.
+- **5 Themes & Zero-GPU Idle Mode:** `Reference Obsidian`, `Prism Caustics`, `Anamorphic Bokeh`, `Pixel Dissolve Lattice`, and WCAG AA light theme `Frosted Silica`, plus automatic WebGL pause and 1-click **Lite Mode**.
+- **Hardened Windows Desktop Shell:** ReCast-grade dark-glass WPF bootstrapper + Dark Inno Setup 6.4.1, Win32 Job Object child-tree cleanup, graceful `/api/v1/shutdown` on exit, Win32 single-instance mutex, and offline/existing-weights SHA-256 adoption.
+
+---
+
+## Verified RTX 4070 Performance Measurements
+
+| Operation | Before | After (`v2.0.6`) | Gain |
 | --- | --- | --- | --- |
-| `kiyo-ltx-v1.2` | Generative LTX Restore | `LTX-2.x Community (Non-Commercial)` + `GPL-3.0-only` | Default; pinned in-app download or read-only Kukkiri import; requires non-commercial terms acknowledgement |
-| `rfdetr-seg-medium` | Mosaic Detector / Verifier | `GPL-3.0-only` (+ NVIDIA Exception) / `Apache-2.0` base | Pinned in-app download; Stage 1 CUDA/TRT block detector & Stage 3 residual verifier |
-| `kiyo-v4` | Fast Classic Restore | `GPL-3.0-only` (+ NVIDIA Exception) / `Apache-2.0` base | Pinned in-app download; BasicVSR++ fast restoration |
-| `fast.realesrgan-x4plus` | 4× AI Upscaler | `BSD-3-Clause` | Pinned `.safetensors` (`Comfy-Org/Real-ESRGAN`), CUDA verified |
-| `fast.span` | 4× Ultra-Fast Upscaler | `CC-BY-4.0` / `Apache-2.0` | Pinned `.safetensors` (`Phips/4xNomosUni_span_multijpg`), 4.3 MB, 6 GB safe |
-| `fast.realplksr` | 4× Texture Upscaler | `Apache-2.0` | Pinned `.safetensors` (`xocialize/4x_webphoto_realplksr`), CUDA verified |
-| `faster-whisper-small` | Subtitles & Translation | `MIT` | Pinned CTranslate2 (`Systran/faster-whisper-small`), lossless MKV mux verified |
-| `open-jasna-ltx` | Alternate Generative LTX | `LTX-2.x Community (Non-Commercial)` | Official source linked; download disabled until exact checkpoint size and SHA-256 are verified |
-| `seedvr2-3b` | One-Step Diffusion Rescue | `Apache-2.0` | Pinned weight download; Windows runtime is still marked unavailable |
-| `flashvsr-plus` | Streaming Diffusion VSR | `Apache-2.0` | Pinned weight download; Windows runtime is still marked unavailable |
-| `ltx-2.5-ic-loras` | Official IC-LoRAs | `LTX-2.x Community (Non-Commercial)` | Official gated source linked; download requires a verified artifact pin and Hugging Face access token |
+| **1080p Sequential Forward Scrub (`g=240`)** | `450.0 ms/f` | `5.2 ms/f` | **86.5× faster** |
+| **1080p Backward Scrub (lookback window)** | `436.0 ms/f` | `4.4 ms/f` | **99.1× faster** |
+| **1080p Tier 2 Lossless WebP Encode** | `1,169.7 ms` | `89.6 ms` (`max_diff=0`) | **13.1× faster** |
+| **Mosaic Detection (720p, RF-DETR GPU)** | `5,468 ms` (CPU) | `32.1 ms` (GPU + 96×96 masks) | **170.3× faster** |
+| **Kiyo v4 Instant Frame Tier 1 (warm)** | `8,782.6 ms` | `221.1 ms` | **39.7× faster** |
+| **Kiyo LTX v1.2 Instant Frame Tier 2 (warm, 9f)** | `66,057.9 ms` | `7,913.0 ms` | **8.3× faster** |
+| **SPAN 4× GPU Upscale (720p → 5120×2880)** | `132.0 ms` (`177 MB` D2H) | `91.7 ms` (`44 MB` D2H) | **1.43× faster** |
+| **Convert Preview (H.264 / AV1, LGPL FFmpeg 9.1)** | `52.4 s` / crash | `1.04 s` / `1.07 s` | **50.4× faster** |
+| **Multi-Part / Multi-Span Keyframe Seek Preroll** | `180` frames decoded | `13` frames decoded (bit-exact) | **13.8× fewer decodes** |
+| **Scanner Fine-Pass RGB Conversion** | `180 / 180` frames | `3 / 180` frames | **60.0× fewer converts** |
 
 ---
 
-## Verified RTX 4070 Measurements
+## Verification Status (`v2.0.6`)
 
-See [docs/benchmark_report.md](docs/benchmark_report.md) for exact commands, hardware details, and scope notes:
-- **Stage 1 `RF-DETR Seg Medium` CUDA + MPEG-TS `.ts` scan:** Loaded in `2.313s`; 72-frame `.ts` scanned via PyAV fallback at **41.26 FPS**.
-- **Stage 1 Sparse 70%-Clean Smart-Skip Scan (120 frames, 640×360):** Stride-1 `4.494s` vs Stride-6 `0.836s` (**81.4% scan time reduction**, **72.5% zero-AI clean passthrough**).
-- **Stage 2 Spandrel 4× CUDA Upscaling (`128×96 → 512×384`):** `fast.span` **15.66 FPS** (`65.7 MB` peak VRAM), `fast.realplksr` **14.30 FPS** (`64.6 MB` peak VRAM), `fast.realesrgan-x4plus` **8.86 FPS** (`170.7 MB` peak VRAM).
-- **Stage 2 Subtitles (`faster-whisper-small`):** Real English speech transcribed (`en`, `0.996` confidence) and losslessly muxed into `.mkv` (`reencoded=False`).
-- **Stage 2 Generative LTX (`kiyo-ltx-v1.2`):** Real isolated-worker RTX 4070 CUDA restoration `(9, 128, 128, 3)` RGB (`177.875s`, `mean_abs_diff=53.66`).
+- **Studio UI (`npm run typecheck` + `npm test`):** `908 / 908` passed
+- **Live 5-Theme + Splash Edge CDP Visual QA:** `163 / 163` checks passed (`15/15` viewport/theme combos + Splash)
+- **Rust Tauri Desktop Shell (`cargo test`):** `86 / 86` passed
+- **WPF Bootstrapper Self-Tests:** `102 / 102` assertions passed
+- **Core Wave 8+9 & Packaging Pytest (`uv lock --check`):** `116 / 116` passed
 
 ---
 
 ## Repository Layout
 
-- `nirmal-core/` — Python 3.12 FastAPI/WebSocket service, multi-model engines, scanner, verifier, muxer, scheduler, and pytest suite.
-- `nirmal-studio/` — Tauri v2 Rust desktop shell + React 19 / TypeScript / Three.js / Framer Motion Material 3 Studio frontend.
-- `packaging/` — Windows NSIS/MSI/portable staging, asset validation, and packaged-core regression tests.
-- `scripts/` — `bootstrap_cuda_env.ps1`, `setup_core.ps1`, smoke checks, and real-app verification runner.
-- `benchmarks/` — Repeatable benchmark harness and schema validation.
-- `docs/` — RFC, Kukkiri audit, license review, benchmark report, and swarm telemetry.
+- `nirmal-core/` — Python 3.12 FastAPI/WebSocket core, multi-specialist GPU engines, scanner, verifier, muxer, convert, subtitles, SQLite store, and pytest suite.
+- `nirmal-studio/` — Tauri v2 Rust desktop shell + React 19 / TypeScript / Three.js Optical Prism Studio UI.
+- `packaging/` — Frameless WPF bootstrapper, Dark Inno Setup script, staged core bundler, asset validator, and update manifest generator.
+- `contracts/` — Shared frozen IPC, state machine, pipeline, and telemetry contracts.
+- `scripts/` — Setup, verification, and automated 5-theme Visual QA runners.
+- `docs/` — Architecture, benchmark reports, and wave handoff records.
 
-## Legal & Documentation
+## Documentation & Legal
 
-- [Installation & Setup Guide](INSTALL.md)
-- [Project License (GPL-3.0-only)](LICENSE)
-- [Third-Party & Model Notices](NOTICE.md)
-- [Hardware Benchmark Report](docs/benchmark_report.md)
-- [Windows Packaging Details](packaging/README.md)
+- **[User Guide](USER_GUIDE.md)** — Setup, pipeline modes, Instant Frame, InfoTips, updates, and troubleshooting
+- **[Changelog](CHANGELOG.md)** — Full version-by-version history (`v1.0.0` → `v2.0.6`)
+- **[Installation & Developer Setup](INSTALL.md)** — Windows installer, portable, and CUDA 13 bootstrap guide
+- **[Hardware Benchmark Report](docs/benchmark_report.md)**
+- **[Project License (GPL-3.0-only)](LICENSE)** & **[Third-Party Model Notices](NOTICE.md)**
