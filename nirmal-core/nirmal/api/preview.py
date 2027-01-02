@@ -1752,15 +1752,18 @@ def _normalize_fast_detector_output(
             return (cx0, cy0, cx1, cy1) if (cx1 - cx0 >= 8 and cy1 - cy0 >= 8) else None
         return None
 
-    if isinstance(raw, dict) and "boxes" in raw:
-        raw_boxes = list(raw.get("boxes") or ())
-        raw_masks = list(raw.get("masks") or ())
-        for idx, b in enumerate(raw_boxes):
-            clamped = _clamp_any(b)
-            if clamped is not None:
-                boxes.append(clamped)
-                masks.append(raw_masks[idx] if idx < len(raw_masks) else None)
-        return boxes[:16], masks[:16]
+    if isinstance(raw, dict):
+        if "detections" in raw:
+            raw = raw.get("detections") or ()
+        elif "boxes" in raw:
+            raw_boxes = list(raw.get("boxes") or ())
+            raw_masks = list(raw.get("masks") or ())
+            for idx, b in enumerate(raw_boxes):
+                clamped = _clamp_any(b)
+                if clamped is not None:
+                    boxes.append(clamped)
+                    masks.append(raw_masks[idx] if idx < len(raw_masks) else None)
+            return boxes[:16], masks[:16]
     if hasattr(raw, "boxes") and hasattr(raw, "masks"):
         raw_boxes = list(getattr(raw, "boxes") or ())
         raw_masks = list(getattr(raw, "masks") or ())
@@ -1826,6 +1829,41 @@ def _detect_preview_demosaic_regions(
         try:
             active_runtime = runtime or _local_model_runtime()
             roots = [Path(r) for r in active_runtime.restoration_roots()]
+            daemon_for_detect = ltx_daemon
+            if daemon_for_detect is None:
+                from importlib.util import find_spec
+
+                if find_spec("onnxruntime") is None and find_spec("rfdetr") is None:
+                    warm_session = globals().get("_WARM_SESSION")
+                    py_exec = active_runtime.ltx_python()
+                    if (
+                        py_exec is not None
+                        and roots
+                        and warm_session is not None
+                        and hasattr(warm_session, "ltx_daemon")
+                    ):
+                        try:
+                            from nirmal.engines.ltx_worker import LtxWorkerClient, LtxWorkerConfig
+
+                            detect_root = next(
+                                (r for r in roots if (r / "ltx-v1.2").exists() or (r / "detectors" / "detector-v2").exists()),
+                                next(
+                                    (r / "restoration" for r in roots if (r / "restoration" / "ltx-v1.2").exists() or (r / "restoration" / "detectors" / "detector-v2").exists()),
+                                    roots[0],
+                                ),
+                            )
+                            det_client = LtxWorkerClient(
+                                LtxWorkerConfig(
+                                    enabled=True,
+                                    python_executable=py_exec,
+                                    weights_root=detect_root,
+                                )
+                            )
+                            daemon_for_detect = warm_session.ltx_daemon(detect_root, py_exec, det_client)
+                        except Exception:
+                            logger.debug("Lazy RF-DETR worker daemon init skipped", exc_info=True)
+            threshold_map = {"low": 0.50, "normal": 0.35, "balanced": 0.35, "high": 0.28, "aggressive": 0.22}
+            threshold = threshold_map.get(sensitivity, 0.35)
             call_kwargs: dict[str, Any] = {}
             try:
                 sig = inspect.signature(fast_detect)
@@ -1833,13 +1871,14 @@ def _detect_preview_demosaic_regions(
                 accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
                 candidate_kwargs = {
                     "sensitivity": sensitivity,
+                    "threshold": threshold,
                     "roots": roots,
                     "weights_roots": roots,
                     "weights_root": roots[0] if roots else None,
                     "runtime": active_runtime,
-                    "ltx_daemon": ltx_daemon,
-                    "daemon": ltx_daemon,
-                    "worker_daemon": ltx_daemon,
+                    "ltx_daemon": daemon_for_detect,
+                    "daemon": daemon_for_detect,
+                    "worker_daemon": daemon_for_detect,
                 }
                 for key, value in candidate_kwargs.items():
                     if value is None and key not in {"sensitivity"}:
@@ -1849,9 +1888,12 @@ def _detect_preview_demosaic_regions(
             except (TypeError, ValueError):
                 pass
             raw = fast_detect(pixels, **call_kwargs)
+            backend_tag = raw.get("detector_backend") if isinstance(raw, dict) else None
             fast_boxes, fast_masks = _normalize_fast_detector_output(raw, w, h)
             if fast_boxes:
-                return fast_boxes, fast_masks, "rfdetr_gpu"
+                return fast_boxes, fast_masks, str(backend_tag or "rfdetr_gpu")
+            if isinstance(backend_tag, str) and backend_tag not in {"", "unavailable"}:
+                return [], [], backend_tag
         except Exception:
             logger.debug("Fast GPU RF-DETR preview detector failed; falling back to CPU scanner", exc_info=True)
 
