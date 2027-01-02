@@ -71,7 +71,7 @@ export function LoraSection({ connection }: { connection: CoreConnection }) {
   }
 
   return (
-    <Section id="lora" title="LoRA Modules" summary={`${enabled} enabled`} defaultOpen={modules.length > 0}>
+    <Section id="lora" title="LoRA Modules" summary={`${enabled} enabled`} defaultOpen={modules.length > 0} info="lora.section">
       {status && (
         <Note>
           nemo_lora QLoRA tooling: {status.nemoFrameworkQlora.reason}{' '}
@@ -89,6 +89,7 @@ export function LoraSection({ connection }: { connection: CoreConnection }) {
             />
             <SliderField
               label="Strength"
+              info="lora.strength"
               min={0}
               max={2}
               step={0.05}

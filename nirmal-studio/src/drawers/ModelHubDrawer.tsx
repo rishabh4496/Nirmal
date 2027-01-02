@@ -7,6 +7,7 @@ import {
   type HubModelEntry, type ModelCategory,
 } from '../lib/modelHubClient'
 import { pickUpscaleFolder } from '../lib/upscalePicker'
+import { InfoTip } from '../components/InfoTip'
 import { ModelHubCardList, isNonCommercial } from './ModelHubCardList'
 import { trapTabKey, useRestoreFocus } from './PreferencesModal'
 
@@ -243,7 +244,7 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
       <style>{HUB_STYLES}</style>
       <section ref={dialogRef} className="op-hub-drawer" role="dialog" aria-modal="true" aria-label="Model Hub">
         <div className="op-hub-row" style={{ justifyContent: 'space-between' }}>
-          <h2>Model Hub</h2>
+          <div className="op-info-host"><h2>Model Hub</h2><InfoTip info="hub.section" /></div>
           <div className="op-hub-row">
             <button type="button" onClick={() => { void refresh() }}>Refresh</button>
             <button type="button" autoFocus onClick={onClose}>Close</button>
@@ -264,6 +265,7 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
         {pending ? (
           <div className="op-hub-license" role="alertdialog" aria-label="Non-commercial license" aria-describedby={licenseBodyId}>
             <strong>{pending.display_name}: non-commercial license</strong>
+            <InfoTip info="hub.license" />
             <p className="op-hub-note" id={licenseBodyId}>
               This third-party model is licensed for non-commercial use only ({pending.license_id ?? pending.license_label}).
               Review the publisher's license at the source link before downloading.
@@ -288,7 +290,7 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
           onCancel={(model) => { void run(model.model_id, () => cancelModelDownload(connection, model.model_id)) }}
         />
 
-        <h3>Weight folders</h3>
+        <div className="op-info-host"><h3>Weight folders</h3><InfoTip info="hub.weightRoots" /></div>
         {roots === null ? <p className="op-hub-note">Weight folders are configured in the Nirmal Studio desktop app.</p> : (
           <>
             {roots.map((root) => (

@@ -2,7 +2,8 @@ import type { PointerEvent } from 'react'
 import { queueActions, useQueueStore } from '../stores/queueStore.ts'
 import { useTelemetryStore } from '../stores/telemetryStore.ts'
 import type { GpuAccelerationRung } from '../lib/telemetry_types.ts'
-import { Section, Toggle } from './controls.tsx'
+import { InfoTip, Section, Toggle } from './controls.tsx'
+import { modelGuideKey, type StudioGuideKey } from '../lib/studioGuidance.ts'
 import { SPECIALIST_CARDS, type InstallState, type SpecialistCard, type SpecialistSlot } from './deckModel.tsx'
 
 export const RUNG_LABELS: Record<GpuAccelerationRung, string> = {
@@ -23,6 +24,13 @@ const SLOT_TITLES: Record<SpecialistSlot, string> = {
   restoration: 'Restoration model',
   blur: 'Deblur specialist',
   upscale: 'Upscaler',
+}
+
+/** The guidance entry for each slot's section, so the slot's role is explained where it is chosen. */
+const SLOT_GUIDE: Record<SpecialistSlot, StudioGuideKey> = {
+  restoration: 'models.restoration',
+  blur: 'models.blur',
+  upscale: 'models.upscale',
 }
 
 function select(card: SpecialistCard, selected: boolean): void {
@@ -63,10 +71,11 @@ export function ModelCards({ slot, statuses, licenseOk, onOpenModelHub }: {
   const restoreGeneral = useQueueStore((s) => s.restoration.restore_general_enabled ?? true)
 
   return (
-    <Section id={`models-${slot}`} title={SLOT_TITLES[slot]}>
+    <Section id={`models-${slot}`} title={SLOT_TITLES[slot]} info={SLOT_GUIDE[slot]}>
       {slot === 'restoration' && (
         <Toggle
           label="Restore censored regions (turn off for face-only restoration)"
+          info="restore.general"
           checked={restoreGeneral}
           onChange={(restore_general_enabled) => queueActions.updateRestoration({ restore_general_enabled })}
         />
@@ -76,6 +85,7 @@ export function ModelCards({ slot, statuses, licenseOk, onOpenModelHub }: {
           const selected = card.id === selectedId
           const status = statuses[card.hubId] ?? 'unknown'
           const blocked = card.licensed === true && !licenseOk
+          const guideKey = modelGuideKey(card.hubId)
           return (
             <article
               key={card.id}
@@ -93,6 +103,7 @@ export function ModelCards({ slot, statuses, licenseOk, onOpenModelHub }: {
                 <small>{card.detail}</small>
               </button>
               <div className="op-model-meta">
+                {guideKey ? <InfoTip info={guideKey} /> : null}
                 <span className="op-badge op-badge-rung" data-rung={rung ?? 'unknown'}>
                   {rung ? RUNG_LABELS[rung] : 'CUDA Rung Auto'}
                 </span>

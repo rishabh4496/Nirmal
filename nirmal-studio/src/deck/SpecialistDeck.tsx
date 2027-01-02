@@ -12,7 +12,7 @@ import type { WorkflowMode } from '../scene/themes.ts'
 import { queueActions, queueStore, resolveUpscaleMode, useQueueStore } from '../stores/queueStore.ts'
 import { shallowEqual, useStageStore } from '../stores/stageStore.ts'
 import { useTimelineStore } from '../stores/timelineStore.ts'
-import { Note, Section, Segmented, Toggle } from './controls.tsx'
+import { InfoTip, Note, Section, Segmented, Toggle } from './controls.tsx'
 import { ConvertSubtitlesSection, SubtitleSection } from './ConvertSubtitlesSection.tsx'
 import { buildDeckChecks, pickerFailureMessage, readBuildContext, tabStepTarget, useLicenseAccepted } from './deckModel.tsx'
 import { queueSources, submitDeck, type SubmitKind } from './deckSubmit.tsx'
@@ -228,7 +228,7 @@ export function SpecialistDeck({
                   <UpscaleTuningSection />
                 </>
               )}
-              <Section id="chain" title="Also run">
+              <Section id="chain" title="Also run" info="also.run">
                 {restoring && (
                   <Toggle
                     label="Upscale after restoring"
@@ -263,7 +263,7 @@ export function SpecialistDeck({
         <div className="op-deck-pane" data-pane-active={resolvedTab === 'output'} {...panelAttrs('output')}>
           <div className="op-quick-output-card">
             <div className="op-quick-output-head">
-              <strong>Export destination</strong>
+              <strong>Export destination</strong><InfoTip info="deck.destination" />
               <button type="button" className="op-button" onClick={() => void browse('output_root')}>
                 <IconFolder size={13} />
                 <span>Browse</span>
@@ -278,7 +278,7 @@ export function SpecialistDeck({
               onChange={(e) => queueActions.setOutput({ ...config.output, output_root: e.currentTarget.value })}
             />
             <Segmented
-              label="Quick container"
+              label="Quick container" info="output.container"
               value={config.output.container}
               options={[
                 { value: 'auto', label: 'Auto' },
@@ -288,7 +288,7 @@ export function SpecialistDeck({
               onChange={(container) => queueActions.setOutput({ ...config.output, container })}
             />
           </div>
-          <Section id="output" title="Output Preflight" defaultOpen={false}>
+          <Section id="output" title="Output Preflight" defaultOpen={false} info="output.section">
             <OutputPreflightPanel
               settings={config.output}
               preflightChecks={checks}
@@ -300,7 +300,7 @@ export function SpecialistDeck({
             />
           </Section>
           {mode && (
-            <Section id="plan" title="Execution Plan" defaultOpen={false}>
+            <Section id="plan" title="Execution Plan" defaultOpen={false} info="output.plan">
               <ExecutionPlanPanel
                 mode={mode}
                 upscale={config.upscale}

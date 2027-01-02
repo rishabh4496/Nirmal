@@ -1,4 +1,5 @@
 import { useId, type CSSProperties } from 'react'
+import { InfoTip } from '../components/InfoTip.tsx'
 
 export type ConvertPreset =
   | 'cinema_projector'
@@ -398,6 +399,11 @@ const MONO_VALUE: CSSProperties = {
   whiteSpace: 'nowrap',
 }
 
+/** A label and its (i) side by side. The (i) sits outside the label, so the control's accessible name is unchanged. */
+const FIELD_ROW: CSSProperties = { display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }
+const FIELD_LABEL: CSSProperties = { flex: 1, minWidth: 0 }
+const INFO_RIGHT: CSSProperties = { display: 'flex', justifyContent: 'flex-end' }
+
 const HINT_STYLE: CSSProperties = {
   margin: 0,
   fontSize: '0.75rem',
@@ -488,7 +494,7 @@ export function ConvertStageCard({
         <div style={HEAD_TITLE_ROW}>
           <ConvertIcon />
           <div style={{ minWidth: 0 }}>
-            <h3>Convert &amp; Compress</h3>
+            <span style={FIELD_ROW}><h3>Convert &amp; Compress</h3><InfoTip info="convert.card" /></span>
             <p
               style={{
                 fontFamily: enabled ? 'var(--nrm-font-mono)' : undefined,
@@ -518,6 +524,7 @@ export function ConvertStageCard({
             <p style={HINT_STYLE}>{postProcessContext}</p>
           )}
 
+          <div style={INFO_RIGHT}><InfoTip info="convert.presets" /></div>
           <div role="group" aria-label="Compression presets" style={PRESET_GRID}>
             {CONVERT_PRESETS.map((preset) => {
               const active = settings.preset === preset.id
@@ -558,6 +565,7 @@ export function ConvertStageCard({
             })}
           </div>
 
+          <div style={INFO_RIGHT}><InfoTip info="convert.rateMode" /></div>
           <div role="group" aria-label="Rate control mode" style={SEGMENT_GROUP}>
             {RATE_MODE_OPTIONS.map((option) => {
               const active = settings.rate_mode === option.value
@@ -606,9 +614,9 @@ export function ConvertStageCard({
           {settings.rate_mode === 'target_vmaf' && (
             <div style={{ display: 'grid', gap: 'var(--nrm-space-1)' }}>
               <div style={CONTROL_ROW}>
-                <label className="pro-field-label" htmlFor={ids.vmafRange}>
+                <span style={FIELD_ROW}><label className="pro-field-label" htmlFor={ids.vmafRange} style={FIELD_LABEL}>
                   Target VMAF
-                </label>
+                </label><InfoTip info="convert.vmaf" /></span>
                 <span style={MONO_VALUE}>{settings.target_vmaf.toFixed(1)}</span>
               </div>
               <input
@@ -693,9 +701,9 @@ export function ConvertStageCard({
               {!usingTargetMb ? (
                 <div style={{ display: 'grid', gap: 'var(--nrm-space-1)' }}>
                   <div style={CONTROL_ROW}>
-                    <label className="pro-field-label" htmlFor={ids.sizePercent}>
+                    <span style={FIELD_ROW}><label className="pro-field-label" htmlFor={ids.sizePercent} style={FIELD_LABEL}>
                       Size target (%)
-                    </label>
+                    </label><InfoTip info="convert.targetSize" /></span>
                     <span style={MONO_VALUE}>
                       {`${Math.round(targetPercentValue)}%`}
                       {ratioFromPercent ? ` · ${ratioFromPercent.toFixed(1)}× smaller` : ''}
@@ -724,9 +732,9 @@ export function ConvertStageCard({
                 </div>
               ) : (
                 <div style={CONTROL_ROW}>
-                  <label className="pro-field-label" htmlFor={ids.sizeMb}>
+                  <span style={FIELD_ROW}><label className="pro-field-label" htmlFor={ids.sizeMb} style={FIELD_LABEL}>
                     Target MB
-                  </label>
+                  </label><InfoTip info="convert.targetSize" /></span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--nrm-space-2)' }}>
                     <input
                       id={ids.sizeMb}
@@ -758,9 +766,9 @@ export function ConvertStageCard({
               )}
 
               <div style={CONTROL_ROW}>
-                <label className="pro-field-label" htmlFor={ids.vmafFloor}>
+                <span style={FIELD_ROW}><label className="pro-field-label" htmlFor={ids.vmafFloor} style={FIELD_LABEL}>
                   Min VMAF floor
-                </label>
+                </label><InfoTip info="convert.vmafFloor" /></span>
                 <input
                   id={ids.vmafFloor}
                   type="number"
@@ -779,9 +787,9 @@ export function ConvertStageCard({
           {settings.rate_mode === 'crf' && (
             <div style={{ display: 'grid', gap: 'var(--nrm-space-1)' }}>
               <div style={CONTROL_ROW}>
-                <label className="pro-field-label" htmlFor={ids.crfRange}>
+                <span style={FIELD_ROW}><label className="pro-field-label" htmlFor={ids.crfRange} style={FIELD_LABEL}>
                   CRF / CQ
-                </label>
+                </label><InfoTip info="convert.crf" /></span>
                 <span style={MONO_VALUE}>{settings.crf ?? 28}</span>
               </div>
               <input
@@ -891,11 +899,12 @@ export function ConvertStageCard({
               }}
             >
               Advanced tuning
+              <InfoTip info="convert.advanced" />
             </summary>
 
             <div style={{ display: 'grid', gap: 'var(--nrm-space-2)', marginTop: 'var(--nrm-space-2)' }}>
               <div style={TWO_COL_ROW}>
-                <label className="pro-field" htmlFor={ids.codec}>
+                <span style={FIELD_ROW}><label className="pro-field" htmlFor={ids.codec} style={FIELD_LABEL}>
                   <span className="pro-field-label">Codec</span>
                   <select
                     id={ids.codec}
@@ -910,9 +919,9 @@ export function ConvertStageCard({
                     <option value="hevc">HEVC (hvc1)</option>
                     <option value="h264">H.264 Legacy</option>
                   </select>
-                </label>
+                </label><InfoTip info="convert.codec" /></span>
 
-                <label className="pro-field" htmlFor={ids.bitDepth}>
+                <span style={FIELD_ROW}><label className="pro-field" htmlFor={ids.bitDepth} style={FIELD_LABEL}>
                   <span className="pro-field-label">Bit depth</span>
                   <select
                     id={ids.bitDepth}
@@ -924,7 +933,7 @@ export function ConvertStageCard({
                     <option value="10">10-bit</option>
                     <option value="8">8-bit</option>
                   </select>
-                </label>
+                </label><InfoTip info="convert.bitDepth" /></span>
               </div>
               {isH264 && (
                 <p id={ids.bitDepthHint} style={HINT_STYLE}>
@@ -933,7 +942,7 @@ export function ConvertStageCard({
               )}
 
               <div style={TWO_COL_ROW}>
-                <label className="pro-field" htmlFor={ids.encoder}>
+                <span style={FIELD_ROW}><label className="pro-field" htmlFor={ids.encoder} style={FIELD_LABEL}>
                   <span className="pro-field-label">Encoder</span>
                   <select
                     id={ids.encoder}
@@ -946,9 +955,9 @@ export function ConvertStageCard({
                     <option value="nvenc">{nvencAvailable ? 'RTX NVENC' : 'RTX NVENC (unavailable)'}</option>
                     <option value="cpu">CPU</option>
                   </select>
-                </label>
+                </label><InfoTip info="convert.encoder" /></span>
 
-                <label className="pro-field" htmlFor={ids.audio}>
+                <span style={FIELD_ROW}><label className="pro-field" htmlFor={ids.audio} style={FIELD_LABEL}>
                   <span className="pro-field-label">Audio</span>
                   <select
                     id={ids.audio}
@@ -960,7 +969,7 @@ export function ConvertStageCard({
                     <option value="opus_128k">Opus 128k</option>
                     <option value="copy">Copy original</option>
                   </select>
-                </label>
+                </label><InfoTip info="convert.audio" /></span>
               </div>
               {!nvencAvailable && (
                 <p id={ids.encoderHint} style={HINT_STYLE}>
@@ -968,7 +977,7 @@ export function ConvertStageCard({
                 </p>
               )}
 
-              <label className="pro-field" htmlFor={ids.denoise}>
+              <span style={FIELD_ROW}><label className="pro-field" htmlFor={ids.denoise} style={FIELD_LABEL}>
                 <span className="pro-field-label">Denoise</span>
                 <select
                   id={ids.denoise}
@@ -980,13 +989,13 @@ export function ConvertStageCard({
                   <option value="light_hqdn3d">Light 3D</option>
                   <option value="vulkan_nlmeans">NLMeans</option>
                 </select>
-              </label>
+              </label><InfoTip info="convert.denoise" /></span>
 
               <div style={{ display: 'grid', gap: 'var(--nrm-space-1)' }}>
                 <div style={CONTROL_ROW}>
-                  <label className="pro-field-label" htmlFor={ids.filmGrain}>
+                  <span style={FIELD_ROW}><label className="pro-field-label" htmlFor={ids.filmGrain} style={FIELD_LABEL}>
                     Film grain synthesis
-                  </label>
+                  </label><InfoTip info="convert.filmGrain" /></span>
                   <span style={MONO_VALUE}>{isAv1 ? settings.film_grain : 0}</span>
                 </div>
                 <input
@@ -1010,9 +1019,9 @@ export function ConvertStageCard({
 
               <div style={{ display: 'grid', gap: 'var(--nrm-space-1)' }}>
                 <div style={CONTROL_ROW}>
-                  <label className="pro-field-label" htmlFor={ids.sharpen}>
+                  <span style={FIELD_ROW}><label className="pro-field-label" htmlFor={ids.sharpen} style={FIELD_LABEL}>
                     Contrast sharpen
-                  </label>
+                  </label><InfoTip info="convert.sharpen" /></span>
                   <span style={MONO_VALUE}>{settings.sharpen.toFixed(2)}</span>
                 </div>
                 <input
@@ -1028,7 +1037,7 @@ export function ConvertStageCard({
                 />
               </div>
 
-              <label htmlFor={ids.deband} style={CHECKBOX_ROW}>
+              <span style={FIELD_ROW}><label htmlFor={ids.deband} style={{ ...CHECKBOX_ROW, ...FIELD_LABEL }}>
                 <input
                   id={ids.deband}
                   type="checkbox"
@@ -1038,9 +1047,9 @@ export function ConvertStageCard({
                   onChange={(event) => patch({ deband: event.currentTarget.checked })}
                 />
                 <span>10-bit Deband</span>
-              </label>
+              </label><InfoTip info="convert.deband" /></span>
 
-              <label htmlFor={ids.faststart} style={CHECKBOX_ROW}>
+              <span style={FIELD_ROW}><label htmlFor={ids.faststart} style={{ ...CHECKBOX_ROW, ...FIELD_LABEL }}>
                 <input
                   id={ids.faststart}
                   type="checkbox"
@@ -1050,7 +1059,7 @@ export function ConvertStageCard({
                   onChange={(event) => patch({ faststart: event.currentTarget.checked })}
                 />
                 <span>Streaming faststart (moov front)</span>
-              </label>
+              </label><InfoTip info="convert.faststart" /></span>
             </div>
           </details>
         </div>

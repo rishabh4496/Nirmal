@@ -12,7 +12,7 @@ import { createTransientStore } from '../stores/stageStore.ts'
 import type { WorkflowMode } from '../contracts/opticalStudioContract.ts'
 import { BROWSER_PREVIEW_HINT, stageNoticeStore } from './diagnostics.ts'
 import { DEMO_MEDIA_ID, getSyntheticPinnable } from './demoShowcase.ts'
-import { onInstantFrameRequest, spanAt } from './transport.ts'
+import { onInstantFrameRequest, requestInstantFrame, spanAt } from './transport.ts'
 
 /** `data:` and `blob:` sources exist only in this browser session; the core cannot open them. */
 const isSyntheticMediaPath = (path: string | null | undefined): boolean =>
@@ -25,6 +25,9 @@ const SCRUB_INTERVAL_MS = 80
 const SCRUB_PATIENCE_MS = 260
 const DEFAULT_STRENGTH = 1.05
 
+/** What the viewer shows: the untouched source, Tier 1, Tier 2, or the best rendered tier (`auto`). */
+export type PreviewView = 'auto' | 'source' | 'tier1' | 'tier2'
+
 export interface PreviewMeta {
   mediaId: string | null
   frameIndex: number
@@ -35,14 +38,29 @@ export interface PreviewMeta {
   httpFallback: boolean
   tier1Url: string | null
   tier2Url: string | null
+  /** The user's choice. It survives clip and frame changes, and never changes what is cached. */
+  selectedView: PreviewView
+  /** Core-reported engine for the last delivered frame, from the optional header hint. */
+  engineUsed: string | null
+  detectedRegions: number | null
+  fallbackUsed: boolean
+  previewNote: string | null
+  /** Tier 2 failed while Tier 1 for the same frame stayed on screen. */
+  tier2Failed: boolean
 }
 
 const EMPTY_META: PreviewMeta = {
   mediaId: null, frameIndex: 0, gpuRung: null, temporalWindow: 0, excluded: false, httpFallback: false,
-  tier1Url: null, tier2Url: null,
+  tier1Url: null, tier2Url: null, selectedView: 'auto', engineUsed: null, detectedRegions: null,
+  fallbackUsed: false, previewNote: null, tier2Failed: false,
 }
 
 export const previewMetaStore = createTransientStore<PreviewMeta>(EMPTY_META)
+
+/** Clears the frame's results and keeps the user's view choice. */
+const resetFrameMeta = (): void => {
+  previewMetaStore.setState({ ...EMPTY_META, selectedView: previewMetaStore.getState().selectedView })
+}
 
 export interface PinnableResult {
   delivered: InstantFrameDelivered
@@ -50,6 +68,9 @@ export interface PinnableResult {
   frameIndex: number
   modelId: string
   strength: number
+  /** Both tiers for this frame, so the selected view decides which one a snapshot pins. */
+  tier1?: InstantFrameDelivered | null
+  tier2?: InstantFrameDelivered | null
 }
 
 const clampStrength = (value: number): number => Math.min(1.5, Math.max(0.2, value))
@@ -62,6 +83,56 @@ const clampStrength = (value: number): number => Math.min(1.5, Math.max(0.2, val
 export function isIgnoredRequestError(requestSeq: number | null | undefined, sentSeq: number | null): boolean {
   if (requestSeq === null || requestSeq === undefined) return false
   return sentSeq === null || requestSeq !== sentSeq
+}
+
+type ViewMeta = Pick<PreviewMeta, 'selectedView' | 'tier1Url' | 'tier2Url'>
+
+/**
+ * The live restored frame the view shows. `auto` and `tier2` show Tier 2 once it is rendered, and Tier 1
+ * until then. `tier1` shows Tier 1 only. `source` shows no restored frame.
+ */
+export function liveSelection(meta: ViewMeta): { url: string | null; tier: 1 | 2 | null } {
+  if (meta.selectedView === 'source') return { url: null, tier: null }
+  if (meta.selectedView === 'tier1') return { url: meta.tier1Url, tier: meta.tier1Url ? 1 : null }
+  if (meta.tier2Url) return { url: meta.tier2Url, tier: 2 }
+  return { url: meta.tier1Url, tier: meta.tier1Url ? 1 : null }
+}
+
+/**
+ * The layers the stage stacks under the source. Tier 1 stays underneath while Tier 2 fades in over it,
+ * so a Tier 2 view never goes blank before Tier 2 arrives.
+ */
+export function visibleLayers(meta: ViewMeta): { tier1Url: string | null; tier2Url: string | null } {
+  if (meta.selectedView === 'source') return { tier1Url: null, tier2Url: null }
+  return { tier1Url: meta.tier1Url, tier2Url: meta.selectedView === 'tier1' ? null : meta.tier2Url }
+}
+
+/** The delivered result a snapshot pins. It matches what the view shows, and `source` pins nothing. */
+export function pinnableForView(result: PinnableResult, view: PreviewView): InstantFrameDelivered | null {
+  if (view === 'source') return null
+  if (view === 'tier1') return result.tier1 ?? null
+  if (view === 'tier2') return result.tier2 ?? null
+  return result.tier2 ?? result.tier1 ?? null
+}
+
+/** True when the current frame of the active clip already has this tier's result. */
+export function hasTierForCurrentFrame(tier: InstantFrameTier): boolean {
+  const media = stageStore.getState().activeMedia
+  if (!media) return false
+  const meta = previewMetaStore.getState()
+  const frame = media.mediaKind === 'image' ? 0 : timelineStore.getState().currentFrame
+  if (meta.mediaId !== media.id || meta.frameIndex !== frame) return false
+  return (tier === 1 ? meta.tier1Url : meta.tier2Url) !== null
+}
+
+/**
+ * Sets the view the stage shows. A tier the current frame lacks is rendered now, and the other cached
+ * tier stays on screen meanwhile. Source never triggers a render.
+ */
+export function selectPreviewView(view: PreviewView): void {
+  previewMetaStore.setState({ selectedView: view })
+  if (view === 'tier1' && !hasTierForCurrentFrame(1)) requestInstantFrame([1])
+  if (view === 'tier2' && !hasTierForCurrentFrame(2)) requestInstantFrame([2])
 }
 
 /**
@@ -170,6 +241,8 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
     let ownsInference = false
     let sentAt = 0
     let deliveredSeq = 0
+    /** True only while requestFrame runs, so its synchronous errors are this request's own. */
+    let sending = false
     let sent: {
       seq: number
       frame: number
@@ -190,7 +263,7 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
 
     const dropPreview = () => {
       latest.current = null
-      previewMetaStore.setState(EMPTY_META)
+      resetFrameMeta()
       stageStore.setState({ livePreviewUrl: null, livePreviewTier: null, livePreviewElapsedMs: null })
     }
 
@@ -199,15 +272,19 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
       if (!sent || !media || delivered.requestSeq !== sent.seq || media.id !== sent.mediaId) return
       const { request, mode } = sent
       deliveredSeq = sent.seq
+      const meta = previewMetaStore.getState()
+      const sameFrame = meta.mediaId === media.id && meta.frameIndex === sent.frame
+      // Tier 1 stays with its frame while Tier 2 renders, so the snapshot and the view can still use it.
+      const tier1 = delivered.tier === 1 ? delivered : (sameFrame ? latest.current?.tier1 ?? null : null)
       latest.current = {
         delivered,
+        tier1,
+        tier2: delivered.tier === 2 ? delivered : null,
         mediaPath: media.path,
         frameIndex: sent.frame,
         modelId: previewModelId(mode, request),
         strength: request.restoration_strength ?? 1,
       }
-      const meta = previewMetaStore.getState()
-      const sameFrame = meta.mediaId === media.id && meta.frameIndex === sent.frame
       previewMetaStore.setState({
         mediaId: media.id,
         frameIndex: sent.frame,
@@ -215,6 +292,11 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
         temporalWindow: delivered.temporalWindowUsed,
         excluded: false,
         httpFallback: delivered.transport === 'http_fallback',
+        engineUsed: delivered.engineUsed ?? null,
+        detectedRegions: delivered.detectedRegions ?? null,
+        fallbackUsed: delivered.fallbackUsed ?? false,
+        previewNote: delivered.previewNote ?? null,
+        tier2Failed: false,
         ...(delivered.tier === 1
           ? { tier1Url: delivered.objectUrl, tier2Url: null }
           : { tier1Url: sameFrame ? meta.tier1Url : null, tier2Url: delivered.objectUrl }),
@@ -240,11 +322,22 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
           if (sent && info.requestSeq === sent.seq) settle()
         },
         onError: (error) => {
+          // A synchronous failure inside requestFrame reports its seq before send() stores it, so adopt that seq.
+          if (sending && sent && error.requestSeq != null) sent.seq = error.requestSeq
           // After a clip switch nothing is in flight, so a late error from the previous clip must not surface.
           if (isIgnoredRequestError(error.requestSeq, sent?.seq ?? null)) return
           stageNoticeStore.setState({ previewError: { code: String(error.code), message: error.message } })
-          // Nothing arrived for these settings, so an older image must not stay up as their result.
-          if (sent && deliveredSeq !== sent.seq) dropPreview()
+          const meta = previewMetaStore.getState()
+          const media = stageStore.getState().activeMedia
+          const tier1OnScreen = Boolean(sent && media && meta.mediaId === media.id && meta.frameIndex === sent.frame && meta.tier1Url)
+          if (sent?.request.tiers?.includes(2) && tier1OnScreen) {
+            // A Tier 2 failure keeps the Tier 1 frame on screen and says so, rather than clearing the stage.
+            previewMetaStore.setState({ tier2Failed: true })
+          } else {
+            previewMetaStore.setState({ tier2Failed: false })
+            // Nothing arrived for these settings, so an older image must not stay up as their result.
+            if (sent && deliveredSeq !== sent.seq) dropPreview()
+          }
           stageStore.setState({ instantPhase: 'error' })
           settle()
         },
@@ -305,8 +398,16 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
       sent = null
       setInferring(true)
       sentAt = performance.now()
-      sent = { seq: client.getLatestRequestSeq() + 1, frame, mediaId: media.id, request, mode: modeRef.current }
-      client.requestFrame(request)
+      previewMetaStore.setState({ tier2Failed: false })
+      // The client owns the sequence counter, so the seq is known only once requestFrame returns.
+      const draft = { seq: 0, frame, mediaId: media.id, request, mode: modeRef.current }
+      sent = draft
+      sending = true
+      try {
+        draft.seq = client.requestFrame(request)
+      } finally {
+        sending = false
+      }
     }
 
     const scrubTick = () => {
@@ -318,7 +419,14 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
       }
     }
 
-    const schedule = () => {
+    const schedule = (tiers?: InstantFrameTier[]) => {
+      // A Tier button renders its tier now, without waiting for the playhead to settle.
+      if (tiers && tiers.length > 0) {
+        window.clearTimeout(timer)
+        timer = 0
+        send(tiers)
+        return
+      }
       if (timelineStore.getState().isScrubbing) {
         if (!timer) timer = window.setTimeout(scrubTick, SCRUB_INTERVAL_MS)
         return
@@ -391,7 +499,7 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
           || state.performanceMode !== prev.performanceMode || state.chainUpscale !== prev.chainUpscale
         ) schedule()
       }),
-      onInstantFrameRequest(schedule),
+      onInstantFrameRequest((tiers) => schedule(tiers)),
     ]
     schedule()
 
@@ -402,7 +510,7 @@ export function useInstantFrameBridge(connection: CoreConnection, workflowMode: 
       settle()
       latest.current = null
       // Disposal revokes the object URLs, so drop every reference to them first.
-      previewMetaStore.setState(EMPTY_META)
+      resetFrameMeta()
       stageStore.setState({ livePreviewUrl: null, livePreviewTier: null, livePreviewElapsedMs: null })
       client?.dispose()
     }

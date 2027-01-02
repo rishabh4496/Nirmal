@@ -42,9 +42,10 @@ export function ConvertSubtitlesSection({ checks, availableEncoders }: {
         sourceSizeBytes={sizeBytes}
         availableEncoders={availableEncoders}
       />
-      <Section id="subtitles" title="Subtitles" summary={subtitlesEnabled ? 'Faster-Whisper' : 'Off'}>
+      <Section id="subtitles" title="Subtitles" summary={subtitlesEnabled ? 'Faster-Whisper' : 'Off'} info="subtitles.section">
         <Toggle
           label="Generate subtitles with Faster-Whisper"
+          info="subtitles.toggle"
           checked={subtitlesEnabled}
           onChange={(enabled) => queueActions.setChain({ subtitlesEnabled: enabled })}
         />

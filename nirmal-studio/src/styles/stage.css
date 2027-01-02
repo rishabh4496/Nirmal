@@ -276,3 +276,45 @@
     transform: none;
   }
 }
+
+/* Instant Frame tiers are real buttons: keep the step pill look, add a pressed state and focus ring. */
+.op-optical-stage .op-step-btn {
+  min-height: 0;
+  margin: 0;
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--op-ink-muted);
+  background: transparent;
+  cursor: pointer;
+}
+
+.op-optical-stage .op-step-btn[aria-pressed='true'] {
+  border-color: var(--op-accent);
+  background: var(--op-accent-soft);
+  color: var(--op-accent-ink);
+  opacity: 1;
+}
+
+.op-optical-stage .op-step-btn:focus-visible {
+  outline: 2px solid var(--op-accent);
+  outline-offset: 2px;
+}
+
+/* Engine chip and amber status hints follow the theme's warning colour, so they read on light glass too. */
+.op-optical-stage .op-hud-chip {
+  padding: 1px 9px;
+  border: 1px solid var(--op-accent);
+  border-radius: 999px;
+  background: var(--op-accent-soft);
+  color: var(--op-accent-ink);
+  font-size: 0.72rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.op-optical-stage .op-hud-amber {
+  color: var(--op-warning);
+  font-weight: 600;
+}

@@ -15,5 +15,6 @@
 @import "./styles/strip.css";
 @import "./styles/deck.css";
 @import "./styles/drawers.css";
+@import "./styles/infotip.css";
 /* Still imported by the legacy upscale sub-panels; reads the --nrm-* bridge in tokens.css. */
 @import "./components/upscale/upscale.css";
