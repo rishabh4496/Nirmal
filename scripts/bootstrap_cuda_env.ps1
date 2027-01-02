@@ -22,6 +22,7 @@ param(
     [switch]$CpuOnly,
     [switch]$DownloadModels,
     [switch]$AdoptKukkiriRoot,
+    [switch]$RecreateVenv,
     [string]$KukkiriModelsRoot = 'F:\kukkiri\models'
 )
 
@@ -163,8 +164,17 @@ try {
     $env:UV_PYTHON_INSTALL_DIR = $uvPythonDir
     $env:PYTHONNOUSERSITE = '1'
 
-    Write-Host "Creating Nirmal's isolated environment at $venvDir..."
-    Invoke-Checked -FilePath $uvPath -Arguments @('venv', '--python', '3.12', '--clear', $venvDir) -FailureMessage 'uv could not create Nirmal .venv'
+    if (-not (Test-Path -LiteralPath $venvDir -PathType Container) -or $RecreateVenv) {
+        $venvArgs = @('venv', '--python', '3.12')
+        if ($RecreateVenv) {
+            $venvArgs += '--clear'
+        }
+        $venvArgs += $venvDir
+        Write-Host "Creating Nirmal's isolated environment at $venvDir..."
+        Invoke-Checked -FilePath $uvPath -Arguments $venvArgs -FailureMessage 'uv could not create Nirmal .venv'
+    } else {
+        Write-Host "Reusing existing Nirmal environment at $venvDir (pass -RecreateVenv to clear and rebuild)."
+    }
 
     $extras = @('detect', 'video', 'upscale', 'subtitle')
     if (-not $CpuOnly) {

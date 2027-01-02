@@ -764,9 +764,11 @@
 
 .nirmal-v2-track-fill {
   position: absolute;
-  inset: 0 auto 0 0;
+  inset: 0;
+  width: 100%;
   display: block;
   border-radius: 0;
+  transform-origin: left center;
   background: var(--nrm-accent);
 }
 
@@ -787,16 +789,54 @@
   background: var(--nrm-success);
 }
 
-.nirmal-v2-track-shimmer,
-.nirmal-v2-track-indeterminate {
+.nirmal-v2-track-shimmer {
   display: none;
+}
+
+.nirmal-v2-track-indeterminate {
+  position: absolute;
+  inset: 0 auto 0 0;
+  display: block;
+  width: 40%;
+  border-radius: 0;
+  background: var(--nrm-accent);
+  will-change: transform;
+  animation: nirmal-v2-indeterminate 1.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@keyframes nirmal-v2-indeterminate {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(250%, 0, 0);
+  }
 }
 
 .nirmal-v2-track-indeterminate-static {
   position: absolute;
   inset: 0;
   display: block;
+  width: 100%;
+  transform: none;
+  animation: none;
   background: var(--nrm-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nirmal-v2-track-indeterminate {
+    width: 100%;
+    transform: none;
+    animation: none;
+  }
+}
+
+html[data-nirmal-motion='off'] .nirmal-v2-track-indeterminate,
+html[data-nirmal-lite='on'] .nirmal-v2-track-indeterminate,
+html[data-nirmal-gpu-saver='active'] .nirmal-v2-track-indeterminate {
+  width: 100%;
+  transform: none;
+  animation: none;
 }
 
 .nirmal-v2-stage-rail {

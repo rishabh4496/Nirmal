@@ -22,6 +22,19 @@ const labels: Record<string, string> = {
 
 let transitionStarted = false
 let unlistenMilestones: (() => void) | undefined
+let milestoneTimer: number | undefined
+let fallbackTimer: number | undefined
+
+function clearTimers() {
+  if (milestoneTimer !== undefined) {
+    window.clearTimeout(milestoneTimer)
+    milestoneTimer = undefined
+  }
+  if (fallbackTimer !== undefined) {
+    window.clearTimeout(fallbackTimer)
+    fallbackTimer = undefined
+  }
+}
 
 function showMilestone(value: StartupMilestone) {
   if (milestoneElement) milestoneElement.textContent = value.message || labels[value.phase] || 'Starting Nirmal Studio'
@@ -31,17 +44,24 @@ function showMilestone(value: StartupMilestone) {
       ? value.processingWorkersReady === false ? 'SERVICE READY · WORKERS PENDING' : gpu
       : gpu
   }
-  if (value.phase === 'ready' || value.phase === 'degraded_ready') {
-    window.setTimeout(() => void completeTransition(), 260)
+  if ((value.phase === 'ready' || value.phase === 'degraded_ready') && !transitionStarted && milestoneTimer === undefined) {
+    milestoneTimer = window.setTimeout(() => {
+      milestoneTimer = undefined
+      void completeTransition()
+    }, 260)
   }
 }
 
 async function completeTransition() {
   if (transitionStarted) return
   transitionStarted = true
-  if (unlistenMilestones) unlistenMilestones()
+  clearTimers()
   try {
     await invoke('complete_splash_transition')
+    if (unlistenMilestones) {
+      unlistenMilestones()
+      unlistenMilestones = undefined
+    }
   } catch {
     // The timeout still leaves the splash responsive if the native bridge is unavailable.
     transitionStarted = false
@@ -50,9 +70,14 @@ async function completeTransition() {
 
 async function connectStartupEvents() {
   try {
-    unlistenMilestones = await listen<StartupMilestone>('core-startup-milestone', (event) => {
+    const dispose = await listen<StartupMilestone>('core-startup-milestone', (event) => {
       showMilestone(event.payload)
     })
+    if (transitionStarted) {
+      dispose()
+      return
+    }
+    unlistenMilestones = dispose
     const current = await invoke<StartupMilestone>('get_startup_milestone')
     showMilestone(current)
   } catch {
@@ -60,5 +85,8 @@ async function connectStartupEvents() {
   }
 }
 
-window.setTimeout(() => void completeTransition(), 25_000)
+fallbackTimer = window.setTimeout(() => {
+  fallbackTimer = undefined
+  void completeTransition()
+}, 25_000)
 void connectStartupEvents()

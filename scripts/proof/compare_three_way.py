@@ -120,6 +120,15 @@ def _ffmpeg_vmaf(distorted: Path, reference: Path, frames: int) -> float | None:
     return float(match.group(1)) if match else None
 
 
+def _probe_fps(path: Path) -> float:
+    with av.open(str(path), mode="r") as container:
+        stream = container.streams.video[0]
+        rate = stream.average_rate or stream.guessed_rate
+        if rate is not None and float(rate) > 0:
+            return float(rate)
+    return 24.0
+
+
 def _load_video_frames(path: Path, max_frames: int | None = None) -> list[np.ndarray]:
     frames: list[np.ndarray] = []
     with av.open(str(path), mode="r") as container:
@@ -141,6 +150,7 @@ def evaluate_three_way(
     compute_vmaf: bool = True,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    fps = _probe_fps(original_path)
     orig_frames = _load_video_frames(original_path)
     mos_frames = _load_video_frames(mosaic_path)
     res_frames = _load_video_frames(restored_path)
@@ -230,7 +240,7 @@ def evaluate_three_way(
     key_indices = sorted({int(round(p)) for p in np.linspace(0, n_common - 1, 8)})
     sheet_path = out_dir / "three_way_sheet.png"
     sheet_sha = _render_three_way_sheet(
-        orig_frames, mos_frames, res_frames, key_indices, sheet_path
+        orig_frames, mos_frames, res_frames, key_indices, sheet_path, fps=fps
     )
 
     def _mean(values: Sequence[float]) -> float | None:
@@ -274,6 +284,7 @@ def evaluate_three_way(
         "frames_mosaic": len(mos_frames),
         "frames_restored": len(res_frames),
         "frames_aligned_compared": n_common,
+        "fps": round(fps, 4),
         "full_frame": {
             "mosaic_vs_orig_psnr_db": _mean(full_mos_psnr),
             "restored_vs_orig_psnr_db": _mean(full_res_psnr),
@@ -311,6 +322,7 @@ def _render_three_way_sheet(
     res_frames: Sequence[np.ndarray],
     key_indices: Sequence[int],
     output_png: Path,
+    fps: float = 24.0,
 ) -> str:
     cols = ("Original (Ground Truth)", "Mosaic / Blur Input", "Nirmal Restored", "4x |Restored - Original|")
     cw, ch = CELL_SIZE
@@ -334,7 +346,7 @@ def _render_three_way_sheet(
         panels = [orig, mos, res, diff]
         label = (
             f"Frame {idx:03d}\n"
-            f"t = {idx / 24.0:.2f}s\n\n"
+            f"t = {idx / fps:.2f}s\n\n"
             f"Mosaic PSNR:\n  {p_mos:.2f} dB\n"
             f"Restored PSNR:\n  {p_res:.2f} dB\n"
             f"Gain: {p_res - p_mos:+.2f} dB"

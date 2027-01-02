@@ -238,7 +238,7 @@ def _iou(a: Sequence[float], b: Sequence[float]) -> float:
 
 
 # ---------------------------------------------------------------------------
-# YuNet (CPU onnxruntime): BGR 0..255 640x640 input and anchor-free decode
+# YuNet (CUDA onnxruntime): BGR 0..255 640x640 input and anchor-free decode
 # ---------------------------------------------------------------------------
 
 def decode_yunet_outputs(outs: Mapping[str, Any], score_min: float = YUNET_SCORE_MIN,
@@ -348,7 +348,7 @@ class YuNetDetector:
 
 
 # ---------------------------------------------------------------------------
-# Identity embedder (CPU onnxruntime) and model resolution
+# Identity embedder (CUDA onnxruntime) and model resolution
 # ---------------------------------------------------------------------------
 
 class FaceEmbedder:
@@ -723,13 +723,20 @@ def _face_rows(t: int, pts: float | None, shot: int, orig: np.ndarray, mos: np.n
     emb_o = embed(np.stack(o_crops))
     emb_r = embed(np.stack(r_crops)) if r_crops else np.zeros((0, 512))
     ri = 0
+    primary_index = max(
+        range(len(matched)),
+        key=lambda idx: (
+            max(0.0, matched[idx][0].box[2] - matched[idx][0].box[0])
+            * max(0.0, matched[idx][0].box[3] - matched[idx][0].box[1])
+        ),
+    )
     primary_row: int | None = None
     for fi, (fo, fr, iou) in enumerate(matched):
         o_crop = o_crops[fi]
         m_crop = align_crop(mos, fo.landmarks)
         lap_o, hf_o = crop_sharpness(o_crop)
         row: dict[str, Any] = {
-            "t": t, "pts_s": pts, "face_index": fi, "primary": fi == 0, "shot_index": shot,
+            "t": t, "pts_s": pts, "face_index": fi, "primary": fi == primary_index, "shot_index": shot,
             "shot1": shot == 0, "bucket": scale_bucket(fo.box), "geom_px": round(geom_mean(fo.box), 2),
             "angled": is_angled(fo.landmarks), "det_score_original": round(fo.score, 4),
             "box": [round(v, 2) for v in fo.box], "restored_found": fr is not None,
@@ -762,7 +769,7 @@ def _face_rows(t: int, pts: float | None, shot: int, orig: np.ndarray, mos: np.n
         row["leak_any"] = any_leak
         rows.append(row)
         crop_store.append((o_crop, m_crop, r_crop))
-        if fi == 0:
+        if fi == primary_index:
             primary_row = len(rows) - 1
     return primary_row, unmatched
 

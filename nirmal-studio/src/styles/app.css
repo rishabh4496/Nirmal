@@ -779,6 +779,256 @@
       padding: 0 10px;
     }
   }
+
+  /* ---- Update notification banner (Optical Prism frosted glass) ------------------------ */
+  .nrm-update-banner {
+    display: grid;
+    gap: 10px;
+    padding: 10px 14px;
+    border: 1px solid var(--op-border-strong);
+    border-radius: 14px;
+    background: var(--op-glass-2);
+    -webkit-backdrop-filter: blur(20px) saturate(1.3);
+    backdrop-filter: blur(20px) saturate(1.3);
+    box-shadow:
+      inset 0 1px 0 var(--op-rim-specular),
+      var(--op-shadow-pop);
+    color: var(--op-ink);
+    font-size: 0.8125rem;
+  }
+
+  .nrm-update-banner[data-update-state='error'] {
+    border-color: var(--op-danger);
+  }
+
+  .nrm-update-banner[data-update-state='applied'] {
+    border-color: var(--op-success);
+  }
+
+  .nrm-update-banner-main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+  }
+
+  .nrm-update-banner-lead {
+    display: flex;
+    min-width: 0;
+    flex: 1 1 280px;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .nrm-update-beacon {
+    width: 8px;
+    height: 8px;
+    flex: 0 0 8px;
+    margin-top: 6px;
+    border-radius: 50%;
+    background: var(--op-accent);
+    box-shadow: 0 0 10px var(--op-accent-glow);
+  }
+
+  .nrm-update-banner[data-update-state='error'] .nrm-update-beacon {
+    background: var(--op-danger);
+    box-shadow: none;
+  }
+
+  .nrm-update-banner[data-update-state='applied'] .nrm-update-beacon {
+    background: var(--op-success);
+    box-shadow: none;
+  }
+
+  .nrm-update-copy {
+    display: grid;
+    min-width: 0;
+    gap: 2px;
+  }
+
+  .nrm-update-headline-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+  }
+
+  .nrm-update-headline {
+    color: var(--op-ink);
+    font-size: 0.8125rem;
+    font-weight: 650;
+  }
+
+  .nrm-update-meta-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-pill);
+    background: var(--op-well);
+    color: var(--op-ink-muted);
+    font-family: var(--op-font-mono);
+    font-size: 0.6875rem;
+    font-variant-numeric: var(--op-numeric);
+  }
+
+  .nrm-update-notes-toggle {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--op-accent-ink);
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .nrm-update-subcopy {
+    margin: 0;
+    color: var(--op-ink-muted);
+    font-size: 0.75rem;
+    line-height: 1.4;
+  }
+
+  .nrm-update-actions {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .nrm-update-btn-primary,
+  .nrm-update-btn-secondary {
+    display: inline-flex;
+    min-height: 30px;
+    align-items: center;
+    justify-content: center;
+    padding: 0 12px;
+    border: 1px solid var(--op-border-strong);
+    border-radius: 9px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: transform var(--op-dur-fast) var(--op-ease-spring);
+  }
+
+  .nrm-update-btn-primary {
+    border-color: var(--op-accent);
+    background: var(--op-accent);
+    color: var(--op-on-accent);
+  }
+
+  .nrm-update-btn-secondary {
+    background: var(--op-well);
+    color: var(--op-ink);
+  }
+
+  .nrm-update-btn-primary:hover:not(:disabled),
+  .nrm-update-btn-secondary:hover:not(:disabled) {
+    transform: translate3d(0, -1px, 0);
+  }
+
+  .nrm-update-progress {
+    display: grid;
+    gap: 6px;
+  }
+
+  .nrm-update-progress-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 12px;
+    color: var(--op-ink-muted);
+    font-size: 0.75rem;
+  }
+
+  .nrm-update-progress-stats {
+    font-family: var(--op-font-mono);
+    font-variant-numeric: var(--op-numeric);
+  }
+
+  .nrm-update-progress-track {
+    position: relative;
+    height: 6px;
+    overflow: hidden;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: var(--op-radius-pill);
+    background: var(--op-well);
+  }
+
+  .nrm-update-progress-fill {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    transform-origin: left center;
+    background: var(--op-accent);
+    transition: transform var(--op-dur-med) var(--op-ease-spring);
+    will-change: transform;
+  }
+
+  .nrm-update-progress-fill-indeterminate {
+    inset: 0 auto 0 0;
+    width: 38%;
+    animation: nrm-update-indeterminate 1.4s var(--op-ease-spring) infinite;
+  }
+
+  .nrm-update-error,
+  .nrm-update-applied {
+    padding: 7px 10px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: 9px;
+    background: var(--op-well);
+    font-size: 0.75rem;
+    line-height: 1.4;
+  }
+
+  .nrm-update-error {
+    border-color: var(--op-danger);
+    color: var(--op-danger);
+  }
+
+  .nrm-update-applied {
+    border-color: var(--op-success);
+    color: var(--op-success);
+  }
+
+  .nrm-update-notes {
+    display: grid;
+    gap: 4px;
+    padding: 8px 10px;
+    border: 1px solid var(--op-border-subtle);
+    border-radius: 9px;
+    background: var(--op-well);
+  }
+
+  .nrm-update-notes-label {
+    margin: 0;
+    color: var(--op-ink-muted);
+    font-size: 0.72rem;
+    font-weight: 600;
+  }
+
+  .nrm-update-notes-body {
+    margin: 0;
+    max-height: 180px;
+    overflow: auto;
+    color: var(--op-ink);
+    font-family: var(--op-font-mono);
+    font-size: 0.72rem;
+    line-height: 1.45;
+    white-space: pre-wrap;
+  }
+}
+
+@keyframes nrm-update-indeterminate {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(265%, 0, 0);
+  }
 }
 
 @keyframes op-card-deal {
@@ -789,14 +1039,22 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .op-deal-card {
+  .op-deal-card,
+  .nrm-update-progress-fill-indeterminate {
     animation: none;
+  }
+
+  .nrm-update-progress-fill-indeterminate {
+    width: 100%;
+    transform: none;
   }
 
   .op-deal-card:hover,
   .op-topbar-button:hover:not(:disabled),
   .op-topbar-button:active:not(:disabled),
-  .op-mode-pill:active {
+  .op-mode-pill:active,
+  .nrm-update-btn-primary:hover:not(:disabled),
+  .nrm-update-btn-secondary:hover:not(:disabled) {
     transform: none;
   }
 }
