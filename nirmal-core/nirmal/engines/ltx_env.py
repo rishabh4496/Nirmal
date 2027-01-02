@@ -13,6 +13,8 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from nirmal.api.registry import restoration_artifact_candidates
+
 from .ltx_protocol import LtxWorkerError, LtxWorkerErrorCode
 
 DEFAULT_FORBIDDEN_WRITE_ROOTS: tuple[str, ...] = (r"F:\kukkiri",) if os.name == "nt" else ()
@@ -156,10 +158,8 @@ def resolve_kukkiri_weights_dir(weights_root: str | Path, version: str) -> Path:
     root = Path(weights_root)
     if root.name == version:
         return root
-    version_dir = root / version
-    if version_dir.is_dir():
-        return version_dir
-    return root
+    candidates = restoration_artifact_candidates(root, version)
+    return next((candidate for candidate in candidates if candidate.is_dir()), root)
 
 
 def check_ltx_weights_present(
@@ -172,20 +172,20 @@ def check_ltx_weights_present(
     relatives = _LTX_RELEASE_FILES.get(version)
     if relatives is None:
         return False, [f"unsupported weights version: {version}"]
-    base = Path(weights_dir)
+    base = resolve_kukkiri_weights_dir(weights_dir, version)
     if not base.is_dir():
         return False, [str(base)]
     missing: list[str] = []
     for rel in relatives:
         is_lora = rel.endswith("-lora.safetensors")
         if is_lora and adapter_path is not None:
-            candidate = Path(adapter_path)
+            candidates = (Path(adapter_path),)
         elif rel.startswith("shared/") and base.name == version:
-            candidate = base.parent / rel
+            candidates = restoration_artifact_candidates(base.parent, rel)
         else:
-            candidate = base / rel
-        if not candidate.is_file():
-            missing.append(str(candidate))
+            candidates = restoration_artifact_candidates(base, rel)
+        if not any(candidate.is_file() for candidate in candidates):
+            missing.append(str(candidates[0]))
     return len(missing) == 0, missing
 
 

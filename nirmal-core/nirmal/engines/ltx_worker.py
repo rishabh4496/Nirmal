@@ -8,6 +8,7 @@ environment variables. Never imports ``torch``, ``numpy``, ``kukkiri``, or
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -629,6 +630,30 @@ class LtxWorkerClient:
                         f"{result[1]}. {message}" if result[1] else message,
                     )
         return result
+
+    def detect_mosaic(
+        self,
+        frame_rgb: Any,
+        *,
+        threshold: float = 0.35,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run a verified RF-DETR mosaic scan in the warm worker process."""
+        if self._active_daemon is not None:
+            return self._active_daemon.detect_mosaic(
+                frame_rgb,
+                threshold=threshold,
+                timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
+            )
+        with self.persistent_session() as daemon:
+            return daemon.detect_mosaic(
+                frame_rgb,
+                threshold=threshold,
+                timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
+            )
 
     def restore(
         self,
@@ -1274,6 +1299,13 @@ class LtxWorkerDaemon:
         self._stderr_reader: _BoundedPipeReader | None = None
         self._work_dir: Path | None = None
         self._request_lock = threading.Lock()
+        self._detect_request_lock = threading.Lock()
+        self._detect_ring: SharedFrameRing | None = None
+        self._detect_ring_capacity = 0
+        self._detector_artifact: Any = None
+        self._detector_artifact_identity: tuple[str, int, int, int, int] | None = None
+        self.last_detect_runtime: dict[str, Any] = {}
+        self._last_command_response: dict[str, Any] | None = None
 
     @property
     def running(self) -> bool:
@@ -1296,6 +1328,189 @@ class LtxWorkerDaemon:
             if self.client._active_daemon is self:
                 self.client._active_daemon = None
         return False
+
+    def detect_mosaic(
+        self,
+        frame_rgb: Any,
+        *,
+        threshold: float = 0.35,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[dict[str, Any]]:
+        """Detect mosaic regions through the persistent daemon's shared frame ring."""
+        cfg = self.client.config
+        if not cfg.enabled:
+            raise LtxWorkerUnavailableError("LTX worker is disabled", code=LtxWorkerErrorCode.DISABLED)
+        if cfg.python_executable is None or cfg.weights_root is None:
+            raise LtxWorkerUnavailableError(
+                "LTX daemon interpreter and weights root must be configured",
+                code=LtxWorkerErrorCode.RUNTIME_UNAVAILABLE,
+            )
+        if isinstance(threshold, bool) or not _finite_number(threshold) or not 0.0 <= float(threshold) <= 1.0:
+            raise LtxWorkerError("threshold must be finite and in [0, 1]", code=LtxWorkerErrorCode.INVALID_REQUEST)
+        if cancel_event is not None and not isinstance(cancel_event, threading.Event):
+            raise LtxWorkerError("cancel_event must be a threading.Event", code=LtxWorkerErrorCode.INVALID_REQUEST)
+        timeout = cfg.timeout_seconds if timeout_seconds is None else timeout_seconds
+        if not _finite_number(timeout) or timeout <= 0:
+            raise LtxWorkerError("timeout_seconds must be greater than zero", code=LtxWorkerErrorCode.INVALID_REQUEST)
+        if cancel_event is not None and cancel_event.is_set():
+            raise LtxWorkerError("RF-DETR request was cancelled before launch", code=LtxWorkerErrorCode.CANCELLED)
+
+        np = __import__("numpy")
+        frame = np.asarray(frame_rgb)
+        if frame.ndim != 3 or frame.shape[-1] != 3 or frame.dtype != np.uint8:
+            raise LtxWorkerError(
+                "frame_rgb must be an H x W x 3 uint8 RGB array",
+                code=LtxWorkerErrorCode.INVALID_REQUEST,
+            )
+        frame = np.ascontiguousarray(frame)
+        shape = (1, int(frame.shape[0]), int(frame.shape[1]), 3)
+        frame_bytes = memoryview(frame).cast("B")
+        validate_frame_buffer(
+            frame_bytes,
+            shape=shape,
+            dtype="uint8",
+            color_order="RGB",
+            bounds=cfg.bounds,
+            expected_dtype="uint8",
+            error_code=LtxWorkerErrorCode.INVALID_REQUEST,
+        )
+
+        from nirmal.scanner.detector import inspect_rfdetr_artifact
+
+        configured_root = Path(cfg.weights_root).expanduser().resolve()
+        artifact = self._detector_artifact
+        if artifact is not None and self._detector_artifact_identity is not None:
+            try:
+                identity = (
+                    str(configured_root),
+                    Path(artifact.weights_path).stat().st_size,
+                    Path(artifact.weights_path).stat().st_mtime_ns,
+                    Path(artifact.metadata_path).stat().st_size,
+                    Path(artifact.metadata_path).stat().st_mtime_ns,
+                )
+            except OSError:
+                identity = None
+            if identity != self._detector_artifact_identity:
+                artifact = None
+        if artifact is None:
+            roots = (configured_root, configured_root.parent, configured_root.parent.parent)
+            for detector_id in ("detector-v2", "rfdetr-seg-medium"):
+                for root in roots:
+                    try:
+                        artifact = inspect_rfdetr_artifact(root, detector_id=detector_id)
+                        break
+                    except Exception:
+                        continue
+                if artifact is not None:
+                    break
+            if artifact is not None:
+                self._detector_artifact = artifact
+                self._detector_artifact_identity = (
+                    str(configured_root),
+                    Path(artifact.weights_path).stat().st_size,
+                    Path(artifact.weights_path).stat().st_mtime_ns,
+                    Path(artifact.metadata_path).stat().st_size,
+                    Path(artifact.metadata_path).stat().st_mtime_ns,
+                )
+        if artifact is None:
+            raise LtxWorkerUnavailableError(
+                "A verified RF-DETR segmentation artifact is not present under the configured weights root",
+                code=LtxWorkerErrorCode.WEIGHTS_UNAVAILABLE,
+            )
+
+        request_id = uuid.uuid4().hex
+        self._detect_request_lock.acquire()
+        try:
+            if self._detect_ring is None or self._detect_ring_capacity < len(frame_bytes):
+                if self._detect_ring is not None:
+                    self._detect_ring.cleanup()
+                self._detect_ring = SharedFrameRing(slot_count=2, slot_capacity=len(frame_bytes))
+                self._detect_ring_capacity = len(frame_bytes)
+            shared_ring = self._detect_ring
+            shared_desc = shared_ring.publish(0, frame_bytes, shape=shape, dtype="uint8").to_dict()
+            tensor_desc = TensorDescriptor(
+                file="frame.bin",
+                shape=shape,
+                dtype="uint8",
+                color_order="RGB",
+                byte_length=len(frame_bytes),
+                sha256=hashlib.sha256(frame_bytes).hexdigest(),
+            )
+            request = {
+                "protocol_version": 1,
+                "request_id": request_id,
+                "operation": "detect",
+                "weights_root": str(configured_root),
+                "detector_weights_path": artifact.weights_path,
+                "detector_metadata_path": artifact.metadata_path,
+                "threshold": float(threshold),
+                "max_tensor_bytes": cfg.bounds.max_tensor_bytes,
+                "frame": tensor_desc.model_dump(mode="json"),
+                "frame_shared": shared_desc,
+            }
+            if len(json.dumps(request, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) > cfg.bounds.max_manifest_bytes:
+                raise LtxWorkerError("RF-DETR request manifest exceeds bounds", code=LtxWorkerErrorCode.INVALID_REQUEST)
+            self._execute(
+                None,
+                request_id=request_id,
+                timeout_seconds=float(timeout),
+                cancel_event=cancel_event,
+                operation="detect",
+                operation_payload=request,
+            )
+            command_response = getattr(self, "_last_command_response", None)
+            payload = command_response.get("result") if isinstance(command_response, dict) else None
+            if (
+                not isinstance(payload, dict)
+                or payload.get("protocol_version") != 1
+                or payload.get("request_id") != request_id
+                or payload.get("operation") != "detect"
+                or payload.get("ok") is not True
+                or not isinstance(payload.get("detections"), list)
+            ):
+                raise LtxWorkerError("RF-DETR daemon result envelope is invalid", code=LtxWorkerErrorCode.PROTOCOL_ERROR)
+            runtime_payload = payload.get("runtime")
+            self.last_detect_runtime = runtime_payload if isinstance(runtime_payload, dict) else {}
+            detections: list[dict[str, Any]] = []
+            for item in payload["detections"]:
+                if not isinstance(item, dict):
+                    raise LtxWorkerError("RF-DETR detection entry is invalid", code=LtxWorkerErrorCode.PROTOCOL_ERROR)
+                box, score = item.get("box"), item.get("score")
+                if (
+                    not isinstance(box, list)
+                    or len(box) != 4
+                    or any(isinstance(value, bool) or not isinstance(value, int) for value in box)
+                    or not _finite_number(score)
+                    or not 0.0 <= float(score) <= 1.0
+                ):
+                    raise LtxWorkerError("RF-DETR detection box or score is invalid", code=LtxWorkerErrorCode.PROTOCOL_ERROR)
+                mask_desc = item.get("mask")
+                mask = None
+                if mask_desc is not None:
+                    if not isinstance(mask_desc, dict):
+                        raise LtxWorkerError("RF-DETR mask descriptor is invalid", code=LtxWorkerErrorCode.PROTOCOL_ERROR)
+                    mask_shape = mask_desc.get("shape")
+                    encoded = mask_desc.get("data")
+                    if (
+                        not isinstance(mask_shape, list)
+                        or len(mask_shape) != 2
+                        or any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in mask_shape)
+                        or math.prod(mask_shape) > 1024 * 1024
+                        or not isinstance(encoded, str)
+                    ):
+                        raise LtxWorkerError("RF-DETR mask shape or data is invalid", code=LtxWorkerErrorCode.PROTOCOL_ERROR)
+                    try:
+                        packed = base64.b64decode(encoded, validate=True)
+                    except ValueError as exc:
+                        raise LtxWorkerError("RF-DETR mask encoding is invalid", code=LtxWorkerErrorCode.PROTOCOL_ERROR) from exc
+                    if len(packed) != (math.prod(mask_shape) + 7) // 8:
+                        raise LtxWorkerError("RF-DETR mask byte length is invalid", code=LtxWorkerErrorCode.PROTOCOL_ERROR)
+                    mask = np.unpackbits(np.frombuffer(packed, dtype=np.uint8))[: math.prod(mask_shape)].reshape(mask_shape).astype(np.bool_)
+                detections.append({"box": box, "score": float(score), "mask": mask})
+            return detections
+        finally:
+            self._detect_request_lock.release()
 
     def restore(
         self,
@@ -1407,11 +1622,13 @@ class LtxWorkerDaemon:
 
     def _execute(
         self,
-        request_path: Path,
+        request_path: Path | None,
         *,
         request_id: str,
         timeout_seconds: float,
         cancel_event: threading.Event | None,
+        operation: str = "restore",
+        operation_payload: dict[str, Any] | None = None,
     ) -> int:
         cfg = self.client.config
         with self._request_lock:
@@ -1421,10 +1638,16 @@ class LtxWorkerDaemon:
             proc = self._process
             reader = self._stdout_reader
             assert proc is not None and proc.stdin is not None and reader is not None
+            command = {"op": operation}
+            if operation_payload is not None:
+                command["request"] = operation_payload
+            elif request_path is not None:
+                command["request_path"] = str(request_path)
+            else:
+                raise LtxWorkerError("daemon request path or payload is required", code=LtxWorkerErrorCode.INVALID_REQUEST)
+            self._last_command_response = None
             try:
-                proc.stdin.write(
-                    json.dumps({"op": "restore", "request_path": str(request_path)}).encode("utf-8") + b"\n"
-                )
+                proc.stdin.write(json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n")
                 proc.stdin.flush()
             except OSError as exc:
                 self._discard_process()
@@ -1486,7 +1709,7 @@ class LtxWorkerDaemon:
                             "stderr_tail": stderr_tail,
                         },
                     ) from exc
-                if not isinstance(response, dict) or response.get("op") != "restore":
+                if not isinstance(response, dict) or response.get("op") != operation:
                     stderr_tail = self.stderr_tail
                     stdout_line = line[:4096].decode("utf-8", errors="replace")
                     self._discard_process()
@@ -1500,6 +1723,8 @@ class LtxWorkerDaemon:
                         },
                     )
                 try:
+                    if operation_payload is not None:
+                        self._last_command_response = response
                     return int(response["exit_code"])
                 except (KeyError, TypeError, ValueError) as exc:
                     stderr_tail = self.stderr_tail
@@ -1516,38 +1741,43 @@ class LtxWorkerDaemon:
                     ) from exc
 
     def close(self) -> None:
-        with self._request_lock:
-            proc = self._process
-            termination_error: str | None = None
-            if proc is not None and proc.poll() is None:
-                try:
-                    assert proc.stdin is not None
-                    proc.stdin.write(b'{"op":"shutdown"}\n')
-                    proc.stdin.flush()
-                    if self._stdout_reader is not None:
-                        self._stdout_reader.get(timeout=max(1.0, self.client.config.kill_grace_seconds + 3.0))
-                    proc.wait(timeout=max(2.0, self.client.config.kill_grace_seconds + 5.0))
-                except (OSError, queue.Empty, subprocess.TimeoutExpired):
+        with self._detect_request_lock:
+            with self._request_lock:
+                proc = self._process
+                termination_error: str | None = None
+                if proc is not None and proc.poll() is None:
                     try:
-                        _terminate_process_tree(proc, self.client.config.kill_grace_seconds)
-                    except Exception as exc:
-                        termination_error = f"{type(exc).__name__}: {exc}"
-            self._finish_readers()
-            if proc is not None and proc.poll() is None:
-                raise LtxWorkerError(
-                    "LTX daemon process survived termination; refusing to start another worker.",
-                    code=LtxWorkerErrorCode.CLEANUP_FAILED,
-                    details={"pid": proc.pid, "termination_error": termination_error},
-                )
-            self._process = None
-            if self._work_dir is not None:
-                cleanup_error = _cleanup_work_dir(self._work_dir)
-                self._work_dir = None
-                if cleanup_error is not None:
+                        assert proc.stdin is not None
+                        proc.stdin.write(b'{"op":"shutdown"}\n')
+                        proc.stdin.flush()
+                        if self._stdout_reader is not None:
+                            self._stdout_reader.get(timeout=max(1.0, self.client.config.kill_grace_seconds + 3.0))
+                        proc.wait(timeout=max(2.0, self.client.config.kill_grace_seconds + 5.0))
+                    except (OSError, queue.Empty, subprocess.TimeoutExpired):
+                        try:
+                            _terminate_process_tree(proc, self.client.config.kill_grace_seconds)
+                        except Exception as exc:
+                            termination_error = f"{type(exc).__name__}: {exc}"
+                self._finish_readers()
+                if proc is not None and proc.poll() is None:
                     raise LtxWorkerError(
-                        "LTX daemon temporary files could not be removed.",
+                        "LTX daemon process survived termination; refusing to start another worker.",
                         code=LtxWorkerErrorCode.CLEANUP_FAILED,
+                        details={"pid": proc.pid, "termination_error": termination_error},
                     )
+                self._process = None
+                if self._work_dir is not None:
+                    cleanup_error = _cleanup_work_dir(self._work_dir)
+                    self._work_dir = None
+                    if cleanup_error is not None:
+                        raise LtxWorkerError(
+                            "LTX daemon temporary files could not be removed.",
+                            code=LtxWorkerErrorCode.CLEANUP_FAILED,
+                        )
+            if self._detect_ring is not None:
+                self._detect_ring.cleanup()
+                self._detect_ring = None
+                self._detect_ring_capacity = 0
 
     def _discard_process(self) -> None:
         if self._process is not None and self._process.poll() is None:

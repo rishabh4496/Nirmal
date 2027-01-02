@@ -27,6 +27,24 @@ _MISSING = object()
 _Rect = tuple[float, float, float, float]
 
 
+def detect_mosaic_regions_fast(
+    frame_rgb: Any,
+    *,
+    weights_roots: Any,
+    threshold: float = 0.35,
+    worker_daemon: Any = None,
+) -> dict[str, Any]:
+    """Expose the scanner's verified ONNX/Torch/worker mosaic fast path."""
+    from nirmal.scanner.detector import detect_mosaic_regions_fast as detect_fast
+
+    return detect_fast(
+        frame_rgb,
+        weights_roots=weights_roots,
+        threshold=threshold,
+        worker_daemon=worker_daemon,
+    )
+
+
 class DetectionBackend(Protocol):
     """Minimal frame-detection interface satisfied by :class:`RfdetrDetector`."""
 
