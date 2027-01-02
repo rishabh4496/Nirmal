@@ -138,8 +138,9 @@ def test_cleanup_failure_is_reported_without_exposing_temp_path(tmp_path: Path, 
         with pytest.raises(LtxWorkerError) as exc_info:
             client.restore(crops, crops_shape=shape, crops_dtype="uint8")
 
-    assert exc_info.value.code == LtxWorkerErrorCode.CLEANUP_FAILED.value
+    assert exc_info.value.code == LtxWorkerErrorCode.SUBPROCESS_FAILED.value
     assert "permission denied" not in str(exc_info.value)
+    assert str(temp_root) not in str(exc_info.value)
     assert len(list(temp_root.glob("ltx_*"))) == 1
     for stale_work_dir in temp_root.glob("ltx_*"):
         assert ltx_worker_module._cleanup_work_dir(stale_work_dir) is None

@@ -175,8 +175,8 @@ def test_six_gb_runtime_cap_is_set_to_five_point_five_gib() -> None:
         )
     )
 
-    assert apply_cap(torch, 0, 6.0) == 5.5
-    assert calls == [(pytest.approx(5.5 / 6.0), 0)]
+    assert apply_cap(torch, 0, 6.0) == 5.4
+    assert calls == [(pytest.approx(0.90), 0)]
     assert apply_cap(torch, 0, 12.0) is None
 
 

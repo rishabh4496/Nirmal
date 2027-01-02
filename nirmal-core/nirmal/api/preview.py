@@ -1409,7 +1409,7 @@ def _apply_localized_smudge_rescue(
         manifest_path=manifest_path,
         strength=reanchor.effective_strength,
         cancel_event=cancel_event,
-        lora_modules=lora_modules,
+        **({"lora_modules": lora_modules} if lora_modules else {}),
     )
     restored_crop = (
         _resize_lanczos(restored_work, crop_w, crop_h, av, np)
@@ -1763,31 +1763,35 @@ def shutdown_preview_resources(timeout_seconds: float = 2.0) -> int:
                 except OSError:
                     pass
     stopped = 0
-    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
-    for process in processes:
-        if process.poll() is None:
-            try:
-                process.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
+    try:
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        for process in processes:
+            if process.poll() is None:
                 try:
-                    process.kill()
-                except OSError:
-                    pass
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    process.wait(timeout=1.0)
-        if process.poll() is not None:
-            stopped += 1
+                    process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        process.wait(timeout=1.0)
+            if process.poll() is not None:
+                stopped += 1
+            with _PROXY_PROCESS_LOCK:
+                _PROXY_PROCESSES.discard(process)
+        for future in futures:
+            try:
+                future.result(timeout=max(0.0, deadline - time.monotonic()))
+            except Exception:
+                continue
+        warm_session = globals().get("_WARM_SESSION")
+        if warm_session is not None:
+            warm_session.unload()
+        return stopped
+    finally:
         with _PROXY_PROCESS_LOCK:
-            _PROXY_PROCESSES.discard(process)
-    for future in futures:
-        try:
-            future.result(timeout=max(0.0, deadline - time.monotonic()))
-        except Exception:
-            continue
-    warm_session = globals().get("_WARM_SESSION")
-    if warm_session is not None:
-        warm_session.unload()
-    return stopped
+            _PROXY_SHUTTING_DOWN = False
 
 
 class _MediaTicketStore:
@@ -2096,13 +2100,14 @@ class _MediaTicketStore:
                         self._proxy_inflight.discard(key)
                     return
                 future = _PROXY_EXECUTOR.submit(build)
-                _PROXY_FUTURES.add(future)
+                if future is not None:
+                    _PROXY_FUTURES.add(future)
 
-                def forget_future(completed: Future[Any]) -> None:
-                    with _PROXY_PROCESS_LOCK:
-                        _PROXY_FUTURES.discard(completed)
+                    def forget_future(completed: Future[Any]) -> None:
+                        with _PROXY_PROCESS_LOCK:
+                            _PROXY_FUTURES.discard(completed)
 
-                future.add_done_callback(forget_future)
+                    future.add_done_callback(forget_future)
         except RuntimeError:
             with self._lock:
                 self._proxy_inflight.discard(key)
