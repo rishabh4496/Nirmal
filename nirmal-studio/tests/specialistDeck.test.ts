@@ -275,18 +275,19 @@ describe('Face identity and LoRA', () => {
     assert.ok(!blockedIds().includes('identity-consent'))
   })
 
-  it('lists adapters and enforces the single full-strength adapter limit', () => {
+  it('lists multiple enabled adapters with fractional strengths and blocks zero-strength enabled adapters', () => {
     ready()
     stores.queueActions.updateRestoration({ model_id: 'kiyo-ltx-v1.2' })
     stores.queueActions.addLoraModule({ path: 'F:\\Lora\\first.safetensors', strength: 1, enabled: true })
-    stores.queueActions.addLoraModule({ path: 'F:\\Lora\\second.safetensors', strength: 1, enabled: true })
+    stores.queueActions.addLoraModule({ path: 'F:\\Lora\\second.safetensors', strength: 0.65, enabled: true })
     const html = render('demosaic')
     assert.match(html, /first\.safetensors/)
     assert.match(html, /second\.safetensors/)
-    assert.match(html, /1 enabled/)
+    assert.match(html, /2 enabled/)
     assert.ok(!blockedIds().includes('lora-count'))
+    assert.ok(!blockedIds().includes('lora-strength'))
 
-    stores.queueActions.updateLoraModule('F:\\Lora\\second.safetensors', { strength: 0.5 })
+    stores.queueActions.updateLoraModule('F:\\Lora\\second.safetensors', { strength: 0 })
     assert.ok(blockedIds().includes('lora-strength'))
   })
 

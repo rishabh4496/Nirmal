@@ -54,12 +54,6 @@ export function LoraSection({ connection }: { connection: CoreConnection }) {
     setMessage(null)
     try {
       const { descriptor } = await verifyVideoAdapterManifest(connection, { manifestPath, allowedRoot })
-      // The local LTX worker loads one adapter. A manifest that enables several is rejected whole, not half-applied.
-      const enabledAdapters = descriptor.adapters.filter((adapter) => adapter.enabled).length
-      if (enabledAdapters > 1) {
-        setMessage(`This manifest enables ${enabledAdapters} adapters, but the local worker loads one. Enable a single adapter and verify again.`)
-        return
-      }
       for (const adapter of descriptor.adapters) {
         queueActions.addLoraModule({
           module_id: adapter.adapterId,
@@ -81,7 +75,7 @@ export function LoraSection({ connection }: { connection: CoreConnection }) {
       {status && (
         <Note>
           nemo_lora QLoRA tooling: {status.nemoFrameworkQlora.reason}
-          Adapter inference uses the local LTX worker, one adapter at strength 1.00.
+          Adapter inference uses the local LTX worker with per-adapter strength (0.00–2.00).
         </Note>
       )}
       {modules.length === 0 && <Note>No adapters added.</Note>}

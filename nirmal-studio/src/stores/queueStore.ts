@@ -278,12 +278,11 @@ export const queueActions = {
   updateFaceIdentity(update: Partial<FaceIdentityPayload>): void {
     patch({ faceIdentity: { ...state().faceIdentity, ...update } })
   },
-  /** Adds or replaces by path. The local LTX worker loads one adapter, so enabling is exclusive. */
+  /** Adds or replaces by path; multiple adapters and strengths in [0, 2] are supported. */
   addLoraModule(module: LoraModulePayload): void {
-    const others = state().loraModules
-      .filter((entry) => entry.path !== module.path)
-      .map((entry) => (module.enabled ? { ...entry, enabled: false } : entry))
-    patch({ loraModules: [...others, module] })
+    const others = state().loraModules.filter((entry) => entry.path !== module.path)
+    const strength = Math.min(2, Math.max(0, module.strength))
+    patch({ loraModules: [...others, { ...module, strength }] })
   },
   updateLoraModule(path: string, update: Partial<LoraModulePayload>): void {
     patch({
@@ -292,7 +291,7 @@ export const queueActions = {
           const strength = update.strength ?? entry.strength
           return { ...entry, ...update, strength: Math.min(2, Math.max(0, strength)) }
         }
-        return update.enabled ? { ...entry, enabled: false } : entry
+        return entry
       }),
     })
   },

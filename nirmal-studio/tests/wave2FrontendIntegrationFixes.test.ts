@@ -327,9 +327,11 @@ describe('W2-FE-07..13: tokens, drawers, deck, and theme store', () => {
   })
 })
 
-describe('W2-INT-06 deliberately unchanged: LoRA single-adapter guard', () => {
-  it('keeps the one-adapter manifest rejection, because the core runs one adapter at strength 1.0', () => {
+describe('W2-INT-06: multi-LoRA manifest and per-adapter strength support', () => {
+  it('adds all verified manifest adapters with per-adapter strength without a single-adapter cap', () => {
     const src = readSource('src/deck/LoraSection.tsx')
-    assert.match(src, /if \(enabledAdapters > 1\) \{/)
+    assert.doesNotMatch(src, /if \(enabledAdapters > 1\) \{/)
+    assert.match(src, /for \(const adapter of descriptor\.adapters\)/)
+    assert.match(src, /strength: adapter\.weight/)
   })
 })

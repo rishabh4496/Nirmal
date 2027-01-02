@@ -222,9 +222,8 @@ export function buildDeckChecks({ connection, queue, activeMedia, context, timel
   }
   const adapters = queue.loraModules.filter((module) => module.enabled)
   if (restoring && adapters.length > 0) {
-    if (adapters.length > 1) add('lora-count', 'LoRA', 'blocked', 'The local worker loads one adapter at a time.')
-    if (adapters.some((module) => module.strength !== 1)) {
-      add('lora-strength', 'LoRA', 'blocked', 'The local worker applies adapters at strength 1.00 only.')
+    if (adapters.some((module) => !(module.strength > 0 && module.strength <= 2))) {
+      add('lora-strength', 'LoRA', 'blocked', 'Enabled adapters require a strength above 0.00 up to 2.00.')
     }
     if (queue.restoration.model_id !== LTX_MODEL_ID) add('lora-model', 'LoRA', 'warning', 'Adapters apply to Kiyo LTX only.')
   }
