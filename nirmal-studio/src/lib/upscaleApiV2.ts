@@ -1,5 +1,6 @@
 /** Strict client-side contract for the local Nirmal API v2 upscaler routes. */
 
+import type { CoreConnection } from './coreClient'
 import {
   PERFORMANCE_MODES,
   type FaceEnhancementBackend,
@@ -303,6 +304,13 @@ export interface RestorationSettingsSubset {
   reference_frame_index?: number | null
   lora_modules?: LoraModulePayload[]
   strict_auto_revert?: boolean
+  /**
+   * Inclusive `[inFrame, outFrame]` trim of the source clip (0 <= inFrame <= outFrame).
+   * Sent only when a real trim is active; nirmal-core must accept it (sibling backend branch).
+   */
+  trim_range_frames?: [number, number]
+  /** Inclusive `[startFrame, endFrame]` spans excluded from restoration. Sent only when non-empty. */
+  excluded_frame_ranges?: Array<[number, number]>
 }
 
 export type RestorationSettingsV2 = RestorationSettingsSubset
@@ -1419,6 +1427,29 @@ export function serializeRestorationSettings(settings: RestorationSettingsSubset
       ? {}
       : { lora_modules: settings.lora_modules.map((module) => ({ ...module })) }),
     ...(settings.strict_auto_revert == null ? {} : { strict_auto_revert: settings.strict_auto_revert }),
+    ...serializeFrameRangeFields(settings),
+  }
+}
+
+/** True for an integer `[start, end]` pair with 0 <= start <= end. */
+export function isFrameRangePair(value: unknown): value is [number, number] {
+  return Array.isArray(value)
+    && value.length === 2
+    && value.every((frame) => Number.isInteger(frame) && frame >= 0)
+    && value[0] <= value[1]
+}
+
+/** Trim and span exclusions are emitted only when active, so default payloads stay unchanged. */
+function serializeFrameRangeFields(
+  settings: RestorationSettingsSubset,
+): Pick<RestorationSettingsSubset, 'trim_range_frames' | 'excluded_frame_ranges'> {
+  const trim = isFrameRangePair(settings.trim_range_frames)
+    ? { trim_range_frames: [settings.trim_range_frames[0], settings.trim_range_frames[1]] as [number, number] }
+    : {}
+  const excluded = (settings.excluded_frame_ranges ?? []).filter(isFrameRangePair)
+  return {
+    ...trim,
+    ...(excluded.length === 0 ? {} : { excluded_frame_ranges: excluded.map(([start, end]): [number, number] => [start, end]) }),
   }
 }
 
@@ -2180,6 +2211,35 @@ export function parseWsV2ServerFrame(raw: unknown): WsV2ParsedServerFrame {
   }
 }
 
+/**
+ * Discards the listed resumable part artifacts of a paused or stopped job (`POST /api/v2/jobs/{id}/discard`).
+ * Only the listed parts are removed; the caller must refresh the batch afterwards.
+ */
+export async function discardJobParts(
+  connection: CoreConnection,
+  jobId: string,
+  artifactIds: string[],
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  const ids = artifactIds.filter((id) => id.trim().length > 0)
+  if (ids.length === 0) throw new Error('Select at least one part to discard.')
+  if (!connection.connected || connection.port === null || !connection.sessionToken) {
+    throw new Error(connection.statusMessage || 'Core runtime is not connected.')
+  }
+  const response = await fetchImpl(`http://127.0.0.1:${connection.port}/api/v2/jobs/${encodeURIComponent(jobId)}/discard`, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json; charset=utf-8',
+      Authorization: `Bearer ${connection.sessionToken}`,
+    },
+    body: JSON.stringify({ artifact_ids: ids }),
+  })
+  if (response.ok) return
+  const payload: unknown = await response.json().catch(() => undefined)
+  throw new Error(parseApiError(payload, response.status).message)
+}
+
 export function createUpscaleApiV2Client(config: UpscaleApiV2Config): UpscaleApiV2Client {
   const baseUrl = normalizeLoopbackBaseUrl(config.baseUrl)
   const token = typeof config.token === 'string' && config.token.length > 0 ? config.token : null
@@ -2696,9 +2756,19 @@ function validateRestorationSettings(settings: RestorationSettingsSubset): ApiV2
     'allow_non_commercial_identity_models', 'reference_face_path',
     'selected_artifact_types', 'blur_backend', 'coverage_mode', 'manual_strokes', 'face_fidelity',
     'reference_frame_index', 'lora_modules', 'strict_auto_revert', 'roi_box',
+    'trim_range_frames', 'excluded_frame_ranges',
   ])
   for (const key of Object.keys(settings)) {
     if (!allowedKeys.has(key)) errors.push(validationError(`restoration_settings.${key}`, 'field is not accepted by API v2 RestorationSettings.'))
+  }
+  if (settings.trim_range_frames != null && !isFrameRangePair(settings.trim_range_frames)) {
+    errors.push(validationError('restoration_settings.trim_range_frames', 'trim_range_frames must be [inFrame, outFrame] with 0 <= inFrame <= outFrame.'))
+  }
+  if (settings.excluded_frame_ranges != null) {
+    const ranges: unknown = settings.excluded_frame_ranges
+    if (!Array.isArray(ranges) || ranges.some((range) => !isFrameRangePair(range))) {
+      errors.push(validationError('restoration_settings.excluded_frame_ranges', 'excluded_frame_ranges must be an array of [startFrame, endFrame] pairs with 0 <= startFrame <= endFrame.'))
+    }
   }
   if (settings.detector_id !== 'rfdetr-seg-medium') {
     errors.push(validationError('restoration_settings.detector_id', 'detector_id must be rfdetr-seg-medium.'))

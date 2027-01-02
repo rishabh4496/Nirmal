@@ -9,6 +9,7 @@ import {
   type StillImageRestoreRequestV2,
   type UpscaleSource,
 } from '../lib/upscaleApiV2.ts'
+import { isBrowserOnlyPath } from '../stage/browserStaging.ts'
 import { queueActions, queueStore, type QueueStoreState } from '../stores/queueStore.ts'
 import { stageStore } from '../stores/stageStore.ts'
 import { telemetryActions } from '../stores/telemetryStore.ts'
@@ -80,6 +81,15 @@ export async function submitDeck(
   const media = stageStore.getState().activeMedia
   if (!baseUrl || !connection.sessionToken) return { ok: false, message: connection.statusMessage }
   if (!media) return { ok: false, message: 'Add a video or image first.' }
+  if (kind === 'queue' && media.mediaKind === 'image') {
+    return { ok: false, message: 'Still images run with Restore Now; they cannot be queued.' }
+  }
+  // Browser-only paths exist only in this window; Core must copy them before a run can read them.
+  const unstaged = (kind === 'now' ? [media] : stageStore.getState().mediaBin.filter((item) => item.mediaKind === 'video'))
+    .some((item) => isBrowserOnlyPath(item.path))
+  if (unstaged) {
+    return { ok: false, message: 'Nirmal Core has not copied the browser-picked clip yet. Wait for it to stage, then try again.' }
+  }
 
   const config = { baseUrl, token: connection.sessionToken, ...(fetchImpl ? { fetchImpl } : {}) }
   const accepted = licenseAccepted()

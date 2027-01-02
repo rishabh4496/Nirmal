@@ -263,26 +263,40 @@ export function getModelHubSummary(models: readonly HubModelEntry[]) {
   return { ready, downloading, missing: Math.max(0, models.length - ready - downloading), total: models.length }
 }
 
-interface RuntimeConfigWire { python_executable: string | null; weights_roots: string[]; ltx_worker_python: string | null }
+/** Tauri `UserRuntimeConfig` is `camelCase` + `deny_unknown_fields`: only these three keys may be sent. */
+interface RuntimeConfigWire { pythonExecutable: string | null; weightsRoots: string[]; ltxWorkerPython: string | null }
 
+const stringList = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : []
+
+/** Reads camelCase (current Rust wire) first, falling back to legacy snake_case keys. */
 async function readRuntimeConfig(): Promise<RuntimeConfigWire> {
   if (!isTauri()) throw new Error('Weight folders are configured in the Nirmal Studio desktop app.')
   const raw = await invoke<unknown>('get_runtime_config')
   const config = isRecord(raw) && isRecord(raw.config) ? raw.config : isRecord(raw) ? raw : {}
   return {
-    python_executable: text(config.python_executable),
-    weights_roots: Array.isArray(config.weights_roots) ? config.weights_roots.filter((r): r is string => typeof r === 'string') : [],
-    ltx_worker_python: text(config.ltx_worker_python),
+    pythonExecutable: text(config.pythonExecutable ?? config.python_executable),
+    weightsRoots: stringList(config.weightsRoots ?? config.weights_roots ?? []),
+    ltxWorkerPython: text(config.ltxWorkerPython ?? config.ltx_worker_python),
   }
 }
 
 export async function getWeightRoots(): Promise<string[]> {
-  return (await readRuntimeConfig()).weights_roots
+  return (await readRuntimeConfig()).weightsRoots
 }
 
-/** Saving restarts Nirmal Core, so callers must reload the core connection afterwards. */
+/**
+ * Saving restarts Nirmal Core, so callers must reload the core connection afterwards.
+ * Python/LTX overrides are round-tripped so saving weight roots never clears them.
+ */
 export async function saveWeightRoots(roots: string[]): Promise<void> {
   const current = await readRuntimeConfig()
-  const weights_roots = [...new Set(roots.map((root) => root.trim()).filter(Boolean))]
-  await invoke<unknown>('save_runtime_config', { config: { ...current, weights_roots } })
+  const weightsRoots = [...new Set(roots.map((root) => root.trim()).filter(Boolean))]
+  await invoke<unknown>('save_runtime_config', {
+    config: {
+      pythonExecutable: current.pythonExecutable,
+      weightsRoots,
+      ltxWorkerPython: current.ltxWorkerPython,
+    },
+  })
 }

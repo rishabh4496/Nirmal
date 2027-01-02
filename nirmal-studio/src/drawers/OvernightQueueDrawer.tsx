@@ -19,8 +19,8 @@ import {
 } from '../components/upscale/v2QueueState.ts'
 import type { OvernightModeConfig, OvernightQueueDrawerProps } from '../contracts/opticalStudioContract.ts'
 import { openValidatedOutputInExplorer } from '../lib/desktopFileOpener.ts'
-import { createUpscaleApiV2Client, type UpscaleApiV2Client } from '../lib/upscaleApiV2.ts'
-import { countQueueWork, queueActions, queueStore, useQueueStore } from '../stores/queueStore.ts'
+import { createUpscaleApiV2Client, discardJobParts, type UpscaleApiV2Client } from '../lib/upscaleApiV2.ts'
+import { countQueueWork, discardablePartIds, isLatestBatchTicket, queueActions, queueStore, takeBatchTicket, useQueueStore } from '../stores/queueStore.ts'
 import { canonicalJobStateFromBatches, telemetryActions } from '../stores/telemetryStore.ts'
 
 export type BatchAction = 'pause' | 'resume' | 'stop' | 'cancel'
@@ -29,7 +29,7 @@ const POLL_MS = 1500
 /** Stop is graceful (`stopping` then `stopped`, resumable); Cancel abandons unfinished work. */
 export function availableBatchActions(batch: BatchSummaryView): Record<BatchAction, boolean> {
   const resumable = batch.state === 'paused' || batch.state === 'stopped' || batch.items.some((item) => (
-    item.state === 'paused' || (item.state === 'stopped' && item.resume_eligible !== false)
+    item.state === 'paused' || (item.state === 'stopped' && item.resume_eligible === true)
   ))
   return {
     pause: !BATCH_NON_PAUSEABLE_STATES.has(batch.state),
@@ -40,10 +40,12 @@ export function availableBatchActions(batch: BatchSummaryView): Record<BatchActi
 }
 
 export async function runBatchAction(client: UpscaleApiV2Client, batchId: string, action: BatchAction): Promise<string | null> {
+  takeBatchTicket(batchId)
   const call = {
     pause: client.pauseBatch, resume: client.resumeBatch, stop: client.stopBatch, cancel: client.cancelBatch,
   }[action]
   const result = await call(batchId)
+  takeBatchTicket(batchId)
   if (!result.ok) return result.error.message
   const current = queueStore.getState().batches.find((batch) => batch.batch_id === batchId)
   queueActions.upsertBatch(mergeBatchSnapshot(current, result.data))
@@ -52,9 +54,11 @@ export async function runBatchAction(client: UpscaleApiV2Client, batchId: string
 
 /** Pulls one batch and the job snapshots that still carry news. */
 export async function refreshBatch(client: UpscaleApiV2Client, batchId: string): Promise<void> {
+  const ticket = takeBatchTicket(batchId)
+  const isLatest = () => isLatestBatchTicket(batchId, ticket)
   const latest = () => queueStore.getState().batches.find((batch) => batch.batch_id === batchId)
   const snapshot = await client.getBatch(batchId)
-  if (!snapshot.ok || !latest()) return
+  if (!snapshot.ok || !latest() || !isLatest()) return
   const merged = mergeBatchSnapshot(latest(), snapshot.data)
   queueActions.upsertBatch(merged)
   const stale = merged.items.filter((item) => item.job_id !== null && (
@@ -62,7 +66,7 @@ export async function refreshBatch(client: UpscaleApiV2Client, batchId: string):
   ))
   const jobs = await Promise.all(stale.map((item) => client.getJob(item.job_id!)))
   let updated = latest()
-  if (!updated) return
+  if (!updated || !isLatest()) return
   for (const job of jobs) if (job.ok) updated = mergeJobSnapshotIntoBatch(updated, job.data)
   queueActions.upsertBatch(updated)
 }
@@ -216,6 +220,15 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
     setMessage(await runBatchAction(client, batchId, action))
   }
 
+  const discardParts = async (batchId: string, item: BatchItemView) => {
+    if (!client || !item.job_id) return
+    const ids = discardablePartIds(item)
+    takeBatchTicket(batchId)
+    const failure = await discardJobParts(connection, item.job_id, ids).then(() => null, (error: unknown) => (error instanceof Error ? error.message : String(error)))
+    setMessage(failure ?? `Discarded ${ids.length} part${ids.length === 1 ? '' : 's'}.`)
+    await refreshBatch(client, batchId)
+  }
+
   return (
     <section className="op-drawer op-overnight-drawer" data-testid="overnight-queue-drawer" aria-label="Batch queue">
       <header className="op-drawer-header">
@@ -287,7 +300,7 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
                   className="op-button"
                   data-action={action}
                   disabled={!client || !actions[action]}
-                  title={action === 'stop' ? 'Stop gracefully; finished parts are kept and can be resumed' : undefined}
+                  title={action === 'stop' ? 'Stop gracefully; finished parts are kept and can be resumed' : action === 'cancel' ? 'Cancel abandons unfinished work and cannot be resumed' : undefined}
                   onClick={() => void act(batch.batch_id, action)}
                 >
                   {action === 'cancel' && confirmCancel === batch.batch_id
@@ -318,6 +331,9 @@ export function OvernightQueueDrawer({ connection, open, onClose, onOpenOutputFi
                       <button type="button" className="op-link-button" onClick={() => void openOutput(output.path, output.root)}>
                         Open in Explorer
                       </button>
+                    )}
+                    {discardablePartIds(item).length > 0 && (
+                      <button type="button" className="op-link-button" disabled={!client} onClick={() => void discardParts(batch.batch_id, item)}>Discard Parts</button>
                     )}
                   </li>
                 )
