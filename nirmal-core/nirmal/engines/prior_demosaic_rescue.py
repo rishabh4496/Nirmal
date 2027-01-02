@@ -97,7 +97,7 @@ class PriorDemosaicRescueConfig:
     """Configuration for Prior-Demosaic Rescue execution."""
 
     mode: PriorDemosaicRescueMode = PriorDemosaicRescueMode.GUIDED_REANCHOR_LTX
-    guided_reanchor_strength: float = DEFAULT_GUIDED_REANCHOR_STRENGTH
+    guided_reanchor_strength: float | None = None
     block_size: int = DEFAULT_REANCHOR_BLOCK_SIZE
     feather_px: int = 8
     luminance_match_weight: float = 0.65
@@ -106,11 +106,12 @@ class PriorDemosaicRescueConfig:
     adapter_path: str | Path | None = None
 
     def __post_init__(self) -> None:
-        if isinstance(self.guided_reanchor_strength, bool) or not isinstance(
-            self.guided_reanchor_strength, (int, float)
+        if self.guided_reanchor_strength is not None and (
+            isinstance(self.guided_reanchor_strength, bool)
+            or not isinstance(self.guided_reanchor_strength, (int, float))
+            or not math.isfinite(float(self.guided_reanchor_strength))
+            or not 0.50 <= float(self.guided_reanchor_strength) <= 1.40
         ):
-            raise ValueError("guided_reanchor_strength must be a finite number in [0.50, 1.40]")
-        if not math.isfinite(self.guided_reanchor_strength) or not 0.50 <= float(self.guided_reanchor_strength) <= 1.40:
             raise ValueError("guided_reanchor_strength must be a finite number in [0.50, 1.40]")
         if isinstance(self.block_size, bool) or not isinstance(self.block_size, int) or self.block_size < 2:
             raise ValueError("block_size must be an integer >= 2")
@@ -473,7 +474,10 @@ def run_direct_diffusion_refine(
         engine_id=engine_id,
         request_ids=(req_id,),
         sha256s=(digest,),
-        diagnostics={"feathered_compositing": True, "engine_id": engine_id},
+        diagnostics={
+            "feathered_compositing": bool(np.any((masks > 0.0) & (masks < 1.0))),
+            "engine_id": engine_id,
+        },
     )
 
 
@@ -491,6 +495,13 @@ def run_max_photorealism_two_stage(
     cancel_event: threading.Event | None = None,
 ) -> PriorDemosaicRescueResult:
     """Execute Stage A (Guided Re-Anchor LTX) -> Stage B (micro-texture polish) -> Stage C (luma/grain match)."""
+    polisher_availability = polisher_engine.check_availability(adapter_path=None)
+    if not polisher_availability.available:
+        raise PriorDemosaicRescueUnavailableError(
+            polisher_availability.reason
+            or f"Rescue polisher {polisher_engine.model_id!r} is unavailable",
+            code=polisher_availability.code or "rescue_engine_unavailable",
+        )
     np = _require_numpy()
     src = _validate_crop_stack(np, crops)
     n, h, w, _ = src.shape
@@ -501,7 +512,11 @@ def run_max_photorealism_two_stage(
         src,
         masks,
         block_size=config.block_size,
-        strength=config.guided_reanchor_strength,
+        strength=(
+            config.guided_reanchor_strength
+            if config.guided_reanchor_strength is not None
+            else DEFAULT_GUIDED_REANCHOR_STRENGTH
+        ),
     )
     stage_a_frames, req_a, sha_a, engine_a = _invoke_engine(
         ltx_engine,
@@ -595,7 +610,11 @@ def run_prior_demosaic_rescue(
             src,
             masks,
             block_size=config.block_size,
-            strength=config.guided_reanchor_strength,
+            strength=(
+                config.guided_reanchor_strength
+                if config.guided_reanchor_strength is not None
+                else DEFAULT_GUIDED_REANCHOR_STRENGTH
+            ),
         )
         restored, req_id, digest, engine_id = _invoke_engine(
             ltx_engine,
@@ -634,7 +653,11 @@ def run_prior_demosaic_rescue(
             src,
             masks,
             engine=direct_engine,
-            strength=config.guided_reanchor_strength if config.guided_reanchor_strength != DEFAULT_GUIDED_REANCHOR_STRENGTH else 1.05,
+            strength=(
+                config.guided_reanchor_strength
+                if config.guided_reanchor_strength is not None
+                else 1.05
+            ),
             lead=lead,
             adapter_path=config.adapter_path,
             hardware_profile=hardware_profile,

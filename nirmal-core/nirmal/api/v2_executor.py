@@ -28,6 +28,7 @@ import asyncio
 import contextlib
 import gc
 import hashlib
+import hmac
 import importlib
 import inspect
 import json
@@ -140,6 +141,7 @@ def _restoration_execution_kwargs(settings: Mapping[str, Any], performance_mode:
         "manual_strokes",
         "lora_modules",
         "lora_paths",
+        "lora_strength",
         "strict_auto_revert",
     )
     for name in optional_execution_fields:
@@ -249,6 +251,28 @@ def _restore_with_optional_specialist_adapter(
         if isinstance(legacy_lora_paths, Sequence) and not isinstance(legacy_lora_paths, (str, bytes))
         else []
     )
+    configured_lora_strength = specialist_kwargs.get("lora_strength")
+    if configured_lora_strength is None and len(active_lora_modules) == 1:
+        configured_lora_strength = active_lora_modules[0].get("strength", 1.0)
+    specialist_lora_modules: list[tuple[str, float]] = []
+    seen_lora_paths: set[str] = set()
+    for module in active_lora_modules:
+        module_path = str(module["path"])
+        key = os.path.normcase(os.path.normpath(module_path))
+        if key not in seen_lora_paths:
+            specialist_lora_modules.append((module_path, float(module.get("strength", 1.0))))
+            seen_lora_paths.add(key)
+    for module_path in active_lora_paths:
+        key = os.path.normcase(os.path.normpath(module_path))
+        if key not in seen_lora_paths:
+            fallback_strength = (
+                float(configured_lora_strength)
+                if isinstance(configured_lora_strength, (int, float))
+                and not isinstance(configured_lora_strength, bool)
+                else 1.0
+            )
+            specialist_lora_modules.append((module_path, fallback_strength))
+            seen_lora_paths.add(key)
     manifest_has_deep_mosaic = any(
         str(getattr(getattr(span, "kind", ""), "value", getattr(span, "kind", "")))
         in {"mosaic_ltx", "prior_demosaic_rescue", "face_mosaic"}
@@ -411,6 +435,8 @@ def _restore_with_optional_specialist_adapter(
             if active_lora_modules
             else (active_lora_paths[0] if active_lora_paths else None)
         ),
+        lora_strength=configured_lora_strength,
+        lora_modules=tuple(specialist_lora_modules),
         ltx_strength=ltx_strength,
         blur_backend=blur_backend,
     )
@@ -778,6 +804,66 @@ def _sha256_file(path: Path, stop: Callable[[], bool] | None = None) -> str:
                 raise _StopRequested()
             digest.update(block)
     return digest.hexdigest()
+
+
+def _validate_adapter_path(
+    raw_path: Any,
+    *,
+    module_id: Any = None,
+    manifest: Any = None,
+) -> str:
+    """Validate a local LoRA file and, when available, its Model Hub pin."""
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path.strip()
+        or "\x00" in raw_path
+        or raw_path.startswith(("\\\\", "//"))
+    ):
+        raise ValueError("LoRA adapter path must be a non-empty local path")
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        raise ValueError("LoRA adapter path must be absolute and must not contain traversal")
+    if candidate.suffix.casefold() != ".safetensors":
+        raise ValueError("LoRA adapter path must point to a .safetensors file")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("LoRA adapter file does not exist") from exc
+    if not resolved.is_file():
+        raise ValueError("LoRA adapter path must point to an existing file")
+
+    if module_id is not None and manifest is not None:
+        loras_getter = getattr(manifest, "loras", None)
+        if not callable(loras_getter):
+            raise ValueError("configured Model Hub manifest cannot resolve LoRA module ids")
+        records = loras_getter()
+        if not isinstance(records, Sequence) or isinstance(records, (str, bytes)):
+            raise ValueError("configured Model Hub LoRA records are malformed")
+        record = next(
+            (item for item in records if isinstance(item, Mapping) and item.get("lora_id") == module_id),
+            None,
+        )
+        if record is None:
+            raise ValueError("LoRA module_id is not present in the configured Model Hub manifest")
+        record_path = record.get("path")
+        try:
+            pinned_path = Path(str(record_path)).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise ValueError("Model Hub LoRA record does not point to an existing file") from exc
+        if os.path.normcase(str(pinned_path)) != os.path.normcase(str(resolved)):
+            raise ValueError("LoRA adapter path does not match its Model Hub module_id")
+        expected_sha256 = record.get("sha256")
+        if expected_sha256:
+            expected = str(expected_sha256).lower()
+            if len(expected) != 64 or any(character not in "0123456789abcdef" for character in expected):
+                raise ValueError("Model Hub LoRA record contains an invalid SHA-256 pin")
+            try:
+                actual = _sha256_file(resolved)
+            except OSError as exc:
+                raise ValueError("LoRA adapter could not be hashed against its Model Hub pin") from exc
+            if not hmac.compare_digest(actual, expected):
+                raise ValueError("LoRA adapter SHA-256 does not match its Model Hub record")
+    return str(resolved)
 
 
 def _replacement_digest_fingerprint(replacement_sha256: Mapping[int, str]) -> str:
@@ -2376,41 +2462,70 @@ class ProductionV2Executor:
         legacy_lora_paths = settings.get("lora_paths") or []
         if not isinstance(legacy_lora_paths, list) or any(not isinstance(path, str) for path in legacy_lora_paths):
             raise _ExecutionError("lora_module_invalid", "LoRA paths must be local file paths.", stage="restore")
+        model_hub_manifest = getattr(self._runtime, "manifest", None)
+        raw_lora_strength = settings.get("lora_strength")
+        if raw_lora_strength is not None and (
+            isinstance(raw_lora_strength, bool)
+            or not isinstance(raw_lora_strength, (int, float))
+            or not math.isfinite(float(raw_lora_strength))
+            or not 0.0 <= float(raw_lora_strength) <= 2.0
+        ):
+            raise _ExecutionError("lora_module_invalid", "LoRA strength must be in [0, 2].", stage="restore")
+        normalized_legacy_paths: list[str] = []
+        for path in legacy_lora_paths:
+            try:
+                normalized_legacy_paths.append(_validate_adapter_path(path, manifest=model_hub_manifest))
+            except ValueError as exc:
+                raise _ExecutionError("lora_module_invalid", str(exc), stage="restore") from exc
         active_lora_modules: list[Mapping[str, Any]] = []
         raw_lora_modules = settings.get("lora_modules") or []
-        if not isinstance(raw_lora_modules, list):
+        if not isinstance(raw_lora_modules, list) or len(raw_lora_modules) > 32:
             raise _ExecutionError("lora_module_invalid", "LoRA module selection is malformed.", stage="restore")
+        normalized_lora_modules: list[Mapping[str, Any]] = []
+        normalized_module_paths: set[str] = set()
         for module in raw_lora_modules:
             if not isinstance(module, Mapping):
                 raise _ExecutionError("lora_module_invalid", "A selected LoRA module is malformed.", stage="restore")
-            if module.get("enabled") is not True:
-                continue
             path = module.get("path")
             strength_value = module.get("strength", 1.0)
-            if not isinstance(path, str) or not Path(path).is_absolute():
-                raise _ExecutionError("lora_module_invalid", "Enabled LoRA modules need an absolute local weight path.", stage="restore")
             if isinstance(strength_value, bool) or not isinstance(strength_value, (int, float)) or not math.isfinite(float(strength_value)) or not 0.0 <= float(strength_value) <= 2.0:
                 raise _ExecutionError("lora_module_invalid", "LoRA strength must be in [0, 2].", stage="restore")
-            if float(strength_value) != 1.0:
-                raise _ExecutionError(
-                    "lora_strength_unsupported",
-                    "This local LTX worker accepts one verified adapter at its checkpoint strength; the requested LoRA strength cannot be applied safely.",
-                    stage="restore",
-                    remediation="Use a strength of 1.0 or select a worker build with explicit LoRA scale support.",
-                    recoverable=True,
+            try:
+                normalized_path = _validate_adapter_path(
+                    path,
+                    module_id=module.get("module_id"),
+                    manifest=model_hub_manifest,
                 )
-            active_lora_modules.append(module)
-        selected_lora_paths = [*legacy_lora_paths, *(str(module["path"]) for module in active_lora_modules)]
-        selected_lora_paths = list(dict.fromkeys(selected_lora_paths))
-        if len(selected_lora_paths) > 1:
-            raise _ExecutionError(
-                "lora_stacking_unsupported",
-                "The selected restoration worker can load one verified LoRA adapter at a time.",
-                stage="restore",
-                remediation="Disable all but one LoRA module and submit again.",
-                recoverable=True,
-            )
+            except ValueError as exc:
+                raise _ExecutionError(
+                    "lora_module_invalid",
+                    str(exc),
+                    stage="restore",
+                ) from exc
+            path_key = os.path.normcase(os.path.normpath(normalized_path))
+            if path_key in normalized_module_paths:
+                raise _ExecutionError("lora_module_invalid", "LoRA module paths must be unique.", stage="restore")
+            normalized_module_paths.add(path_key)
+            normalized_module = {**module, "path": normalized_path}
+            normalized_lora_modules.append(normalized_module)
+            if normalized_module.get("enabled") is True:
+                active_lora_modules.append(normalized_module)
+        effective_lora_strength = raw_lora_strength
+        if effective_lora_strength is None and len(active_lora_modules) == 1:
+            effective_lora_strength = float(active_lora_modules[0].get("strength", 1.0))
+        if effective_lora_strength is not None:
+            settings["lora_strength"] = float(effective_lora_strength)
+        selected_lora_paths: list[str] = []
+        seen_lora_paths: set[str] = set()
+        for path in [*normalized_legacy_paths, *(str(module["path"]) for module in active_lora_modules)]:
+            key = os.path.normcase(os.path.normpath(path))
+            if key not in seen_lora_paths:
+                selected_lora_paths.append(path)
+                seen_lora_paths.add(key)
+        if len(selected_lora_paths) > 32:
+            raise _ExecutionError("lora_module_invalid", "At most 32 LoRA adapters may be selected.", stage="restore")
         settings["lora_paths"] = selected_lora_paths
+        settings["lora_modules"] = normalized_lora_modules
         model_id = settings.get("model_id", "kiyo-ltx-v1.2")
         performance_mode = ctx.request.get("performance_mode")
         if performance_mode not in {"turbo_trt", "balanced", "cinema"}:
@@ -2726,6 +2841,11 @@ class ProductionV2Executor:
                     "device": device,
                     "worker": worker,
                     "config": active_config,
+                    "lora_strength": effective_lora_strength,
+                    "lora_modules": tuple(
+                        (str(module["path"]), float(module.get("strength", 1.0)))
+                        for module in active_lora_modules
+                    ),
                     "frame_sink": replacements.frame_sink,
                     "cancel_event": cancel_event,
                     "cancel_check": cancel_check,

@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +38,9 @@ class EngineResolution:
 
 _TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
+_SHORT_JIT_TEMP_LOCK = threading.RLock()
+_SHORT_JIT_TEMP_DEPTH = 0
+_SHORT_JIT_TEMP_ORIGINALS: dict[str, str | None] | None = None
 
 
 def _forbidden_roots() -> tuple[Path, ...]:
@@ -105,7 +109,7 @@ def _runtime_identity() -> tuple[str, str]:
                 driver = parts[1]
     except (OSError, subprocess.SubprocessError):
         pass
-    return _path_tag(gpu), _path_tag(driver)
+    return _path_tag(gpu, max_length=20), _path_tag(driver, max_length=16)
 
 
 def probe_wddm_mode() -> str | None:
@@ -146,28 +150,47 @@ def probe_trt_runtime_details(cache_dir: str | Path | None = None) -> dict[str, 
     }
 
 
-def _path_tag(value: str) -> str:
+def _path_tag(value: str, *, max_length: int = 48) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", value.strip()).strip("._-").casefold()
-    return cleaned[:48] or "unknown"
+    if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length < 1:
+        raise ValueError("max_length must be a positive integer")
+    return cleaned[:max_length] or "unknown"
 
 
 @contextmanager
 def short_jit_temp(cache_dir: str | Path | None = None) -> Iterator[Path]:
     """Temporarily direct JIT temp files to a short Nirmal-owned directory."""
+    global _SHORT_JIT_TEMP_DEPTH, _SHORT_JIT_TEMP_ORIGINALS
     root = get_cache_dir(cache_dir)
-    temp_dir = validate_cache_dir(root.parent.parent / "tmp" / "trt")
+    default_layout = (
+        root.parent.name.casefold() == "trt_cache"
+        and root.parent.parent.name.casefold() == "nirmalstudio"
+    )
+    temp_path = root.parent.parent / "tmp" / "trt" if default_layout else root / "tmp"
+    temp_dir = validate_cache_dir(temp_path)
     temp_dir.mkdir(parents=True, exist_ok=True)
-    previous = {name: os.environ.get(name) for name in ("TEMP", "TMP", "TMPDIR")}
-    try:
-        for name in previous:
-            os.environ[name] = str(temp_dir)
-        yield temp_dir
-    finally:
-        for name, value in previous.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+    names = ("TEMP", "TMP", "TMPDIR")
+    # Hold the re-entrant lock through the context so overlapping threads never
+    # observe or restore one another's temporary environment.
+    with _SHORT_JIT_TEMP_LOCK:
+        previous_scope = {name: os.environ.get(name) for name in names}
+        if _SHORT_JIT_TEMP_DEPTH == 0:
+            _SHORT_JIT_TEMP_ORIGINALS = previous_scope.copy()
+        _SHORT_JIT_TEMP_DEPTH += 1
+        try:
+            for name in names:
+                os.environ[name] = str(temp_dir)
+            yield temp_dir
+        finally:
+            _SHORT_JIT_TEMP_DEPTH -= 1
+            restore = _SHORT_JIT_TEMP_ORIGINALS if _SHORT_JIT_TEMP_DEPTH == 0 else previous_scope
+            for name, value in (restore or previous_scope).items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+            if _SHORT_JIT_TEMP_DEPTH == 0:
+                _SHORT_JIT_TEMP_ORIGINALS = None
 
 
 def static_shape_bucket_key(shape: tuple[int, ...] | list[int] | int) -> str:
@@ -355,7 +378,8 @@ def resolve_engine(
     if requested_trt is None or installed_trt != requested_trt:
         return EngineResolution(None, "pytorch_fp16", "TensorRT major/minor does not match the engine")
     runtime_cuda = _cuda_version()
-    if not runtime_cuda or runtime_cuda != cuda_version:
+    requested_cuda = cuda_version.replace(".", "_")
+    if not runtime_cuda or runtime_cuda.replace(".", "_") != requested_cuda:
         return EngineResolution(None, "pytorch_fp16", "CUDA version does not match the engine")
     entry = engine_cache_dir(
         model_name=model_name,
@@ -378,7 +402,13 @@ def resolve_engine(
     return EngineResolution(None, "pytorch_fp16", "No compatible prebuilt engine exists in the Nirmal cache")
 
 
-def _matching_artifact(root: Path, model_name: str, arch: str | None, trt_minor: str | None) -> bool:
+def _matching_artifact(
+    root: Path,
+    model_name: str,
+    arch: str | None,
+    trt_minor: str | None,
+    cuda_version: str | None = None,
+) -> bool:
     if not arch or not trt_minor:
         return False
     safe_root = validate_cache_dir(root)
@@ -388,6 +418,8 @@ def _matching_artifact(root: Path, model_name: str, arch: str | None, trt_minor:
     if not _is_within(model_dir.resolve(strict=False), safe_root):
         raise SafePathError("TensorRT model directory resolves outside the Nirmal cache root")
     marker = f"-{arch.casefold()}-trt{trt_minor}-"
+    if cuda_version:
+        marker += f"cuda{cuda_version.replace('.', '_')}-"
     for entry in model_dir.iterdir():
         if marker in entry.stem.casefold() and entry.is_file() and entry.suffix.casefold() in {".engine", ".ep"}:
             resolved = entry.resolve(strict=True)
@@ -419,15 +451,16 @@ def probe_trt_runtime(cache_dir: str | Path | None = None) -> dict[str, object]:
     except Exception:
         pass
     trt_minor = _trt_major_minor(trt_version)
+    cuda_version = _cuda_version()
     return {
         "tensorrt_installed": trt_version is not None,
         "tensorrt_version": trt_version,
         "cuda_arch": arch,
         "prebuilt_sm89_rfdetr_available": bool(
-            arch == "sm89" and _matching_artifact(root, "rfdetr", arch, trt_minor)
+            arch == "sm89" and _matching_artifact(root, "rfdetr", arch, trt_minor, cuda_version)
         ),
         "prebuilt_sm89_basicvsr_available": bool(
-            arch == "sm89" and _matching_artifact(root, "basicvsr", arch, trt_minor)
+            arch == "sm89" and _matching_artifact(root, "basicvsr", arch, trt_minor, cuda_version)
         ),
         "cache_dir": str(root),
     }

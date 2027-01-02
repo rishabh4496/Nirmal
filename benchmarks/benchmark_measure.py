@@ -57,6 +57,35 @@ class BenchmarkMeasurementError(RuntimeError):
     """Raised when a measurement cannot be captured honestly."""
 
 
+_SENSITIVE_COMMAND_FLAGS = frozenset(
+    {"--token", "--session-token", "--api-key", "--secret", "--password", "--key"}
+)
+
+
+def redact_command_args(command: Sequence[str]) -> list[str]:
+    """Return a display-safe command vector with secret flag values removed."""
+    redacted: list[str] = []
+    redact_next = False
+    for raw_part in command:
+        part = str(raw_part)
+        folded = part.casefold()
+        if redact_next:
+            redacted.append("<redacted>")
+            redact_next = False
+            continue
+        flag, separator, _value = part.partition("=")
+        if separator and flag.casefold() in _SENSITIVE_COMMAND_FLAGS:
+            redacted.append(f"{flag}=<redacted>")
+            continue
+        if separator and folded.startswith("--key="):
+            redacted.append(f"{part[:part.index('=')]}=<redacted>")
+            continue
+        redacted.append(part)
+        if folded in _SENSITIVE_COMMAND_FLAGS:
+            redact_next = True
+    return redacted
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -840,6 +869,27 @@ def run_measured_command(
             elapsed = time.perf_counter() - started
             if timeout_seconds is not None and elapsed >= timeout_seconds:
                 timed_out = True
+                children = []
+                if psutil_process is not None:
+                    try:
+                        children = psutil_process.children(recursive=True)
+                    except Exception:
+                        children = []
+                    for child in reversed(children):
+                        try:
+                            child.terminate()
+                        except Exception:
+                            pass
+                    if children and psutil is not None:
+                        try:
+                            _gone, alive = psutil.wait_procs(children, timeout=2)
+                        except Exception:
+                            alive = children
+                        for child in alive:
+                            try:
+                                child.kill()
+                            except Exception:
+                                pass
                 process.kill()
                 try:
                     process.wait(timeout=10)

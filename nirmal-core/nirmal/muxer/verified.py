@@ -19,6 +19,7 @@ Limits of this gate:
 from __future__ import annotations
 
 import hashlib
+import ntpath
 import os
 import re
 import threading
@@ -57,6 +58,15 @@ class VerifiedAssemblyRejectedError(FrameMuxContractError):
 
 def _reject(code: str, message: str) -> VerifiedAssemblyRejectedError:
     return VerifiedAssemblyRejectedError(message, code=code)
+
+
+def _extended_windows_source_path(source: str | Path) -> str:
+    source_text = str(source)
+    if ntpath.isabs(source_text) and len(source_text) >= 248 and not source_text.startswith("\\\\?\\"):
+        if source_text.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + source_text.lstrip("\\")
+        return "\\\\?\\" + source_text
+    return source_text
 
 
 def _file_sha256(path: Path, *, cancel_check: Callable[[], bool] | None = None) -> str:
@@ -100,7 +110,7 @@ def _hold_source_stable(source: Path) -> Iterator[None]:
         close_handle.restype = wintypes.BOOL
 
         handle = create_file(
-            str(source),
+            _extended_windows_source_path(source),
             0x80000000,  # GENERIC_READ
             0x00000001,  # FILE_SHARE_READ: deny new writes and deletes
             None,
@@ -264,7 +274,10 @@ def require_verified_assembly(
     if type(strict_auto_revert) is not bool:
         raise TypeError("strict_auto_revert must be a bool")
     results = _normalize_results(verification)
-    if strict_auto_revert:
+    effective_strict = strict_auto_revert or any(
+        getattr(result, "strict_auto_revert", False) is True for result in results
+    )
+    if effective_strict:
         _require_passed(results)
     for result in results:
         if result.source_sha256 != source_sha256:
@@ -313,7 +326,7 @@ def require_verified_assembly(
                     "replacement_content_mismatch",
                     f"replacement frame {frame_index} changed after Stage 3 verification",
                 )
-    return _verification_telemetry(results, strict_auto_revert=strict_auto_revert)
+    return _verification_telemetry(results, strict_auto_revert=effective_strict)
 
 
 def assemble_verified_output(

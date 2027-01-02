@@ -39,6 +39,7 @@ from benchmark_measure import (
     load_settings_json,
     probe_tool_versions,
     publish_json,
+    redact_command_args,
     resolve_runtime,
     run_measured_command,
     validate_fresh_path,
@@ -274,6 +275,7 @@ def _run_measure(args: argparse.Namespace) -> int:
         .replace("{result_json}", str(result_arg))
         for item in command
     ]
+    display_command = redact_command_args(command)
 
     read_only_roots = [Path(root).expanduser().resolve(strict=False) for root in args.read_only_root]
     temp_root: Path | None = None
@@ -340,7 +342,7 @@ def _run_measure(args: argparse.Namespace) -> int:
             "case_id": case_id,
             "stage": stage,
             "application": application,
-            "command": command,
+            "command": display_command,
             "input_paths": [item.path for item in pending],
             "result_json_path": str(result_json),
             "record_path": str(output),
@@ -403,7 +405,7 @@ def _run_measure(args: argparse.Namespace) -> int:
         title=title,
         stage=stage,
         application=application,
-        command=command,
+        command=display_command,
         started_at=run["started_at"],
         completed_at=run["completed_at"],
         generated_at=run["completed_at"],
@@ -712,7 +714,7 @@ def _render_record(record: dict[str, object]) -> list[str]:
     lines.append("- Command:")
     lines.append("")
     lines.append("```text")
-    lines.append(" ".join(record["command"]))
+    lines.append(" ".join(redact_command_args(record["command"])))
     lines.append("```")
     notes = record.get("notes") or []
     if notes:
