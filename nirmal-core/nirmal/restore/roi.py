@@ -437,8 +437,15 @@ def _rasterize_polygon_mask(np: Any, shape: PolygonShape, crop_rect: CropRect) -
     return inside
 
 
-def _polygon_feather_alpha(np: Any, inside: Any, feather_px: int) -> Any:
-    """Compute raised-cosine outward feather for a boolean mask without scipy/cv2."""
+def _polygon_feather_alpha(
+    np: Any,
+    inside: Any,
+    feather_px: int,
+    *,
+    mode: FeatherMode = "raised_cosine",
+    sigma_px: float | None = None,
+) -> Any:
+    """Compute raised-cosine or Gaussian outward feather for a boolean mask without scipy/cv2."""
     h, w = inside.shape
     if feather_px <= 0:
         return inside.astype(np.float32)
@@ -479,8 +486,7 @@ def _polygon_feather_alpha(np: Any, inside: Any, feather_px: int) -> Any:
             view = sub_d2[dst_y0:dst_y1, dst_x0:dst_x1]
             np.minimum(view, np.where(hit, d2, view), out=view)
     dist = np.sqrt(dist_sq)
-    t = np.clip(1.0 - dist / float(feather_px), 0.0, 1.0)
-    return (0.5 - 0.5 * np.cos(np.pi * t)).astype(np.float32)
+    return _distance_to_alpha_np(np, dist, feather_px, mode=mode, sigma_px=sigma_px)
 
 
 def _apply_interior_border_taper(
@@ -545,6 +551,10 @@ def _distance_to_alpha_np(
 def _ramp_1d_np(np: Any, length: int, border_px: int, mode: FeatherMode, sigma_px: float | None) -> Any:
     if border_px <= 0:
         return np.ones(length, dtype=np.float32)
+    if length == 1:
+        return np.ones(1, dtype=np.float32)
+    if length == 2:
+        return np.full(2, 0.5, dtype=np.float32)
     eff = min(border_px, max(1, length // 2))
     coords = np.arange(length, dtype=np.float32)
     edge_dist = np.minimum(coords, (length - 1) - coords)
@@ -635,7 +645,7 @@ def build_feather_mask(
     for poly in polygons:
         inside = _rasterize_polygon_mask(np, poly, crop_rect)
         if np.any(inside):
-            poly_alpha = _polygon_feather_alpha(np, inside, feather_px)
+            poly_alpha = _polygon_feather_alpha(np, inside, feather_px, mode=mode, sigma_px=sigma_px)
             np.maximum(alpha, poly_alpha, out=alpha)
 
     alpha = _apply_interior_border_taper(np, alpha, crop_rect, frame_width, frame_height, feather_px)
@@ -674,6 +684,10 @@ def _distance_to_alpha_torch(
 def _ramp_1d_torch(torch: Any, length: int, border_px: int, mode: FeatherMode, sigma_px: float | None, device: Any, dtype: Any) -> Any:
     if border_px <= 0:
         return torch.ones(length, device=device, dtype=dtype)
+    if length == 1:
+        return torch.ones(1, device=device, dtype=dtype)
+    if length == 2:
+        return torch.full((2,), 0.5, device=device, dtype=dtype)
     eff = min(border_px, max(1, length // 2))
     coords = torch.arange(length, device=device, dtype=dtype)
     edge_dist = torch.minimum(coords, (length - 1) - coords)

@@ -17,12 +17,13 @@ import queue
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -1120,6 +1121,7 @@ class LtxWorkerClient:
                 runtime=parsed_result.runtime,
             )
         finally:
+            active_exc = sys.exc_info()[1]
             shm_cleanup_error: Exception | None = None
             if shared_ring is not None:
                 try:
@@ -1128,16 +1130,30 @@ class LtxWorkerClient:
                     shm_cleanup_error = exc
             cleanup_error = _cleanup_work_dir(work_dir)
             if shm_cleanup_error is not None:
-                raise LtxWorkerError(
-                    "LTX shared-memory input could not be unlinked and closed.",
-                    code=LtxWorkerErrorCode.CLEANUP_FAILED,
-                    details={"request_id": req_id, "cleanup_error": str(shm_cleanup_error)},
-                ) from shm_cleanup_error
+                if active_exc is None:
+                    raise LtxWorkerError(
+                        "LTX shared-memory input could not be unlinked and closed.",
+                        code=LtxWorkerErrorCode.CLEANUP_FAILED,
+                        details={"request_id": req_id, "cleanup_error": str(shm_cleanup_error)},
+                    ) from shm_cleanup_error
+                logger.warning(
+                    "LTX shared-memory cleanup failed for request %s while handling %s: %s",
+                    req_id,
+                    type(active_exc).__name__,
+                    shm_cleanup_error,
+                )
             if cleanup_error is not None:
-                raise LtxWorkerError(
-                    "LTX worker request files could not be removed from temporary storage.",
-                    code=LtxWorkerErrorCode.CLEANUP_FAILED,
-                    details={"request_id": req_id},
+                if active_exc is None:
+                    raise LtxWorkerError(
+                        "LTX worker request files could not be removed from temporary storage.",
+                        code=LtxWorkerErrorCode.CLEANUP_FAILED,
+                        details={"request_id": req_id},
+                    )
+                logger.warning(
+                    "LTX temp directory cleanup failed for request %s while handling %s: %s",
+                    req_id,
+                    type(active_exc).__name__,
+                    cleanup_error,
                 )
 
 

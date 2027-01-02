@@ -11,6 +11,7 @@ keeping the observed averages. Flat censor rectangles carry no such signal, so
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 from collections.abc import Callable, Sequence
@@ -279,7 +280,12 @@ class MosaicFaceRecoverer:
         self._grid_context: tuple[int, tuple[int, int]] | None = None
 
     def close(self) -> None:
-        self.client.close()
+        try:
+            self.client.close()
+        finally:
+            close_landmarker = getattr(self.landmarker, "close", None)
+            if callable(close_landmarker):
+                close_landmarker()
 
     def restore_batch(
         self,
@@ -891,6 +897,14 @@ class CensorInpainter:
 
     def close(self) -> None:
         self._model = None
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 def _nearby(shots: Sequence[int], index: int, reach: int) -> range:

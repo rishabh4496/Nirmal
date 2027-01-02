@@ -14,6 +14,7 @@ Strictly truthful:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import math
 import threading
 from collections.abc import Callable, Sequence
@@ -674,7 +675,16 @@ def restore_span(
                 error_message=direct_avail.reason or "Direct diffusion rescue engine is unavailable.",
             )
     else:
-        availability = worker.check_availability(adapter_path=config.adapter_path)
+        avail_kwargs: dict[str, Any] = {"adapter_path": config.adapter_path}
+        try:
+            sig = inspect.signature(worker.check_availability)
+            if "lora_modules" in sig.parameters or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                avail_kwargs["lora_modules"] = lora_modules
+        except (TypeError, ValueError):
+            pass
+        availability = worker.check_availability(**avail_kwargs)
         if not availability.available:
             err_code = availability.code or LtxWorkerErrorCode.RUNTIME_UNAVAILABLE.value
             err_msg = availability.reason or "LTX restoration runtime or weights are unavailable."

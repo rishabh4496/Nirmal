@@ -223,7 +223,16 @@ class FaceRestorerClient:
             if onnx_path is not None:
                 try:
                     available = set(ort.get_available_providers())
-                    providers = (["CUDAExecutionProvider"] if "CUDAExecutionProvider" in available else []) + ["CPUExecutionProvider"]
+                    if selected_device.type == "cuda" and "CUDAExecutionProvider" in available:
+                        preload = getattr(ort, "preload_dlls", None)
+                        if callable(preload):
+                            try:
+                                preload(cuda=True, cudnn=True)
+                            except Exception:
+                                pass
+                        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                    else:
+                        providers = ["CPUExecutionProvider"]
                     session = ort.InferenceSession(str(onnx_path), providers=providers)
                     input_meta = session.get_inputs()[0]
                     output_meta = session.get_outputs()[0]
@@ -738,6 +747,18 @@ class FaceRestorerClient:
             if not isinstance(requested, int) or isinstance(requested, bool) or requested < 1:
                 raise ValueError("batch_size must be a positive integer.")
             return requested
+        if self._backend == "gpen_onnx" and self._onnx_session is not None:
+            try:
+                input_shape = self._onnx_session.get_inputs()[0].shape
+                if (
+                    input_shape
+                    and isinstance(input_shape[0], int)
+                    and not isinstance(input_shape[0], bool)
+                    and input_shape[0] == 1
+                ):
+                    return 1
+            except Exception:
+                pass
         torch = self._torch
         is_cuda = (
             torch is not None
@@ -801,10 +822,25 @@ class FaceRestorerClient:
             model_h = int(shape[2]) if len(shape) == 4 and isinstance(shape[2], int) else 512
             model_w = int(shape[3]) if len(shape) == 4 and isinstance(shape[3], int) else 512
             model_input = torch.nn.functional.interpolate(tensor, size=(model_h, model_w), mode="bilinear", align_corners=False)
-            signed = "float" in str(input_meta.type).casefold()
-            if signed:
+            input_type = str(input_meta.type).casefold()
+            if "float16" in input_type:
                 model_input = model_input.mul(2.0).sub(1.0)
-            output = session.run([self._onnx_output_name], {self._onnx_input_name: model_input.detach().cpu().numpy()})[0]
+                np_dtype = np.float16
+            elif "double" in input_type or "float64" in input_type:
+                model_input = model_input.mul(2.0).sub(1.0)
+                np_dtype = np.float64
+            elif "float" in input_type:
+                model_input = model_input.mul(2.0).sub(1.0)
+                np_dtype = np.float32
+            elif "uint8" in input_type:
+                model_input = model_input.mul(255.0).round().clamp(0.0, 255.0)
+                np_dtype = np.uint8
+            else:
+                np_dtype = np.float32
+            onnx_feed = np.ascontiguousarray(
+                model_input.contiguous().detach().cpu().numpy().astype(np_dtype, copy=False)
+            )
+            output = session.run([self._onnx_output_name], {self._onnx_input_name: onnx_feed})[0]
             result = torch.from_numpy(np.asarray(output, dtype=np.float32)).to(device=tensor.device)
             if result.ndim != 4 or result.shape[1] != 3:
                 raise ValueError(f"GPEN ONNX output has unsupported shape {tuple(result.shape)}")
@@ -816,13 +852,13 @@ class FaceRestorerClient:
             result = result * (1.0 - float(effective_fidelity)) + tensor * float(effective_fidelity)
             return result.clamp(0.0, 1.0).mul(255.0)
 
+        source_01 = tensor
         assert self._model is not None
         # Official CodeFormer and GFPGAN checkpoints are trained on [-1, 1] RGB inputs
         # and produce [-1, 1] outputs. Only normalize real Spandrel models (fake test
         # stubs operating in [0, 1] remain compatible when _descriptor is None).
         uses_signed_range = self._descriptor is not None and self._backend in {"codeformer", "gfpgan"}
-        if uses_signed_range:
-            tensor = tensor * 2.0 - 1.0
+        model_input = tensor * 2.0 - 1.0 if uses_signed_range else tensor
         model_kwargs = self._model_kwargs
         if fidelity_weight is not None:
             if not math.isfinite(fidelity_weight) or not 0.0 <= fidelity_weight <= 1.0:
@@ -848,13 +884,13 @@ class FaceRestorerClient:
                 raise ValueError(f"The face model returned shape {shape}; expected ({int(inp.shape[0])}, 3, 512, 512).")
             return res
 
-        output = _invoke(tensor, run_fp16)
+        output = _invoke(model_input, run_fp16)
         if run_fp16 and not bool(torch.isfinite(output).all()):
             output = output.detach().to(dtype=torch.float32).clone()
             finite_per_item = torch.isfinite(output).reshape(batch_size, -1).all(dim=1)
             for idx in range(batch_size):
                 if not bool(finite_per_item[idx]):
-                    retry = _invoke(tensor[idx : idx + 1], False)
+                    retry = _invoke(model_input[idx : idx + 1], False)
                     if not bool(torch.isfinite(retry).all()):
                         raise ValueError("The face model returned NaN or Inf values.")
                     output[idx : idx + 1] = retry.detach().to(dtype=torch.float32)
@@ -867,8 +903,8 @@ class FaceRestorerClient:
         else:
             out_f32 = out_f32.clamp(0.0, 1.0)
         if self._backend == "gfpgan":
-            out_f32 = out_f32 * (1.0 - float(effective_fidelity)) + tensor * float(effective_fidelity)
-        return out_f32.mul(255.0)
+            out_f32 = out_f32 * (1.0 - float(effective_fidelity)) + source_01 * float(effective_fidelity)
+        return out_f32.clamp(0.0, 1.0).mul(255.0)
 
     def restore_aligned_batch(self, batch_t: object, *, fidelity_weight: float | None = None) -> object:
         """Restore FFHQ-aligned faces given as (B, 3, 512, 512) floats in [0, 255]."""
