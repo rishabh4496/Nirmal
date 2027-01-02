@@ -396,6 +396,7 @@ def encode_part(
             str(source),
             window_size=_PLUMBING_WINDOW_SIZE,
             context=context_frames,
+            start_frame=spec.start_frame,
         ):
             core_start = max(decoded_window.start, spec.start_frame)
             core_end = min(decoded_window.end, spec.end_frame + 1)

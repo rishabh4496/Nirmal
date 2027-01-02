@@ -580,6 +580,89 @@ def _copy_color_properties(src_cctx: Any, dst_cctx: Any) -> None:
             pass
 
 
+def _pixel_format_bit_depth(pixel_format: Any) -> int:
+    name = str(getattr(pixel_format, "name", pixel_format) or "").casefold()
+    if name in {"p010le", "p010be", "p210le", "p210be", "nv20le"}:
+        return 10
+    if name in {"p016le", "p016be", "p216le", "p216be"}:
+        return 16
+    if name in {"rgb48le", "rgb48be", "bgr48le", "bgr48be"}:
+        return 16
+    import re
+
+    match = re.search(r"yuv\d*p(10|12|14|16)|(?:gbrp|gbrap|p|rgb|bgr|gray)(10|12|14|16)", name)
+    return int(next(value for value in match.groups() if value)) if match else 8
+
+
+def _codec_bit_depth(codec_context: Any) -> int:
+    raw_depth = getattr(codec_context, "bits_per_raw_sample", None)
+    try:
+        depth = int(raw_depth or 0)
+    except (TypeError, ValueError):
+        depth = 0
+    if depth > 0:
+        return depth
+    pixel_format = getattr(codec_context, "format", None)
+    components = getattr(pixel_format, "components", ()) if pixel_format is not None else ()
+    component_depths = [int(getattr(component, "bits", 0) or 0) for component in components]
+    return max(component_depths, default=0) or _pixel_format_bit_depth(pixel_format)
+
+
+def _requires_even_dimensions(pixel_format: str, width: int, height: int) -> bool:
+    normalized = pixel_format.casefold()
+    is_420 = normalized.startswith("yuv420p") or normalized in {
+        "nv12", "nv21", "p010le", "p016le", "yuvj420p",
+    }
+    if is_420:
+        return width % 2 != 0 or height % 2 != 0
+    is_422 = normalized.startswith("yuv422p") or normalized in {"p210le", "p216le", "nv16", "nv20le"}
+    return is_422 and width % 2 != 0
+
+
+def _hdr_output_error(codec_context: Any, output_pixel_format: str) -> str | None:
+    source_bit_depth = _codec_bit_depth(codec_context)
+    transfer_tag = _normalize_color_tag("color_trc", getattr(codec_context, "color_trc", None))
+    if (
+        transfer_tag in {"16", "18"}
+        and source_bit_depth > 8
+        and _pixel_format_bit_depth(output_pixel_format) <= 8
+    ):
+        return (
+            f"Preserving {source_bit_depth}-bit HDR requires a 10-bit-or-higher output pixel format; "
+            f"{output_pixel_format!r} would truncate HDR precision."
+        )
+    return None
+
+
+def _select_video_encoder(av: Any, requested: str) -> str | None:
+    """Use an available H.264 encoder when the configured libx264 is absent."""
+    if requested in av.codecs_available:
+        return requested
+    if requested != "libx264":
+        return None
+    for candidate in ("h264_nvenc", "libx264", "libopenh264", "h264_mf"):
+        if candidate in av.codecs_available:
+            try:
+                codec = av.codec.Codec(candidate, "w")
+            except Exception:
+                continue
+            if getattr(codec, "type", "video") == "video":
+                return candidate
+    return None
+
+
+def _codec_options_for_encoder(encoder: str, options: tuple[tuple[str, str], ...]) -> dict[str, str]:
+    selected = dict(options)
+    if encoder == "h264_nvenc":
+        crf = selected.pop("crf", None)
+        if crf is not None:
+            selected.setdefault("cq", crf)
+    elif encoder != "libx264":
+        selected.pop("crf", None)
+        selected.pop("preset", None)
+    return selected
+
+
 _COLOR_UNSPECIFIED = {
     "color_primaries": {2},
     "color_trc": {2},
@@ -981,11 +1064,12 @@ def mux_video_with_replacements(
             error_code="output_exists",
             error_message=f"Output file already exists and overwrite is False: {output}",
         )
-    if config.video_codec not in av.codecs_available:
+    output_video_codec = _select_video_encoder(av, config.video_codec)
+    if output_video_codec is None:
         return _result(
             FrameMuxStatus.UNAVAILABLE,
             error_code="encoder_unavailable",
-            error_message=f"Requested video encoder {config.video_codec!r} is not available in PyAV.",
+            error_message=f"Requested video encoder {config.video_codec!r} and supported H.264 fallbacks are not available in PyAV.",
         )
     if config.output_format is not None and config.output_format not in av.formats_available:
         return _result(
@@ -1096,12 +1180,21 @@ def mux_video_with_replacements(
                     error_code="invalid_source_dimensions",
                     error_message=f"Source video has invalid dimensions ({width}x{height}).",
                 )
-            if config.pix_fmt.casefold() in {"yuv420p", "yuv420p10le", "yuv422p", "nv12", "p010le", "yuvj420p"} and (width % 2 != 0 or height % 2 != 0):
+            if _requires_even_dimensions(config.pix_fmt, width, height):
                 return _result(
                     FrameMuxStatus.FAILED,
                     src_codec=src_video_codec,
                     error_code="unsupported_dimensions",
                     error_message=f"Pixel format {config.pix_fmt!r} requires even dimensions, got {width}x{height}.",
+                )
+            hdr_output_error = _hdr_output_error(in_vs.cctx, config.pix_fmt)
+            if hdr_output_error is not None:
+                return _result(
+                    FrameMuxStatus.FAILED,
+                    src_codec=src_video_codec,
+                    out_codec=output_video_codec,
+                    error_code="hdr_bit_depth_unsupported",
+                    error_message=hdr_output_error,
                 )
             if replacements.expected_hw is not None and replacements.expected_hw != (height, width):
                 return _result(
@@ -1169,12 +1262,12 @@ def mux_video_with_replacements(
                 if container_meta:
                     oc.metadata.update(container_meta)
 
-                out_vs = oc.add_stream(config.video_codec, rate=enc_rate)
+                out_vs = oc.add_stream(output_video_codec, rate=enc_rate)
                 out_vs.cctx.width = width
                 out_vs.cctx.height = height
                 out_vs.cctx.pix_fmt = config.pix_fmt
                 out_vs.cctx.time_base = src_tb
-                out_vs.cctx.options = {k: v for k, v in config.codec_options}
+                out_vs.cctx.options = _codec_options_for_encoder(output_video_codec, config.codec_options)
                 _copy_color_properties(in_vs.cctx, out_vs.cctx)
                 if config.preserve_metadata:
                     v_meta = _filtered_metadata(in_vs.metadata)
@@ -1211,7 +1304,7 @@ def mux_video_with_replacements(
                     return _result(
                         FrameMuxStatus.UNAVAILABLE,
                         src_codec=src_video_codec,
-                        out_codec=config.video_codec,
+                        out_codec=output_video_codec,
                         error_code="codec_container_unsupported",
                         error_message=f"Output container does not support stream-copying source track: {exc}",
                     )
@@ -1227,7 +1320,7 @@ def mux_video_with_replacements(
                             replaced=replaced_count,
                             passthrough=passthrough_count,
                             src_codec=src_video_codec,
-                            out_codec=config.video_codec,
+                            out_codec=output_video_codec,
                             audio_copied=audio_copied,
                             subtitle_copied=subtitle_copied,
                             video_reencoded=video_reencoded,
@@ -1245,7 +1338,7 @@ def mux_video_with_replacements(
                                     replaced=replaced_count,
                                     passthrough=passthrough_count,
                                     src_codec=src_video_codec,
-                                    out_codec=config.video_codec,
+                                    out_codec=output_video_codec,
                                     audio_copied=audio_copied,
                                     subtitle_copied=subtitle_copied,
                                     video_reencoded=video_reencoded,
@@ -1259,7 +1352,7 @@ def mux_video_with_replacements(
                                     replaced=replaced_count,
                                     passthrough=passthrough_count,
                                     src_codec=src_video_codec,
-                                    out_codec=config.video_codec,
+                                    out_codec=output_video_codec,
                                     video_reencoded=video_reencoded,
                                     error_code="missing_frame_timestamp",
                                     error_message=f"Source video frame {total_frames} is missing PTS.",
@@ -1349,7 +1442,7 @@ def mux_video_with_replacements(
             return _result(
                 FrameMuxStatus.FAILED,
                 src_codec=src_video_codec,
-                out_codec=config.video_codec,
+                out_codec=output_video_codec,
                 video_reencoded=video_reencoded,
                 error_code="empty_source_video",
                 error_message="Source video stream decoded zero frames.",
@@ -1363,7 +1456,7 @@ def mux_video_with_replacements(
                 replaced=replaced_count,
                 passthrough=passthrough_count,
                 src_codec=src_video_codec,
-                out_codec=config.video_codec,
+                out_codec=output_video_codec,
                 video_reencoded=video_reencoded,
                 error_code="replacement_out_of_range",
                 error_message=(
@@ -1381,7 +1474,7 @@ def mux_video_with_replacements(
                 replaced=replaced_count,
                 passthrough=passthrough_count,
                 src_codec=src_video_codec,
-                out_codec=config.video_codec,
+                out_codec=output_video_codec,
                 video_reencoded=video_reencoded,
                 error_code="unconsumed_replacements",
                 error_message=f"Some replacement frames were never consumed: {unconsumed[:8]}",
@@ -1412,7 +1505,7 @@ def mux_video_with_replacements(
                 replaced=replaced_count,
                 passthrough=passthrough_count,
                 src_codec=src_video_codec,
-                out_codec=config.video_codec,
+                out_codec=output_video_codec,
                 audio_copied=audio_copied,
                 subtitle_copied=subtitle_copied,
                 metadata_preserved=metadata_ok if config.preserve_metadata else False,
@@ -1432,7 +1525,7 @@ def mux_video_with_replacements(
                 replaced=replaced_count,
                 passthrough=passthrough_count,
                 src_codec=src_video_codec,
-                out_codec=config.video_codec,
+                out_codec=output_video_codec,
                 audio_copied=audio_copied,
                 subtitle_copied=subtitle_copied,
                 error_code="frame_mux_cancelled",
@@ -1451,7 +1544,7 @@ def mux_video_with_replacements(
                 replaced=replaced_count,
                 passthrough=passthrough_count,
                 src_codec=src_video_codec,
-                out_codec=config.video_codec,
+                out_codec=output_video_codec,
                 audio_copied=audio_copied,
                 subtitle_copied=subtitle_copied,
                 error_code="frame_mux_cancelled",
@@ -1465,7 +1558,7 @@ def mux_video_with_replacements(
             replaced=replaced_count,
             passthrough=passthrough_count,
             src_codec=src_video_codec,
-            out_codec=config.video_codec,
+            out_codec=output_video_codec,
             audio_copied=audio_copied,
             subtitle_copied=subtitle_copied,
             metadata_preserved=(metadata_ok if config.preserve_metadata else False),
@@ -1479,7 +1572,7 @@ def mux_video_with_replacements(
             replaced=replaced_count,
             passthrough=passthrough_count,
             src_codec=src_video_codec,
-            out_codec=config.video_codec,
+            out_codec=output_video_codec,
             video_reencoded=video_reencoded,
             error_code=exc.code,
             error_message=exc.message,
@@ -1491,7 +1584,7 @@ def mux_video_with_replacements(
             replaced=replaced_count,
             passthrough=passthrough_count,
             src_codec=src_video_codec,
-            out_codec=config.video_codec,
+            out_codec=output_video_codec,
             video_reencoded=video_reencoded,
             error_code=exc.code,
             error_message=exc.message,
@@ -1503,7 +1596,7 @@ def mux_video_with_replacements(
             replaced=replaced_count,
             passthrough=passthrough_count,
             src_codec=src_video_codec,
-            out_codec=config.video_codec,
+            out_codec=output_video_codec,
             video_reencoded=video_reencoded,
             error_code=exc.code,
             error_message=exc.message,
@@ -1515,7 +1608,7 @@ def mux_video_with_replacements(
             replaced=replaced_count,
             passthrough=passthrough_count,
             src_codec=src_video_codec,
-            out_codec=config.video_codec,
+            out_codec=output_video_codec,
             video_reencoded=video_reencoded,
             error_code="frame_mux_failed",
             error_message=f"Muxing failed ({type(exc).__name__}): {exc}",

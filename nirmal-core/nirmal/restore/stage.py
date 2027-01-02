@@ -817,6 +817,7 @@ def restore_span(
             expected_width=frame_width,
             expected_height=frame_height,
             cancel_check=lambda: _is_cancelled(cancel_event, cancel_check),
+            seek_preroll=True,
         )
         orig_buffer: dict[int, Any] = {}
         overlap_parts: dict[int, list[_OverlapPart]] = {}

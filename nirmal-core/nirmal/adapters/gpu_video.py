@@ -11,10 +11,12 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import queue
 import shutil
 import signal
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -130,8 +132,19 @@ def parse_stream_metadata(
     if bit_depth <= 0 and pix_fmt:
         import re
 
-        match = re.search(r"(?:p|yuv|gbrp)(10|12|14|16)", pix_fmt)
-        bit_depth = int(match.group(1)) if match else 8
+        if pix_fmt.casefold() in {"p010le", "p010be", "p210le", "p210be", "nv20le"}:
+            bit_depth = 10
+        elif pix_fmt.casefold() in {"p016le", "p016be", "p216le", "p216be"}:
+            bit_depth = 16
+        else:
+            match = re.search(
+                r"yuv\d*p(10|12|14|16)|(?:gbrp|gbrap|p|rgb|bgr|gray)(10|12|14|16)",
+                pix_fmt.casefold(),
+            )
+            if pix_fmt.casefold() in {"rgb48le", "rgb48be", "bgr48le", "bgr48be"}:
+                bit_depth = 16
+            else:
+                bit_depth = int(next(value for value in match.groups() if value)) if match else 8
     color = VideoColorMetadata(
         primaries=_string_or_none(selected.get("color_primaries")),
         transfer=_string_or_none(selected.get("color_transfer")),
@@ -373,59 +386,65 @@ def _iter_pynv(
     device = torch.device("cuda", device_index)
     current_stream = torch.cuda.current_stream(device=device)
     index = 0
+    batch_size = 8
+    pending_gpu_work = False
     try:
         while True:
             if cancel_check is not None and cancel_check():
                 raise GpuVideoIOError("PyNvVideoCodec decode cancelled")
-            batch = decoder.get_batch_frames(1)
+            batch = decoder.get_batch_frames(batch_size)
             if not batch:
                 break
-            decoded = batch[0]
-            try:
-                rgb = torch.from_dlpack(decoded)
-            except Exception as exc:
-                raise GpuVideoIOError(f"PyNvVideoCodec DLPack export failed: {exc}") from exc
-            if rgb.device.type != "cuda" or rgb.dtype != torch.uint8 or rgb.ndim != 3:
-                raise GpuVideoIOError("PyNvVideoCodec returned an unsupported CUDA RGB surface")
-            if rgb.shape[-1] == 3:
-                chw = rgb.permute(2, 0, 1)
-            elif rgb.shape[0] == 3:
-                chw = rgb
-            else:
-                raise GpuVideoIOError(f"PyNvVideoCodec RGB surface has unexpected shape {tuple(rgb.shape)}")
-            normalized = chw.to(torch.float32).div_(255.0)
-            pts_value = getattr(decoded, "timestamp", None)
-            if pts_value is None:
-                get_pts = getattr(decoded, "getPTS", None)
-                pts_value = get_pts() if callable(get_pts) else None
-            if index >= len(stamps):
-                raise GpuVideoIOError("PyNvVideoCodec emitted more frames than the probed PTS table")
-            stamp_pts, stamp_dts, duration = stamps[index]
-            if pts_value is None:
-                pts_value = stamp_pts
-            if pts_value is None:
-                raise GpuVideoIOError("PyNvVideoCodec and ffprobe did not return a presentation timestamp")
-            if stamp_pts is not None and int(pts_value) != stamp_pts:
-                raise GpuVideoIOError("PyNvVideoCodec PTS differs from the source ffprobe timeline")
-            # Decoded surfaces are decoder-owned. Finish the consumer work before
-            # asking NVDEC for another surface so it cannot recycle this buffer.
-            current_stream.synchronize()
-            yield VideoFrame(
-                index=index,
-                pixels=normalized,
-                pts=int(pts_value),
-                dts=stamp_dts,
-                duration=duration,
-                time_base=metadata.time_base,
-                color=metadata.color,
-                io_backend="pynvcodec",
-            )
-            index += 1
+            for decoded in batch:
+                try:
+                    rgb = torch.from_dlpack(decoded)
+                except Exception as exc:
+                    raise GpuVideoIOError(f"PyNvVideoCodec DLPack export failed: {exc}") from exc
+                if rgb.device.type != "cuda" or rgb.dtype != torch.uint8 or rgb.ndim != 3:
+                    raise GpuVideoIOError("PyNvVideoCodec returned an unsupported CUDA RGB surface")
+                if rgb.shape[-1] == 3:
+                    chw = rgb.permute(2, 0, 1)
+                elif rgb.shape[0] == 3:
+                    chw = rgb
+                else:
+                    raise GpuVideoIOError(f"PyNvVideoCodec RGB surface has unexpected shape {tuple(rgb.shape)}")
+                normalized = chw.to(torch.float32).div_(255.0)
+                pts_value = getattr(decoded, "timestamp", None)
+                if pts_value is None:
+                    get_pts = getattr(decoded, "getPTS", None)
+                    pts_value = get_pts() if callable(get_pts) else None
+                if index >= len(stamps):
+                    raise GpuVideoIOError("PyNvVideoCodec emitted more frames than the probed PTS table")
+                stamp_pts, stamp_dts, duration = stamps[index]
+                if pts_value is None:
+                    pts_value = stamp_pts
+                if pts_value is None:
+                    raise GpuVideoIOError("PyNvVideoCodec and ffprobe did not return a presentation timestamp")
+                if stamp_pts is not None and int(pts_value) != stamp_pts:
+                    raise GpuVideoIOError("PyNvVideoCodec PTS differs from the source ffprobe timeline")
+                # The decoder batch retains its surfaces while consumer work is
+                # queued. Synchronize only before that batch can be recycled.
+                pending_gpu_work = True
+                yield VideoFrame(
+                    index=index,
+                    pixels=normalized,
+                    pts=int(pts_value),
+                    dts=stamp_dts,
+                    duration=duration,
+                    time_base=metadata.time_base,
+                    color=metadata.color,
+                    io_backend="pynvcodec",
+                )
+                index += 1
+            if pending_gpu_work:
+                current_stream.synchronize()
+                pending_gpu_work = False
         if index != len(stamps):
             raise GpuVideoIOError(f"PyNvVideoCodec emitted {index} frames but ffprobe found {len(stamps)}")
     finally:
         del decoder
-        current_stream.synchronize()
+        if pending_gpu_work:
+            current_stream.synchronize()
 
 
 def _terminate_process_tree(process: subprocess.Popen[bytes], grace_seconds: float = 2.0) -> None:
@@ -620,28 +639,73 @@ def _probe_frame_stamps(
     command = [
         _tool("ffprobe", ffprobe_path), "-v", "error", "-select_streams", f"v:{metadata.stream_ordinal}",
         "-show_frames", "-show_entries", "frame=pts,best_effort_timestamp,pkt_dts,pkt_duration,duration",
-        "-of", "json", metadata.path,
+        "-of", "compact=p=0:nk=0", metadata.path,
     ]
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise GpuVideoIOError(f"Could not probe frame timestamps ({type(exc).__name__}): {exc}") from exc
-    if result.returncode:
-        raise GpuVideoIOError(f"ffprobe frame timestamp query failed ({result.returncode}): {result.stderr[-2048:]}")
-    try:
-        frames = json.loads(result.stdout).get("frames")
-    except (json.JSONDecodeError, AttributeError) as exc:
-        raise GpuVideoIOError(f"ffprobe returned invalid frame timestamp data: {exc}") from exc
-    if not isinstance(frames, list):
-        raise GpuVideoIOError("ffprobe returned no frame timestamp list")
+    process: subprocess.Popen[str] | None = None
     stamps: list[tuple[int | None, int | None, int | None]] = []
-    for frame in frames:
-        if not isinstance(frame, Mapping):
-            raise GpuVideoIOError("ffprobe returned a malformed frame timestamp row")
-        pts = _optional_int(frame.get("pts"))
-        if pts is None:
-            pts = _optional_int(frame.get("best_effort_timestamp"))
-        stamps.append((pts, _optional_int(frame.get("pkt_dts")), _optional_int(frame.get("pkt_duration") or frame.get("duration"))))
+    output_queue: queue.Queue[str | None] = queue.Queue(maxsize=16)
+    reader_thread: threading.Thread | None = None
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert process.stdout is not None
+        def read_stdout() -> None:
+            assert process is not None and process.stdout is not None
+            try:
+                for line in process.stdout:
+                    output_queue.put(line)
+            finally:
+                output_queue.put(None)
+
+        reader_thread = threading.Thread(target=read_stdout, name="nirmal-ffprobe-stamps", daemon=True)
+        reader_thread.start()
+        deadline = time.monotonic() + 120.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, 120)
+            try:
+                line = output_queue.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise subprocess.TimeoutExpired(command, 120) from exc
+            if line is None:
+                break
+            fields: dict[str, str] = {}
+            for item in line.strip().split("|"):
+                key, separator, value = item.partition("=")
+                if separator:
+                    fields[key] = value
+            if not fields:
+                continue
+            pts = _optional_int(fields.get("pts"))
+            if pts is None:
+                pts = _optional_int(fields.get("best_effort_timestamp"))
+            duration = _optional_int(fields.get("pkt_duration"))
+            if duration is None:
+                duration = _optional_int(fields.get("duration"))
+            stamps.append((pts, _optional_int(fields.get("pkt_dts")), duration))
+        return_code = process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        reader_thread.join(timeout=1.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait()
+        if reader_thread is not None:
+            reader_thread.join(timeout=1.0)
+        raise GpuVideoIOError(f"Could not probe frame timestamps ({type(exc).__name__}): {exc}") from exc
+    finally:
+        if process is not None and process.stdout is not None:
+            process.stdout.close()
+    if return_code:
+        raise GpuVideoIOError(f"ffprobe frame timestamp query failed ({return_code})")
+    if not stamps:
+        raise GpuVideoIOError("ffprobe returned no frame timestamp list")
     return tuple(stamps)
 
 
@@ -785,6 +849,15 @@ class GpuVideoReader:
 
     def _iter_candidate(self, candidate: str) -> Iterator[VideoFrame]:
         if candidate == "pynvcodec":
+            if self.metadata.bit_depth > 8:
+                # SimpleDecoder's RGB output is uint8. Preserve HDR/high-bit-depth
+                # input through PyAV's rgb48le conversion instead of truncating it.
+                return _iter_pyav(
+                    self.metadata,
+                    output_device=self.output_device,
+                    device_index=self.device_index,
+                    cancel_check=self.cancel_check,
+                )
             return _iter_pynv(
                 self.metadata,
                 device_index=self.device_index,
