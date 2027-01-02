@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import multiprocessing
 import os
@@ -43,6 +44,9 @@ from .multi_specialist import (
     RegionPlan,
     union_mask_for_frame,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"})
@@ -493,14 +497,14 @@ def _default_scanner() -> Any:
 
 
 def _multi_specialist_config(cfg: ImageRestoreConfig) -> MultiSpecialistConfig:
-    active_adapter = next(
-        (
-            str(module["path"])
-            for module in cfg.lora_modules
-            if isinstance(module, Mapping) and module.get("enabled") is True and isinstance(module.get("path"), str)
-        ),
-        None,
+    active_loras = tuple(
+        (str(module["path"]), float(module.get("strength", 1.0)))
+        for module in cfg.lora_modules
+        if isinstance(module, Mapping)
+        and module.get("enabled") is True
+        and isinstance(module.get("path"), str)
     )
+    active_adapter = active_loras[0][0] if active_loras else None
     body_model = (
         cfg.restoration_model_id
         if cfg.restoration_model_id in {"kiyo-v4", "kiyo-ltx-v1.2"}
@@ -516,8 +520,9 @@ def _multi_specialist_config(cfg: ImageRestoreConfig) -> MultiSpecialistConfig:
         enable_face_identity_lock=cfg.face_identity_lock_enabled,
         reference_face_path=cfg.reference_face_path,
         adapter_path=active_adapter,
-        # Video LTX windows need many consecutive frames; a single still never qualifies.
-        unified_ltx_subject=False,
+        lora_strength=active_loras[0][1] if len(active_loras) == 1 else None,
+        lora_modules=active_loras,
+        unified_ltx_subject=body_model == "kiyo-ltx-v1.2",
     )
 
 

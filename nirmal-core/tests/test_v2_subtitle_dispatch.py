@@ -655,11 +655,11 @@ def test_failed_active_stop_notification_can_be_retried(tmp_path, stop_via: str)
         dispatcher = V2JobDispatcher(store, executor=executor, model_is_selectable=lambda: True)
         await dispatcher.submit(job_id)
 
-        with pytest.raises(RuntimeError, match="did not accept"):
-            if stop_via == "job":
-                await dispatcher.control_job(job_id, "stop")
-            else:
-                await dispatcher.control_batch(batch_id, "stop")
+        if stop_via == "job":
+            first_result = await dispatcher.control_job(job_id, "stop")
+        else:
+            first_result = await dispatcher.control_batch(batch_id, "stop")
+        assert first_result["snapshot"]["state"] == "stopping"
         assert executor.stop_requests == 1
         assert store.get_v2_job(job_id)["state"] == "stopping"
 
@@ -749,9 +749,11 @@ def test_concurrent_stop_waiter_retries_failed_notification(tmp_path, stop_via: 
         executor.release_first.set()
 
         first_result, second_result = await asyncio.gather(first, second, return_exceptions=True)
-        assert isinstance(first_result, RuntimeError)
+        assert isinstance(first_result, dict)
         assert isinstance(second_result, dict)
+        assert first_result["snapshot"]["state"] in {"stopping", "stopped"}
         assert second_result["snapshot"]["state"] in {"stopping", "stopped"}
+        assert store.get_v2_job(job_id)["state"] in {"stopping", "stopped"}
         assert executor.stop_requests == 2
 
     asyncio.run(exercise())

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -102,6 +103,35 @@ def assert_png_data_url(value: str):
     assert payload[12:16] == b"IHDR"
     width, height = struct.unpack(">II", payload[16:24])
     assert width > 0 and height > 0
+
+
+def test_preview_scale_factor_two_uses_lanczos_from_source_preview(monkeypatch: pytest.MonkeyPatch) -> None:
+    import av
+
+    source = np.arange(300 * 150 * 3, dtype=np.uint8).reshape(150, 300, 3)
+    monkeypatch.setattr(preview_api, "_decode_by_index", lambda *_: (object(), [object()] * 3, 0, 0.0))
+    monkeypatch.setattr(preview_api, "_rgb_array", lambda *_: source.copy())
+
+    def fake_upscale(pixels, *_args, runtime=None):
+        assert runtime is None
+        return np.repeat(np.repeat(pixels, 2, axis=0), 2, axis=1)
+
+    monkeypatch.setattr(preview_api, "_upscale", fake_upscale)
+    monkeypatch.setattr(preview_api, "_selected_upscale_model", lambda *_: "fixture-upscaler")
+    monkeypatch.setattr(preview_api, "_require_av", lambda: av)
+
+    body = preview_api._FrameBody(
+        path="fixture.mp4",
+        frame_index=0,
+        render_mode="upscale",
+        scale_factor=2.0,
+        max_preview_edge=640,
+    )
+    rendered = preview_api._render_frame(body, Path("fixture.mp4"))
+
+    assert rendered["render_available"] is True
+    payload = base64.b64decode(rendered["rendered_data_url"].split(",", 1)[1], validate=True)
+    assert struct.unpack(">II", payload[16:24]) == (600, 300)
 
 
 def test_preview_routes_require_v1_bearer_auth(api, generated_videos):

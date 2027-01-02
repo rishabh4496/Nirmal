@@ -12,6 +12,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import logging
 import math
 import os
 import tempfile
@@ -23,6 +24,9 @@ from fractions import Fraction
 from pathlib import Path
 from statistics import median
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
+
+
+logger = logging.getLogger(__name__)
 
 
 SpanKind = Literal[
@@ -920,27 +924,46 @@ class MultiSpecialistOrchestrator:
         if self.config.enable_face_identity_lock and self.face_identity_refiner is None:
             raise ValueError("enable_face_identity_lock requires a face_identity_refiner instance")
         np = _require_numpy()
-        source_frames = [np.asarray(frame) for frame in frames]
-        if not source_frames:
+        frame_count = len(frames)
+        if frame_count == 0:
             if regions:
                 raise ValueError("regions must be empty when no frames are provided")
             return {"frames_written": 0, "performance_mode": self.config.performance_mode}
-        first = source_frames[0]
+        first = np.asarray(frames[0])
         if first.dtype != np.uint8 or first.ndim != 3 or first.shape[2] != 3:
             raise ValueError("frames must contain RGB uint8 HWC images")
         height, width = int(first.shape[0]), int(first.shape[1])
-        if any(frame.dtype != np.uint8 or frame.shape != first.shape for frame in source_frames):
+        if any(
+            (frame := np.asarray(value)).dtype != np.uint8 or frame.shape != first.shape
+            for value in frames
+        ):
             raise ValueError("all frames must have the same RGB uint8 geometry")
         cuts = tuple(sorted({int(value) for value in hard_cut_frames}))
-        if any(value < 0 or value >= len(source_frames) for value in cuts):
+        if any(value < 0 or value >= frame_count for value in cuts):
             raise ValueError("hard-cut frame index is outside the frame sequence")
         normalized = _normalize_regions(
             regions=regions,
-            frame_count=len(source_frames),
+            frame_count=frame_count,
             width=width,
             height=height,
             hard_cut_frames=cuts,
         )
+        if (self.config.lora_modules or self.config.adapter_path is not None) and (
+            not self.config.unified_ltx_subject or self.config.body_mosaic_model != "kiyo-ltx-v1.2"
+        ):
+            logger.warning(
+                "Enabled LTX LoRA adapters were not applied because this restoration route does not use unified LTX."
+            )
+        if not any(item.regions for item in normalized):
+            for index, frame in enumerate(frames):
+                _check_cancel(cancel_check, "clean_passthrough")
+                frame_sink(index, np.asarray(frame))
+            return {
+                "frames_written": frame_count,
+                "performance_mode": self.config.performance_mode,
+                "lora_applied": False,
+            }
+        source_frames = [np.asarray(frame) for frame in frames]
         ltx_regions, specialist_regions = _partition_tier_regions(
             normalized,
             width=width,
@@ -964,7 +987,10 @@ class MultiSpecialistOrchestrator:
             specialist_regions = _without_general_regions(
                 normalized, enabled=self.config.restore_general_enabled
             )
-        restored_frames = [np.ascontiguousarray(frame).copy() for frame in source_frames]
+        restored_frames = [
+            np.ascontiguousarray(frame).copy() if item.regions else frame
+            for frame, item in zip(source_frames, normalized, strict=True)
+        ]
         ltx_windows: list[dict[str, Any]] = []
         restored_stage_frame_indices: dict[str, set[int]] = {
             "body_mosaic": set(),
@@ -1014,7 +1040,10 @@ class MultiSpecialistOrchestrator:
                             shape=(len(restored_frames), height, width, 3),
                         )
                         try:
-                            restored_frames = [np.asarray(output_map[index]).copy() for index in range(len(restored_frames))]
+                            restored_frames = [
+                                np.asarray(output_map[index]).copy() if ltx_regions[index].regions else source_frames[index]
+                                for index in range(len(restored_frames))
+                            ]
                         finally:
                             _close_memmap(output_map)
                         ltx_succeeded = True

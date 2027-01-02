@@ -186,6 +186,13 @@ class RestorationSettings(StrictV2Model):
     coverage_mode: Literal["auto_spans", "manual_brush", "full_frame"] = "auto_spans"
     manual_strokes: list[dict[str, Any]] = Field(default_factory=list)
     roi_box: tuple[float, float, float, float] | None = None
+    trim_range_frames: tuple[Annotated[int, Field(strict=True, ge=0)], Annotated[int, Field(strict=True, ge=0)]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+    excluded_frame_ranges: list[
+        tuple[Annotated[int, Field(strict=True, ge=0)], Annotated[int, Field(strict=True, ge=0)]]
+    ] = Field(default_factory=list, exclude_if=lambda value: not value)
     face_fidelity: Annotated[float, Field(strict=True, ge=0.0, le=1.0, allow_inf_nan=False)] = 0.7
     reference_frame_index: Annotated[int, Field(strict=True, ge=0)] | None = None
     lora_modules: list[dict[str, Any]] = Field(default_factory=list)
@@ -236,6 +243,31 @@ class RestorationSettings(StrictV2Model):
         if xf + wf > 1.0 + 1e-6 or yf + hf > 1.0 + 1e-6:
             raise ValueError("roi_box must fit within normalized frame bounds [0, 1]")
         return (xf, yf, wf, hf)
+
+    @field_validator("trim_range_frames")
+    @classmethod
+    def valid_trim_range_frames(
+        cls, value: tuple[int, int] | None
+    ) -> tuple[int, int] | None:
+        if value is None:
+            return None
+        if len(value) != 2 or any(type(frame) is not int or frame < 0 for frame in value):
+            raise ValueError("trim_range_frames must contain two non-negative strict integers")
+        if value[0] > value[1]:
+            raise ValueError("trim_range_frames start must not exceed end")
+        return value
+
+    @field_validator("excluded_frame_ranges")
+    @classmethod
+    def valid_excluded_frame_ranges(
+        cls, value: list[tuple[int, int]]
+    ) -> list[tuple[int, int]]:
+        for index, frame_range in enumerate(value):
+            if len(frame_range) != 2 or any(type(frame) is not int or frame < 0 for frame in frame_range):
+                raise ValueError(f"excluded_frame_ranges[{index}] must contain two non-negative strict integers")
+            if frame_range[0] > frame_range[1]:
+                raise ValueError(f"excluded_frame_ranges[{index}] start must not exceed end")
+        return value
 
     @field_validator("manual_strokes")
     @classmethod
@@ -325,6 +357,8 @@ class RestorationSettings(StrictV2Model):
                 "coverage_mode",
                 "manual_strokes",
                 "roi_box",
+                "trim_range_frames",
+                "excluded_frame_ranges",
                 "face_fidelity",
                 "reference_frame_index",
                 "lora_modules",

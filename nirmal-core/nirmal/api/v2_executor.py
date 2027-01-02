@@ -143,6 +143,7 @@ def _restoration_execution_kwargs(settings: Mapping[str, Any], performance_mode:
         "lora_paths",
         "lora_strength",
         "strict_auto_revert",
+        "gpu_memory_cap_percent",
     )
     for name in optional_execution_fields:
         if name in settings:
@@ -200,6 +201,83 @@ def _active_replacement_sink(
 
 
 _SPECIALIST_STREAM_WINDOW_FRAMES = 128
+_SPECIALIST_STREAM_WINDOW_BYTES = 256 * 1024 * 1024
+
+
+def _specialist_stream_window_frames(width: int, height: int) -> int:
+    """Return a frame window that fits the hard RGB24 host-memory budget.
+
+    Sixteen frames remain the preferred temporal minimum when they fit. Large
+    frames can require a smaller window because the byte ceiling takes priority.
+    """
+    frame_bytes = max(1, int(width) * int(height) * 3)
+    byte_limited = max(1, _SPECIALIST_STREAM_WINDOW_BYTES // frame_bytes)
+    return min(_SPECIALIST_STREAM_WINDOW_FRAMES, byte_limited)
+
+
+def _filter_target_spans_by_frame_ranges(
+    spans: Sequence[Any],
+    *,
+    frame_count: int,
+    trim_range_frames: tuple[int, int] | None,
+    excluded_frame_ranges: Sequence[tuple[int, int]],
+) -> tuple[Any, ...]:
+    """Keep restoration spans only on frames allowed by trim/exclusion ranges."""
+    if trim_range_frames is None and not excluded_frame_ranges:
+        return tuple(spans)
+    if frame_count <= 0:
+        return tuple(span for span in spans if str(getattr(getattr(span, "kind", ""), "value", getattr(span, "kind", ""))) == "clean_passthrough")
+
+    if trim_range_frames is None:
+        allowed = [(0, frame_count - 1)]
+    else:
+        trim_start, trim_end = trim_range_frames
+        start, end = max(0, trim_start), min(frame_count - 1, trim_end)
+        allowed = [(start, end)] if start <= end else []
+
+    for excluded_start, excluded_end in excluded_frame_ranges:
+        next_allowed: list[tuple[int, int]] = []
+        for start, end in allowed:
+            if excluded_end < start or excluded_start > end:
+                next_allowed.append((start, end))
+                continue
+            if start < excluded_start:
+                next_allowed.append((start, excluded_start - 1))
+            if excluded_end < end:
+                next_allowed.append((excluded_end + 1, end))
+        allowed = next_allowed
+
+    filtered: list[Any] = []
+    for span in spans:
+        kind_value = getattr(getattr(span, "kind", ""), "value", getattr(span, "kind", ""))
+        if str(kind_value) == "clean_passthrough":
+            filtered.append(span)
+            continue
+        span_start = int(span.start_frame)
+        span_end = int(span.end_frame)
+        for allowed_start, allowed_end in allowed:
+            start, end = max(span_start, allowed_start), min(span_end, allowed_end)
+            if start > end:
+                continue
+            rois = tuple(
+                roi
+                for roi in getattr(span, "rois", ())
+                if start
+                <= int(roi[0] if isinstance(roi, tuple) and len(roi) == 2 else getattr(roi, "frame", start))
+                <= end
+            )
+            filtered.append(replace(span, start_frame=start, end_frame=end, rois=rois))
+    return tuple(
+        sorted(
+            filtered,
+            key=lambda span: (
+                int(getattr(span, "start_frame", 0)),
+                int(getattr(span, "end_frame", 0)),
+                str(getattr(getattr(span, "kind", ""), "value", getattr(span, "kind", ""))),
+                str(getattr(span, "span_id", "")),
+            ),
+        )
+    )
 
 
 def _restore_with_optional_specialist_adapter(
@@ -331,6 +409,7 @@ def _restore_with_optional_specialist_adapter(
             max_roi_frame = max(max_roi_frame, int(roi.frame))
 
     total_frames = 0
+    small_frames: list[Any] | None = None
     stream_meta_container = _open_v2_video_container(
         av,
         source_path,
@@ -342,7 +421,7 @@ def _restore_with_optional_specialist_adapter(
             raise ValueError("The specialist source has no video stream.")
         stream = container.streams.video[0]
         stream.codec_context.thread_type = "AUTO"
-        hinted_frames = int(stream.frames or 0)
+        hinted_frames = int(getattr(stream, "frames", 0) or 0)
         if hinted_frames > _SPECIALIST_STREAM_WINDOW_FRAMES:
             # Count exact frames cleanly without buffering RGB arrays.
             for frame_index, _frame in enumerate(container.decode(stream)):
@@ -351,18 +430,42 @@ def _restore_with_optional_specialist_adapter(
                 total_frames += 1
         else:
             buffered_frames: list[Any] = []
+            buffered_bytes = 0
+            switched_to_streaming = False
             for frame_index, frame in enumerate(container.decode(stream)):
                 if frame_index % 32 == 0 and callable(cancel_check) and cancel_check():
                     raise _StopRequested()
-                buffered_frames.append(frame.to_ndarray(format="rgb24"))
-            total_frames = len(buffered_frames)
-            if total_frames > _SPECIALIST_STREAM_WINDOW_FRAMES:
-                # Re-stream in bounded windows rather than retaining the full buffer.
-                buffered_frames.clear()
-            else:
+                total_frames += 1
+                if switched_to_streaming:
+                    continue
+                frame_width = int(getattr(frame, "width", 0) or getattr(stream, "width", 0) or 0)
+                frame_height = int(getattr(frame, "height", 0) or getattr(stream, "height", 0) or 0)
+                estimated_bytes = frame_width * frame_height * 3
+                if (
+                    len(buffered_frames) >= _SPECIALIST_STREAM_WINDOW_FRAMES
+                    or (
+                        estimated_bytes > 0
+                        and buffered_bytes + estimated_bytes > _SPECIALIST_STREAM_WINDOW_BYTES
+                    )
+                ):
+                    # Switch before converting another frame so the temporary RGB
+                    # array cannot push the retained first-pass buffer over budget.
+                    buffered_frames.clear()
+                    buffered_bytes = 0
+                    switched_to_streaming = True
+                    continue
+                rgb = frame.to_ndarray(format="rgb24")
+                if buffered_bytes + int(rgb.nbytes) > _SPECIALIST_STREAM_WINDOW_BYTES:
+                    # The source's frame-count hint can be absent or wrong. Drop the
+                    # partial buffer and decode again through bounded windows below.
+                    buffered_frames.clear()
+                    buffered_bytes = 0
+                    switched_to_streaming = True
+                    continue
+                buffered_frames.append(rgb)
+                buffered_bytes += int(rgb.nbytes)
+            if not switched_to_streaming:
                 small_frames: list[Any] | None = buffered_frames
-    if hinted_frames > _SPECIALIST_STREAM_WINDOW_FRAMES:
-        small_frames = None
 
     if max_roi_frame >= total_frames:
         raise ValueError("A restoration ROI references a frame outside the decoded source.")
@@ -437,6 +540,7 @@ def _restore_with_optional_specialist_adapter(
         ),
         lora_strength=configured_lora_strength,
         lora_modules=tuple(specialist_lora_modules),
+        gpu_memory_cap_percent=specialist_kwargs.get("gpu_memory_cap_percent", 90),
         ltx_strength=ltx_strength,
         blur_backend=blur_backend,
     )
@@ -484,6 +588,10 @@ def _restore_with_optional_specialist_adapter(
                 stream.codec_context.thread_type = "AUTO"
                 chunk: list[Any] = []
                 chunk_start = 0
+                window_frames = _specialist_stream_window_frames(
+                    int(stream.codec_context.width or stream.width),
+                    int(stream.codec_context.height or stream.height),
+                )
 
                 def _flush_chunk(start_idx: int, frames_buf: list[Any]) -> bool:
                     nonlocal frames_written
@@ -520,14 +628,14 @@ def _restore_with_optional_specialist_adapter(
                     if not chunk:
                         chunk_start = frame_index
                     chunk_has_active = any(
-                        chunk_start <= idx < chunk_start + _SPECIALIST_STREAM_WINDOW_FRAMES
+                        chunk_start <= idx < chunk_start + window_frames
                         for idx in active_frame_indices
                     )
                     if chunk_has_active:
                         chunk.append(frame.to_ndarray(format="rgb24"))
                     else:
                         chunk.append(None)
-                    if len(chunk) >= _SPECIALIST_STREAM_WINDOW_FRAMES:
+                    if len(chunk) >= window_frames:
                         if not _flush_chunk(chunk_start, chunk):
                             completed = False
                             break
@@ -2458,6 +2566,14 @@ class ProductionV2Executor:
             raise _ExecutionError("coverage_mode_invalid", "The selected coverage mode is unsupported.", stage="scan")
         settings["coverage_mode"] = coverage_mode
         settings["full_frame"] = coverage_mode == "full_frame"
+        gpu_memory_cap_percent = settings.get("gpu_memory_cap_percent", 90)
+        if type(gpu_memory_cap_percent) is not int or not 1 <= gpu_memory_cap_percent <= 90:
+            raise _ExecutionError(
+                "gpu_memory_cap_invalid",
+                "GPU memory cap must be an integer percentage in [1, 90].",
+                stage="restore",
+            )
+        settings["gpu_memory_cap_percent"] = gpu_memory_cap_percent
 
         legacy_lora_paths = settings.get("lora_paths") or []
         if not isinstance(legacy_lora_paths, list) or any(not isinstance(path, str) for path in legacy_lora_paths):
@@ -2578,11 +2694,15 @@ class ProductionV2Executor:
         device = _resolve_scan_device(settings)
         detector = self._bindings.load_detector(status.weights_root, device, str(ctx.workdir))
         probe = probe_media(ctx.source)
-        manual_rois = _manual_scan_rois(
-            settings,
-            frame_count=int(probe.frame_count),
-            width=int(probe.video_stream.width),
-            height=int(probe.video_stream.height),
+        manual_rois = (
+            _manual_scan_rois(
+                settings,
+                frame_count=int(probe.frame_count),
+                width=int(probe.video_stream.width),
+                height=int(probe.video_stream.height),
+            )
+            if coverage_mode != "auto_spans"
+            else ()
         )
 
         def scan_progress(progress: dict[str, object]) -> None:
@@ -2652,6 +2772,19 @@ class ProductionV2Executor:
                 manifest = manifest.model_copy(update={"spans": tuple(clipped_spans)})
             else:
                 manifest = replace(manifest, spans=tuple(clipped_spans))
+        trim_range_frames = settings.get("trim_range_frames")
+        excluded_frame_ranges = settings.get("excluded_frame_ranges") or ()
+        if trim_range_frames is not None or excluded_frame_ranges:
+            filtered_spans = _filter_target_spans_by_frame_ranges(
+                manifest.spans,
+                frame_count=manifest.frame_count,
+                trim_range_frames=trim_range_frames,
+                excluded_frame_ranges=excluded_frame_ranges,
+            )
+            if hasattr(manifest, "model_copy"):
+                manifest = manifest.model_copy(update={"spans": filtered_spans})
+            else:
+                manifest = replace(manifest, spans=filtered_spans)
         filtered_detection_count = int(getattr(result, "filtered_detection_count", 0))
         active = [span for span in manifest.spans if str(getattr(span.kind, "value", span.kind)) != SpanKind.CLEAN_PASSTHROUGH.value]
         reconstructed = sum(span.end_frame - span.start_frame + 1 for span in active)
@@ -2772,6 +2905,7 @@ class ProductionV2Executor:
             "seam_overlap_frames": overlap_frames if isinstance(overlap_frames, int) and not isinstance(overlap_frames, bool) else 12,
             "crop_align_multiple": 32,
             "adapter_path": lora_paths[0] if len(lora_paths) == 1 else None,
+            "gpu_memory_cap_percent": gpu_memory_cap_percent,
             "rescue_mode": current_rescue_mode,
             "tail_reflect_pad_frames": settings.get("tail_reflect_pad_frames"),
         }
@@ -2841,6 +2975,7 @@ class ProductionV2Executor:
                     "device": device,
                     "worker": worker,
                     "config": active_config,
+                    "gpu_memory_cap_percent": gpu_memory_cap_percent,
                     "lora_strength": effective_lora_strength,
                     "lora_modules": tuple(
                         (str(module["path"]), float(module.get("strength", 1.0)))
