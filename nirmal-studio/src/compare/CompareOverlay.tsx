@@ -23,7 +23,7 @@ export interface CompareOverlayProps {
 
 const clamp01 = (value: number) => Math.min(1, Math.max(0, value))
 
-function useImage(url: string | null) {
+function useImage(url: string | null, onLoad: () => void) {
   const ref = useRef<HTMLImageElement | null>(null)
   useEffect(() => {
     // A new URL drops the previous image at once, so the loupe never reads a stale bitmap.
@@ -31,7 +31,7 @@ function useImage(url: string | null) {
     if (!url) return
     let current = true
     const image = new Image()
-    image.onload = () => { if (current) ref.current = image }
+    image.onload = () => { if (current) { ref.current = image; onLoad() } }
     image.onerror = () => { if (current) ref.current = null }
     image.src = url
     return () => {
@@ -57,10 +57,12 @@ export function CompareOverlay({
   const dragging = useRef(false)
   const splitValue = useRef(stageStore.getState().splitCurtainX)
   const splitFrame = useRef(0)
+  /** Asks the loupe for one repaint. It is set by the loupe effect while the loupe is mounted. */
+  const loupeRepaint = useRef<() => void>(() => undefined)
   const leftUrl = pair?.leftUrl ?? null
   const rightUrl = pair?.rightUrl ?? null
-  const leftImage = useImage(leftUrl)
-  const rightImage = useImage(rightUrl)
+  const leftImage = useImage(leftUrl, () => loupeRepaint.current())
+  const rightImage = useImage(rightUrl, () => loupeRepaint.current())
   const urls = useRef({ leftUrl, rightUrl })
   urls.current = { leftUrl, rightUrl }
 
@@ -97,6 +99,9 @@ export function CompareOverlay({
     let y = 0
     // What the lens last drew. Unchanged inputs skip the canvas work entirely.
     let last: { key: string; left: unknown; right: unknown } | null = null
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(render)
+    }
 
     const draw = (canvas: HTMLCanvasElement | null, image: CanvasImageSource | null, u: number, v: number) => {
       const context = canvas?.getContext('2d')
@@ -120,10 +125,8 @@ export function CompareOverlay({
     }
 
     const render = () => {
-      if (!inside) {
-        raf = 0
-        return
-      }
+      raf = 0
+      if (!inside) return
       const view = viewport.get()
       const scale = view.zoom / (window.devicePixelRatio || 1)
       const source = getSource?.() ?? null
@@ -135,30 +138,30 @@ export function CompareOverlay({
         x, y, view.zoom, view.panX, view.panY, view.mediaW, view.mediaH,
         stageStore.getState().loupeZoom, host.clientWidth, host.clientHeight, time,
       ].join('|')
-      if (last && last.key === key && last.left === leftSource && last.right === rightSource) {
-        raf = requestAnimationFrame(render)
-        return
+      if (!last || last.key !== key || last.left !== leftSource || last.right !== rightSource) {
+        last = { key, left: leftSource, right: rightSource }
+        const width = lens.offsetWidth
+        const height = lens.offsetHeight
+        const left = x + LENS_GAP + width > host.clientWidth ? x - LENS_GAP - width : x + LENS_GAP
+        const top = y + LENS_GAP + height > host.clientHeight ? y - LENS_GAP - height : y + LENS_GAP
+        lens.style.setProperty('--op-loupe-x', `${left}px`)
+        lens.style.setProperty('--op-loupe-y', `${top}px`)
+        lens.style.opacity = '1'
+        const u = (x - view.panX) / (scale * view.mediaW)
+        const v = (y - view.panY) / (scale * view.mediaH)
+        draw(leftCanvas.current, leftSource, u, v)
+        draw(rightCanvas.current, rightSource, u, v)
       }
-      last = { key, left: leftSource, right: rightSource }
-      const width = lens.offsetWidth
-      const height = lens.offsetHeight
-      const left = x + LENS_GAP + width > host.clientWidth ? x - LENS_GAP - width : x + LENS_GAP
-      const top = y + LENS_GAP + height > host.clientHeight ? y - LENS_GAP - height : y + LENS_GAP
-      lens.style.setProperty('--op-loupe-x', `${left}px`)
-      lens.style.setProperty('--op-loupe-y', `${top}px`)
-      lens.style.opacity = '1'
-      const u = (x - view.panX) / (scale * view.mediaW)
-      const v = (y - view.panY) / (scale * view.mediaH)
-      draw(leftCanvas.current, leftSource, u, v)
-      draw(rightCanvas.current, rightSource, u, v)
-      raf = requestAnimationFrame(render)
+      // Only a video keeps the loop running, since its frames change between paints. A still repaints on pointer move,
+      // viewport change and image load, so it never spins a frame loop.
+      if (source instanceof HTMLVideoElement) raf = requestAnimationFrame(render)
     }
     const onMove = (event: PointerEvent) => {
       const rect = host.getBoundingClientRect()
       x = event.clientX - rect.left
       y = event.clientY - rect.top
       inside = true
-      if (!raf) raf = requestAnimationFrame(render)
+      schedule()
     }
     const onLeave = () => {
       inside = false
@@ -170,13 +173,22 @@ export function CompareOverlay({
     }
     host.addEventListener('pointermove', onMove)
     host.addEventListener('pointerleave', onLeave)
+    const unsubscribeViewport = viewport.subscribe(schedule)
+    loupeRepaint.current = schedule
     return () => {
       inside = false
+      loupeRepaint.current = () => undefined
+      unsubscribeViewport()
       cancelAnimationFrame(raf)
       host.removeEventListener('pointermove', onMove)
       host.removeEventListener('pointerleave', onLeave)
     }
   }, [loupe, viewport, getSource])
+
+  // A changed pair repaints the loupe once, because a still does not loop on its own.
+  useEffect(() => {
+    loupeRepaint.current()
+  }, [leftUrl, rightUrl])
 
   const fromPointer = (event: ReactPointerEvent) => {
     const rect = rootRef.current?.getBoundingClientRect()
