@@ -40,6 +40,12 @@ ALLOWED_HEADER_KEYS = frozenset({
     "cancelled",
     "asset_url",
     "error",
+    "model_used",
+    "engine_used",
+    "detected_regions",
+    "fallback_used",
+    "preview_note",
+    "subtitle_status",
 })
 REQUIRED_HEADER_KEYS = frozenset({
     "type",

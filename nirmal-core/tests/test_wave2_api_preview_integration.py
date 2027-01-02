@@ -247,6 +247,7 @@ def test_ws_restore_general_off_keeps_face_and_upscale_stages(monkeypatch):
 
 
 def test_ws_tier1_uses_prior_demosaic_rescue_when_kiyo_v4_weights_are_missing(monkeypatch):
+    """Wave 7 root-cause fix: missing kiyo-v4 weights fail loudly with 503 weights_missing instead of painting a synthetic 12x12 grid."""
     request = preview_api._InstantFrameWsRequest.model_validate(
         {
             "type": "preview.request",
@@ -258,36 +259,30 @@ def test_ws_tier1_uses_prior_demosaic_rescue_when_kiyo_v4_weights_are_missing(mo
             "restoration_model_id": "kiyo-ltx-v1.2",
         }
     )
-    rescued: list[int] = []
     monkeypatch.setattr(
         preview_api,
         "_demosaic",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("kiyo-v4 weights are missing")),
     )
-
-    def rescue(frames, *, center_index, **_kwargs):
-        rescued.append(center_index)
-        return frames[center_index] + 4
-
-    monkeypatch.setattr(preview_api, "_fast_ws_prior_demosaic_rescue", rescue)
     frame = np.zeros((32, 32, 3), dtype=np.uint8)
-    output, _used = preview_api._run_native_ws_specialist_pass(
-        tier=1,
-        center_frame=frame,
-        window_frames=[frame, frame, frame],
-        window_indices=[0, 1, 2],
-        media_kind="video",
-        center_pos=1,
-        selected_index=1,
-        request=request,
-        manifest_path=None,
-        runtime=None,
-        cancel_event=__import__("threading").Event(),
-        cancel_check=lambda: None,
-        use_cuda=False,
-    )
-    assert rescued == [1]
-    assert np.all(output == 4)
+    with pytest.raises(preview_api._PreviewFault) as exc_info:
+        preview_api._run_native_ws_specialist_pass(
+            tier=1,
+            center_frame=frame,
+            window_frames=[frame, frame, frame],
+            window_indices=[0, 1, 2],
+            media_kind="video",
+            center_pos=1,
+            selected_index=1,
+            request=request,
+            manifest_path=None,
+            runtime=None,
+            cancel_event=__import__("threading").Event(),
+            cancel_check=lambda: None,
+            use_cuda=False,
+        )
+    assert exc_info.value.status == 503
+    assert exc_info.value.code == "weights_missing"
 
 
 def test_ws_identity_lock_uses_reference_face_and_closes_locker(monkeypatch, tmp_path):

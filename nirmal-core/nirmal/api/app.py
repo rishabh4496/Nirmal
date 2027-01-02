@@ -820,8 +820,38 @@ def _load_upscale_api() -> Any:
 
 
 def _weight_root_candidates() -> list[str]:
-    """Configured read-only weight roots, delegated to the active Model Hub runtime."""
-    return [str(root) for root in _root_runtime().restoration_roots()]
+    """Configured read-only weight roots (KUKKIRI_WEIGHTS_ROOT, NIRMAL_WEIGHTS_ROOTS, and bound adopted roots)."""
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        cleaned = raw.strip()
+        if not cleaned:
+            return
+        key = os.path.normcase(os.path.normpath(cleaned))
+        if key not in seen:
+            seen.add(key)
+            roots.append(cleaned)
+
+    kukkiri = os.environ.get("KUKKIRI_WEIGHTS_ROOT", "")
+    if kukkiri:
+        _add(kukkiri)
+    multi = os.environ.get("NIRMAL_WEIGHTS_ROOTS", "")
+    if multi:
+        for entry in multi.split(os.pathsep):
+            _add(entry)
+    if _ROOT_RUNTIME is not None:
+        restoration_fn = getattr(_ROOT_RUNTIME, "restoration_roots", None)
+        if callable(restoration_fn):
+            for root in restoration_fn():
+                _add(str(root))
+        else:
+            manifest = getattr(_ROOT_RUNTIME, "manifest", None)
+            adopted_fn = getattr(manifest, "adopted_roots", None)
+            if callable(adopted_fn):
+                for adopted in adopted_fn():
+                    _add(str(adopted))
+    return roots
 
 
 # The hub's LocalRuntime, bound by create_app so module-level probes see the same
