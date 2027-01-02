@@ -18,6 +18,33 @@ FLASHVSR_HF_REVISION = "1168fe35adad72cd7d4d51a0289591d6b0186f3e"
 LTX25_HF_REPO = "Lightricks/LTX-2.5"
 
 
+def restoration_artifact_candidates(root: Path, relative_path: str) -> tuple[Path, ...]:
+    """Return deterministic candidates for an artifact under either model-root layout.
+
+    Installed model packages may be passed as their parent (``root``) or as the
+    ``restoration`` directory itself. Registry paths stay relative to the
+    restoration namespace; duplicate prefixes are removed when the caller
+    already supplied that namespace.
+    """
+    base = Path(root)
+    relative = Path(str(relative_path).replace("\\", "/"))
+    candidates = [base / relative]
+    if base.name.casefold() == "restoration":
+        if relative.parts and relative.parts[0].casefold() == "restoration":
+            candidates.append(base.joinpath(*relative.parts[1:]))
+    else:
+        candidates.append(base / "restoration" / relative)
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate).casefold()
+        if key not in seen:
+            seen.add(key)
+            unique.append(candidate)
+    return tuple(unique)
+
+
 @dataclass(frozen=True, slots=True)
 class ArtifactLicense:
     license_id: str | None

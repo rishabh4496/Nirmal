@@ -7,6 +7,7 @@ on demand and treat the configured weights directory as read-only.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import gc
 import hashlib
@@ -242,13 +243,97 @@ def _read_shared_tensor_bytes(shared_desc: Any, tensor_desc: dict[str, Any], max
         memory.close()
 
 
+@contextlib.contextmanager
+def _open_shared_tensor_array(shared_desc: Any, tensor_desc: dict[str, Any], max_tensor_bytes: int):
+    """Yield a validated numpy view over a SHM frame slot without copying it."""
+    if not isinstance(shared_desc, dict):
+        raise _WorkerFailure("invalid_request", "shared frame descriptor must be an object")
+    name = shared_desc.get("name")
+    slot_index = shared_desc.get("slot_index")
+    shape = shared_desc.get("shape")
+    dtype = shared_desc.get("dtype")
+    generation = shared_desc.get("generation")
+    byte_length = shared_desc.get("byte_length")
+    slot_count = shared_desc.get("slot_count")
+    slot_capacity = shared_desc.get("slot_capacity")
+    if (
+        not _is_safe_filename(name)
+        or not isinstance(shape, list)
+        or tuple(shape) != tuple(tensor_desc["shape"])
+        or dtype != tensor_desc["dtype"]
+        or isinstance(slot_index, bool)
+        or not isinstance(slot_index, int)
+        or isinstance(generation, bool)
+        or not isinstance(generation, int)
+        or generation <= 0
+        or generation % 2
+        or isinstance(slot_count, bool)
+        or not isinstance(slot_count, int)
+        or slot_count < 2
+        or not 0 <= slot_index < slot_count
+        or isinstance(slot_capacity, bool)
+        or not isinstance(slot_capacity, int)
+        or slot_capacity <= 0
+        or isinstance(byte_length, bool)
+        or not isinstance(byte_length, int)
+        or byte_length != tensor_desc["byte_length"]
+        or byte_length > slot_capacity
+        or byte_length > max_tensor_bytes
+    ):
+        raise _WorkerFailure("invalid_request", "shared frame descriptor fields are invalid or mismatched")
+    try:
+        import numpy as np
+        memory = multiprocessing.shared_memory.SharedMemory(name=name, create=False)
+    except (ImportError, FileNotFoundError, OSError) as exc:
+        raise _WorkerFailure("invalid_request", f"shared frame ring is unavailable: {exc}") from exc
+    frame = None
+    payload_view = None
+    try:
+        stride = 8 + slot_capacity
+        if memory.size < stride * slot_count:
+            raise _WorkerFailure("invalid_request", "shared frame ring is smaller than its descriptor")
+        offset = slot_index * stride
+        before = struct.unpack_from("<Q", memory.buf, offset)[0]
+        if before != generation or before % 2:
+            raise _WorkerFailure("invalid_request", "shared frame slot generation is stale or being written")
+        start = offset + 8
+        payload_view = memoryview(memory.buf)[start:start + byte_length]
+        if hashlib.sha256(payload_view).hexdigest() != tensor_desc["sha256"]:
+            raise _WorkerFailure("invalid_request", "shared frame slot sha256 mismatch")
+        after = struct.unpack_from("<Q", memory.buf, offset)[0]
+        if before != after:
+            raise _WorkerFailure("invalid_request", "shared frame slot changed during read")
+        frame = np.ndarray(tuple(tensor_desc["shape"]), dtype=np.uint8, buffer=memory.buf, offset=start)
+        yield frame
+    finally:
+        if frame is not None:
+            del frame
+        if payload_view is not None:
+            payload_view.release()
+        memory.close()
+
+
 def _resolve_weights_dir(weights_root: Path, version: str) -> Path:
     if weights_root.name == version:
         return weights_root
-    sub = weights_root / version
-    if sub.is_dir():
-        return sub
-    return weights_root
+    candidates = _restoration_artifact_candidates(weights_root, version)
+    return next((candidate for candidate in candidates if candidate.is_dir()), weights_root)
+
+
+def _restoration_artifact_candidates(root: Path, relative_path: str) -> tuple[Path, ...]:
+    try:
+        from nirmal.api.registry import restoration_artifact_candidates
+
+        return restoration_artifact_candidates(root, relative_path)
+    except (ImportError, ModuleNotFoundError):
+        relative = Path(relative_path.replace("\\", "/"))
+        candidates = [root / relative]
+        if root.name.casefold() == "restoration":
+            if relative.parts and relative.parts[0].casefold() == "restoration":
+                candidates.append(root.joinpath(*relative.parts[1:]))
+        else:
+            candidates.append(root / "restoration" / relative)
+        return tuple(dict.fromkeys(candidates))
 
 
 class _StandaloneLtxWeights:
@@ -257,8 +342,13 @@ class _StandaloneLtxWeights:
     @staticmethod
     def ltx_paths(weights_dir: Path, version: str) -> tuple[Path, Path, Path]:
         shared_rel = Path("shared") / "ltx-2.5-22b-distilled"
-        roots = (weights_dir, weights_dir.parent)
-        shared = next((root / shared_rel for root in roots if (root / shared_rel).is_dir()), weights_dir / shared_rel)
+        roots = (weights_dir, weights_dir.parent, weights_dir.parent.parent)
+        candidates = tuple(
+            candidate
+            for root in roots
+            for candidate in _restoration_artifact_candidates(root, str(shared_rel))
+        )
+        shared = next((candidate for candidate in candidates if candidate.is_dir()), candidates[0])
         return (
             shared / "ltx-transformer.safetensors",
             shared / "ltx-vae.safetensors",
@@ -668,6 +758,173 @@ def _apply_low_vram_cap(torch: Any, device_index: int, total_gb: float) -> float
     return cap_gb
 
 
+def _run_detect_request(
+    req: dict[str, Any],
+    *,
+    work_dir: Path,
+    result_path: Path,
+    request_id: str,
+    daemon_state: dict[str, Any] | None,
+    runtime: dict[str, Any],
+) -> int:
+    try:
+        import numpy as np
+        from kukkiri.detector import CensorDetector, RFDETRSize
+    except ImportError as exc:
+        raise _WorkerFailure("runtime_unavailable", f"Kukkiri RF-DETR runtime is unavailable: {exc}", 3) from exc
+
+    max_tensor_bytes = int(req.get("max_tensor_bytes", 512 * 1024 * 1024))
+    frame_desc = _validate_descriptor(req.get("frame"), field="frame", max_tensor_bytes=max_tensor_bytes)
+    threshold = req.get("threshold", 0.35)
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(float(threshold)) or not 0 <= float(threshold) <= 1:
+        raise _WorkerFailure("invalid_request", "threshold must be finite and in [0, 1]")
+    weights_path = req.get("detector_weights_path")
+    metadata_path = req.get("detector_metadata_path")
+    if not isinstance(weights_path, str) or not Path(weights_path).is_absolute() or not Path(weights_path).is_file():
+        raise _WorkerFailure("weights_unavailable", "verified RF-DETR detector weights are unavailable", 4)
+    if not isinstance(metadata_path, str) or not Path(metadata_path).is_absolute() or not Path(metadata_path).is_file():
+        raise _WorkerFailure("weights_unavailable", "verified RF-DETR detector metadata is unavailable", 4)
+    try:
+        metadata = json.loads(Path(metadata_path).read_text(encoding="utf-8"))
+        class_names = metadata["args"]["class_names"]
+    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise _WorkerFailure("weights_unavailable", "RF-DETR detector metadata is invalid", 4) from exc
+    if not isinstance(class_names, list) or any(not isinstance(name, str) for name in class_names):
+        raise _WorkerFailure("weights_unavailable", "RF-DETR detector class metadata is invalid", 4)
+
+    key = (str(Path(weights_path).resolve()), int(Path(weights_path).stat().st_size))
+    state = daemon_state if daemon_state is not None else {}
+    detector = state.get("rfdetr_detector")
+    if state.get("rfdetr_detector_key") != key or detector is None:
+        try:
+            import torch
+            from safetensors.torch import load_file
+
+            checkpoint_path = work_dir / "rfdetr-worker.pth"
+            torch.save({"model": load_file(weights_path, device="cpu"), **metadata}, checkpoint_path)
+            detector = CensorDetector(
+                os.fspath(checkpoint_path),
+                size=RFDETRSize.SEG_MEDIUM,
+                threshold=float(threshold),
+                device="cuda",
+                grid_masks=True,
+            )
+        except Exception as exc:
+            raise _WorkerFailure("runtime_unavailable", f"RF-DETR model could not load: {type(exc).__name__}: {exc}", 3) from exc
+        state["rfdetr_detector"] = detector
+        state["rfdetr_detector_key"] = key
+    detector.threshold = float(threshold)
+
+    frame_shared = req.get("frame_shared")
+    def run_detector(frame_bgr: Any) -> Any:
+        return detector.detect_frames_fast([frame_bgr], batch_size=1)
+
+    inference_started = time.perf_counter()
+    if frame_shared is None:
+        raw = _read_tensor_bytes(work_dir, frame_desc, max_tensor_bytes)
+        frame = np.frombuffer(raw, dtype=np.uint8).reshape(frame_desc["shape"])
+        results = run_detector(np.ascontiguousarray(frame[0, ..., ::-1]))
+    else:
+        with _open_shared_tensor_array(frame_shared, frame_desc, max_tensor_bytes) as frame:
+            results = run_detector(np.ascontiguousarray(frame[0, ..., ::-1]))
+    runtime["inference_ms"] = round((time.perf_counter() - inference_started) * 1000.0, 3)
+    detections = []
+    for item in (results[0] if results else []):
+        label = int(item.label)
+        class_name = class_names[label] if 0 <= label < len(class_names) else ""
+        if class_name.casefold() not in {"mosaic", "face_mosaic"}:
+            continue
+        mask = None
+        if item.mask is not None:
+            mask_array = np.asarray(item.mask, dtype=np.bool_)
+            mask = {
+                "shape": [int(mask_array.shape[0]), int(mask_array.shape[1])],
+                "data": base64.b64encode(np.packbits(mask_array.reshape(-1)).tobytes()).decode("ascii"),
+            }
+        detections.append(
+            {
+                "box": [int(value) for value in item.box],
+                "score": float(item.score),
+                "mask": mask,
+            }
+        )
+    _write_json_atomic(
+        result_path,
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": request_id,
+            "operation": "detect",
+            "ok": True,
+            "detections": detections,
+            "runtime": {**runtime, "detector_backend": "rfdetr_worker"},
+        },
+    )
+    return 0
+
+
+def _run_detect_rpc(
+    req: dict[str, Any],
+    *,
+    work_dir: Path,
+    daemon_state: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    request_id = str(req.get("request_id") or "unknown")
+    result_path = work_dir / "detect-result.json"
+    runtime: dict[str, Any] = {"python": platform.python_version(), "executable": sys.executable}
+    try:
+        exit_code = _run_detect_request(
+            req,
+            work_dir=work_dir,
+            result_path=result_path,
+            request_id=request_id,
+            daemon_state=daemon_state,
+            runtime=runtime,
+        )
+    except _WorkerFailure as exc:
+        _write_error_result(result_path, request_id, exc.code, exc.message, runtime)
+        exit_code = exc.exit_code
+    except Exception as exc:
+        _write_error_result(
+            result_path,
+            request_id,
+            "inference_failed",
+            f"{type(exc).__name__}: {exc}",
+            runtime,
+        )
+        exit_code = 5
+    try:
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        payload = {
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": request_id,
+            "operation": "detect",
+            "ok": False,
+            "detections": [],
+            "error_message": "RF-DETR worker did not produce a valid result",
+        }
+    finally:
+        try:
+            result_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if not isinstance(payload, dict):
+        payload = {
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": request_id,
+            "operation": "detect",
+            "ok": False,
+            "detections": [],
+            "error_message": "RF-DETR worker result must be an object",
+        }
+        exit_code = 5
+    elif payload.get("operation") != "detect":
+        payload["operation"] = "detect"
+        payload["ok"] = exit_code == 0
+        payload["detections"] = []
+    return exit_code, payload
+
+
 def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = None) -> int:
     started = time.monotonic()
     request_id = "unknown"
@@ -683,6 +940,16 @@ def _run_request(request_path: Path, *, daemon_state: dict[str, Any] | None = No
         result_path = _contained_path(work_dir, result_file)
         output_file = req.get("output_file", "output.bin")
         output_path = _contained_path(work_dir, output_file)
+
+        if req.get("operation") == "detect":
+            return _run_detect_request(
+                req,
+                work_dir=work_dir,
+                result_path=result_path,
+                request_id=request_id,
+                daemon_state=daemon_state,
+                runtime=runtime,
+            )
 
         max_tensor_bytes = int(req.get("max_tensor_bytes", 512 * 1024 * 1024))
         weights_version = req.get("weights_version")
@@ -1097,12 +1364,22 @@ def _run_daemon() -> int:
                 shutdown_received = True
                 break
             request_path = command.get("request_path")
-            if operation != "restore" or not isinstance(request_path, str) or not request_path:
+            inline_request = command.get("request")
+            if operation == "detect" and isinstance(inline_request, dict):
+                with contextlib.redirect_stdout(sys.stderr):
+                    exit_code, result = _run_detect_rpc(
+                        inline_request,
+                        work_dir=Path.cwd(),
+                        daemon_state=state,
+                    )
+                emit({"op": "detect", "ok": exit_code == 0, "exit_code": exit_code, "result": result})
+                continue
+            if operation not in {"restore", "detect"} or not isinstance(request_path, str) or not request_path:
                 emit({"ok": False, "error": "invalid_command"})
                 continue
             with contextlib.redirect_stdout(sys.stderr):
                 exit_code = _run_request(Path(request_path), daemon_state=state)
-            emit({"op": "restore", "ok": exit_code == 0, "exit_code": exit_code})
+            emit({"op": operation, "ok": exit_code == 0, "exit_code": exit_code})
     finally:
         state.clear()
         gc.collect()

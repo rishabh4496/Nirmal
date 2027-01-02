@@ -89,6 +89,8 @@ def kiyo_v4_weights_path(roots: Any) -> Path | None:
     """
     artifact = _restorer_artifact()
     relative = Path(*str(artifact.relative_path).split("/"))
+    from nirmal.api.registry import restoration_artifact_candidates
+
     candidates: list[Path] = []
     for root in _root_candidates(roots):
         if root.name.casefold() == _RESTORER_NAME.casefold():
@@ -96,7 +98,7 @@ def kiyo_v4_weights_path(roots: Any) -> Path | None:
         elif root.name.casefold() == "v4":
             candidates.append(root / _RESTORER_NAME)
         else:
-            candidates.append(root / relative)
+            candidates.extend(restoration_artifact_candidates(root, str(relative)))
     return next((path for path in candidates if path.is_file()), candidates[0] if candidates else None)
 
 
@@ -499,6 +501,21 @@ def _infer_num_blocks(state: Mapping[str, Any]) -> int:
     return max(indexes) + 1 if indexes else 7
 
 
+def _normalize_checkpoint_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip Kukkiri's known training wrapper and non-inference parameters."""
+    normalized: dict[str, Any] = {}
+    for raw_key, value in state.items():
+        key = str(raw_key)
+        if key.startswith("generator."):
+            key = key.removeprefix("generator.")
+        if key.startswith("data_preprocessor") or key == "step_counter":
+            continue
+        if key in normalized:
+            raise KiyoV4Error(f"Kiyo v4 checkpoint wrapper normalization collides at {key!r}.")
+        normalized[key] = value
+    return normalized
+
+
 def _chunk_plan(
     frame_count: int,
     height: int,
@@ -733,6 +750,14 @@ class KiyoV4WorkerClient:
             if torch_mod is not None and torch_mod.cuda.is_available():
                 torch_mod.cuda.empty_cache()
 
+    def unload(self) -> None:
+        """Release the resident model and its cached CUDA allocations."""
+        self.release()
+
+    def close(self) -> None:
+        """Close the client and release any model kept resident between calls."""
+        self.release()
+
     def check_availability(self, *, adapter_path: str | Path | None = None) -> KiyoV4Availability:
         if adapter_path is not None:
             return KiyoV4Availability(
@@ -848,7 +873,7 @@ class KiyoV4WorkerClient:
             else:
                 if self._cached_model is not None:
                     self.release()
-                state = load_file(str(path), device="cpu")
+                state = _normalize_checkpoint_state(load_file(str(path), device="cpu"))
                 config = dict(self.model_config)
                 config.setdefault("mid_channels", int(state["feat_extract.0.weight"].shape[0]))
                 config.setdefault("num_blocks", _infer_num_blocks(state))
@@ -1035,3 +1060,132 @@ class KiyoV4WorkerClient:
                 elif owns_model and "torch" in locals() and torch.cuda.is_available():
                     gc.collect()
                     torch.cuda.empty_cache()
+
+    def restore_region_canvas(
+        self,
+        frames_rgb: Any,
+        box: Any,
+        *,
+        mask: Any = None,
+        canvas_size: int = 256,
+        margin_blocks: int = 2,
+        strength: float = 1.0,
+    ) -> Any:
+        """Restore a masked region through a Kukkiri-style square edge-padded canvas.
+
+        The result has the same shape as ``frames_rgb`` and changes only the
+        expanded region. With no mask, the requested box is the edit mask.
+        Strength follows :meth:`restore` and is clamped to ``[0, 1]``.
+        """
+        np = __import__("numpy")
+        torch = __import__("torch")
+        arr = np.asarray(frames_rgb)
+        if arr.ndim != 4 or arr.shape[-1] != 3 or arr.dtype != np.uint8 or not arr.shape[0]:
+            raise ValueError("frames_rgb must be a non-empty N x H x W x 3 uint8 RGB array")
+        if type(canvas_size) is not int or canvas_size < 8:
+            raise ValueError("canvas_size must be an integer >= 8")
+        if type(margin_blocks) is not int or margin_blocks < 0:
+            raise ValueError("margin_blocks must be a non-negative integer")
+
+        if all(hasattr(box, name) for name in ("x0", "y0", "x1", "y1")):
+            raw_box = (box.x0, box.y0, box.x1, box.y1)
+        else:
+            raw_box = tuple(box)
+        if len(raw_box) != 4:
+            raise ValueError("box must contain x0, y0, x1, and y1")
+        values = [float(value) for value in raw_box]
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("box coordinates must be finite")
+        height, width = int(arr.shape[1]), int(arr.shape[2])
+        x0 = max(0, min(width, int(math.floor(values[0]))))
+        y0 = max(0, min(height, int(math.floor(values[1]))))
+        x1 = max(0, min(width, int(math.ceil(values[2]))))
+        y1 = max(0, min(height, int(math.ceil(values[3]))))
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError("box must intersect frames_rgb with positive area")
+
+        block = max(2, int(round(height / 36)))
+        desired_side = max(x1 - x0, y1 - y0) + 2 * margin_blocks * block
+        side = max(1, min(desired_side, height, width))
+        center_x, center_y = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        crop_x0 = max(0, min(width - side, int(round(center_x - side / 2))))
+        crop_y0 = max(0, min(height - side, int(round(center_y - side / 2))))
+        crop_x1, crop_y1 = crop_x0 + side, crop_y0 + side
+        source_mask = None
+        if mask is not None:
+            source_mask = np.asarray(mask, dtype=np.float32)
+            if source_mask.ndim == 4 and source_mask.shape[-1] == 1:
+                source_mask = source_mask[..., 0]
+            if source_mask.shape == (height, width):
+                source_mask = np.broadcast_to(source_mask, (len(arr), height, width))
+            if source_mask.shape != (len(arr), height, width) or not bool(np.isfinite(source_mask).all()):
+                raise ValueError("mask must be H x W or N x H x W with finite values")
+            source_mask = np.clip(source_mask, 0.0, 1.0)
+
+        canvas_frames = []
+        canvas_masks = []
+        for index, frame in enumerate(arr):
+            crop = np.ascontiguousarray(frame[crop_y0:crop_y1, crop_x0:crop_x1])
+            crop_h, crop_w = int(crop.shape[0]), int(crop.shape[1])
+            scale = canvas_size / float(max(crop_h, crop_w))
+            scaled_h = max(1, min(canvas_size, int(round(crop_h * scale))))
+            scaled_w = max(1, min(canvas_size, int(round(crop_w * scale))))
+            pad_top, pad_left = (canvas_size - scaled_h) // 2, (canvas_size - scaled_w) // 2
+            tensor = torch.from_numpy(crop).permute(2, 0, 1).unsqueeze(0).float()
+            mode = "area" if scale < 1.0 else "bicubic"
+            resize_kwargs = {} if mode == "area" else {"align_corners": False}
+            resized = torch.nn.functional.interpolate(tensor, size=(scaled_h, scaled_w), mode=mode, **resize_kwargs)
+            canvas = torch.nn.functional.pad(
+                resized,
+                (pad_left, canvas_size - scaled_w - pad_left, pad_top, canvas_size - scaled_h - pad_top),
+                mode="replicate",
+            )
+            canvas_frames.append(canvas[0].round().clamp(0, 255).byte().permute(1, 2, 0).numpy())
+
+            if source_mask is None:
+                mask_crop = np.zeros((crop_h, crop_w), dtype=np.float32)
+                mask_crop[y0 - crop_y0:y1 - crop_y0, x0 - crop_x0:x1 - crop_x0] = 1.0
+            else:
+                mask_crop = np.ascontiguousarray(source_mask[index, crop_y0:crop_y1, crop_x0:crop_x1])
+            mask_tensor = torch.from_numpy(mask_crop).view(1, 1, crop_h, crop_w)
+            mask_resized = torch.nn.functional.interpolate(
+                mask_tensor, size=(scaled_h, scaled_w), mode="bilinear", align_corners=False
+            )
+            canvas_masks.append(
+                torch.nn.functional.pad(
+                    mask_resized,
+                    (pad_left, canvas_size - scaled_w - pad_left, pad_top, canvas_size - scaled_h - pad_top),
+                    mode="replicate",
+                )[0, 0].numpy()
+            )
+
+        canvas_arr = np.ascontiguousarray(np.stack(canvas_frames), dtype=np.uint8)
+        mask_arr = np.ascontiguousarray(np.stack(canvas_masks), dtype=np.float32)
+        result = self.restore(
+            canvas_arr,
+            input_color_order="RGB",
+            output_color_order="RGB",
+            strength=strength,
+            roi_masks=mask_arr,
+        )
+        restored_canvas = np.frombuffer(result.data, dtype=np.uint8).reshape(result.shape)
+        regions = []
+        for index in range(len(arr)):
+            crop_h = crop_y1 - crop_y0
+            crop_w = crop_x1 - crop_x0
+            scale = canvas_size / float(max(crop_h, crop_w))
+            scaled_h = max(1, min(canvas_size, int(round(crop_h * scale))))
+            scaled_w = max(1, min(canvas_size, int(round(crop_w * scale))))
+            pad_top, pad_left = (canvas_size - scaled_h) // 2, (canvas_size - scaled_w) // 2
+            patch = restored_canvas[index, pad_top:pad_top + scaled_h, pad_left:pad_left + scaled_w]
+            patch_tensor = torch.from_numpy(np.array(patch, copy=True, order="C")).permute(2, 0, 1).unsqueeze(0).float()
+            mode = "bicubic" if crop_h > scaled_h or crop_w > scaled_w else "area"
+            resize_kwargs = {} if mode == "area" else {"align_corners": False}
+            restored_region = torch.nn.functional.interpolate(
+                patch_tensor, size=(crop_h, crop_w), mode=mode, **resize_kwargs
+            )[0].round().clamp(0, 255).byte().permute(1, 2, 0).numpy()
+            regions.append(restored_region)
+
+        output = np.ascontiguousarray(arr.copy())
+        output[:, crop_y0:crop_y1, crop_x0:crop_x1] = np.stack(regions)
+        return output

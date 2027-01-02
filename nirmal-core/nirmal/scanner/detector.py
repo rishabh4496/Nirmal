@@ -6,6 +6,7 @@ import json
 import math
 import os
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -29,6 +30,7 @@ class DetectorArtifact:
     resolution: int
     trained_with_rfdetr: str | None
     license_id: str
+    onnx_path: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,14 +41,159 @@ class RawPrediction:
     box: Box
 
 
+class _OnnxRfdetrRunner:
+    """Verified RF-DETR segmentation ONNX runtime with Kukkiri preprocessing."""
+
+    def __init__(self, artifact: DetectorArtifact, session: Any, backend: str) -> None:
+        self.artifact = artifact
+        self.session = session
+        self.backend = backend
+        inputs = tuple(session.get_inputs())
+        if not inputs:
+            raise DetectorGateError("RF-DETR ONNX graph has no input tensor")
+        self.input_name = str(inputs[0].name)
+        self.output_names = tuple(str(output.name) for output in session.get_outputs())
+        required = {"labels", "dets"}
+        if not required.issubset({name.casefold() for name in self.output_names}):
+            raise DetectorGateError("RF-DETR ONNX graph is missing labels or dets outputs")
+
+    def detect(self, frame_rgb: Any, *, threshold: float = 0.35) -> list[dict[str, Any]]:
+        import numpy as np
+        import torch
+
+        frame = np.asarray(frame_rgb)
+        if frame.ndim != 3 or frame.shape[-1] != 3 or frame.dtype != np.uint8:
+            raise DetectorGateError("RF-DETR ONNX requires an H x W x 3 uint8 RGB frame")
+        if not math.isfinite(float(threshold)) or not 0.0 <= float(threshold) <= 1.0:
+            raise ValueError("threshold must be finite and in [0, 1]")
+        height, width = int(frame.shape[0]), int(frame.shape[1])
+        tensor = torch.from_numpy(np.ascontiguousarray(frame)).permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
+        resized = torch.nn.functional.interpolate(
+            tensor,
+            size=(self.artifact.resolution, self.artifact.resolution),
+            mode="bilinear",
+            align_corners=False,
+            antialias=False,
+        )
+        model_input = resized.cpu().numpy()
+        mean = np.asarray((0.485, 0.456, 0.406), dtype=np.float32)[None, :, None, None]
+        std = np.asarray((0.229, 0.224, 0.225), dtype=np.float32)[None, :, None, None]
+        model_input = np.ascontiguousarray((model_input - mean) / std, dtype=np.float32)
+        raw_outputs = self.session.run(None, {self.input_name: model_input})
+        outputs = {name.casefold(): value for name, value in zip(self.output_names, raw_outputs)}
+        labels = np.asarray(outputs["labels"])
+        boxes = np.asarray(outputs["dets"])
+        masks = np.asarray(outputs["masks"]) if "masks" in outputs else None
+        if labels.ndim == 2:
+            labels = labels[None]
+        if boxes.ndim == 2:
+            boxes = boxes[None]
+        if labels.shape[0] != 1 or boxes.shape[0] != 1 or labels.shape[1] != boxes.shape[1]:
+            raise DetectorGateError("RF-DETR ONNX returned incompatible labels and dets shapes")
+        logits = np.clip(labels[0].astype(np.float32), -80.0, 80.0)
+        probabilities = 1.0 / (1.0 + np.exp(-logits))
+        class_ids = probabilities.argmax(axis=-1)
+        scores = probabilities.max(axis=-1)
+        xywh = boxes[0].astype(np.float32)
+        if xywh.shape[-1] != 4:
+            raise DetectorGateError("RF-DETR ONNX dets output must contain cxcywh boxes")
+        xyxy = np.stack(
+            (
+                (xywh[:, 0] - xywh[:, 2] / 2.0) * width,
+                (xywh[:, 1] - xywh[:, 3] / 2.0) * height,
+                (xywh[:, 0] + xywh[:, 2] / 2.0) * width,
+                (xywh[:, 1] + xywh[:, 3] / 2.0) * height,
+            ),
+            axis=-1,
+        )
+        if masks is not None and masks.ndim == 5 and masks.shape[2] == 1:
+            masks = masks[:, :, 0]
+        if masks is not None and (masks.ndim != 4 or masks.shape[0] != 1 or masks.shape[1] != labels.shape[1]):
+            raise DetectorGateError("RF-DETR ONNX returned incompatible segmentation masks")
+
+        detections: list[dict[str, Any]] = []
+        for query, (score_value, class_value, box_values) in enumerate(zip(scores, class_ids, xyxy)):
+            score = float(score_value)
+            class_id = int(class_value)
+            if score < threshold or not 0 <= class_id < len(self.artifact.class_names):
+                continue
+            x0, y0, x1, y1 = (int(value) for value in box_values)
+            x0, x1 = max(0, min(width, x0)), max(0, min(width, x1))
+            y0, y1 = max(0, min(height, y0)), max(0, min(height, y1))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            mask = None if masks is None else np.asarray(masks[0, query] > 0, dtype=np.bool_).copy()
+            detections.append(
+                {
+                    "box": [x0, y0, x1, y1],
+                    "score": score,
+                    "label": class_id,
+                    "class_name": self.artifact.class_names[class_id],
+                    "mask": mask,
+                }
+            )
+        return detections
+
+
+_ONNX_RUNNERS: dict[tuple[str, int, int, str], _OnnxRfdetrRunner] = {}
+_ONNX_RUNNERS_LOCK = threading.Lock()
+
+
+def _load_onnx_runner(artifact: DetectorArtifact, *, device: str = "cuda") -> _OnnxRfdetrRunner | None:
+    if artifact.onnx_path is None:
+        return None
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return None
+    path = Path(artifact.onnx_path)
+    stat = path.stat()
+    cache_key = (str(path.resolve()), int(stat.st_mtime_ns), int(stat.st_size), str(device))
+    with _ONNX_RUNNERS_LOCK:
+        cached = _ONNX_RUNNERS.get(cache_key)
+        if cached is not None:
+            return cached
+
+    available = set(ort.get_available_providers())
+    if device.startswith("cuda"):
+        providers: list[Any] = []
+        if "TensorrtExecutionProvider" in available:
+            providers.append(("TensorrtExecutionProvider", {"trt_engine_cache_enable": False}))
+        if "CUDAExecutionProvider" in available:
+            providers.append("CUDAExecutionProvider")
+        if not providers:
+            raise DetectorGateError("ONNX Runtime has no CUDA or TensorRT provider; CPU RF-DETR fallback is disabled")
+    else:
+        providers = ["CPUExecutionProvider"]
+
+    session = ort.InferenceSession(str(path), providers=providers)
+    active = tuple(session.get_providers())
+    if device.startswith("cuda") and not any(
+        provider in active for provider in ("TensorrtExecutionProvider", "CUDAExecutionProvider")
+    ):
+        raise DetectorGateError("ONNX Runtime did not activate a CUDA or TensorRT provider")
+    backend = "rfdetr_trt" if active and active[0] == "TensorrtExecutionProvider" else "rfdetr_ort"
+    runner = _OnnxRfdetrRunner(artifact, session, backend)
+    with _ONNX_RUNNERS_LOCK:
+        _ONNX_RUNNERS[cache_key] = runner
+    return runner
+
+
 def _find_artifact(root: Path, relative_path: str, fallback_names: tuple[str, ...]) -> Path | None:
+    from nirmal.api.registry import restoration_artifact_candidates
+
     basename = Path(relative_path).name
     search_root = root.parent if root.is_file() else root
     candidates = [root] if root.is_file() and root.name == basename else []
     if not root.is_file():
-        candidates.append(root / relative_path)
-    candidates.extend(search_root / name for name in fallback_names)
-    candidates.append(search_root / basename)
+        candidates.extend(restoration_artifact_candidates(root, relative_path))
+    for name in fallback_names:
+        candidate = Path(name)
+        if candidate.is_absolute():
+            candidates.append(candidate)
+        else:
+            candidates.extend(restoration_artifact_candidates(search_root, name))
+    candidates.extend(restoration_artifact_candidates(search_root, basename))
     return next((path.resolve(strict=True) for path in candidates if path.is_file()), None)
 
 
@@ -77,12 +224,14 @@ def inspect_rfdetr_artifact(
             "detectors/detector-v2/detector.json",
             "detector-v2/detector.json",
         )
+        onnx_name = "detector-restore-b32-fp16.onnx"
     elif detector_id == "rfdetr-seg-medium":
         model = BY_ID.get("rfdetr-seg-medium")
         weight_name = "detector.safetensors"
         metadata_name = "detector.json"
         weight_fallbacks = ("ltx-v1.2/detector.safetensors",)
         metadata_fallbacks = ("ltx-v1.2/detector.json",)
+        onnx_name = "detector-b32-fp16.onnx"
     else:
         raise DetectorGateError(f"unsupported RF-DETR detector ID: {detector_id}")
     if model is None:
@@ -115,6 +264,14 @@ def inspect_rfdetr_artifact(
         or (metadata_spec.sha256 and metadata_hash != metadata_spec.sha256)
     ):
         raise DetectorGateError("fine-tuned RF-DETR metadata SHA-256 does not match the registry")
+    onnx_spec = next((artifact for artifact in model.artifacts if artifact.name == onnx_name), None)
+    onnx_path = _find_artifact(root, onnx_spec.relative_path, ()) if onnx_spec is not None else None
+    if onnx_path is not None and onnx_spec is not None:
+        if (
+            onnx_spec.expected_bytes is not None
+            and onnx_path.stat().st_size != onnx_spec.expected_bytes
+        ) or (onnx_spec.sha256 and sha256_file(onnx_path) != onnx_spec.sha256):
+            raise DetectorGateError("fine-tuned RF-DETR ONNX size or SHA-256 does not match the registry")
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -141,6 +298,7 @@ def inspect_rfdetr_artifact(
         resolution=resolution,
         trained_with_rfdetr=str(metadata.get("rfdetr_version")) if metadata.get("rfdetr_version") else None,
         license_id=model.license_id,
+        onnx_path=str(onnx_path) if onnx_path is not None else None,
     )
 
 
@@ -163,6 +321,7 @@ class RfdetrDetector:
     ) -> None:
         self.artifact = artifact
         self._model = model
+        self.detector_backend = str(getattr(model, "backend", "rfdetr_torch"))
         self.detector_id = detector_id
         requested_mapping = (
             {"mosaic": "mosaic_ltx", "face_mosaic": "face_mosaic"}
@@ -194,6 +353,12 @@ class RfdetrDetector:
         detector_id: str = "rfdetr-seg-medium",
     ) -> "RfdetrDetector":
         artifact = inspect_rfdetr_artifact(weights_root, detector_id=detector_id)
+        try:
+            onnx_model = _load_onnx_runner(artifact, device=device)
+        except Exception:
+            onnx_model = None
+        if onnx_model is not None:
+            return cls(artifact, onnx_model, class_to_kind=class_to_kind, detector_id=detector_id)
         try:
             import torch
             from safetensors.torch import load_file
@@ -237,6 +402,16 @@ class RfdetrDetector:
     def predict_raw(self, frame_index: int, image_rgb, *, threshold: float = 0.35) -> tuple[RawPrediction, ...]:
         if frame_index < 0 or not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
             raise ValueError("frame_index and threshold are invalid")
+        if isinstance(self._model, _OnnxRfdetrRunner):
+            return tuple(
+                RawPrediction(
+                    frame_index,
+                    str(item["class_name"]),
+                    float(item["score"]),
+                    Box(*(float(value) for value in item["box"])),
+                )
+                for item in self._model.detect(frame_rgb, threshold=threshold)
+            )
         if getattr(getattr(image_rgb, "device", None), "type", None) == "cuda":
             import torch
 
@@ -332,3 +507,102 @@ class RfdetrDetector:
             if kind is not None:
                 output.append(Detection(frame_index, kind, prediction.score, prediction.box))
         return tuple(output)
+
+
+def _weight_roots(values: Any) -> tuple[Path, ...]:
+    if values is None:
+        return ()
+    if isinstance(values, (str, Path)):
+        items = (values,)
+    else:
+        try:
+            items = tuple(values)
+        except TypeError:
+            items = (values,)
+    roots: list[Path] = []
+    for item in items:
+        if isinstance(item, (str, Path)):
+            root = Path(item).expanduser()
+            if root not in roots:
+                roots.append(root)
+    return tuple(roots)
+
+
+def _mosaic_detections(predictions: Any) -> list[dict[str, Any]]:
+    return [
+        {
+            "box": list(item["box"]),
+            "score": float(item["score"]),
+            "mask": item.get("mask"),
+        }
+        for item in predictions
+        if str(item.get("class_name", "")).casefold() in {"mosaic", "face_mosaic"}
+    ]
+
+
+def detect_mosaic_regions_fast(
+    frame_rgb: Any,
+    *,
+    weights_roots: Any,
+    threshold: float = 0.35,
+    worker_daemon: Any = None,
+) -> dict[str, Any]:
+    """Detect mosaic boxes and low-resolution masks through a verified fast backend.
+
+    The returned mapping has ``detections`` (box, score and optional boolean
+    mask) and ``detector_backend``. The preferred order is in-process ONNX
+    with TensorRT/CUDA, the installed RF-DETR PyTorch API, then a persistent
+    worker daemon. No unverified model or implicit CPU fallback is loaded.
+    """
+    import numpy as np
+
+    frame = np.asarray(frame_rgb)
+    if frame.ndim != 3 or frame.shape[-1] != 3 or frame.dtype != np.uint8:
+        raise ValueError("frame_rgb must be an H x W x 3 uint8 RGB array")
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+        raise ValueError("threshold must be a finite number in [0, 1]")
+    if not math.isfinite(float(threshold)) or not 0.0 <= float(threshold) <= 1.0:
+        raise ValueError("threshold must be a finite number in [0, 1]")
+    roots = _weight_roots(weights_roots)
+    from importlib.util import find_spec
+
+    onnx_available = find_spec("onnxruntime") is not None
+    torch_api_available = find_spec("rfdetr") is not None
+
+    # Use the separately pinned detector-v2 bundle first; the v4 selector is
+    # retained as a compatible fallback for installations with only that row.
+    if onnx_available:
+        for detector_id in ("detector-v2", "rfdetr-seg-medium"):
+            for root in roots:
+                try:
+                    artifact = inspect_rfdetr_artifact(root, detector_id=detector_id)
+                    runner = _load_onnx_runner(artifact, device="cuda")
+                    if runner is None:
+                        continue
+                    detections = _mosaic_detections(runner.detect(frame, threshold=float(threshold)))
+                    return {"detections": detections, "detector_backend": runner.backend}
+                except Exception:
+                    continue
+
+    if torch_api_available:
+        for detector_id in ("detector-v2", "rfdetr-seg-medium"):
+            for root in roots:
+                try:
+                    detector = RfdetrDetector.load_verified(root, device="cuda", detector_id=detector_id)
+                    raw = detector.predict_raw(0, frame, threshold=float(threshold))
+                    detections = [
+                        {"box": [int(value) for value in (item.box.x0, item.box.y0, item.box.x1, item.box.y1)], "score": item.score, "mask": None}
+                        for item in raw
+                        if item.class_name.casefold() in {"mosaic", "face_mosaic"}
+                    ]
+                    return {"detections": detections, "detector_backend": detector.detector_backend}
+                except Exception:
+                    continue
+
+    if worker_daemon is not None and callable(getattr(worker_daemon, "detect_mosaic", None)):
+        try:
+            detections = worker_daemon.detect_mosaic(frame, threshold=float(threshold))
+            return {"detections": list(detections), "detector_backend": "rfdetr_worker"}
+        except Exception:
+            pass
+    return {"detections": [], "detector_backend": "unavailable"}
