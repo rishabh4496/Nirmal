@@ -137,6 +137,11 @@ class InstantFrameWsRequest(TypedDict):
     upscale_model_id: NotRequired[str | None]
     scale_factor: NotRequired[float | None]
     non_commercial_accepted: NotRequired[bool]
+    sensitivity: NotRequired[Literal["low", "normal", "balanced", "high", "aggressive"] | None]
+    restore_general_enabled: NotRequired[bool | None]
+    performance_mode: NotRequired[str | None]
+    convert_settings: NotRequired[dict[str, object] | None]
+    subtitle_preview: NotRequired[dict[str, object] | None]
 
 
 class InstantFrameWsHeader(TypedDict):

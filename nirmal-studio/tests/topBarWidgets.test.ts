@@ -99,14 +99,14 @@ describe('Top bar GPU and readiness pill', () => {
         connection: connectedCore,
         health: { http_ready: true, processing_workers_ready: true },
         gpu,
-      }), 'RTX 3060 · 4.0 / 8.0 GB')
+      }), 'RTX 3060 · 4.0 / 12.0 GB')
 
       const markup = renderToStaticMarkup(createElement(TopBarGpuPill, {
         connection: connectedCore,
         health: { http_ready: true, processing_workers_ready: true },
         capabilities: { gpus: [{ name: 'NVIDIA GeForce RTX 3060', vram_total_bytes: 12 * gib, vram_free_bytes: 8 * gib }] },
       }))
-      assert.match(markup, /RTX 3060 · 4\.0 \/ 8\.0 GB/)
+      assert.match(markup, /RTX 3060 · 4\.0 \/ 12\.0 GB/)
       assert.doesNotMatch(markup, /temperature|fan speed|utilization|% GPU/i)
     })
   })

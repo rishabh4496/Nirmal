@@ -401,7 +401,12 @@
         },
         "upscale_model_id": {"type": ["string", "null"]},
         "scale_factor": {"type": ["number", "null"]},
-        "non_commercial_accepted": {"type": "boolean"}
+        "non_commercial_accepted": {"type": "boolean"},
+        "sensitivity": {"type": ["string", "null"], "enum": ["low", "normal", "balanced", "high", "aggressive", null]},
+        "restore_general_enabled": {"type": ["boolean", "null"]},
+        "performance_mode": {"type": ["string", "null"]},
+        "convert_settings": {"type": ["object", "null"]},
+        "subtitle_preview": {"type": ["object", "null"]}
       }
     },
     "instantFrameWsResponseHeader": {

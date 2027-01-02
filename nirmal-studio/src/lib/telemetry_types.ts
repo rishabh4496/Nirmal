@@ -91,6 +91,11 @@ export interface InstantFrameWsRequest {
   upscale_model_id?: string | null
   scale_factor?: number | null
   non_commercial_accepted?: boolean
+  sensitivity?: 'low' | 'normal' | 'balanced' | 'high' | 'aggressive' | null
+  restore_general_enabled?: boolean | null
+  performance_mode?: string | null
+  convert_settings?: Record<string, unknown> | null
+  subtitle_preview?: Record<string, unknown> | null
 }
 
 export interface InstantFrameWsResponseHeader {
