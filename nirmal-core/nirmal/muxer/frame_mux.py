@@ -567,7 +567,7 @@ def _filtered_metadata(raw: Any) -> dict[str, str]:
 def _copy_color_properties(src_cctx: Any, dst_cctx: Any) -> None:
     for attr in ("color_primaries", "color_trc", "colorspace", "color_range"):
         val = getattr(src_cctx, attr, None)
-        if val is not None and int(val) > 0:
+        if _normalize_color_tag(attr, val) is not None:
             try:
                 setattr(dst_cctx, attr, val)
             except (TypeError, ValueError):
@@ -578,6 +578,127 @@ def _copy_color_properties(src_cctx: Any, dst_cctx: Any) -> None:
             dst_cctx.sample_aspect_ratio = sar
         except (TypeError, ValueError):
             pass
+
+
+_COLOR_UNSPECIFIED = {
+    "color_primaries": {2},
+    "color_trc": {2},
+    "colorspace": {2},
+    "color_range": {0},
+}
+_COLOR_NAME_ALIASES = {
+    "reserved0": "0",
+    "bt709": "1",
+    "mpeg": "1",
+    "limited": "1",
+    "tv": "1",
+    "jpeg": "2",
+    "full": "2",
+    "pc": "2",
+    "unspecified": "2",
+    "bt470bg": "5",
+    "smpte170m": "6",
+    "bt2020": "9",
+    "smpte2084": "16",
+    "arib-std-b67": "18",
+}
+
+
+def _normalize_color_tag(attr: str, value: Any) -> str | None:
+    """Normalize PyAV enums, ffprobe names, and numeric color-tag aliases."""
+    if value is None:
+        return None
+    try:
+        numeric = int(value)
+    except (TypeError, ValueError):
+        raw = str(value).casefold().strip()
+        if "." in raw:
+            raw = raw.rsplit(".", 1)[-1]
+        raw = raw.strip("<> ")
+        if raw in _COLOR_UNSPECIFIED.get(attr, set()):
+            return None
+        if raw in {str(item) for item in _COLOR_UNSPECIFIED.get(attr, set())}:
+            return None
+        return _COLOR_NAME_ALIASES.get(raw, raw)
+    if numeric in _COLOR_UNSPECIFIED.get(attr, set()):
+        return None
+    return _COLOR_NAME_ALIASES.get(str(numeric), str(numeric))
+
+
+def _specified_color_tags(codec_context: Any) -> dict[str, str]:
+    return {
+        attr: normalized
+        for attr in ("color_primaries", "color_trc", "colorspace", "color_range")
+        if (normalized := _normalize_color_tag(attr, getattr(codec_context, attr, None))) is not None
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _AudioTimeline:
+    first_timestamp: Fraction
+    last_timestamp: Fraction
+    packet_end_timestamp: Fraction
+    stream_duration: Fraction | None
+    time_base: Fraction
+
+    @property
+    def duration(self) -> Fraction:
+        if self.stream_duration is not None and self.stream_duration > 0:
+            return self.stream_duration
+        return max(Fraction(0), self.packet_end_timestamp - self.first_timestamp)
+
+
+def _audio_packet_timeline(
+    timeline: _AudioTimeline | None,
+    packet: Any,
+    stream: Any,
+) -> _AudioTimeline | None:
+    raw_timestamp = packet.pts if packet.pts is not None else packet.dts
+    if raw_timestamp is None:
+        return timeline
+    packet_time_base = _stream_time_base_fraction(getattr(packet, "time_base", None))
+    stream_time_base = _stream_time_base_fraction(getattr(stream, "time_base", None))
+    time_base = packet_time_base or stream_time_base
+    if time_base is None:
+        return timeline
+    timestamp = Fraction(int(raw_timestamp)) * time_base
+    packet_duration = max(0, int(getattr(packet, "duration", 0) or 0))
+    packet_end = timestamp + packet_duration * time_base
+    stream_duration_value = getattr(stream, "duration", None)
+    stream_duration = (
+        Fraction(int(stream_duration_value)) * stream_time_base
+        if stream_duration_value is not None and stream_time_base is not None and int(stream_duration_value) > 0
+        else None
+    )
+    if timeline is None:
+        return _AudioTimeline(timestamp, timestamp, packet_end, stream_duration, time_base)
+    return _AudioTimeline(timeline.first_timestamp, timestamp, packet_end, stream_duration, time_base)
+
+
+def _audio_timeline_problems(
+    expected: _AudioTimeline | None,
+    actual: _AudioTimeline | None,
+) -> list[str]:
+    if expected is None:
+        return []
+    if actual is None:
+        return ["output audio stream has no timestamped packets"]
+    tolerance = max(expected.time_base, actual.time_base)
+    problems: list[str] = []
+    for label, expected_value, actual_value in (
+        ("first", expected.first_timestamp, actual.first_timestamp),
+        ("last", expected.last_timestamp, actual.last_timestamp),
+    ):
+        if abs(actual_value - expected_value) > tolerance:
+            problems.append(
+                f"output audio {label} packet timestamp {actual_value} != source {expected_value} "
+                f"within {tolerance}"
+            )
+    if abs(actual.duration - expected.duration) > tolerance:
+        problems.append(
+            f"output audio duration {actual.duration} != source {expected.duration} within {tolerance}"
+        )
+    return problems
 
 
 def _stream_time_base_fraction(tb: Any) -> Fraction | None:
@@ -615,6 +736,8 @@ def _verify_muxed_output(
     expected_subtitle_codecs: list[str | None],
     expected_subtitle_hashes: list[str],
     expected_container_metadata: dict[str, str],
+    expected_audio_timelines: Sequence[_AudioTimeline | None] = (),
+    expected_video_colors: dict[str, str] | None = None,
     require_cuda_decode: bool = False,
 ) -> tuple[bool, bool, list[str]]:
     problems: list[str] = []
@@ -646,6 +769,12 @@ def _verify_muxed_output(
                 problems.append(
                     f"output dimensions ({out_w}x{out_h}) != source ({expected_video_width}x{expected_video_height})"
                 )
+            for attr, expected_color in (expected_video_colors or {}).items():
+                actual_color = _normalize_color_tag(attr, getattr(out_vs.cctx, attr, None))
+                if actual_color != expected_color:
+                    problems.append(
+                        f"output video {attr} tag {actual_color!r} != copied source tag {expected_color!r}"
+                    )
 
             a_streams = list(vc.streams.audio)
             s_streams = list(vc.streams.subtitles)
@@ -662,6 +791,7 @@ def _verify_muxed_output(
             tolerance = max(expected_video_tb, out_tb)
 
             out_audio_counts = [0] * len(a_streams)
+            out_audio_timelines: list[_AudioTimeline | None] = [None] * len(a_streams)
             out_subtitle_counts = [0] * len(s_streams)
             out_subtitle_hashers = [hashlib.sha256() for _ in s_streams]
             audio_ord = {s.index: i for i, s in enumerate(a_streams)}
@@ -694,7 +824,11 @@ def _verify_muxed_output(
                 elif s_idx in audio_ord:
                     if pkt.dts is None and pkt.pts is None:
                         continue
-                    out_audio_counts[audio_ord[s_idx]] += 1
+                    ord_i = audio_ord[s_idx]
+                    out_audio_counts[ord_i] += 1
+                    out_audio_timelines[ord_i] = _audio_packet_timeline(
+                        out_audio_timelines[ord_i], pkt, a_streams[ord_i]
+                    )
                 elif s_idx in sub_ord:
                     if pkt.dts is None and pkt.pts is None:
                         continue
@@ -718,6 +852,12 @@ def _verify_muxed_output(
                 if i < len(out_audio_counts) and out_audio_counts[i] != expected_cnt:
                     problems.append(
                         f"output audio[{i}] packet count {out_audio_counts[i]} != source {expected_cnt}"
+                    )
+                if i < len(expected_audio_timelines):
+                    actual_timeline = out_audio_timelines[i] if i < len(out_audio_timelines) else None
+                    problems.extend(
+                        f"output audio[{i}] {problem}"
+                        for problem in _audio_timeline_problems(expected_audio_timelines[i], actual_timeline)
                     )
             for i, (expected_cnt, expected_hash) in enumerate(zip(expected_subtitle_packets, expected_subtitle_hashes)):
                 if i < len(out_subtitle_counts):
@@ -1017,6 +1157,8 @@ def mux_video_with_replacements(
             expected_video_times: list[Fraction] = []
             expected_audio_packets = [0] * len(audio_streams)
             expected_audio_codecs = [s.codec_context.name for s in audio_streams]
+            expected_audio_timelines: list[_AudioTimeline | None] = [None] * len(audio_streams)
+            expected_video_colors = _specified_color_tags(in_vs.cctx)
             expected_subtitle_packets = [0] * len(subtitle_streams)
             expected_subtitle_codecs = [s.codec_context.name for s in subtitle_streams]
             subtitle_hashers = [hashlib.sha256() for _ in subtitle_streams]
@@ -1183,7 +1325,11 @@ def mux_video_with_replacements(
                     elif s_idx in audio_ord:
                         if pkt.dts is None and pkt.pts is None:
                             continue
-                        expected_audio_packets[audio_ord[s_idx]] += 1
+                        ord_i = audio_ord[s_idx]
+                        expected_audio_packets[ord_i] += 1
+                        expected_audio_timelines[ord_i] = _audio_packet_timeline(
+                            expected_audio_timelines[ord_i], pkt, audio_streams[ord_i]
+                        )
                         pkt.stream = stream_map[s_idx]
                         oc.mux(pkt)
                     elif s_idx in sub_ord:
@@ -1255,6 +1401,8 @@ def mux_video_with_replacements(
             expected_subtitle_codecs=expected_subtitle_codecs,
             expected_subtitle_hashes=[h.hexdigest() for h in subtitle_hashers],
             expected_container_metadata=container_meta,
+            expected_audio_timelines=expected_audio_timelines,
+            expected_video_colors=expected_video_colors,
             require_cuda_decode=config.require_cuda_decode,
         )
         if not verified_ok:

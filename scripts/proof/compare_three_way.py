@@ -20,8 +20,9 @@ import math
 import multiprocessing
 import re
 import sys
+from itertools import zip_longest
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import av
 import numpy as np
@@ -129,14 +130,10 @@ def _probe_fps(path: Path) -> float:
     return 24.0
 
 
-def _load_video_frames(path: Path, max_frames: int | None = None) -> list[np.ndarray]:
-    frames: list[np.ndarray] = []
+def _iter_video_frames(path: Path) -> Iterator[np.ndarray]:
     with av.open(str(path), mode="r") as container:
         for frame in container.decode(video=0):
-            frames.append(frame.to_ndarray(format="rgb24"))
-            if max_frames is not None and len(frames) >= max_frames:
-                break
-    return frames
+            yield frame.to_ndarray(format="rgb24")
 
 
 def evaluate_three_way(
@@ -151,19 +148,14 @@ def evaluate_three_way(
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     fps = _probe_fps(original_path)
-    orig_frames = _load_video_frames(original_path)
-    mos_frames = _load_video_frames(mosaic_path)
-    res_frames = _load_video_frames(restored_path)
-    n_common = min(len(orig_frames), len(mos_frames), len(res_frames))
-    if n_common < 8:
-        raise ValueError(f"Need at least 8 overlapping frames, got {n_common}")
+    stride = max(1, sample_stride)
 
     regions: dict[str, Any] = {}
     if sidecar_path is not None and sidecar_path.is_file():
         raw_sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
         regions = normalize_regions(raw_sidecar.get("regions", {}) or {})
 
-    # Aggregate full-frame & ground-truth-degraded-mask metrics
+    # Aggregate full-frame & ground-truth-degraded-mask metrics while streaming
     full_mos_psnr, full_res_psnr = [], []
     full_mos_ssim, full_res_ssim = [], []
     full_mos_mae, full_res_mae = [], []
@@ -181,12 +173,30 @@ def evaluate_three_way(
         for name in regions
     }
 
-    for t in range(0, n_common, max(1, sample_stride)):
-        orig = orig_frames[t]
-        mos = mos_frames[t]
-        res = res_frames[t]
-        h, w = orig.shape[:2]
+    n_orig = 0
+    n_mos = 0
+    n_res = 0
+    n_common = 0
+    for orig, mos, res in zip_longest(
+        _iter_video_frames(original_path),
+        _iter_video_frames(mosaic_path),
+        _iter_video_frames(restored_path),
+        fillvalue=None,
+    ):
+        if orig is not None:
+            n_orig += 1
+        if mos is not None:
+            n_mos += 1
+        if res is not None:
+            n_res += 1
+        if orig is None or mos is None or res is None:
+            continue
+        t = n_common
+        n_common += 1
+        if t % stride != 0:
+            continue
 
+        h, w = orig.shape[:2]
         full_mos_psnr.append(_psnr(mos, orig))
         full_res_psnr.append(_psnr(res, orig))
         full_mos_mae.append(_mae(mos, orig))
@@ -233,14 +243,36 @@ def evaluate_three_way(
             outside_res_vs_mos_psnr.append(_psnr(res[outside], mos[outside]))
             outside_res_vs_mos_mae.append(_mae(res[outside], mos[outside]))
 
+    if n_common < 8:
+        raise ValueError(f"Need at least 8 overlapping frames, got {n_common}")
+
     vmaf_mos = _ffmpeg_vmaf(mosaic_path, original_path, n_common) if compute_vmaf else None
     vmaf_res = _ffmpeg_vmaf(restored_path, original_path, n_common) if compute_vmaf else None
 
-    # Render deterministic 8-keyframe 4-column visual comparison sheet
+    # Second streaming pass captures only the deterministic <=8 keyframes for the contact sheet
     key_indices = sorted({int(round(p)) for p in np.linspace(0, n_common - 1, 8)})
+    key_set = set(key_indices)
+    max_key = key_indices[-1]
+    key_orig: dict[int, np.ndarray] = {}
+    key_mos: dict[int, np.ndarray] = {}
+    key_res: dict[int, np.ndarray] = {}
+    for t, (orig, mos, res) in enumerate(
+        zip(
+            _iter_video_frames(original_path),
+            _iter_video_frames(mosaic_path),
+            _iter_video_frames(restored_path),
+        )
+    ):
+        if t in key_set:
+            key_orig[t] = orig
+            key_mos[t] = mos
+            key_res[t] = res
+        if t >= max_key:
+            break
+
     sheet_path = out_dir / "three_way_sheet.png"
     sheet_sha = _render_three_way_sheet(
-        orig_frames, mos_frames, res_frames, key_indices, sheet_path, fps=fps
+        key_orig, key_mos, key_res, key_indices, sheet_path, fps=fps
     )
 
     def _mean(values: Sequence[float]) -> float | None:
@@ -280,9 +312,9 @@ def evaluate_three_way(
         "original": str(original_path),
         "mosaic": str(mosaic_path),
         "restored": str(restored_path),
-        "frames_original": len(orig_frames),
-        "frames_mosaic": len(mos_frames),
-        "frames_restored": len(res_frames),
+        "frames_original": n_orig,
+        "frames_mosaic": n_mos,
+        "frames_restored": n_res,
         "frames_aligned_compared": n_common,
         "fps": round(fps, 4),
         "full_frame": {
@@ -317,9 +349,9 @@ def evaluate_three_way(
 
 
 def _render_three_way_sheet(
-    orig_frames: Sequence[np.ndarray],
-    mos_frames: Sequence[np.ndarray],
-    res_frames: Sequence[np.ndarray],
+    orig_frames: Mapping[int, np.ndarray] | Sequence[np.ndarray],
+    mos_frames: Mapping[int, np.ndarray] | Sequence[np.ndarray],
+    res_frames: Mapping[int, np.ndarray] | Sequence[np.ndarray],
     key_indices: Sequence[int],
     output_png: Path,
     fps: float = 24.0,

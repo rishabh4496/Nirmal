@@ -1,15 +1,17 @@
 /**
  * Default styles for the Stage 3 stage/timeline/drawer components.
- * Class rules are structural (geometry the components depend on); `:where()` rules are visual
- * defaults with zero specificity so any scoped stylesheet in `src/styles` overrides them.
+ * Everything sits in `@layer base`, so the `@layer components` rules in `src/styles` always win. Unlayered
+ * rules would beat them: that is why `.op-paint-surface` and `.op-crop-handle` lost their own styling.
+ * Class rules are structural (geometry the components depend on); `:where()` rules are visual defaults.
  * Motion is limited to transform, opacity and clip-path.
  */
 const CSS = `
+@layer base {
 .op-optical-stage{position:relative;width:100%;height:100%;min-width:0;min-height:0;overflow:hidden}
 .op-viewport{position:absolute;inset:0;overflow:hidden;touch-action:none;user-select:none}
 .op-viewport[data-panning]{cursor:grabbing}
 .op-world{position:absolute;left:0;top:0;transform-origin:0 0;transform:translate3d(var(--op-pan-x,0px),var(--op-pan-y,0px),0) scale(var(--op-scale,1))}
-.op-world .op-layer{position:absolute;inset:0;width:100%;height:100%;max-width:none;display:block}
+.op-world .op-layer{position:absolute;inset:0;width:100%;height:100%;max-width:none;display:block;object-fit:fill}
 .op-viewport[data-pixelated] .op-layer{image-rendering:pixelated}
 .op-compare-overlay{position:absolute;inset:0;pointer-events:none;--op-split-x:50%}
 .op-compare-side{position:absolute;inset:0;overflow:hidden}
@@ -79,6 +81,7 @@ const CSS = `
 @keyframes op-fade{from{opacity:0}to{opacity:1}}
 @keyframes op-rise{from{opacity:0;transform:translate3d(0,12px,0)}to{opacity:1;transform:none}}
 @media (prefers-reduced-motion:reduce){.op-optical-stage *,.op-timeline-strip *,.op-drawer,.op-drawer *{animation:none!important;transition:none!important}}
+}
 `
 
 const STYLE_ID = 'op-stage-base-styles'

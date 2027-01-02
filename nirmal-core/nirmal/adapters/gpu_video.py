@@ -896,6 +896,7 @@ class NvencCudaEncoder:
             )
         self._nvc = nvc
         self._torch = torch
+        self._gpu_id = int(gpu_id)
         self.width = width
         self.height = height
         self.codec = codec
@@ -930,6 +931,8 @@ class NvencCudaEncoder:
         torch = self._torch
         if not torch.is_tensor(frame) or frame.device.type != "cuda":
             raise GpuVideoIOError("NVENC input must be a CUDA torch.Tensor")
+        if frame.device.index is not None and frame.device.index != self._gpu_id:
+            frame = frame.to(f"cuda:{self._gpu_id}", non_blocking=True)
         if frame.ndim == 4:
             if frame.shape[0] != 1:
                 raise GpuVideoIOError("NVENC accepts one frame per encode call")

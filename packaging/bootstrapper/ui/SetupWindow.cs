@@ -74,8 +74,9 @@ namespace Nirmal.Bootstrapper.UI
 
         internal Window Window { get { return window; } }
         internal Screen Current { get { return screen; } }
-        internal bool Verified { get { return screen == Screen.Finished && options.Report.Ready; } }
+        internal bool Verified { get { return screen == Screen.Finished && options != null && options.Report.Ready; } }
         internal int Percent { get { return percent; } }
+        internal string LastError { get; private set; }
 
         public SetupWindow(IInstallRunner runner, Catalog catalog, string[] args, bool demo)
         {
@@ -198,8 +199,12 @@ namespace Nirmal.Bootstrapper.UI
             bool floating = (next == Screen.Welcome || next == Screen.Finished) && !Motion.Reduced;
             prismFloat.BeginAnimation(TranslateTransform.YProperty, floating ? Motion.Loop(-7, 7, 4.5, true) : null);
             Get<PrismScan>("Scan").Run(next == Screen.Installing);
-            string focus = next == Screen.Welcome ? "QuickInstall" : next == Screen.Options ? "Install" : next == Screen.Installing ? "Cancel"
-                : next == Screen.Finished ? (Part("OpenNirmal").IsVisible ? "OpenNirmal" : "FinishedClose") : "Retry";
+            string focus;
+            if (next == Screen.Welcome) focus = "QuickInstall";
+            else if (next == Screen.Options) focus = Part("Install").IsEnabled ? "Install" : "Starter";
+            else if (next == Screen.Installing) focus = "Cancel";
+            else if (next == Screen.Finished) focus = Part("OpenNirmal").IsVisible ? "OpenNirmal" : "FinishedClose";
+            else focus = "Retry";
             Part(focus).Focus();
             Get<Button>("QuickInstall").IsDefault = next == Screen.Welcome;
             Get<Button>("Install").IsDefault = next == Screen.Options;
@@ -393,12 +398,13 @@ namespace Nirmal.Bootstrapper.UI
         internal async Task InstallAsync()
         {
             if (busy) return;
+            LastError = null;
             try
             {
                 options = ReadOptions();
                 Catalog.RequireConsent(options, catalog.Select(options.ModelKeys));
             }
-            catch (PreflightException error) { Show(Screen.Options); ShowProblem(error.Message); return; }
+            catch (PreflightException error) { LastError = error.Message; Show(Screen.Options); ShowProblem(error.Message); return; }
 
             busy = true; closeWhenStopped = false;
             cancellation = new CancellationTokenSource();
@@ -424,16 +430,25 @@ namespace Nirmal.Bootstrapper.UI
             cancellation = null;
             CloseDialog();
             if (closing || (closeWhenStopped && cancelled)) { closing = true; window.Close(); return; }
-            if (failure == null) ShowFinished();
+            if (failure == null)
+            {
+                if (options != null && !options.Report.Ready) LastError = "One or more local readiness checks failed.";
+                ShowFinished();
+            }
             else if (failure is PreflightException)
             {
+                LastError = failure.Message;
                 window.TaskbarItemInfo.ProgressState = TaskbarItemProgressState.None;
                 Motion.To(Prism, PrismView.BuildProperty, 1, 900);
                 Show(Screen.Options);
                 RefreshOptions();
                 ShowProblem(failure.Message);
             }
-            else ShowStopped(cancelled ? null : failure);
+            else
+            {
+                LastError = cancelled ? "Setup was cancelled." : Preflight.Reason(failure);
+                ShowStopped(cancelled ? null : failure);
+            }
         }
 
         private void BeginInstallScreen()
@@ -468,12 +483,15 @@ namespace Nirmal.Bootstrapper.UI
             StatusInbox.Batch batch = inbox.Take(everything);
             foreach (ItemProgress item in batch.Items) UpdateDownload(item);
             SetupStatus latest = batch.Latest;
+            bool percentChanged = false;
             if (latest != null)
             {
                 status = latest;
-                if (latest.Percent > percent)
+                int clamped = Math.Max(0, Math.Min(100, latest.Percent));
+                if (clamped > percent)
                 {
-                    percent = Math.Min(100, latest.Percent);
+                    percent = clamped;
+                    percentChanged = true;
                     Label("PercentText").Text = percent + "%";
                     Get<NeonBar>("OverallBar").Target = percent / 100.0;
                     Motion.Slow(Prism, PrismView.BuildProperty, percent / 100.0, 500);
@@ -500,7 +518,8 @@ namespace Nirmal.Bootstrapper.UI
                 Get<SpeedGraph>("Graph").Push(options.Control.Paused ? 0 : status.BytesPerSecond);
                 if (!options.Control.Paused && status.BytesPerSecond > 0) { speedSum += status.BytesPerSecond; speedCount++; }
             }
-            if (ticks % 2 == 0 || everything) ShowNumbers();
+            // Keep header PercentText and terminal LiveText in lockstep whenever percent advances.
+            if (percentChanged || ticks % 2 == 0 || everything) ShowNumbers();
         }
 
         private void ShowStage(SetupStatus latest)

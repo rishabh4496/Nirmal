@@ -5,7 +5,7 @@
 import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react'
 import { timelineStore } from '../stores/index.ts'
 import type { SpanHeatmapEntry } from '../contracts/opticalStudioContract.ts'
-import { jumpToSpan, lastFrameOf, seekToFrame } from './transport.ts'
+import { clampTrimIn, clampTrimOut, jumpToSpan, lastFrameOf, seekToFrame } from './transport.ts'
 
 const MAGNET_PX = 6
 
@@ -74,9 +74,9 @@ export function SpanTrack({ spans, totalFrames, selectedSpanId, onToggle }: Span
     let frame = Math.round(Math.min(1, Math.max(0, (input.x - rect.left) / rect.width)) * last)
     const state = timelineStore.getState()
     if (drag.current === 'in') {
-      timelineStore.setState({ trimInFrame: Math.min(frame, state.trimOutFrame) })
+      timelineStore.setState({ trimInFrame: clampTrimIn(frame, state.trimOutFrame, totalFrames) })
     } else if (drag.current === 'out') {
-      timelineStore.setState({ trimOutFrame: Math.max(frame, state.trimInFrame) })
+      timelineStore.setState({ trimOutFrame: clampTrimOut(frame, state.trimInFrame, totalFrames) })
     } else {
       if (input.magnet) {
         const reach = (MAGNET_PX / rect.width) * last

@@ -32,6 +32,7 @@ internal static partial class BootstrapperTests
             TestTransfer();
             TestPatch();
             TestOfflineCache();
+            TestWave4Fixes();
             TestWindow();
             Console.WriteLine("PASS: " + checks + " assertions");
             return 0;
@@ -202,7 +203,76 @@ internal static partial class BootstrapperTests
         Check(Preflight.Staging(options) != folder, "different packs collide");
         Check(File.ReadAllLines(Path.Combine(folder, "SHA256SUMS")).Length == 4, "incomplete checksums");
         Check(AssetManifest.Parse(File.ReadAllText(Path.Combine(folder, "model-assets.json")), "model").Assets.Single().Sha256 == model.Sha256, "exported pin");
+        // Unrelated file in payloads/ must not break SaveBundle and must not appear in SHA256SUMS.
+        File.WriteAllText(Path.Combine(payloads, "unrelated-other-pack.bin"), "unrelated");
+        BootstrapInstaller.SaveBundle(folder, new[] { runtime, model }, None);
+        var sums = File.ReadAllLines(Path.Combine(folder, "SHA256SUMS"));
+        Check(sums.Length == 4 && !sums.Any(l => l.Contains("unrelated-other-pack.bin")), "SaveBundle exports only manifest files");
+        File.Delete(Path.Combine(payloads, "unrelated-other-pack.bin"));
         Console.WriteLine("PASS portable cache and Auto offline selection");
+    }
+
+    static void TestWave4Fixes()
+    {
+        // W4-INS-01: BuildProbeEnv includes tensorrt_rtx and tensorrt_rtx_libs (plus lib/bin subdirs)
+        string fakePyDir = Path.Combine(root, "fake-py");
+        string sp = Path.Combine(fakePyDir, "Lib", "site-packages");
+        string[] expectedDirs = {
+            Path.Combine(sp, "tensorrt_rtx"),
+            Path.Combine(sp, "tensorrt_rtx", "lib"),
+            Path.Combine(sp, "tensorrt_rtx", "bin"),
+            Path.Combine(sp, "tensorrt_rtx_libs"),
+            Path.Combine(sp, "tensorrt_rtx_libs", "bin"),
+            Path.Combine(sp, "tensorrt_libs"),
+            Path.Combine(sp, "tensorrt"),
+            Path.Combine(sp, "torch", "lib")
+        };
+        foreach (string d in expectedDirs) Directory.CreateDirectory(d);
+        var env = InstallReport.BuildProbeEnv(Path.Combine(fakePyDir, "python.exe"));
+        Check(env != null && env.ContainsKey("PATH"), "probe env PATH");
+        string probePath = env["PATH"];
+        foreach (string d in expectedDirs) Check(probePath.IndexOf(d, StringComparison.OrdinalIgnoreCase) >= 0, "probe env missing " + d);
+
+        // W4-INS-05: runtime_config.json preserves pythonExecutable & ltxWorkerPython, merges modelsDir into weightsRoots
+        string cfg = Path.Combine(root, "runtime_config.json");
+        string initial = "{\"pythonExecutable\":\"C:\\\\Custom\\\\python.exe\",\"weightsRoots\":[\"D:\\\\OldModels\"],\"ltxWorkerPython\":\"C:\\\\LTX\\\\python.exe\"}";
+        File.WriteAllText(cfg, initial);
+        bool updated = InstallReport.ConnectStudioConfig(cfg, @"C:\Default\python.exe", @"E:\NewModels", null);
+        Check(updated, "runtime_config.json merged");
+        var merged = Json.Read<StudioRuntime>(File.ReadAllText(cfg));
+        Check(merged.pythonExecutable == @"C:\Custom\python.exe", "preserved pythonExecutable");
+        Check(merged.ltxWorkerPython == @"C:\LTX\python.exe", "preserved ltxWorkerPython");
+        Check(merged.weightsRoots.Length == 2 && merged.weightsRoots[0] == @"D:\OldModels" && merged.weightsRoots[1] == @"E:\NewModels", "merged weightsRoots");
+        // Idempotent when already present (case-insensitive)
+        Check(!InstallReport.ConnectStudioConfig(cfg, @"C:\Default\python.exe", @"e:\newmodels", null), "idempotent merge");
+        // Corrupt JSON is preserved untouched
+        File.WriteAllText(cfg, "{not-json");
+        Check(!InstallReport.ConnectStudioConfig(cfg, @"C:\Default\python.exe", @"E:\NewModels", null), "corrupt config preserved");
+        Check(File.ReadAllText(cfg) == "{not-json", "corrupt config bytes untouched");
+
+        // W4-INS-07: Deduplicated bytes by Sha256, corrupt cache quarantine, 2s EWMA smoothing
+        var dupA = new Asset { Id = "a", Sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Bytes = 1000 };
+        var dupB = new Asset { Id = "b", Sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Bytes = 1000 };
+        var uniqC = new Asset { Id = "c", Sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Bytes = 500 };
+        Check(BootstrapInstaller.UniqueBytes(new[] { dupA, dupB, uniqC }) == 1500, "UniqueBytes dedup");
+
+        string badCache = Path.Combine(root, "bad-cache.bin");
+        File.WriteAllText(badCache, "corrupt");
+        string moved = BootstrapInstaller.QuarantineCorrupt(badCache);
+        Check(!File.Exists(badCache) && moved != null && File.Exists(moved), "corrupt cache quarantined");
+
+        double s1 = Transfer.SmoothSpeed(0, 100, 0.1);
+        double s2 = Transfer.SmoothSpeed(s1, 200, 0.1);
+        Check(s1 == 100 && s2 > 100 && s2 < 110, "EWMA 2s smoothing dampens spikes");
+
+        // W4-INS-13: Asset.Row() prefixes duplicate basenames with model id
+        var v4Det = catalog.All.First(a => a.Model == "kiyo-v4" && a.Target.EndsWith("detector.safetensors"));
+        var ltxDet = catalog.All.First(a => a.Model == "kiyo-ltx-v1.2" && a.Target.EndsWith("detector.safetensors"));
+        Check(v4Det.Row().DisplayName == "kiyo-v4 \u00B7 detector.safetensors", "kiyo-v4 row prefix");
+        Check(ltxDet.Row().DisplayName == "kiyo-ltx-v1.2 \u00B7 detector.safetensors", "ltx row prefix");
+        Check(v4Det.Row().DisplayName != ltxDet.Row().DisplayName, "distinct row display names");
+
+        Console.WriteLine("PASS Wave 4 fixes: tensorrt_rtx probe, runtime_config merge, dedup bytes, quarantine, EWMA, row prefixes");
     }
 
     static void TestPatch()

@@ -11,6 +11,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import math
+import multiprocessing
 import sys
 import threading
 import time
@@ -517,7 +518,7 @@ def _chunk_plan(
 
     effective_vram_bytes = total_vram_bytes
     if gpu_memory_cap_percent is not None and total_vram_bytes is not None:
-        percent_cap = total_vram_bytes * gpu_memory_cap_percent // 100
+        percent_cap = int(total_vram_bytes * (gpu_memory_cap_percent / 100.0))
         effective_vram_bytes = min(effective_vram_bytes, percent_cap)
     if vram_cap_bytes is not None:
         effective_vram_bytes = (
@@ -769,6 +770,7 @@ class KiyoV4WorkerClient:
         cancel_event: Any = None,
         request_id: str | None = None,
         gpu_memory_cap_percent: int | None = None,
+        enforce_process_memory_fraction: bool = False,
         vram_cap_bytes: int | None = None,
         roi_masks: Any = None,
         **_: Any,
@@ -787,6 +789,10 @@ class KiyoV4WorkerClient:
                 raise ValueError("Color order must be RGB or BGR")
             if not math.isfinite(float(strength)):
                 raise ValueError("strength must be finite")
+            if gpu_memory_cap_percent is not None and (
+                type(gpu_memory_cap_percent) is not int or not 1 <= gpu_memory_cap_percent <= 100
+            ):
+                raise ValueError("gpu_memory_cap_percent must be an integer between 1 and 100")
             if timeout_seconds is not None and (not math.isfinite(float(timeout_seconds)) or timeout_seconds <= 0):
                 raise ValueError("timeout_seconds must be finite and greater than zero")
             if cancel_event is not None and cancel_event.is_set():
@@ -801,9 +807,28 @@ class KiyoV4WorkerClient:
             import torch
             from safetensors.torch import load_file
 
+            if type(enforce_process_memory_fraction) is not bool:
+                raise ValueError("enforce_process_memory_fraction must be a bool")
+
             if self.device.startswith("cuda") and not torch.cuda.is_available():
                 raise KiyoV4Error("CUDA was requested but is unavailable in this worker interpreter.")
             device = torch.device(self.device)
+            in_worker_process = multiprocessing.parent_process() is not None
+            if (
+                device.type == "cuda"
+                and gpu_memory_cap_percent is not None
+                and (in_worker_process or enforce_process_memory_fraction)
+            ):
+                fraction = min(max(gpu_memory_cap_percent / 100.0, 0.1), 0.95)
+                device_index = device.index
+                if device_index is None:
+                    device_index = int(torch.cuda.current_device())
+                try:
+                    torch.cuda.set_per_process_memory_fraction(fraction, device_index)
+                except (AttributeError, RuntimeError) as exc:
+                    raise KiyoV4Error(
+                        "Could not enforce the configured per-process CUDA memory fraction."
+                    ) from exc
             precision = torch.float16 if device.type == "cuda" else torch.float32
             config_key = tuple((str(k), repr(v)) for k, v in sorted(self.model_config.items()))
             model_key = (

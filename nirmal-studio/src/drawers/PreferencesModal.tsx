@@ -3,7 +3,7 @@ import { PERFORMANCE_MODES, type PerformanceMode } from '../components/upscale/t
 import { validateManifestUrl } from '../lib/updaterClient'
 import { SCENE_EFFECTS, scenePrefsActions, scenePrefsStore, useScenePrefs, type SceneEffectId } from '../scene/scenePrefsStore'
 import { OPTICAL_THEMES, isOpticalThemeId } from '../scene/themes'
-import { queueStore, useQueueStore } from '../stores/queueStore'
+import { queueActions, useQueueStore } from '../stores/queueStore'
 import { themeStore, useThemeStore } from '../stores/themeStore'
 
 const FOCUSABLE_SELECTOR = [
@@ -180,7 +180,7 @@ export function PreferencesModal({
 
         <label className="op-prefs-field">
           <span>Default performance mode</span>
-          <select value={performanceMode} onChange={(event) => queueStore.setState({ performanceMode: event.target.value as PerformanceMode })}>
+          <select value={performanceMode} onChange={(event) => queueActions.setDefaultPerformanceMode(event.target.value as PerformanceMode)}>
             {PERFORMANCE_MODES.map((mode) => <option key={mode} value={mode}>{PERFORMANCE_LABELS[mode]}</option>)}
           </select>
         </label>
@@ -195,8 +195,9 @@ export function PreferencesModal({
           />
         </label>
         <p className="op-prefs-warning">
-          Diagnostic only. Without a usable NVIDIA GPU, processing on the CPU can be many times slower than on CUDA and is
-          not suitable for full-length video. Leave this off unless you are troubleshooting.
+          When on, the diagnostic readiness check allows CPU fallback (Rung 4); normal runs are unchanged. Diagnostic only.
+          Without a usable NVIDIA GPU, processing on the CPU can be many times slower than on CUDA and is not suitable for
+          full-length video. Leave this off unless you are troubleshooting.
         </p>
 
         <form className="op-prefs-field" onSubmit={saveUrl}>

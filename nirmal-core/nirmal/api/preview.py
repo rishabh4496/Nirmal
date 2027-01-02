@@ -13,6 +13,7 @@ import importlib
 import io
 import inspect
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -43,6 +44,9 @@ from nirmal.core.models_v2 import ConvertSettings
 from nirmal.core.paths import resolve_temp_root
 
 from .model_hub import DEFAULT_MODELS_ROOT, MANIFEST_NAME, LocalModelManifest, LocalRuntime
+
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_STILL_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -1330,6 +1334,7 @@ def _apply_localized_smudge_rescue(
     strength: float,
     rescue_mode: Literal["auto_guided", "direct_diffusion", "two_stage"],
     cancel_event: threading.Event | None,
+    lora_modules: list[_LoraModuleBody] | None = None,
     av: Any,
     np: Any,
 ) -> tuple[Any, str]:
@@ -1399,6 +1404,7 @@ def _apply_localized_smudge_rescue(
         manifest_path=manifest_path,
         strength=reanchor.effective_strength,
         cancel_event=cancel_event,
+        lora_modules=lora_modules,
     )
     restored_crop = (
         _resize_lanczos(restored_work, crop_w, crop_h, av, np)
@@ -3866,6 +3872,10 @@ def _run_native_ws_specialist_pass(
     if needs_demosaic:
         cancel_check()
         if tier == 1 or request.restoration_model_id == "kiyo-v4":
+            if any(module.enabled for module in request.lora_modules):
+                logger.warning(
+                    "Enabled LTX LoRA adapters were not applied because preview selected the kiyo-v4 route."
+                )
             resolved_kind = media_kind or request.media_kind
             if tier == 1 or resolved_kind == "image":
                 kiyo_batch = _select_centered_triplet(window_frames, center_pos)

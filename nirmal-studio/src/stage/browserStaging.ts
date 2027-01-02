@@ -6,7 +6,7 @@
  */
 import type { MediaBinItem } from '../contracts/opticalStudioContract.ts'
 import type { CoreConnection } from '../lib/coreClient.ts'
-import { uploadBrowserMediaToCore } from '../lib/previewClient.ts'
+import { probeMediaPreview, uploadBrowserMediaToCore } from '../lib/previewClient.ts'
 import { stageActions, stageStore, trackBlobUrl } from '../stores/index.ts'
 
 export const BROWSER_VIDEO_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -42,13 +42,42 @@ export function canStageOnCore(connection: CoreConnection): boolean {
   return connection.connected && connection.port !== null && Boolean(connection.sessionToken)
 }
 
+/** Browser Files still waiting for a core copy, keyed by their blob URL. Bounded so memory cannot grow unchecked. */
+export const MAX_PENDING_BROWSER_FILES = 32
+const pendingBrowserFiles = new Map<string, File>()
+const retryInFlight = new Set<string>()
+
+function rememberPendingFile(blobUrl: string, file: File): void {
+  pendingBrowserFiles.delete(blobUrl)
+  pendingBrowserFiles.set(blobUrl, file)
+  while (pendingBrowserFiles.size > MAX_PENDING_BROWSER_FILES) {
+    const oldest = pendingBrowserFiles.keys().next().value
+    if (oldest === undefined) break
+    pendingBrowserFiles.delete(oldest)
+  }
+}
+
+/** Drops cached Files whose blob URL no bin or stage item references any more, the same rule pruneBlobUrls uses. */
+function prunePendingBrowserFiles(): void {
+  if (pendingBrowserFiles.size === 0) return
+  const { mediaBin, activeMedia } = stageStore.getState()
+  const live = new Set<string>()
+  for (const item of activeMedia ? [...mediaBin, activeMedia] : mediaBin) {
+    live.add(item.path)
+    if (item.thumbnailUrl) live.add(item.thumbnailUrl)
+  }
+  for (const url of [...pendingBrowserFiles.keys()]) {
+    if (!live.has(url)) pendingBrowserFiles.delete(url)
+  }
+}
+
 /**
  * Adds the supported files to the bin and returns the new items, in pick order. Unsupported files are
  * skipped. A failed core copy leaves the blob item playing; only a real staged path replaces it.
  */
 export function stageBrowserFiles(files: readonly File[], connection: CoreConnection): MediaBinItem[] {
   const added: MediaBinItem[] = []
-  const copies: Array<{ id: string; file: File }> = []
+  const copies: Array<{ id: string; file: File; blobUrl: string }> = []
   for (const file of files) {
     const kind = browserMediaKind(file)
     if (kind === null) continue
@@ -71,16 +100,51 @@ export function stageBrowserFiles(files: readonly File[], connection: CoreConnec
       thumbnailUrl: blobUrl,
       sizeBytes: file.size,
     })
-    copies.push({ id, file })
+    copies.push({ id, file, blobUrl })
   }
   if (added.length === 0) return added
   stageStore.setState({ mediaBin: [...stageStore.getState().mediaBin, ...added] })
-  if (canStageOnCore(connection)) {
-    for (const { id, file } of copies) {
-      void uploadBrowserMediaToCore(connection, file).then((result) => {
-        if (result.ok) stageActions.patchMedia(id, { path: result.value.path })
-      })
+  for (const { id, file, blobUrl } of copies) {
+    if (!canStageOnCore(connection)) {
+      rememberPendingFile(blobUrl, file)
+      continue
     }
+    void uploadBrowserMediaToCore(connection, file).then((result) => {
+      if (result.ok) stageActions.patchMedia(id, { path: result.value.path })
+      else rememberPendingFile(blobUrl, file)
+    })
   }
   return added
+}
+
+/**
+ * Copies bin clips that are still browser-only to the core, once it is connected. A successful copy swaps the
+ * blob path for the staged core path and refreshes the probed metadata. Returns how many clips were staged.
+ */
+export async function retryPendingBrowserUploads(connection: CoreConnection): Promise<number> {
+  prunePendingBrowserFiles()
+  if (!canStageOnCore(connection)) return 0
+  const targets = stageStore.getState().mediaBin.filter((item) => isBrowserOnlyPath(item.path) && pendingBrowserFiles.has(item.path))
+  let staged = 0
+  for (const item of targets) {
+    const blobUrl = item.path
+    const file = pendingBrowserFiles.get(blobUrl)
+    if (!file || retryInFlight.has(blobUrl)) continue
+    retryInFlight.add(blobUrl)
+    try {
+      const upload = await uploadBrowserMediaToCore(connection, file)
+      if (!upload.ok) continue
+      pendingBrowserFiles.delete(blobUrl)
+      stageActions.patchMedia(item.id, { path: upload.value.path })
+      const probe = await probeMediaPreview(connection, upload.value.path)
+      if (probe.ok) {
+        const { width, height, fps, frameCount, durationSeconds, codec, sizeBytes } = probe.value
+        stageActions.patchMedia(item.id, { width, height, fps, frameCount, durationSeconds, codec, sizeBytes: sizeBytes ?? null })
+      }
+      staged += 1
+    } finally {
+      retryInFlight.delete(blobUrl)
+    }
+  }
+  return staged
 }

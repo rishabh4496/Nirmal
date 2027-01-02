@@ -285,12 +285,17 @@ def classify_candidate_artifact_type(
     if kind == "prior_demosaic_rescue":
         return "prior_demosaic_smear"
     if kind == "mosaic_ltx":
-        if image is not None and candidate_box is not None and _is_flat_censor_candidate(image, candidate_box):
-            return "censor_bar"
         if candidate_box is not None and any(_overlap_fraction(candidate_box, face) >= 0.15 for face in face_boxes):
             return "face_mosaic"
-        if block_w is None or block_h is None:
-            block_w, block_h = _estimate_grid_size(image, candidate_box)
+        # A detector-supplied fundamental pitch is measured from the localized
+        # lattice itself. Keep that classification ahead of the flat-band
+        # heuristic, which can otherwise mistake a coarse mosaic partly covered
+        # by an opaque bar for the bar alone.
+        if block_w is not None and block_h is not None:
+            return "mosaic_coarse" if max(block_w, block_h) > 8 else "mosaic_fine"
+        if image is not None and candidate_box is not None and _is_flat_censor_candidate(image, candidate_box):
+            return "censor_bar"
+        block_w, block_h = _estimate_grid_size(image, candidate_box)
         if block_w is None or block_h is None:
             return "mosaic_fine"
         return "mosaic_coarse" if max(block_w, block_h) > 8 else "mosaic_fine"

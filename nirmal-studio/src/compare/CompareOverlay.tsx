@@ -9,7 +9,8 @@ import { stageStore, useStageStore } from '../stores/index.ts'
 import { loupeMagnification, type ViewportController } from '../stage/viewport.ts'
 import { ensureStageStyles } from '../stage/baseStyles'
 
-const LENS_PX = 170
+/** Edge of each magnified cell. The loupe holds two cells side by side (Source and Restored). */
+const CELL_PX = 140
 const LENS_GAP = 22
 
 export interface CompareOverlayProps {
@@ -101,7 +102,7 @@ export function CompareOverlay({
       const context = canvas?.getContext('2d')
       if (!canvas || !context) return
       const dpr = window.devicePixelRatio || 1
-      const size = Math.round(LENS_PX * dpr)
+      const size = Math.round(CELL_PX * dpr)
       if (canvas.width !== size) canvas.width = canvas.height = size
       context.clearRect(0, 0, size, size)
       if (!image) return
@@ -205,7 +206,9 @@ export function CompareOverlay({
       {split && pair && (
         <>
           {leftUrl && <div className="op-compare-side" data-side="left">{layer(leftUrl)}</div>}
-          <div className="op-compare-side" data-side="right">{layer(rightUrl)}</div>
+          <div className="op-compare-side" data-side="right">
+            {rightUrl ? layer(rightUrl) : <span className="op-compare-pending" role="status">Restored frame pending</span>}
+          </div>
           <span className="op-glass op-side-label" style={{ left: 8 }}>
             {pair.leftLabel}
           </span>
@@ -243,11 +246,11 @@ export function CompareOverlay({
           style={{ opacity: 0, transform: 'translate3d(var(--op-loupe-x, 0px), var(--op-loupe-y, 0px), 0)' }}
         >
           <figure>
-            <canvas ref={leftCanvas} style={{ width: LENS_PX, height: LENS_PX }} />
+            <canvas ref={leftCanvas} style={{ width: CELL_PX, height: CELL_PX }} />
             <figcaption>{leftUrl ? 'A' : 'Source'}</figcaption>
           </figure>
           <figure>
-            <canvas ref={rightCanvas} style={{ width: LENS_PX, height: LENS_PX }} />
+            <canvas ref={rightCanvas} style={{ width: CELL_PX, height: CELL_PX }} />
             <figcaption>{rightUrl ? (pair?.effectiveMode === 'snapshot_a_vs_b' ? 'B' : 'Restored') : 'Source'}</figcaption>
           </figure>
         </div>

@@ -3,6 +3,7 @@ import {
   createDefaultOutputSettings,
   createDefaultSubtitleWorkflowSettings,
   createDefaultUpscaleSettings,
+  type BatchItemView,
   type BatchSummaryView,
 } from '../components/upscale/types.ts'
 import { toSubtitleWireSettings } from '../components/upscale/subtitleWorkflow.ts'
@@ -29,6 +30,7 @@ import type {
 } from '../lib/telemetry_types.ts'
 import type { WorkflowMode } from '../scene/themes.ts'
 import { createTransientStore, useTransientSelector, type EqualityFn } from './stageStore.ts'
+import type { TimelineStoreState } from './timelineStore.ts'
 
 /** Contract state plus the chaining toggles and countdown the deck and drawer need. */
 export interface QueueStoreState extends QueueWorkspaceState {
@@ -39,12 +41,28 @@ export interface QueueStoreState extends QueueWorkspaceState {
   overnightRemainingSeconds: number | null
 }
 
+export type PerformanceMode = QueueStoreState['performanceMode']
+
+/** Preferences' default performance mode; read on load and whenever settings reset. */
+export const DEFAULT_PERFORMANCE_MODE_KEY = 'nirmal.defaultPerformanceMode.v1'
+const PERFORMANCE_MODES: readonly PerformanceMode[] = ['turbo_trt', 'balanced', 'cinema']
+const isPerformanceMode = (value: unknown): value is PerformanceMode => PERFORMANCE_MODES.includes(value as PerformanceMode)
+
+export function readDefaultPerformanceMode(): PerformanceMode {
+  try {
+    const stored = globalThis.localStorage?.getItem(DEFAULT_PERFORMANCE_MODE_KEY)
+    return isPerformanceMode(stored) ? stored : 'balanced'
+  } catch {
+    return 'balanced'
+  }
+}
+
 export const INITIAL_QUEUE_STATE: QueueStoreState = {
   workflowMode: 'demosaic',
   coverageMode: 'auto_spans',
   sensitivity: 'balanced',
   spliceMode: 'smart_gop',
-  performanceMode: 'balanced',
+  performanceMode: readDefaultPerformanceMode(),
   strictAutoRevert: false,
   restoration: { ...DEFAULT_RESTORATION_SETTINGS_V2 },
   faceIdentity: {
@@ -120,6 +138,24 @@ export interface V2BuildContext {
   licenseAccepted: boolean
   /** Normalized `[x, y, width, height]` region of interest from the stage crop frame, or null for the full frame. */
   cropBox?: [number, number, number, number] | null
+  /** Timeline trim and span exclusions; omitted or null means the whole source is processed. */
+  timeline?: TimelineTrimInput | null
+}
+
+export type TimelineTrimInput = Pick<TimelineStoreState, 'totalFrames' | 'trimInFrame' | 'trimOutFrame' | 'spans'>
+
+/** Active trim (inclusive `[in, out]`) and excluded spans, as the restoration request would send them. */
+export function frameScopeOf(timeline: TimelineTrimInput | null | undefined): {
+  trim: [number, number] | null
+  excluded: Array<[number, number]>
+} {
+  if (!timeline) return { trim: null, excluded: [] }
+  const { totalFrames, trimInFrame, trimOutFrame, spans } = timeline
+  const trimmed = trimInFrame > 0 || (totalFrames > 0 && trimOutFrame < totalFrames - 1)
+  return {
+    trim: trimmed ? [trimInFrame, Math.max(trimInFrame, trimOutFrame)] : null,
+    excluded: spans.filter((span) => !span.included).map((span): [number, number] => [span.startFrame, span.endFrame]),
+  }
 }
 
 export function resolveUpscaleMode(state: QueueStoreState): UpscaleMode | null {
@@ -131,6 +167,15 @@ export function resolveUpscaleMode(state: QueueStoreState): UpscaleMode | null {
     ? 'upscale_only'
     : state.chainUpscale ? 'restore_then_upscale' : 'restore_only'
   return state.chainSubtitles ? `${base}_and_subtitle` : base
+}
+
+/** Trim and exclusions are sent only while active, so a full-clip request stays byte-identical. */
+function frameScopeFields(timeline: TimelineTrimInput | null | undefined): Pick<RestorationSettingsSubset, 'trim_range_frames' | 'excluded_frame_ranges'> {
+  const { trim, excluded } = frameScopeOf(timeline)
+  return {
+    ...(trim ? { trim_range_frames: trim } : {}),
+    ...(excluded.length > 0 ? { excluded_frame_ranges: excluded } : {}),
+  }
 }
 
 export function buildRestorationSettings(state: QueueStoreState, context: V2BuildContext): RestorationSettingsSubset {
@@ -162,6 +207,7 @@ export function buildRestorationSettings(state: QueueStoreState, context: V2Buil
     // Only the deblur route runs a blur backend; a blur choice left over from deblur must not reach de-mosaic jobs.
     blur_backend: deblur ? (restoration.blur_backend === 'off' || restoration.blur_backend === undefined ? 'auto' : restoration.blur_backend) : 'off',
     ...(cropBox ? { roi_box: cropBox } : {}),
+    ...frameScopeFields(context.timeline),
     coverage_mode: coverageMode,
     full_frame: coverageMode === 'full_frame',
     manual_strokes: strokes,
@@ -204,6 +250,25 @@ export function buildJobRequestFrom(
   if (!mode) return null
   return { source: { kind: 'file', path: sourcePath }, ...buildSharedRequest(state, mode, context) }
 }
+
+/** Parts a paused, stopped, or partial job can discard: only verified ready or partial parts are listed. */
+export function discardablePartIds(item: BatchItemView): string[] {
+  if (item.state !== 'paused' && item.state !== 'stopped' && !item.partial_output) return []
+  return (item.parts ?? []).filter((part) => part.state === 'ready' || part.state === 'partial_ready').map((part) => part.part_id)
+}
+
+/**
+ * Every poll and batch action takes a ticket per batch. A poll lands only while its ticket is the newest
+ * for that batch, so a poll started before a Pause/Resume/Stop/Cancel/Discard cannot overwrite newer state.
+ */
+let batchTicketCounter = 0
+const latestBatchTicket = new Map<string, number>()
+export function takeBatchTicket(batchId: string): number {
+  batchTicketCounter += 1
+  latestBatchTicket.set(batchId, batchTicketCounter)
+  return batchTicketCounter
+}
+export const isLatestBatchTicket = (batchId: string, ticket: number): boolean => latestBatchTicket.get(batchId) === ticket
 
 export interface FinishedCounts {
   pending: number
@@ -249,6 +314,16 @@ export const queueActions = {
     patch({ sensitivity })
   },
   setPerformanceMode(performanceMode: QueueStoreState['performanceMode']): void {
+    patch({ performanceMode })
+  },
+  /** Persists the Preferences default and applies it to the live mode now. */
+  setDefaultPerformanceMode(performanceMode: PerformanceMode): void {
+    if (!isPerformanceMode(performanceMode)) return
+    try {
+      globalThis.localStorage?.setItem(DEFAULT_PERFORMANCE_MODE_KEY, performanceMode)
+    } catch {
+      // Storage is unavailable; the mode still applies for this session.
+    }
     patch({ performanceMode })
   },
   setSpliceMode(spliceMode: SpliceMode): void {
@@ -394,7 +469,7 @@ export const queueActions = {
   reset(): void {
     clearCountdownTimer()
     armedBaseline = null
-    queueStore.setState(INITIAL_QUEUE_STATE)
+    queueStore.setState({ ...INITIAL_QUEUE_STATE, performanceMode: readDefaultPerformanceMode() })
   },
   /**
    * The deck's Reset: every inspector setting returns to its default, but queued work, Overnight Mode,
@@ -404,6 +479,7 @@ export const queueActions = {
     const current = state()
     queueStore.setState({
       ...INITIAL_QUEUE_STATE,
+      performanceMode: readDefaultPerformanceMode(),
       batches: current.batches,
       overnight: current.overnight,
       overnightRemainingSeconds: current.overnightRemainingSeconds,

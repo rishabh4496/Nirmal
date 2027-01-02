@@ -7,7 +7,8 @@ import { LICENSE_CHANGE_EVENT, licenseAccepted } from '../lib/licenseAcceptance.
 import { isNormalizedRoiBox, validateCreateJobRequest } from '../lib/upscaleApiV2.ts'
 import type { PickerResult } from '../lib/upscalePicker.ts'
 import type { MediaBinItem } from '../contracts/opticalStudioContract.ts'
-import { buildJobRequestFrom, resolveUpscaleMode, type QueueStoreState, type V2BuildContext } from '../stores/queueStore.ts'
+import { isBrowserOnlyPath } from '../stage/browserStaging.ts'
+import { buildJobRequestFrom, frameScopeOf, resolveUpscaleMode, type QueueStoreState, type V2BuildContext } from '../stores/queueStore.ts'
 import { stageStore } from '../stores/stageStore.ts'
 import { useThemeStore } from '../stores/themeStore.ts'
 import { timelineStore } from '../stores/timelineStore.ts'
@@ -132,6 +133,7 @@ export function readBuildContext(
     spanFrames,
     licenseAccepted: licenseAcceptedNow,
     cropBox: cropCornersToRoiBox(stage.cropBox),
+    timeline: { totalFrames, trimInFrame, trimOutFrame, spans },
   }
 }
 
@@ -162,9 +164,13 @@ export interface DeckCheckInput {
   context: V2BuildContext
   /** True when timeline span toggles or trim handles differ from "process everything". */
   timelineEdited: boolean
+  /** Bin clips checked for browser-only paths before a queue run; defaults to the live bin. */
+  mediaBin?: readonly MediaBinItem[]
 }
 
-export function buildDeckChecks({ connection, queue, activeMedia, context, timelineEdited }: DeckCheckInput): PreflightCheck[] {
+export function buildDeckChecks({
+  connection, queue, activeMedia, context, timelineEdited, mediaBin = stageStore.getState().mediaBin,
+}: DeckCheckInput): PreflightCheck[] {
   const checks: PreflightCheck[] = []
   const add = (id: string, label: string, status: PreflightCheck['status'], detail: string) => {
     checks.push({ id, label, status, detail })
@@ -176,6 +182,14 @@ export function buildDeckChecks({ connection, queue, activeMedia, context, timel
   add('core', 'Nirmal Core', connection.connected ? 'ready' : 'blocked',
     connection.connected ? 'Connected.' : connection.statusMessage)
   add('source', 'Source', activeMedia ? 'ready' : 'blocked', activeMedia ? activeMedia.name : 'Add a video or image.')
+  // A browser-picked file runs only after Core copies it; say so here instead of failing after the click.
+  if (activeMedia && isBrowserOnlyPath(activeMedia.path)) {
+    add('staging', 'Source staging', 'blocked', 'Nirmal Core has not copied this browser-picked file yet. It stages automatically once Core connects.')
+  }
+  const queuedUnstaged = mediaBin.filter((item) => item.id !== activeMedia?.id && item.mediaKind === 'video' && isBrowserOnlyPath(item.path))
+  if (queuedUnstaged.length > 0) {
+    add('queue-staging', 'Queued clips', 'warning', `${queuedUnstaged.length} browser-picked clip(s) are still waiting for Core; Add to Queue stays blocked until they stage.`)
+  }
 
   const rootProblem = checkOutputRoot(queue.output.output_root)
   add('output-root', 'Output folder', rootProblem ? 'blocked' : 'ready', rootProblem ?? queue.output.output_root)
@@ -188,7 +202,7 @@ export function buildDeckChecks({ connection, queue, activeMedia, context, timel
     } else if (queue.coverageMode !== 'auto_spans') {
       add('still-coverage', 'Still image', 'blocked', 'The still-image route supports Auto Spans coverage only.')
     } else {
-      add('still-route', 'Still image', 'warning', 'Specialist model, LoRA and reference selections are not sent for images.')
+      add('still-route', 'Still image', 'warning', 'Still images run one restore pass with the chosen model; upscale, subtitles, and conversion are off.')
     }
     if (queue.faceIdentity.face_identity_lock_enabled && !queue.faceIdentity.reference_face_path) {
       add('still-identity-reference', 'Face identity', 'blocked', 'Identity lock on an image needs a reference face image.')
@@ -228,7 +242,16 @@ export function buildDeckChecks({ connection, queue, activeMedia, context, timel
     if (queue.restoration.model_id !== LTX_MODEL_ID) add('lora-model', 'LoRA', 'warning', 'Adapters apply to Kiyo LTX only.')
   }
   if (timelineEdited && !still) {
-    add('timeline', 'Timeline edits', 'warning', 'Span exclusions and trim are preview-only; the job processes the whole file.')
+    // Restoration carries trim and exclusions in its request; upscale and convert never send restoration settings.
+    const scope = frameScopeOf(context.timeline)
+    const forwarded = scope.trim !== null || scope.excluded.length > 0
+    if (restoring && forwarded) {
+      add('timeline', 'Timeline edits', 'ready', 'Trim and excluded spans are sent with the restoration request.')
+    } else if (restoring) {
+      add('timeline', 'Timeline edits', 'warning', 'The timeline edits are not part of this restoration request; the whole file is processed.')
+    } else {
+      add('timeline', 'Timeline edits', 'warning', 'Full-clip upscale and convert process the whole source file; trim and span exclusions are not sent.')
+    }
   }
 
   // Reuse the API client's own validation so the deck and the request never disagree.

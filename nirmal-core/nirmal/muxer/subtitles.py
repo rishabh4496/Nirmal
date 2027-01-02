@@ -118,6 +118,35 @@ def _subtitle_codecs(streams: list[dict[str, Any]]) -> list[str | None]:
     ]
 
 
+def _ordered_streams_by_type(streams: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return streams in the video/audio/subtitle order used by the MP4 map."""
+    return [
+        stream
+        for codec_type in ("video", "audio", "subtitle")
+        for stream in streams
+        if stream.get("codec_type") == codec_type
+    ]
+
+
+def _stream_tags_match(source: dict[str, Any], output: dict[str, Any]) -> bool:
+    source_tags = source.get("tags") if isinstance(source.get("tags"), dict) else {}
+    output_tags = output.get("tags") if isinstance(output.get("tags"), dict) else {}
+    for key, value in source_tags.items():
+        normalized_key = str(key).casefold()
+        if normalized_key not in {"language", "title"}:
+            continue
+        output_values = {str(name).casefold(): item for name, item in output_tags.items()}
+        actual = output_values.get(normalized_key)
+        if not isinstance(actual, str):
+            return False
+        expected_text, actual_text = str(value).casefold(), actual.casefold()
+        if normalized_key == "language" and {expected_text, actual_text} <= {"en", "eng"}:
+            continue
+        if actual_text != expected_text:
+            return False
+    return True
+
+
 def _incompatible_message(codecs: Sequence[str | None], container: str) -> str:
     names = sorted({codec if isinstance(codec, str) and _SAFE_CODEC_NAME.fullmatch(codec) else "unknown" for codec in codecs})
     return f"subtitle track codec(s) {', '.join(names)} cannot be stream-copied into {container.upper()}"
@@ -239,7 +268,6 @@ def mux_generated_english_subtitles(
         if container == "mp4"
         else source_streams
     )
-
     def build_command(ffmpeg_exe: str, partial: Path) -> list[str]:
         command = [
             ffmpeg_exe,
@@ -264,11 +292,21 @@ def mux_generated_english_subtitles(
     def verify(output_streams: list[dict[str, Any]]) -> None:
         if len(output_streams) != len(preserved_source_streams) + 1:
             raise SubtitleMuxError("muxed output stream count does not match source streams plus generated subtitle")
-        for source_stream, output_stream in zip(preserved_source_streams, output_streams):
+        if container == "mp4":
+            expected_preserved = _ordered_streams_by_type(preserved_source_streams)
+            actual_preserved = _ordered_streams_by_type(output_streams[:-1])
+        else:
+            expected_preserved = preserved_source_streams
+            actual_preserved = output_streams[:-1]
+        if len(expected_preserved) != len(actual_preserved):
+            raise SubtitleMuxError("muxed output changed the preserved stream counts by type")
+        for source_stream, output_stream in zip(expected_preserved, actual_preserved):
             if (source_stream.get("codec_type"), source_stream.get("codec_name")) != (
                 output_stream.get("codec_type"), output_stream.get("codec_name")
             ):
                 raise SubtitleMuxError("muxed output changed a source stream codec or stream type")
+            if not _stream_tags_match(source_stream, output_stream):
+                raise SubtitleMuxError("muxed output changed preserved source stream metadata")
         generated = output_streams[-1]
         generated_tags = generated.get("tags") if isinstance(generated.get("tags"), dict) else {}
         if generated.get("codec_type") != "subtitle" or generated.get("codec_name") != expected_generated_codec:

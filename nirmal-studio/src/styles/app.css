@@ -152,8 +152,7 @@
     transition-duration: 0.01ms !important;
   }
 
-  .visually-hidden,
-  .sr-only {
+  .visually-hidden {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1058,3 +1057,34 @@
     transform: none;
   }
 }
+
+/* ---- Media bin sidebar (moved from MediaBinSidebar.tsx to keep that file under its line cap).
+ * Deliberately unlayered, as it was in the component, so it keeps its cascade against MediaDropzone.css. */
+.op-media-bin { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow: auto; padding: 12px; color: var(--op-ink); font-size: 0.78rem; perspective: 800px; }
+.op-media-bin-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.op-media-bin-head strong { font-size: 0.84rem; font-weight: 700; letter-spacing: -0.01em; }
+.op-media-bin-count { padding: 2px 8px; border-radius: 999px; background: var(--op-well); border: 1px solid var(--op-border-subtle); color: var(--op-ink-muted); font-family: var(--op-font-mono); font-size: 0.68rem; }
+.op-media-bin .m3-dropzone-shell { padding: 12px; border: 1.5px dashed var(--op-border-strong); border-radius: 14px; background: var(--op-well); transition: border-color var(--op-dur-fast) var(--op-ease-spring), transform var(--op-dur-fast) var(--op-ease-spring); }
+.op-media-bin .m3-dropzone-shell:hover { border-color: var(--op-accent); }
+.op-media-bin .m3-dropzone-main { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.op-media-bin .m3-dropzone-copy h3, .op-media-bin .m3-dropzone-copy strong { font-size: 0.78rem; font-weight: 600; color: var(--op-ink); margin: 0; }
+.op-media-bin .m3-dropzone-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.op-media-bin .m3-dropzone-actions button { flex: 1 1 auto; min-height: 30px; padding: 0 10px; border: 1px solid var(--op-border-subtle); border-radius: 9px; background: var(--op-glass-2); color: var(--op-ink); font-size: 0.74rem; font-weight: 600; transition: transform var(--op-dur-fast) var(--op-ease-spring); }
+.op-media-bin .m3-dropzone-actions button:hover { border-color: var(--op-accent); transform: translate3d(0, -1px, 0); }
+.op-media-bin .m3-dropzone-chips-area, .op-media-bin .m3-dropzone-copy p, .op-media-bin .m3-dropzone-icon-wrap { display: none; }
+.op-media-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.op-media-item { display: flex; align-items: stretch; border: 1.5px solid var(--op-border-subtle); border-radius: 13px; background: var(--op-well); transform: perspective(700px) rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)); transition: transform var(--op-dur-fast) var(--op-ease-spring), border-color var(--op-dur-fast) var(--op-ease-spring); }
+.op-media-item:hover { border-color: var(--op-border-strong); }
+.op-media-item[data-active="true"] { border-color: var(--op-accent); background: color-mix(in srgb, var(--op-accent) 10%, var(--op-well)); box-shadow: 0 8px 22px var(--op-accent-soft); }
+.op-media-select { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; padding: 8px 10px; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.op-media-thumb { display: grid; flex: 0 0 auto; place-items: center; width: 46px; height: 46px; overflow: hidden; border: 1px solid var(--op-border-subtle); border-radius: 9px; background: var(--op-glass-2); color: var(--op-ink-muted); font-size: 0.7rem; }
+.op-media-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.op-media-meta { display: grid; flex: 1; min-width: 0; gap: 5px; }
+.op-media-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
+.op-media-badges { display: flex; flex-wrap: wrap; gap: 4px; }
+.op-media-badges span { padding: 2px 6px; border: 1px solid var(--op-border-subtle); border-radius: 6px; background: rgba(255, 255, 255, 0.03); color: var(--op-ink-muted); font-family: var(--op-font-mono); font-size: 0.65rem; }
+.op-media-remove { width: 30px; border: 0; border-radius: 0 12px 12px 0; color: var(--op-ink-muted); background: transparent; font-size: 15px; cursor: pointer; }
+.op-media-remove:hover { color: var(--op-danger); background: rgba(248, 113, 113, 0.1); }
+.op-media-note { margin: 0; color: var(--op-ink-muted); font-size: 0.74rem; line-height: 1.4; }
+.op-media-empty-demo { min-height: 32px; padding: 0 12px; border: 1px solid var(--op-border-strong); border-radius: 10px; background: var(--op-well); color: var(--op-ink-muted); font-size: 0.74rem; font-weight: 600; transition: border-color var(--op-dur-fast) var(--op-ease-spring), color var(--op-dur-fast) var(--op-ease-spring); }
+.op-media-empty-demo:hover { border-color: var(--op-accent); color: var(--op-ink); }

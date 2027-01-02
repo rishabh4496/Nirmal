@@ -65,6 +65,11 @@ async function completeTransition() {
   } catch {
     // The timeout still leaves the splash responsive if the native bridge is unavailable.
     transitionStarted = false
+    // A transient rejection must never strand the splash, so retry once a second until the bridge accepts.
+    fallbackTimer = window.setTimeout(() => {
+      fallbackTimer = undefined
+      void completeTransition()
+    }, 1000)
   }
 }
 

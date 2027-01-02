@@ -22,7 +22,7 @@
  *   - 3 viewports x 5 Optical Prism themes = 15 Studio combos. Each combo runs DOM checks,
  *     a workflow-mode sweep, Model Hub / bottom-dock drawer toggles, a Scene RAF check and one
  *     PNG screenshot named <viewport>-<themeId>.png.
- *   - 1 first-boot splash continuity check at 640x400 (<url>/splash/index.html), one PNG
+ *   - 1 first-boot splash continuity check at 520x320 (<url>/splash/index.html), one PNG
  *     named splash-optical-prism.png.
  *
  * Exit codes: 0 = every check passed; 1 = any check failed or the run could not complete.
@@ -56,7 +56,7 @@ const THEMES = [
 ]
 const WORKFLOW_MODES = ['demosaic', 'deblur', 'upscale', 'convert_subtitles']
 const BOTTOM_DRAWERS = ['Queue', 'Problems', 'Terminal']
-const SPLASH_VIEWPORT = { width: 640, height: 400, label: '640x400' }
+const SPLASH_VIEWPORT = { width: 520, height: 320, label: '520x320' }
 const SPLASH_THEME_COLOR = '#090A0D'
 const READY_TIMEOUT_MS = 20000
 const SETTLE_MS = 400

@@ -115,6 +115,7 @@ Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=patc
 
 [UninstallDelete]
 Type: files; Name: "{localappdata}\Nirmal\bootstrap-state.json.new"
+Type: files; Name: "{localappdata}\Nirmal\bootstrap-state.json.*.tmp"
 
 [Code]
 var
@@ -150,23 +151,35 @@ end;
 
 function InitializeSetup: Boolean;
 var
-  Key, ExistingVersion: String;
+  Key, ExistingVersion, ModelDirArg: String;
+  FoundPatch: Boolean;
 begin
   Result := True;
   if IsBootstrapMode then
-    Result := ValidFolder(ExpandConstant('{param:MODELDIR|}'));
+  begin
+    ModelDirArg := ExpandConstant('{param:MODELDIR|}');
+    Result := ValidFolder(ModelDirArg);
+    if not Result then
+      SuppressibleMsgBox('Invalid /MODELDIR path: "' + ModelDirArg + '". Provide a full local folder path such as D:\NirmalModels.', mbError, MB_OK, IDOK);
+  end;
 #if IsPatch == "yes"
   Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{D51D9F19-18B5-4D73-B9CA-5E3776728B40}_is1';
-  Result := Result and RegQueryStringValue(HKCU, Key, 'InstallLocation', PatchFolder) and
+  FoundPatch := RegQueryStringValue(HKCU, Key, 'InstallLocation', PatchFolder) and
     RegQueryStringValue(HKCU, Key, 'DisplayVersion', ExistingVersion) and
     (ExistingVersion = '{#PatchFromVersion}') and FileExists(AddBackslash(PatchFolder) + 'nirmal-studio.exe');
-  if not Result then
+  if not FoundPatch then
+    FoundPatch := RegQueryStringValue(HKLM, Key, 'InstallLocation', PatchFolder) and
+      RegQueryStringValue(HKLM, Key, 'DisplayVersion', ExistingVersion) and
+      (ExistingVersion = '{#PatchFromVersion}') and FileExists(AddBackslash(PatchFolder) + 'nirmal-studio.exe');
+  Result := Result and FoundPatch;
+  if not FoundPatch then
     SuppressibleMsgBox('This patch requires the existing Nirmal Studio {#PatchFromVersion} folder.', mbError, MB_OK, IDOK);
 #endif
 end;
 
 procedure InitializeWizard;
 begin
+  // Inno Setup TColor uses BGR ($00BBGGRR): #090A0D -> $000D0A09, #12151C -> $001C1512, #B8C0CA -> $00CAC0B8.
   WizardForm.Color := $000D0A09;
   WizardForm.MainPanel.Color := $000D0A09;
   WizardForm.InnerPage.Color := $000D0A09;
@@ -174,15 +187,35 @@ begin
   WizardForm.FinishedPage.Color := $000D0A09;
   WizardForm.Font.Color := clWhite;
   WizardForm.PageNameLabel.Font.Color := clWhite;
-  WizardForm.PageDescriptionLabel.Font.Color := $00B8C0CA;
+  WizardForm.PageDescriptionLabel.Font.Color := $00CAC0B8;
   WizardForm.WelcomeLabel1.Font.Color := clWhite;
-  WizardForm.WelcomeLabel2.Font.Color := $00B8C0CA;
+  WizardForm.WelcomeLabel2.Font.Color := $00CAC0B8;
   WizardForm.FinishedHeadingLabel.Font.Color := clWhite;
-  WizardForm.FinishedLabel.Font.Color := $00B8C0CA;
-  WizardForm.DirEdit.Color := $0012151C;
+  WizardForm.FinishedLabel.Font.Color := $00CAC0B8;
+  WizardForm.LicenseLabel1.Font.Color := clWhite;
+  WizardForm.LicenseAcceptedRadio.Font.Color := clWhite;
+  WizardForm.LicenseNotAcceptedRadio.Font.Color := clWhite;
+  WizardForm.SelectDirLabel.Font.Color := clWhite;
+  WizardForm.SelectDirBrowseLabel.Font.Color := $00CAC0B8;
+  WizardForm.DiskSpaceLabel.Font.Color := $00CAC0B8;
+  WizardForm.SelectTasksLabel.Font.Color := clWhite;
+  WizardForm.ReadyLabel.Font.Color := clWhite;
+  WizardForm.LicenseMemo.Color := $001C1512;
+  WizardForm.LicenseMemo.Font.Color := clWhite;
+  WizardForm.ReadyMemo.Color := $001C1512;
+  WizardForm.ReadyMemo.Font.Color := clWhite;
+  WizardForm.InfoBeforeMemo.Color := $001C1512;
+  WizardForm.InfoBeforeMemo.Font.Color := clWhite;
+  WizardForm.InfoAfterMemo.Color := $001C1512;
+  WizardForm.InfoAfterMemo.Font.Color := clWhite;
+  WizardForm.DirEdit.Color := $001C1512;
   WizardForm.DirEdit.Font.Color := clWhite;
-  WizardForm.TasksList.Color := $0012151C;
+  WizardForm.GroupEdit.Color := $001C1512;
+  WizardForm.GroupEdit.Font.Color := clWhite;
+  WizardForm.TasksList.Color := $001C1512;
   WizardForm.TasksList.Font.Color := clWhite;
+  WizardForm.ComponentsList.Color := $001C1512;
+  WizardForm.ComponentsList.Font.Color := clWhite;
 #if IsPatch == "yes"
   WizardForm.DirEdit.Text := PatchFolder;
   WizardForm.DirEdit.Enabled := False;
@@ -193,9 +226,9 @@ begin
   ModelPage.Add('Model files');
   ModelPage.Values[0] := ReadModelPath;
   ModelPage.Surface.Color := $000D0A09;
-  ModelPage.SubCaptionLabel.Font.Color := $00B8C0CA;
+  ModelPage.SubCaptionLabel.Font.Color := $00CAC0B8;
   ModelPage.PromptLabels[0].Font.Color := clWhite;
-  ModelPage.Edits[0].Color := $0012151C;
+  ModelPage.Edits[0].Color := $001C1512;
   ModelPage.Edits[0].Font.Color := clWhite;
   PackPage := CreateInputOptionPage(ModelPage.ID, 'Restoration pack', 'Select initial models.',
     'Review the selection and licenses in Nirmal Studio Setup.', True, False);
@@ -204,8 +237,8 @@ begin
   PackPage.Add('Full Cinema & Identity');
   PackPage.Values[0] := True;
   PackPage.Surface.Color := $000D0A09;
-  PackPage.SubCaptionLabel.Font.Color := $00B8C0CA;
-  PackPage.CheckListBox.Color := $0012151C;
+  PackPage.SubCaptionLabel.Font.Color := $00CAC0B8;
+  PackPage.CheckListBox.Color := $001C1512;
   PackPage.CheckListBox.Font.Color := clWhite;
 #endif
 end;
@@ -257,22 +290,84 @@ begin
 #endif
 end;
 
+function IsSafeCacheDeletePath(const Target: String): Boolean;
+var
+  Norm, AppDir, AppParent, LocalData: String;
+begin
+  Result := False;
+  Norm := RemoveBackslashUnlessRoot(Trim(Target));
+  if not ValidFolder(Norm) then exit;
+  if Length(Norm) <= 3 then exit;
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  AppParent := RemoveBackslashUnlessRoot(ExtractFileDir(AppDir));
+  LocalData := RemoveBackslashUnlessRoot(ExpandConstant('{localappdata}'));
+  if CompareText(Norm, AppDir) = 0 then exit;
+  if CompareText(Norm, AppParent) = 0 then exit;
+  if CompareText(Norm, LocalData) = 0 then exit;
+  if CompareText(Norm, RemoveBackslashUnlessRoot(ExpandConstant('{userappdata}'))) = 0 then exit;
+  if CompareText(Norm, RemoveBackslashUnlessRoot(ExpandConstant('{userprofile}'))) = 0 then exit;
+  if CompareText(Norm, RemoveBackslashUnlessRoot(ExpandConstant('{win}'))) = 0 then exit;
+  if CompareText(Norm, RemoveBackslashUnlessRoot(ExpandConstant('{sys}'))) = 0 then exit;
+  Result := True;
+end;
+
+procedure SafeDeleteDir(const Target: String);
+begin
+  if IsSafeCacheDeletePath(Target) and DirExists(Target) then
+    DelTree(Target, True, True, True);
+end;
+
+procedure DeleteMatchingFiles(const Dir, Pattern: String);
+var
+  FindRec: TFindRec;
+begin
+  if FindFirst(AddBackslash(Dir) + Pattern, FindRec) then
+  begin
+    try
+      repeat
+        if FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY = 0 then
+          DeleteFile(AddBackslash(Dir) + FindRec.Name);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   KeepCaches: Integer;
+  CustomModels, DefaultModels, DataDir, PromptText: String;
 begin
   if (CurUninstallStep = usUninstall) and not UninstallSilent then
   begin
-    KeepCaches := MsgBox(
-      'Keep downloaded Nirmal model weights and TensorRT-RTX engine caches for a later reinstall?' + #13#10 + #13#10 +
-      'Choose No to remove the default model folder, download caches and %LOCALAPPDATA%\NirmalStudio\trt_cache.',
-      mbConfirmation, MB_YESNO or MB_DEFBUTTON1);
+    DataDir := ExpandConstant('{localappdata}\Nirmal');
+    DefaultModels := ExpandConstant('{localappdata}\Nirmal\models');
+    CustomModels := ReadModelPath;
+    PromptText := 'Keep downloaded Nirmal model weights and TensorRT-RTX engine caches for a later reinstall?' + #13#10 + #13#10 +
+      'Choose No to remove:' + #13#10;
+    if CompareText(RemoveBackslashUnlessRoot(CustomModels), RemoveBackslashUnlessRoot(DefaultModels)) <> 0 then
+      PromptText := PromptText + '  - ' + CustomModels + #13#10;
+    PromptText := PromptText +
+      '  - ' + DefaultModels + #13#10 +
+      '  - ' + DataDir + '\downloads' + #13#10 +
+      '  - ' + DataDir + '\SetupCache' + #13#10 +
+      '  - ' + ExpandConstant('{localappdata}\NirmalStudio\trt_cache') + #13#10 +
+      '  - Nirmal bootstrap state and model path metadata';
+    KeepCaches := MsgBox(PromptText, mbConfirmation, MB_YESNO or MB_DEFBUTTON1);
     if KeepCaches = IDNO then
     begin
-      DelTree(ExpandConstant('{localappdata}\Nirmal\models'), True, True, True);
-      DelTree(ExpandConstant('{localappdata}\Nirmal\downloads'), True, True, True);
-      DelTree(ExpandConstant('{localappdata}\Nirmal\SetupCache'), True, True, True);
-      DelTree(ExpandConstant('{localappdata}\NirmalStudio\trt_cache'), True, True, True);
+      if CompareText(RemoveBackslashUnlessRoot(CustomModels), RemoveBackslashUnlessRoot(DefaultModels)) <> 0 then
+        SafeDeleteDir(CustomModels);
+      SafeDeleteDir(DefaultModels);
+      SafeDeleteDir(DataDir + '\downloads');
+      SafeDeleteDir(DataDir + '\SetupCache');
+      SafeDeleteDir(ExpandConstant('{localappdata}\NirmalStudio\trt_cache'));
+      DeleteFile(DataDir + '\models.path');
+      DeleteFile(DataDir + '\initial-model-picks.txt');
+      DeleteFile(DataDir + '\bootstrap-state.json');
+      DeleteFile(DataDir + '\bootstrap-state.json.new');
+      DeleteMatchingFiles(DataDir, 'bootstrap-state.json.*.tmp');
     end;
   end;
 end;

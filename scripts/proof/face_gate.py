@@ -52,6 +52,7 @@ try:
     from . import FFPROBE, REPO_ROOT, run_command, sha256_file
     from . import detectors as D
 except ImportError:  # executed as a plain script
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from proof import FFPROBE, REPO_ROOT, run_command, sha256_file  # type: ignore
     from proof import detectors as D  # type: ignore
 

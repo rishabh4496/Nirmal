@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import shutil
 import tempfile
 from collections.abc import Sequence
@@ -31,6 +32,7 @@ from nirmal.upscale.segmentation import PartSpec, verify_part
 from nirmal.upscale.spandrel_adapter import create_spandrel_adapter
 
 _PLUMBING_WINDOW_SIZE = 32
+logger = logging.getLogger(__name__)
 
 
 class MediaPlumbingError(ValueError):
@@ -84,6 +86,7 @@ class _VideoStats:
     fps_den: int
     time_base: Fraction
     frame_count: int
+    frame_pts: tuple[int, ...]
     first_pts: int
     last_pts: int
     duration: Fraction | None
@@ -155,6 +158,7 @@ def _inspect_video(path: str | Path) -> _VideoStats:
 
             codec = stream.codec_context
             frame_count = 0
+            frame_pts: list[int] = []
             first_pts: int | None = None
             last_pts: int | None = None
             previous_pts: int | None = None
@@ -171,6 +175,7 @@ def _inspect_video(path: str | Path) -> _VideoStats:
                     first_pts = pts
                 last_pts = pts
                 previous_pts = pts
+                frame_pts.append(pts)
                 frame_count += 1
 
             if frame_count == 0 or first_pts is None or last_pts is None:
@@ -188,6 +193,7 @@ def _inspect_video(path: str | Path) -> _VideoStats:
                 fps_den=int(rate.denominator),
                 time_base=Fraction(time_base.numerator, time_base.denominator),
                 frame_count=frame_count,
+                frame_pts=tuple(frame_pts),
                 first_pts=first_pts,
                 last_pts=last_pts,
                 duration=duration,
@@ -200,6 +206,62 @@ def _inspect_video(path: str | Path) -> _VideoStats:
         raise
     except (av.error.FFmpegError, OSError, ValueError) as exc:
         raise MediaPlumbingError("decode_failed", f"Could not fully decode {source}: {exc}") from exc
+
+
+def _validate_part_boundaries(
+    stats: Sequence[_VideoStats],
+    *,
+    source_frame_pts: Sequence[int] | None = None,
+) -> None:
+    """Validate adjacent encoded parts against exact source PTS or observed VFR intervals."""
+    if not stats:
+        return
+    if source_frame_pts is not None:
+        expected_pts = tuple(int(value) for value in source_frame_pts)
+        expected_count = sum(item.frame_count for item in stats)
+        if len(expected_pts) != expected_count:
+            raise MediaPlumbingError(
+                "part_range_gap",
+                f"Source PTS count {len(expected_pts)} does not match merged part frame count {expected_count}.",
+            )
+        if any(right <= left for left, right in pairwise(expected_pts)):
+            raise MediaPlumbingError("part_range_gap", "Source PTS must be strictly increasing across merge parts.")
+        offset = 0
+        for item in stats:
+            expected = expected_pts[offset : offset + item.frame_count]
+            actual = tuple(getattr(item, "frame_pts", ()))
+            if actual != expected:
+                raise MediaPlumbingError(
+                    "part_range_gap",
+                    f"Part PTS range at frame {offset} does not match the planned source timeline.",
+                )
+            offset += item.frame_count
+        return
+
+    observed_intervals = [
+        Fraction(right - left) * item.time_base
+        for item in stats
+        for left, right in pairwise(item.frame_pts)
+        if right > left
+    ]
+    for previous, current in pairwise(stats):
+        boundary_interval = Fraction(current.first_pts - previous.last_pts) * previous.time_base
+        if boundary_interval <= 0:
+            raise MediaPlumbingError(
+                "part_range_gap",
+                f"Parts overlap or are not strictly increasing in PTS: {previous.last_pts} then {current.first_pts}.",
+            )
+        if observed_intervals:
+            minimum_interval, maximum_interval = min(observed_intervals), max(observed_intervals)
+        else:
+            minimum_interval = maximum_interval = Fraction(previous.fps_den, previous.fps_num)
+        if not minimum_interval <= boundary_interval <= maximum_interval:
+            raise MediaPlumbingError(
+                "part_range_gap",
+                "Part boundary interval is outside the observed source frame interval range: "
+                f"parts are not contiguous in PTS: {boundary_interval} not in "
+                f"{minimum_interval}..{maximum_interval}.",
+            )
 
 
 def _configure_output_stream(
@@ -263,8 +325,15 @@ def _publish_no_overwrite(temporary: Path, final: Path) -> None:
             staged.unlink(missing_ok=True)
         raise
     if staged is not None:
-        staged.unlink()
-    temporary.unlink()
+        _unlink_published_temp_best_effort(staged)
+    _unlink_published_temp_best_effort(temporary)
+
+
+def _unlink_published_temp_best_effort(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError as exc:
+        logger.warning("Published media, but could not remove temporary sibling %s: %s", path, exc)
 
 
 def encode_part(
@@ -460,11 +529,18 @@ def publish_verified_spandrel_part(
     return result
 
 
-def merge_parts(part_paths_in_order: Sequence[str | Path], out_path: str | Path) -> MergeResult:
+def merge_parts(
+    part_paths_in_order: Sequence[str | Path],
+    out_path: str | Path,
+    *,
+    source_frame_pts: Sequence[int] | None = None,
+) -> MergeResult:
     """Concatenate contiguous verified part media into one closed container.
 
-    Input parts are fully decoded before writing, and adjoining PTS values must
-    be exactly one frame apart. The merged file is written to a sibling temp
+    Input parts are fully decoded before writing. When the planned source PTS
+    sequence is supplied, every part is checked against it; otherwise adjoining
+    boundaries must fall within the source intervals observed in the parts. The
+    merged file is written to a sibling temp
     path, closed, then atomically renamed. The output_verify gate remains a
     separate call to ``verify_output`` after assembly.
     """
@@ -479,7 +555,6 @@ def merge_parts(part_paths_in_order: Sequence[str | Path], out_path: str | Path)
             raise MediaPlumbingError("unsupported_color_profile", color_verdict.detail)
     stats = [_inspect_video(path) for path in part_paths_in_order]
     first = stats[0]
-    frame_duration = Fraction(first.fps_den, first.fps_num)
     for previous, current in pairwise(stats):
         if (
             current.width != first.width
@@ -489,13 +564,7 @@ def merge_parts(part_paths_in_order: Sequence[str | Path], out_path: str | Path)
             or current.time_base != first.time_base
         ):
             raise MediaPlumbingError("part_geometry_mismatch", "All merge parts must share geometry, rate, and time base.")
-        expected_next = Fraction(previous.last_pts) * previous.time_base + frame_duration
-        actual_next = Fraction(current.first_pts) * current.time_base
-        if actual_next != expected_next:
-            raise MediaPlumbingError(
-                "part_range_gap",
-                f"Parts are not contiguous in PTS: expected {expected_next}, found {actual_next}.",
-            )
+    _validate_part_boundaries(stats, source_frame_pts=source_frame_pts)
 
     final.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(

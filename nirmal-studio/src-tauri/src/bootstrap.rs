@@ -15,6 +15,7 @@ use tauri::Emitter;
 use uuid::Uuid;
 use zip::ZipArchive;
 
+const MAX_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const UV_ARCHIVE_URL: &str =
     "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip";
 const UV_ARCHIVE_SHA256: &str = "4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f";
@@ -932,22 +933,32 @@ fn open_allowed_url(initial_url: &str) -> Result<ureq::Response, String> {
 }
 
 pub fn validate_download_url(url: &str) -> Result<(), String> {
+    if url.contains('\\') || url.chars().any(char::is_whitespace) || url.contains('#') {
+        return Err("Archive URL is malformed or contains a fragment.".into());
+    }
     if let Some(rest) = url.strip_prefix("https://") {
-        let authority = rest.split('/').next().unwrap_or_default();
-        if !authority.is_empty()
-            && !authority.contains('@')
-            && !authority.contains('#')
-            && !authority.contains('?')
-            && !url.contains('#')
-        {
-            return Ok(());
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty() || authority.contains('@') || authority.contains('?') {
+            return Err("Archive HTTPS URL authority is invalid.".into());
         }
-        return Err("Archive HTTPS URL authority is invalid.".into());
+        let parsed = tauri::Url::parse(url).map_err(|_| "Archive HTTPS URL is malformed.")?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none_or(str::is_empty)
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err("Archive HTTPS URL authority is invalid.".into());
+        }
+        if parsed.port().is_some_and(|port| port != 443) {
+            return Err("Archive HTTPS URLs must use the standard port 443.".into());
+        }
+        return Ok(());
     }
     let Some(rest) = url.strip_prefix("http://") else {
         return Err("Archive URLs must use HTTPS, except for loopback test servers.".into());
     };
-    let authority = rest.split('/').next().unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.contains('@') || authority.contains('#') || authority.contains('?') {
         return Err("Archive URL authority is invalid.".into());
     }
@@ -988,6 +999,7 @@ fn extract_archive_atomically(
             ZipArchive::new(file).map_err(|error| format!("Invalid ZIP archive: {error}"))?;
         let mut outputs = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let mut extracted_bytes = 0_u64;
         for index in 0..archive.len() {
             if cancel.load(Ordering::Acquire) {
                 return Err("Installation cancelled by user.".into());
@@ -1017,14 +1029,31 @@ fn extract_archive_atomically(
                     "Archive contains duplicate selected file: {target_name}"
                 ));
             }
+            let declared_size = entry.size();
+            let remaining = MAX_EXTRACTED_BYTES.saturating_sub(extracted_bytes);
+            if declared_size > remaining {
+                return Err(format!(
+                    "Extracted archive exceeds maximum allowed size before {target_name}."
+                ));
+            }
             let target = staged_dir.join(&target_name);
             let mut output = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&target)
                 .map_err(|error| format!("Could not stage {target_name}: {error}"))?;
-            io::copy(&mut entry, &mut output)
+            let copy_limit = declared_size.min(remaining);
+            let mut limited = (&mut entry).take(copy_limit.saturating_add(1));
+            let copied = io::copy(&mut limited, &mut output)
                 .map_err(|error| format!("Could not extract {target_name}: {error}"))?;
+            if copied > remaining || copied > declared_size {
+                drop(output);
+                let _ = fs::remove_file(&target);
+                return Err(format!(
+                    "Archive entry {target_name} exceeded its declared size or extraction limit."
+                ));
+            }
+            extracted_bytes = extracted_bytes.saturating_add(copied);
             output.flush().map_err(|error| error.to_string())?;
             outputs.push(target_name);
         }
@@ -1425,4 +1454,29 @@ pub fn runtime_config_with_bootstrap_python(
         config.python_executable = Some(python.to_string_lossy().into_owned());
     }
     config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_download_url;
+
+    #[test]
+    fn validate_download_url_rejects_userinfo_fragments_and_non_443_https_ports() {
+        assert!(validate_download_url("https://downloads.example.com/archive.zip").is_ok());
+        assert!(validate_download_url("https://downloads.example.com:443/archive.zip").is_ok());
+        assert!(validate_download_url("http://127.0.0.1:8080/archive.zip").is_ok());
+        assert!(validate_download_url("http://localhost:8080/archive.zip").is_ok());
+
+        assert!(validate_download_url("https://user:pass@downloads.example.com/a.zip").is_err());
+        assert!(validate_download_url("https://@downloads.example.com/a.zip").is_err());
+        assert!(validate_download_url("http://user@127.0.0.1:8080/a.zip").is_err());
+        assert!(validate_download_url("https://downloads.example.com/a.zip#frag").is_err());
+        assert!(validate_download_url("http://127.0.0.1:8080/a.zip#frag").is_err());
+        assert!(validate_download_url("https://downloads.example.com:8443/a.zip").is_err());
+        assert!(validate_download_url("https://downloads.example.com:0/a.zip").is_err());
+        assert!(validate_download_url("http://localhost/a.zip").is_err());
+        assert!(validate_download_url("http://example.com:8080/a.zip")
+            .unwrap_err()
+            .contains("HTTPS"));
+    }
 }

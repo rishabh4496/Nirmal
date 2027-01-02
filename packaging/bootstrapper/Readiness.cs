@@ -21,29 +21,88 @@ namespace Nirmal.Bootstrapper
         internal int Adopted;
         internal long Bytes;
 
-        // The desktop shell resolves this exact per-user path and camelCase schema.
-        // Leave manually configured interpreters and roots alone on updates.
+        // The desktop shell resolves this exact per-user path and camelCase schema (deny_unknown_fields).
+        // Preserve manually configured interpreters and merge the newly installed/adopted modelsDir into weightsRoots.
         internal void ConnectStudio(InstallOptions options, Action<string> log)
         {
             if (!App || !Service || !Python) return;
             string python = Path.Combine(options.AppDir, "runtime", "python312", "python.exe");
             string settings = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "app.nirmal.studio", "runtime_config.json");
-            if (!File.Exists(settings))
+            ConnectStudioConfig(settings, python, options.ModelsDir, log);
+        }
+
+        internal static bool ConnectStudioConfig(string settingsPath, string python, string modelsDir, Action<string> log)
+        {
+            Action<string> emit = log ?? delegate { };
+            if (!File.Exists(settingsPath))
             {
-                Files.Text(settings, Json.Write(new StudioRuntime { pythonExecutable = python, weightsRoots = new[] { options.ModelsDir } }));
+                Files.Text(settingsPath, Json.Write(new StudioRuntime {
+                    pythonExecutable = python,
+                    weightsRoots = new[] { modelsDir }
+                }));
+                return true;
             }
-            else
+
+            StudioRuntime current;
+            try
             {
-                try
+                current = Json.Read<StudioRuntime>(File.ReadAllText(settingsPath));
+            }
+            catch (System.Runtime.Serialization.SerializationException)
+            {
+                emit("Warning: preserved unreadable Studio runtime settings. Check interpreter and model roots in Studio.");
+                return false;
+            }
+            if (current == null)
+            {
+                emit("Warning: preserved empty Studio runtime settings. Check interpreter and model roots in Studio.");
+                return false;
+            }
+
+            bool changed = false;
+            string existingPython = String.IsNullOrWhiteSpace(current.pythonExecutable) ? null : current.pythonExecutable;
+            if (existingPython == null)
+            {
+                current.pythonExecutable = python;
+                changed = true;
+            }
+            else if (!String.Equals(existingPython, python, StringComparison.OrdinalIgnoreCase))
+            {
+                emit("Warning: preserved existing Studio pythonExecutable. Check interpreter path in Studio.");
+            }
+
+            var roots = new List<string>();
+            if (current.weightsRoots != null)
+            {
+                foreach (string root in current.weightsRoots)
                 {
-                    var current = Json.Read<StudioRuntime>(File.ReadAllText(settings));
-                    if (current != null && String.Equals(current.pythonExecutable, python, StringComparison.OrdinalIgnoreCase) &&
-                        current.weightsRoots != null && current.weightsRoots.Contains(options.ModelsDir, StringComparer.OrdinalIgnoreCase)) return;
+                    if (!String.IsNullOrWhiteSpace(root) && !roots.Contains(root, StringComparer.OrdinalIgnoreCase))
+                        roots.Add(root);
                 }
-                catch (System.Runtime.Serialization.SerializationException) { }
-                log("Warning: preserved existing Studio runtime settings. Check interpreter and model roots in Studio.");
             }
+            if (!String.IsNullOrWhiteSpace(modelsDir) && !roots.Contains(modelsDir, StringComparer.OrdinalIgnoreCase))
+            {
+                roots.Add(modelsDir);
+                current.weightsRoots = roots.ToArray();
+                changed = true;
+            }
+            else if (current.weightsRoots == null)
+            {
+                current.weightsRoots = roots.ToArray();
+                changed = true;
+            }
+
+            if (changed)
+            {
+                Files.Text(settingsPath, Json.Write(new StudioRuntime {
+                    pythonExecutable = current.pythonExecutable,
+                    weightsRoots = current.weightsRoots,
+                    ltxWorkerPython = current.ltxWorkerPython
+                }));
+                emit("Updated Studio runtime_config.json while preserving existing interpreter settings.");
+            }
+            return changed;
         }
 
         internal async Task Verify(InstallOptions options, Action<string> log, CancellationToken token)
@@ -83,7 +142,7 @@ namespace Nirmal.Bootstrapper
             log(Ready ? "Verified local prerequisites" : "Warning: some offline prerequisites need attention.");
         }
 
-        static Dictionary<string, string> BuildProbeEnv(string executablePath)
+        internal static Dictionary<string, string> BuildProbeEnv(string executablePath)
         {
             string baseDir = Path.GetDirectoryName(executablePath);
             if (String.IsNullOrEmpty(baseDir)) return null;
@@ -93,7 +152,16 @@ namespace Nirmal.Bootstrapper
             foreach (string candidate in new[]
             {
                 Path.Combine(sitePackages, "torch", "lib"),
+                Path.Combine(sitePackages, "tensorrt_rtx"),
+                Path.Combine(sitePackages, "tensorrt_rtx", "lib"),
+                Path.Combine(sitePackages, "tensorrt_rtx", "bin"),
+                Path.Combine(sitePackages, "tensorrt_rtx_libs"),
+                Path.Combine(sitePackages, "tensorrt_rtx_libs", "lib"),
+                Path.Combine(sitePackages, "tensorrt_rtx_libs", "bin"),
                 Path.Combine(sitePackages, "tensorrt_libs"),
+                Path.Combine(sitePackages, "tensorrt"),
+                Path.Combine(sitePackages, "tensorrt", "lib"),
+                Path.Combine(sitePackages, "tensorrt", "bin"),
                 Path.Combine(sitePackages, "onnxruntime", "capi")
             })
             {

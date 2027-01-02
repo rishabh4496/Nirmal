@@ -225,6 +225,7 @@ namespace Nirmal.Bootstrapper
         public string Id;
         public string DisplayName;
         public string Kind;
+        public string Sha256;
         public long ReceivedBytes;
         public long TotalBytes;
         public double BytesPerSecond;

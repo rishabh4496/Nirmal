@@ -8,6 +8,7 @@ import { PANEL_LIMITS, Studio, type StudioNotice } from './layout/Studio'
 import { disconnectedCore, loadCoreConnection, type CoreConnection } from './lib/coreClient'
 import { pushLicenseChoice } from './lib/licenseAcceptance'
 import { unloadPreviewModels } from './lib/previewClient'
+import { retryPendingBrowserUploads } from './stage/browserStaging'
 import type { GpuPreflightStatus } from './lib/telemetry_types'
 import {
   checkForUpdates, getUpdateState, listenUpdateProgress, loadCustomManifestUrl, saveCustomManifestUrl, setAutoUpdateCheck,
@@ -125,6 +126,11 @@ function useCoreConnection() {
   useEffect(() => {
     if (!connection.connected || connection.port === null) return
     void pushLicenseChoice(`http://127.0.0.1:${connection.port}`, { Authorization: `Bearer ${connection.sessionToken}` })
+  }, [connection])
+
+  // Browser-picked clips staged while Core was offline copy over as soon as it connects.
+  useEffect(() => {
+    if (connection.connected) void retryPendingBrowserUploads(connection)
   }, [connection])
 
   const reload = useCallback(() => setReloadKey((key) => key + 1), [])
