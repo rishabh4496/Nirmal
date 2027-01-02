@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import type { PreflightCheck } from '../components/upscale/types.ts'
 import { validateLocalOutputFilePath } from '../components/upscale/outputPathValidation.ts'
 import type { CoreConnection } from '../lib/coreClient.ts'
-import { licenseAccepted } from '../lib/licenseAcceptance.ts'
+import { LICENSE_CHANGE_EVENT, licenseAccepted } from '../lib/licenseAcceptance.ts'
 import { isNormalizedRoiBox, validateCreateJobRequest } from '../lib/upscaleApiV2.ts'
 import type { PickerResult } from '../lib/upscalePicker.ts'
 import type { MediaBinItem } from '../contracts/opticalStudioContract.ts'
@@ -137,7 +137,7 @@ export function readBuildContext(
 
 /**
  * The license choice lives in storage, and the Model Hub writes it. The deck re-reads it on cross-tab
- * storage events and whenever the Model Hub opens or closes, which is where a same-tab change is made.
+ * storage events, on the same-tab change event the Model Hub dispatches, and whenever the Model Hub opens or closes.
  */
 export function useLicenseAccepted(): boolean {
   const [accepted, setAccepted] = useState(() => licenseAccepted())
@@ -146,7 +146,11 @@ export function useLicenseAccepted(): boolean {
     const refresh = () => setAccepted(licenseAccepted())
     refresh()
     window.addEventListener('storage', refresh)
-    return () => window.removeEventListener('storage', refresh)
+    window.addEventListener(LICENSE_CHANGE_EVENT, refresh)
+    return () => {
+      window.removeEventListener('storage', refresh)
+      window.removeEventListener(LICENSE_CHANGE_EVENT, refresh)
+    }
   }, [modelHubOpen])
   return accepted
 }

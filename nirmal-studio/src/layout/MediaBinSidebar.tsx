@@ -16,7 +16,7 @@ import {
 import { isBrowserOnlyPath, stageBrowserFiles } from '../stage/browserStaging.ts'
 import { loadInteractiveStageDemo } from '../stage/demoShowcase.ts'
 import { queueActions, queueStore } from '../stores/queueStore.ts'
-import { stageStore, useStageStore } from '../stores/stageStore.ts'
+import { pruneBlobUrls, stageStore, useStageStore } from '../stores/stageStore.ts'
 import { timelineStore } from '../stores/timelineStore.ts'
 
 export interface MediaBinSidebarProps {
@@ -290,13 +290,13 @@ export function MediaBinSidebar({ connection }: MediaBinSidebarProps) {
   const addBrowserFiles = (files: File[]) => {
     const added = stageBrowserFiles(files, connection)
     if (added[0]) activateMedia(added[0])
-    setNotice(added.length > 0 ? null : 'No supported video or image files in that selection.')
+    setNotice(added.length > 0 ? `Staged ${added.length} of ${files.length} file(s) for the bin.` : 'No supported video or image files in that selection.')
   }
 
   const remove = (id: string) => {
-    const remaining = stageStore.getState().mediaBin.filter((item) => item.id !== id)
-    stageStore.setState({ mediaBin: remaining })
-    if (activeId === id) activateMedia(remaining[0] ?? null)
+    stageStore.setState({ mediaBin: stageStore.getState().mediaBin.filter((item) => item.id !== id) })
+    if (activeId === id) activateMedia(stageStore.getState().mediaBin[0] ?? null)
+    pruneBlobUrls() // Revokes the removed clip's blob: URL now that no bin or stage item references it.
     setErrors((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => !key.startsWith(`${id}:`))))
   }
 

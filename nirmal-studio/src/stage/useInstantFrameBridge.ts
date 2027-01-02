@@ -57,12 +57,12 @@ const clampStrength = (value: number): number => Math.min(1.5, Math.max(0.2, val
 /**
  * Builds the Instant Frame request for the active media from every store that changes the result:
  * the workflow, restoration and face settings, chained upscale, brush strokes, and the crop box.
- * Returns null when there is nothing to render (no media, or subtitles-only work).
+ * Returns null when there is nothing to render: no media, or convert/subtitle work with both switched off.
  */
 export function buildInstantFrameRequest(mode: WorkflowMode, tiers: InstantFrameTier[]): InstantFrameRequestInput | null {
   const stage = stageStore.getState()
   const media = stage.activeMedia
-  if (!media || mode === 'convert_subtitles') return null
+  if (!media) return null
   const queue = queueStore.getState()
   const timeline = timelineStore.getState()
   const { restoration, faceIdentity, upscale } = queue
@@ -76,6 +76,21 @@ export function buildInstantFrameRequest(mode: WorkflowMode, tiers: InstantFrame
   if (chained) renderMode = mode === 'demosaic' ? 'demosaic_and_upscale' : 'multi'
   // With general restoration off and a face feature on, only the face pass runs.
   if (restoration.restore_general_enabled === false && faceActive) renderMode = 'face'
+  // Convert and subtitle previews carry their own settings; convert wins when both are on, as in the batch run.
+  let convertFields: Partial<Pick<InstantFrameRequestInput, 'convert_settings' | 'subtitle_preview'>> = {}
+  if (mode === 'convert_subtitles') {
+    if (queue.convertEnabled) {
+      renderMode = 'convert'
+      convertFields = { convert_settings: queue.convert as unknown as Record<string, unknown> }
+    } else if (queue.subtitlesEnabled) {
+      renderMode = 'subtitle'
+      convertFields = {
+        subtitle_preview: { enabled: true, checkpoint: queue.subtitle.checkpoint, task: queue.subtitle.task ?? 'transcribe' },
+      }
+    } else {
+      return null
+    }
+  }
 
   const configuredBlur = restoration.blur_backend ?? 'auto'
   const blurBackend = mode === 'deblur' ? (configuredBlur === 'off' ? 'auto' : configuredBlur) : 'off'
@@ -112,6 +127,7 @@ export function buildInstantFrameRequest(mode: WorkflowMode, tiers: InstantFrame
     restore_general_enabled: restoration.restore_general_enabled ?? null,
     performance_mode: queue.performanceMode,
     ...(mode === 'upscale' || chained ? { upscale_model_id: upscale.model_id, scale_factor: factor } : {}),
+    ...convertFields,
   }
 }
 

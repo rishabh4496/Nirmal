@@ -39,13 +39,22 @@ export function trapTabKey(event: KeyboardEvent, root: HTMLElement | null): void
   }
 }
 
-/** Returns focus to the element that had it before a dialog opened. */
+/**
+ * Returns focus to the element that opened a dialog once it closes. The opener is read while rendering,
+ * never in an effect: the dialog's autoFocus has already moved focus onto Close by the time effects run.
+ */
 export function useRestoreFocus(open: boolean): void {
+  const opener = useRef<Element | null>(null)
+  const wasOpen = useRef(false)
+  // Read only while the dialog is not mounted: on closed renders, and on the render that opens it, before autoFocus commits.
+  // The render that closes it still has the dialog in the DOM, so focus there is inside the dialog and must not be read.
+  if (typeof document !== 'undefined' && !wasOpen.current) opener.current = document.activeElement
+  wasOpen.current = open
   useEffect(() => {
     if (!open) return undefined
-    const previous = typeof document !== 'undefined' ? document.activeElement : null
     return () => {
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus()
+      const target = opener.current
+      if (target instanceof HTMLElement && target.isConnected) target.focus()
     }
   }, [open])
 }

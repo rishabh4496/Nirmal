@@ -254,7 +254,7 @@ export function ModelHubDrawer({ connection, open, onClose, onCoreRestart }: Mod
             <div className="op-hub-row">
               <input type="text" aria-label="New weights folder path" placeholder="F:\Models\weights" value={rootInput} onChange={(event) => setRootInput(event.target.value)} />
               <button type="button" onClick={() => { void pickUpscaleFolder('Choose a weights folder').then((result) => { if (result.status === 'selected') setRootInput(result.paths[0] ?? '') }) }}>Browse…</button>
-              <button type="button" disabled={!rootInput.trim() || busyId !== null} onClick={() => { void persistRoots([...roots, rootInput]) }}>Add folder</button>
+              <button type="button" disabled={!rootInput.trim() || busyId !== null} onClick={() => { void persistRoots([...roots, rootInput.trim()]) }}>Add folder</button>
             </div>
             <p className="op-hub-note">Saving weight folders restarts Nirmal Core.</p>
           </>
