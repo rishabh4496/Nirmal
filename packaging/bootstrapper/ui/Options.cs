@@ -24,6 +24,7 @@ namespace Nirmal.Bootstrapper.UI
         LocalWeights local = new LocalWeights();
         bool initializing = true, profileChanged, scanningNow;
         string scanProblem;
+        string bundleProblem;
         InstallMode mode;
         string bundle;
         bool maintenance;
@@ -35,7 +36,9 @@ namespace Nirmal.Bootstrapper.UI
             if (!Enum.TryParse(Program.Arg(args, "mode") ?? "Auto", true, out mode) || !Enum.IsDefined(typeof(InstallMode), mode))
                 throw new ArgumentException("Use --mode=auto, online, offline or patch.");
             maintenance = args.Contains("--maintenance") && !demo;
-            bundle = Path.GetFullPath(Program.Arg(args, "bundle") ?? AppDomain.CurrentDomain.BaseDirectory);
+            string bundleArg = Program.Arg(args, "bundle");
+            if (String.IsNullOrWhiteSpace(bundleArg)) bundleArg = null;
+            bundle = Path.GetFullPath(bundleArg ?? AppDomain.CurrentDomain.BaseDirectory);
             string home = demo ? @"C:\Users\Studio\AppData\Local" : Preflight.LocalData();
             string installed = demo ? null : Preflight.ExistingInstall();
             Path_("AppPath").Text = maintenance ? AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\') :
@@ -61,11 +64,18 @@ namespace Nirmal.Bootstrapper.UI
             string picks = Preflight.LocalData("Nirmal", "initial-model-picks.txt");
             if (!demo && (maintenance || mode == InstallMode.Patch) && File.Exists(picks))
                 SetPicks(File.ReadAllLines(picks));
-            if (!demo && (!maintenance || Program.Arg(args, "bundle") != null) && (mode == InstallMode.Auto || mode == InstallMode.Offline) &&
+            if (!demo && (!maintenance || bundleArg != null) && (mode == InstallMode.Auto || mode == InstallMode.Offline) &&
                 File.Exists(Path.Combine(bundle, "model-assets.json")) && Directory.Exists(Path.Combine(bundle, "payloads")))
             {
-                var available = AssetManifest.Parse(File.ReadAllText(Path.Combine(bundle, "model-assets.json")), "model");
-                SetPicks(available.Assets.Select(a => a.Model));
+                try
+                {
+                    var available = AssetManifest.Parse(File.ReadAllText(Path.Combine(bundle, "model-assets.json")), "model");
+                    SetPicks(available.Assets.Select(a => a.Model));
+                }
+                catch (Exception error)
+                {
+                    bundleProblem = "Offline bundle manifest could not be read: " + Preflight.Reason(error);
+                }
             }
             initializing = false;
             RefreshOptions();
@@ -77,6 +87,7 @@ namespace Nirmal.Bootstrapper.UI
                 {
                     var gpu = demo ? PreflightChecker.Parse(Program.Arg(args, "demo-gpu") ?? "NVIDIA GeForce RTX 4070,12282,621.47,WDDM")
                         : await Task.Run(() => PreflightChecker.Detect(lifetime.Token));
+                    if (lifetime.IsCancellationRequested) return;
                     Label("WelcomeGpu").Text = Label("OptionsGpu").Text = gpu.Banner;
                     Label("WelcomeGpu").ToolTip = Label("OptionsGpu").ToolTip = gpu.Nvidia ? "Driver " + gpu.Driver + " · " + gpu.Mode +
                         (gpu.Wddm ? " · CUDA availability is verified after setup" : "") : "CUDA unavailable";
@@ -225,6 +236,8 @@ namespace Nirmal.Bootstrapper.UI
             long saved = found.GroupBy(a => a.Sha256).Sum(group => group.First().Bytes);
             long bytes = selected.GroupBy(a => a.Sha256).Sum(group => group.First().Bytes) - saved;
             string problem = scanProblem;
+            if (problem == null && bundleProblem != null && (mode == InstallMode.Auto || mode == InstallMode.Offline))
+                problem = bundleProblem;
             InstallOptions chosen = null;
             try { chosen = ReadOptions(); problem = problem ?? Preflight.Overlap(chosen); }
             catch (PreflightException e) { problem = e.Message; }

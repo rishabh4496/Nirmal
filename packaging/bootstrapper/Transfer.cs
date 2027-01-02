@@ -35,8 +35,9 @@ namespace Nirmal.Bootstrapper
 
         internal void Pause(bool value) { paused = value; }
 
-        internal void Wait(int bytes, CancellationToken token)
+        internal bool Wait(int bytes, CancellationToken token)
         {
+            bool pausedWait = false;
             while (true)
             {
                 token.ThrowIfCancellationRequested();
@@ -45,13 +46,17 @@ namespace Nirmal.Bootstrapper
                 {
                     if (!paused)
                     {
-                        if (limit == 0 || bytes == 0) return;
+                        if (limit == 0 || bytes == 0) return pausedWait;
                         double now = clock.Elapsed.TotalSeconds;
                         double rate = limit * 1e6;
                         tokens = Math.Min(Chunk * 2, tokens + (now - last) * rate);
                         last = now;
-                        if (tokens >= bytes) { tokens -= bytes; return; }
+                        if (tokens >= bytes) { tokens -= bytes; return pausedWait; }
                         delay = (int)Math.Ceiling((bytes - tokens) * 1000 / rate);
+                    }
+                    else
+                    {
+                        pausedWait = true;
                     }
                 }
                 token.WaitHandle.WaitOne(delay);
@@ -130,14 +135,31 @@ namespace Nirmal.Bootstrapper
                         var clock = Stopwatch.StartNew();
                         while (received < asset.Bytes)
                         {
-                            options.Control.Wait(0, token);
+                            if (options.Control.Wait(0, token)) { sample = received; clock.Restart(); }
                             int count;
                             using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60)))
                             using (timeout.Token.Register(input.Dispose))
-                                count = await input.ReadAsync(buffer, 0, buffer.Length, token).ConfigureAwait(false);
+                            {
+                                try
+                                {
+                                    count = await input.ReadAsync(buffer, 0, buffer.Length, token).ConfigureAwait(false);
+                                }
+                                catch (ObjectDisposedException)
+                                {
+                                    if (token.IsCancellationRequested) throw new OperationCanceledException(token);
+                                    if (timeout.IsCancellationRequested) throw new TimeoutException("Timed out downloading " + asset.FileName);
+                                    throw;
+                                }
+                                catch (IOException)
+                                {
+                                    if (token.IsCancellationRequested) throw new OperationCanceledException(token);
+                                    if (timeout.IsCancellationRequested) throw new TimeoutException("Timed out downloading " + asset.FileName);
+                                    throw;
+                                }
+                            }
                             if (count == 0) throw new EndOfStreamException("Interrupted download of " + asset.FileName);
                             if (received + count > asset.Bytes) throw new InvalidDataException("Oversized " + asset.FileName);
-                            options.Control.Wait(count, token);
+                            if (options.Control.Wait(count, token)) { sample = received; clock.Restart(); }
                             output.Write(buffer, 0, count);
                             received += count;
                             if (clock.ElapsedMilliseconds >= 100 || received == asset.Bytes)

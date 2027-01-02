@@ -19,12 +19,19 @@ if (!$CoreStage) { $CoreStage = Join-Path $root 'packaging\out\nirmal-core-stage
 if (!$InnoCompiler) {
     $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
     if ($command) { $InnoCompiler = $command.Source }
-    foreach ($base in @("$env:LOCALAPPDATA\Programs", [Environment]::GetFolderPath('ProgramFilesX86'), $env:ProgramFiles)) {
+    $bases = @()
+    if ($env:LOCALAPPDATA) { $bases += (Join-Path $env:LOCALAPPDATA 'Programs') }
+    $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+    if ($programFilesX86) { $bases += $programFilesX86 }
+    if ($env:ProgramFiles) { $bases += $env:ProgramFiles }
+    foreach ($base in $bases) {
         $candidate = Join-Path $base 'Inno Setup 6\ISCC.exe'
         if (!$InnoCompiler -and (Test-Path -LiteralPath $candidate)) { $InnoCompiler = $candidate }
     }
-    $ideInno = Join-Path $env:LOCALAPPDATA 'Programs\Antigravity IDE\resources\app\node_modules\innosetup\bin\ISCC.exe'
-    if (!$InnoCompiler -and (Test-Path -LiteralPath $ideInno)) { $InnoCompiler = $ideInno }
+    if (!$InnoCompiler -and $env:LOCALAPPDATA) {
+        $ideInno = Join-Path $env:LOCALAPPDATA 'Programs\Antigravity IDE\resources\app\node_modules\innosetup\bin\ISCC.exe'
+        if (Test-Path -LiteralPath $ideInno) { $InnoCompiler = $ideInno }
+    }
 }
 if (!$InnoCompiler -or !(Test-Path -LiteralPath $InnoCompiler -PathType Leaf)) {
     throw 'ISCC.exe is required for a release. For UI verification run compile_bootstrapper.ps1 -SkipInno.'
@@ -46,7 +53,7 @@ try {
         if (!$PayloadDirectory) { throw 'Provide -PayloadDirectory for a spanned offline build.' }
         $folder = Join-Path $work $kind
         [void][IO.Directory]::CreateDirectory($folder)
-        $manifest = Get-Content "$PSScriptRoot\$kind-assets.json" -Raw | ConvertFrom-Json
+        $manifest = Get-Content -LiteralPath "$PSScriptRoot\$kind-assets.json" -Raw -Encoding UTF8 | ConvertFrom-Json
         foreach ($asset in $manifest.assets) {
             $file = Get-Item -LiteralPath (Join-Path $PayloadDirectory $asset.file_name)
             if ($file.Length -ne $asset.size_bytes -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $asset.sha256) {
@@ -56,7 +63,7 @@ try {
         }
     }
     $issPath = Join-Path $PSScriptRoot '..\windows\nirmal.iss'
-    $issText = Get-Content -LiteralPath $issPath -Raw
+    $issText = Get-Content -LiteralPath $issPath -Raw -Encoding UTF8
     $appVersion = if ($issText -match '#define\s+AppVersion\s+"([^"]+)"') { $Matches[1] } else { throw 'AppVersion not found in nirmal.iss' }
     $setupBaseName = "NirmalStudioSetup-$appVersion-x64"
     $setupExe = Join-Path $innoOut "$setupBaseName.exe"

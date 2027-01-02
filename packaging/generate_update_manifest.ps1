@@ -133,7 +133,7 @@ function Read-BootstrapperAssets {
     $full = Resolve-InputPath -Path $Path
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "Bootstrapper asset manifest not found: $full" }
     Assert-NotReparsePoint -Path $full -Label 'bootstrapper asset manifest'
-    try { $manifest = Get-Content -LiteralPath $full -Raw | ConvertFrom-Json }
+    try { $manifest = Get-Content -LiteralPath $full -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { throw "Bootstrapper asset manifest is invalid JSON: $full" }
     $topKeys = @($manifest.PSObject.Properties.Name | Sort-Object -CaseSensitive)
     if (($topKeys -join ',') -cne 'assets,minimum_free_bytes,platform,schema_version') {
@@ -202,7 +202,7 @@ try {
         if (-not (Test-Path -LiteralPath $tauriConfPath -PathType Leaf)) {
             throw "Missing tauri.conf.json to read the default version: $tauriConfPath"
         }
-        $tauriConf = Get-Content -LiteralPath $tauriConfPath -Raw | ConvertFrom-Json
+        $tauriConf = Get-Content -LiteralPath $tauriConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if (-not ($tauriConf.PSObject.Properties.Name -contains 'version')) {
             throw "tauri.conf.json has no version field: $tauriConfPath"
         }
