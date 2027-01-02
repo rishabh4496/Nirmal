@@ -258,3 +258,57 @@ def test_offline_stager_validates_dry_run_and_creates_manifest_sums(tmp_path: Pa
     assert (destination / "model-assets.json").is_file()
     sums = (destination / "SHA256SUMS").read_text(encoding="utf-8")
     assert f"{digest}  payloads/{payload.name}" in sums
+
+
+def test_optical_prism_pack_catalog_and_runtime_dependencies_are_pinned() -> None:
+    path = PACKAGING / "bootstrapper"
+    models = _validate_asset_manifest(path / "model-assets.json", "model")["assets"]
+    runtime = _validate_asset_manifest(path / "runtime-assets.json", "runtime")["assets"]
+    assert len({item["file_name"].casefold() for item in runtime + models}) == len(runtime + models)
+    assert len({item["target_path"].casefold() for item in models}) == len(models)
+    assert all(item["target_path"].startswith("models/") for item in models)
+    assert {a["model_id"] for a in models} >= {
+        "kiyo-v4", "rfdetr-seg-medium", "fast.span", "kiyo-ltx-v1.2", "restormer-motion",
+        "fast.realplksr", "codeformer-face", "gfpgan-v1.4", "faster-whisper-small", "fast.realesrgan-x4plus",
+    }
+    assert {a["model_id"] for a in models if a["requires_acceptance"]} == {
+        "codeformer-face", "gfpgan-v1.4", "kiyo-ltx-v1.2",
+    }
+    assert sum(a["model_id"] == "faster-whisper-small" for a in models) == 5
+    assert sum(a["model_id"] == "kiyo-ltx-v1.2" for a in models) == 8
+    assert {a["id"] for a in runtime} >= {"wheel-onnxruntime-gpu", "wheel-fastapi", "wheel-spandrel", "torch-cu130"}
+    lock = (ROOT / "nirmal-core" / "uv.lock").read_text(encoding="utf-8")
+    for asset in runtime:
+        if asset["id"].startswith("wheel-"):
+            assert asset["url"] in lock and asset["sha256"] in lock
+    source = ROOT / "nirmal-core" / "nirmal"
+    pins = "\n".join(
+        (source / name).read_text(encoding="utf-8")
+        for name in ("api/registry.py", "upscale/registry.py", "subtitles/engine.py")
+    )
+    for asset in models:
+        assert asset["sha256"] in pins, asset["id"]
+
+
+def test_wpf_window_resources_installer_modes_and_preview_exports() -> None:
+    path = PACKAGING / "bootstrapper"
+    assert ET.parse(path / "NirmalBootstrapper.csproj").findtext("PropertyGroup/UseWPF") == "true"
+    xaml = ET.parse(path / "ui" / "SetupWindow.xaml")
+    ET.parse(path / "ui" / "Theme.xaml")
+    names = {e.get("{http://schemas.microsoft.com/winfx/2006/xaml}Name") for e in xaml.iter()}
+    assert names >= {
+        "WelcomeSlot", "OptionsSlot", "InstallSlot", "FailedSlot", "FinishedSlot", "Dialog", "Prism",
+        "StageList", "DownloadList", "Terminal", "Graph", "Pause", "Limit", "AdoptPath", "Restricted",
+        "Starter", "Pro", "Full", "Custom", "KeepCache", "Mirror", "Readiness", "WelcomeGpu", "OptionsGpu",
+    }
+    for name in ("compile_bootstrapper.ps1", "build.ps1", "tests/run.ps1"):
+        assert (path / name).is_file()
+    script = (PACKAGING / "windows" / "nirmal.iss").read_text(encoding="utf-8")
+    for token in ("IncludeRuntime", "IncludeOfflineModels", "IsPatch", "IsBootstrapMode", "param:MODELDIR",
+                  "Utf8Encode", "models.path", "initial-model-picks.txt", "nirmal-core-runtime"):
+        assert token in script
+    for screen in ("01-welcome", "02-options", "03-options-extras", "05-installing", "10-finished"):
+        preview = PACKAGING / "windows" / "art" / "previews" / f"{screen}@100.png"
+        data = preview.read_bytes()
+        assert data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) > 4096
+        assert int.from_bytes(data[16:20], "big") >= 760 and int.from_bytes(data[20:24], "big") >= 480

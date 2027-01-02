@@ -2,6 +2,28 @@
 #define AppVersion "1.7.1"
 #define AppPublisher "Nirmal Contributors"
 
+#ifndef IncludeRuntime
+  #define IncludeRuntime "no"
+#endif
+#ifndef IncludeOfflineModels
+  #define IncludeOfflineModels "no"
+#endif
+#ifndef IsPatch
+  #define IsPatch "no"
+#endif
+#ifndef PatchFromVersion
+  #define PatchFromVersion ""
+#endif
+#ifndef StudioExe
+  #define StudioExe "..\..\nirmal-studio\src-tauri\target\release\nirmal-studio.exe"
+#endif
+#ifndef CoreStage
+  #define CoreStage "..\out\nirmal-core-stage"
+#endif
+#ifndef StageDir
+  #define StageDir "..\bootstrapper\dist"
+#endif
+
 [Setup]
 AppId={{D51D9F19-18B5-4D73-B9CA-5E3776728B40}
 AppName={#AppName}
@@ -13,17 +35,25 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
-WizardBackColor=#090A0D
+; Optical Prism surface #090A0D is set in InitializeWizard.
 WizardImageFile=art\wizard-banner.bmp
 WizardSmallImageFile=art\wizard-small.bmp
 SetupIconFile=..\..\nirmal-studio\src-tauri\icons\icon.ico
 OutputDir=..\out\installer
 OutputBaseFilename=NirmalStudioSetup-{#AppVersion}-x64
+#if (IncludeRuntime == "yes") || (IncludeOfflineModels == "yes")
+DiskSpanning=yes
+DiskSliceSize=1950000000
+SlicesPerDisk=1
+Compression=lzma2/fast
+SolidCompression=no
+#else
 Compression=lzma2/ultra64
 SolidCompression=yes
+#endif
 DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\nirmal-studio.exe
-CloseApplications=force
+CloseApplications=yes
 RestartApplications=no
 LicenseFile=..\..\licenses\INSTALLER_LICENSE.txt
 VersionInfoCompany={#AppPublisher}
@@ -47,49 +77,175 @@ Name: "patch"; Description: "Reuse validated runtime and model assets from this 
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
 [Files]
-Source: "..\..\nirmal-studio\src-tauri\target\release\nirmal-studio.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\bootstrapper\publish\NirmalBootstrapper.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StudioExe}"; DestDir: "{app}"; DestName: "nirmal-studio.exe"; Flags: ignoreversion
+Source: "{#CoreStage}\*"; DestDir: "{app}\nirmal-core-runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\NirmalBootstrapper.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\bootstrapper\runtime-assets.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\bootstrapper\model-assets.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\bootstrapper\bootstrapper-theme.json"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\bootstrapper\payloads\*"; DestDir: "{app}\payloads"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-Source: "art\wizard-banner.bmp"; Flags: dontcopy
-Source: "art\wizard-small.bmp"; Flags: dontcopy
+Source: "art\bootstrapper-theme.json"; DestDir: "{app}"; Flags: ignoreversion
+#if IncludeRuntime == "yes"
+Source: "{#StageDir}\runtime\*"; DestDir: "{app}\payloads"; Flags: ignoreversion
+#endif
+#if IncludeOfflineModels == "yes"
+Source: "{#StageDir}\model\*"; DestDir: "{app}\payloads"; Flags: ignoreversion
+#endif
 
 [Icons]
 Name: "{autoprograms}\Nirmal Studio"; Filename: "{app}\nirmal-studio.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\Nirmal Studio"; Filename: "{app}\nirmal-studio.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--mode=auto"; Description: "Prepare Nirmal Studio runtime"; Flags: postinstall nowait; Check: not IsTaskSelected('offline') and not IsTaskSelected('patch')
-Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--mode=offline"; Description: "Install Nirmal Studio from the offline bundle"; Flags: postinstall nowait; Check: IsTaskSelected('offline')
-Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--mode=patch"; Description: "Reuse validated local runtime and model assets"; Flags: postinstall nowait; Check: IsTaskSelected('patch')
+#if IsPatch == "yes"
+Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=patch"; Flags: nowait; Check: not IsBootstrapMode
+#else
+#if (IncludeRuntime == "yes") && (IncludeOfflineModels == "yes")
+Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=offline"; Flags: nowait; Check: not IsBootstrapMode and not WizardIsTaskSelected('offline') and not WizardIsTaskSelected('patch')
+#else
+Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=auto"; Flags: nowait; Check: not IsBootstrapMode and not WizardIsTaskSelected('offline') and not WizardIsTaskSelected('patch')
+#endif
+Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=offline --bundle=""{src}"""; Flags: nowait; Check: not IsBootstrapMode and WizardIsTaskSelected('offline')
+Filename: "{app}\NirmalBootstrapper.exe"; Parameters: "--maintenance --mode=patch"; Flags: nowait; Check: not IsBootstrapMode and WizardIsTaskSelected('patch') and not WizardIsTaskSelected('offline')
+#endif
 
 [UninstallDelete]
 Type: files; Name: "{localappdata}\Nirmal\bootstrap-state.json.new"
 
 [Code]
-procedure InitializeWizard();
+var
+  ModelPage: TInputDirWizardPage;
+  PackPage: TInputOptionWizardPage;
+  PatchFolder: String;
+
+function IsBootstrapMode: Boolean;
+begin
+  Result := ExpandConstant('{param:BOOTSTRAP|0}') = '1';
+end;
+
+function ValidFolder(const Value: String): Boolean;
+begin
+  Result := (Length(Value) > 3) and (Copy(Value, 2, 2) = ':\') and
+    (Pos(#10, Value) = 0) and (Pos(#13, Value) = 0);
+end;
+
+function ReadModelPath: String;
+var
+  Raw: AnsiString;
+  Folder: String;
+begin
+  Result := ExpandConstant('{localappdata}\Nirmal\models');
+  if LoadStringFromFile(ExpandConstant('{localappdata}\Nirmal\models.path'), Raw) then
+  begin
+    if (Length(Raw) >= 3) and (Ord(Raw[1]) = $EF) and (Ord(Raw[2]) = $BB) and (Ord(Raw[3]) = $BF) then
+      Delete(Raw, 1, 3);
+    Folder := Trim(Utf8Decode(Raw));
+    if ValidFolder(Folder) then Result := Folder;
+  end;
+end;
+
+function InitializeSetup: Boolean;
+var
+  Key, ExistingVersion: String;
+begin
+  Result := True;
+  if IsBootstrapMode then
+    Result := ValidFolder(ExpandConstant('{param:MODELDIR|}'));
+#if IsPatch == "yes"
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{D51D9F19-18B5-4D73-B9CA-5E3776728B40}_is1';
+  Result := Result and RegQueryStringValue(HKCU, Key, 'InstallLocation', PatchFolder) and
+    RegQueryStringValue(HKCU, Key, 'DisplayVersion', ExistingVersion) and
+    (ExistingVersion = '{#PatchFromVersion}') and FileExists(AddBackslash(PatchFolder) + 'nirmal-studio.exe');
+  if not Result then
+    SuppressibleMsgBox('This patch requires the existing Nirmal Studio {#PatchFromVersion} folder.', mbError, MB_OK, IDOK);
+#endif
+end;
+
+procedure InitializeWizard;
 begin
   WizardForm.Color := $000D0A09;
   WizardForm.Font.Color := clWhite;
   WizardForm.PageNameLabel.Font.Color := clWhite;
   WizardForm.PageDescriptionLabel.Font.Color := $00B8C0CA;
+#if IsPatch == "yes"
+  WizardForm.DirEdit.Text := PatchFolder;
+  WizardForm.DirEdit.Enabled := False;
+  WizardForm.DirBrowseButton.Enabled := False;
+#else
+  ModelPage := CreateInputDirPage(wpSelectDir, 'Model storage', 'Choose the model destination.',
+    'Keep this folder separate from the application. Setup preserves existing weights.', False, SetupMessage(msgNewFolderName));
+  ModelPage.Add('Model files');
+  ModelPage.Values[0] := ReadModelPath;
+  PackPage := CreateInputOptionPage(ModelPage.ID, 'Restoration pack', 'Select initial models.',
+    'Review the selection and licenses in Nirmal Studio Setup.', True, False);
+  PackPage.Add('Starter Fast');
+  PackPage.Add('Pro Studio');
+  PackPage.Add('Full Cinema & Identity');
+  PackPage.Values[0] := True;
+#endif
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+#if IsPatch != "yes"
+  Result := IsBootstrapMode and ((PageID = ModelPage.ID) or (PageID = PackPage.ID));
+#endif
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Folder: String;
+begin
+  Result := '';
+#if IsPatch == "yes"
+  if CompareText(RemoveBackslashUnlessRoot(WizardDirValue), RemoveBackslashUnlessRoot(PatchFolder)) <> 0 then
+    Result := 'Patch location does not match the installed Studio folder.';
+#else
+  if IsBootstrapMode then Folder := ExpandConstant('{param:MODELDIR|}')
+  else Folder := Trim(ModelPage.Values[0]);
+  if not ValidFolder(Folder) or not ForceDirectories(Folder) then
+    Result := 'Choose a writable local model folder.';
+#endif
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Folder, Picks, DataDir: String;
+begin
+#if IsPatch != "yes"
+  if CurStep <> ssPostInstall then exit;
+  DataDir := ExpandConstant('{localappdata}\Nirmal\');
+  ForceDirectories(DataDir);
+  if IsBootstrapMode then Folder := ExpandConstant('{param:MODELDIR|}')
+  else Folder := Trim(ModelPage.Values[0]);
+  if not SaveStringToFile(DataDir + 'models.path', Utf8Encode(Folder + #13#10), False) then
+    RaiseException('Could not save the model destination.');
+  if IsBootstrapMode then exit;
+  Picks := 'kiyo-v4'#13#10'rfdetr-seg-medium'#13#10'fast.span'#13#10;
+  if PackPage.Values[1] or PackPage.Values[2] then
+    Picks := Picks + 'kiyo-ltx-v1.2'#13#10'restormer-motion'#13#10'fast.realplksr'#13#10;
+  if PackPage.Values[2] then
+    Picks := Picks + 'codeformer-face'#13#10'gfpgan-v1.4'#13#10'faster-whisper-small'#13#10'fast.realesrgan-x4plus'#13#10;
+  if not SaveStringToFile(DataDir + 'initial-model-picks.txt', Utf8Encode(Picks), False) then
+    RaiseException('Could not save the initial model selection.');
+#endif
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   KeepCaches: Integer;
 begin
-  if CurUninstallStep = usUninstall then
+  if (CurUninstallStep = usUninstall) and not UninstallSilent then
   begin
     KeepCaches := MsgBox(
       'Keep downloaded Nirmal model weights and TensorRT-RTX engine caches for a later reinstall?' + #13#10 + #13#10 +
-      'Choose No to remove %LOCALAPPDATA%\Nirmal and %LOCALAPPDATA%\NirmalStudio\trt_cache.',
+      'Choose No to remove the default model folder, download caches and %LOCALAPPDATA%\NirmalStudio\trt_cache.',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON1);
     if KeepCaches = IDNO then
     begin
-      DelTree(ExpandConstant('{localappdata}\Nirmal'), True, True, True);
+      DelTree(ExpandConstant('{localappdata}\Nirmal\models'), True, True, True);
+      DelTree(ExpandConstant('{localappdata}\Nirmal\downloads'), True, True, True);
+      DelTree(ExpandConstant('{localappdata}\Nirmal\SetupCache'), True, True, True);
       DelTree(ExpandConstant('{localappdata}\NirmalStudio\trt_cache'), True, True, True);
     end;
   end;

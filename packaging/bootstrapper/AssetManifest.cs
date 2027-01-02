@@ -1,168 +1,197 @@
-using System.Security.Cryptography;
-using System.Text.Json;
-using System.Text.Json.Serialization;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Xml;
 
-namespace Nirmal.Bootstrapper;
-
-public sealed class AssetManifest
+namespace Nirmal.Bootstrapper
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    public enum InstallMode { Auto, Online, Offline, Patch }
+
+    internal static class Json
     {
-        PropertyNameCaseInsensitive = false,
-        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
-    };
-
-    [JsonRequired]
-    [JsonPropertyName("schema_version")]
-    public int SchemaVersion { get; init; }
-
-    [JsonRequired]
-    [JsonPropertyName("platform")]
-    public string Platform { get; init; } = "";
-
-    [JsonRequired]
-    [JsonPropertyName("minimum_free_bytes")]
-    public long MinimumFreeBytes { get; init; }
-
-    [JsonRequired]
-    [JsonPropertyName("assets")]
-    public AssetDefinition[] Assets { get; init; } = [];
-
-    public static AssetCatalog LoadCatalog(string directory)
-    {
-        var runtime = Load(Path.Combine(directory, "runtime-assets.json"), "runtime");
-        var models = Load(Path.Combine(directory, "model-assets.json"), "model");
-        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var asset in runtime.Assets.Concat(models.Assets))
+        static DataContractJsonSerializer Codec<T>()
         {
-            if (!ids.Add(asset.Id))
-                throw new InvalidDataException($"Asset ID is duplicated: {asset.Id}");
+            return new DataContractJsonSerializer(typeof(T), new DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true });
         }
 
-        return new AssetCatalog(
-            runtime.Assets.Concat(models.Assets).ToArray(),
-            checked(runtime.MinimumFreeBytes + models.MinimumFreeBytes));
-    }
-
-    public static AssetManifest Load(string path, string expectedKind)
-    {
-        var manifest = JsonSerializer.Deserialize<AssetManifest>(File.ReadAllText(path), JsonOptions)
-            ?? throw new InvalidDataException($"Manifest is empty: {path}");
-        if (manifest.SchemaVersion != 1 || manifest.Platform != "windows-x64")
-            throw new InvalidDataException($"Unsupported asset manifest header: {path}");
-        if (manifest.MinimumFreeBytes <= 0 || manifest.Assets.Length == 0)
-            throw new InvalidDataException($"Manifest has no usable assets: {path}");
-
-        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var asset in manifest.Assets)
+        public static T Read<T>(string text)
         {
-            if (string.IsNullOrWhiteSpace(asset.Id) || !ids.Add(asset.Id))
-                throw new InvalidDataException($"Manifest has an empty or duplicate asset ID: {path}");
-            if (!string.Equals(asset.Kind, expectedKind, StringComparison.Ordinal))
-                throw new InvalidDataException($"Asset {asset.Id} has the wrong kind.");
-            if (asset.SizeBytes <= 0 || asset.Sha256.Length != 64 || asset.Sha256.Any(c => !Uri.IsHexDigit(c)))
-                throw new InvalidDataException($"Asset {asset.Id} does not have a size and pinned SHA-256.");
-            if (!Uri.TryCreate(asset.Url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(uri.UserInfo))
-                throw new InvalidDataException($"Asset {asset.Id} must use a credential-free HTTPS URL.");
-            if (string.IsNullOrWhiteSpace(asset.FileName) || asset.FileName != Path.GetFileName(asset.FileName))
-                throw new InvalidDataException($"Asset {asset.Id} has an unsafe file name.");
-            if (!IsSafeRelativePath(asset.TargetPath))
-                throw new InvalidDataException($"Asset {asset.Id} has an unsafe target path.");
-            if (asset.ArchiveFormat is not ("zip" or "wheel" or "file"))
-                throw new InvalidDataException($"Asset {asset.Id} has an unsupported archive format.");
-            if (asset.RequiresAcceptance &&
-                (string.IsNullOrWhiteSpace(asset.LicenseName) || !Uri.TryCreate(asset.LicenseUrl, UriKind.Absolute, out var licenseUri) || licenseUri.Scheme != Uri.UriSchemeHttps))
-                throw new InvalidDataException($"Asset {asset.Id} requires a license name and HTTPS license URL.");
+            using (var input = new MemoryStream(Encoding.UTF8.GetBytes(text))) return (T)Codec<T>().ReadObject(input);
         }
-        return manifest;
+
+        public static string Write<T>(T value)
+        {
+            using (var output = new MemoryStream())
+            {
+                Codec<T>().WriteObject(output, value);
+                return Encoding.UTF8.GetString(output.ToArray());
+            }
+        }
     }
 
-    private static bool IsSafeRelativePath(string value)
+    [DataContract]
+    public sealed class Asset
     {
-        if (string.IsNullOrWhiteSpace(value) || Path.IsPathRooted(value) || value.Contains(':'))
-            return false;
-        var segments = value.Replace('\\', '/').Split('/');
-        return segments.All(segment => segment.Length > 0 && segment is not ("." or ".."));
+        [DataMember(Name="id", IsRequired=true)] public string Id;
+        [DataMember(Name="kind", IsRequired=true)] public string Kind;
+        [DataMember(Name="version", IsRequired=true)] public string Version;
+        [DataMember(Name="file_name", IsRequired=true)] public string FileName;
+        [DataMember(Name="url", IsRequired=true)] public string Url;
+        [DataMember(Name="sha256", IsRequired=true)] public string Sha256;
+        [DataMember(Name="size_bytes", IsRequired=true)] public long Bytes;
+        [DataMember(Name="target_path", IsRequired=true)] public string Target;
+        [DataMember(Name="archive_format", IsRequired=true)] public string Format;
+        [DataMember(Name="required", IsRequired=true)] public bool Required;
+        [DataMember(Name="requires_acceptance", IsRequired=true)] public bool Restricted;
+        [DataMember(Name="license_name", EmitDefaultValue=false)] public string License;
+        [DataMember(Name="license_url", EmitDefaultValue=false)] public string Terms;
+        [DataMember(Name="model_id", EmitDefaultValue=false)] public string Model;
+
+        internal string Destination(InstallOptions options)
+        {
+            return Model == null ? PathPolicy.ResolveUnder(options.AppDir, Target)
+                : PathPolicy.ResolveUnder(options.ModelsDir, Target.Substring("models/".Length));
+        }
+
+        public ItemProgress Row()
+        {
+            return new ItemProgress { Id = Id, Kind = Kind, TotalBytes = Bytes,
+                DisplayName = Model == null ? Id.Replace("wheel-", "") : Path.GetFileName(Target) };
+        }
     }
-}
 
-public sealed record AssetCatalog(AssetDefinition[] Assets, long MinimumFreeBytes);
+    [DataContract]
+    internal sealed class AssetManifest
+    {
+        [DataMember(Name="schema_version", IsRequired=true)] public int Schema { get; set; }
+        [DataMember(Name="platform", IsRequired=true)] public string Platform { get; set; }
+        [DataMember(Name="minimum_free_bytes", IsRequired=true)] public long Minimum { get; set; }
+        [DataMember(Name="assets", IsRequired=true)] public Asset[] Assets;
 
-public sealed class AssetDefinition
-{
-    [JsonRequired]
-    [JsonPropertyName("id")]
-    public string Id { get; init; } = "";
+        internal static Uri Https(string text)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(text, UriKind.Absolute, out uri) || uri.Scheme != "https" ||
+                uri.UserInfo.Length != 0 || uri.Fragment.Length != 0 || uri.Host.Length == 0)
+                throw new InvalidDataException("Use a credential-free HTTPS address.");
+            return uri;
+        }
 
-    [JsonRequired]
-    [JsonPropertyName("kind")]
-    public string Kind { get; init; } = "";
+        // DataContractJsonSerializer enforces required fields but normally ignores unknown ones.
+        // Check names and primitive types against the same contract before deserializing.
+        static Dictionary<string, string> Fields(Type type)
+        {
+            var fields = new Dictionary<string, string>();
+            foreach (var member in type.GetMembers())
+            {
+                var attribute = Attribute.GetCustomAttribute(member, typeof(DataMemberAttribute)) as DataMemberAttribute;
+                if (attribute == null) continue;
+                Type value = member is System.Reflection.FieldInfo ? ((System.Reflection.FieldInfo)member).FieldType
+                    : ((System.Reflection.PropertyInfo)member).PropertyType;
+                fields.Add(attribute.Name, value == typeof(string) ? "string" : value.IsArray ? "array" :
+                    value == typeof(bool) ? "boolean" : "number");
+            }
+            return fields;
+        }
 
-    [JsonRequired]
-    [JsonPropertyName("version")]
-    public string Version { get; init; } = "";
+        static readonly Dictionary<string, string> HeaderFields = Fields(typeof(AssetManifest));
+        static readonly Dictionary<string, string> AssetFields = Fields(typeof(Asset));
 
-    [JsonRequired]
-    [JsonPropertyName("file_name")]
-    public string FileName { get; init; } = "";
+        internal static AssetManifest Parse(string json, string kind)
+        {
+            using (var reader = JsonReaderWriterFactory.CreateJsonReader(Encoding.UTF8.GetBytes(json), XmlDictionaryReaderQuotas.Max))
+            {
+                while (reader.Read())
+                {
+                    if (reader.NodeType != XmlNodeType.Element || reader.Depth == 0 || reader.Depth == 2) continue;
+                    string expected;
+                    if (!(reader.Depth == 1 ? HeaderFields : AssetFields).TryGetValue(reader.LocalName, out expected)
+                        || expected != reader.GetAttribute("type"))
+                        throw new InvalidDataException("Invalid catalog field " + reader.LocalName);
+                }
+            }
+            var m = Json.Read<AssetManifest>(json);
+            if (m == null || m.Schema != 1 || m.Platform != "windows-x64" || m.Minimum <= 0 || m.Assets == null || m.Assets.Length == 0)
+                throw new InvalidDataException("Unsupported " + kind + " catalog.");
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Asset a in m.Assets)
+            {
+                if (a == null || !ids.Add(a.Id)) throw new InvalidDataException("Missing or duplicate catalog entry.");
+                if (String.IsNullOrWhiteSpace(a.Id) || a.Kind != kind || String.IsNullOrWhiteSpace(a.Version) ||
+                    !Regex.IsMatch(a.Sha256, @"\A[a-f0-9]{64}\z") || a.Bytes <= 0 ||
+                    !new[] { "file", "zip", "wheel" }.Contains(a.Format) ||
+                    (kind == "model" ? String.IsNullOrWhiteSpace(a.Model) || !a.Target.StartsWith("models/") || a.Format != "file"
+                                     : a.Model != null || !a.Target.StartsWith("runtime/")) ||
+                    Path.GetFileName(a.FileName) != a.FileName)
+                    throw new InvalidDataException("Invalid catalog entry " + a.Id);
+                Https(a.Url);
+                if (a.Restricted)
+                {
+                    Https(a.Terms);
+                    if (String.IsNullOrWhiteSpace(a.License)) throw new InvalidDataException("Missing license " + a.Id);
+                }
+                PathPolicy.ResolveUnder(AppDomain.CurrentDomain.BaseDirectory, a.FileName);
+                PathPolicy.ResolveUnder(AppDomain.CurrentDomain.BaseDirectory, a.Target);
+            }
+            return m;
+        }
+    }
 
-    [JsonRequired]
-    [JsonPropertyName("url")]
-    public string Url { get; init; } = "";
+    internal sealed class ModelTile
+    {
+        internal readonly string Key, Title, Role, Badge;
+        internal readonly int Tier;
+        internal ModelTile(string key, string title, string role, string badge, int tier)
+        { Key = key; Title = title; Role = role; Badge = badge; Tier = tier; }
+    }
 
-    [JsonRequired]
-    [JsonPropertyName("sha256")]
-    public string Sha256 { get; init; } = "";
+    internal sealed class Catalog
+    {
+        public static readonly ModelTile[] Tiles = {
+            new ModelTile("kiyo-v4", "Kiyo v4", "Restoration", "6 GB · GPL", 0),
+            new ModelTile("rfdetr-seg-medium", "RF-DETR", "Detection", "6 GB · GPL", 0),
+            new ModelTile("fast.span", "SPAN 4×", "Upscale", "6 GB · CC BY", 0),
+            new ModelTile("kiyo-ltx-v1.2", "Kiyo LTX v1.2", "Restoration", "6 GB · §2.2", 1),
+            new ModelTile("restormer-motion", "Restormer", "Deblur", "6 GB · MIT", 1),
+            new ModelTile("fast.realplksr", "RealPLKSR", "Upscale", "6 GB · Apache", 1),
+            new ModelTile("codeformer-face", "CodeFormer", "Face restore", "6 GB · Non-commercial", 2),
+            new ModelTile("gfpgan-v1.4", "GFPGAN", "Face restore", "6 GB · Non-commercial", 2),
+            new ModelTile("faster-whisper-small", "Faster-Whisper", "Subtitles", "CPU / 6 GB · MIT", 2),
+            new ModelTile("fast.realesrgan-x4plus", "RealESRGAN x4plus", "Upscale", "6 GB · BSD", 2)
+        };
 
-    [JsonRequired]
-    [JsonPropertyName("size_bytes")]
-    public long SizeBytes { get; init; }
+        internal readonly Asset[] All;
+        internal readonly long RuntimeMinimum, ModelMinimum;
+        internal Catalog()
+        {
+            var runtime = AssetManifest.Parse(Program.ReadEmbeddedText("runtime-assets.json"), "runtime");
+            var models = AssetManifest.Parse(Program.ReadEmbeddedText("model-assets.json"), "model");
+            RuntimeMinimum = runtime.Minimum;
+            ModelMinimum = models.Minimum;
+            All = runtime.Assets.Concat(models.Assets).ToArray();
+            if (All.Select(a => a.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != All.Length ||
+                All.Select(a => a.FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count() != All.Length ||
+                Tiles.Any(t => !All.Any(a => a.Model == t.Key))) throw new InvalidDataException("Inconsistent catalog.");
+        }
 
-    [JsonRequired]
-    [JsonPropertyName("target_path")]
-    public string TargetPath { get; init; } = "";
+        internal static string[] Pack(int tier) { return Tiles.Where(t => t.Tier <= tier).Select(t => t.Key).ToArray(); }
 
-    [JsonRequired]
-    [JsonPropertyName("archive_format")]
-    public string ArchiveFormat { get; init; } = "";
+        internal Asset[] Select(string[] keys)
+        {
+            var selected = new HashSet<string>(keys);
+            if (selected.Contains("kiyo-v4") || selected.Contains("kiyo-ltx-v1.2")) selected.Add("rfdetr-seg-medium");
+            return All.Where(a => a.Required || selected.Contains(a.Model)).ToArray();
+        }
 
-    [JsonRequired]
-    [JsonPropertyName("required")]
-    public bool Required { get; init; }
-
-    [JsonRequired]
-    [JsonPropertyName("requires_acceptance")]
-    public bool RequiresAcceptance { get; init; }
-
-    [JsonPropertyName("license_name")]
-    public string? LicenseName { get; init; }
-
-    [JsonPropertyName("license_url")]
-    public string? LicenseUrl { get; init; }
-
-    [JsonPropertyName("model_id")]
-    public string? ModelId { get; init; }
-}
-
-public enum InstallMode
-{
-    Auto,
-    Online,
-    Offline,
-    Patch
-}
-
-public sealed record InstallProgress(string Stage, string AssetId, long CompletedBytes, long TotalBytes, double Percent, TimeSpan? Eta);
-
-public sealed record PreflightReport(
-    string GpuName,
-    string DriverVersion,
-    string DriverMode,
-    bool WebView2Installed,
-    string? WebView2Version,
-    long AvailableBytes,
-    long RequiredBytes,
-    string? Error)
-{
-    public bool IsReady => Error is null && DriverMode.Equals("WDDM", StringComparison.OrdinalIgnoreCase) && AvailableBytes >= RequiredBytes;
+        internal static void RequireConsent(InstallOptions options, IEnumerable<Asset> plan)
+        {
+            if (!options.Accepted || (!options.RestrictedAccepted && plan.Any(a => a.Model != null && a.Restricted)))
+                throw new UI.PreflightException("Review and accept the selected licenses before installing.");
+        }
+    }
 }

@@ -1,216 +1,187 @@
-using System.ComponentModel;
-using System.Diagnostics;
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.Win32;
 
-namespace Nirmal.Bootstrapper;
-
-public sealed class PreflightChecker
+namespace Nirmal.Bootstrapper
 {
-    private const string WebView2ClientId = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
-    private const int DxgiAdapterFlagSoftware = 2;
-
-    public async Task<PreflightReport> CheckAsync(string installPath, long requiredBytes, CancellationToken cancellationToken)
+    internal sealed class Hardware
     {
-        string gpuName = "Not detected";
-        string driverVersion = "Unknown";
-        string driverMode = "Unknown";
-        string? error = null;
-
-        try
+        public string Name, Mode, Driver;
+        public int MiB;
+        public bool Nvidia { get { return Name != null; } }
+        public bool Wddm { get { return String.Equals(Mode, "WDDM", StringComparison.OrdinalIgnoreCase); } }
+        public bool Pro { get { return MiB >= 12000; } }
+        public string Banner
         {
-            var output = await RunProcessAsync("nvidia-smi", ["--query-gpu=name,driver_version,driver_model.current,memory.total", "--format=csv,noheader,nounits"], cancellationToken);
-            var line = output.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
-            var fields = line?.Split(',', StringSplitOptions.TrimEntries);
-            if (fields is { Length: >= 4 })
+            get
             {
-                gpuName = fields[0];
-                driverVersion = fields[1];
-                driverMode = fields[2];
-                if (!gpuName.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase))
-                    error = "No NVIDIA GPU was reported by nvidia-smi.";
-                else if (!driverMode.Equals("WDDM", StringComparison.OrdinalIgnoreCase))
-                    error = $"NVIDIA display driver must be in WDDM mode; detected {driverMode}.";
-            }
-            else
-            {
-                error = "nvidia-smi did not return a complete GPU, driver, and WDDM report.";
+                if (!Nvidia) return "No NVIDIA GPU  ·  Diagnostic CPU mode only";
+                return Name + (MiB == 0 ? "  ·  VRAM unknown" : "  ·  " + (MiB / 1024.0).ToString("0.0", CultureInfo.InvariantCulture) + " GB VRAM")
+                    + (Wddm && MiB < 5900 ? "  ·  Below the 6 GB profile" : Wddm ? "  ·  " +
+                        (Pro ? "Pro Studio" : "Starter Fast") + " recommended" : "  ·  Check WDDM driver");
             }
         }
-        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or TimeoutException)
+    }
+
+    internal static class PreflightChecker
+    {
+        const int DxgiAdapterFlagSoftware = 2;
+        internal static Hardware Parse(string csv)
         {
+            Hardware best = new Hardware();
+            foreach (string line in csv.Split('\n'))
+            {
+                string[] f = line.Split(',').Select(x => x.Trim()).ToArray();
+                int mib;
+                if (f.Length != 4 || f[0].IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) < 0 ||
+                    !Int32.TryParse(f[1], out mib) || mib < 1) continue;
+                Hardware candidate = new Hardware { Name = f[0], MiB = mib, Driver = f[2], Mode = f[3] };
+                if (!best.Nvidia || (candidate.Wddm && !best.Wddm) || (candidate.Wddm == best.Wddm && mib > best.MiB)) best = candidate;
+            }
+            return best;
+        }
+
+        internal static Hardware Detect(CancellationToken token)
+        {
+            try
+            {
+                var result = ProcessRunner.RunAsync(Path.Combine(Environment.SystemDirectory, "nvidia-smi.exe"),
+                    new[] { "--query-gpu=name,memory.total,driver_version,driver_model.current", "--format=csv,noheader,nounits" },
+                    Environment.SystemDirectory, null, null, null, token, 6000).GetAwaiter().GetResult();
+                Hardware gpu = Parse(result.StandardOutput);
+                if (result.ExitCode == 0 && gpu.Nvidia) return gpu;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception) { /* Fall back to the local hardware inventory. */ }
             var adapters = TryReadDxgiAdapters();
-            gpuName = adapters.FirstOrDefault(name => name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase)) ?? "Not detected";
-            error = adapters.Count == 0
-                ? "NVIDIA GPU detection failed through nvidia-smi and DXGI."
-                : "DXGI found an NVIDIA GPU, but driver version and WDDM/TCC mode could not be verified with nvidia-smi.";
-        }
-
-        var (webView2Installed, webView2Version) = ReadWebView2Runtime();
-        var root = Path.GetPathRoot(Path.GetFullPath(installPath)) ?? throw new InvalidOperationException("Could not resolve the install drive.");
-        var availableBytes = new DriveInfo(root).AvailableFreeSpace;
-        if (error is null && availableBytes < requiredBytes)
-            error = $"The target drive has {availableBytes / 1024 / 1024:N0} MiB free; {requiredBytes / 1024 / 1024:N0} MiB is required.";
-        if (error is null && !webView2Installed)
-            error = "Microsoft Edge WebView2 Evergreen Runtime is missing. Install it before starting Nirmal Studio.";
-
-        return new PreflightReport(gpuName, driverVersion, driverMode, webView2Installed, webView2Version, availableBytes, requiredBytes, error);
-    }
-
-    private static async Task<string> RunProcessAsync(string fileName, IReadOnlyList<string> arguments, CancellationToken cancellationToken)
-    {
-        using var process = new Process
-        {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = string.Join(' ', arguments.Select(QuoteArgument)),
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            }
-        };
-        process.Start();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(10));
-        var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
-        var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
-        try
-        {
-            await process.WaitForExitAsync(timeout.Token);
-        }
-        catch
-        {
             try
             {
-                if (!process.HasExited)
-                    process.Kill(entireProcessTree: true);
+                dynamic wmi = Activator.CreateInstance(Type.GetTypeFromProgID("WbemScripting.SWbemLocator"));
+                foreach (dynamic card in wmi.ConnectServer(".", @"root\cimv2").ExecQuery(
+                    "SELECT Name, AdapterRAM, DriverVersion FROM Win32_VideoController WHERE Name LIKE '%NVIDIA%'"))
+                {
+                    // AdapterRAM is a uint32 and wraps on modern cards. Never infer 6/12 GB from it.
+                    string name = (string)card.Name;
+                    var match = adapters.FirstOrDefault(a => a.Name == name) ?? new Hardware { Name = name };
+                    match.Driver = (string)card.DriverVersion;
+                    return match;
+                }
             }
-            catch (InvalidOperationException)
-            {
-                // The process exited between the state check and Kill.
-            }
-            throw;
+            catch (Exception) { /* DXGI still works on machines without WMI. */ }
+            return adapters.Where(a => a.Nvidia && a.Name.Contains("NVIDIA")).OrderByDescending(a => a.MiB).FirstOrDefault() ?? new Hardware();
         }
-        if (process.ExitCode != 0)
-            throw new InvalidOperationException(await stderr);
-        return await stdout;
-    }
 
-    private static string QuoteArgument(string value) => "\"" + value.Replace("\"", "\\\"") + "\"";
-
-    private static (bool Installed, string? Version) ReadWebView2Runtime()
-    {
-        foreach (var hive in new[] { RegistryHive.CurrentUser, RegistryHive.LocalMachine })
-        foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+        internal static bool WebView2()
         {
+            foreach (var hive in new[] { RegistryHive.CurrentUser, RegistryHive.LocalMachine })
+            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                using (var root = RegistryKey.OpenBaseKey(hive, view))
+                using (var key = root.OpenSubKey(@"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"))
+                {
+                    string version = key == null ? null : key.GetValue("pv") as string;
+                    if (!String.IsNullOrWhiteSpace(version) && version != "0.0.0.0") return true;
+                }
+            }
+            return false;
+        }
+
+        internal static long Free(string root) { return new DriveInfo(root).AvailableFreeSpace; }
+
+        private static IReadOnlyList<Hardware> TryReadDxgiAdapters()
+        {
+            var names = new List<Hardware>();
+            IDXGIFactory1 factory = null;
             try
             {
-                using var baseKey = RegistryKey.OpenBaseKey(hive, view);
-                using var key = baseKey.OpenSubKey($@"SOFTWARE\Microsoft\EdgeUpdate\Clients\{WebView2ClientId}");
-                var version = key?.GetValue("pv") as string;
-                if (!string.IsNullOrWhiteSpace(version) && version != "0.0.0.0")
-                    return (true, version);
+                var iid = typeof(IDXGIFactory1).GUID;
+                IntPtr pointer;
+                IDXGIAdapter1 adapter;
+                DxgiAdapterDescription description;
+                if (CreateDXGIFactory1(ref iid, out pointer) < 0)
+                    return names;
+                factory = (IDXGIFactory1)Marshal.GetObjectForIUnknown(pointer);
+                Marshal.Release(pointer);
+                for (uint index = 0; factory.EnumAdapters1(index, out adapter) >= 0; index++)
+                {
+                    try
+                    {
+                        if (adapter.GetDesc1(out description) >= 0 && (description.Flags & DxgiAdapterFlagSoftware) == 0)
+                            names.Add(new Hardware { Name = description.Description.TrimEnd('\0'),
+                                MiB = (int)(description.DedicatedVideoMemory.ToUInt64() / 1048576) });
+                    }
+                    finally
+                    {
+                        Marshal.ReleaseComObject(adapter);
+                    }
+                }
             }
-            catch (UnauthorizedAccessException)
+            catch (COMException)
             {
-                // A user install may not be able to inspect the machine-wide key.
-            }
-        }
-        return (false, null);
-    }
-
-    private static IReadOnlyList<string> TryReadDxgiAdapters()
-    {
-        var names = new List<string>();
-        IDXGIFactory1? factory = null;
-        try
-        {
-            var iid = typeof(IDXGIFactory1).GUID;
-            if (CreateDXGIFactory1(ref iid, out var pointer) < 0)
                 return names;
-            factory = (IDXGIFactory1)Marshal.GetObjectForIUnknown(pointer);
-            Marshal.Release(pointer);
-            for (uint index = 0; factory.EnumAdapters1(index, out var adapter) >= 0; index++)
-            {
-                try
-                {
-                    if (adapter.GetDesc1(out var description) >= 0 && (description.Flags & DxgiAdapterFlagSoftware) == 0)
-                        names.Add(description.Description.TrimEnd('\0'));
-                }
-                finally
-                {
-                    Marshal.ReleaseComObject(adapter);
-                }
             }
-        }
-        catch (COMException)
-        {
+            finally
+            {
+                if (factory != null)
+                    Marshal.ReleaseComObject(factory);
+            }
             return names;
         }
-        finally
+
+        [DllImport("dxgi.dll", ExactSpelling = true)]
+        private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr factory);
+
+        [ComImport]
+        [Guid("770AAE78-F26F-4DBA-A829-253C83D1B387")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IDXGIFactory1
         {
-            if (factory is not null)
-                Marshal.ReleaseComObject(factory);
+            [PreserveSig] int SetPrivateData();
+            [PreserveSig] int SetPrivateDataInterface();
+            [PreserveSig] int GetPrivateData();
+            [PreserveSig] int GetParent();
+            [PreserveSig] int EnumAdapters(uint index, out IntPtr adapter);
+            [PreserveSig] int MakeWindowAssociation();
+            [PreserveSig] int GetWindowAssociation();
+            [PreserveSig] int CreateSwapChain();
+            [PreserveSig] int CreateSoftwareAdapter();
+            [PreserveSig] int EnumAdapters1(uint index, out IDXGIAdapter1 adapter);
+            [PreserveSig] bool IsCurrent();
         }
-        return names;
-    }
 
-    [DllImport("dxgi.dll", ExactSpelling = true)]
-    private static extern int CreateDXGIFactory1(ref Guid riid, out nint factory);
+        [ComImport]
+        [Guid("29038F61-3839-4626-91FD-086879011A05")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IDXGIAdapter1
+        {
+            [PreserveSig] int SetPrivateData();
+            [PreserveSig] int SetPrivateDataInterface();
+            [PreserveSig] int GetPrivateData();
+            [PreserveSig] int GetParent();
+            [PreserveSig] int CheckInterfaceSupport();
+            [PreserveSig] int GetDesc(out DxgiAdapterDescription description);
 
-    [ComImport]
-    [Guid("770AAE78-F26F-4DBA-A829-253C83D1B387")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IDXGIFactory1
-    {
-        [PreserveSig] int SetPrivateData();
-        [PreserveSig] int SetPrivateDataInterface();
-        [PreserveSig] int GetPrivateData();
-        [PreserveSig] int GetParent();
-        [PreserveSig] int EnumAdapters(uint index, out IDXGIAdapter adapter);
-        [PreserveSig] int MakeWindowAssociation();
-        [PreserveSig] int GetWindowAssociation();
-        [PreserveSig] int CreateSwapChain();
-        [PreserveSig] int CreateSoftwareAdapter();
-        [PreserveSig] int EnumAdapters1(uint index, out IDXGIAdapter1 adapter);
-        [PreserveSig] bool IsCurrent();
-    }
+            [PreserveSig] int GetDesc1(out DxgiAdapterDescription description);
+        }
 
-    [ComImport]
-    [Guid("2411E7E1-12AC-4CCF-BD14-9798E8534DC0")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IDXGIAdapter
-    {
-        [PreserveSig] int SetPrivateData();
-        [PreserveSig] int SetPrivateDataInterface();
-        [PreserveSig] int GetPrivateData();
-        [PreserveSig] int GetParent();
-        [PreserveSig] int CheckInterfaceSupport();
-        [PreserveSig] int GetDesc(out DxgiAdapterDescription description);
-    }
-
-    [ComImport]
-    [Guid("29038F61-3839-4626-91FD-086879011A05")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IDXGIAdapter1 : IDXGIAdapter
-    {
-        [PreserveSig] int GetDesc1(out DxgiAdapterDescription description);
-    }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct DxgiAdapterDescription
-    {
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
-        public uint VendorId;
-        public uint DeviceId;
-        public uint SubsystemId;
-        public uint Revision;
-        public nuint DedicatedVideoMemory;
-        public nuint DedicatedSystemMemory;
-        public nuint SharedSystemMemory;
-        public long AdapterLuid;
-        public uint Flags;
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DxgiAdapterDescription
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
+            public uint VendorId;
+            public uint DeviceId;
+            public uint SubsystemId;
+            public uint Revision;
+            public UIntPtr DedicatedVideoMemory;
+            public UIntPtr DedicatedSystemMemory;
+            public UIntPtr SharedSystemMemory;
+            public long AdapterLuid;
+            public uint Flags;
+        }
     }
 }

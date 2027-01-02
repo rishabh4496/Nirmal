@@ -1,336 +1,269 @@
-using System.Diagnostics;
+using System;
+using System.Collections.Generic;
+using System.IO;
 using System.IO.Compression;
-using System.Net;
-using System.Net.Http.Headers;
-using System.Security.Cryptography;
-using System.Text.Json;
+using System.Linq;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+using Nirmal.Bootstrapper.UI;
 
-namespace Nirmal.Bootstrapper;
-
-public sealed class BootstrapInstaller
+namespace Nirmal.Bootstrapper
 {
-    private static readonly HttpClient Http = new(new HttpClientHandler
+    // Keep the Stage 4 installed-file ledger readable for patch upgrades.
+    public sealed class InstalledFile { public string Path, Sha256; }
+    public sealed class InstalledAsset { public string Id, Sha256; public InstalledFile[] Files; }
+    public sealed class BootstrapState
     {
-        AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
-        AllowAutoRedirect = true
-    }) { Timeout = Timeout.InfiniteTimeSpan };
-
-    private static readonly JsonSerializerOptions StateJson = new() { WriteIndented = true };
-    private readonly string _installRoot;
-    private readonly string _dataRoot;
-    private readonly string _bundleRoot;
-    private readonly AssetCatalog _catalog;
-    private readonly string _statePath;
-
-    public BootstrapInstaller(string installRoot, string bundleRoot, AssetCatalog catalog)
-    {
-        _installRoot = Path.GetFullPath(installRoot);
-        _dataRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Nirmal");
-        _bundleRoot = Path.GetFullPath(bundleRoot);
-        _catalog = catalog;
-        _statePath = Path.Combine(_dataRoot, "bootstrap-state.json");
+        public int SchemaVersion = 1;
+        public Dictionary<string, InstalledAsset> Assets = new Dictionary<string, InstalledAsset>();
     }
 
-    public string DataRoot => _dataRoot;
-
-    public static bool HasOfflinePayloads(string bundleRoot) =>
-        Directory.Exists(Path.Combine(bundleRoot, "payloads")) &&
-        File.Exists(Path.Combine(bundleRoot, "runtime-assets.json")) &&
-        File.Exists(Path.Combine(bundleRoot, "model-assets.json"));
-
-    public async Task RunAsync(
-        InstallMode requestedMode,
-        IProgress<InstallProgress> progress,
-        Func<AssetDefinition, Task<bool>> acceptLicense,
-        CancellationToken cancellationToken)
+    internal sealed class BootstrapInstaller
     {
-        var mode = ResolveMode(requestedMode);
-        if (mode == InstallMode.Offline && !HasOfflinePayloads(_bundleRoot))
-            throw new DirectoryNotFoundException("Offline mode needs payloads plus both asset manifests beside the installer.");
+        internal static readonly StageInfo[] Stages = {
+            new StageInfo { Id = "shell", Title = "App shell" },
+            new StageInfo { Id = "engine", Title = "CUDA engine" },
+            new StageInfo { Id = "models", Title = "Models" },
+            new StageInfo { Id = "verify", Title = "Verification" },
+            new StageInfo { Id = "finish", Title = "Finish" }
+        };
+        readonly Catalog catalog;
+        readonly InstallOptions options;
+        readonly IProgress<SetupStatus> progress;
+        readonly CancellationToken token;
+        readonly string ledger, cache;
+        readonly HashSet<string> counted = new HashSet<string>();
+        readonly HashSet<string> localPins = new HashSet<string>();
+        readonly Dictionary<string, string> sources = new Dictionary<string, string>();
+        readonly List<string> temporary = new List<string>();
+        BootstrapState state = new BootstrapState();
+        long total, completed;
+        string stage = "shell";
 
-        Directory.CreateDirectory(_installRoot);
-        Directory.CreateDirectory(_dataRoot);
-        var state = ReadState();
-        var selectedAssets = _catalog.Assets;
-        var totalBytes = selectedAssets.Where(a => a.Required).Sum(a => a.SizeBytes);
-        long completedBytes = 0;
-        var timer = Stopwatch.StartNew();
-
-        foreach (var asset in selectedAssets)
+        internal BootstrapInstaller(Catalog catalog, InstallOptions options, IProgress<SetupStatus> progress, CancellationToken token)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            // Reuse an existing runtime or model only after every recorded installed file passes SHA-256.
-            if (mode == InstallMode.Patch && await IsReusableAsync(asset, state, cancellationToken))
-            {
-                completedBytes += asset.SizeBytes;
-                progress.Report(new InstallProgress("Reusing verified asset", asset.Id, completedBytes, totalBytes, Percent(completedBytes, totalBytes), TimeSpan.Zero));
-                continue;
-            }
-            if (asset.RequiresAcceptance && !await acceptLicense(asset))
-            {
-                if (asset.Required)
-                    throw new OperationCanceledException($"The required license was not accepted: {asset.LicenseName}");
-                continue;
-            }
-
-            var source = mode == InstallMode.Offline
-                ? Path.Combine(_bundleRoot, "payloads", asset.FileName)
-                : await EnsureOnlinePayloadAsync(asset, progress, completedBytes, totalBytes, timer, cancellationToken);
-            if (mode == InstallMode.Offline)
-                await VerifyFileAsync(source, asset, cancellationToken);
-
-            progress.Report(new InstallProgress("Installing", asset.Id, completedBytes, totalBytes, Percent(completedBytes, totalBytes), Remaining(completedBytes, totalBytes, timer.Elapsed)));
-            var installed = await InstallPayloadAsync(asset, source, progress, completedBytes, totalBytes, timer, cancellationToken);
-            state.Assets[asset.Id] = installed;
-            await SaveStateAsync(state, cancellationToken);
-            completedBytes += asset.SizeBytes;
+            this.catalog = catalog; this.options = options; this.progress = progress; this.token = token;
+            ledger = Preflight.LocalData("Nirmal", "bootstrap-state.json");
+            cache = Path.Combine(Preflight.Staging(options), "payloads");
         }
 
-        EnableEmbeddedSitePackages();
-        progress.Report(new InstallProgress("Complete", "", totalBytes, totalBytes, 100, TimeSpan.Zero));
-    }
-
-    private InstallMode ResolveMode(InstallMode mode)
-    {
-        if (mode != InstallMode.Auto)
-            return mode;
-        if (File.Exists(_statePath))
-            return InstallMode.Patch;
-        return HasOfflinePayloads(_bundleRoot) ? InstallMode.Offline : InstallMode.Online;
-    }
-
-    private async Task<string> EnsureOnlinePayloadAsync(
-        AssetDefinition asset,
-        IProgress<InstallProgress> progress,
-        long completedBefore,
-        long total,
-        Stopwatch timer,
-        CancellationToken cancellationToken)
-    {
-        var assetCache = Path.Combine(_dataRoot, "downloads", asset.Sha256.ToLowerInvariant());
-        Directory.CreateDirectory(assetCache);
-        var finalPath = Path.Combine(assetCache, asset.FileName);
-        if (await IsFilePinnedAsync(finalPath, asset, cancellationToken))
-            return finalPath;
-
-        var partialPath = finalPath + ".part";
-        for (var attempt = 0; attempt < 2; attempt++)
+        internal static bool Offline(InstallOptions options)
         {
-            long offset = File.Exists(partialPath) ? new FileInfo(partialPath).Length : 0;
-            if (offset > asset.SizeBytes)
+            return options.Mode == InstallMode.Offline ||
+                (options.Mode == InstallMode.Auto && !options.Maintenance && Directory.Exists(Path.Combine(options.BundleRoot, "payloads")) &&
+                 File.Exists(Path.Combine(options.BundleRoot, "runtime-assets.json")) &&
+                 File.Exists(Path.Combine(options.BundleRoot, "model-assets.json")));
+        }
+
+        internal async Task Run()
+        {
+            var plan = catalog.Select(options.ModelKeys);
+            Catalog.RequireConsent(options, plan);
+            total = plan.Sum(a => a.Bytes);
+            Send(1, "Preparing Nirmal Studio");
+            if (File.Exists(ledger))
             {
-                File.Delete(partialPath);
-                offset = 0;
+                try { state = Json.Read<BootstrapState>(File.ReadAllText(ledger)); }
+                catch (System.Runtime.Serialization.SerializationException) { Send(1, "Warning: rebuilding unreadable setup state"); }
+                if (state == null || state.Assets == null) state = new BootstrapState();
+            }
+            if (!String.IsNullOrEmpty(options.AdoptDir)) Send(1, "Checking existing model files");
+            var local = LocalWeights.Scan(options.AdoptDir, plan, token);
+            foreach (var pair in local.ByHash) { sources.Add(pair.Key, pair.Value); localPins.Add(pair.Key); }
+            var imports = local.Imports.ToArray();
+            total += imports.Sum(a => a.Bytes);
+            options.Control.Wait(0, token);
+            if (!options.Maintenance) await InstallShell();
+            if (!File.Exists(Path.Combine(options.AppDir, "nirmal-studio.exe"))) throw new IOException("Missing Nirmal Studio app shell.");
+            Files.CheckPath(cache);
+            Directory.CreateDirectory(cache);
+            using (var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }))
+            {
+                foreach (var asset in plan.Concat(imports))
+                {
+                    options.Control.Wait(0, token);
+                    stage = asset.Model == null ? "engine" : "models";
+                    await InstallOne(http, asset);
+                }
             }
 
-            using var request = new HttpRequestMessage(HttpMethod.Get, asset.Url);
-            if (offset > 0)
-                request.Headers.Range = new RangeHeaderValue(offset, null);
-            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable && attempt == 0)
+            options.Control.Wait(0, token);
+            stage = "verify";
+            Send(94, "Verifying SHA-256 model pins");
+            options.Report.Models = plan.Concat(imports).Where(a => a.Model != null)
+                .All(a => Files.Pinned(a.Destination(options), a, token));
+            if (!options.Report.Models) throw new InvalidDataException("Installed models failed SHA-256 verification.");
+            var whisper = plan.FirstOrDefault(a => a.Model == "faster-whisper-small");
+            if (whisper != null) Files.Text(Path.Combine(Path.GetDirectoryName(whisper.Destination(options)), "nirmal-revision.txt"), whisper.Version);
+            await options.Report.Verify(options, line => Send(96, line), token);
+            options.Control.Wait(0, token);
+            stage = "finish";
+            Send(99, "Saving installation preferences");
+            options.Report.ConnectStudio(options, line => Send(99, line));
+            Files.Text(Preflight.LocalData("Nirmal", "models.path"), options.ModelsDir + Environment.NewLine);
+            Files.Text(Preflight.LocalData("Nirmal", "initial-model-picks.txt"), String.Join(Environment.NewLine, options.ModelKeys));
+            if (options.KeepCache)
             {
-                File.Delete(partialPath);
-                continue;
+                SaveBundle(Preflight.Staging(options), plan, token);
+                Send(99, "Verified portable bundle in " + Preflight.Staging(options));
             }
-            response.EnsureSuccessStatusCode();
-
-            var append = offset > 0 && response.StatusCode == HttpStatusCode.PartialContent;
-            if (!append)
-                offset = 0;
-            await using var output = new FileStream(partialPath, append ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
-            var buffer = new byte[1024 * 1024];
-            var bytesForAsset = offset;
-            while (true)
-            {
-                var read = await input.ReadAsync(buffer, cancellationToken);
-                if (read == 0)
-                    break;
-                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                bytesForAsset += read;
-                var current = completedBefore + bytesForAsset;
-                progress.Report(new InstallProgress("Downloading", asset.Id, current, total, Percent(current, total), Remaining(current, total, timer.Elapsed)));
-            }
-            await output.FlushAsync(cancellationToken);
-            break;
+            else foreach (string downloaded in temporary) File.Delete(downloaded);
+            options.Report.Bytes = total;
+            Send(100, "Installed Nirmal Studio");
         }
 
-        if (!await IsFilePinnedAsync(partialPath, asset, cancellationToken))
-            throw new InvalidDataException($"Downloaded payload failed size or SHA-256 verification: {asset.Id}");
-        File.Move(partialPath, finalPath, true);
-        return finalPath;
-    }
-
-    private async Task<bool> IsReusableAsync(AssetDefinition asset, BootstrapState state, CancellationToken cancellationToken)
-    {
-        if (state.Assets.TryGetValue(asset.Id, out var saved) && saved.Sha256.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
+        async Task InstallShell()
         {
-            foreach (var file in saved.Files)
+            using (var input = Program.Payload())
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!File.Exists(file.Path) || !string.Equals(await HashFileAsync(file.Path, cancellationToken), file.Sha256, StringComparison.OrdinalIgnoreCase))
-                    return false;
-            }
-            if (saved.Files.Length > 0)
-                return true;
-        }
-
-        if (asset.ArchiveFormat == "file")
-        {
-            var target = ResolveTarget(asset);
-            if (File.Exists(target) && await IsFilePinnedAsync(target, asset, cancellationToken))
-            {
-                state.Assets[asset.Id] = new InstalledAsset(asset.Id, asset.Sha256, [new InstalledFile(target, asset.Sha256.ToLowerInvariant())]);
-                await SaveStateAsync(state, cancellationToken);
-                return true;
+                if (input == null || input.Length < 1024) throw new IOException("Preview build. Build with Inno Setup for a real installation.");
+                string file = Path.Combine(Preflight.Staging(options), "Nirmal-" + Guid.NewGuid().ToString("N") + ".exe");
+                try
+                {
+                    using (var output = new FileStream(file, FileMode.CreateNew, FileAccess.Write))
+                        await input.CopyToAsync(output, 131072, token);
+                    var result = await ProcessRunner.RunAsync(file, new[] { "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                        "/BOOTSTRAP=1", "/MODELDIR=" + options.ModelsDir, "/DIR=" + options.AppDir,
+                        options.DesktopShortcut ? "/TASKS=desktopicon" : "/TASKS=" }, Path.GetDirectoryName(file), null, null, null, token);
+                    if (result.ExitCode != 0) throw new IOException("App installation failed (Inno exit " + result.ExitCode + ").");
+                }
+                finally { if (File.Exists(file)) File.Delete(file); }
             }
         }
-        return false;
-    }
 
-    private async Task<InstalledAsset> InstallPayloadAsync(
-        AssetDefinition asset,
-        string payloadPath,
-        IProgress<InstallProgress> progress,
-        long completedBefore,
-        long total,
-        Stopwatch timer,
-        CancellationToken cancellationToken)
-    {
-        var target = ResolveTarget(asset);
-        if (asset.ArchiveFormat == "file")
+        async Task InstallOne(HttpClient client, Asset a)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            var temporary = target + ".installing";
-            await using (var input = File.OpenRead(payloadPath))
-            await using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
-                await input.CopyToAsync(output, cancellationToken);
-            File.Move(temporary, target, true);
-            var digest = await HashFileAsync(target, cancellationToken);
-            progress.Report(new InstallProgress("Verifying installed file", asset.Id, completedBefore + asset.SizeBytes, total, Percent(completedBefore + asset.SizeBytes, total), Remaining(completedBefore + asset.SizeBytes, total, timer.Elapsed)));
-            if (!digest.Equals(asset.Sha256, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"Installed file failed SHA-256 verification: {asset.Id}");
-            return new InstalledAsset(asset.Id, asset.Sha256.ToLowerInvariant(), [new InstalledFile(target, digest)]);
+            var row = a.Row();
+            string dest = a.Destination(options);
+            string saved = Path.Combine(cache, a.FileName);
+            bool reuse = options.Mode == InstallMode.Patch || options.Mode == InstallMode.Auto;
+            Files.CheckPath(dest);
+            Files.CheckPath(saved);
+            bool installed = a.Model != null ? Files.Pinned(dest, a, token) : reuse && Reusable(a, dest, state, token);
+            bool adopted = installed || (a.Model != null && localPins.Contains(a.Sha256));
+            bool skipped = installed;
+            if (!installed || options.KeepCache)
+            {
+                string source;
+                if (installed && a.Model != null) source = dest;
+                else if (sources.TryGetValue(a.Sha256, out source)) skipped = true;
+                else if (Files.Pinned(saved, a, token)) { source = saved; skipped = true; }
+                else
+                {
+                    string bundle = Path.Combine(options.BundleRoot, "payloads", a.FileName);
+                    string included = Path.Combine(options.AppDir, "payloads", a.FileName);
+                    string old = Preflight.LocalData("Nirmal", "downloads", a.Sha256, a.FileName);
+                    source = new[] { bundle, included, old }.FirstOrDefault(p => Files.Pinned(p, a, token));
+                    if (source == null)
+                    {
+                        if (Offline(options)) throw new InvalidDataException("Missing or unverified offline payload: " + a.FileName);
+                        if (File.Exists(saved)) throw new InvalidDataException("Move the mismatched cache file before retrying: " + saved);
+                        row.State = ItemState.Downloading;
+                        Send(Percent(0), "Downloading " + a.FileName, row);
+                        await Transfer.Fetch(client, a, saved, options, (bytes, speed) => {
+                            row.ReceivedBytes = bytes;
+                            row.BytesPerSecond = speed;
+                            Send(Percent(bytes), "Downloading " + a.FileName, row, false);
+                        }, token);
+                        temporary.Add(saved);
+                        source = saved;
+                    }
+                    else skipped = true;
+                }
+                row.State = ItemState.Verifying; row.BytesPerSecond = 0;
+                Send(Percent(0), "Checking " + a.FileName, row);
+                if (options.KeepCache && source != saved && !a.Id.StartsWith("gpen-")) Files.Adopt(source, saved, a, token);
+                if (!installed)
+                {
+                    if (a.Model != null) Files.Adopt(source, dest, a, token);
+                    else
+                    {
+                        state.Assets[a.Id] = Extract(a, source, dest, token);
+                        Files.Text(ledger, Json.Write(state));
+                    }
+                }
+            }
+            if (a.Model != null)
+            {
+                sources[a.Sha256] = dest;
+                if (adopted && counted.Add(a.Sha256)) options.Report.Adopted++;
+            }
+            completed += a.Bytes;
+            row.State = skipped ? ItemState.Skipped : ItemState.Done;
+            row.ReceivedBytes = a.Bytes;
+            Send(Percent(0), "Verified " + a.FileName + (skipped ? " · Skipped (already here)" : ""), row);
         }
 
-        Directory.CreateDirectory(target);
-        var records = new List<InstalledFile>();
-        using var archive = ZipFile.OpenRead(payloadPath);
-        foreach (var entry in archive.Entries)
+        internal static bool Reusable(Asset asset, string root, BootstrapState state, CancellationToken token)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (string.IsNullOrEmpty(entry.Name))
-                continue;
-            if (((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
-                throw new InvalidDataException($"Archive contains a symbolic link: {entry.FullName}");
-            var relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
-            if (Path.IsPathRooted(relative) || relative.Split(Path.DirectorySeparatorChar).Any(part => part is ".." or "." or ""))
-                throw new InvalidDataException($"Archive contains an unsafe path: {entry.FullName}");
-            var destination = Path.GetFullPath(Path.Combine(target, relative));
-            var prefix = target.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            if (!destination.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"Archive entry escaped its target directory: {entry.FullName}");
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            var temporary = destination + ".installing";
-            await using (var input = entry.Open())
-            await using (var output = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
-                await input.CopyToAsync(output, cancellationToken);
-            File.Move(temporary, destination, true);
-            records.Add(new InstalledFile(destination, await HashFileAsync(destination, cancellationToken)));
-            var current = completedBefore + Math.Min(asset.SizeBytes, new FileInfo(payloadPath).Length);
-            progress.Report(new InstallProgress("Installing", asset.Id, current, total, Percent(current, total), Remaining(current, total, timer.Elapsed)));
+            InstalledAsset previous;
+            if (!state.Assets.TryGetValue(asset.Id, out previous) || previous == null || previous.Sha256 != asset.Sha256 ||
+                previous.Files == null || previous.Files.Length == 0) return false;
+            foreach (var file in previous.Files)
+            {
+                if (file == null || !File.Exists(file.Path) ||
+                    !Path.GetFullPath(file.Path).StartsWith(root.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) return false;
+                Files.CheckPath(file.Path);
+                if (Files.Digest(file.Path, token) != file.Sha256) return false;
+            }
+            return true;
         }
-        if (records.Count == 0)
-            throw new InvalidDataException($"Archive has no files: {asset.Id}");
-        return new InstalledAsset(asset.Id, asset.Sha256.ToLowerInvariant(), records.ToArray());
-    }
 
-    private string ResolveTarget(AssetDefinition asset)
-    {
-        var root = asset.Kind == "model" ? _dataRoot : _installRoot;
-        var relative = asset.TargetPath.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
-        var full = Path.GetFullPath(Path.Combine(root, relative));
-        var prefix = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException($"Asset target escapes its root: {asset.Id}");
-        if (asset.ArchiveFormat == "file")
-            return full;
-        return full;
-    }
-
-    private static async Task<bool> IsFilePinnedAsync(string path, AssetDefinition asset, CancellationToken cancellationToken)
-    {
-        if (!File.Exists(path))
-            return false;
-        var info = new FileInfo(path);
-        return info.Length == asset.SizeBytes && string.Equals(await HashFileAsync(path, cancellationToken), asset.Sha256, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static async Task VerifyFileAsync(string path, AssetDefinition asset, CancellationToken cancellationToken)
-    {
-        if (!await IsFilePinnedAsync(path, asset, cancellationToken))
-            throw new InvalidDataException($"Offline payload failed size or SHA-256 verification: {asset.Id}");
-    }
-
-    private async Task SaveStateAsync(BootstrapState state, CancellationToken cancellationToken)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(_statePath)!);
-        var temporary = _statePath + ".new";
-        await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(state, StateJson), cancellationToken);
-        File.Move(temporary, _statePath, true);
-    }
-
-    private BootstrapState ReadState()
-    {
-        try
+        internal static InstalledAsset Extract(Asset asset, string source, string dest, CancellationToken token)
         {
-            return File.Exists(_statePath)
-                ? JsonSerializer.Deserialize<BootstrapState>(File.ReadAllText(_statePath)) ?? new BootstrapState()
-                : new BootstrapState();
+            var files = new List<InstalledFile>();
+            using (var archive = ZipFile.OpenRead(source))
+            {
+                foreach (var entry in archive.Entries)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (entry.Name.Length == 0) continue;
+                    if (((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000) throw new InvalidDataException("Symlink in archive.");
+                    string path = PathPolicy.ResolveUnder(dest, entry.FullName);
+                    using (var input = entry.Open())
+                        Files.Atomic(path, output => input.CopyToAsync(output, 131072, token).GetAwaiter().GetResult(), null, token);
+                    if (asset.Id == "python312-runtime" && entry.Name == "python312._pth")
+                    {
+                        string config = File.ReadAllText(path).Replace("#import site", "import site");
+                        Files.Text(path, config.TrimEnd() + "\r\nLib\\site-packages\r\n..\\..\\nirmal-core-runtime\\nirmal-core\r\n");
+                    }
+                    files.Add(new InstalledFile { Path = path, Sha256 = Files.Digest(path, token) });
+                }
+            }
+            if (files.Count == 0) throw new InvalidDataException("Empty archive: " + asset.Id);
+            return new InstalledAsset { Id = asset.Id, Sha256 = asset.Sha256, Files = files.ToArray() };
         }
-        catch (JsonException)
+
+        internal static void SaveBundle(string root, Asset[] plan, CancellationToken token)
         {
-            return new BootstrapState();
+            string payloads = Path.Combine(root, "payloads");
+            var filenames = new HashSet<string>(plan.Select(a => a.FileName), StringComparer.OrdinalIgnoreCase);
+            if (Directory.EnumerateFiles(payloads).Any(file => !filenames.Contains(Path.GetFileName(file))))
+                throw new IOException("The selected cache contains another pack. Choose a different download cache.");
+            var sums = new List<string>();
+            foreach (string kind in new[] { "runtime", "model" })
+            {
+                string file = kind + "-assets.json";
+                var manifest = AssetManifest.Parse(Program.ReadEmbeddedText(file), kind);
+                manifest.Assets = plan.Where(a => a.Kind == kind).ToArray();
+                string path = Path.Combine(root, file);
+                Files.Text(path, Json.Write(manifest));
+                sums.Add(Files.Digest(path, token) + "  " + file);
+            }
+            sums.AddRange(plan.Select(a => a.Sha256 + "  payloads/" + a.FileName));
+            Files.Text(Path.Combine(root, "SHA256SUMS"), String.Join("\n", sums.OrderBy(line => line.Substring(66), StringComparer.InvariantCulture)) + "\n");
+        }
+
+        int Percent(long current) { return 3 + (int)((completed + current) * 90 / total); }
+
+        void Send(int percent, string text, ItemProgress row = null, bool log = true)
+        {
+            long done = completed + (row != null && row.State == ItemState.Downloading ? row.ReceivedBytes : 0);
+            double speed = row == null ? 0 : row.BytesPerSecond;
+            progress.Report(new SetupStatus { Percent = percent, Message = text, StageId = stage,
+                Item = row == null ? null : row.Snapshot(), BytesPerSecond = speed, DownloadedBytes = done, DownloadTotalBytes = total,
+                EtaSeconds = speed > 0 ? (long)((total - done) / speed) : -1, LogLine = log ? text : null });
         }
     }
-
-    private void EnableEmbeddedSitePackages()
-    {
-        var pth = Path.Combine(_installRoot, "runtime", "python312", "python312._pth");
-        if (!File.Exists(pth))
-            return;
-        var lines = File.ReadAllLines(pth).ToList();
-        if (!lines.Any(line => line.Trim().Equals("Lib\\site-packages", StringComparison.OrdinalIgnoreCase)))
-            lines.Add("Lib\\site-packages");
-        for (var index = 0; index < lines.Count; index++)
-            if (lines[index].TrimStart().Equals("#import site", StringComparison.OrdinalIgnoreCase))
-                lines[index] = "import site";
-        File.WriteAllLines(pth, lines);
-    }
-
-    private static async Task<string> HashFileAsync(string path, CancellationToken cancellationToken)
-    {
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        var digest = await SHA256.HashDataAsync(stream, cancellationToken);
-        return Convert.ToHexString(digest).ToLowerInvariant();
-    }
-
-    private static double Percent(long done, long total) => total <= 0 ? 0 : Math.Clamp(done * 100d / total, 0, 100);
-
-    private static TimeSpan? Remaining(long done, long total, TimeSpan elapsed)
-    {
-        if (done <= 0 || total <= done || elapsed <= TimeSpan.Zero)
-            return null;
-        var bytesPerSecond = done / elapsed.TotalSeconds;
-        return bytesPerSecond <= 0 ? null : TimeSpan.FromSeconds((total - done) / bytesPerSecond);
-    }
-
-    private sealed class BootstrapState
-    {
-        public int SchemaVersion { get; set; } = 1;
-        public Dictionary<string, InstalledAsset> Assets { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-    }
-
-    private sealed record InstalledAsset(string Id, string Sha256, InstalledFile[] Files);
-    private sealed record InstalledFile(string Path, string Sha256);
 }
