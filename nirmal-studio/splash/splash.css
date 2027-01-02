@@ -28,7 +28,7 @@
   --op-border-strong: rgba(148, 163, 184, 0.32);
   --op-ink: #f1f4f9;
   --op-ink-muted: #9aa6b8;
-  --op-ink-faint: #6b7688;
+  --op-ink-faint: #7d8899;
 
   /* Mirrors tokens.css: demosaic / deblur / upscale / convert_subtitles accents (scene/themes.ts) */
   --op-spectral-cyan: #22d3ee;

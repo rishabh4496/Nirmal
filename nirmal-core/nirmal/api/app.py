@@ -2262,7 +2262,11 @@ def create_app(
 
     @app.get("/api/v1/jobs/{job_id}/spans")
     async def get_spans(job_id: str) -> Any:
-        return _pydantic_dump(await asyncio.to_thread(store.get_spans, job_id))
+        try:
+            return _pydantic_dump(await asyncio.to_thread(store.get_spans, job_id))
+        except NotFoundError:
+            await asyncio.to_thread(store.get_v2_job, job_id)
+            return {"job_id": job_id, "revision": 0, "spans": []}
 
     @app.patch("/api/v1/jobs/{job_id}/spans/{span_id}")
     async def patch_span(job_id: str, span_id: str, body: SpanPatch = _V1_SPAN_PATCH_BODY) -> Any:

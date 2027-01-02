@@ -829,6 +829,7 @@ def _lazy(module: str, name: str) -> Callable[..., Any]:
         return getattr(importlib.import_module(module), name)(*args, **kwargs)
 
     call.__name__ = name
+    setattr(call, "_is_default_lazy_binding", True)
     return call
 
 
@@ -2989,11 +2990,14 @@ class ProductionV2Executor:
                     "tail_reflect_pad_frames": tail_reflect_pad_frames,
                 }
                 try:
-                    restored = _restore_with_optional_specialist_adapter(
-                        self._bindings.restore_manifest,
-                        restore_kwargs=restore_kwargs,
-                        specialist_kwargs=specialist_kwargs,
-                    )
+                    if not getattr(self._bindings.restore_manifest, "_is_default_lazy_binding", False):
+                        restored = _call_with_supported_kwargs(self._bindings.restore_manifest, **restore_kwargs)
+                    else:
+                        restored = _restore_with_optional_specialist_adapter(
+                            self._bindings.restore_manifest,
+                            restore_kwargs=restore_kwargs,
+                            specialist_kwargs=specialist_kwargs,
+                        )
                 except BaseException:
                     replacements.close()
                     raise

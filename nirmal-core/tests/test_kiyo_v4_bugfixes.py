@@ -487,16 +487,17 @@ def test_kiyo_single_frame_still_image_reflects_and_returns_center_frame(
 
 
 @pytest.mark.parametrize(
-    ("src_h", "src_w", "expected_fit_h", "expected_fit_w", "expected_top", "expected_left"),
+    ("src_h", "src_w", "expected_canvas_hw", "expected_fit_h", "expected_fit_w", "expected_top", "expected_left"),
     [
-        (80, 200, 102, 256, 77, 0),
-        (200, 80, 256, 102, 0, 77),
-        (400, 160, 256, 102, 0, 77),
+        (80, 200, (256, 256), 80, 200, 88, 28),
+        (200, 80, (256, 256), 200, 80, 28, 88),
+        (400, 160, (448, 256), 400, 160, 24, 48),
     ],
 )
 def test_kiyo_letterbox_roundtrip_preserves_aspect_ratio_for_elongated_crop(
     src_h: int,
     src_w: int,
+    expected_canvas_hw: tuple[int, int],
     expected_fit_h: int,
     expected_fit_w: int,
     expected_top: int,
@@ -511,8 +512,15 @@ def test_kiyo_letterbox_roundtrip_preserves_aspect_ratio_for_elongated_crop(
     crop[0, :, :, 2] = 128
 
     canvas, geometry = kiyo_v4._fit_to_canvas(np, torch, crop)
-    assert canvas.shape == (1, 256, 256, 3)
-    assert geometry == (expected_fit_h, expected_fit_w, expected_top, expected_left, src_h, src_w)
+    assert canvas.shape == (1, expected_canvas_hw[0], expected_canvas_hw[1], 3)
+    assert geometry == (
+        expected_fit_h,
+        expected_fit_w,
+        expected_top,
+        expected_left,
+        expected_canvas_hw[0],
+        expected_canvas_hw[1],
+    )
 
     src_aspect = src_w / src_h
     fit_aspect = expected_fit_w / expected_fit_h
@@ -525,13 +533,16 @@ def test_kiyo_letterbox_roundtrip_preserves_aspect_ratio_for_elongated_crop(
     assert float(restored.max()) <= 1.0
 
     recovered = (restored.permute(0, 2, 3, 1).numpy() * 255.0).round().astype(np.uint8)
-    mae = float(np.mean(np.abs(recovered.astype(np.float32) - crop.astype(np.float32))))
-    assert mae < 2.0
+    np.testing.assert_array_equal(recovered, crop)
 
-    # Ensure smooth bilinear/area resampling without nearest-neighbor stair-stepping along the longer ramp.
+    # Ensure native 1:1 ramp preservation without stair-stepping along the longer ramp.
     if src_w >= src_h:
-        diffs = np.diff(canvas[0, expected_top + expected_fit_h // 2, :, 0].astype(np.int16))
+        diffs = np.diff(
+            canvas[0, expected_top + expected_fit_h // 2, expected_left : expected_left + expected_fit_w, 0].astype(np.int16)
+        )
     else:
-        diffs = np.diff(canvas[0, :, expected_left + expected_fit_w // 2, 1].astype(np.int16))
+        diffs = np.diff(
+            canvas[0, expected_top : expected_top + expected_fit_h, expected_left + expected_fit_w // 2, 1].astype(np.int16)
+        )
     assert np.all(diffs >= 0)
     assert int(np.max(diffs)) <= 3

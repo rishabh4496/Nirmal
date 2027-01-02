@@ -337,6 +337,7 @@ def test_stage3_retry_escalates_strength_rescue_mode_and_reports_uncalibrated(mo
                 "rescue_mode": "direct_diffusion",
                 "ltx_strength": 1.05,
                 "tail_reflect_pad_frames": 8,
+                "strict_auto_revert": True,
                 "verification": {"max_retries": 1},
             },
         },

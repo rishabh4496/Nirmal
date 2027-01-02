@@ -106,8 +106,8 @@ def test_preview_scale_factor_two_uses_lanczos_from_source_preview(
     source = np.arange(300 * 150 * 3, dtype=np.uint8).reshape(150, 300, 3)
     monkeypatch.setattr(preview, "_decode_by_index", lambda *_: (object(), [object()] * 3, 0, 0.0))
     monkeypatch.setattr(preview, "_rgb_array", lambda *_: source.copy())
-    monkeypatch.setattr(preview, "_upscale", lambda pixels, *_: np.repeat(np.repeat(pixels, 4, axis=0), 4, axis=1))
-    monkeypatch.setattr(preview, "_selected_upscale_model", lambda _: "fixture-upscaler")
+    monkeypatch.setattr(preview, "_upscale", lambda pixels, *_, **_kw: np.repeat(np.repeat(pixels, 4, axis=0), 4, axis=1))
+    monkeypatch.setattr(preview, "_selected_upscale_model", lambda *_: "fixture-upscaler")
     monkeypatch.setattr(preview, "_require_av", lambda: av)
 
     body = preview._FrameBody(

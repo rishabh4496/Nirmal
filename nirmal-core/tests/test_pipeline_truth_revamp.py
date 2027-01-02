@@ -94,12 +94,13 @@ def test_verified_assembly_strict_mode_rejects_quality_failure() -> None:
 def test_kiyo_canvas_padding_keeps_native_rgb_pixels_without_resampling() -> None:
     source = np.arange(1 * 259 * 319 * 3, dtype=np.uint8).reshape(1, 259, 319, 3)
 
-    canvas, (fit_h, fit_w, top, left, source_h, source_w) = _fit_to_canvas(np, None, source)
+    canvas, (fit_h, fit_w, top, left, canvas_h, canvas_w) = _fit_to_canvas(np, None, source)
 
-    assert canvas.shape == (1, 260, 320, 3)
-    assert (fit_h, fit_w) == (source_h, source_w) == (259, 319)
+    assert canvas.shape == (1, 320, 320, 3)
+    assert (fit_h, fit_w) == (259, 319)
+    assert (canvas_h, canvas_w) == (320, 320)
     np.testing.assert_array_equal(
-        canvas[:, top : top + source_h, left : left + source_w], source
+        canvas[:, top : top + fit_h, left : left + fit_w], source
     )
 
 
@@ -200,7 +201,7 @@ def test_rgb_float_normalization_and_residual_clamp() -> None:
     face._backend = "codeformer"
     face._descriptor = object()
     face._model_kwargs = {}
-    face.config = SimpleNamespace(device="cpu", use_fp16=False)
+    face.config = SimpleNamespace(device="cpu", use_fp16=False, fidelity_weight=0.7)
     face_input = torch.zeros((1, 3, 512, 512), dtype=torch.float32)
     face_input[:, 0] = 255.0
     face_out = face._run_model_batch(face_input)
