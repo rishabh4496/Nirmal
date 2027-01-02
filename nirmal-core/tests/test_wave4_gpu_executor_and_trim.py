@@ -202,7 +202,7 @@ def test_executor_switches_to_bounded_streaming_on_bad_hint_or_byte_cap(
     monkeypatch.setattr(v2_executor, "_open_v2_video_container", lambda *_args, **_kwargs: FakeContainer())
 
     class FakeOrchestrator:
-        def __init__(self, *, config, face_identity_refiner) -> None:
+        def __init__(self, *, config, face_identity_refiner, local_runtime=None) -> None:
             assert config.gpu_memory_cap_percent == 60
             assert face_identity_refiner is None
 

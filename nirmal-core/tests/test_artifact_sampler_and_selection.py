@@ -503,8 +503,9 @@ def test_executor_filters_unselected_spans_and_disables_unselected_blur_backend(
     from nirmal.restore import multi_specialist
 
     class FakeOrchestrator:
-        def __init__(self, *, config, face_identity_refiner):
+        def __init__(self, *, config, face_identity_refiner, local_runtime=None):
             captured["config"] = config
+            captured["local_runtime"] = local_runtime
 
         def restore_frames_to_sink(self, frames, regions, sink, *, cancel_check=None):
             captured["regions"] = regions

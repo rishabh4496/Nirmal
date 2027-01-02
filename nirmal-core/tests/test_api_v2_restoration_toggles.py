@@ -364,6 +364,8 @@ def test_identity_license_error_is_found_after_another_validation_error(tmp_path
 def test_executor_maps_restoration_toggles_to_optional_specialist_kwargs() -> None:
     map_options = getattr(executor_module, "_restoration_execution_kwargs", None)
     assert callable(map_options), "executor must map v2 restoration toggles for specialist adapters"
+    weights_root = Path("C:\\models\\restoration")
+    local_runtime = object()
     options = map_options(
         {
             "restore_general_enabled": False,
@@ -374,6 +376,9 @@ def test_executor_maps_restoration_toggles_to_optional_specialist_kwargs() -> No
             "reference_face_path": "C:\\private\\reference.png",
         },
         "cinema",
+        model_id="kiyo-ltx-v1.2",
+        weights_root=weights_root,
+        local_runtime=local_runtime,
     )
 
     assert options == {
@@ -385,6 +390,9 @@ def test_executor_maps_restoration_toggles_to_optional_specialist_kwargs() -> No
         "allow_non_commercial_identity_models": True,
         "reference_face_path": "C:\\private\\reference.png",
         "performance_mode": "cinema",
+        "body_mosaic_model": "kiyo-ltx-v1.2",
+        "weights_root": weights_root,
+        "local_runtime": local_runtime,
     }
 
 
@@ -464,8 +472,9 @@ def test_turbo_mosaic_only_default_path_uses_specialist_adapter(
     observed: dict[str, object] = {}
 
     class SpecialistFixture:
-        def __init__(self, config, **_kwargs) -> None:
+        def __init__(self, config, local_runtime=None, **_kwargs) -> None:
             observed["performance_mode"] = config.performance_mode
+            observed["local_runtime"] = local_runtime
             observed["face_backend"] = config.face_backend
             observed["restore_general_enabled"] = config.restore_general_enabled
             observed["ltx_strength"] = config.ltx_strength
@@ -564,7 +573,14 @@ def test_turbo_executor_skips_ltx_license_and_legacy_worker_gates() -> None:
     assert executor_module._requires_ltx_license_acceptance("kiyo-ltx-v1.2", "balanced") is True
     assert executor_module._requires_ltx_license_acceptance("kiyo-ltx-v1.2", "turbo_trt") is False
     assert executor_module._restoration_status_model_id("kiyo-ltx-v1.2", "turbo_trt") == "kiyo-v4"
+    assert executor_module._restoration_status_model_id("kiyo-ltx-v1.2", "balanced") == "kiyo-ltx-v1.2"
     assert executor_module._restoration_status_model_id("kiyo-ltx-v1.2", "cinema") == "kiyo-ltx-v1.2"
+    assert (
+        executor_module._restoration_status_model_id(
+            "kiyo-ltx-v1.2", "turbo_trt", adapter_selected=True
+        )
+        == "kiyo-ltx-v1.2"
+    )
 
     executor = object.__new__(executor_module.ProductionV2Executor)
 

@@ -302,6 +302,85 @@ def inspect_rfdetr_artifact(
     )
 
 
+class _WorkerRfdetrRunner:
+    """Keep one verified LTX worker alive for the complete scanner run."""
+
+    backend = "rfdetr_worker"
+
+    def __init__(self, client: Any) -> None:
+        self._session = client.persistent_session()
+        try:
+            self._daemon = self._session.__enter__()
+        except BaseException:
+            self._session = None
+            raise
+
+    def detect(self, frame_rgb: Any, *, threshold: float = 0.35) -> list[dict[str, Any]]:
+        detections = self._daemon.detect_mosaic(frame_rgb, threshold=threshold)
+        output: list[dict[str, Any]] = []
+        for item in detections:
+            if not isinstance(item, Mapping):
+                raise DetectorGateError("RF-DETR worker returned an invalid detection entry")
+            box = item.get("box")
+            score = item.get("score")
+            if (
+                not isinstance(box, (list, tuple))
+                or len(box) != 4
+                or any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in box)
+                or isinstance(score, bool)
+                or not isinstance(score, (int, float))
+                or not math.isfinite(float(score))
+                or not 0.0 <= float(score) <= 1.0
+            ):
+                raise DetectorGateError("RF-DETR worker returned an invalid detection box or score")
+            output.append({"class_name": "mosaic", "score": float(score), "box": tuple(float(v) for v in box)})
+        return output
+
+    def close(self) -> None:
+        session, self._session = self._session, None
+        if session is not None:
+            session.__exit__(None, None, None)
+
+
+def _load_worker_rfdetr_runner(
+    local_runtime: Any,
+    *,
+    weights_root: str | Path,
+    device: str,
+) -> _WorkerRfdetrRunner | None:
+    """Build the persistent local worker only when its interpreter is verified."""
+
+    ltx_python = getattr(local_runtime, "ltx_python", None)
+    ltx_client = getattr(local_runtime, "ltx_client", None)
+    if not callable(ltx_python):
+        return None
+    try:
+        python_executable = ltx_python()
+    except Exception:
+        return None
+    if not python_executable:
+        return None
+    try:
+        if callable(ltx_client):
+            client = ltx_client(weights_root, str(python_executable))
+        else:
+            from nirmal.engines.ltx_worker import LtxWorkerClient, LtxWorkerConfig
+
+            client = LtxWorkerClient(
+                LtxWorkerConfig(
+                    enabled=True,
+                    python_executable=python_executable,
+                    weights_root=weights_root,
+                    device=device,
+                )
+            )
+        return _WorkerRfdetrRunner(client)
+    except Exception as exc:
+        raise DetectorGateError(
+            f"verified RF-DETR worker backend could not be constructed ({type(exc).__name__})"
+        ) from exc
+
+
 class RfdetrDetector:
     """RF-DETR inference backed by the verified fine-tuned Kukkiri detector weights.
 
@@ -351,6 +430,7 @@ class RfdetrDetector:
         temp_dir: str | Path | None = None,
         class_to_kind: Mapping[str, SpanKind] | None = None,
         detector_id: str = "rfdetr-seg-medium",
+        local_runtime: Any = None,
     ) -> "RfdetrDetector":
         artifact = inspect_rfdetr_artifact(weights_root, detector_id=detector_id)
         try:
@@ -364,7 +444,21 @@ class RfdetrDetector:
             from safetensors.torch import load_file
             from rfdetr import RFDETRSegMedium
         except ImportError as exc:
-            raise DetectorGateError(f"RF-DETR runtime dependency is unavailable ({type(exc).__name__})") from exc
+            worker_model = _load_worker_rfdetr_runner(
+                local_runtime,
+                weights_root=weights_root,
+                device=device,
+            )
+            if worker_model is not None:
+                try:
+                    return cls(artifact, worker_model, class_to_kind=class_to_kind, detector_id=detector_id)
+                except BaseException:
+                    worker_model.close()
+                    raise
+            raise DetectorGateError(
+                f"RF-DETR runtime dependency is unavailable ({type(exc).__name__}); "
+                "no verified local worker backend is available"
+            ) from exc
         if device.startswith("cuda") and not torch.cuda.is_available():
             raise DetectorGateError("CUDA is unavailable for the requested RF-DETR device")
 
@@ -399,6 +493,11 @@ class RfdetrDetector:
             raise DetectorGateError("loaded RF-DETR class names differ from the verified detector metadata")
         return cls(artifact, model, class_to_kind=class_to_kind, detector_id=detector_id)
 
+    def close(self) -> None:
+        close = getattr(self._model, "close", None)
+        if callable(close):
+            close()
+
     def predict_raw(self, frame_index: int, image_rgb, *, threshold: float = 0.35) -> tuple[RawPrediction, ...]:
         if frame_index < 0 or not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
             raise ValueError("frame_index and threshold are invalid")
@@ -411,6 +510,25 @@ class RfdetrDetector:
                     Box(*(float(value) for value in item["box"])),
                 )
                 for item in self._model.detect(frame_rgb, threshold=threshold)
+            )
+        if isinstance(self._model, _WorkerRfdetrRunner):
+            worker_frame = image_rgb
+            if getattr(getattr(image_rgb, "device", None), "type", None) == "cuda":
+                import torch
+
+                if image_rgb.dtype != torch.uint8 or image_rgb.ndim != 3 or image_rgb.shape[-1] != 3:
+                    raise DetectorGateError("RF-DETR worker requires a CUDA HWC uint8 RGB frame")
+                worker_frame = image_rgb.detach().to(device="cpu", non_blocking=False).contiguous().numpy()
+            elif callable(getattr(image_rgb, "detach", None)):
+                worker_frame = image_rgb.detach().to(device="cpu").contiguous().numpy()
+            return tuple(
+                RawPrediction(
+                    frame_index,
+                    str(item["class_name"]),
+                    float(item["score"]),
+                    Box(*(float(value) for value in item["box"])),
+                )
+                for item in self._model.detect(worker_frame, threshold=threshold)
             )
         if getattr(getattr(image_rgb, "device", None), "type", None) == "cuda":
             import torch

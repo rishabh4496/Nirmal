@@ -342,6 +342,7 @@ class StageMetrics:
     fps: float
     peak_vram_bytes: int | None
     frames_processed: int
+    vram_cap_exceeded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,6 +376,10 @@ class MultiSpecialistReport:
     @property
     def stage_peak_vram_bytes(self) -> Mapping[str, int | None]:
         return {stage.name: stage.peak_vram_bytes for stage in self.stages}
+
+    @property
+    def stage_vram_cap_exceeded(self) -> Mapping[str, bool]:
+        return {stage.name: stage.vram_cap_exceeded for stage in self.stages}
 
 
 class RestorationCancelledError(RuntimeError):
@@ -1718,10 +1723,40 @@ class MultiSpecialistOrchestrator:
 
     def _stage_metrics(self, name: str, elapsed: float, frames: int) -> StageMetrics:
         vram: int | None = None
+        vram_cap_exceeded = False
         try:
             torch = importlib.import_module("torch")
-            if torch.cuda.is_available():
-                vram = int(torch.cuda.max_memory_reserved(self.config.device))
+            device = torch.device(self.config.device)
+            if device.type == "cuda" and torch.cuda.is_available():
+                vram = int(torch.cuda.max_memory_reserved(device))
+                total_vram = int(torch.cuda.get_device_properties(device).total_memory)
+                cap_percent = self.config.gpu_memory_cap_percent
+                effective_cap_percent = cap_percent
+                cap_bytes = (
+                    int(total_vram * cap_percent / 100.0)
+                    if cap_percent is not None
+                    else None
+                )
+                if self.vram_tier == "TIER_6GB_RTX3060":
+                    from nirmal.scheduler.resources import LOW_VRAM_THRESHOLD_BYTES
+
+                    profile_percent = cap_percent if cap_percent is not None else 90
+                    effective_cap_percent = profile_percent
+                    profile_cap_bytes = int(LOW_VRAM_THRESHOLD_BYTES * profile_percent / 100.0)
+                    cap_bytes = min(cap_bytes, profile_cap_bytes) if cap_bytes is not None else profile_cap_bytes
+                if cap_bytes is not None and vram > cap_bytes:
+                    vram_cap_exceeded = True
+                    logger.warning(
+                        "GPU specialist stage exceeded its configured VRAM cap.",
+                        extra={
+                            "stage": name,
+                            "vram_cap_exceeded": True,
+                            "peak_vram_bytes": vram,
+                            "vram_cap_bytes": cap_bytes,
+                            "gpu_memory_cap_percent": effective_cap_percent,
+                            "vram_tier": self.vram_tier,
+                        },
+                    )
         except Exception:
             vram = None
         return StageMetrics(
@@ -1730,6 +1765,7 @@ class MultiSpecialistOrchestrator:
             fps=(float(frames) / elapsed) if elapsed > 0 and frames > 0 else 0.0,
             peak_vram_bytes=vram,
             frames_processed=frames,
+            vram_cap_exceeded=vram_cap_exceeded,
         )
 
 

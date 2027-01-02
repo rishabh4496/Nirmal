@@ -351,6 +351,7 @@ class _StreamTimeline:
     frame_pts: tuple[int, ...]
     audio_frames: tuple[tuple[int, int], ...]
     sample_rate: int | None
+    codec_name: str | None = None
 
 
 def _ffprobe_executable(ffprobe_path: str | None) -> str:
@@ -364,7 +365,7 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
     command = [
         _ffprobe_executable(ffprobe_path), "-v", "error", "-show_streams", "-show_packets", "-show_frames",
         "-show_entries",
-        "stream=index,codec_type,time_base,sample_rate:packet=stream_index,pts,dts,duration,data_hash:"
+        "stream=index,codec_type,codec_name,time_base,sample_rate:packet=stream_index,pts,dts,duration,data_hash:"
         "frame=stream_index,media_type,best_effort_timestamp,pts,pkt_pts,nb_samples",
         "-show_data_hash", "sha256",
         "-of", "json", str(Path(path).resolve(strict=True)),
@@ -394,7 +395,9 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
         except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
             raise ValueError("ffprobe returned invalid stream identity or time base") from exc
         streams[index] = {
-            "type": str(raw.get("codec_type", "unknown")), "time_base": time_base,
+            "type": str(raw.get("codec_type", "unknown")),
+            "codec_name": str(raw.get("codec_name", "")) or None,
+            "time_base": time_base,
             "sample_rate": int(raw["sample_rate"]) if raw.get("sample_rate") else None,
             "packets": [], "packet_hashes": [], "frames": [], "audio_frames": [],
         }
@@ -433,6 +436,7 @@ def _probe_stream_timelines(path: str | Path, *, ffprobe_path: str | None = None
         _StreamTimeline(
             index=index,
             codec_type=str(info["type"]),
+            codec_name=info["codec_name"],
             time_base=info["time_base"],
             packets=tuple(info["packets"]),
             packet_hashes=tuple(info["packet_hashes"]),
@@ -499,6 +503,8 @@ def verify_full_stream_output(
                 continue
             if codec_type == "subtitle" and original.packet_hashes != rendered.packet_hashes:
                 reasons.append(f"output_{codec_type}_{ordinal}_packet_payloads_differ_from_source")
+            decoded_audio_samples_match = False
+            audio_frame_timing_matches = False
             if codec_type == "audio":
                 if len(original.audio_frames) != len(rendered.audio_frames):
                     reasons.append(f"output_audio_{ordinal}_decoded_frame_count_differs_from_source")
@@ -518,15 +524,24 @@ def verify_full_stream_output(
                         reasons.append(f"output_audio_{ordinal}_decoded_samples_unavailable")
                     elif source_samples != output_samples:
                         reasons.append(f"output_audio_{ordinal}_decoded_samples_differ_from_source")
+                    else:
+                        decoded_audio_samples_match = True
+                    audio_frame_timing_matches = True
                     for frame_index, (source_frame, output_frame) in enumerate(zip(original.audio_frames, rendered.audio_frames)):
                         if source_frame[1] != output_frame[1]:
+                            audio_frame_timing_matches = False
                             reasons.append(f"output_audio_{ordinal}_sample_count_differs_at_frame_{frame_index}")
                             break
-                        if abs(source_frame[0] * original.time_base + common_shift - output_frame[0] * rendered.time_base) > rendered.time_base:
+                        source_frame_time = source_frame[0] * original.time_base + common_shift
+                        output_frame_time = output_frame[0] * rendered.time_base
+                        if source_frame_time != output_frame_time:
+                            audio_frame_timing_matches = False
+                        if abs(source_frame_time - output_frame_time) > rendered.time_base:
                             reasons.append(f"output_audio_{ordinal}_frame_time_exceeds_one_output_tick_at_{frame_index}")
                             break
             tick = rendered.time_base
             for packet_index, (source_packet, output_packet) in enumerate(zip(original.packets, rendered.packets)):
+                packet_reasons_before = len(reasons)
                 for field_index, label in enumerate(("pts", "dts", "duration")):
                     source_value, output_value = source_packet[field_index], output_packet[field_index]
                     if codec_type == "audio" and label == "duration" and (source_value is None or output_value is None):
@@ -539,11 +554,28 @@ def verify_full_stream_output(
                             break
                     else:
                         packet_shift = common_shift if label in {"pts", "dts"} else Fraction(0, 1)
-                        if abs(source_value * original.time_base + packet_shift - output_value * rendered.time_base) <= tick:
+                        difference = abs(
+                            source_value * original.time_base + packet_shift
+                            - output_value * rendered.time_base
+                        )
+                        if difference <= tick:
+                            continue
+                        if (
+                            codec_type == "audio"
+                            and label == "duration"
+                            and packet_index == len(original.packets) - 1
+                            and original.codec_name == "aac"
+                            and rendered.codec_name == "aac"
+                            and original.sample_rate is not None
+                            and original.sample_rate == rendered.sample_rate
+                            and decoded_audio_samples_match
+                            and audio_frame_timing_matches
+                            and difference <= Fraction(1024, original.sample_rate)
+                        ):
                             continue
                         reasons.append(f"output_{codec_type}_{ordinal}_{label}_exceeds_one_output_tick_at_packet_{packet_index}")
                         break
-                if reasons and reasons[-1].startswith(f"output_{codec_type}_{ordinal}_"):
+                if len(reasons) > packet_reasons_before:
                     break
 
     if source_side and output_side:

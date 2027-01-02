@@ -314,7 +314,7 @@ def test_specialist_streaming_skips_clean_windows_on_long_video(tmp_path: Path, 
     import nirmal.restore.multi_specialist as ms
 
     class _FakeOrchestrator:
-        def __init__(self, config, face_identity_refiner=None):
+        def __init__(self, config, face_identity_refiner=None, local_runtime=None):
             pass
 
         def restore_frames_to_sink(self, frames, regions, sink, cancel_check=None):

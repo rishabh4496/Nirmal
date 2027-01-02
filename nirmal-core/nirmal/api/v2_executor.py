@@ -176,9 +176,15 @@ def _requires_ltx_license_acceptance(
     return model_id == "kiyo-ltx-v1.2" and (performance_mode != "turbo_trt" or adapter_selected)
 
 
-def _restoration_status_model_id(model_id: str, performance_mode: str) -> str:
-    """Probe the model the user selected so readiness follows actual routing."""
-    del performance_mode
+def _restoration_status_model_id(
+    model_id: str,
+    performance_mode: str,
+    *,
+    adapter_selected: bool = False,
+) -> str:
+    """Resolve the model used by readiness and body restoration for this mode."""
+    if model_id == "kiyo-ltx-v1.2" and performance_mode == "turbo_trt" and not adapter_selected:
+        return "kiyo-v4"
     return model_id
 
 
@@ -817,10 +823,21 @@ def _manual_scan_rois(
 # ---------------------------------------------------------------------------
 
 
-def _default_load_detector(weights_root: str, device: str, temp_dir: str | None) -> Any:
+def _default_load_detector(
+    weights_root: str,
+    device: str,
+    temp_dir: str | None,
+    *,
+    local_runtime: Any = None,
+) -> Any:
     from nirmal.scanner import RfdetrDetector
 
-    return RfdetrDetector.load_verified(weights_root, device=device, temp_dir=temp_dir)
+    return RfdetrDetector.load_verified(
+        weights_root,
+        device=device,
+        temp_dir=temp_dir,
+        local_runtime=local_runtime,
+    )
 
 
 def _default_load_verification_detector(settings: dict[str, Any], weights_root: str, device: str, temp_dir: str | None) -> Any:
@@ -2736,10 +2753,10 @@ class ProductionV2Executor:
                 settings.get("performance_mode", "balanced"),
             )
         adapter_selected = bool(selected_lora_paths)
-        status_model_id = (
-            model_id
-            if adapter_selected and model_id == "kiyo-ltx-v1.2"
-            else _restoration_status_model_id(model_id, performance_mode)
+        status_model_id = _restoration_status_model_id(
+            model_id,
+            performance_mode,
+            adapter_selected=adapter_selected,
         )
         status_settings = {**settings, "model_id": status_model_id}
         uses_kiyo_v4 = status_model_id == "kiyo-v4"
@@ -2778,30 +2795,36 @@ class ProductionV2Executor:
         ctx.control.boundary("scan")
         stop = ctx.control.stop_requested
         device = _resolve_scan_device(settings)
-        detector = self._bindings.load_detector(status.weights_root, device, str(ctx.workdir))
-        probe = probe_media(ctx.source)
-        manual_rois = (
-            _manual_scan_rois(
-                settings,
-                frame_count=int(probe.frame_count),
-                width=int(probe.video_stream.width),
-                height=int(probe.video_stream.height),
-            )
-            if coverage_mode != "auto_spans"
-            else ()
+        detector = _call_with_supported_kwargs(
+            self._bindings.load_detector,
+            status.weights_root,
+            device,
+            str(ctx.workdir),
+            local_runtime=self._runtime,
         )
-
-        def scan_progress(progress: dict[str, object]) -> None:
-            decoded = progress.get("decoded_frame")
-            total = progress.get("total_frames")
-            ctx.telemetry.report(
-                "scan",
-                int(decoded) + 1 if isinstance(decoded, int) else None,
-                int(total) if isinstance(total, int) else source_info.frame_count,
-                extra={"phase": progress.get("phase"), "detector_fps": progress.get("detector_fps"), "positive_count": progress.get("positive_count")},
+        try:
+            probe = probe_media(ctx.source)
+            manual_rois = (
+                _manual_scan_rois(
+                    settings,
+                    frame_count=int(probe.frame_count),
+                    width=int(probe.video_stream.width),
+                    height=int(probe.video_stream.height),
+                )
+                if coverage_mode != "auto_spans"
+                else ()
             )
 
-        try:
+            def scan_progress(progress: dict[str, object]) -> None:
+                decoded = progress.get("decoded_frame")
+                total = progress.get("total_frames")
+                ctx.telemetry.report(
+                    "scan",
+                    int(decoded) + 1 if isinstance(decoded, int) else None,
+                    int(total) if isinstance(total, int) else source_info.frame_count,
+                    extra={"phase": progress.get("phase"), "detector_fps": progress.get("detector_fps"), "positive_count": progress.get("positive_count")},
+                )
+
             scan_kwargs = dict(
                 job_id=ctx.job_id,
                 detector=detector,
@@ -2829,8 +2852,13 @@ class ProductionV2Executor:
             )
             result = _call_with_supported_kwargs(self._bindings.scan_video, ctx.source, **scan_kwargs)
         finally:
-            del detector
-            _release_cuda_memory()
+            try:
+                close_detector = getattr(detector, "close", None)
+                if callable(close_detector):
+                    close_detector()
+            finally:
+                del detector
+                _release_cuda_memory()
         manifest = result.manifest
         roi_box = settings.get("roi_box")
         if roi_box is not None and len(roi_box) == 4:
@@ -3057,7 +3085,7 @@ class ProductionV2Executor:
                 specialist_kwargs = _restoration_execution_kwargs(
                     settings,
                     performance_mode,
-                    model_id=model_id,
+                    model_id=status_model_id,
                     weights_root=status.weights_root,
                     local_runtime=self._runtime,
                 )
