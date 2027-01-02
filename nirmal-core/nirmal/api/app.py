@@ -258,9 +258,11 @@ def _header_values(scope: dict[str, Any], name: bytes) -> list[bytes]:
 
 
 _ORIGIN_RE = re.compile(r"^(https?)://(tauri\.localhost|localhost|127\.0\.0\.1)(:[0-9]{1,5})?$")
-CORS_ALLOWED_METHODS = ("GET", "POST")
+CORS_ALLOWED_METHODS = ("GET", "HEAD", "POST")
+CORS_V1_ALLOWED_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+CORS_LEGACY_RESPONSE_METHODS = ("GET", "POST")
 CORS_ALLOWED_REQUEST_HEADERS = ("authorization", "content-type")
-CORS_EXTENDED_REQUEST_HEADERS = ("accept", "x-nirmal-token", "range")
+CORS_EXTENDED_REQUEST_HEADERS = ("accept", "x-nirmal-token", "range", "x-nirmal-filename")
 CORS_EXPOSE_HEADERS = b"Accept-Ranges, Content-Range, Content-Length"
 CORS_MAX_AGE_SECONDS = 600
 
@@ -403,7 +405,7 @@ class _SecurityMiddleware:
                 for item in value.decode("ascii", "replace").split(",")
                 if item.strip()
             }
-            allowed_methods = CORS_ALLOWED_METHODS if is_v2_path else ("GET", "POST", "PUT", "PATCH", "DELETE")
+            allowed_methods = CORS_ALLOWED_METHODS if is_v2_path else CORS_V1_ALLOWED_METHODS
             base_headers = (
                 CORS_ALLOWED_REQUEST_HEADERS
                 if is_v2_path
@@ -418,12 +420,19 @@ class _SecurityMiddleware:
             response_allow_headers = list(base_headers) + [
                 header for header in CORS_EXTENDED_REQUEST_HEADERS if header in requested_header_names and header not in base_headers
             ]
+            # Keep the long-standing GET preflight response stable while returning
+            # every method needed by clients that explicitly request another method.
+            response_methods = (
+                CORS_LEGACY_RESPONSE_METHODS
+                if requested_method and requested_method[0].decode("ascii", "replace").upper() in CORS_LEGACY_RESPONSE_METHODS
+                else allowed_methods
+            )
             await send_cors({
                 "type": "http.response.start",
                 "status": 204,
                 "headers": [
                     (b"vary", b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers"),
-                    (b"access-control-allow-methods", ", ".join(allowed_methods).encode("ascii")),
+                    (b"access-control-allow-methods", ", ".join(response_methods).encode("ascii")),
                     (b"access-control-allow-headers", ", ".join(name.title() for name in response_allow_headers).encode("ascii")),
                     (b"access-control-max-age", str(CORS_MAX_AGE_SECONDS).encode("ascii")),
                     (b"content-length", b"0"),
@@ -1450,7 +1459,7 @@ def create_app(
         max_body_bytes=max_body_bytes,
     )
     app.include_router(lora_router)
-    app.include_router(create_preview_router())
+    app.include_router(create_preview_router(manifest_path=model_hub.manifest.path))
     app.include_router(
         create_model_hub_router(
             hub=model_hub,
@@ -1986,7 +1995,7 @@ def create_app(
         if not root_text:
             raise _ApiFault(409, "conflict", "No configured root is available for part cleanup.")
         root = Path(root_text).resolve(strict=False)
-        discarded: list[str] = []
+        candidates: list[tuple[str, Path]] = []
         for artifact_id in body.artifact_ids:
             part = parts_by_id[artifact_id]
             relpath = Path(part["output_relpath"])
@@ -2005,12 +2014,27 @@ def create_app(
                 raise _ApiFault(409, "conflict", "The part path is outside the configured job root.") from None
             if candidate == source_path or candidate == output_path:
                 raise _ApiFault(409, "conflict", "The source and final output cannot be discarded.")
-            try:
-                candidate.unlink(missing_ok=True)
-            except OSError:
-                raise _ApiFault(409, "conflict", "The selected part artifact could not be discarded.") from None
-            discarded.append(artifact_id)
-        await asyncio.to_thread(store.discard_job_parts, job_id, body.artifact_ids)
+
+            candidates.append((artifact_id, candidate))
+
+        discarded: list[str] = []
+
+        def unlink_selected_parts() -> None:
+            for artifact_id, candidate in candidates:
+                try:
+                    candidate.unlink(missing_ok=True)
+                except OSError:
+                    raise _ApiFault(409, "conflict", "The selected part artifact could not be discarded.") from None
+                discarded.append(artifact_id)
+
+        # The store rechecks job and part state inside the same transaction that
+        # removes their records, and runs this callback only after validation.
+        await asyncio.to_thread(
+            store.discard_job_parts,
+            job_id,
+            body.artifact_ids,
+            before_delete=unlink_selected_parts,
+        )
         return {"job_id": job_id, "discarded_artifact_ids": discarded}
 
     @app.get("/api/v1/health")
@@ -2283,7 +2307,10 @@ def create_app(
             cursor = cursors.get(batch_id, 0)
             rows = await asyncio.to_thread(store.v2_events_after, batch_id, cursor, 500)
             for event in rows:
-                await websocket.send_json(_redact_reference_face_paths(event))
+                try:
+                    await websocket.send_json(_redact_reference_face_paths(event))
+                except (RuntimeError, WebSocketDisconnect):
+                    return
                 cursors[batch_id] = int(event["batch_seq"])
 
         try:

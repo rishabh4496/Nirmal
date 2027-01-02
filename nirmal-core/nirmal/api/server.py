@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import multiprocessing
 import os
 import re
 import socket
 import sys
+import tempfile
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -22,11 +24,22 @@ _HEX_TOKEN = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class _ReadyServer(Server):
-    def __init__(self, config: Config, *, protocol_version: int, session_id: str, port: int) -> None:
+    def __init__(
+        self,
+        config: Config,
+        *,
+        protocol_version: int,
+        session_id: str,
+        port: int,
+        session_token: str,
+        dev_core_file: Path | None,
+    ) -> None:
         super().__init__(config)
         self._protocol_version = protocol_version
         self._session_id = session_id
         self._port = port
+        self._session_token = session_token
+        self._dev_core_file = dev_core_file
         self.ready_emitted = False
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
@@ -40,7 +53,41 @@ class _ReadyServer(Server):
                 "session_id": self._session_id,
             }
             print(f"NIRMAL_READY {json.dumps(ready, separators=(',', ':'))}", flush=True)
+            if self._dev_core_file is not None:
+                _write_dev_core_file(self._dev_core_file, self._port, self._session_token)
             self.ready_emitted = True
+
+
+def _write_dev_core_file(path: Path, port: int, token: str) -> None:
+    """Atomically publish the live local-core connection for Studio development."""
+    path = path.expanduser().resolve(strict=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(
+                {
+                    "connected": True,
+                    "port": int(port),
+                    "sessionToken": token,
+                    "statusMessage": "Connected to local nirmal-core",
+                },
+                handle,
+                separators=(",", ":"),
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -85,6 +132,19 @@ def _bind_loopback(port: int) -> socket.socket:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    dev_core_file_value = os.environ.get("NIRMAL_DEV_CORE_FILE", "").strip()
+    dev_core_file = Path(dev_core_file_value).expanduser().resolve(strict=False) if dev_core_file_value else None
+    try:
+        return _run_server(argv, dev_core_file)
+    finally:
+        if dev_core_file is not None:
+            try:
+                dev_core_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _run_server(argv: Sequence[str] | None, dev_core_file: Path | None) -> int:
     args = _parser().parse_args(argv)
     if args.host != "127.0.0.1":
         print("The server only accepts --host 127.0.0.1.", file=sys.stderr)
@@ -143,7 +203,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             server_header=False,
             timeout_graceful_shutdown=3,
         )
-        server = _ReadyServer(config, protocol_version=args.protocol_version, session_id=session_id, port=bound_port)
+        server = _ReadyServer(
+            config,
+            protocol_version=args.protocol_version,
+            session_id=session_id,
+            port=bound_port,
+            session_token=token,
+            dev_core_file=dev_core_file,
+        )
         server.run(sockets=[listener])
         return 0 if server.ready_emitted else 1
     except SystemExit as exc:
@@ -167,4 +234,5 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     raise SystemExit(main())

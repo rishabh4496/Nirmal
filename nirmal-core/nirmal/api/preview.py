@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import textwrap
 import uuid
 import zlib
 from collections import deque
@@ -52,6 +53,8 @@ SUPPORTED_VIDEO_EXTENSIONS: frozenset[str] = frozenset(
 MAX_STAGED_UPLOAD_BYTES = 512 * 1024 * 1024
 MAX_STAGED_UPLOAD_FILES = 24
 MAX_STAGED_UPLOAD_CACHE_BYTES = 2 * 1024 * 1024 * 1024
+REFERENCE_FACE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+REFERENCE_FACE_MAX_BYTES = 25 * 1024 * 1024
 DEFAULT_TEMPORAL_WINDOW_FRAMES = 9
 MAX_TEMPORAL_WINDOW_FRAMES = 17
 WS_PREVIEW_AUTH_TIMEOUT_SECONDS = 3.0
@@ -1062,33 +1065,51 @@ def _demosaic_ltx(
     if not python_executable:
         raise RuntimeError("No LTX worker Python is configured or recorded by Model Hub adoption.")
 
-    adapter_path: Path | None = None
-    lora_strength: float | None = None
     enabled_loras = [module for module in (lora_modules or []) if module.enabled]
-    if len(enabled_loras) > 1:
-        raise RuntimeError("LTX preview currently supports one verified LoRA adapter at a time.")
+    verified_loras: list[tuple[str, float]] = []
     if enabled_loras:
-        requested_lora = enabled_loras[0]
-        requested_path = Path(requested_lora.path).resolve(strict=False)
         manifest = getattr(active_runtime, "manifest", None)
         lora_records = manifest.loras() if manifest is not None and callable(getattr(manifest, "loras", None)) else []
-        verified_record: dict[str, Any] | None = None
         try:
             from .model_hub import ModelHub
+        except ImportError as exc:
+            raise RuntimeError("The local Model Hub cannot verify LTX LoRA adapters.") from exc
 
+        seen_lora_paths: set[str] = set()
+        for requested_lora in enabled_loras:
+            if any(part == ".." for part in re.split(r"[\\/]", requested_lora.path)):
+                raise RuntimeError("The requested LTX LoRA adapter path contains traversal components.")
+            requested_path = Path(requested_lora.path)
+            if not requested_path.is_absolute():
+                raise RuntimeError("The requested LTX LoRA adapter path must be absolute.")
+            try:
+                resolved_requested_path = requested_path.resolve(strict=True)
+            except OSError as exc:
+                raise RuntimeError("The requested LTX LoRA adapter is not an available local file.") from exc
+            if not resolved_requested_path.is_file() or requested_path.is_symlink():
+                raise RuntimeError("The requested LTX LoRA adapter is not a regular local file.")
+            verified_record: dict[str, Any] | None = None
             for record in lora_records:
-                record_path = Path(str(record.get("path", ""))).resolve(strict=False)
+                record_path_raw = record.get("path")
+                if not isinstance(record_path_raw, str):
+                    continue
+                record_path = Path(record_path_raw).resolve(strict=False)
                 id_matches = requested_lora.module_id is None or requested_lora.module_id == record.get("lora_id")
-                if id_matches and os.path.normcase(str(record_path)) == os.path.normcase(str(requested_path)):
-                    if ModelHub._lora_view(record, registered=True)["verified"] is True:
-                        verified_record = record
-                        break
-        except Exception:
-            verified_record = None
-        if verified_record is None:
-            raise RuntimeError("The requested LTX LoRA adapter is not registered and verified in the local Model Hub.")
-        adapter_path = Path(str(verified_record["path"])).resolve(strict=True)
-        lora_strength = float(requested_lora.strength)
+                if id_matches and os.path.normcase(str(record_path)) == os.path.normcase(str(resolved_requested_path)):
+                    try:
+                        if ModelHub._lora_view(record, registered=True)["verified"] is True:
+                            verified_record = record
+                            break
+                    except Exception:
+                        continue
+            if verified_record is None:
+                raise RuntimeError("The requested LTX LoRA adapter is not registered and verified in the local Model Hub.")
+            adapter_path = Path(str(verified_record["path"])).resolve(strict=True)
+            normalized_path = os.path.normcase(str(adapter_path))
+            if normalized_path in seen_lora_paths:
+                raise RuntimeError("The requested LTX LoRA adapter list contains duplicate paths.")
+            seen_lora_paths.add(normalized_path)
+            verified_loras.append((str(adapter_path), float(requested_lora.strength)))
 
     arrays = [np.ascontiguousarray(frame, dtype=np.uint8) for frame in frames]
     crops = np.stack(arrays)
@@ -1097,17 +1118,19 @@ def _demosaic_ltx(
         client = active_runtime.ltx_client(root, python_executable)
         availability_kwargs: dict[str, Any] = {"probe_runtime": False}
         try:
-            if adapter_path is not None:
+            if verified_loras:
                 check_parameters = inspect.signature(client.check_availability).parameters
-                if "adapter_path" in check_parameters or any(
-                    item.kind == inspect.Parameter.VAR_KEYWORD for item in check_parameters.values()
-                ):
-                    availability_kwargs["adapter_path"] = adapter_path
+                if "lora_modules" in check_parameters:
+                    availability_kwargs["lora_modules"] = verified_loras
+                elif len(verified_loras) == 1 and "adapter_path" in check_parameters:
+                    availability_kwargs["adapter_path"] = Path(verified_loras[0][0])
+                elif any(item.kind == inspect.Parameter.VAR_KEYWORD for item in check_parameters.values()):
+                    availability_kwargs["lora_modules"] = verified_loras
                 else:
-                    raise RuntimeError("The configured LTX client cannot verify a LoRA adapter.")
+                    raise RuntimeError("The configured LTX client cannot verify LoRA adapters.")
         except (TypeError, ValueError):
-            if adapter_path is not None:
-                raise RuntimeError("The configured LTX client cannot verify a LoRA adapter.")
+            if verified_loras:
+                raise RuntimeError("The configured LTX client cannot verify LoRA adapters.")
         availability = client.check_availability(**availability_kwargs)
         if not availability.available:
             if availability.reason:
@@ -1119,15 +1142,20 @@ def _demosaic_ltx(
             "strength": min(1.40, max(0.50, float(strength))),
             "cancel_event": cancel_event,
         }
-        if adapter_path is not None:
+        if verified_loras:
             try:
                 restore_signature = inspect.signature(client.restore)
-                if "adapter_path" in restore_signature.parameters:
-                    restore_kwargs["adapter_path"] = adapter_path
-                if lora_strength is not None and "lora_strength" in restore_signature.parameters:
-                    restore_kwargs["lora_strength"] = lora_strength
+                if "lora_modules" in restore_signature.parameters:
+                    restore_kwargs["lora_modules"] = verified_loras
+                elif len(verified_loras) == 1 and "adapter_path" in restore_signature.parameters:
+                    restore_kwargs["adapter_path"] = Path(verified_loras[0][0])
+                    restore_kwargs["lora_strength"] = verified_loras[0][1]
+                elif any(item.kind == inspect.Parameter.VAR_KEYWORD for item in restore_signature.parameters.values()):
+                    restore_kwargs["lora_modules"] = verified_loras
+                else:
+                    raise RuntimeError("The configured LTX client cannot apply LoRA adapters.")
             except (TypeError, ValueError):
-                raise RuntimeError("The configured LTX client cannot apply a LoRA adapter.")
+                raise RuntimeError("The configured LTX client cannot apply LoRA adapters.")
         try:
             result = client.restore(crops, **restore_kwargs)
         except Exception as exc:
@@ -2857,12 +2885,13 @@ class _InstantFrameWsRequest(BaseModel):
     )
     roi_box: list[float] | None = None
     convert_settings: dict[str, Any] | None = None
+    subtitle_preview: dict[str, Any] | None = None
     manual_strokes: list[_ManualBrushStrokeBody] = Field(default_factory=list)
     restoration_model_id: Literal["kiyo-v4", "kiyo-ltx-v1.2"] = "kiyo-v4"
     restoration_strength: float = Field(default=1.05, ge=0.2, le=1.5)
-    sensitivity: Literal["low", "normal", "balanced", "high", "aggressive"] = "balanced"
-    restore_general_enabled: bool = True
-    performance_mode: Literal["turbo_trt", "balanced", "cinema"] = "balanced"
+    sensitivity: Literal["low", "normal", "balanced", "high", "aggressive"] | None = "balanced"
+    restore_general_enabled: bool | None = True
+    performance_mode: Literal["turbo_trt", "balanced", "cinema"] | None = "balanced"
     blur_backend: str = "auto"
     face_identity: _FaceIdentityBody | None = None
     lora_modules: list[_LoraModuleBody] = Field(default_factory=list)
@@ -3384,11 +3413,14 @@ def _resolve_ws_coverage(
     # coverage_mode == "auto_spans"
     if request.roi_box is not None:
         return [_roi_box_to_pixels(request.roi_box, w, h)], None
+    if request.render_mode in {"original", "convert", "subtitle", "upscale"}:
+        return [], None
+    sensitivity = request.sensitivity or "balanced"
     if request.render_mode == "deblur":
-        return _detect_preview_blur_boxes(frame, roi_box=None, sensitivity=request.sensitivity), None
-    boxes = _detect_preview_demosaic_boxes(frame, roi_box=None, sensitivity=request.sensitivity)
+        return _detect_preview_blur_boxes(frame, roi_box=None, sensitivity=sensitivity), None
+    boxes = _detect_preview_demosaic_boxes(frame, roi_box=None, sensitivity=sensitivity)
     if not boxes and request.render_mode in {"multi", "demosaic", "demosaic_and_upscale"}:
-        boxes = _detect_preview_blur_boxes(frame, roi_box=None, sensitivity=request.sensitivity)
+        boxes = _detect_preview_blur_boxes(frame, roi_box=None, sensitivity=sensitivity)
     return boxes, None
 
 
@@ -3488,6 +3520,197 @@ def _select_centered_triplet(window_frames: list[Any], center_pos: int) -> list[
     return [prev_f, curr_f, next_f]
 
 
+def _fast_ws_prior_demosaic_rescue(
+    frames: list[Any],
+    *,
+    center_index: int,
+    active_boxes: list[tuple[int, int, int, int]],
+    strength: float,
+) -> Any:
+    """Apply the deterministic prior-demosaic re-anchor pass to one temporal crop."""
+    import numpy as np
+    from nirmal.engines.prior_demosaic_rescue import apply_guided_reanchor_grid
+
+    stack = np.ascontiguousarray(np.stack(frames, axis=0), dtype=np.uint8)
+    _, height, width, _ = stack.shape
+    mask = np.zeros((height, width), dtype=np.float32)
+    if active_boxes:
+        for x0, y0, x1, y1 in active_boxes:
+            mask[max(0, y0) : min(height, y1), max(0, x0) : min(width, x1)] = 1.0
+    else:
+        mask.fill(1.0)
+    result = apply_guided_reanchor_grid(
+        stack,
+        np.repeat(mask[None, ...], len(frames), axis=0),
+        strength=min(1.40, max(0.50, float(strength))),
+    )
+    return np.ascontiguousarray(result.anchored_crops[center_index], dtype=np.uint8)
+
+
+def _identity_lock_ws_frame(
+    pixels: Any,
+    *,
+    request: _InstantFrameWsRequest,
+    selected_index: int,
+    source_path: Path,
+    media_kind: Literal["video", "image"],
+    runtime: LocalRuntime | None,
+) -> Any:
+    face_cfg = request.face_identity
+    if face_cfg is None or not face_cfg.face_identity_lock_enabled:
+        return pixels
+    if not face_cfg.allow_non_commercial_identity_models:
+        raise _PreviewFault(
+            409,
+            "non_commercial_acceptance_required",
+            "Accept the local identity model terms before enabling Face Identity Lock.",
+        )
+
+    import numpy as np
+    from nirmal.engines.face_identity import FaceIdentityConfig, FaceIdentityLocker
+
+    active_runtime = runtime or _local_model_runtime()
+    roots = [Path(root) for root in active_runtime.restoration_roots()]
+
+    def model_path(filename: str) -> Path | None:
+        for root in roots:
+            for candidate in (root / "specialists" / filename, root / filename):
+                if candidate.is_file() and not candidate.is_symlink():
+                    return candidate.resolve(strict=True)
+        return None
+
+    reference_path: Path | None = None
+    if face_cfg.reference_face_path is not None:
+        raw_reference = face_cfg.reference_face_path
+        if any(part == ".." for part in re.split(r"[\\/]", raw_reference)):
+            raise _PreviewFault(400, "invalid_reference_face", "Reference face paths cannot contain traversal components.")
+        candidate = Path(raw_reference).expanduser()
+        if not candidate.is_absolute() or candidate.is_symlink():
+            raise _PreviewFault(400, "invalid_reference_face", "The reference face must be an absolute local image path.")
+        try:
+            reference_path = candidate.resolve(strict=True)
+            if (
+                not reference_path.is_file()
+                or reference_path.suffix.casefold() not in REFERENCE_FACE_EXTENSIONS
+                or reference_path.stat().st_size > REFERENCE_FACE_MAX_BYTES
+            ):
+                raise ValueError("reference face is not an allowed local image")
+        except (OSError, ValueError):
+            raise _PreviewFault(400, "invalid_reference_face", "The reference face is not a valid local image file.") from None
+
+    locker = FaceIdentityLocker(
+        FaceIdentityConfig(
+            swapper_backend="hyperswap_1a_256",
+            allow_non_commercial_identity_models=True,
+            model_dir=(roots[0] / "specialists") if roots else None,
+            detection_model_path=model_path("face_detection_yunet_2023mar.onnx"),
+            arcface_model_path=model_path("arcface_w600k_r50.onnx"),
+            swapper_model_path=model_path("hyperswap_1a_256.onnx"),
+            xseg_model_path=model_path("xseg_3.onnx"),
+            reference_frame_index=0 if face_cfg.reference_frame_index is not None else None,
+            face_fidelity=float(face_cfg.fidelity),
+        )
+    )
+    try:
+        if reference_path is not None:
+            locker.select_anchor([pixels], reference_face_path=reference_path)
+        elif face_cfg.reference_frame_index is not None:
+            reference_index = int(face_cfg.reference_frame_index)
+            if media_kind == "image" and reference_index != 0:
+                raise _PreviewFault(400, "frame_out_of_range", "Still images only contain reference_frame_index 0.")
+            if media_kind == "image":
+                reference_rgb = pixels
+            else:
+                reference_frame, _context, _actual_index, _timestamp = _decode_by_index(source_path, reference_index)
+                reference_rgb = _rgb_array(reference_frame, _require_av(), np)
+            locker.select_anchor([reference_rgb], reference_frame_index=0)
+        else:
+            return locker.process_frames([pixels])[0]
+        return locker.process_frame(pixels, frame_index=selected_index)
+    finally:
+        locker.close()
+
+
+def _render_ws_subtitle_preview(
+    pixels: Any,
+    *,
+    request: _InstantFrameWsRequest,
+    selected_index: int,
+    source_path: Path,
+    media_kind: Literal["video", "image"],
+    runtime: LocalRuntime | None,
+) -> Any:
+    settings = request.subtitle_preview or {}
+    if settings.get("enabled") is False:
+        return pixels
+
+    text_value = settings.get("text")
+    subtitle_text = text_value.strip() if isinstance(text_value, str) else ""
+    if not subtitle_text and media_kind == "video":
+        checkpoint = settings.get("checkpoint", "faster-whisper-small")
+        if checkpoint not in {
+            "faster-whisper-tiny",
+            "faster-whisper-base",
+            "faster-whisper-small",
+            "faster-whisper-medium",
+            "faster-whisper-large-v3-turbo",
+        }:
+            checkpoint = "faster-whisper-small"
+        task = settings.get("task", "transcribe")
+        if task not in {"transcribe", "translate"}:
+            task = "transcribe"
+        timestamp = request.timestamp_seconds
+        if timestamp is None:
+            try:
+                metadata = _MEDIA_TICKETS.metadata_for(source_path)
+                fps = float(metadata.get("fps") or 0.0)
+                timestamp = selected_index / fps if fps > 0.0 else 0.0
+            except Exception:
+                timestamp = 0.0
+        try:
+            active_runtime = runtime or _local_model_runtime()
+            subtitle_text, _language = _preview_subtitle_at(
+                source_path,
+                timestamp_seconds=max(0.0, float(timestamp)),
+                checkpoint=checkpoint,
+                task=task,
+                model_root=active_runtime.subtitle_model_root(),
+            )
+        except Exception:
+            # Preview remains usable when local subtitle weights or audio are absent.
+            return pixels
+    if not subtitle_text:
+        return pixels
+
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        import numpy as np
+
+        image = Image.fromarray(np.ascontiguousarray(pixels, dtype=np.uint8), mode="RGB")
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.load_default()
+        width = int(image.width)
+        lines = textwrap.wrap(subtitle_text[:1000], width=max(12, min(120, width // 9)))[:4]
+        caption = "\n".join(lines)
+        bounds = draw.multiline_textbbox((0, 0), caption, font=font, spacing=4, stroke_width=2)
+        caption_width, caption_height = bounds[2] - bounds[0], bounds[3] - bounds[1]
+        x = max(8, (image.width - caption_width) // 2)
+        y = max(8, image.height - caption_height - max(12, image.height // 24))
+        draw.multiline_text(
+            (x, y),
+            caption,
+            font=font,
+            fill=(255, 255, 255),
+            spacing=4,
+            align="center",
+            stroke_width=2,
+            stroke_fill=(0, 0, 0),
+        )
+        return np.ascontiguousarray(np.asarray(image), dtype=np.uint8)
+    except Exception:
+        return pixels
+
+
 def _run_native_ws_specialist_pass(
     *,
     tier: Literal[1, 2],
@@ -3514,6 +3737,7 @@ def _run_native_ws_specialist_pass(
     if mode == "original":
         return center_frame, 1 if tier == 1 else len(window_frames)
 
+    rendered = center_frame.copy()
     if mode == "convert":
         try:
             settings = ConvertSettings.model_validate(request.convert_settings or {})
@@ -3529,18 +3753,23 @@ def _run_native_ws_specialist_pass(
                 raise RuntimeError("Conversion preview returned empty PNG bytes.")
             with Image.open(io.BytesIO(png_bytes)) as image:
                 rendered = np.ascontiguousarray(image.convert("RGB"), dtype=np.uint8)
-            return rendered, 1
         except _PreviewFault:
             raise
         except Exception as exc:
             raise _PreviewFault(503, "convert_preview_failed", "The local conversion preview failed.") from exc
 
-    needs_demosaic = request.restore_general_enabled and mode in {"demosaic", "demosaic_and_upscale", "multi"}
-    needs_deblur = mode == "deblur" or (mode == "multi" and request.blur_backend != "off")
+    needs_demosaic = request.restore_general_enabled is not False and mode in {"demosaic", "demosaic_and_upscale", "multi"}
+    needs_deblur = request.restore_general_enabled is not False and (
+        mode == "deblur" or (mode == "multi" and request.blur_backend != "off")
+    )
     face_cfg = request.face_identity
-    needs_face = mode == "face" or bool(face_cfg and face_cfg.face_enhancement_enabled)
+    needs_face = mode == "face" or bool(
+        face_cfg and (face_cfg.face_enhancement_enabled or face_cfg.face_identity_lock_enabled)
+    )
     needs_upscale = mode in {"upscale", "demosaic_and_upscale"} or (
-        mode == "multi" and request.scale_factor is not None
+        mode == "multi" and (request.scale_factor is not None or request.upscale_model_id is not None)
+    ) or (
+        mode == "convert" and (request.scale_factor is not None or request.upscale_model_id is not None)
     )
 
     if (
@@ -3563,11 +3792,13 @@ def _run_native_ws_specialist_pass(
         window_frames=window_frames,
         window_indices=window_indices,
     )
-    if request.coverage_mode == "manual_brush" and not active_boxes:
-        return center_frame.copy(), 1
     cancel_check()
     h, w = int(center_frame.shape[0]), int(center_frame.shape[1])
-    rendered = center_frame.copy()
+    if mode == "convert":
+        h, w = int(rendered.shape[0]), int(rendered.shape[1])
+
+    performance_mode = request.performance_mode or "balanced"
+    max_crop_dim = {"turbo_trt": 512, "balanced": 640, "cinema": 768}[performance_mode]
 
     def apply_crop_or_full(
         frames_batch: list[Any],
@@ -3622,14 +3853,33 @@ def _run_native_ws_specialist_pass(
             resolved_kind = media_kind or request.media_kind
             temporal_used = 1 if resolved_kind == "image" else 3
             with _CACHE.lock:
-                rendered = apply_crop_or_full(
-                    triplet,
-                    lambda batch: _demosaic(
-                        batch, root=_restoration_root(runtime), strength=request.restoration_strength
-                    ),
-                    center_index_in_batch=triplet_center,
-                    align_multiple=8,
-                )
+                try:
+                    rendered = apply_crop_or_full(
+                        triplet,
+                        lambda batch: _demosaic(
+                            batch, root=_restoration_root(runtime), strength=request.restoration_strength
+                        ),
+                        center_index_in_batch=triplet_center,
+                        align_multiple=8,
+                        max_crop_dim=max_crop_dim if request.coverage_mode != "full_frame" else None,
+                    )
+                except Exception as exc:
+                    detail = str(exc).casefold()
+                    missing_v4_weights = "kiyo-v4" in detail and "weight" in detail
+                    if tier != 1 or not missing_v4_weights or request.restoration_model_id not in {"kiyo-v4", "kiyo-ltx-v1.2"}:
+                        raise
+                    rendered = apply_crop_or_full(
+                        triplet,
+                        lambda batch: _fast_ws_prior_demosaic_rescue(
+                            batch,
+                            center_index=triplet_center,
+                            active_boxes=[],
+                            strength=request.restoration_strength,
+                        ),
+                        center_index_in_batch=triplet_center,
+                        align_multiple=8,
+                        max_crop_dim=max_crop_dim if request.coverage_mode != "full_frame" else None,
+                    )
         else:
             temporal_stack = list(window_frames)
             ltx_center = center_pos
@@ -3667,7 +3917,7 @@ def _run_native_ws_specialist_pass(
                 restore_ltx,
                 center_index_in_batch=ltx_center,
                 align_multiple=32,
-                max_crop_dim=_LTX_PREVIEW_MAX_CROP_DIM,
+                max_crop_dim=min(_LTX_PREVIEW_MAX_CROP_DIM, max_crop_dim),
             )
 
     if needs_deblur and (mode == "deblur" or tier == 2 or not needs_demosaic):
@@ -3682,7 +3932,12 @@ def _run_native_ws_specialist_pass(
         else:
             deblur_roi = None
         with _CACHE.lock:
-            deblurred, _tag = _deblur_frame(rendered, backend=blur_backend, roi_box=deblur_roi, sensitivity=request.sensitivity)
+            deblurred, _tag = _deblur_frame(
+                rendered,
+                backend=blur_backend,
+                roi_box=deblur_roi,
+                sensitivity=request.sensitivity or "balanced",
+            )
         if active_boxes and request.coverage_mode != "full_frame":
             rects = tuple(CropRect(x0, y0, x1, y1) for x0, y0, x1, y1 in active_boxes)
             rect = compute_window_crop_rect([(rects, ())], w, h, margin_px=32, align_multiple=8)
@@ -3692,23 +3947,33 @@ def _run_native_ws_specialist_pass(
         if not needs_demosaic:
             temporal_used = 1
 
-    if needs_face and (tier == 2 or mode == "face"):
+    if needs_face:
         cancel_check()
         face_backend = face_cfg.face_backend if face_cfg is not None else "auto"
         face_roi = None if request.coverage_mode == "full_frame" else request.roi_box
-        with _CACHE.lock:
-            rendered, _face_tag = _restore_faces_frame(
+        if mode == "face" or (face_cfg is not None and face_cfg.face_enhancement_enabled):
+            with _CACHE.lock:
+                rendered, _face_tag = _restore_faces_frame(
+                    rendered,
+                    backend=face_backend,
+                    roi_box=face_roi,
+                    fidelity_weight=float(face_cfg.fidelity) if face_cfg is not None else 0.7,
+                    active_boxes=active_boxes,
+                    brush_mask=brush_mask,
+                )
+        if face_cfg is not None and face_cfg.face_identity_lock_enabled:
+            rendered = _identity_lock_ws_frame(
                 rendered,
-                backend=face_backend,
-                roi_box=face_roi,
-                fidelity_weight=float(face_cfg.fidelity) if face_cfg is not None else 0.7,
-                active_boxes=active_boxes,
-                brush_mask=brush_mask,
+                request=request,
+                selected_index=selected_index,
+                source_path=Path(request.path),
+                media_kind=media_kind or request.media_kind,
+                runtime=runtime,
             )
         if not needs_demosaic and not needs_deblur:
             temporal_used = 1
 
-    if needs_upscale and (tier == 2 or mode == "upscale"):
+    if needs_upscale and (tier == 2 or mode == "upscale" or mode == "convert"):
         cancel_check()
         try:
             import torch
@@ -3722,6 +3987,16 @@ def _run_native_ws_specialist_pass(
                 rendered = _resize_lanczos(rendered, round(w * float(request.scale_factor)), round(h * float(request.scale_factor)), av, np)
         if not needs_demosaic and not needs_deblur and not needs_face:
             temporal_used = 1
+
+    if mode == "subtitle" or request.subtitle_preview is not None:
+        rendered = _render_ws_subtitle_preview(
+            rendered,
+            request=request,
+            selected_index=selected_index,
+            source_path=Path(request.path),
+            media_kind=media_kind or request.media_kind,
+            runtime=runtime,
+        )
 
     cancel_check()
     return rendered, temporal_used

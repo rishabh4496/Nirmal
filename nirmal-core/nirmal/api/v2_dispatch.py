@@ -366,7 +366,15 @@ class V2JobDispatcher:
             if result["snapshot"]["state"] == "stopping":
                 token = self._active_jobs.get(job_id)
                 if token is not None:
-                    await self._send_stop_notification(job_id, token)
+                    try:
+                        await self._send_stop_notification(job_id, token)
+                    except Exception as exc:
+                        logger.warning(
+                            "V2 Stop was committed but worker notification failed for job %s.",
+                            job_id,
+                            exc_info=exc,
+                            extra={"source": "job", "job_id": job_id},
+                        )
                 else:
                     snapshot = await asyncio.to_thread(self._store.complete_v2_stop, job_id)
                     return {"changed": result["changed"], "snapshot": snapshot}
@@ -425,7 +433,15 @@ class V2JobDispatcher:
                 if snapshot["state"] == "stopping":
                     token = self._active_jobs.get(job_id)
                     if token is not None:
-                        await self._send_stop_notification(job_id, token)
+                        try:
+                            await self._send_stop_notification(job_id, token)
+                        except Exception as exc:
+                            logger.warning(
+                                "V2 batch Stop was committed but worker notification failed for job %s.",
+                                job_id,
+                                exc_info=exc,
+                                extra={"source": "job", "job_id": job_id},
+                            )
                     else:
                         await asyncio.to_thread(self._store.complete_v2_stop, job_id)
             result["snapshot"] = await asyncio.to_thread(self._store.get_v2_batch, batch_id)
