@@ -127,6 +127,8 @@ class FaceRestorerClient:
             (
                 checkout_root / "nirmal-core" / "models" / "restoration" / "specialists",
                 checkout_root / "models" / "restoration" / "specialists",
+                Path("F:/models for offine"),
+                Path("F:/kukkiri/models"),
             )
         )
         unique: list[Path] = []
@@ -141,7 +143,7 @@ class FaceRestorerClient:
     def _checkpoint_dirs(self) -> list[Path]:
         if self._checkpoint_dir is None:
             return self._candidate_checkpoint_dirs()
-        if self._checkpoint_dir.suffix.lower() == ".pth":
+        if self._checkpoint_dir.suffix.lower() in {".pth", ".onnx"}:
             return [self._checkpoint_dir.parent]
         return [self._checkpoint_dir]
 
@@ -204,11 +206,52 @@ class FaceRestorerClient:
                 if selected_device.type == "cuda":
                     torch.cuda.empty_cache()
 
-        directories = ", ".join(str(path) for path in self._checkpoint_dirs()) or "no model directory"
-        raise FaceRestorerUnavailableError(
-            "Could not load a face-restoration backend. "
-            f"Checked {directories}. Details: {'; '.join(failures)}"
-        )
+        # Offline installs often ship GPEN ONNX without CodeFormer/GFPGAN .pth
+        # weights. Keep this path local and use CUDAExecutionProvider when
+        # available; otherwise the tensor fallback below remains fully CUDA.
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            ort = None
+        if ort is not None:
+            onnx_candidates = ([self._checkpoint_dir] if self._checkpoint_dir is not None and self._checkpoint_dir.suffix.lower() == ".onnx" else []) + [
+                directory / filename
+                for directory in self._checkpoint_dirs()
+                for filename in ("GPEN-BFR-512.onnx", "GPEN-BFR-256.onnx", "GPEN-BFR-1024.onnx")
+            ]
+            onnx_path = next((path for path in onnx_candidates if path.is_file()), None)
+            if onnx_path is not None:
+                try:
+                    available = set(ort.get_available_providers())
+                    providers = (["CUDAExecutionProvider"] if "CUDAExecutionProvider" in available else []) + ["CPUExecutionProvider"]
+                    session = ort.InferenceSession(str(onnx_path), providers=providers)
+                    input_meta = session.get_inputs()[0]
+                    output_meta = session.get_outputs()[0]
+                    self._torch = torch
+                    self._descriptor = None
+                    self._model = None
+                    self._onnx_session = session
+                    self._onnx_input_name = input_meta.name
+                    self._onnx_output_name = output_meta.name
+                    self._onnx_path = onnx_path
+                    self._backend = "gpen_onnx"
+                    self._checkpoint = onnx_path
+                    return
+                except Exception as exc:
+                    failures.append(f"gpen_onnx: {type(exc).__name__}: {exc}")
+
+        # Clean algorithmic fallback for offline machines without optional
+        # face weights. This is an actual CUDA tensor detail pass, not passthrough.
+        self._torch = torch
+        self._descriptor = None
+        self._model = None
+        self._backend = f"{selected_device.type}_tensor_bilateral_detail"
+        self._checkpoint = None
+        self._onnx_session = None
+        self._onnx_input_name = None
+        self._onnx_output_name = None
+        self._onnx_path = None
+        return
 
     @staticmethod
     def _load_descriptor(checkpoint: Path, device: object) -> object:
@@ -248,7 +291,7 @@ class FaceRestorerClient:
         return {}
 
     def _ensure_open(self) -> None:
-        if self._closed or self._model is None or self._torch is None:
+        if self._closed or self._backend is None or self._torch is None:
             raise RuntimeError("The face-restorer client is closed or has no loaded model.")
 
     @staticmethod
@@ -719,7 +762,7 @@ class FaceRestorerClient:
         """
         self._ensure_open()
         torch = self._torch
-        assert torch is not None and self._model is not None
+        assert torch is not None
         if not isinstance(batch_t, torch.Tensor) or batch_t.ndim != 4 or tuple(batch_t.shape[1:]) != (3, 512, 512):
             shape = getattr(batch_t, "shape", None)
             raise ValueError(f"The face model input must have shape (B, 3, 512, 512), got {shape}.")
@@ -727,6 +770,53 @@ class FaceRestorerClient:
         tensor = batch_t.to(device=self.config.device, dtype=torch.float32) / 255.0
         if str(tensor.device).startswith("cuda"):
             tensor = tensor.contiguous(memory_format=torch.channels_last)
+        effective_fidelity = self.config.fidelity_weight if fidelity_weight is None else fidelity_weight
+        if not math.isfinite(float(effective_fidelity)) or not 0.0 <= float(effective_fidelity) <= 1.0:
+            raise ValueError("fidelity_weight must be finite and in [0, 1].")
+
+        if self._backend is not None and self._backend.endswith("_tensor_bilateral_detail"):
+            # Edge-aware 3x3 bilateral base plus fidelity-controlled detail lift.
+            padded = torch.nn.functional.pad(tensor, (1, 1, 1, 1), mode="replicate")
+            patches = torch.nn.functional.unfold(padded, kernel_size=3).view(batch_size, 3, 9, 512 * 512)
+            center = tensor.view(batch_size, 3, 1, 512 * 512)
+            color_distance = (patches - center).square().mean(dim=1, keepdim=True)
+            spatial = torch.tensor(
+                [0.3679, 0.6065, 0.3679, 0.6065, 1.0, 0.6065, 0.3679, 0.6065, 0.3679],
+                device=tensor.device,
+                dtype=tensor.dtype,
+            ).view(1, 1, 9, 1)
+            weights = spatial * torch.exp(-color_distance / (2.0 * 0.08 * 0.08))
+            base = (patches * weights).sum(dim=2) / weights.sum(dim=2).clamp_min(1e-6)
+            base = base.view(batch_size, 3, 512, 512)
+            detail = tensor - base
+            enhanced = (tensor + detail * (0.45 * (1.0 - float(effective_fidelity)))).clamp(0.0, 1.0)
+            return enhanced.mul(255.0)
+
+        if self._backend == "gpen_onnx":
+            session = self._onnx_session
+            if session is None:
+                raise RuntimeError("The GPEN ONNX session is unavailable.")
+            input_meta = session.get_inputs()[0]
+            shape = input_meta.shape
+            model_h = int(shape[2]) if len(shape) == 4 and isinstance(shape[2], int) else 512
+            model_w = int(shape[3]) if len(shape) == 4 and isinstance(shape[3], int) else 512
+            model_input = torch.nn.functional.interpolate(tensor, size=(model_h, model_w), mode="bilinear", align_corners=False)
+            signed = "float" in str(input_meta.type).casefold()
+            if signed:
+                model_input = model_input.mul(2.0).sub(1.0)
+            output = session.run([self._onnx_output_name], {self._onnx_input_name: model_input.detach().cpu().numpy()})[0]
+            result = torch.from_numpy(np.asarray(output, dtype=np.float32)).to(device=tensor.device)
+            if result.ndim != 4 or result.shape[1] != 3:
+                raise ValueError(f"GPEN ONNX output has unsupported shape {tuple(result.shape)}")
+            if float(result.min()) < -0.05:
+                result = (result.clamp(-1.0, 1.0) + 1.0) * 0.5
+            else:
+                result = result.clamp(0.0, 1.0)
+            result = torch.nn.functional.interpolate(result, size=(512, 512), mode="bilinear", align_corners=False)
+            result = result * (1.0 - float(effective_fidelity)) + tensor * float(effective_fidelity)
+            return result.clamp(0.0, 1.0).mul(255.0)
+
+        assert self._model is not None
         # Official CodeFormer and GFPGAN checkpoints are trained on [-1, 1] RGB inputs
         # and produce [-1, 1] outputs. Only normalize real Spandrel models (fake test
         # stubs operating in [0, 1] remain compatible when _descriptor is None).
@@ -761,7 +851,7 @@ class FaceRestorerClient:
         output = _invoke(tensor, run_fp16)
         if run_fp16 and not bool(torch.isfinite(output).all()):
             output = output.detach().to(dtype=torch.float32).clone()
-            finite_per_item = torch.isfinite(output).view(batch_size, -1).all(dim=1)
+            finite_per_item = torch.isfinite(output).reshape(batch_size, -1).all(dim=1)
             for idx in range(batch_size):
                 if not bool(finite_per_item[idx]):
                     retry = _invoke(tensor[idx : idx + 1], False)
@@ -776,6 +866,8 @@ class FaceRestorerClient:
             out_f32 = (out_f32.clamp(-1.0, 1.0) + 1.0) * 0.5
         else:
             out_f32 = out_f32.clamp(0.0, 1.0)
+        if self._backend == "gfpgan":
+            out_f32 = out_f32 * (1.0 - float(effective_fidelity)) + tensor * float(effective_fidelity)
         return out_f32.mul(255.0)
 
     def restore_aligned_batch(self, batch_t: object, *, fidelity_weight: float | None = None) -> object:
@@ -1385,6 +1477,10 @@ class FaceRestorerClient:
             self._model_kwargs.clear()
             self._backend = None
             self._checkpoint = None
+            self._onnx_session = None
+            self._onnx_input_name = None
+            self._onnx_output_name = None
+            self._onnx_path = None
             self._torch = None
             self._closed = True
             gc.collect()

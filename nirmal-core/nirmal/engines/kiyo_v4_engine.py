@@ -577,20 +577,32 @@ def _resize_nchw(torch: Any, tensor: Any, size: tuple[int, int]) -> Any:
 
 
 def _fit_to_canvas(np: Any, torch: Any, frames: Any) -> tuple[Any, tuple[int, int, int, int, int, int]]:
-    """Pad NHWC frames for BasicVSR++ without resampling native source pixels."""
+    """Aspect-fit NHWC RGB frames to a padded 256px BasicVSR++ canvas."""
     _, src_h, src_w, _ = frames.shape
-    canvas_h = max(256, ((src_h + 3) // 4) * 4)
-    canvas_w = max(256, ((src_w + 3) // 4) * 4)
-    top = (canvas_h - src_h) // 2
-    left = (canvas_w - src_w) // 2
-    bottom = canvas_h - src_h - top
-    right = canvas_w - src_w - left
+    scale = min(256.0 / float(src_h), 256.0 / float(src_w))
+    fit_h = max(1, min(256, int(round(src_h * scale))))
+    fit_w = max(1, min(256, int(round(src_w * scale))))
+    source = torch.from_numpy(np.array(frames, copy=True, order="C")).permute(0, 3, 1, 2).to(dtype=torch.float32)
+    if (fit_h, fit_w) != (src_h, src_w):
+        mode = "area" if scale < 1.0 else "bilinear"
+        source = torch.nn.functional.interpolate(
+            source,
+            size=(fit_h, fit_w),
+            mode=mode,
+            **({"align_corners": False} if mode == "bilinear" else {}),
+        )
+    fitted = source.round().clamp(0.0, 255.0).to(dtype=torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+    canvas_h = canvas_w = 256
+    top = (canvas_h - fit_h) // 2
+    left = (canvas_w - fit_w) // 2
+    bottom = canvas_h - fit_h - top
+    right = canvas_w - fit_w - left
     canvas = np.pad(
-        np.ascontiguousarray(frames),
+        np.ascontiguousarray(fitted),
         ((0, 0), (top, bottom), (left, right), (0, 0)),
         mode="edge",
     )
-    return np.ascontiguousarray(canvas), (src_h, src_w, top, left, src_h, src_w)
+    return np.ascontiguousarray(canvas), (fit_h, fit_w, top, left, src_h, src_w)
 
 
 def _unfit_from_canvas(torch: Any, frames: Any, geometry: tuple[int, int, int, int, int, int]) -> Any:

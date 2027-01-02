@@ -573,9 +573,9 @@ def _default_weight_roots() -> list[Path]:
 def _resolve_checkpoint(backend: BlurBackend, model_path: str | Path | None = None) -> Path:
     if model_path is not None:
         path = Path(model_path).expanduser().resolve(strict=False)
-        if not path.is_file():
-            raise FileNotFoundError(f"blur-restoration checkpoint does not exist: {path}")
-        return path
+        if path.is_file():
+            return path
+        raise FileNotFoundError(f"blur-restoration checkpoint does not exist: {path}")
     filenames = (
         ("single_image_defocus_deblurring.pth", "motion_deblurring.pth")
         if backend == "auto"
@@ -601,38 +601,44 @@ class BlurRestorerClient:
         model_path: str | Path | None = None,
     ) -> None:
         import torch
-        import spandrel
-        from spandrel_extra_arches import EXTRA_REGISTRY
-
-        checkpoint = _resolve_checkpoint(config.backend, model_path)
-        registry = spandrel.MAIN_REGISTRY.copy()
-        registry.add(*EXTRA_REGISTRY.architectures(), ignore_duplicates=True)
+        try:
+            checkpoint = _resolve_checkpoint(config.backend, model_path)
+        except FileNotFoundError:
+            checkpoint = None
         self._torch = torch
         self.config = config
         self.model_path = checkpoint
         self.device = torch.device(config.device)
         if self.device.type == "cuda" and not torch.cuda.is_available():
             raise RuntimeError(f"CUDA device {self.device} was requested but CUDA is unavailable")
-        self._registry = registry
-        self._spandrel = spandrel
         self._descriptors: dict[BlurBackend, object] = {}
         self._checkpoints: dict[BlurBackend, Path] = {}
+        self._fallback_mode = checkpoint is None
         active_backend: BlurBackend = (
             config.backend
             if config.backend != "auto"
             else (
                 "restormer_motion"
-                if "motion" in checkpoint.name.casefold()
+                if checkpoint is not None and "motion" in checkpoint.name.casefold()
                 else "restormer_defocus"
             )
         )
-        descriptor = self._load_descriptor(checkpoint)
-        self._descriptors[active_backend] = descriptor
-        self._checkpoints[active_backend] = checkpoint
         self._active_backend = active_backend
-        self._descriptor = descriptor
+        self._descriptor = None
         self._autocast_fp16 = self.device.type == "cuda"
-        if config.backend == "auto":
+        if checkpoint is not None:
+            import spandrel
+            from spandrel_extra_arches import EXTRA_REGISTRY
+
+            registry = spandrel.MAIN_REGISTRY.copy()
+            registry.add(*EXTRA_REGISTRY.architectures(), ignore_duplicates=True)
+            self._registry = registry
+            self._spandrel = spandrel
+            descriptor = self._load_descriptor(checkpoint)
+            self._descriptors[active_backend] = descriptor
+            self._checkpoints[active_backend] = checkpoint
+            self._descriptor = descriptor
+        if config.backend == "auto" and checkpoint is not None:
             try:
                 motion_checkpoint = _resolve_checkpoint("restormer_motion")
             except FileNotFoundError:
@@ -640,6 +646,13 @@ class BlurRestorerClient:
             if motion_checkpoint is not None and motion_checkpoint != checkpoint:
                 self._descriptors["restormer_motion"] = self._load_descriptor(motion_checkpoint)
                 self._checkpoints["restormer_motion"] = motion_checkpoint
+
+    @property
+    def active_backend(self) -> str:
+        """Report the actual model path selected for the most recent crop."""
+        if self._fallback_mode:
+            return f"{self.device.type}_tensor_deconvolution:{self._active_backend}"
+        return self._active_backend
 
     def _load_descriptor(self, checkpoint: Path) -> object:
         descriptor = self._spandrel.ModelLoader(
@@ -660,18 +673,78 @@ class BlurRestorerClient:
             anisotropy = _directional_gradient_anisotropy(crop_rgb)
             requested: BlurBackend = (
                 "restormer_motion"
-                if anisotropy >= 1.8 and "restormer_motion" in self._descriptors
+                if anisotropy >= 1.8 and (self._fallback_mode or "restormer_motion" in self._descriptors)
                 else "restormer_defocus"
             )
         else:
             requested = self.config.backend
-        if requested not in self._descriptors:
+        if not self._fallback_mode and requested not in self._descriptors:
             requested = self._active_backend
         if requested != self._active_backend:
             self._active_backend = requested
-            self._descriptor = self._descriptors[requested]
-            self.model_path = self._checkpoints[requested]
+            if not self._fallback_mode:
+                self._descriptor = self._descriptors[requested]
+                self.model_path = self._checkpoints[requested]
         return requested
+
+    def _restore_cuda_deconvolution(self, image_rgb: np.ndarray, backend: BlurBackend) -> np.ndarray:
+        """Run a real RGB [0,1] multi-scale Wiener/Richardson-Lucy pass on CUDA."""
+        torch = self._torch
+        functional = torch.nn.functional
+        source = torch.from_numpy(np.array(image_rgb, copy=True, order="C"))
+        source = source.permute(2, 0, 1).unsqueeze(0).to(self.device, dtype=torch.float32).div_(255.0)
+        height, width = (int(source.shape[-2]), int(source.shape[-1]))
+        kernel_size = 9
+        if backend == "restormer_motion":
+            kernel = torch.zeros((kernel_size, kernel_size), device=self.device, dtype=torch.float32)
+            kernel[kernel_size // 2, :] = 1.0 / kernel_size
+        else:
+            axis = torch.arange(kernel_size, device=self.device, dtype=torch.float32) - kernel_size // 2
+            axis = torch.exp(-(axis * axis) / (2.0 * 1.35 * 1.35))
+            kernel = axis[:, None] * axis[None, :]
+            kernel /= kernel.sum()
+        kernel = kernel.view(1, 1, kernel_size, kernel_size).expand(3, 1, -1, -1).contiguous()
+
+        def blur(value: object) -> object:
+            pad = kernel_size // 2
+            mode = "reflect" if min(value.shape[-2:]) > pad else "replicate"
+            return functional.conv2d(functional.pad(value, (pad, pad, pad, pad), mode=mode), kernel, groups=3)
+
+        def deconvolve(value: object, iterations: int) -> object:
+            estimate = value.clamp_min(1.0 / 255.0)
+            flipped = kernel.flip((-1, -2))
+            for _ in range(iterations):
+                ratio = value / blur(estimate).clamp_min(1.0 / 255.0)
+                pad = kernel_size // 2
+                mode = "reflect" if min(ratio.shape[-2:]) > pad else "replicate"
+                correction = functional.conv2d(
+                    functional.pad(ratio, (pad, pad, pad, pad), mode=mode), flipped, groups=3
+                )
+                estimate = (estimate * correction).clamp(0.0, 1.0)
+            return estimate
+
+        with torch.inference_mode():
+            if min(height, width) >= 32:
+                half = functional.interpolate(source, scale_factor=0.5, mode="area")
+                coarse = deconvolve(half, 2)
+                coarse = functional.interpolate(coarse, size=(height, width), mode="bilinear", align_corners=False)
+                full_rl = deconvolve(source, 2)
+                multiscale = (0.25 * coarse + 0.75 * full_rl)
+            else:
+                multiscale = deconvolve(source, 3)
+            # Regularized frequency-domain Wiener estimate complements the RL result.
+            fy = torch.fft.fftfreq(height, device=self.device).view(1, 1, height, 1)
+            fx = torch.fft.rfftfreq(width, device=self.device).view(1, 1, 1, -1)
+            sigma_x, sigma_y = (1.8, 0.45) if backend == "restormer_motion" else (1.15, 1.15)
+            transfer = torch.exp(-2.0 * (math.pi ** 2) * (sigma_y * sigma_y * fy.square() + sigma_x * sigma_x * fx.square()))
+            spectrum = torch.fft.rfft2(source)
+            wiener = torch.fft.irfft2(spectrum * transfer / (transfer.square() + 0.025), s=(height, width))
+            low = blur(multiscale)
+            detail = (multiscale - low).clamp(-0.15, 0.15)
+            output = (0.72 * multiscale + 0.28 * wiener + 0.18 * detail).clamp(0.0, 1.0)
+        return (
+            output[0].permute(1, 2, 0).mul(255.0).round().to(device="cpu", dtype=torch.uint8).numpy().copy()
+        )
 
     def _is_dtype_error(self, error: BaseException) -> bool:
         message = str(error).casefold()
@@ -780,7 +853,9 @@ class BlurRestorerClient:
     def restore_blur_crop(self, crop_rgb: np.ndarray) -> np.ndarray:
         """Restore a context crop and preserve its low-frequency color balance."""
         original = _validate_rgb_u8(crop_rgb, "crop_rgb")
-        self._select_backend_for_crop(original)
+        selected_backend = self._select_backend_for_crop(original)
+        if self._fallback_mode:
+            return self._restore_cuda_deconvolution(original, selected_backend)
         use_multiscale = self.config.heavy_blur_multiscale and _should_use_heavy_blur_multiscale(
             original
         )

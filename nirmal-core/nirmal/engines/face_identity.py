@@ -550,6 +550,8 @@ def _model_root_candidates(model_dir: str | Path | None) -> list[Path]:
         (
             checkout_root / "nirmal-core" / "models" / "restoration" / "specialists",
             checkout_root / "models" / "restoration" / "specialists",
+            Path("F:/models for offine"),
+            Path("F:/kukkiri/models"),
         )
     )
     unique: list[Path] = []
@@ -574,11 +576,20 @@ def resolve_face_model_path(
         if path.is_file():
             return path
         raise FileNotFoundError(f"Face identity model does not exist: {path}")
-    for root in _model_root_candidates(model_dir):
-        candidate = root / filename
+    aliases = {
+        "arcface_w600k_r50.onnx": ("buffalo_l/w600k_r50.onnx",),
+        "xseg_3.onnx": ("xseg.onnx", "xseg/xseg.onnx"),
+        "face_detection_yunet_2023mar.onnx": (
+            "scrfd_34g_gnkps.onnx",
+            "buffalo_l/det_10g.onnx",
+        ),
+    }
+    names = (filename, *aliases.get(filename.casefold(), ()))
+    candidates = [root / relative for root in _model_root_candidates(model_dir) for relative in names]
+    for candidate in candidates:
         if candidate.is_file():
             return candidate
-    searched = ", ".join(str(root / filename) for root in _model_root_candidates(model_dir))
+    searched = ", ".join(str(candidate) for candidate in candidates)
     raise FileNotFoundError(f"Could not find {filename}; searched: {searched or 'no local model roots'}")
 
 
@@ -778,6 +789,142 @@ class YuNet5PtDetector:
     def __enter__(self) -> YuNet5PtDetector:
         if self._closed:
             raise RuntimeError("The YuNet detector is closed.")
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        self.close()
+
+
+class Scrfd5PtDetector:
+    """Local ONNX Runtime decoder for SCRFD and buffalo_l detection models."""
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        score_threshold: float = 0.60,
+        nms_threshold: float = 0.30,
+        top_k: int = 5000,
+        session: object | None = None,
+        providers: Sequence[str] | None = None,
+        device: str = "auto",
+    ) -> None:
+        if not 0.0 <= score_threshold <= 1.0 or not 0.0 <= nms_threshold <= 1.0 or top_k < 1:
+            raise ValueError("SCRFD thresholds must be in [0, 1] and top_k must be positive")
+        self.model_path = Path(model_path)
+        self.score_threshold = float(score_threshold)
+        self.nms_threshold = float(nms_threshold)
+        self.top_k = int(top_k)
+        self._session = session if session is not None else _make_onnx_session(self.model_path, providers, device=device)
+        self._active_providers = _session_providers(self._session, providers)
+        inputs = self._session.get_inputs()
+        if len(inputs) != 1:
+            raise ValueError("SCRFD model must have exactly one image input")
+        self._input = inputs[0]
+        self._input_name = self._input.name
+        self._input_dtype = _input_numpy_dtype(self._input)
+        self._layout = _layout(self._input.shape)
+        self._height, self._width = _spatial_size(self._input.shape, self._layout, (640, 640))
+        self._output_names = [output.name for output in self._session.get_outputs()]
+        self._closed = False
+
+    @property
+    def active_providers(self) -> tuple[str, ...]:
+        return self._active_providers
+
+    def detect_all(self, image: np.ndarray, *, color_order: Literal["BGR", "RGB"] = "BGR") -> list[DetectedFace]:
+        if self._closed or self._session is None:
+            raise RuntimeError("The SCRFD detector is closed")
+        frame = np.asarray(image)
+        if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
+            raise ValueError("SCRFD input must be an HxWx3 uint8 image")
+        if color_order not in ("RGB", "BGR"):
+            raise ValueError("color_order must be 'BGR' or 'RGB'")
+        model = _resize_image(frame, self._height, self._width)
+        if color_order == "RGB":
+            model = model[..., ::-1]
+        value = (model.astype(np.float32) - 127.5) / 128.0
+        if self._layout == "NCHW":
+            value = value.transpose(2, 0, 1)
+        inputs = {self._input_name: np.ascontiguousarray(value[None], dtype=self._input_dtype)}
+        outputs = self._session.run(self._output_names, inputs)
+        heads: dict[tuple[str, int], np.ndarray] = {}
+        for name, output in zip(self._output_names, outputs):
+            match = re.search(r"(score|cls|bbox|kps)[_-]?(8|16|32)", name.casefold())
+            if match:
+                kind = "score" if match.group(1) in ("score", "cls") else match.group(1)
+                heads[(kind, int(match.group(2)))] = np.asarray(output)
+        boxes: list[np.ndarray] = []
+        landmarks: list[np.ndarray] = []
+        scores: list[np.ndarray] = []
+        for stride in (8, 16, 32):
+            if any((kind, stride) not in heads for kind in ("score", "bbox", "kps")):
+                continue
+            score = np.asarray(heads[("score", stride)], dtype=np.float32).reshape(-1)
+            if score.size and (float(score.min()) < 0.0 or float(score.max()) > 1.0):
+                score = 1.0 / (1.0 + np.exp(-np.clip(score, -40.0, 40.0)))
+            bbox = np.asarray(heads[("bbox", stride)], dtype=np.float32).reshape(-1, 4)
+            kps = np.asarray(heads[("kps", stride)], dtype=np.float32).reshape(-1, 10)
+            grid_h, grid_w = int(math.ceil(self._height / stride)), int(math.ceil(self._width / stride))
+            cells = grid_h * grid_w
+            anchors = score.size // cells if cells else 0
+            if anchors < 1 or score.size != bbox.shape[0] or score.size != kps.shape[0] or score.size != cells * anchors:
+                raise ValueError(f"SCRFD stride {stride} output heads have incompatible dimensions")
+            selected = np.flatnonzero(score >= self.score_threshold)
+            if not selected.size:
+                continue
+            yy, xx = np.divmod(selected // anchors, grid_w)
+            centers = np.column_stack(((xx + 0.5) * stride, (yy + 0.5) * stride)).astype(np.float32)
+            distances = bbox[selected] * float(stride)
+            boxes.append(np.column_stack((centers[:, 0] - distances[:, 0], centers[:, 1] - distances[:, 1], centers[:, 0] + distances[:, 2], centers[:, 1] + distances[:, 3])))
+            points = kps[selected].reshape(-1, 5, 2) * float(stride) + centers[:, None, :]
+            landmarks.append(points)
+            scores.append(score[selected])
+        if not scores:
+            return []
+        all_boxes = np.concatenate(boxes)
+        all_points = np.concatenate(landmarks)
+        all_scores = np.concatenate(scores)
+        order = np.argsort(-all_scores, kind="stable")[: self.top_k]
+        kept: list[int] = []
+        for index in order:
+            candidate = all_boxes[index]
+            if kept:
+                previous = all_boxes[kept]
+                left_top = np.maximum(previous[:, :2], candidate[:2])
+                right_bottom = np.minimum(previous[:, 2:], candidate[2:])
+                intersection = np.prod(np.maximum(right_bottom - left_top, 0.0), axis=1)
+                area = max(0.0, candidate[2] - candidate[0]) * max(0.0, candidate[3] - candidate[1])
+                prev_area = np.maximum(0.0, previous[:, 2] - previous[:, 0]) * np.maximum(0.0, previous[:, 3] - previous[:, 1])
+                if np.any(intersection / np.maximum(prev_area + area - intersection, 1e-12) > self.nms_threshold):
+                    continue
+            kept.append(int(index))
+        scale_x, scale_y = frame.shape[1] / self._width, frame.shape[0] / self._height
+        result: list[DetectedFace] = []
+        for index in kept:
+            box = all_boxes[index].copy()
+            box[[0, 2]] *= scale_x
+            box[[1, 3]] *= scale_y
+            points = all_points[index].copy()
+            points[:, 0] *= scale_x
+            points[:, 1] *= scale_y
+            result.append(DetectedFace(tuple(float(v) for v in box), float(all_scores[index]), points, _estimate_yaw(points), float(max(box[2] - box[0], box[3] - box[1]))))
+        return result
+
+    def detect(self, image: np.ndarray, *, color_order: Literal["BGR", "RGB"] = "BGR") -> DetectedFace | None:
+        faces = self.detect_all(image, color_order=color_order)
+        return max(faces, key=lambda face: (face.score, face.face_size_px), default=None)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._session = None
+        self._closed = True
+        _release_cuda_allocations()
+
+    def __enter__(self) -> Scrfd5PtDetector:
+        if self._closed:
+            raise RuntimeError("The SCRFD detector is closed")
         return self
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
@@ -1474,10 +1621,16 @@ class FaceIdentityLocker:
                     model_path=self.config.detection_model_path,
                     model_dir=self.config.model_dir,
                 )
+                detector_type = (
+                    Scrfd5PtDetector
+                    if detector_path.name.casefold() in {"scrfd_34g_gnkps.onnx", "det_10g.onnx"}
+                    else YuNet5PtDetector
+                )
                 detector = self._own(
-                    YuNet5PtDetector(
+                    detector_type(
                         detector_path,
                         score_threshold=self.config.detection_score_threshold,
+                        device="auto",
                     )
                 )
             self.detector = detector
@@ -1847,6 +2000,7 @@ __all__ = [
     "OnnxFaceSwapper",
     "XSegOcclusionMasker",
     "YuNet5PtDetector",
+    "Scrfd5PtDetector",
     "decode_yunet_outputs",
     "estimate_similarity_transform",
     "get_face_template",
