@@ -3,7 +3,8 @@
 Runs Nirmal Windows runtime bootstrap and Tauri packaging verification checks.
 
 .DESCRIPTION
-Coordinates:
+-BootstrapperOnly compiles the WPF preview, runs offline C# and screenshot tests, then validates the executable.
+The default workflow coordinates:
 1. Toolchain prerequisite audit (`packaging/check_windows_prereqs.ps1`)
 2. Optional isolated Python 3.12 core bootstrap + smoke check (`scripts/setup_core.ps1`)
 3. Clean Python core payload staging + validation + portable ZIP (`packaging/stage_core_bundle.ps1`)
@@ -20,6 +21,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build_windows_check.ps1 -Taur
 #>
 [CmdletBinding()]
 param(
+    [switch]$BootstrapperOnly,
     [switch]$BootstrapCore,
     [string]$CoreVenvDir = '',
     [switch]$NoEditable,
@@ -34,6 +36,15 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+
+if ($BootstrapperOnly) {
+    $bootstrapper = Join-Path $PSScriptRoot 'bootstrapper'
+    & "$bootstrapper\compile_bootstrapper.ps1" -SkipInno
+    & "$bootstrapper\tests\run.ps1"
+    & "$PSScriptRoot\validate_windows_assets.ps1" -Mode release -StagingDirectory "$bootstrapper\dist" -ExpectedExtensions '.exe'
+    if ($LASTEXITCODE -ne 0) { throw "WPF build verification failed ($LASTEXITCODE)" }
+    exit 0
+}
 
 $bundleList = @()
 if ($TauriMode -eq 'installers') {

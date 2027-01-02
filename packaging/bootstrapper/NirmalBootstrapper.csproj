@@ -3,13 +3,21 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
-    <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
+    <UseWPF>true</UseWPF>
+    <EnableDefaultPageItems>false</EnableDefaultPageItems>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
     <AssemblyName>NirmalBootstrapper</AssemblyName>
     <RootNamespace>Nirmal.Bootstrapper</RootNamespace>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ApplicationManifest>ui\app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\nirmal-studio\src-tauri\icons\icon.ico</ApplicationIcon>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="tests\**\*.cs" />
+    <EmbeddedResource Include="ui\*.xaml;*-assets.json" LogicalName="%(Filename)%(Extension)" />
+    <EmbeddedResource Include="..\..\licenses\INSTALLER_LICENSE.txt" LogicalName="license.txt" />
+    <EmbeddedResource Include="preview.stub" LogicalName="app-setup.exe" />
+  </ItemGroup>
 </Project>

@@ -20,22 +20,48 @@ Updated: 2026-12-29 (NIR-007 packaged-core bootstrap implementation)
 
 ## Commands
 
-### Stage 4 Windows bootstrapper and standalone offline bundle
+### Optical Prism WPF setup
 
-The frameless .NET 8 bootstrapper is built from `bootstrapper/NirmalBootstrapper.csproj` and launched by `windows/nirmal.iss`. `bootstrapper/runtime-assets.json` and `bootstrapper/model-assets.json` are strict Windows x64 catalogs: every asset has an HTTPS source, fixed size, SHA-256 digest, safe target path, and license metadata when acceptance is required. The bootstrapper offers online resumable setup, an adjacent `payloads/` offline bundle, and patch reuse after verifying installed-file digests. The optional `bootstrapper-theme.json` supplies `surface` and `accent` hex tokens; defaults are `#090A0D` and `#22D3EE`.
+The Windows x64 bootstrapper uses the .NET Framework 4.8 C# compiler and WPF. It embeds XAML, license text, the app icon, a per-monitor DPI manifest and pinned catalogs. The .NET 8 Windows project remains available as an alternate preview build. The framework preview and tests work without an SDK or Inno Setup.
 
-Build and publish prerequisites are checked separately from script/manifest validation. On hosts without `ISCC.exe` or a .NET SDK, the validator checks the Inno script, source manifests, project XML, icons, splash, and any available installer artwork, then reports compilation as pending. The Stage 4 policy is `VALIDATE_SCRIPTS_MANIFESTS_AND_FLAG`.
+Run from the repository root in Windows PowerShell.
 
 ```powershell
-# Publish the self-contained bootstrapper to the path consumed by nirmal.iss.
-dotnet publish packaging\bootstrapper\NirmalBootstrapper.csproj -c Release -o packaging\bootstrapper\publish
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\bootstrapper\compile_bootstrapper.ps1 -SkipInno
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\bootstrapper\tests\run.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\build_windows_check.ps1 -BootstrapperOnly
 
-# Compile with Inno Setup after the app executable and installer artwork are available.
-ISCC.exe packaging\windows\nirmal.iss
+# Preview only. The stub rejects a fresh install.
+$exe = Resolve-Path packaging\bootstrapper\dist\NirmalBootstrapper.exe
+& $exe --ui-demo
+& $exe --ui-demo=fail
+& $exe --ui-demo '--demo-gpu=NVIDIA RTX 3060,6144,621.47,WDDM'
+Start-Process -FilePath $exe -ArgumentList ('"--ui-shots=' + $env:TEMP + '\NirmalShots"') -WindowStyle Hidden -Wait
+```
 
-# Validate the release scripts, bootstrapper source manifests, icons, splash, and optional artwork.
-powershell -ExecutionPolicy Bypass -File packaging\validate_windows_assets.ps1 -Mode release -StagingDirectory <release-dir> -ExpectedExtensions .exe,.msi
+The tests compile the production engine and XAML, exercise local transfer fixtures, validate a portable cache, and decode the exported PNGs. Pass `-SkipShots` for the quick test loop. The screenshot demo uses sample transfers, hardware and outcomes. See [Welcome](windows/art/previews/01-welcome@100.png), [Options](windows/art/previews/02-options@100.png), [Custom](windows/art/previews/03-options-extras@100.png), [Installing](windows/art/previews/05-installing@100.png) and [Finished](windows/art/previews/10-finished@100.png).
 
+#### Building a distributable installer
+
+First stage the core with `stage_core_bundle.ps1` and build the Tauri release binary. The full build requires Inno Setup 6 with x64compatible support. Override its location with `-InnoCompiler` or pass alternate inputs with `-StudioExe` and `-CoreStage`. The normal build compiles an inner maintenance executable, wraps the shell, source payload, notices and maintenance tool in Inno, then embeds that installer in the outer WPF executable. The Inno bootstrap mode skips nested launches. Patches check the previous per-user version and folder. Offline Inno builds use a standalone installer and disk slices. Ship every slice together.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\bootstrapper\build.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\bootstrapper\build.ps1 -IsPatch yes -PatchFromVersion 1.7.0
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\bootstrapper\build.ps1 -IncludeRuntime yes -IncludeOfflineModels yes -PayloadDirectory D:\NirmalBundle\payloads
+```
+
+#### Installation and offline reuse
+
+- Use the **Mode** button or `--mode=auto|online|offline|patch`. Auto detects adjacent offline bundles. Offline never sends an HTTP request. Patch checks installed file hashes before reuse. The installer uses embedded HTTPS URLs and pins, including when loading a staged selection.
+- **Starter Fast** includes Kiyo v4, RF-DETR and SPAN. **Pro Studio** adds LTX, Restormer and RealPLKSR. **Full Cinema & Identity** adds CodeFormer, GFPGAN, Faster-Whisper Small and RealESRGAN. **Custom Selection** shows individual models. YuNet is always included. Kiyo brings in RF-DETR. VRAM badges describe the target profile.
+- **Read terms** opens the license summary and selected upstream links. Required runtime consent and applicable model restrictions are separate. For unattended maintenance, `--silent` requires `--accept-licenses` and, for restricted selections, `--accept-restricted`. It exits nonzero on incomplete verification.
+- Choose **Adopt existing weights folder**, pass `--adopt=D:\Weights`, or set `NIRMAL_ADOPT_WEIGHTS`. A populated saved model destination is scanned automatically. Size and SHA-256 decide reuse even for renamed files. Known but invalid filenames are reported. Matching GPEN files are imported locally, independently of the selected face backends. If another checkpoint occupies a destination, choose another model folder. Setup leaves the original untouched.
+- The HTTPS mirror field accepts a credential-free base URL serving each catalog `file_name` directly. An HTTPS reverse proxy can serve the same layout. Query strings, credentials and HTTP redirects are rejected. Pause stops stream consumption. Cancel retains resumable parts. The speed limit is in decimal MB/s.
+- **Keep offline installer cache for air-gapped PCs** writes a selection-specific directory under the download cache with both manifests, payloads and SHA256SUMS. Copy it and the matching full installer separately. Run `NirmalBootstrapper.exe --mode=offline --bundle=D:\NirmalBundle` on the destination. The cache holds the selected assets only. For a bundle of the entire catalog, use the offline stager below.
+- Setup saves UTF-8 `models.path`, `initial-model-picks.txt` and the verified asset ledger under `%LOCALAPPDATA%\Nirmal`. It checks WDDM and WebView2, probes the installed Python 3.12 CUDA runtime and core imports, runs FFmpeg and FFprobe, and rechecks model pins. Existing Studio interpreter settings are preserved. Review warnings in the setup log if they differ. These checks do not establish that an inference worker ran or that optional LTX and subtitle environments are ready.
+
+```powershell
 # Confirm all offline source archives match the two catalogs without writing an output bundle.
 powershell -ExecutionPolicy Bypass -File packaging\stage_offline_bundle.ps1 -PayloadDirectory <payload-dir> -OutputDirectory packaging\out\nirmal-offline -DryRun
 
