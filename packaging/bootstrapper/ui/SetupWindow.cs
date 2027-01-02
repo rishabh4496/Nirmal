@@ -143,7 +143,13 @@ namespace Nirmal.Bootstrapper.UI
             window.SizeChanged += delegate { Arrange(); };
             window.Closing += OnClosing;
             if (Application.Current != null)
-                Application.Current.SessionEnding += delegate { closing = true; if (cancellation != null) cancellation.Cancel(); };
+            {
+                Application.Current.SessionEnding += OnSessionEnding;
+                window.Closed += delegate
+                {
+                    if (Application.Current != null) Application.Current.SessionEnding -= OnSessionEnding;
+                };
+            }
             window.PreviewKeyDown += delegate(object sender, KeyEventArgs e)
             {
                 if (e.Key != Key.Escape) return;
@@ -153,6 +159,17 @@ namespace Nirmal.Bootstrapper.UI
             };
             Click("DialogKeep", delegate { CloseDialog(); });
             Click("DialogStop", delegate { StopInstall(); });
+        }
+
+        private void OnSessionEnding(object sender, SessionEndingCancelEventArgs e)
+        {
+            closing = true;
+            CancellationTokenSource source = cancellation;
+            if (source != null)
+            {
+                try { source.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
         }
 
         private void Click(string name, Action action) { Get<Button>(name).Click += delegate { action(); }; }
@@ -201,7 +218,7 @@ namespace Nirmal.Bootstrapper.UI
         {
             FrameworkElement slot = Part(screen == Screen.Installing ? "InstallSlot" : screen + "Slot");
             window.UpdateLayout();
-            Rect at = slot.IsVisible && slot.ActualWidth > 1
+            Rect at = slot.IsVisible && slot.ActualWidth > 1 && slot.ActualHeight > 1
                 ? slot.TransformToAncestor((Visual)Part("Root")).TransformBounds(new Rect(slot.RenderSize)) : Rect.Empty;
             FrameworkElement host = Part("PrismHost");
             int move = ++prismMoves;
@@ -277,10 +294,11 @@ namespace Nirmal.Bootstrapper.UI
             try { drives = await Task.Run(() => demo ? new List<DriveNeed> { new DriveNeed { Root = "C:", Free = 186000000000, Needed = catalog.RuntimeMinimum + 2 * catalog.Select(chosen.ModelKeys).Sum(a => a.Bytes), Uses = "Studio, runtime, models and downloads" } } : Preflight.Drives(chosen, catalog)); }
             catch (Exception error)
             {
+                if (lifetime.IsCancellationRequested) return;
                 if (request == driveRequest) ShowProblem(Preflight.Reason(error));
                 return;
             }
-            if (request != driveRequest) return;
+            if (lifetime.IsCancellationRequested || request != driveRequest) return;
             Label("WelcomeSpace").Text = Units.Size(drives.Sum(drive => drive.Needed));
             StackPanel list = Get<StackPanel>("DriveList");
             list.Children.Clear();

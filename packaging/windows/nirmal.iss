@@ -72,7 +72,11 @@ SignTool=SignToolCommand
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
+#if (IncludeRuntime == "yes") && (IncludeOfflineModels == "yes")
+Name: "online"; Description: "Offline full bundle mode (use bundled runtime and models)"; GroupDescription: "Bootstrap mode:"; Flags: exclusive
+#else
 Name: "online"; Description: "Online/automatic mode (download missing runtime and models)"; GroupDescription: "Bootstrap mode:"; Flags: exclusive
+#endif
 Name: "offline"; Description: "Install from the adjacent offline payload bundle"; GroupDescription: "Bootstrap mode:"; Flags: exclusive unchecked
 Name: "patch"; Description: "Reuse validated runtime and model assets from this installation"; GroupDescription: "Bootstrap mode:"; Flags: exclusive unchecked
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked

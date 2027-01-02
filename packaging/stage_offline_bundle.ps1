@@ -38,7 +38,7 @@ function Read-AssetManifest {
     param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Kind)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Manifest not found: $Path" }
     Assert-NotReparsePoint -Path $Path -Label 'asset manifest'
-    try { $manifest = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
+    try { $manifest = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { throw "Invalid JSON manifest: $Path" }
     $topKeys = @($manifest.PSObject.Properties.Name | Sort-Object -CaseSensitive)
     if (($topKeys -join ',') -cne 'assets,minimum_free_bytes,platform,schema_version') {
@@ -75,7 +75,7 @@ function Read-AssetManifest {
 }
 
 try {
-    $payloadRoot = [System.IO.Path]::GetFullPath($PayloadDirectory)
+    $payloadRoot = Resolve-InputPath -Path $PayloadDirectory
     if (-not (Test-Path -LiteralPath $payloadRoot -PathType Container)) { throw "Payload source directory not found: $payloadRoot" }
     Assert-NotReparsePoint -Path $payloadRoot -Label 'payload source directory'
     $runtimeFull = Resolve-InputPath -Path $RuntimeManifestPath
@@ -92,13 +92,16 @@ try {
         if ([int64]$file.Length -ne [int64]$asset.size_bytes) { throw "Payload size mismatch for $($asset.id)." }
         $actual = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
         if (-not [string]::Equals($actual, [string]$asset.sha256, [System.StringComparison]::Ordinal)) { throw "Payload SHA-256 mismatch for $($asset.id)." }
-        if ($byName.ContainsKey([string]$asset.file_name) -and $byName[[string]$asset.file_name].sha256 -cne [string]$asset.sha256) {
-            throw "Two asset records name the same payload with different hashes: $($asset.file_name)"
+        if ($byName.ContainsKey([string]$asset.file_name)) {
+            $existing = $byName[[string]$asset.file_name]
+            if ($existing.sha256 -cne [string]$asset.sha256 -or [int64]$existing.size_bytes -ne [int64]$asset.size_bytes) {
+                throw "Two asset records name the same payload with different hashes or sizes: $($asset.file_name)"
+            }
         }
         $byName[[string]$asset.file_name] = $asset
     }
 
-    $outputFull = [System.IO.Path]::GetFullPath($OutputDirectory)
+    $outputFull = Resolve-InputPath -Path $OutputDirectory
     if ($ValidateOnly) {
         if (Test-Path -LiteralPath $outputFull -PathType Container) {
             $validator = Join-Path $PSScriptRoot 'validate_windows_assets.ps1'
@@ -129,13 +132,16 @@ try {
     Copy-Item -LiteralPath $runtimeFull -Destination (Join-Path $outputFull 'runtime-assets.json')
     Copy-Item -LiteralPath $modelFull -Destination (Join-Path $outputFull 'model-assets.json')
 
-    $sumFiles = @()
+    $sumMap = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::Ordinal)
     foreach ($path in @(Get-ChildItem -LiteralPath $outputFull -File -Force) + @(Get-ChildItem -LiteralPath $payloadOutput -File -Force)) {
         $relative = [System.IO.Path]::GetFullPath($path.FullName).Substring($outputFull.TrimEnd('\').Length + 1).Replace('\', '/')
         $digest = (Get-FileHash -LiteralPath $path.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        $sumFiles += [pscustomobject]@{ Name = $relative; Hash = $digest }
+        $sumMap[$relative] = $digest
     }
-    $sumLines = foreach ($item in ($sumFiles | Sort-Object -Property Name -CaseSensitive)) { "$($item.Hash)  $($item.Name)" }
+    $sumKeys = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($k in $sumMap.Keys) { [void]$sumKeys.Add($k) }
+    $sumKeys.Sort([System.StringComparer]::Ordinal)
+    $sumLines = foreach ($name in $sumKeys) { "$($sumMap[$name])  $name" }
     [System.IO.File]::WriteAllText((Join-Path $outputFull 'SHA256SUMS'), (($sumLines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
     $validatorPath = Join-Path $PSScriptRoot 'validate_windows_assets.ps1'

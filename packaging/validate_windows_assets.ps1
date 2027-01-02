@@ -45,7 +45,7 @@ $ErrorActionPreference = 'Stop'
 
 function Read-OfflineAssetManifest {
     param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Kind)
-    try { $manifest = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
+    try { $manifest = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { throw "Offline asset manifest is invalid JSON: $Path" }
     $topKeys = @($manifest.PSObject.Properties.Name | Sort-Object -CaseSensitive)
     if (($topKeys -join ',') -cne 'assets,minimum_free_bytes,platform,schema_version') {
@@ -103,8 +103,11 @@ function Invoke-OfflineBundleValidation {
     $expectedAssets = @($runtime.assets) + @($models.assets)
     $names = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($asset in $expectedAssets) {
-        if ($names.ContainsKey([string]$asset.file_name) -and $names[[string]$asset.file_name].sha256 -cne [string]$asset.sha256) {
-            throw "Two offline asset records disagree about payload $($asset.file_name)."
+        if ($names.ContainsKey([string]$asset.file_name)) {
+            $existing = $names[[string]$asset.file_name]
+            if ($existing.sha256 -cne [string]$asset.sha256 -or [int64]$existing.size_bytes -ne [int64]$asset.size_bytes) {
+                throw "Two offline asset records disagree about payload $($asset.file_name)."
+            }
         }
         $names[[string]$asset.file_name] = $asset
     }
@@ -127,13 +130,18 @@ function Invoke-OfflineBundleValidation {
     if (@(Get-ChildItem -LiteralPath $root -Directory -Force | Where-Object { $_.Name -cne 'payloads' }).Count -gt 0) { throw 'Offline bundle root has an unexpected directory.' }
 
     $sumInputs = @(Get-ChildItem -LiteralPath $root -File -Force | Where-Object { $_.Name -cne 'SHA256SUMS' }) + @(Get-ChildItem -LiteralPath $payloadRoot -File -Force)
-    $expectedLines = foreach ($file in ($sumInputs | ForEach-Object {
-        $relative = if ($_.DirectoryName -ieq $root) { $_.Name } else { 'payloads/' + $_.Name }
-        [pscustomobject]@{ Name = $relative; Path = $_.FullName }
-    } | Sort-Object -Property Name -CaseSensitive)) {
-        "{0}  {1}" -f (Get-FileHash -LiteralPath $file.Path -Algorithm SHA256).Hash.ToLowerInvariant(), $file.Name
+    $byRel = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::Ordinal)
+    foreach ($file in $sumInputs) {
+        $relative = if ($file.DirectoryName -ieq $root) { $file.Name } else { 'payloads/' + $file.Name }
+        $byRel[$relative] = $file.FullName
     }
-    $actualLines = @(Get-Content -LiteralPath $sumsPath)
+    $sumKeys = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($k in $byRel.Keys) { [void]$sumKeys.Add($k) }
+    $sumKeys.Sort([System.StringComparer]::Ordinal)
+    $expectedLines = foreach ($relative in $sumKeys) {
+        "{0}  {1}" -f (Get-FileHash -LiteralPath $byRel[$relative] -Algorithm SHA256).Hash.ToLowerInvariant(), $relative
+    }
+    $actualLines = @(Get-Content -LiteralPath $sumsPath -Encoding UTF8)
     if (($actualLines -join "`n") -cne (@($expectedLines) -join "`n")) { throw 'SHA256SUMS does not match the offline bundle files.' }
     Write-Output ("Validated offline bundle: {0} payload file(s), 2 pinned manifests, SHA256SUMS verified" -f $names.Count)
 }
@@ -151,7 +159,7 @@ function Invoke-SourcePackagingValidation {
     $project = Join-Path $Root 'packaging\bootstrapper\NirmalBootstrapper.csproj'
     $bootstrapperDir = Join-Path $Root 'packaging\bootstrapper'
     foreach ($path in @($iss, $runtimeManifest, $modelManifest, $project)) { if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required source packaging file is missing: $path" } }
-    $issText = Get-Content -LiteralPath $iss -Raw
+    $issText = Get-Content -LiteralPath $iss -Raw -Encoding UTF8
     foreach ($section in @('Setup', 'Files', 'Icons', 'Run', 'Code', 'UninstallDelete')) {
         if ($issText -notmatch ("(?m)^\[" + [regex]::Escape($section) + "\]")) { throw "Inno Setup script is missing [$section]." }
     }
@@ -160,7 +168,7 @@ function Invoke-SourcePackagingValidation {
     }
     $runtime = Read-OfflineAssetManifest -Path $runtimeManifest -Kind 'runtime'
     $models = Read-OfflineAssetManifest -Path $modelManifest -Kind 'model'
-    [xml]$projectXml = Get-Content -LiteralPath $project -Raw
+    [xml]$projectXml = Get-Content -LiteralPath $project -Raw -Encoding UTF8
     if ($projectXml.Project.PropertyGroup.TargetFramework -notcontains 'net8.0-windows' -or $projectXml.Project.PropertyGroup.UseWindowsForms -notcontains 'true') {
         throw 'Bootstrapper project must target .NET 8 Windows Forms.'
     }
@@ -197,7 +205,7 @@ function Invoke-SourcePackagingValidation {
     }
     $splash = Join-Path $Root 'nirmal-studio\splash\index.html'
     if (-not (Test-Path -LiteralPath $splash -PathType Leaf)) { throw 'First-boot splash HTML is missing.' }
-    $splashText = Get-Content -LiteralPath $splash -Raw
+    $splashText = Get-Content -LiteralPath $splash -Raw -Encoding UTF8
     if ($splashText -notmatch '(?i)#090a0d') { throw 'First-boot splash does not use the Optical Prism obsidian background.' }
 
     $artDir = Join-Path $Root 'packaging\windows\art'
@@ -214,8 +222,20 @@ function Invoke-SourcePackagingValidation {
     $sdkList = @()
     if ($dotnet) { $sdkList = @(& $dotnet.Source --list-sdks 2>$null) }
     $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    $isccPath = if ($iscc) { $iscc.Source } else { $null }
+    if (-not $isccPath) {
+        $isccCandidates = @()
+        if ($env:LOCALAPPDATA) {
+            $isccCandidates += (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+            $isccCandidates += (Join-Path $env:LOCALAPPDATA 'Programs\Antigravity IDE\resources\app\node_modules\innosetup\bin\ISCC.exe')
+        }
+        $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+        if ($programFilesX86) { $isccCandidates += (Join-Path $programFilesX86 'Inno Setup 6\ISCC.exe') }
+        if ($env:ProgramFiles) { $isccCandidates += (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe') }
+        $isccPath = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    }
     if ($sdkList.Count -eq 0) { Write-Warning 'Bootstrapper compile pending: no .NET SDK is installed (manifest/source validation passed).' }
-    if ($null -eq $iscc) { Write-Warning 'Inno compile pending: ISCC.exe is not installed (manifest/source validation passed).' }
+    if (-not $isccPath) { Write-Warning 'Inno compile pending: ISCC.exe is not installed (manifest/source validation passed).' }
     Write-Output ("Validated Stage 4 source packaging: {0} runtime assets, {1} model assets, 6 PNG/ICO icon checks" -f $runtime.assets.Count, $models.assets.Count)
 }
 
@@ -366,7 +386,7 @@ function Get-ZipEntryIssue {
                 return "Core portable ZIP contains native binary library ($entryExt): $rawName"
             }
             if ($entry.Length -eq 0) {
-                if (-not ($ValidationMode -eq 'core-stage' -and $leafName -eq '__init__.py')) {
+                if (-not (($ValidationMode -eq 'core-stage' -or $isCorePortable) -and $leafName -eq '__init__.py')) {
                     return "ZIP contains empty file: $rawName"
                 }
             }
@@ -530,7 +550,7 @@ try {
         }
         $stageManifestPath = Join-Path $stageRoot 'stage-manifest.json'
         try {
-            $stageManifest = Get-Content -LiteralPath $stageManifestPath -Raw | ConvertFrom-Json
+            $stageManifest = Get-Content -LiteralPath $stageManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
         }
         catch {
             throw 'Core-stage manifest is missing or invalid JSON.'

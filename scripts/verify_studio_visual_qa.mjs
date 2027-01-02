@@ -632,6 +632,17 @@ function readBackdrop() {
   }
 }
 
+function readRenderingState() {
+  const el = document.querySelector('.op-studio-root > [data-optical-mode]')
+  const canvas = document.querySelector('.op-studio-root > [data-optical-mode] > canvas')
+  return {
+    rendering: document.documentElement.hasAttribute('data-rendering'),
+    calm: document.documentElement.hasAttribute('data-calm'),
+    paused: el ? el.getAttribute('data-optical-paused') : null,
+    canvasMounted: Boolean(canvas),
+  }
+}
+
 /**
  * Installs a one-time wrapper around window.requestAnimationFrame that counts calls and
  * attributes each call to the bundle file that made it. Returns the running totals.
@@ -882,7 +893,8 @@ async function runCombo(driver, viewport, theme, url, outDir) {
       if (theme.id === 'reference-obsidian') {
         const backdropIdle = await page.evaluate(inPage(readBackdrop))
         const idle = await measureRafCalls(page)
-        check('scene-zero-gpu-autopause', idle.count === 0,
+        check('scene-zero-gpu-autopause',
+          idle.count === 0 && Boolean(backdropIdle) && backdropIdle.paused === 'true',
           `rafCalls=${idle.count} over ${RAF_WINDOW_MS} ms idle (default motion) scene-paused=${backdropIdle ? backdropIdle.paused : 'missing'} callers=${JSON.stringify(idle.sources)}`)
 
         await page.setReducedMotion('reduce')
@@ -890,15 +902,39 @@ async function runCombo(driver, viewport, theme, url, outDir) {
         await sleep(SETTLE_MS)
         const backdropReduced = await page.evaluate(inPage(readBackdrop))
         const reduced = await measureRafCalls(page)
-        check('scene-zero-gpu-autopause-reduced-motion', reduced.count === 0,
+        check('scene-zero-gpu-autopause-reduced-motion',
+          reduced.count === 0 && Boolean(backdropReduced) && backdropReduced.paused === 'true',
           `rafCalls=${reduced.count} over ${RAF_WINDOW_MS} ms idle (prefers-reduced-motion: reduce) scene-paused=${backdropReduced ? backdropReduced.paused : 'missing'} callers=${JSON.stringify(reduced.sources)}`)
         await page.setReducedMotion('no-preference')
         motionOverridden = false
       } else if (theme.animated) {
-        // Control: an animated backdrop must keep requesting frames, proving the counter is live.
-        const live = await measureRafCalls(page)
-        check('scene-raf-live', live.count > 0,
-          `rafCalls=${live.count} over ${RAF_WINDOW_MS} ms idle (animated backdrop) callers=${JSON.stringify(live.sources)}`)
+        const liveState = await page.evaluate(inPage(readRenderingState))
+        if (liveState.rendering) {
+          // Active inference detected on the live page: Scene backdrop must already be paused with 0 RAF ticks.
+          const activeRaf = await measureRafCalls(page)
+          check('scene-active-inference-zero-raf',
+            liveState.paused === 'true' && activeRaf.count === 0,
+            `data-rendering=true data-optical-paused=${liveState.paused} rafCalls=${activeRaf.count} over ${RAF_WINDOW_MS} ms callers=${JSON.stringify(activeRaf.sources)}`)
+        } else {
+          // Control: an animated backdrop must keep requesting frames, proving the counter is live.
+          const live = await measureRafCalls(page)
+          check('scene-raf-live', live.count > 0 && liveState.paused === 'false',
+            `rafCalls=${live.count} over ${RAF_WINDOW_MS} ms idle (animated backdrop) scene-paused=${liveState.paused} callers=${JSON.stringify(live.sources)}`)
+          if (theme.id === 'prism-caustics') {
+            // Verify Scene.tsx pause contract with the WebGL canvas mounted (exercises the same
+            // shouldPauseOpticalScene -> cancelAnimationFrame path as isInferring=true).
+            await page.setReducedMotion('reduce')
+            motionOverridden = true
+            await sleep(SETTLE_MS)
+            const pausedState = await page.evaluate(inPage(readRenderingState))
+            const pausedRaf = await measureRafCalls(page)
+            check('scene-active-pause-zero-raf',
+              pausedState.paused === 'true' && pausedState.canvasMounted && pausedRaf.count === 0,
+              `data-rendering=${pausedState.rendering} data-optical-paused=${pausedState.paused} canvasMounted=${pausedState.canvasMounted} rafCalls=${pausedRaf.count} over ${RAF_WINDOW_MS} ms (static preview; reduced-motion proxy for shouldPauseOpticalScene) callers=${JSON.stringify(pausedRaf.sources)}`)
+            await page.setReducedMotion('no-preference')
+            motionOverridden = false
+          }
+        }
       }
     }
   } catch (err) {

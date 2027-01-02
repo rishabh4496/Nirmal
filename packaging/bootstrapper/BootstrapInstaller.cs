@@ -252,7 +252,7 @@ namespace Nirmal.Bootstrapper
                 sums.Add(Files.Digest(path, token) + "  " + file);
             }
             sums.AddRange(plan.Select(a => a.Sha256 + "  payloads/" + a.FileName));
-            Files.Text(Path.Combine(root, "SHA256SUMS"), String.Join("\n", sums.OrderBy(line => line.Substring(66), StringComparer.InvariantCulture)) + "\n");
+            Files.Text(Path.Combine(root, "SHA256SUMS"), String.Join("\n", sums.OrderBy(line => line.Substring(66), StringComparer.Ordinal)) + "\n");
         }
 
         int Percent(long current) { return 3 + (int)((completed + current) * 90 / total); }
