@@ -289,6 +289,117 @@ def _dedupe_mosaics(candidates: Iterable[MosaicCandidate]) -> list[MosaicCandida
     return result
 
 
+def _periodic_boundary_support(signal: np.ndarray, period: int) -> tuple[float, float] | None:
+    """Score repeated active boundaries in a local coarse-grid projection."""
+    values = np.asarray(signal, dtype=np.float64)
+    phase_index = np.arange(values.size) % period
+    counts = np.bincount(phase_index, minlength=period)
+    edge_sums = np.bincount(phase_index, weights=values, minlength=period)
+    edge_means = edge_sums / np.maximum(counts, 1)
+    interior_counts = values.size - counts
+    interior_means = (float(np.sum(values)) - edge_sums) / np.maximum(interior_counts, 1)
+    contrasts = edge_means / (interior_means + 0.25)
+    best: tuple[float, float] | None = None
+    for phase, edge_mean in enumerate(edge_means):
+        edges = values[phase::period]
+        if edges.size < 4 or interior_counts[phase] == 0:
+            continue
+        # A flat censor bar has a few strong outer edges and long zero runs.
+        # A mosaic has active boundaries throughout most of the local lattice.
+        active = np.count_nonzero(edges >= max(1.0, float(edge_mean) * 0.25)) / edges.size
+        contrast = float(contrasts[phase])
+        if active < 0.60:
+            continue
+        if best is None or contrast > best[0]:
+            best = (contrast, float(edge_mean))
+    return best
+
+
+def _coarse_grid_window_candidates(
+    gray: np.ndarray,
+    *,
+    min_block: int,
+    max_block: int,
+    candidate_periods: Sequence[int],
+    minimum_area: float,
+) -> list[MosaicCandidate]:
+    """Recover low-contrast coarse grids from local edge projections after compression."""
+    height, width = gray.shape
+    window_h, window_w = min(height, 64), min(width, 96)
+    if window_h < 48 or window_w < 72 or window_h * window_w < minimum_area:
+        return []
+    periods = sorted(
+        {
+            neighbor
+            for pitch in candidate_periods
+            for neighbor in (pitch - 1, pitch, pitch + 1)
+            if max(9, min_block) <= neighbor <= min(24, max_block, window_h // 4, window_w // 4)
+        }
+    )
+    if not periods:
+        return []
+
+    candidates: list[MosaicCandidate] = []
+    y_starts = sorted(
+        set(range(0, max(1, height - window_h + 1), 32))
+        | set(range(16, max(17, height - window_h + 1), 32))
+    )
+    x_starts = sorted(
+        set(range(0, max(1, width - window_w + 1), 32))
+        | set(range(16, max(17, width - window_w + 1), 32))
+    )
+    if not y_starts or y_starts[-1] != height - window_h:
+        y_starts.append(height - window_h)
+    if not x_starts or x_starts[-1] != width - window_w:
+        x_starts.append(width - window_w)
+    for y0 in y_starts:
+        for x0 in x_starts:
+            patch = gray[y0 : y0 + window_h, x0 : x0 + window_w]
+            gx = np.mean(np.abs(np.diff(patch, axis=1)), axis=0)
+            gy = np.mean(np.abs(np.diff(patch, axis=0)), axis=1)
+            x_scores = {
+                period: score
+                for period in periods
+                if (score := _periodic_boundary_support(gx, period)) is not None
+            }
+            y_scores = {
+                period: score
+                for period in periods
+                if (score := _periodic_boundary_support(gy, period)) is not None
+            }
+            if not x_scores or not y_scores:
+                continue
+            # The smallest supported period is the fundamental; larger multiples
+            # repeat the same boundaries and should not turn fine grids coarse.
+            supported_x = [period for period, score in x_scores.items() if score[0] >= 1.50]
+            supported_y = [period for period, score in y_scores.items() if score[0] >= 1.50]
+            if not supported_x or not supported_y:
+                continue
+            block_w = min(supported_x)
+            block_h = min(supported_y)
+            if min(x_scores[block_w][1], y_scores[block_h][1]) < 6.0:
+                continue
+            if any(
+                (x_score := _periodic_boundary_support(gx, pitch)) is not None
+                and (y_score := _periodic_boundary_support(gy, pitch)) is not None
+                and x_score[0] >= 1.50
+                and y_score[0] >= 1.50
+                for pitch in range(min_block, min(8, max_block) + 1)
+            ):
+                continue
+            confidence = float(np.clip((min(x_scores[block_w][0], y_scores[block_h][0]) - 1.35) / 1.6, 0.16, 0.85))
+            candidates.append(
+                MosaicCandidate(
+                    Box(float(x0), float(y0), float(x0 + window_w), float(y0 + window_h)),
+                    block_w,
+                    block_h,
+                    confidence,
+                    "mosaic_coarse",
+                )
+            )
+    return _dedupe_mosaics(candidates)
+
+
 def detect_mosaic_blocks(
     image_rgb: Any,
     *,
@@ -423,6 +534,23 @@ def detect_mosaic_blocks(
                 box = Box(float(bx0), float(by0), float(bx1), float(by1))
                 artifact_type = "mosaic_fine" if max(eff_w, eff_h) <= 8 else "mosaic_coarse"
                 candidates.append(MosaicCandidate(box, eff_w, eff_h, confidence, artifact_type))
+    candidates = _dedupe_mosaics(candidates)
+    if not any(candidate.block_w > 8 and candidate.block_h > 8 for candidate in candidates):
+        candidates.extend(
+            _coarse_grid_window_candidates(
+                gray,
+                min_block=min_block,
+                max_block=max_block,
+                candidate_periods=[
+                    period
+                    for _, period in sorted(
+                        (item for item in (*x_periods, *y_periods) if 9 <= item[1] <= 24),
+                        reverse=True,
+                    )[:6]
+                ],
+                minimum_area=minimum_area,
+            )
+        )
     return _dedupe_mosaics(candidates)[:32]
 
 
@@ -508,13 +636,13 @@ def _expand_box_to_local_mosaic_edges(
         if min(candidate.block_w, candidate.block_h) > 8 or candidate.confidence < 0.50:
             continue
         if candidate.block_w >= candidate.block_h:
-            expansion = min(
+            expansion = max(
                 max(0.0, tracked.x0 - candidate_box.x0),
                 max(0.0, candidate_box.x1 - tracked.x1),
             )
             required_expansion = max(2.0, candidate.block_w * 0.25)
         else:
-            expansion = min(
+            expansion = max(
                 max(0.0, tracked.y0 - candidate_box.y0),
                 max(0.0, candidate_box.y1 - tracked.y1),
             )

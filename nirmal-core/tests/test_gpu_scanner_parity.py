@@ -255,7 +255,9 @@ def test_cuda_scanner_memory_delta_stays_below_600_mb() -> None:
 
 
 def test_yunet_prefers_cuda_execution_provider_when_available() -> None:
-    import onnxruntime as ort
+    ort = pytest.importorskip("onnxruntime")
+    if "CUDAExecutionProvider" not in ort.get_available_providers():
+        pytest.skip("CUDAExecutionProvider unavailable")
 
     model = Path(r"F:\Nirmal\nirmal-core\models\restoration\specialists\face_detection_yunet_2023mar.onnx")
     router = YuNetFaceRouter(model, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
@@ -265,7 +267,7 @@ def test_yunet_prefers_cuda_execution_provider_when_available() -> None:
 
 
 def test_yunet_retries_real_session_with_cpu_after_cuda_initialization_failure(monkeypatch) -> None:
-    import onnxruntime as ort
+    ort = pytest.importorskip("onnxruntime")
 
     model = Path(r"F:\Nirmal\nirmal-core\models\restoration\specialists\face_detection_yunet_2023mar.onnx")
     real_session = ort.InferenceSession
@@ -286,6 +288,7 @@ def test_yunet_retries_real_session_with_cpu_after_cuda_initialization_failure(m
 
 
 def test_yunet_can_be_forced_to_cpu_provider() -> None:
+    pytest.importorskip("onnxruntime")
     model = Path(r"F:\Nirmal\nirmal-core\models\restoration\specialists\face_detection_yunet_2023mar.onnx")
     router = YuNetFaceRouter(model, providers=["CPUExecutionProvider"])
 
