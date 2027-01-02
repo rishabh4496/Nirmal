@@ -110,7 +110,7 @@ class CheckpointDownloadResult:
 
 
 def download_checkpoint(
-    model_root: str | os.PathLike[str] = engine.local_model_root,
+    model_root: str | os.PathLike[str] | None = None,
     *,
     checkpoint: str = engine.CHECKPOINT,
     checkpoint_id: str | None = None,
@@ -147,7 +147,9 @@ def download_checkpoint(
                 + ".",
             )
         pins = _validated_pins(selected_checkpoint)
-        root = _resolve_model_root(model_root)
+        root = _resolve_model_root(
+            engine._default_subtitles_root() if model_root is None else model_root
+        )
         model_path = root / selected_checkpoint
         if os.path.lexists(model_path):
             _raise_if_cancelled(cancel_event)
@@ -340,9 +342,24 @@ def _rename_staging_into_place(staging: Path, destination: Path) -> None:
 
 
 def _require_https(url: str) -> None:
-    parts = urlsplit(url)
-    if parts.scheme != "https" or not parts.hostname:
+    try:
+        parts = urlsplit(url)
+        hostname = parts.hostname
+        username = parts.username
+        password = parts.password
+        port = parts.port
+    except ValueError as exc:
+        raise DownloadTransportError("Refusing a malformed HTTPS URL.") from exc
+    if parts.scheme != "https" or not hostname:
         raise DownloadTransportError(f"Refusing non-HTTPS URL {_describe(url)}")
+    if (
+        username is not None
+        or password is not None
+        or parts.fragment
+        or "#" in url
+        or port not in (None, 443)
+    ):
+        raise DownloadTransportError(f"Refusing unsafe HTTPS URL {_describe(url)}")
 
 
 def _https_only_opener() -> Any:

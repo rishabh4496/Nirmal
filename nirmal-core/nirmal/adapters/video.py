@@ -921,12 +921,16 @@ class VideoAdapterStackDescriptor:
 
 
 def _check_not_symlink(path: Path, *, allow_symlinks: bool, field: str) -> None:
-    if not allow_symlinks and path.is_symlink():
-        _fail(
-            f"{field} must not be a symlink",
-            error_cls=UnsafeAdapterFormatError,
-            field=field,
-        )
+    if not allow_symlinks:
+        for candidate in (path, *path.parents):
+            if candidate.is_symlink() or (
+                hasattr(os.path, "isjunction") and os.path.isjunction(candidate)
+            ):
+                _fail(
+                    f"{field} must not pass through a symlink or junction",
+                    error_cls=UnsafeAdapterFormatError,
+                    field=field,
+                )
 
 
 def _resolve_allowed_roots(allowed_roots: Sequence[str | Path] | None) -> tuple[Path, ...] | None:
